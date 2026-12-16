@@ -2640,6 +2640,105 @@
         "title": "CreateDirectoryRequest",
         "type": "object"
       },
+      "CreateHuddleRequest": {
+        "description": "Request body for `POST /v1/huddles`.",
+        "properties": {
+          "git": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SessionGitOptions"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "host_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Host Id"
+          },
+          "max_rounds": {
+            "default": 100,
+            "format": "int64",
+            "maximum": 100.0,
+            "minimum": 1.0,
+            "title": "Max Rounds",
+            "type": "integer"
+          },
+          "mode": {
+            "default": "forum",
+            "enum": [
+              "forum",
+              "competition",
+              "debate"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "participants": {
+            "items": {
+              "$ref": "#/components/schemas/HuddleParticipantInput"
+            },
+            "maxItems": 12,
+            "minItems": 1,
+            "title": "Participants",
+            "type": "array"
+          },
+          "project_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Id"
+          },
+          "prompt": {
+            "maxLength": 100000,
+            "minLength": 1,
+            "title": "Prompt",
+            "type": "string"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
+          },
+          "workspace": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Workspace"
+          }
+        },
+        "required": [
+          "prompt",
+          "participants"
+        ],
+        "title": "CreateHuddleRequest",
+        "type": "object"
+      },
       "CreateInboxItemRequest": {
         "additionalProperties": false,
         "description": "Body for `POST /v1/inbox/items`.",
@@ -4630,6 +4729,239 @@
         "title": "HostModelOptionsResponse",
         "type": "object"
       },
+      "HuddleActionResponse": {
+        "description": "Standard response envelope returned by huddle lifecycle endpoints.",
+        "properties": {
+          "dissolved": {
+            "default": false,
+            "title": "Dissolved",
+            "type": "boolean"
+          },
+          "huddle": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Huddle"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session Id"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "title": "HuddleActionResponse",
+        "type": "object"
+      },
+      "HuddleMessageMeta": {
+        "description": "Additive attribution metadata carried on huddle timeline `MessageData` items.",
+        "properties": {
+          "child_item_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Child Item Id"
+          },
+          "child_session_id": {
+            "title": "Child Session Id",
+            "type": "string"
+          },
+          "display_name": {
+            "title": "Display Name",
+            "type": "string"
+          },
+          "harness": {
+            "title": "Harness",
+            "type": "string"
+          },
+          "kind": {
+            "default": "response",
+            "enum": [
+              "response",
+              "pass",
+              "judge_note",
+              "verdict",
+              "error"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "model": {
+            "title": "Model",
+            "type": "string"
+          },
+          "participant_id": {
+            "title": "Participant Id",
+            "type": "string"
+          },
+          "role": {
+            "default": "participant",
+            "enum": [
+              "participant",
+              "debater",
+              "judge"
+            ],
+            "title": "Role",
+            "type": "string"
+          },
+          "round": {
+            "format": "int64",
+            "minimum": 1.0,
+            "title": "Round",
+            "type": "integer"
+          },
+          "stance": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stance"
+          }
+        },
+        "required": [
+          "participant_id",
+          "display_name",
+          "harness",
+          "model",
+          "round",
+          "child_session_id"
+        ],
+        "title": "HuddleMessageMeta",
+        "type": "object"
+      },
+      "HuddleMessageRequest": {
+        "description": "Request body for `POST /v1/huddles/{huddle_id}/messages`.",
+        "properties": {
+          "prompt": {
+            "maxLength": 100000,
+            "minLength": 1,
+            "title": "Prompt",
+            "type": "string"
+          }
+        },
+        "required": [
+          "prompt"
+        ],
+        "title": "HuddleMessageRequest",
+        "type": "object"
+      },
+      "HuddleParticipantInput": {
+        "description": "Input describing one participant in a new or updated Huddle.",
+        "properties": {
+          "agent_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Agent Id"
+          },
+          "display_name": {
+            "anyOf": [
+              {
+                "maxLength": 80,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Display Name"
+          },
+          "harness": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Harness",
+            "type": "string"
+          },
+          "id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Id"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "role": {
+            "anyOf": [
+              {
+                "enum": [
+                  "participant",
+                  "debater",
+                  "judge"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Role"
+          },
+          "stance": {
+            "anyOf": [
+              {
+                "maxLength": 500,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stance"
+          }
+        },
+        "required": [
+          "harness"
+        ],
+        "title": "HuddleParticipantInput",
+        "type": "object"
+      },
       "ImportFailureRef": {
         "description": "One session that could not be imported, with a user-facing reason.\n\n`external_session_id` / `source` name the source session when known (a\nhost that reports only a count leaves them `None`); `reason` explains the\nfailure so the UI can show it instead of an anonymous \"N failed\". Also the\nshape of each `{\"event\": \"failed\", ...}` line on the stream endpoint.",
         "properties": {
@@ -6060,6 +6392,16 @@
             "title": "Content",
             "type": "array"
           },
+          "huddle_meta": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/HuddleMessageMeta"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "interrupted": {
             "default": false,
             "description": "`True` when an assistant message is a durable partial response from an interrupted external-native turn, e.g. Codex `turn/completed` with status `\"interrupted\"`. Defaults to `False` and is omitted from serialized payloads in that case.",
@@ -6629,6 +6971,39 @@
           "level"
         ],
         "title": "PermissionObject",
+        "type": "object"
+      },
+      "PickHuddleWinnerRequest": {
+        "description": "Request body for `POST /v1/huddles/{huddle_id}/winner`.",
+        "properties": {
+          "participant_id": {
+            "title": "Participant Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "participant_id"
+        ],
+        "title": "PickHuddleWinnerRequest",
+        "type": "object"
+      },
+      "PickWinnerResponse": {
+        "description": "Response returned by `POST /v1/huddles/{huddle_id}/winner`.",
+        "properties": {
+          "child_session_id": {
+            "title": "Child Session Id",
+            "type": "string"
+          },
+          "winner_participant_id": {
+            "title": "Winner Participant Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "winner_participant_id",
+          "child_session_id"
+        ],
+        "title": "PickWinnerResponse",
         "type": "object"
       },
       "PickerInfo": {
@@ -9362,6 +9737,8 @@
             "session.collaboration_mode": "#/components/schemas/SessionCollaborationModeEvent",
             "session.created": "#/components/schemas/SessionCreatedEvent",
             "session.heartbeat": "#/components/schemas/SessionHeartbeatEvent",
+            "session.huddle.delta": "#/components/schemas/SessionHuddleDeltaEvent",
+            "session.huddle.updated": "#/components/schemas/SessionHuddleUpdatedEvent",
             "session.input.consumed": "#/components/schemas/SessionInputConsumedEvent",
             "session.interrupted": "#/components/schemas/SessionInterruptedEvent",
             "session.journal.appended": "#/components/schemas/SessionJournalAppendedEvent",
@@ -9422,6 +9799,12 @@
           },
           {
             "$ref": "#/components/schemas/SessionTodosEvent"
+          },
+          {
+            "$ref": "#/components/schemas/SessionHuddleUpdatedEvent"
+          },
+          {
+            "$ref": "#/components/schemas/SessionHuddleDeltaEvent"
           },
           {
             "$ref": "#/components/schemas/SessionTerminalPendingEvent"
@@ -11417,6 +11800,102 @@
           "type"
         ],
         "title": "SessionHeartbeatEvent",
+        "type": "object"
+      },
+      "SessionHuddleDeltaEvent": {
+        "description": "Streaming text from one participant's in-flight turn in a Huddle.",
+        "properties": {
+          "conversation_id": {
+            "description": "The parent Huddle session, e.g. `\"conv_abc123\"`.",
+            "title": "Conversation Id",
+            "type": "string"
+          },
+          "delta": {
+            "description": "The text chunk, e.g. `\"Hello\"`. Category: **transient** (SSE-only). The finished turn is a committed message item on the parent timeline.",
+            "title": "Delta",
+            "type": "string"
+          },
+          "participant_id": {
+            "description": "The speaking participant, e.g. `\"p_1a2b3c4d\"`.",
+            "title": "Participant Id",
+            "type": "string"
+          },
+          "round": {
+            "description": "The round the turn belongs to, starting at 1.",
+            "format": "int64",
+            "title": "Round",
+            "type": "integer"
+          },
+          "sequence_number": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Sequence Number"
+          },
+          "type": {
+            "const": "session.huddle.delta",
+            "description": "Always `\"session.huddle.delta\"`.",
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "conversation_id",
+          "participant_id",
+          "round",
+          "delta"
+        ],
+        "title": "SessionHuddleDeltaEvent",
+        "type": "object"
+      },
+      "SessionHuddleUpdatedEvent": {
+        "description": "Huddle orchestration state changed on a parent Huddle session.\n\nEmitted whenever the huddle's status, round, active turn or roster is\npersisted, so clients re-render and re-read the timeline without polling.",
+        "properties": {
+          "conversation_id": {
+            "description": "The parent Huddle session, e.g. `\"conv_abc123\"`.",
+            "title": "Conversation Id",
+            "type": "string"
+          },
+          "huddle": {
+            "additionalProperties": true,
+            "description": "The full huddle state, as on the session snapshot's `huddle` field. Category: **transient** (SSE-only). On reconnect, clients read the session snapshot.",
+            "title": "Huddle",
+            "type": "object"
+          },
+          "sequence_number": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Sequence Number"
+          },
+          "type": {
+            "const": "session.huddle.updated",
+            "description": "Always `\"session.huddle.updated\"`.",
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "conversation_id",
+          "huddle"
+        ],
+        "title": "SessionHuddleUpdatedEvent",
         "type": "object"
       },
       "SessionInputConsumedEvent": {
@@ -14014,6 +14493,18 @@
             "description": "Whether this session is bound to a dormant managed host the server can wake in place (its provider sets `SandboxLauncher.can_resume`). The open view reads it only when `host_online` is `False`, to split a confirmed host-down into a recoverable \"asleep\" state (send a message \u2014 the relaunch path resumes the sandbox) versus the terminal `host_offline` dead-end (reconnect from your machine / fork). `False` for non-managed or non-resumable hosts.",
             "title": "Host Resumable",
             "type": "boolean"
+          },
+          "huddle": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Huddle"
           },
           "id": {
             "description": "Unique session identifier (also the underlying conversation ID), e.g. `\"conv_abc123\"`.",
@@ -16949,6 +17440,56 @@
           }
         },
         "title": "UpdateDefaultPolicyRequest",
+        "type": "object"
+      },
+      "UpdateHuddleConfigRequest": {
+        "description": "Request body for `PATCH /v1/huddles/{huddle_id}/config`.",
+        "properties": {
+          "max_rounds": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "maximum": 100.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Rounds"
+          },
+          "participants": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/HuddleParticipantInput"
+                },
+                "maxItems": 12,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Participants"
+          }
+        },
+        "title": "UpdateHuddleConfigRequest",
+        "type": "object"
+      },
+      "UpdateHuddleParticipantRequest": {
+        "description": "Body for `PATCH /v1/huddles/{id}/participants/{participant_id}`.",
+        "properties": {
+          "paused": {
+            "title": "Paused",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "paused"
+        ],
+        "title": "UpdateHuddleParticipantRequest",
         "type": "object"
       },
       "UpdateInboxItemRequest": {
@@ -21289,6 +21830,391 @@
         ]
       }
     },
+    "/v1/huddles": {
+      "post": {
+        "operationId": "create_huddle_v1_huddles_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateHuddleRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HuddleActionResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Create Huddle",
+        "tags": [
+          "huddles"
+        ]
+      }
+    },
+    "/v1/huddles/{huddle_id}/config": {
+      "patch": {
+        "operationId": "update_huddle_config_v1_huddles__huddle_id__config_patch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "huddle_id",
+            "required": true,
+            "schema": {
+              "title": "Huddle Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateHuddleConfigRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HuddleActionResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Update Huddle Config",
+        "tags": [
+          "huddles"
+        ]
+      }
+    },
+    "/v1/huddles/{huddle_id}/messages": {
+      "post": {
+        "operationId": "post_huddle_message_v1_huddles__huddle_id__messages_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "huddle_id",
+            "required": true,
+            "schema": {
+              "title": "Huddle Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HuddleMessageRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HuddleActionResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Post Huddle Message",
+        "tags": [
+          "huddles"
+        ]
+      }
+    },
+    "/v1/huddles/{huddle_id}/participants/{participant_id}": {
+      "patch": {
+        "description": "Pause or resume one agent; allowed while the huddle is running.",
+        "operationId": "update_huddle_participant_v1_huddles__huddle_id__participants__participant_id__patch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "huddle_id",
+            "required": true,
+            "schema": {
+              "title": "Huddle Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "participant_id",
+            "required": true,
+            "schema": {
+              "title": "Participant Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateHuddleParticipantRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HuddleActionResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Update Huddle Participant",
+        "tags": [
+          "huddles"
+        ]
+      }
+    },
+    "/v1/huddles/{huddle_id}/pause": {
+      "post": {
+        "operationId": "pause_huddle_v1_huddles__huddle_id__pause_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "huddle_id",
+            "required": true,
+            "schema": {
+              "title": "Huddle Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HuddleActionResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Pause Huddle",
+        "tags": [
+          "huddles"
+        ]
+      }
+    },
+    "/v1/huddles/{huddle_id}/resume": {
+      "post": {
+        "operationId": "resume_huddle_v1_huddles__huddle_id__resume_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "huddle_id",
+            "required": true,
+            "schema": {
+              "title": "Huddle Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HuddleActionResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Resume Huddle",
+        "tags": [
+          "huddles"
+        ]
+      }
+    },
+    "/v1/huddles/{huddle_id}/verdict": {
+      "post": {
+        "operationId": "call_debate_verdict_v1_huddles__huddle_id__verdict_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "huddle_id",
+            "required": true,
+            "schema": {
+              "title": "Huddle Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HuddleActionResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Call Debate Verdict",
+        "tags": [
+          "huddles"
+        ]
+      }
+    },
+    "/v1/huddles/{huddle_id}/winner": {
+      "post": {
+        "operationId": "pick_competition_winner_v1_huddles__huddle_id__winner_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "huddle_id",
+            "required": true,
+            "schema": {
+              "title": "Huddle Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PickHuddleWinnerRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PickWinnerResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Pick Competition Winner",
+        "tags": [
+          "huddles"
+        ]
+      }
+    },
     "/v1/imports": {
       "post": {
         "description": "Import one normalized transcript, optionally replacing its prior import.",
@@ -24314,6 +25240,16 @@
             "schema": {
               "default": false,
               "title": "Expand Families",
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "expand_huddles",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Expand Huddles",
               "type": "boolean"
             }
           },

@@ -3,6 +3,9 @@ import { clearLocalReviewContexts, usePendingLocalReviewContexts } from "@/lib/l
 import { buildOutgoingMessage, carriesMessageContext } from "@/lib/outgoingComposerMessage";
 import { useWarmSwitchConversationId } from "@/lib/warmSessionSwitch";
 import { ApprovalAnswerableContext } from "@/components/blocks/ApprovalCard";
+import { HuddleChildBreadcrumb, HuddleSessionView } from "@/components/huddles/HuddleSessionView";
+import { useHuddlesEnabled } from "@/hooks/useConversations";
+import { HUDDLE_LABEL_KEY, HUDDLE_PARENT_ID_LABEL_KEY } from "@/lib/huddlesApi";
 import { SelectionPopup } from "@/components/chat/SelectionPopup";
 import {
   EditSentMessageContext,
@@ -1258,6 +1261,7 @@ export function ChatPage() {
     else void reconnect();
   }, [routesToResumePicker, reconnect]);
 
+  const huddlesEnabled = useHuddlesEnabled();
   const newSessionProjectId =
     activeConv?.project_id !== undefined ? activeConv.project_id : activeSession?.projectId;
   const newSessionProjectLabel = (activeConv?.labels ?? activeSession?.labels)?.[PROJECT_LABEL_KEY];
@@ -1296,7 +1300,16 @@ export function ChatPage() {
     }
   }
 
-  const mainAgent = (
+  const isHuddleSession =
+    effectiveConvId != null &&
+    (activeSession?.labels?.[HUDDLE_LABEL_KEY] === "1" ||
+      activeConv?.labels?.[HUDDLE_LABEL_KEY] === "1");
+  const huddleParentSessionId =
+    activeSession?.labels?.[HUDDLE_PARENT_ID_LABEL_KEY] ??
+    activeConv?.labels?.[HUDDLE_PARENT_ID_LABEL_KEY] ??
+    null;
+
+  const agentSurface = (
     <MainAgentSurface
       sessionUiKey={sessionUi.key}
       conversationId={effectiveConvId ?? null}
@@ -1347,6 +1360,23 @@ export function ChatPage() {
       subAgentLabel={subAgentLabel}
       wrapperLabel={capabilitySource.labels[WRAPPER_LABEL_KEY] ?? null}
     />
+  );
+  const mainAgent = isHuddleSession ? (
+    <HuddleSessionView
+      sessionId={effectiveConvId}
+      title={activeConv?.title ?? activeSession?.title}
+      huddlesEnabled={huddlesEnabled}
+    />
+  ) : huddleParentSessionId ? (
+    // A huddle participant's own session: the regular chat, plus a way back.
+    // No wrapper: the chat's panes size themselves as children of the chat
+    // surface's flex column, which also positions the floating breadcrumb.
+    <>
+      <HuddleChildBreadcrumb parentId={huddleParentSessionId} />
+      {agentSurface}
+    </>
+  ) : (
+    agentSurface
   );
 
   // On `/` (no conversation), the composer would let the user POST a

@@ -12633,7 +12633,11 @@ def _reject_server_reserved_label_seed(
     if not labels:
         return
     from omnigent.server.startup_inputs import SENT_AT_LABEL
-    from omnigent.stores.conversation_store import STUCK_LABEL_KEY, STUCK_NOTIFIED_LABEL_KEY
+    from omnigent.stores.conversation_store import (
+        HUDDLE_LABEL_KEYS,
+        STUCK_LABEL_KEY,
+        STUCK_NOTIFIED_LABEL_KEY,
+    )
 
     if SENT_AT_LABEL in labels:
         if not at_creation:
@@ -12645,6 +12649,8 @@ def _reject_server_reserved_label_seed(
         raise OmnigentError(
             "Tool monitoring labels are server-owned", code=ErrorCode.INVALID_INPUT
         )
+    if any(key in HUDDLE_LABEL_KEYS for key in labels):
+        raise OmnigentError("Huddle labels are server-owned", code=ErrorCode.INVALID_INPUT)
     from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
 
     if MANAGER_TARGET_LABEL in labels:

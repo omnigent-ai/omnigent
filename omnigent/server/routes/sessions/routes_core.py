@@ -3395,6 +3395,14 @@ def register_core_routes(
             request=request,
         )
         snapshot.side_chat_allowed = side_chat_ok
+        if conv.huddle_state is not None and request.app.state.feature_flags.enabled(
+            Feature.HUDDLES
+        ):
+            coordinator = getattr(request.app.state, "huddle_coordinator", None)
+            if coordinator is not None:
+                snapshot.huddle = await coordinator.snapshot_view(conv)
+            else:
+                snapshot.huddle = conv.huddle_state
         from omnigent.factory.role_launch import (
             ROLE_CONTINUATION_SOURCE_LABEL_KEY,
             role_requires_approval,
@@ -3529,6 +3537,7 @@ def register_core_routes(
         project: str | None = Query(default=None),
         pinned: bool = Query(default=False),
         expand_families: bool = Query(default=False),
+        expand_huddles: bool = Query(default=False),
         visibility: str = Query(default="all", pattern="^(all|mine|shared|archived)$"),
     ) -> Response:
         """
@@ -3719,6 +3728,48 @@ def register_core_routes(
                     include_archived=include_archived_param,
                     archived_only=archived_only_param,
                 )
+                if (
+                    expand_huddles
+                    and not normalized_query
+                    and request.app.state.feature_flags.enabled(Feature.HUDDLES)
+                ):
+                    from omnigent.stores.conversation_store import HUDDLE_LABEL_KEY
+
+                    huddle_parents = [
+                        row for row in page.data if (row.labels or {}).get(HUDDLE_LABEL_KEY) == "1"
+                    ]
+                    if huddle_parents:
+                        existing_ids = {row.id for row in page.data}
+                        child_map = conversation_store.list_child_conversation_ids_by_parent(
+                            [row.id for row in huddle_parents]
+                        )
+                        all_child_ids: list[str] = []
+                        for parent_row in huddle_parents:
+                            raw_ids = child_map.get(parent_row.id, [])
+                            order_index: dict[str, int] = {}
+                            if isinstance(parent_row.huddle_state, dict):
+                                for idx, participant in enumerate(
+                                    parent_row.huddle_state.get("participants", [])
+                                ):
+                                    if isinstance(participant, dict) and participant.get(
+                                        "child_session_id"
+                                    ):
+                                        order_index[str(participant["child_session_id"])] = int(
+                                            participant.get("order", idx)
+                                        )
+                            raw_ids_sorted = sorted(
+                                raw_ids, key=lambda cid: (order_index.get(cid, 10_000), cid)
+                            )
+                            for cid in raw_ids_sorted:
+                                if cid not in existing_ids:
+                                    existing_ids.add(cid)
+                                    all_child_ids.append(cid)
+                        if all_child_ids:
+                            hydrated_children = conversation_store.get_conversations(all_child_ids)
+                            for cid in all_child_ids:
+                                child_conv = hydrated_children.get(cid)
+                                if child_conv is not None and child_conv.agent_id is not None:
+                                    page.data.append(child_conv)
                 user_is_admin = (
                     permission_store.is_admin(user_id)
                     if page.data and permission_store is not None and user_id is not None

@@ -2800,6 +2800,9 @@ class SessionResponse(BaseModel):
     # Whether the viewer may start side chats here: only the owner of the
     # session's root can. ``None`` where the response doesn't compute it.
     side_chat_allowed: bool | None = None
+    # Huddle orchestration state when this session is a parent Huddle and
+    # ``Feature.HUDDLES`` is enabled; ``None`` otherwise.
+    huddle: dict[str, Any] | None = None
 
 
 class UpdateSessionRequest(BaseModel):
@@ -4999,6 +5002,48 @@ class SessionTodosEvent(_SSEEventBase):
     todos: list[dict[str, Any]]
 
 
+class SessionHuddleUpdatedEvent(_SSEEventBase):
+    """
+    Huddle orchestration state changed on a parent Huddle session.
+
+    Emitted whenever the huddle's status, round, active turn or roster is
+    persisted, so clients re-render and re-read the timeline without polling.
+
+    :param type: Always ``"session.huddle.updated"``.
+    :param conversation_id: The parent Huddle session, e.g. ``"conv_abc123"``.
+    :param huddle: The full huddle state, as on the session snapshot's
+        ``huddle`` field.
+
+    Category: **transient** (SSE-only). On reconnect, clients read the
+    session snapshot.
+    """
+
+    type: Literal["session.huddle.updated"]
+    conversation_id: str
+    huddle: dict[str, Any]
+
+
+class SessionHuddleDeltaEvent(_SSEEventBase):
+    """
+    Streaming text from one participant's in-flight turn in a Huddle.
+
+    :param type: Always ``"session.huddle.delta"``.
+    :param conversation_id: The parent Huddle session, e.g. ``"conv_abc123"``.
+    :param participant_id: The speaking participant, e.g. ``"p_1a2b3c4d"``.
+    :param round: The round the turn belongs to, starting at 1.
+    :param delta: The text chunk, e.g. ``"Hello"``.
+
+    Category: **transient** (SSE-only). The finished turn is a committed
+    message item on the parent timeline.
+    """
+
+    type: Literal["session.huddle.delta"]
+    conversation_id: str
+    participant_id: str
+    round: int
+    delta: str
+
+
 class SessionTerminalPendingEvent(_SSEEventBase):
     """
     Terminal spin-up status for a terminal-first session.
@@ -6405,6 +6450,8 @@ ServerStreamEvent = Annotated[
     | SessionBackgroundTasksEvent
     | SessionAgentChangedEvent
     | SessionTodosEvent
+    | SessionHuddleUpdatedEvent
+    | SessionHuddleDeltaEvent
     | SessionTerminalPendingEvent
     | SessionSandboxStatusEvent
     | SessionMcpStartupEvent

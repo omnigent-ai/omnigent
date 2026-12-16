@@ -22,7 +22,11 @@ from omnigent.session_recovery import (
     RECOVERY_RETRY_S,
     SessionRecovery,
 )
-from omnigent.stores.conversation_store import STARTUP_LABEL, runner_seen_is_fresh
+from omnigent.stores.conversation_store import (
+    HUDDLE_PARENT_ID_LABEL_KEY,
+    STARTUP_LABEL,
+    runner_seen_is_fresh,
+)
 from omnigent.util.session_lifecycle import is_session_closed
 
 if TYPE_CHECKING:
@@ -37,13 +41,21 @@ if TYPE_CHECKING:
 _logger = logging.getLogger(__name__)
 
 
+def _is_non_huddle_child(conv: Conversation) -> bool:
+    """Regular sub-agents recover via their parent runner; huddle children own their own runner."""
+    if conv.parent_conversation_id is None:
+        return False
+    return HUDDLE_PARENT_ID_LABEL_KEY not in (conv.labels or {})
+
+
 def turn_evidence_host_id(conv: Conversation, runner_id: str) -> str | None:
     """
     The host whose recovery keeps *conv*'s turn evidence, if any.
 
-    :returns: ``conv.host_id`` for a top-level host session on *runner_id*, else ``None``.
+    :returns: ``conv.host_id`` for a host session on *runner_id* that owns its
+        runner (top-level, or a huddle participant), else ``None``.
     """
-    if conv.runner_id != runner_id or conv.parent_conversation_id is not None:
+    if conv.runner_id != runner_id or _is_non_huddle_child(conv):
         return None
     return conv.host_id or None
 
@@ -103,7 +115,7 @@ def _record_interruption(
     if (
         not conv.host_id
         or not conv.runner_id
-        or conv.parent_conversation_id is not None
+        or _is_non_huddle_child(conv)
         or not _restorable(conv)
         or conv.pending_elicitation_count
         or conv.live_status == "waiting"
@@ -399,7 +411,7 @@ class HostSessionRecoverer:
         if (
             conv is None
             or conv.host_id != connection.host_id
-            or conv.parent_conversation_id is not None
+            or _is_non_huddle_child(conv)
             or not _restorable(conv)
             or conv.pending_elicitation_count
             or conv.live_status == "waiting"

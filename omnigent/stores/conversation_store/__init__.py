@@ -190,6 +190,22 @@ SIDE_CHAT_LABEL_KEY = "omnigent.side_chat"
 # Server-owned routing ancestry; it does not require a workspace or own a runner.
 SIDE_CHAT_SOURCE_LABEL_KEY = "omnigent.side_chat.source_id"
 
+# Server-owned Multi-AI Huddle labels. Excluded from forks and rejected on
+# client-supplied label writes so callers cannot forge huddle membership.
+HUDDLE_LABEL_KEY = "omnigent.huddle"
+HUDDLE_MODE_LABEL_KEY = "omnigent.huddle.mode"
+# Never stored: session lists fill it in from the huddle state.
+HUDDLE_STATUS_LABEL_KEY = "omnigent.huddle.status"
+HUDDLE_PARENT_ID_LABEL_KEY = "omnigent.huddle.parent_id"
+HUDDLE_LABEL_KEYS = frozenset(
+    {
+        HUDDLE_LABEL_KEY,
+        HUDDLE_MODE_LABEL_KEY,
+        HUDDLE_STATUS_LABEL_KEY,
+        HUDDLE_PARENT_ID_LABEL_KEY,
+    }
+)
+
 # Items a generic side chat copies from its parent get ids starting with the side
 # chat's own first 12 id characters, so any device can hide exactly that history.
 # A side chat's own items get random ids, which match by chance once in 16**12.
@@ -451,6 +467,8 @@ _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
     LATEST_ACTIVITY_ERROR_RESPONSE_LABEL_KEY,
     # The fork's run was never interrupted.
     RUN_INTERRUPTED_AT_LABEL_KEY,
+    # Huddle membership and orchestration metadata never transfer to a fork.
+    *HUDDLE_LABEL_KEYS,
 }
 
 
@@ -2072,6 +2090,45 @@ class ConversationStore(ABC):
         todos: list[dict[str, Any]],
     ) -> SessionTodosUpdate | None:
         """Persist the Plan snapshot and return its update; missing metadata returns None."""
+        raise NotImplementedError
+
+    def set_huddle_state(
+        self,
+        conversation_id: str,
+        huddle_state: dict[str, Any] | None,
+    ) -> bool:
+        """Persist validated huddle orchestration state under the reserved state key."""
+        raise NotImplementedError
+
+    def update_huddle_state(
+        self,
+        conversation_id: str,
+        update: Callable[[dict[str, Any] | None], dict[str, Any] | None],
+    ) -> dict[str, Any] | None:
+        """
+        Read-modify-write the huddle state atomically.
+
+        :param update: Receives the current state (``None`` when absent) and
+            returns the state to store, or ``None`` to leave it unchanged.
+        :returns: The state now stored; ``None`` when the session is missing
+            or has no huddle state.
+        """
+        raise NotImplementedError
+
+    def promote_huddle_survivor_metadata(
+        self,
+        parent_id: str,
+        survivor_id: str,
+    ) -> bool:
+        """Promote the last Forum participant's metadata row to a standalone session."""
+        raise NotImplementedError
+
+    def promote_huddle_survivor_conversation(
+        self,
+        parent_id: str,
+        survivor_id: str,
+    ) -> bool:
+        """Detach the surviving Forum participant from its parent huddle in the AP store."""
         raise NotImplementedError
 
     def add_new_sibling(

@@ -1434,6 +1434,20 @@ def _labels_for_viewer(labels: dict[str, str], user_id: str | None) -> dict[str,
     return cleaned
 
 
+def _with_huddle_status(labels: dict[str, str], conv: Conversation) -> dict[str, str]:
+    """Add a parent Huddle's status, read from its state, to the labels a list row shows."""
+    if conv.huddle_state is None:
+        return labels
+    from omnigent.db.utils import now_epoch
+    from omnigent.entities.huddle import displayed_huddle_status
+    from omnigent.stores.conversation_store import HUDDLE_STATUS_LABEL_KEY
+
+    return {
+        **labels,
+        HUDDLE_STATUS_LABEL_KEY: displayed_huddle_status(conv.huddle_state, now_epoch()),
+    }
+
+
 def _build_session_list_item(
     conv: Conversation,
     *,
@@ -1538,7 +1552,10 @@ def _build_session_list_item(
         title=title_without_closed_marker(conv.title),
         # Collapse per-user pin keys to the canonical bare key for this viewer
         # (never leak another user's pin key), then add the closed marker.
-        labels=labels_with_closed_status(_labels_for_viewer(conv.labels, user_id), conv.title),
+        labels=_with_huddle_status(
+            labels_with_closed_status(_labels_for_viewer(conv.labels, user_id), conv.title),
+            conv,
+        ),
         runner_id=conv.runner_id,
         host_id=conv.host_id,
         reasoning_effort=conv.reasoning_effort,

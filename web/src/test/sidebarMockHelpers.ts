@@ -4,6 +4,7 @@ import { fireEvent, screen } from "@testing-library/react";
 import type { Conversation, useConversations } from "@/hooks/useConversations";
 import type { SidebarListQuery } from "@/hooks/useSidebarData";
 import { PROJECT_LABEL_KEY } from "@/lib/sessionListCache";
+import { isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 
 /** Records the row menu's mute/unmute writes. */
@@ -18,6 +19,7 @@ export function conversationHooksMock() {
       const info = useServerInfo();
       return info !== "loading" && info.automations_enabled !== false;
     },
+    useHuddlesEnabled: () => isFeatureEnabled(useServerInfo(), "huddles"),
     useStopAndDeleteConversation: () => ({
       mutate: vi.fn(),
       reset: vi.fn(),
