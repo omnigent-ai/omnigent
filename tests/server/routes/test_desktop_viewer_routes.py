@@ -30,6 +30,7 @@ from omnigent.server.desktop_viewer import (
 )
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.host_registry import HostConnection, HostRegistry
+from omnigent.server.routes import desktop_viewer as desktop_viewer_routes
 from omnigent.server.routes._host_launch import configure_host_sharding
 from omnigent.server.routes.desktop_viewer import create_desktop_viewer_router
 from omnigent.stores.host_store import HostStore
@@ -335,7 +336,7 @@ def test_an_attach_whose_host_never_dials_back_asks_for_a_retry(
     )
 
 
-@pytest.mark.parametrize("change", ["host-reconnects", "flag-off"])
+@pytest.mark.parametrize("change", ["host-reconnects", "flag-off", "sign-in-revoked"])
 def test_watchdog_closes_when_host_connection_replaced(
     stack: _Stack, monkeypatch: pytest.MonkeyPatch, change: str
 ) -> None:
@@ -350,14 +351,20 @@ def test_watchdog_closes_when_host_connection_replaced(
             assert browser.receive_bytes() == b"RFB 003.008\n"
             if change == "host-reconnects":
                 stack.connect_host()
-            else:
+            elif change == "flag-off":
                 stack.app.state.feature_flags = FeatureFlags()
+            else:
+                monkeypatch.setattr(
+                    desktop_viewer_routes, "reauthenticate_user_id", lambda *_: None
+                )
             with pytest.raises(WebSocketDisconnect) as closed:
                 browser.receive_bytes()
             with pytest.raises(WebSocketDisconnect):
                 data.receive_bytes()
 
-    expected = (
-        WS_CLOSE_DESKTOP_RETRY if change == "host-reconnects" else WS_CLOSE_DESKTOP_NOT_FOUND
-    )
+    expected = {
+        "host-reconnects": WS_CLOSE_DESKTOP_RETRY,
+        "flag-off": WS_CLOSE_DESKTOP_NOT_FOUND,
+        "sign-in-revoked": WS_CLOSE_DESKTOP_FORBIDDEN,
+    }[change]
     assert closed.value.code == expected

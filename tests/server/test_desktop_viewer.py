@@ -6,7 +6,10 @@ import asyncio
 from typing import Any
 
 import pytest
+from starlette.requests import HTTPConnection
 
+from omnigent.db.db_models import current_workspace_id
+from omnigent.server import auth
 from omnigent.server.desktop_viewer import (
     TICKET_TTL_S,
     WS_CLOSE_DESKTOP_FELL_BEHIND,
@@ -270,3 +273,20 @@ async def test_a_failing_recheck_closes_both_sockets_cleanly() -> None:
     assert browser.closed == (1011, "desktop stream ended")
     assert data.closed == (1011, "desktop stream ended")
     assert end.browser_code == 1011
+
+
+def test_reauthentication_ignores_the_identity_cached_at_the_handshake() -> None:
+    provider = auth.UnifiedAuthProvider(source="header")
+    # The handshake cached one sign-in; the request's credential now names another.
+    scope = {
+        "type": "websocket",
+        "headers": [(b"x-forwarded-email", b"other@example.com")],
+        auth._CONNECTION_IDENTITY_KEY: auth._ConnectionIdentity(
+            provider, current_workspace_id(), "owner@example.com", None
+        ),
+    }
+    connection = HTTPConnection(scope)
+
+    assert provider.get_user_id(connection) == "owner@example.com"
+    assert auth.reauthenticate_user_id(provider, connection) == "other@example.com"
+    assert auth._CONNECTION_IDENTITY_KEY in scope
