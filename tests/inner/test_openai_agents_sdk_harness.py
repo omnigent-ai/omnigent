@@ -99,6 +99,7 @@ def test_executor_factory_reads_databricks_profile_env(
         base_url_override: str | None = None,
         gateway_host: str | None = None,
         gateway_auth_command: str | None = None,
+        image_tool_models: frozenset[str] = frozenset(),
         reasoning_item_id_policy: str | None = None,
     ) -> None:
         captured["client"] = client

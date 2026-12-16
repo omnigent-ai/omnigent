@@ -83,6 +83,11 @@ Env vars read at startup:
   default. An explicit env-var value still wins as the
   highest-priority switch, so bad specs fail loudly at the gateway
   instead of being silently rewritten.
+- ``HARNESS_OPENAI_AGENTS_IMAGE_TOOL_MODELS``: comma-separated model IDs
+  that accept images from MCP tools. Matches the exact model for this turn,
+  including overrides. Other models get the tool text and an omission notice.
+  Unset by default. Chat Completions receives images in a follow-up user
+  message, Responses receives them in the tool output.
 - ``HARNESS_OPENAI_AGENTS_REASONING_ITEM_ID_POLICY``: optional Responses
   replay policy, either ``"preserve"`` or ``"omit"``. Unset uses the
   OpenAI Agents SDK default.
@@ -113,6 +118,7 @@ _logger = logging.getLogger(__name__)
 # the module docstring for semantics. Centralizing as constants
 # so misconfigurations surface as a single grep target.
 _ENV_MODEL = "HARNESS_OPENAI_AGENTS_MODEL"
+_ENV_IMAGE_TOOL_MODELS = "HARNESS_OPENAI_AGENTS_IMAGE_TOOL_MODELS"
 _ENV_DATABRICKS_PROFILE = "HARNESS_OPENAI_AGENTS_DATABRICKS_PROFILE"
 _ENV_GATEWAY_HOST = "HARNESS_OPENAI_AGENTS_GATEWAY_HOST"
 _ENV_USE_RESPONSES = "HARNESS_OPENAI_AGENTS_USE_RESPONSES"
@@ -274,6 +280,11 @@ def _build_openai_agents_sdk_executor() -> Executor:
         api_key=api_key,
         use_responses=use_responses,
         model=model,
+        image_tool_models=frozenset(
+            name.strip()
+            for name in os.environ.get(_ENV_IMAGE_TOOL_MODELS, "").split(",")
+            if name.strip()
+        ),
         base_url_override=os.environ.get(_ENV_GATEWAY_BASE_URL) or None,
         gateway_host=os.environ.get(_ENV_GATEWAY_HOST) or None,
         gateway_auth_command=os.environ.get(_ENV_GATEWAY_AUTH_COMMAND) or None,
