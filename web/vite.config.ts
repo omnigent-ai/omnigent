@@ -379,6 +379,7 @@ export default defineConfig(({ command, mode }) => ({
         "src/**/*.test.{ts,tsx}",
         "src/**/*.d.ts",
         "src/test-setup.ts",
+        "src/test/react19Setup.ts",
         // Storybook-only modules are covered by the pinned visual snapshot suite.
         "src/**/*.stories.{ts,tsx}",
         "src/storybook/**",
