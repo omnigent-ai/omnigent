@@ -141,6 +141,7 @@ from omnigent.stores.conversation_store import (
     PROJECT_LABEL_KEY,
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     RUN_INTERRUPTED_AT_LABEL_KEY,
+    RUNNER_LIVENESS_TTL_S,
     SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
     SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
@@ -1440,7 +1441,7 @@ _SATELLITE_LIMIT = 100
 
 
 def _satellite_blocks_retirement(
-    main: Session, conv_session: Session, satellite_ids: list[str]
+    main: Session, conv_session: Session, satellite_ids: list[str], runner_fresh_after: int
 ) -> bool:
     """Whether a side chat or child in *satellite_ids* blocks retiring the run's sandbox.
 
@@ -1457,7 +1458,10 @@ def _satellite_blocks_retirement(
             .where(
                 SqlConversationMetadata.workspace_id == workspace,
                 SqlConversationMetadata.id.in_(satellite_ids),
-                SqlConversationMetadata.pending_elicitation_count > 0,
+                or_(
+                    SqlConversationMetadata.pending_elicitation_count > 0,
+                    SqlConversationMetadata.runner_last_seen >= runner_fresh_after,
+                ),
             )
             .limit(1)
             .with_for_update()
@@ -2693,6 +2697,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             ):
                 return None
             now = now_epoch()
+            runner_fresh_after = now - RUNNER_LIVENESS_TTL_S
             if host.status == encode_host_status("online") and host.updated_at >= (
                 now - HOST_LIVENESS_TTL_S
             ):
@@ -2702,14 +2707,20 @@ class SqlAlchemyConversationStore(ConversationStore):
             side_chat_ids: list[str] = []
             if conversation_id is not None:
                 meta = main.execute(
-                    select(SqlConversationMetadata.pending_elicitation_count)
+                    select(
+                        SqlConversationMetadata.pending_elicitation_count,
+                        SqlConversationMetadata.runner_last_seen,
+                    )
                     .where(
                         SqlConversationMetadata.workspace_id == current_workspace_id(),
                         SqlConversationMetadata.id == conversation_id,
                     )
                     .with_for_update()
                 ).one_or_none()
-                if meta is not None and meta.pending_elicitation_count:
+                if meta is not None and (
+                    meta.pending_elicitation_count
+                    or runner_seen_is_fresh(meta.runner_last_seen, now)
+                ):
                     return None
                 side_chat_ids = list(
                     main.scalars(
@@ -2767,8 +2778,10 @@ class SqlAlchemyConversationStore(ConversationStore):
                     if len(child_ids) > _SATELLITE_LIMIT:
                         return None
                     if _satellite_blocks_retirement(
-                        main, conv_session, side_chat_ids
-                    ) or _satellite_blocks_retirement(main, conv_session, child_ids):
+                        main, conv_session, side_chat_ids, runner_fresh_after
+                    ) or _satellite_blocks_retirement(
+                        main, conv_session, child_ids, runner_fresh_after
+                    ):
                         return None
                 if host_has_bindings_in_session(
                     main, host, except_conversation_id=conversation_id

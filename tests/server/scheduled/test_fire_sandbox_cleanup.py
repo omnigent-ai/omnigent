@@ -271,13 +271,23 @@ async def _arrange(env, store, task, case: str):
     elif case == "connected_runner_heartbeat":
         host = _offline_host(env)
         env.hosts.heartbeat(host.host_id)  # a tunnel or runner refreshed the heartbeat
+    elif case == "connected_runner_stamp":
+        host = _offline_host(env)
     elif case == "recent_offline":
         host = _managed_host(env)
         _set_host(env, host, status="offline", seconds_ago=60)
     else:
         host = _offline_host(env)
     host = env.hosts.get_host(host.host_id)
-    conversation = _session(env, host.host_id)
+    if case == "connected_runner_stamp":
+        # The runner has its own tunnel, which stamps its session's runner liveness, while the
+        # host's heartbeat has gone stale.
+        conversation = env.conversations.create_conversation(
+            host_id=host.host_id, runner_id="runner-live", workspace="/workspace"
+        ).id
+        env.conversations.touch_runner_liveness(["runner-live"], int(time.time()))
+    else:
+        conversation = _session(env, host.host_id)
     if case == "unfinished_run":
         _run(store, task, conversation, scheduled_at=1000, status="running")
     else:
@@ -313,6 +323,7 @@ async def _arrange(env, store, task, case: str):
         ("idle_side_chat", True),
         ("online_host", False),
         ("connected_runner_heartbeat", False),
+        ("connected_runner_stamp", False),
         ("recent_offline", False),
         ("parent_pending_elicitation", False),
         ("parent_pending_input", False),
