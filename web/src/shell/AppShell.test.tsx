@@ -55,6 +55,7 @@ import {
   useSpaceRailRequest,
 } from "@/lib/spaceRailTabs";
 import { MOBILE_BREAKPOINT_PX } from "@/hooks/useIsMobileViewport";
+import { FactorySessionIdentity } from "@/projectHome/FactorySessionIdentity";
 import { spaceFixture } from "@/spaces/ui/testUtils";
 import { IN_APP_SPACE_OPEN } from "@/spaces/ui/spaceNavigation";
 import { resetSpaceTabOrders } from "@/spaces/ui/SpaceRailTabs";
@@ -405,7 +406,7 @@ vi.mock("./TerminalsPanel", () => ({
 
 import { PROJECT_LABEL_KEY, useConversations, useProjects } from "@/hooks/useConversations";
 import { factoryKeys } from "@/lib/factoryApi";
-import { projectByIdKey } from "@/lib/projectsApi";
+import { getProject, projectByIdKey } from "@/lib/projectsApi";
 import {
   useCreateTerminal,
   useTerminals,
@@ -747,6 +748,7 @@ function renderShell(
     sessionNavTo?: string;
     dirtyFileViewer?: boolean;
     sandboxAutoWake?: boolean | null;
+    sessionContent?: ReactNode;
     seedQueryClient?: (client: QueryClient) => void;
   } = {},
 ) {
@@ -774,6 +776,7 @@ function renderShell(
             <TerminalFirstViewProbe />
             <ForkDialogProbe />
             <NavProbe />
+            {options.sessionContent}
             {options.sessionNavTo && <SessionNavButton to={options.sessionNavTo} />}
             {options.dirtyFileViewer && <DirtyFileViewerProbe />}
             {options.sandboxAutoWake !== undefined && (
@@ -1113,19 +1116,29 @@ describe("AppShell header", () => {
     expect(screen.queryByText(project.name)).not.toBeInTheDocument();
   });
 
-  it.each([1, 3, 4])(
-    "renders authorized Factory data and cache updates for an off-window Lead (access=%s)",
-    async (permissionLevel) => {
+  it.each([
+    { permissionLevel: 1, role: "Lead" },
+    { permissionLevel: 3, role: "Lead" },
+    { permissionLevel: 4, role: "Lead" },
+    { permissionLevel: 4, role: "Designer" },
+    { permissionLevel: 1, role: "Designer" },
+    { permissionLevel: 1, role: "Designer", projectCached: false },
+    { permissionLevel: 1, role: "Designer", projectCached: false, factoryCached: false },
+  ])(
+    "renders authorized Factory data and cache updates for an off-window $role (access=$permissionLevel)",
+    async ({ permissionLevel, role, projectCached = true, factoryCached = true }) => {
       const projectId = "0123456789abcdef0123456789abcdef";
       let projectName = "Example Factory";
       const projectReads: string[] = [];
-      if (permissionLevel === 3) {
+      const factoryReads: string[] = [];
+      {
         const originalFetch = globalThis.fetch;
         vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
           const path = new URL(
             input instanceof Request ? input.url : String(input),
             location.origin,
           ).pathname;
+          if (path.startsWith(`/v1/projects/${projectId}/factory`)) factoryReads.push(path);
           if (path !== `/v1/projects/${projectId}`) return originalFetch(input, init);
           projectReads.push(path);
           return Promise.resolve(Response.json({ id: projectId, name: projectName, config: {} }));
@@ -1153,13 +1166,16 @@ describe("AppShell header", () => {
       mockConversations([]);
       useSessionMock.mockReturnValue({
         session: {
-          id: "lead-session",
-          title: "Lead",
+          id: "role-session",
+          title: role,
+          agentName: "codex-native-ui",
+          harness: "codex-native",
           projectId,
           permissionLevel,
           labels: {
             [PROJECT_LABEL_KEY]: "Old Factory",
-            "omnigent.project_identity_id": "00000000000000000000000000000001",
+            "omnigent.project_identity_id":
+              role === "Lead" ? "00000000000000000000000000000001" : "designer",
           },
           parentSessionId: null,
           items: [],
@@ -1168,14 +1184,22 @@ describe("AppShell header", () => {
         isLoading: false,
         error: null,
       });
-      const shell = renderShell("/c/lead-session", serverInfo({ factory_available: true }), {
+      const shell = renderShell("/c/role-session", serverInfo({ factory_available: true }), {
         rerenderable: true,
+        sessionContent: role === "Lead" && <FactorySessionIdentity sessionId="role-session" />,
         seedQueryClient: (client) => {
+          if (!factoryCached) return;
           client.setQueryData(factoryKeys.settings(projectId), { enabled: true });
           client.setQueryData(factoryKeys.identities(projectId), {
-            data: [{ id: "orchestrator", name: "Lead" }],
+            data: [
+              {
+                id: role === "Lead" ? "orchestrator" : "designer",
+                name: role,
+                is_lead: role === "Lead",
+              },
+            ],
           });
-          if (permissionLevel === 1)
+          if (permissionLevel === 1 && projectCached)
             client.setQueryData(projectByIdKey(projectId), {
               id: projectId,
               name: projectName,
@@ -1184,16 +1208,38 @@ describe("AppShell header", () => {
         },
       });
       const breadcrumb = screen.getByRole("navigation", { name: "Conversation" });
+      if (!projectCached) {
+        await act(async () => {});
+        expect(within(breadcrumb).queryByRole("link", { name: /^Project:/ })).toBeNull();
+        expect(breadcrumb).toHaveTextContent(role);
+        expect(projectReads).toHaveLength(0);
+        expect(factoryReads).toHaveLength(0);
+        return;
+      }
       await waitFor(() =>
         expect(within(breadcrumb).getByText("Example Factory")).toBeInTheDocument(),
       );
-      if (permissionLevel === 3) expect(projectReads).toHaveLength(1);
+      expect(projectReads).toHaveLength(permissionLevel === 3 ? 1 : 0);
+      if (role === "Lead") {
+        const header = breadcrumb.closest("header")!;
+        const headerPortrait = within(header).getByRole("img", { name: "Lead agent" });
+        expect(headerPortrait.parentElement).toHaveClass("max-md:hidden");
+        const portraits = screen.getAllByRole("img", { name: "Lead agent" });
+        expect(portraits).toHaveLength(2);
+        const transcriptPortrait = portraits.find((portrait) => !header.contains(portrait))!;
+        expect(transcriptPortrait.parentElement).toHaveClass("md:hidden");
+        expect(transcriptPortrait.parentElement).not.toHaveClass("hidden");
+        expect(transcriptPortrait.parentElement).not.toHaveClass("max-md:hidden");
+        for (const portrait of portraits)
+          expect(portrait.querySelector('[data-harness-icon="codex"]')).not.toBeNull();
+      } else expect(screen.queryByRole("img", { name: "Designer agent" })).toBeNull();
       if (permissionLevel === 4)
         expect(within(breadcrumb).getByTestId("project-icon")).toHaveTextContent("🚀");
-      else expect(screen.getByLabelText(`Project: ${projectName}`)).toHaveClass("opacity-100");
-      expect(breadcrumb).toHaveTextContent("Example Factory/Lead");
+      expect(breadcrumb).toHaveTextContent(`Example Factory/${role}`);
       expect(screen.queryByTestId("header-project-tag")).not.toBeInTheDocument();
-      expect(within(breadcrumb).getByText("Example Factory").closest("button, a")).toBeNull();
+      expect(
+        within(breadcrumb).getByRole("link", { name: `Project: ${projectName}` }),
+      ).toHaveAttribute("href", `/projects/Example%20Factory?projectId=${projectId}`);
 
       projectName = "Renamed Factory";
       if (permissionLevel !== 4)
@@ -1205,7 +1251,9 @@ describe("AppShell header", () => {
           }),
         );
       fireEvent.click(screen.getByTestId("rerender-shell"));
-      expect(within(breadcrumb).getByText(projectName)).toBeInTheDocument();
+      expect(
+        within(breadcrumb).getByRole("link", { name: `Project: ${projectName}` }),
+      ).toHaveAttribute("href", `/projects/Renamed%20Factory?projectId=${projectId}`);
       expect(within(breadcrumb).queryByText("Old Factory")).not.toBeInTheDocument();
       if (permissionLevel !== 4) {
         const originalFetch = globalThis.fetch;
@@ -1218,7 +1266,13 @@ describe("AppShell header", () => {
           vi.stubGlobal("fetch", originalFetch);
         });
         await act(() =>
-          shell.queryClient.invalidateQueries({ queryKey: projectByIdKey(projectId) }),
+          shell.queryClient
+            .fetchQuery({
+              queryKey: projectByIdKey(projectId),
+              queryFn: () => getProject(projectId),
+              staleTime: 0,
+            })
+            .catch(() => undefined),
         );
         await waitFor(() =>
           expect(within(breadcrumb).queryByText(projectName)).not.toBeInTheDocument(),
@@ -1244,6 +1298,7 @@ describe("AppShell header", () => {
     ["ordinary-session", "ordinary", 200],
     ["unfiled-row-stale-snapshot", "unfiled", 200],
     ["moved-row-stale-snapshot", "moved", 200],
+    ["different-session-snapshot", "mismatched", 200],
   ])("does not reveal a Factory for %s", async (scenario, deniedResource, status) => {
     const projectId = `project-${scenario}`;
     mockConversations(
@@ -1267,7 +1322,7 @@ describe("AppShell header", () => {
     );
     useSessionMock.mockReturnValue({
       session: {
-        id: "shared-session",
+        id: deniedResource === "mismatched" ? "previous-session" : "shared-session",
         title: "Lead",
         projectId,
         permissionLevel: 1,
@@ -1299,7 +1354,10 @@ describe("AppShell header", () => {
       if (resource === "factory") return Promise.resolve(Response.json({ enabled: true }));
       if (resource === "identities")
         return Promise.resolve(
-          Response.json({ data: [{ id: "orchestrator", name: "Lead" }], next_cursor: null }),
+          Response.json({
+            data: [{ id: "orchestrator", name: "Lead", is_lead: true }],
+            next_cursor: null,
+          }),
         );
       return Promise.resolve(Response.json({ id: projectId, name: "Private Factory", config: {} }));
     });
@@ -1310,7 +1368,7 @@ describe("AppShell header", () => {
       "/c/shared-session",
       serverInfo({ factory_available: deniedResource !== "off" }),
     );
-    if (!["off", "ordinary", "unfiled", "moved"].includes(deniedResource)) {
+    if (!["off", "ordinary", "unfiled", "moved", "mismatched"].includes(deniedResource)) {
       const resourceKeys = {
         factory: factoryKeys.settings(projectId),
         identities: factoryKeys.identities(projectId),
@@ -1322,6 +1380,7 @@ describe("AppShell header", () => {
     expect(screen.getByRole("navigation", { name: "Conversation" })).toHaveTextContent("Lead");
     expect(screen.queryByText("Private Factory")).not.toBeInTheDocument();
     expect(screen.queryByLabelText(/^Project:/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("img", { name: "Lead agent" })).not.toBeInTheDocument();
   });
 
   it.each([
