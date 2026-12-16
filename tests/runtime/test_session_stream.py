@@ -107,8 +107,7 @@ async def test_single_subscriber_receives_events_in_order() -> None:
 
     Production breakage that causes this test to fail: ``publish``
     fails to deliver to a registered subscriber, OR delivery
-    reorders the events (impossible with ``call_soon_threadsafe`` +
-    a single queue, but pinning the invariant guards future refactors).
+    reorders the events in the subscriber's mailbox.
     """
     task = asyncio.create_task(_collect("conv_a", expected=3))
     # Yield once so the subscriber registers its slot before publish.
@@ -354,10 +353,10 @@ async def test_subscribers_are_isolated_across_workspaces() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("producer_thread", [False, True], ids=["same-loop", "thread"])
+@pytest.mark.parametrize("producer", ["same-loop", "thread", "other-loop"])
 async def test_slow_subscriber_overflow_is_bounded_and_disconnects(
     monkeypatch: pytest.MonkeyPatch,
-    producer_thread: bool,
+    producer: str,
 ) -> None:
     """
     A subscriber that falls behind is disconnected instead of growing forever.
@@ -390,19 +389,31 @@ async def test_slow_subscriber_overflow_is_bounded_and_disconnects(
         for index in range(1000):
             session_stream.publish(conv_id, {"type": "test.event", "i": index})
 
-    if producer_thread:
-        thread = threading.Thread(target=publish_burst)
+    async def publish_on_other_loop() -> None:
+        publish_burst()
+
+    if producer == "same-loop":
+        publish_burst()
+    else:
+        thread = threading.Thread(
+            target=publish_burst
+            if producer == "thread"
+            else lambda: asyncio.run(publish_on_other_loop())
+        )
         thread.start()
         # Keep the consumer loop parked until every producer event has arrived.
         thread.join(timeout=2.0)
         assert not thread.is_alive()
-    else:
-        publish_burst()
 
     (subscriber,) = session_stream._subscribers[conv_id]
     assert len(subscriber.pending) == 1, "overflow must replace the entire stale backlog"
     assert subscriber.overflowed
-    assert wakeups == 1, "pending loop callbacks must be bounded along with the mailbox"
+    if producer == "same-loop":
+        assert wakeups == 0
+        assert subscriber.ready.is_set()
+    else:
+        assert wakeups == 1, "pending loop callbacks must be bounded along with the mailbox"
+        assert not subscriber.ready.is_set()
 
     with pytest.raises(session_stream.SubscriberOverflowError, match=conv_id):
         await asyncio.wait_for(gen.__anext__(), timeout=1.0)

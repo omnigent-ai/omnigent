@@ -87,7 +87,16 @@ class _Subscriber:
         else:
             self.pending.append(item)
         if not self.notified:
-            self.loop.call_soon_threadsafe(self.ready.set)
+            try:
+                running_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                running_loop = None
+            if running_loop is self.loop:
+                # The relay is already on the consumer's loop. Event.set schedules
+                # its waiter without another callback to wake the loop itself.
+                self.ready.set()
+            else:
+                self.loop.call_soon_threadsafe(self.ready.set)
             self.notified = True
 
     async def receive(self) -> dict[str, Any] | object:
