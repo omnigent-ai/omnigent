@@ -7,6 +7,7 @@ Comments can be sent to the agent as a formatted message via the
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 from dataclasses import asdict
 from typing import Any
 
@@ -14,12 +15,14 @@ from fastapi import APIRouter, Query, Request
 from pydantic import BaseModel, field_validator, model_validator
 
 from omnigent.db.enum_codecs import COMMENT_STATUS
-from omnigent.entities import Comment
+from omnigent.db.utils import shared_read_scope
+from omnigent.entities import Comment, Conversation
 from omnigent.entities.comment import PullRequestCommentAnchor
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ, AuthProvider
 from omnigent.server.routes._auth_helpers import (
+    _require_access_sync,
     attribution_user,
     get_user_id,
     require_access,
@@ -175,6 +178,13 @@ def create_comments_router(
         raise ValueError("conversation_store is required when permission_store is provided")
     router = APIRouter()
 
+    # A split-store conversation read takes the conversation pool before the
+    # metadata pool. Don't pin the permissions connection in the opposite order.
+    conversation_db = getattr(conversation_store, "conversation_storage_location", None)
+    split_db = conversation_db and conversation_db != getattr(
+        conversation_store, "storage_location", None
+    )
+
     async def _require_session_access(user_id: str | None, session_id: str, level: int) -> None:
         """Require access and a real session before comment store mutations.
 
@@ -296,17 +306,47 @@ def create_comments_router(
         :raises OmnigentError: 401/403/404 if the user lacks read permission.
         """
         user_id = get_user_id(request, auth_provider)
-        await _require_session_access(user_id, session_id, LEVEL_READ)
-        if include_pr_comments:
-            comments, next_cursor = await asyncio.to_thread(
-                store.list_page, session_id, limit=limit, after_id=after
-            )
-            return CommentPage(
-                comments=[c for c in comments if path is None or c.path == path],
-                next_cursor=next_cursor,
-            )
-        comments = await asyncio.to_thread(store.list_for_conversation, session_id, path=path)
-        return [asdict(c) for c in comments if c.anchor_metadata is None]
+
+        def _read_comments() -> list[dict[str, Any]] | CommentPage:
+            # The Inbox requests a page per session. Reuse the row from the
+            # live grant check, never a cached permission.
+            with nullcontext() if split_db else shared_read_scope():
+                ancestry: dict[str, Conversation | None] = {}
+                if permission_store is not None:
+                    assert conversation_store is not None
+                    _require_access_sync(
+                        user_id,
+                        session_id,
+                        LEVEL_READ,
+                        permission_store,
+                        conversation_store,
+                        ancestry=ancestry,
+                    )
+                if conversation_store is not None:
+                    # Admins and servers without permissions skip the row lookup.
+                    conversation = (
+                        ancestry[session_id]
+                        if session_id in ancestry
+                        else conversation_store.get_conversation(session_id)
+                    )
+                    if conversation is None:
+                        raise session_not_found()
+                if include_pr_comments:
+                    comments, next_cursor = store.list_page(
+                        session_id, limit=limit, after_id=after
+                    )
+                else:
+                    comments = store.list_for_conversation(session_id, path=path)
+                    next_cursor = None
+
+            if include_pr_comments:
+                return CommentPage(
+                    comments=[c for c in comments if path is None or c.path == path],
+                    next_cursor=next_cursor,
+                )
+            return [asdict(c) for c in comments if c.anchor_metadata is None]
+
+        return await asyncio.to_thread(_read_comments)
 
     @router.patch("/sessions/{session_id}/comments/{comment_id}")
     async def update_comment(

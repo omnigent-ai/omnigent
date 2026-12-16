@@ -11,20 +11,26 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Iterator
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
+from fastapi import FastAPI
 from sqlalchemy import Engine, event
+from sqlalchemy.pool import QueuePool
 
 from omnigent._wrapper_labels import CODEX_NATIVE_WRAPPER_VALUE, WRAPPER_LABEL_KEY
 from omnigent.db.utils import get_or_create_engine
-from omnigent.server.auth import LEVEL_READ
+from omnigent.server.auth import LEVEL_READ, UnifiedAuthProvider
+from omnigent.server.routes.comments import create_comments_router
 from omnigent.server.session_pull_requests import PullRequestRefresher
+from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.session_journal_store import SessionJournalStore
 from tests._helpers.session import post_session_bundle
+from tests._helpers.statements import recorded_statements
 from tests.server.helpers import build_agent_bundle
 
 OWNER = {"X-Forwarded-Email": "owner@example.test"}
@@ -164,6 +170,80 @@ async def test_session_items_read_costs_one_checkout(
     assert response.status_code == 200, response.text
     assert response.json()["object"] == "list"
     _assert_one_checkout(meter, f"GET {request}")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "query", ["", "?include_pr_comments=true&limit=100"], ids=["files", "inbox"]
+)
+async def test_session_comments_read_costs_one_checkout(
+    auth_client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch, query: str
+) -> None:
+    """Listing comments reuses the authorized row, but never a previous request's grant."""
+    session_id = await _create_session(auth_client)
+    comment = SqlAlchemyCommentStore(db_uri).add(session_id, "main.py", "Review this", 0, 1)
+    reader = "reader@example.test"
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user(reader)
+    permissions.grant(reader, session_id, LEVEL_READ)
+    request = f"/v1/sessions/{session_id}/comments{query}"
+    headers = {"X-Forwarded-Email": reader}
+
+    with (
+        meter_engine(get_or_create_engine(db_uri), monkeypatch) as meter,
+        thread_hops(monkeypatch) as hops,
+        recorded_statements(db_uri, own_work_only=True) as statements,
+    ):
+        response = await auth_client.get(request, headers=headers)
+
+    assert response.status_code == 200, response.text
+    rows = response.json()["comments"] if query else response.json()
+    assert [row["id"] for row in rows] == [comment.id]
+    _assert_one_checkout(meter, f"GET {request}")
+    assert len(hops) == 1, hops
+    assert sum("FROM conversations" in sql for sql in statements) == 1, statements
+
+    # Revoke from another store, as another server replica would.
+    permissions.revoke(reader, session_id)
+    denied = await auth_client.get(request, headers=headers)
+    assert denied.status_code == 404, denied.text
+
+
+@pytest.mark.asyncio
+async def test_split_comment_read_does_not_reverse_pool_order(db_uri: str, tmp_path: Path) -> None:
+    """A normal conversation read acquires the conversation pool before the metadata pool."""
+    conversations = SqlAlchemyConversationStore(db_uri, f"sqlite:///{tmp_path / 'items.db'}")
+    session_id = conversations.create_conversation().id
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    reader = OWNER["X-Forwarded-Email"]
+    permissions.ensure_user(reader)
+    permissions.grant(reader, session_id, LEVEL_READ)
+    comments = SqlAlchemyCommentStore(db_uri)
+    comment = comments.add(session_id, "main.py", "Review this", 0, 1)
+    app = FastAPI()
+    app.include_router(
+        create_comments_router(
+            comments, UnifiedAuthProvider(source="header"), permissions, conversations
+        )
+    )
+    metadata_pool = conversations._engine.pool
+    assert isinstance(metadata_pool, QueuePool)
+    held: list[int] = []
+
+    def record_checkout(_dbapi: object, _record: object, _proxy: object) -> None:
+        held.append(metadata_pool.checkedout())
+
+    event.listen(conversations._conv_engine, "checkout", record_checkout)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            response = await client.get(f"/sessions/{session_id}/comments", headers=OWNER)
+    finally:
+        event.remove(conversations._conv_engine, "checkout", record_checkout)
+    assert response.status_code == 200, response.text
+    assert [row["id"] for row in response.json()] == [comment.id]
+    assert held == [0]
 
 
 @pytest.mark.asyncio
