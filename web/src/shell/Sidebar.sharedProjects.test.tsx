@@ -326,8 +326,7 @@ it("remembers the open shared project's quick action after reloading", async () 
   expect.soft(screen.queryByRole("button", { name: own.name })).toBeVisible();
   fireEvent.pointerDown(screen.getByTestId("session-filter"), { button: 0, ctrlKey: false });
   fireEvent.keyDown(screen.getByTestId("session-display-menu"), { key: "ArrowRight" });
-  expect(screen.getByTestId("session-owner-mine")).toHaveAttribute("aria-checked", "true");
-  expect(screen.getByTestId("session-owner-shared")).toHaveAttribute("aria-checked", "true");
+  expect(screen.getByTestId("session-owner-all")).toHaveAttribute("aria-checked", "true");
   remount();
   await screen.findByTitle(`Shared project: ${other.name}`);
   expect.soft(screen.queryByRole("button", { name: own.name })).toBeVisible();

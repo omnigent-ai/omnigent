@@ -1163,6 +1163,9 @@ export function ChatPage() {
   // but gate submission until the temp id is promoted below.
   const sendDisabledReason = isTempConvId(effectiveConvId) ? "Starting the session…" : null;
   const readOnlyReason = readOnlyReasonForSessionLabels(activeSession, activeConv);
+  // A sub-agent has no sidebar row, so until its snapshot loads nothing says it takes input.
+  const approvalsReadOnly =
+    readOnlyReason !== null || (activeSession == null && activeConv == null);
   // Explicit host-requiring view actions (Files, Changes, Pull Requests) and typing
   // a prompt wake an asleep sandbox through Reconnect host; merely opening a session does not.
   // The snapshot's launch stage counts too: the chat store may not have loaded it yet.
@@ -1319,6 +1322,7 @@ export function ChatPage() {
       permissionLevel={permissionLevel}
       permissionPending={permissionPending}
       readOnlyReason={readOnlyReason}
+      approvalsReadOnly={approvalsReadOnly}
       sendDisabledReason={sendDisabledReason}
       effortLevels={effortLevels}
       showEffort={showEffort}
@@ -1489,6 +1493,8 @@ interface MainAgentSurfaceProps {
   permissionPending?: boolean;
   /** Forces composer read-only with the given placeholder when non-null. See ``ComposerProps.readOnlyReason``. */
   readOnlyReason: string | null;
+  /** Hides approval verdicts: the session is structurally read-only or its labels aren't known yet. */
+  approvalsReadOnly: boolean;
   /** Keeps drafting enabled while temporarily blocking submission. */
   sendDisabledReason: string | null;
   effortLevels: readonly string[];
@@ -1664,6 +1670,7 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
   permissionLevel,
   permissionPending,
   readOnlyReason,
+  approvalsReadOnly,
   sendDisabledReason,
   effortLevels,
   showEffort,
@@ -2006,6 +2013,7 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
                 agentsError={agentsError}
                 sandboxLaunching={sandboxLaunching}
                 spacerMeasureRef={spacerMeasureRef}
+                readOnly={approvalsReadOnly}
               />
             </ApprovalAnswerableContext.Provider>
           </EditSentMessageContext.Provider>
