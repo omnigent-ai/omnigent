@@ -95,11 +95,12 @@ describe("fileCommands", () => {
     expect(byId["copy-relative-path"].availability).toEqual(HIDDEN);
   });
 
-  it("drops the workspace-relative actions for a file outside the workspace", () => {
-    expect(availableIds(facts({ relativePath: null }))).toEqual([
+  it("offers an absolute file link outside the workspace without a relative path to copy", () => {
+    expect(availableIds(facts({ relativePath: null, absolutePath: "/tmp/notes.md" }))).toEqual([
       "open",
       "open-in-new-tab",
       "copy-path",
+      "copy-link",
       "reveal",
       "open-in-vscode",
       "open-in-cursor",

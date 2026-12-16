@@ -1267,6 +1267,45 @@ describe("file path menus across chat output", () => {
     ] as unknown as DOMRectList);
   });
 
+  it.each(["markdown", "inline"])(
+    "opens and links an unverified outside-workspace %s path from its menu",
+    async (surface) => {
+      const path = "/home/u/reviews/change-1/staging.toml";
+      const citation = `${path}:12:4`;
+      fetchMock.mockResolvedValue(jsonResponse({ error: {} }, 500));
+      editorHost.ssh = "dev-host.ssh";
+      renderMarkdown(surface === "markdown" ? `[staging](${citation})` : `\`${citation}\``, [], {
+        ...FILE_VIEWER_WITH_SESSION,
+        sessionHostId: "remote-host",
+      });
+      await waitFor(() => expect(fetchMock).toHaveBeenCalled());
+      const reference = screen.getByText(surface === "markdown" ? "staging" : citation);
+      fireEvent.click(reference);
+      expect(openFile).not.toHaveBeenCalled();
+      fireEvent.contextMenu(reference);
+      await screen.findByRole("menuitem", { name: "Copy path" });
+      expect(screen.getAllByRole("menuitem").map((item) => item.textContent)).toEqual([
+        "Open file",
+        "Copy path",
+        "Copy link to file",
+        "Open in VS Code",
+        "Open in Cursor",
+      ]);
+      fireEvent.click(screen.getByRole("menuitem", { name: "Open file" }));
+      expect(openFile).toHaveBeenCalledWith(path, { line: 12, column: 4 });
+      fireEvent.contextMenu(reference);
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Copy link to file" }));
+      await waitFor(() =>
+        expect(copyTextMock).toHaveBeenCalledWith(
+          `${window.location.origin}/c/conv_1?file=${encodeURIComponent(path)}`,
+        ),
+      );
+      fireEvent.contextMenu(reference);
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Copy path" }));
+      await waitFor(() => expect(copyTextMock).toHaveBeenCalledWith(path));
+    },
+  );
+
   it.each(["src/first.ts", "src/second.ts"])(
     "targets only %s in multiline rendered tool output",
     async (path) => {

@@ -133,6 +133,14 @@ describe("FileActionHost", () => {
     expect(link.searchParams.get("file")).toBe("docs/a b.md");
   });
 
+  it("links an outside-workspace file by its absolute path", () => {
+    const path = "/tmp/reviews/staging.toml";
+    act(() => requestFileAction(target(path), "copy-link"));
+    const link = new URL(copyText.mock.calls[0]![0]);
+    expect(link.pathname).toBe("/c/conv_1");
+    expect(link.searchParams.get("file")).toBe(path);
+  });
+
   it("runs each session's action once, with that session's path and link", () => {
     const first = target("src/a.ts", {
       root: "/repo-a",

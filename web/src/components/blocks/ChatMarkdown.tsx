@@ -130,6 +130,8 @@ interface WorkspaceFileOpener {
    * FileViewer, unresolvable path, or no such file).
    */
   open: (() => void) | null;
+  /** Explicit menu activation can attempt a resolved absolute path outside the workspace. */
+  openFromMenu: (() => void) | null;
   /**
    * True when the path is *definitively* not openable — resolution rejected
    * it outright (traversal segments, the root itself, …), or a parent
@@ -201,10 +203,27 @@ function useWorkspaceFileOpener(text: string, explicitLink = false): WorkspaceFi
       looksLikeWorkspaceFilePath(cited) ||
       isVideoFile(cited));
 
+  const openResolvedFile =
+    openFile && linkPath
+      ? () => {
+          if (sandboxResumable && serveable !== true && conversationId) {
+            requestSandboxWake(conversationId);
+          }
+          if (citedLine === null) openFile(linkPath);
+          else
+            openFile(linkPath, {
+              line: citedLine,
+              ...(citation.column ? { column: citation.column } : {}),
+              ...(citation.endLine ? { endLine: citation.endLine } : {}),
+            });
+        }
+      : null;
+
   // Only explicit links open folders; the Files tree navigates by host-absolute path.
   if (openFolder && explicitLink && isDirectory && linkPath && copyPath.startsWith("/")) {
     return {
       open: () => openFolder(copyPath),
+      openFromMenu: null,
       unopenable: false,
       resolvedPath: linkPath,
       copyPath,
@@ -220,6 +239,7 @@ function useWorkspaceFileOpener(text: string, explicitLink = false): WorkspaceFi
     const rootPending = root === null && (cited.startsWith("/") || cited.startsWith("~"));
     return {
       open: null,
+      openFromMenu: linkPath?.startsWith("/") ? openResolvedFile : null,
       // Without a FileViewer nothing could ever open, so "unopenable" would
       // be noise; with one, a hard-rejected resolution is final immediately
       // and a resolved path is final once its existence check settles with a
@@ -233,20 +253,8 @@ function useWorkspaceFileOpener(text: string, explicitLink = false): WorkspaceFi
     };
   }
   return {
-    open: () => {
-      if (sandboxResumable && serveable !== true && conversationId) {
-        requestSandboxWake(conversationId);
-      }
-      if (citedLine === null) {
-        openFile(linkPath);
-      } else {
-        openFile(linkPath, {
-          line: citedLine,
-          ...(citation.column ? { column: citation.column } : {}),
-          ...(citation.endLine ? { endLine: citation.endLine } : {}),
-        });
-      }
-    },
+    open: openResolvedFile,
+    openFromMenu: openResolvedFile,
     unopenable: false,
     resolvedPath: linkPath,
     copyPath,
@@ -288,7 +296,13 @@ function WorkspacePathInlineCode({
   // A backtick span is prose by default (`git status`, `useState`), so a
   // non-openable one just stays styled inline code — only an explicit
   // markdown link (WorkspaceFileLink) earns dead-path feedback.
-  const { open: openWorkspaceFile, copyPath, targetPath, isFolder } = useWorkspaceFileOpener(text);
+  const {
+    open: openWorkspaceFile,
+    openFromMenu,
+    copyPath,
+    targetPath,
+    isFolder,
+  } = useWorkspaceFileOpener(text);
 
   const shortLabel = openWorkspaceFile ? shortFileCitationLabel(text) : null;
   const code = openWorkspaceFile ? (
@@ -341,7 +355,7 @@ function WorkspacePathInlineCode({
       copyPath={copyPath}
       targetPath={targetPath}
       directory={isFolder}
-      onOpen={openWorkspaceFile}
+      onOpen={openFromMenu}
     >
       {code}
     </FilePathContextMenu>
@@ -493,6 +507,7 @@ export function WorkspaceFileLink({
   const path = typeof marked === "string" ? marked : "";
   const {
     open: openWorkspaceFile,
+    openFromMenu,
     unopenable,
     resolvedPath,
     copyPath,
@@ -617,7 +632,7 @@ export function WorkspaceFileLink({
           copyPath={copyPath}
           targetPath={targetPath}
           directory={isFolder}
-          onOpen={null}
+          onOpen={openFromMenu}
         >
           <span
             role="button"
@@ -647,7 +662,7 @@ export function WorkspaceFileLink({
         copyPath={copyPath}
         targetPath={targetPath}
         directory={isFolder}
-        onOpen={null}
+        onOpen={openFromMenu}
       >
         <span className={className} title={title ?? path}>
           {children}
@@ -671,7 +686,7 @@ export function WorkspaceFileLink({
       copyPath={copyPath}
       targetPath={targetPath}
       directory={isFolder}
-      onOpen={openWorkspaceFile}
+      onOpen={openFromMenu}
     >
       <a
         {...props}

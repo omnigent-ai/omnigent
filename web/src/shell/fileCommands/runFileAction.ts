@@ -15,19 +15,19 @@ import {
 } from "./useFileCommandFacts";
 
 /**
- * A link that opens `relativePath` in session `conversationId`'s viewer,
+ * A link that opens `path` in session `conversationId`'s viewer,
  * keeping `linkState`'s other query parameters.
  */
 export function fileLink(
   conversationId: string,
-  relativePath: string,
+  path: string,
   rebasePath: (path: string) => string,
   linkState = "",
   origin = window.location.origin,
 ): string {
   const url = new URL(rebasePath(`/c/${conversationId}`), origin);
   url.search = linkState;
-  url.searchParams.set("file", relativePath);
+  url.searchParams.set("file", path);
   return url.toString();
 }
 
@@ -58,15 +58,17 @@ export function runFileAction(
       }
       return;
     }
-    case "copy-link":
-      if (relativePath !== null && conversationId !== null) {
+    case "copy-link": {
+      const path = relativePath ?? absolutePath;
+      if (path !== null && conversationId !== null) {
         copyWithToast(
-          fileLink(conversationId, relativePath, rebasePath, linkState),
+          fileLink(conversationId, path, rebasePath, linkState),
           "Link copied",
           "Couldn't copy the link",
         );
       }
       return;
+    }
     case "share":
       if (conversationId !== null && isShareableWorkspacePath(relativePath)) {
         openFileShare({ conversationId, relativePath });
