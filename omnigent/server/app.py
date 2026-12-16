@@ -3257,6 +3257,7 @@ def create_app(
                     dispatch_enabled=dispatch_hooks.dispatch_enabled,
                     poll_interval=dispatch_hooks.poll_interval,
                     fire_stagger=dispatch_hooks.fire_stagger,
+                    trigger_poll_policy=dispatch_hooks.trigger_poll_policy,
                     # Skipping assumes the built-in executor's continued-session delivery.
                     busy_until=(
                         build_busy_until(fire_deps) if dispatch_hooks.on_fire is None else None

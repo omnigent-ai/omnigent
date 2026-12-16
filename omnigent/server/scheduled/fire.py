@@ -724,9 +724,6 @@ def build_on_fire(
 # A trigger's session must be quiet this long after its last change before it is polled,
 # since an agent can pause between steps.
 BUSY_QUIET_SECONDS = 2 * 60
-# A session still shown as running is checked again this often, since its work could end
-# at any time.
-BUSY_RECHECK_SECONDS = 2 * 60
 # While its session looks busy, a trigger automation still gets a prompt this often, so a
 # stale "running" status cannot stall it.
 BUSY_SKIP_MAX_SECONDS = 10 * 60
@@ -770,19 +767,19 @@ def build_session_busy(deps: FireDeps) -> Callable[[ScheduledTask], Awaitable[bo
     return session_busy
 
 
-def build_busy_until(deps: FireDeps) -> Callable[[ScheduledTask, int], Awaitable[int | None]]:
+def build_busy_until(deps: FireDeps) -> Callable[[ScheduledTask, int, int], Awaitable[int | None]]:
     """Build the persistent scheduler's check for when to poll a trigger automation.
 
     The check returns ``None`` to poll now, or the time to check again. A continue task
     with a recorded session waits while the session is busy: until
-    :data:`BUSY_QUIET_SECONDS` after its last change if it is idle, or
-    :data:`BUSY_RECHECK_SECONDS` from now while it shows as running (a turn in progress,
-    or waiting on an approval or question), has an approval or question pending, or the
-    previous poll is still being delivered. It never waits past
+    :data:`BUSY_QUIET_SECONDS` after its last change if it is idle, or *recheck_s* from
+    now, the trigger's poll delay as the scheduler passes it, while it shows as running
+    (a turn in progress, or waiting on an approval or question), has an approval or
+    question pending, or the previous poll is still being delivered. It never waits past
     :data:`BUSY_SKIP_MAX_SECONDS` after the latest poll went out.
     """
 
-    async def busy_until(task: ScheduledTask, now: int) -> int | None:
+    async def busy_until(task: ScheduledTask, now: int, recheck_s: int) -> int | None:
         if manager_poll_held(deps.app_state, task):
             # Factory is off: move the poll on without recording a skipped run.
             return now + TRIGGER_POLL_SECONDS
@@ -794,7 +791,7 @@ def build_busy_until(deps: FireDeps) -> Callable[[ScheduledTask, int], Awaitable
         # The previous poll may still be on its way in, e.g. while a sandbox starts.
         delivering = latest is not None and latest.status in ("scheduled", "starting")
         if _session_is_busy(task.session_id or "", session) or delivering:
-            until = now + BUSY_RECHECK_SECONDS
+            until = now + recheck_s
         else:
             until = session.updated_at + BUSY_QUIET_SECONDS
         if until <= now:

@@ -101,6 +101,7 @@ class Feature(StrEnum):
     SERVING_CAPACITY = "serving_capacity"
     SAVED_MESSAGE_DELIVERY = "saved_message_delivery"
     TRANSIENT_ERROR_RETRIES = "transient_error_retries"
+    INBOX_SUBAGENT_READ_ONLY = "inbox_subagent_read_only"
 
 
 class FeatureIntent(StrEnum):
@@ -729,6 +730,15 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="server",
         review_by_release="0.34.0",
         frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.INBOX_SUBAGENT_READ_ONLY,
+        description=(
+            "Read each mirrored sub-agent's session in the Inbox, so its approvals can't be "
+            "answered there while the sub-agent is read-only"
+        ),
+        owner="web",
+        review_by_release="0.33.0",
     ),
 )
 
