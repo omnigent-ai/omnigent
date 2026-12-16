@@ -12,18 +12,17 @@ the registry so tests exercise the same code path as real tool calls.
 """
 
 import asyncio
-import logging
 import os
 import shutil
 import subprocess
-import threading
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
+from omnigent.runtime import filesystem_registry
 from omnigent.runtime.filesystem_registry import (
     _CURSOR_PLUMBING_PATHS,
     AgentEditFilesystemRegistry,
@@ -1258,7 +1257,8 @@ def test_git_list_changed_files_raises_when_the_expansion_fails(
     monkeypatch.setattr("omnigent.runtime.filesystem_registry.subprocess.run", _fail_expansion)
     reg = GitFilesystemRegistry(watch_path=tmp_path, git_root=tmp_path)
 
-    with pytest.raises(GitStatusUnavailable, match="expansion broke"):
+    # The client message names the exit code; raw stderr stays in the warning log.
+    with pytest.raises(GitStatusUnavailable, match="git status exited 128"):
         reg.list_changed_files("any-conv", limit=100)
 
 
@@ -1479,230 +1479,8 @@ def test_git_list_changed_files_shows_workspace_side_of_cross_boundary_renames(
     assert records == {"arrived.py": ("created", 3, 0), "leaving.py": ("deleted", 0, 2)}, records
 
 
-def test_untracked_cache_enable_helper_sets_repo_config(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The background helper enables ``core.untrackedCache`` when the probe passes.
-
-    This is the large-repo ``git status`` speedup (upstream git ≥ 2.8). The
-    runner invokes it asynchronously after constructing the registry. The test
-    answers the probe itself, because git's real probe can fail on a busy machine.
-    """
-    from omnigent.runtime import filesystem_registry as fsr
-
-    env = _git_env()
-    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True, env=env)
-    real_run = subprocess.run
-
-    def _probe_passes_run(args, *a, **kw):
-        if "--test-untracked-cache" in args:
-            return subprocess.CompletedProcess(args=args, returncode=0, stdout=b"", stderr=b"")
-        return real_run(args, *a, **kw)
-
-    monkeypatch.setattr(fsr.subprocess, "run", _probe_passes_run)
-
-    registry = GitFilesystemRegistry(watch_path=tmp_path, git_root=tmp_path)
-    registry._enable_untracked_cache()
-
-    result = real_run(
-        ["git", "config", "--get", "core.untrackedCache"],
-        cwd=tmp_path,
-        capture_output=True,
-        text=True,
-        env=env,
-    )
-    assert result.stdout.strip() == "true", (
-        f"Expected core.untrackedCache=true after init, got {result.stdout.strip()!r}."
-    )
-
-
-def test_untracked_cache_follows_the_real_probe(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The helper runs git's real probe without the fsmonitor hook and follows its answer.
-
-    Git compares directory times in whole seconds, so on a busy machine its
-    probe can report no support on a filesystem that works. This test accepts
-    either answer and checks that the repository config matches it.
-    """
-    from omnigent.runtime import filesystem_registry as fsr
-
-    env = _git_env()
-    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True, env=env)
-    # The probe runs git in this process; a repository's fsmonitor hook (which
-    # an agent can configure) must not run with it.
-    marker = tmp_path / "hook_ran"
-    hook = tmp_path / "hook.sh"
-    hook.write_text(f"#!/bin/sh\ntouch {marker}\n")
-    hook.chmod(0o755)
-    subprocess.run(
-        ["git", "config", "core.fsmonitor", str(hook)], cwd=tmp_path, check=True, env=env
-    )
-
-    # Each probe run's exit code, or None if it timed out.
-    probe_answers: list[int | None] = []
-    real_run = subprocess.run
-
-    def _recording_run(args, *a, **kw):
-        if "--test-untracked-cache" not in args:
-            return real_run(args, *a, **kw)
-        try:
-            probe = real_run(args, *a, **kw)
-        except subprocess.TimeoutExpired:
-            probe_answers.append(None)
-            raise
-        probe_answers.append(probe.returncode)
-        return probe
-
-    monkeypatch.setattr(fsr.subprocess, "run", _recording_run)
-
-    registry = GitFilesystemRegistry(watch_path=tmp_path, git_root=tmp_path)
-    registry._enable_untracked_cache()
-
-    assert not marker.exists(), "the untracked-cache probe ran the repository's fsmonitor hook"
-    assert len(probe_answers) == 1, f"Expected one probe run, got {probe_answers}."
-    expected = "true" if probe_answers[0] == 0 else ""
-    result = real_run(
-        ["git", "config", "--get", "core.untrackedCache"],
-        cwd=tmp_path,
-        capture_output=True,
-        text=True,
-        env=env,
-    )
-    assert result.stdout.strip() == expected, (
-        f"Expected core.untrackedCache={expected!r} after the probe answered "
-        f"{probe_answers[0]}, got {result.stdout.strip()!r}."
-    )
-
-
-def test_untracked_cache_failure_does_not_break_init(tmp_path: Path, monkeypatch) -> None:
-    """A failure enabling the untracked cache must not break registry construction.
-
-    The setting is a pure speedup; old git / read-only .git / mtime-unreliable
-    filesystems should degrade silently rather than raising.
-    """
-    env = _git_env()
-    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True, env=env)
-
-    def _raise_oserror(*_args, **_kwargs):
-        raise OSError("git not found")
-
-    monkeypatch.setattr("omnigent.runtime.filesystem_registry.subprocess.run", _raise_oserror)
-
-    registry = GitFilesystemRegistry(watch_path=tmp_path, git_root=tmp_path)
-    registry._enable_untracked_cache()
-
-
-def test_untracked_cache_config_written_once_per_root(tmp_path: Path, monkeypatch) -> None:
-    """The ``git config`` write runs at most once per git-root per process.
-
-    The host fallback path builds a fresh registry per fs request, so without
-    the one-shot guard every request would re-spawn ``git config``. Building
-    several registries on the same root must issue the config write only once.
-    """
-    from omnigent.runtime import filesystem_registry as fsr
-
-    env = _git_env()
-    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True, env=env)
-
-    # Reset the process-global guard so this test is order-independent.
-    monkeypatch.setattr(fsr, "_untracked_cache_enabled", set())
-
-    config_calls: list[tuple] = []
-    real_run = subprocess.run
-
-    def _counting_run(args, *a, **kw):
-        # The probe passes here, so the test checks only the once-per-root guard.
-        if "--test-untracked-cache" in args:
-            return subprocess.CompletedProcess(args=args, returncode=0, stdout=b"", stderr=b"")
-        if args[:3] == ["git", "config", "core.untrackedCache"]:
-            config_calls.append(tuple(args))
-            return subprocess.CompletedProcess(args=args, returncode=0, stdout=b"", stderr=b"")
-        return real_run(args, *a, **kw)
-
-    monkeypatch.setattr(fsr.subprocess, "run", _counting_run)
-
-    for _ in range(3):
-        registry = GitFilesystemRegistry(watch_path=tmp_path, git_root=tmp_path)
-        registry._enable_untracked_cache()
-
-    assert len(config_calls) == 1, (
-        f"Expected core.untrackedCache config write exactly once, got {len(config_calls)}."
-    )
-
-
-def test_untracked_cache_start_runs_once_in_daemon_thread(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    untracked_cache_start: None,
-) -> None:
-    """Registry startup launches one non-blocking optimization worker."""
-    registry = GitFilesystemRegistry(watch_path=tmp_path, git_root=tmp_path)
-    completed = threading.Event()
-    daemon_values: list[bool] = []
-
-    def _record_worker() -> None:
-        daemon_values.append(threading.current_thread().daemon)
-        completed.set()
-
-    monkeypatch.setattr(registry, "_enable_untracked_cache", _record_worker)
-
-    registry.start()
-    registry.start()
-
-    assert completed.wait(timeout=1)
-    assert daemon_values == [True]
-
-
-def test_untracked_cache_start_is_stubbed_for_unrelated_tests(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The suite-wide guard keeps the optimization worker from firing.
-
-    The worker shells out to git at an arbitrary later moment. Landing
-    inside a test that has swapped the process-global ``subprocess.run``,
-    its argv is recorded as if the test had made the call. Tests that want
-    the real worker request the ``untracked_cache_start`` fixture.
-    """
-    registry = GitFilesystemRegistry(watch_path=tmp_path, git_root=tmp_path)
-    started = threading.Event()
-    monkeypatch.setattr(registry, "_enable_untracked_cache", started.set)
-
-    registry.start()
-
-    assert not started.wait(timeout=0.25), (
-        "The untracked-cache worker ran in a test that did not opt in; "
-        "it can corrupt any test that patches subprocess.run."
-    )
-
-
-def test_untracked_cache_already_enabled_skips_probe(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A runner waiting on another process re-checks config and exits."""
-    from omnigent.runtime import filesystem_registry as fsr
-
-    monkeypatch.setattr(fsr, "_untracked_cache_enabled", set())
-    calls: list[tuple[str, ...]] = []
-
-    def _enabled_config(args, **_kwargs):
-        calls.append(tuple(args))
-        return subprocess.CompletedProcess(args=args, returncode=0, stdout=b"true\n", stderr=b"")
-
-    monkeypatch.setattr(fsr.subprocess, "run", _enabled_config)
-    registry = GitFilesystemRegistry(watch_path=tmp_path, git_root=tmp_path)
-
-    registry._enable_untracked_cache()
-
-    assert calls == [("git", "config", "--bool", "--get", "core.untrackedCache")]
-
-
 def test_git_common_dir_resolves_linked_worktree(tmp_path: Path) -> None:
-    """Worktrees coordinate through a lock in their shared Git directory."""
+    """Resolve the shared Git directory for a linked worktree."""
     from omnigent.runtime.filesystem_registry import _git_common_dir
 
     common_dir = tmp_path / "repo" / ".git"
@@ -1714,99 +1492,6 @@ def test_git_common_dir_resolves_linked_worktree(tmp_path: Path) -> None:
     (workspace / ".git").write_text(f"gitdir: {worktree_git_dir}\n", encoding="utf-8")
 
     assert _git_common_dir(workspace) == common_dir.resolve()
-
-
-def test_untracked_cache_logs_probe_and_config_timings(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """Startup diagnostics time the probe and config subprocesses separately."""
-    from omnigent.runtime import filesystem_registry as fsr
-
-    monkeypatch.setattr(fsr, "_untracked_cache_enabled", set())
-    readings = iter((10.0, 10.001, 10.001, 10.007, 10.007, 10.009))
-    monkeypatch.setattr(fsr.time, "perf_counter", lambda: next(readings))
-    monkeypatch.setattr(
-        fsr.subprocess,
-        "run",
-        lambda args, **_kwargs: subprocess.CompletedProcess(
-            args=args,
-            returncode=0,
-            stdout=b"",
-            stderr=b"",
-        ),
-    )
-
-    with caplog.at_level(logging.INFO, logger=fsr.__name__):
-        registry = GitFilesystemRegistry(watch_path=tmp_path, git_root=tmp_path)
-        registry._enable_untracked_cache()
-
-    assert caplog.messages == [
-        f"git untracked-cache config checked: git_root={tmp_path} elapsed_ms=1.0 enabled=False",
-        f"git untracked-cache probe completed: git_root={tmp_path} elapsed_ms=6.0 returncode=0",
-        f"git untracked-cache config completed: git_root={tmp_path} elapsed_ms=2.0 returncode=0",
-    ]
-
-
-def test_untracked_cache_not_enabled_when_probe_fails(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """When ``--test-untracked-cache`` fails, the cache config is not written.
-
-    On mtime-unreliable filesystems git's probe exits non-zero; enabling the
-    cache there risks a newly-untracked file missing from the panel, so the
-    registry must leave ``core.untrackedCache`` unset. The log says which of
-    git's checks failed.
-    """
-    from omnigent.runtime import filesystem_registry as fsr
-
-    env = _git_env()
-    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True, env=env)
-
-    monkeypatch.setattr(fsr, "_untracked_cache_enabled", set())
-
-    config_calls: list[tuple] = []
-    real_run = subprocess.run
-
-    def _probe_fails_run(args, *a, **kw):
-        if "update-index" in args:
-            return subprocess.CompletedProcess(
-                args=args,
-                returncode=1,
-                stdout=b"",
-                stderr=b"Testing mtime in '/repo' ..\n"
-                b"directory stat info does not change after adding a new directory\n",
-            )
-        if args[:3] == ["git", "config", "core.untrackedCache"]:
-            config_calls.append(tuple(args))
-        return real_run(args, *a, **kw)
-
-    monkeypatch.setattr(fsr.subprocess, "run", _probe_fails_run)
-
-    with caplog.at_level(logging.INFO, logger=fsr.__name__):
-        registry = GitFilesystemRegistry(watch_path=tmp_path, git_root=tmp_path)
-        registry._enable_untracked_cache()
-
-    assert (
-        f"git untracked-cache probe reported no support: git_root={tmp_path} "
-        "reason=directory stat info does not change after adding a new directory"
-    ) in caplog.messages, caplog.messages
-    assert config_calls == [], (
-        f"Expected no config write when the probe fails, got {config_calls}."
-    )
-    result = subprocess.run(
-        ["git", "config", "--get", "core.untrackedCache"],
-        cwd=tmp_path,
-        capture_output=True,
-        text=True,
-        env=env,
-    )
-    assert result.stdout.strip() == "", (
-        f"core.untrackedCache should be unset when the probe fails, got {result.stdout.strip()!r}."
-    )
 
 
 # ── _normalize_path ──────────────────────────────────────────────────────────
@@ -2928,3 +2613,431 @@ def test_git_list_tracked_files_never_runs_a_nested_repositorys_hooks(tmp_path: 
     assert reg.list_tracked_files("sub") == ["a.txt"]
     assert reg.list_tracked_files() == ["sub/a.txt", "top.txt"]
     assert not marker.exists(), "git discovered the nested repository and ran its hook"
+
+
+def _git(repo: Path, *args: str) -> None:
+    subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+
+
+@pytest.fixture
+def partial_clone_missing_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Path, Path]:
+    """A sparse checkout with a missing tree object and a configured remote."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.delenv("OMNIGENT_GIT_READS_ALLOW_FETCH", raising=False)
+    marker = tmp_path / "upload-pack-ran"
+    upload_pack = tmp_path / "upload-pack.sh"
+    upload_pack.write_text(f"#!/bin/sh\necho ran > '{marker}'\nexit 1\n")
+    upload_pack.chmod(0o755)
+
+    repo = tmp_path / "workspace"
+    for directory in ("hidden", "kept"):
+        (repo / directory).mkdir(parents=True)
+        (repo / directory / "file.txt").write_text(f"{directory}\n")
+    _git(repo.parent, "init", "-q", str(repo))
+    _git(repo, "add", ".")
+    _git(repo, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "init")
+    _git(repo, "sparse-checkout", "init", "--cone", "--sparse-index")
+    _git(repo, "sparse-checkout", "set", "kept")
+    tree = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD:hidden"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    (repo / ".git" / "objects" / tree[:2] / tree[2:]).unlink()
+    _git(repo, "config", "core.repositoryformatversion", "1")
+    _git(repo, "config", "extensions.partialClone", "origin")
+    _git(repo, "config", "remote.origin.url", str(tmp_path / "nowhere"))
+    _git(repo, "config", "remote.origin.promisor", "true")
+    _git(repo, "config", "remote.origin.uploadpack", str(upload_pack))
+    return repo, marker
+
+
+def test_list_tracked_files_disables_fetch(
+    partial_clone_missing_tree: tuple[Path, Path],
+) -> None:
+    repo, marker = partial_clone_missing_tree
+
+    GitFilesystemRegistry(repo, repo).list_tracked_files()
+
+    assert not marker.exists()
+
+
+def test_change_reads_disable_fetch(partial_clone_missing_tree: tuple[Path, Path]) -> None:
+    repo, marker = partial_clone_missing_tree
+
+    # Without the missing tree, status cannot finish; the read fails instead of fetching it.
+    with suppress(GitStatusUnavailable):
+        GitFilesystemRegistry(repo, repo).list_changed_files("conversation", limit=50)
+
+    assert not marker.exists()
+
+
+def test_operator_switch_lets_reads_fetch_again(
+    partial_clone_missing_tree: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The opt-out allows the configured remote to run."""
+    repo, marker = partial_clone_missing_tree
+    monkeypatch.setenv("OMNIGENT_GIT_READS_ALLOW_FETCH", "1")
+
+    GitFilesystemRegistry(repo, repo).list_tracked_files()
+
+    assert marker.exists(), os.listdir(marker.parent)
+
+
+def test_the_transport_restriction_alone_stops_the_fetch(
+    partial_clone_missing_tree: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Git before 2.44 ignores GIT_NO_LAZY_FETCH; the empty GIT_ALLOW_PROTOCOL must still hold."""
+    repo, marker = partial_clone_missing_tree
+    monkeypatch.setattr(filesystem_registry, "_NO_FETCH_GIT_ENV", {"GIT_ALLOW_PROTOCOL": ""})
+    registry = GitFilesystemRegistry(repo, repo)
+
+    assert registry.list_tracked_files() is not None
+    with suppress(GitStatusUnavailable):
+        registry.list_changed_files("conversation", limit=50)
+
+    assert not marker.exists()
+
+
+def test_the_no_fetch_opt_out_reaches_spawned_runners() -> None:
+    """The host filters a runner's env through an allowlist; the opt-out must pass it."""
+    from omnigent.host.connect import _build_runner_env
+
+    env = _build_runner_env(
+        {"OMNIGENT_GIT_READS_ALLOW_FETCH": "1"},
+        server_url="https://example.com",
+        runner_id="runner_git_reads",
+        binding_token="binding-token",
+        workspace="/tmp/workspace",
+        parent_pid=123,
+    )
+
+    assert env["OMNIGENT_GIT_READS_ALLOW_FETCH"] == "1"
+
+
+@pytest.fixture
+def blobless_clone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A blobless partial clone whose HEAD blobs were never fetched.
+
+    :returns: The clone's root, with HEAD in the index and no blob objects.
+    """
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.delenv("OMNIGENT_GIT_READS_ALLOW_FETCH", raising=False)
+    server = tmp_path / "server"
+    server.mkdir()
+    (server / "a.txt").write_text("".join(f"{n}\n" for n in range(50)))
+    _git(server.parent, "init", "-q", str(server))
+    _git(server, "config", "uploadpack.allowFilter", "true")
+    _git(server, "add", ".")
+    _git(server, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "init")
+    repo = tmp_path / "workspace"
+    _git(
+        tmp_path,
+        "clone",
+        "-q",
+        "--no-local",
+        "--filter=blob:none",
+        "--no-checkout",
+        f"file://{server}",
+        str(repo),
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "read-tree", "HEAD"],
+        check=True,
+        capture_output=True,
+        env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
+    )
+    return repo
+
+
+def test_a_missing_baseline_is_an_error_not_a_new_file(blobless_clone: Path) -> None:
+    (blobless_clone / "a.txt").write_text("changed\n")
+
+    with pytest.raises(GitStatusUnavailable, match="not available locally"):
+        GitFilesystemRegistry(blobless_clone, blobless_clone).get_baseline("a.txt")
+
+
+def test_a_rename_with_a_missing_blob_still_lists_the_changes(blobless_clone: Path) -> None:
+    # Rename detection would need a.txt's missing HEAD blob to compare it with the edited copy.
+    (blobless_clone / "c.txt").write_text("".join(f"{n}\n" for n in range(49)) + "x\n")
+    subprocess.run(
+        ["git", "-C", str(blobless_clone), "rm", "-q", "--cached", "a.txt"],
+        check=True,
+        capture_output=True,
+        env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
+    )
+    _git(blobless_clone, "add", "c.txt")
+
+    changes = GitFilesystemRegistry(blobless_clone, blobless_clone).list_changed_files(
+        "conversation", limit=50
+    )
+
+    assert {(change["path"], change["status"]) for change in changes} >= {
+        ("a.txt", "deleted"),
+        ("c.txt", "created"),
+    }
+
+
+def _modified_submodule_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A repository whose submodule ``sub`` has a new commit checked out."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.delenv("OMNIGENT_GIT_READS_ALLOW_FETCH", raising=False)
+    commit = ("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q")
+    library = tmp_path / "library"
+    library.mkdir()
+    _git(library, "init", "-q")
+    (library / "lib.txt").write_text("v1\n")
+    _git(library, "add", ".")
+    _git(library, *commit, "-m", "v1")
+    repo = tmp_path / "workspace"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _git(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(library), "sub")
+    _git(repo, *commit, "-m", "add submodule")
+    (repo / "sub" / "lib.txt").write_text("v2\n")
+    _git(repo / "sub", "add", ".")
+    _git(repo / "sub", *commit, "-m", "v2")
+
+    return repo
+
+
+def test_a_modified_submodule_is_not_a_missing_baseline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _modified_submodule_repo(tmp_path, monkeypatch)
+
+    assert GitFilesystemRegistry(repo, repo).get_baseline("sub") is None
+
+
+def test_session_backed_reader_reports_unavailable_submodule_baseline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Session-backed readers go through the sandbox helper, which runs only these three commands.
+    repo = _modified_submodule_repo(tmp_path, monkeypatch)
+
+    def helper(argv: list[str], cwd: Path, timeout: float) -> subprocess.CompletedProcess[bytes]:
+        assert argv[0] in {"status", "diff", "show"}, argv
+        return subprocess.run(
+            ["git", *argv],
+            cwd=cwd,
+            capture_output=True,
+            timeout=timeout,
+            env={**os.environ, "LC_ALL": "C"},
+        )
+
+    registry = GitFilesystemRegistry(repo, repo, run_git=helper)
+
+    with pytest.raises(GitStatusUnavailable, match="could not read the HEAD baseline"):
+        registry.get_baseline("sub")
+
+
+def _proxy_git(argv: list[str], cwd: Path, timeout: float) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(
+        ["git", *argv],
+        cwd=cwd,
+        capture_output=True,
+        timeout=timeout,
+        env={**os.environ, "LC_ALL": "C", "GIT_NO_LAZY_FETCH": "1"},
+    )
+
+
+def test_a_deleted_submodule_is_not_a_missing_baseline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # HEAD still records the gitlink (160000) while the index has none (000000).
+    repo = _modified_submodule_repo(tmp_path, monkeypatch)
+    _git(repo, "rm", "-q", "-f", "sub")
+
+    assert GitFilesystemRegistry(repo, repo).get_baseline("sub") is None
+
+
+def test_a_moved_submodule_in_a_blobless_clone_is_told_apart_from_a_missing_blob(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # In a blobless superproject both a gitlink and a missing blob fail `show` with "bad object";
+    # only the gitlink is no baseline.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.delenv("OMNIGENT_GIT_READS_ALLOW_FETCH", raising=False)
+    commit = ("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q")
+    server = tmp_path / "server"
+    server.mkdir()
+    _git(server, "init", "-q")
+    _git(server, "config", "uploadpack.allowFilter", "true")
+    (server / "a.txt").write_text("v1\n")
+    _git(server, "add", ".")
+    gitlink = "1" * 40
+    _git(server, "update-index", "--add", "--cacheinfo", f"160000,{gitlink},sub")
+    _git(server, *commit, "-m", "init")
+    repo = tmp_path / "workspace"
+    _git(
+        tmp_path,
+        "clone",
+        "-q",
+        "--no-local",
+        "--filter=blob:none",
+        "--no-checkout",
+        f"file://{server}",
+        str(repo),
+    )
+    env = {**os.environ, "GIT_NO_LAZY_FETCH": "1"}
+    subprocess.run(
+        ["git", "-C", str(repo), "read-tree", "HEAD"], check=True, capture_output=True, env=env
+    )
+    # Move the submodule: with --no-renames, status lists sub as deleted and sub2 as added.
+    subprocess.run(
+        ["git", "-C", str(repo), "rm", "-q", "--cached", "sub"],
+        check=True,
+        capture_output=True,
+        env=env,
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "update-index", "--add", "--cacheinfo", f"160000,{gitlink},sub2"],
+        check=True,
+        capture_output=True,
+        env=env,
+    )
+    (repo / "a.txt").write_text("changed\n")
+    registry = GitFilesystemRegistry(repo, repo)
+
+    assert registry.get_baseline("sub") is None
+    with pytest.raises(GitStatusUnavailable, match="not available locally"):
+        registry.get_baseline("a.txt")
+
+
+def test_a_gitlink_check_that_times_out_keeps_the_missing_baseline_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Unknown is not "a submodule": the read still fails closed.
+    repo = _modified_submodule_repo(tmp_path, monkeypatch)
+
+    def helper(argv: list[str], cwd: Path, timeout: float) -> subprocess.CompletedProcess[bytes]:
+        if argv[0] == "status":
+            raise subprocess.TimeoutExpired(["git", *argv], timeout)
+        return _proxy_git(argv, cwd, timeout)
+
+    with pytest.raises(GitStatusUnavailable, match="not available locally"):
+        GitFilesystemRegistry(repo, repo, run_git=helper).get_baseline("sub")
+
+
+def test_a_gitlink_beneath_the_path_is_not_a_gitlink_at_the_path(tmp_path: Path) -> None:
+    # A literal pathspec for a directory also lists the gitlinks beneath it.
+    record = b"1 A. N... 000000 160000 160000 " + b"0" * 40 + b" " + b"1" * 40 + b" dir/sub2\0"
+
+    def helper(argv: list[str], cwd: Path, timeout: float) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.CompletedProcess(["git", *argv], 0, stdout=record, stderr=b"")
+
+    registry = GitFilesystemRegistry(tmp_path, tmp_path, run_git=helper)
+
+    assert registry._is_head_gitlink("dir") is False
+    assert registry._is_head_gitlink("dir/sub2") is False  # added: HEAD mode is 000000
+
+
+_GIT_ERROR_LINES = ("sample-line-one", "sample-line-two")
+
+
+@pytest.fixture
+def git_failure_workspace(tmp_path: Path) -> Path:
+    """A repository with invalid object metadata."""
+    if shutil.which("git") is None:
+        pytest.skip("git is not installed")
+    secret = tmp_path / "outside" / "secret.txt"
+    secret.parent.mkdir()
+    secret.write_text("\n".join(_GIT_ERROR_LINES) + "\n")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=workspace, check=True)
+    (workspace / ".git" / "objects" / "info" / "alternates").symlink_to(secret)
+    branch = subprocess.run(
+        ["git", "symbolic-ref", "--short", "HEAD"],
+        cwd=workspace,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    (workspace / ".git" / "refs" / "heads" / branch).write_text("01" * 20 + "\n")
+    (workspace / "changed.txt").write_text("x\n")
+    return workspace
+
+
+def _assert_no_git_error_lines(reason: str) -> None:
+    for line in _GIT_ERROR_LINES:
+        assert line not in reason, reason
+
+
+def test_list_changed_files_reason_has_no_git_output(git_failure_workspace: Path) -> None:
+    registry = GitFilesystemRegistry(git_failure_workspace, git_failure_workspace)
+    with pytest.raises(GitStatusUnavailable) as raised:
+        registry.list_changed_files("conversation", limit=10)
+    _assert_no_git_error_lines(raised.value.reason)
+    _assert_no_git_error_lines(str(raised.value))
+    assert raised.value.reason.startswith("git status exited ")
+
+
+def test_get_changed_file_reason_has_no_git_output(git_failure_workspace: Path) -> None:
+    registry = GitFilesystemRegistry(git_failure_workspace, git_failure_workspace)
+    with pytest.raises(GitStatusUnavailable) as raised:
+        registry.get_changed_file("session", "changed.txt")
+    _assert_no_git_error_lines(raised.value.reason)
+    assert raised.value.reason.startswith("git status exited ")
+
+
+def test_a_failed_registry_status_gets_the_same_fixed_reason(tmp_path: Path) -> None:
+    from omnigent.host.workspace_git.runner import GitProblem as filesystem_registry_git_problem
+
+    if shutil.which("git") is None:
+        pytest.skip("git is not installed")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=workspace, check=True)
+    (workspace / ".git" / "index").write_bytes(b"DIRC")
+    registry = GitFilesystemRegistry(workspace, workspace)
+    with pytest.raises(GitStatusUnavailable) as raised:
+        registry.list_changed_files("conversation", limit=10)
+    assert raised.value.reason.startswith("git status exited ")
+    assert raised.value.reason.endswith(filesystem_registry_git_problem.INDEX_CORRUPT.value)
+
+
+def test_git_change_reads_disable_repository_fsmonitor(tmp_path: Path) -> None:
+    env = _git_env()
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True, env=env)
+    (tmp_path / "tracked.txt").write_text("original\n")
+    subprocess.run(["git", "add", "tracked.txt"], cwd=tmp_path, check=True, env=env)
+    subprocess.run(["git", "commit", "-qm", "init"], cwd=tmp_path, check=True, env=env)
+    (tmp_path / "tracked.txt").write_text("modified\n")
+    marker = tmp_path / "monitor-ran"
+    hook = tmp_path / "monitor.sh"
+    hook.write_text(f"#!/bin/sh\ntouch '{marker}'\n")
+    hook.chmod(0o755)
+    subprocess.run(
+        ["git", "config", "core.fsmonitor", str(hook)], cwd=tmp_path, check=True, env=env
+    )
+
+    registry = GitFilesystemRegistry(tmp_path, tmp_path)
+    assert registry.get_changed_file("conversation", "tracked.txt") is not None
+    assert registry.list_changed_files("conversation", limit=10)
+    assert registry.get_baseline("tracked.txt") == "original\n"
+    assert not marker.exists()
+
+
+def test_registry_verbose_git_errors_are_opt_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def run_git(args: list[str], cwd: Path, timeout: float) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.CompletedProcess(args, 128, stdout=b"", stderr=b"fatal: sample detail\n")
+
+    registry = GitFilesystemRegistry(tmp_path, tmp_path, run_git=run_git)
+    monkeypatch.delenv("OMNIGENT_GIT_READS_VERBOSE_ERRORS", raising=False)
+    with pytest.raises(GitStatusUnavailable, match=r"^git status exited 128$"):
+        registry.get_changed_file("conversation", "tracked.txt")
+    monkeypatch.setenv("OMNIGENT_GIT_READS_VERBOSE_ERRORS", "1")
+    with pytest.raises(
+        GitStatusUnavailable, match=r"^git status exited 128: fatal: sample detail$"
+    ):
+        registry.get_changed_file("conversation", "tracked.txt")

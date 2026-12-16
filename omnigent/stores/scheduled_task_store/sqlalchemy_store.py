@@ -1320,7 +1320,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         """
         super().__init__(storage_location)
         self._dispatch_enabled = False
-        self._trigger_poll_seconds: int | None = None
+        self._trigger_poll_seconds: int | Callable[[ScheduledTask], int] | None = None
         # Where each event task's history pruning carries on; see _prune_event_runs.
         self._prune_lock = threading.Lock()
         self._prune_cursors: LRUCache[tuple[int, str], tuple[int, str]] = LRUCache(
@@ -2712,7 +2712,9 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         ):
             # The scheduler picks a trigger's polls, so a saved trigger polls this soon,
             # though never past its schedule's next occurrence.
-            row.next_run_at = min(row.next_run_at, after + self._trigger_poll_seconds)
+            seconds = self._trigger_poll_seconds
+            delay = seconds(task) if callable(seconds) else seconds
+            row.next_run_at = min(row.next_run_at, after + delay)
         if row.next_run_at is None and row.state == encode_scheduled_task_state("active"):
             row.state = encode_scheduled_task_state("completed")
 
@@ -2720,11 +2722,15 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         """Select cursor maintenance before serving requests, using the app's release flag."""
         self._dispatch_enabled = enabled
 
-    def configure_trigger_polling(self, seconds: int | None) -> None:
+    def configure_trigger_polling(
+        self,
+        seconds: int | Callable[[ScheduledTask], int] | None,
+    ) -> None:
         """Set when a created, edited or resumed trigger automation first polls.
 
         The scheduler sets *seconds* when it picks trigger poll times itself; ``None``
-        keeps each trigger's saved schedule.
+        keeps each trigger's saved schedule. A callable is evaluated on each schedule refresh,
+        so creation, edits and resume use the current policy without restarting the store.
         """
         self._trigger_poll_seconds = seconds
 
