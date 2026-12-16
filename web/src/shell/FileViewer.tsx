@@ -11,6 +11,7 @@ import { anchorStartIn } from "./commentAnchoring";
 //   │  - gutter icon → add comment    │                  │
 //   └──────────────────────────────────┴──────────────────┘
 
+import { NO_TEXT_DIFF } from "@/lib/noTextDiff";
 import { DEFAULT_FILES_PANEL_PREFERENCES } from "@/lib/filesPanelPreferences";
 import { SandboxResumeNoticeView } from "@/components/SandboxResumeNotice";
 import { FileViewerContext, useWorkspacePaths, type FilePosition } from "./FileViewerContext";
@@ -2718,6 +2719,13 @@ function FileViewerBody({
                 !diffQuery.data ? (
                   <div className="flex items-center justify-center p-8 text-muted-foreground text-ui">
                     Loading diff…
+                  </div>
+                ) : diffQuery.data.content_state ? (
+                  <div
+                    role="status"
+                    className="flex items-center justify-center p-8 text-muted-foreground text-ui"
+                  >
+                    {NO_TEXT_DIFF[diffQuery.data.content_state]}
                   </div>
                 ) : diffQuery.data.baseline_state === "unknown" ? (
                   <div

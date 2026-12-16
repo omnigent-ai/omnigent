@@ -1312,6 +1312,28 @@ describe("FileViewer URL sync — diff param", () => {
     }
   });
 
+  it.each([
+    { content_state: "binary", text: "Binary file" },
+    { content_state: "too_large", text: "Too large to diff" },
+  ] as const)(
+    "shows $text instead of a text diff for $content_state",
+    ({ content_state, text }) => {
+      vi.mocked(useFileDiff).mockReturnValue({
+        data: { before: null, after: null, content_state },
+      } as ReturnType<typeof useFileDiff>);
+      try {
+        useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+        renderViewer({ open: true, path: "file1.py", initialSearch: "diff=1" });
+        expect(screen.getByRole("status")).toHaveTextContent(text);
+        expect(screen.queryByTestId("diff-viewer")).toBeNull();
+      } finally {
+        vi.mocked(useFileDiff).mockReturnValue({
+          data: { before: "old", after: "new" },
+        } as ReturnType<typeof useFileDiff>);
+      }
+    },
+  );
+
   it("surfaces the server's reason instead of hanging on the loading state when the diff fetch fails", () => {
     // On error, useFileDiff's `data` stays undefined — which would otherwise
     // read as still-loading forever. The diff view must show the failure

@@ -168,6 +168,27 @@ def _server_tracking_fields(body: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+# Leading characters checked for a NUL when classifying a diff baseline, like git's
+# own binary heuristic and the Files panel's read.
+_DIFF_BINARY_SNIFF_CHARS = 8192
+
+
+def _text_diff_unavailable(text: str, max_chars: int) -> str | None:
+    """Why a diff side has no text diff to show, or ``None`` when it has one.
+
+    :param text: One side's content, e.g. a baseline read from ``git show``.
+    :param max_chars: Size above which the side is too large to diff, e.g. the
+        read route's 10 MiB cap.
+    :returns: ``"binary"`` when the leading characters hold a NUL,
+        ``"too_large"`` when the text is longer than ``max_chars``, else ``None``.
+    """
+    if "\x00" in text[:_DIFF_BINARY_SNIFF_CHARS]:
+        return "binary"
+    if len(text) > max_chars:
+        return "too_large"
+    return None
+
+
 def _invalid_write_body(message: str) -> JSONResponse:
     """Refuse a file write whose body isn't a JSON object.
 
@@ -1639,11 +1660,6 @@ def register_resource_routes(
                 if session_registry is not None
                 else None
             )
-            before = (
-                await run_slow_io(session_registry.get_baseline, relative_path)
-                if session_registry is not None and record is not None
-                else None
-            )
         except GitStatusUnavailable as exc:
             return JSONResponse(
                 status_code=500,
@@ -1664,14 +1680,51 @@ def register_resource_routes(
             )
         is_deleted = record.get("status") == "deleted"
 
-        from omnigent.runner.environment_filesystem import CallerProcessFilesystem
+        from omnigent.runner.environment_filesystem import _MAX_READ_BYTES, CallerProcessFilesystem
+
+        def no_text_diff(content_state: str) -> JSONResponse:
+            # A binary or oversized file has no text diff worth showing, and its
+            # bytes as replacement-character text would be a response several
+            # times the file's size, encoded and sent on this loop.
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "object": "session.environment.filesystem.file_diff",
+                    "path": relative_path,
+                    "before": None,
+                    "after": None,
+                    "content_state": content_state,
+                },
+            )
 
         after: str | None = None
         if not is_deleted:
             env = resource_registry.resolve_environment(session_id, environment_id, agent_spec)
             fs = CallerProcessFilesystem(env)
-            content = await fs.read(relative_path, limit=None)
-            after = content.data.decode(content.encoding or "utf-8", errors="replace")
+            content = await fs.read(relative_path, limit=None, max_bytes=_MAX_READ_BYTES)
+            # The read classifies the file the way the Files panel does: binary
+            # content comes back as raw bytes with no text encoding.
+            if content.encoding is None:
+                return no_text_diff("binary")
+            if content.truncated:
+                return no_text_diff("too_large")
+            after = content.data.decode(content.encoding, errors="replace")
+
+        try:
+            before = (
+                await run_slow_io(session_registry.get_baseline, relative_path)
+                if session_registry is not None
+                else None
+            )
+        except GitStatusUnavailable as exc:
+            return JSONResponse(
+                status_code=500,
+                content={"error": {"code": "git_status_failed", "message": exc.reason}},
+            )
+        if before is not None:
+            baseline_state = _text_diff_unavailable(before, _MAX_READ_BYTES)
+            if baseline_state is not None:
+                return no_text_diff(baseline_state)
 
         return JSONResponse(
             status_code=200,

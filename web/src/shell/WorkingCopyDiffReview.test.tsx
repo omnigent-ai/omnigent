@@ -231,6 +231,21 @@ describe("fetchWorkingCopyText", () => {
     });
   });
 
+  it.each([
+    { content_state: "binary", unavailable: "Binary file" },
+    { content_state: "too_large", unavailable: "Too large to diff" },
+  ] as const)("reports a $content_state file as having no text diff", async (marker) => {
+    fetchFileDiff.mockResolvedValue({
+      path: "a.bin",
+      before: null,
+      after: null,
+      content_state: marker.content_state,
+    });
+    await expect(
+      fetchWorkingCopyText(new QueryClient(), "conv", "a.bin", { fresh: false, listedAt: 0 }),
+    ).resolves.toEqual({ unavailable: marker.unavailable });
+  });
+
   it("passes fetch failures on to the loader", async () => {
     fetchFileDiff.mockRejectedValue(new Error("git status timed out"));
     await expect(
