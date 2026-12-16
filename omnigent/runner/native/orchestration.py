@@ -83,6 +83,7 @@ from omnigent.host.harness_startup import (
     env_wrapper_environment,
 )
 from omnigent.inference_config import ModelNotAllowedError
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.inner.terminal import build_terminal_os_env_spec, terminal_pane_environment
 from omnigent.models.model_override import validate_model_override
 from omnigent.native.failure_telemetry import (
@@ -126,8 +127,11 @@ from omnigent.runner.session_init_protocol import (
     RunnerSessionInitEnvelope,
 )
 from omnigent.runner.session_instructions import (
+    advance_publication_barrier,
+    claim_instructions_publication,
     latest_session_instructions,
     latest_session_skills,
+    remember_given_instructions,
 )
 from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
 from omnigent.spec.types import AgentSpec
@@ -6575,37 +6579,43 @@ async def _auto_create_codex_terminal(
     )
     # Adopt the thread the fresh TUI creates and run the forwarder in the
     # background, so session creation never blocks on TUI startup.
+    forwarder = (
+        _codex_discover_thread_and_forward(
+            session_id=session_id,
+            bridge_dir=bridge_dir,
+            codex_ws_url=codex_ws_url,
+            codex_home=codex_home,
+            workspace=workspace,
+            event_client=event_client,
+            app_server=app_server,
+            terminal_instance=terminal_instance,
+            routing_summary=_codex_launch.summary,
+            login_required=_codex_launch.login_required,
+            thread_start_timeout_seconds=thread_start_timeout_seconds,
+            apply_plan_mode=apply_plan_mode,
+            subagent_router=_codex_router,
+            turn_router=_codex_turn_router,
+            relaunch_terminal=relaunch_terminal,
+        )
+        if launch_config.external_session_id is None
+        else _codex_forward_known_thread(
+            session_id=session_id,
+            bridge_dir=bridge_dir,
+            codex_ws_url=codex_ws_url,
+            thread_id=launch_config.external_session_id,
+            client=retained_resume_client,
+            app_server=app_server,
+            subagent_router=_codex_router,
+            turn_router=_codex_turn_router,
+            relaunch_terminal=relaunch_terminal,
+        )
+    )
     _forwarder_task = asyncio.create_task(
-        (
-            _codex_discover_thread_and_forward(
-                session_id=session_id,
-                bridge_dir=bridge_dir,
-                codex_ws_url=codex_ws_url,
-                codex_home=codex_home,
-                workspace=workspace,
-                event_client=event_client,
-                app_server=app_server,
-                terminal_instance=terminal_instance,
-                routing_summary=_codex_launch.summary,
-                login_required=_codex_launch.login_required,
-                thread_start_timeout_seconds=thread_start_timeout_seconds,
-                apply_plan_mode=apply_plan_mode,
-                subagent_router=_codex_router,
-                turn_router=_codex_turn_router,
-                relaunch_terminal=relaunch_terminal,
-            )
-            if launch_config.external_session_id is None
-            else _codex_forward_known_thread(
-                session_id=session_id,
-                bridge_dir=bridge_dir,
-                codex_ws_url=codex_ws_url,
-                thread_id=launch_config.external_session_id,
-                client=retained_resume_client,
-                app_server=app_server,
-                subagent_router=_codex_router,
-                turn_router=_codex_turn_router,
-                relaunch_terminal=relaunch_terminal,
-            )
+        _run_codex_forwarder_with_hook_review(
+            forwarder,
+            session_id=session_id,
+            server_client=server_client,
+            terminal_instance=terminal_instance,
         ),
         name=f"codex-forwarder-{session_id}",
     )
@@ -6870,6 +6880,35 @@ def _codex_forwarder_auth_headers(auth_token: str | None) -> dict[str, str]:
     if binding_token is not None:
         headers[RUNNER_TUNNEL_TOKEN_HEADER] = binding_token
     return headers
+
+
+async def _run_codex_forwarder_with_hook_review(
+    forwarder: Awaitable[None],
+    *,
+    session_id: str,
+    server_client: httpx.AsyncClient | None,
+    terminal_instance: TerminalInstance | None,
+) -> None:
+    """Keep startup hook approval mirrored for as long as the Codex forwarder runs."""
+    review_task: asyncio.Task[None] | None = None
+    if server_client is not None and terminal_instance is not None:
+        from omnigent.harnesses.codex_native.permissions import supervise_codex_hook_review_mirror
+
+        review_task = asyncio.create_task(
+            supervise_codex_hook_review_mirror(
+                client=server_client,
+                session_id=session_id,
+                terminal=terminal_instance,
+            ),
+            name=f"codex-hook-review-{session_id}",
+        )
+    try:
+        await forwarder
+    finally:
+        if review_task is not None:
+            review_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await review_task
 
 
 async def _codex_discover_thread_and_forward(
@@ -10114,6 +10153,12 @@ async def _auto_create_claude_terminal(
     # enforce_sandbox/force_sandbox policy verdict upstream; the terminal
     # process runs under it (env_spec below).
     agent_os_env = _agent_os_env_from_spec(agent_spec)
+    # Publications claimed before this reset must not land after it clears the update files.
+    await to_thread_joined(
+        advance_publication_barrier,
+        _bridge_dir_for_bridge_id(bridge_id),
+        publication=claim_instructions_publication(),
+    )
     bridge_dir = prepare_bridge_dir(
         session_id,
         bridge_id=bridge_id,
@@ -10862,6 +10907,15 @@ async def _auto_create_claude_terminal(
         requested_window=auto_compact_window,
         requested_off=auto_compact_disabled,
     )
+    startup_instructions = await _native_startup_instructions(
+        agent_spec,
+        server_client,
+        session_id,
+        routed_spawn_note,
+        claude_memory_import,
+        workspace=workspace,
+    )
+    given_project_instructions = latest_session_instructions(session_id)
     claude_args = augment_claude_args(
         base_claude_args,
         active_harnesses=runner_mcp_disabled_servers_active_harnesses(),
@@ -10877,14 +10931,7 @@ async def _auto_create_claude_terminal(
         api_key_helper=claude_config.api_key_helper if claude_config is not None else None,
         model_overrides=claude_config.model_overrides if claude_config is not None else None,
         subagent_router_dir=subagent_router_dir,
-        append_system_prompt=await _native_startup_instructions(
-            agent_spec,
-            server_client,
-            session_id,
-            routed_spawn_note,
-            claude_memory_import,
-            workspace=workspace,
-        ),
+        append_system_prompt=startup_instructions,
         allowed_tools=routed_spawn_tools,
         # The route-turn hook is registered only when this session can
         # actually route; otherwise every submit would pay its round trip.
@@ -11054,6 +11101,14 @@ async def _auto_create_claude_terminal(
         with contextlib.suppress(Exception):
             await asyncio.to_thread(ClaudeDebugLogFollower(bridge_dir).close, session_id)
         raise
+    # Recorded before the barrier await, so a cancelled launch keeps its record.
+    remember_given_instructions(session_id, given_project_instructions)
+    # Older in-flight publications to this bridge are skipped, so none can land after the launch.
+    await to_thread_joined(
+        advance_publication_barrier,
+        bridge_dir,
+        publication=claim_instructions_publication(),
+    )
     timings.mark("tmux_launch")
     if reset_pick_after_launch:
         await _clear_session_model_override(session_id, server_client)

@@ -104,6 +104,8 @@ export interface TranscriptProps {
   sandboxLaunching: boolean;
   /** Pub/sub ref for the LatestTurnSpacer's synchronous re-measure handle. */
   spacerMeasureRef: React.RefObject<(() => void) | null>;
+  /** Hides approval verdict actions on pending elicitations (read-only sessions). */
+  readOnly?: boolean;
 }
 
 function isHiddenSubagentWakeBubble(bubble: Bubble): boolean {
@@ -255,6 +257,7 @@ function TranscriptImpl({
   agentsError,
   sandboxLaunching,
   spacerMeasureRef,
+  readOnly = false,
 }: TranscriptProps) {
   const blocks = useChatStore((s) => s.blocks);
   const loadedItemIds = useChatStore((s) => s.loadedItemIds);
@@ -591,7 +594,10 @@ function TranscriptImpl({
                     data-message-id={item.elicitationId}
                   >
                     <MessageContent className="w-full">
-                      <ElicitationCard item={item} />
+                      {/* Pending cards render ONLY here (stripPendingElicitations
+                          lifts them out of the inline stream), so gating this one
+                          callsite covers every actionable approval. */}
+                      <ElicitationCard item={item} readOnly={readOnly} />
                     </MessageContent>
                   </Message>
                 ))}

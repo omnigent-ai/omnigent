@@ -1,8 +1,8 @@
-// Guards the one rule on whether a waiting mandate proposal was replaced, which the chat card
-// and the Mandate dialog share.
+// Guards the rule on which proposals an older server lists as waiting were replaced, which
+// the proposals list leaves out for the chat card, the Mandate dialog and the counts.
 import { describe, expect, it } from "vitest";
 import type { MandateProposal } from "./factoryApi";
-import { isReplacedProposal } from "./mandateProposals";
+import { isReplacedProposal, partitionProposals } from "./mandateProposals";
 
 // A numeric session id, as some deployments write them, not 32 hex.
 const SESSION = "9007199254740993";
@@ -70,5 +70,25 @@ describe("isReplacedProposal", () => {
     ],
   ])("reads current when %s", (_case, subject, others) => {
     expect(isReplacedProposal(subject, [subject, ...others])).toBe(false);
+  });
+});
+
+describe("partitionProposals", () => {
+  it("sets apart each session's earlier proposals, and none a person or no session made", () => {
+    const noSession = (id: string, at: number) =>
+      ({ ...proposal(id, at), source_session_id: undefined }) as unknown as MandateProposal;
+    const listed = [
+      // Unmarked, so only the newer one from its session shows it was replaced.
+      proposal("a", 1),
+      proposal("b", 2),
+      { ...proposal("c", 1), source_session_id: null },
+      { ...proposal("d", 1), source_session_id: "another-session" },
+      // Without a session id at all, nothing groups them.
+      noSession("e", 1),
+      noSession("f", 2),
+    ];
+    const { waiting, replaced } = partitionProposals(listed);
+    expect(waiting.map((item) => item.id)).toEqual(["b", "c", "d", "e", "f"]);
+    expect(replaced.map((item) => item.id)).toEqual(["a"]);
   });
 });

@@ -4537,8 +4537,13 @@ async def test_an_agent_filed_ticket_is_not_pushed_early(board: _Board) -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mention", [False, True], ids=["plain", "mentions-router"])
 async def test_a_pushed_creation_and_first_comment_settle_as_the_outbox_does(
-    board: _Board, mention: bool
+    board: _Board, mention: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Push and outbox must coalesce the same first-comment handoff without duplicates."""
+    clock = FakeClock()
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: int(clock()))
+    monkeypatch.setattr(board.worker, "_clock", clock)
+
     def write(project: Project, ticket: str | None) -> tuple[str, list[TicketActivityChange]]:
         lead = board.factory.identities.get_identity(project.id, LEAD_IDENTITY_UUID)
         assert lead is not None

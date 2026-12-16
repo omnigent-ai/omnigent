@@ -100,7 +100,7 @@ function FactoryIdeaPanel({
                       idea.title +
                         ". " +
                         idea.description +
-                        "\n\nHelp me scope the work and make a plan before making changes.",
+                        " Help me scope the work and make a plan before making changes.",
                     )
                   }
                 >

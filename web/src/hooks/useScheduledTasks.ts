@@ -68,11 +68,15 @@ export function scheduledTaskRunsKey(id: string): readonly unknown[] {
  * a 30 s stale window keeps quick remounts cheap and a 60 s background poll
  * catches out-of-band changes (a task created from the agent tool, or a run
  * that just fired) without hammering the server.
+ *
+ * Inactive views can set `loadIfMissing` for the guide, which waits for the
+ * first successful read but doesn't need subsequent refreshes.
  */
-export function useScheduledTasks() {
+export function useScheduledTasks({ active = true, loadIfMissing = false } = {}) {
   return useQuery<ScheduledTask[]>({
     queryKey: SCHEDULED_TASKS_KEY,
     queryFn: listScheduledTasks,
+    enabled: (query) => active || (loadIfMissing && query.state.data === undefined),
     staleTime: 30_000,
     // POLLING CONTRACT — read before reusing this hook.
     // The 60s interval only runs while a component that mounts this hook is

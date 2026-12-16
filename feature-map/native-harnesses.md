@@ -402,7 +402,10 @@ before entering the harness menu. Then start a new CLI or web session.
 
 **Approval inbox:** open Inbox in the sidebar to answer a pending permission
 without opening its session. Antigravity's Chat and Inbox cards both offer
-the advertised session and saved-rule choices.
+the advertised session and saved-rule choices. A closed sub-agent's or a
+Claude Code sub-agent's pending approval stays visible without answer
+controls in its own chat, on Cmd/Ctrl+Enter, and, with
+`OMNIGENT_FEATURES=inbox_subagent_read_only`, in Inbox.
 
 **Devin questions:** start Devin from the CLI or the new-session picker and ask
 it to use `ask_user_question` with selectable options. Answer in Chat or open Inbox
@@ -412,7 +415,9 @@ continues with the answer and the session no longer needs a response.
 **Approval links:** open a pending permission's standalone approval link.
 Claude directory requests show the exact directories in Chat, Inbox, and the
 standalone page. Approve once, reject, or allow those directories for the
-session; the directory choice preserves the current permission mode.
+session; the directory choice preserves the current permission mode. The page
+offers no answer for a closed or Claude Code sub-agent ("This session is
+read-only."), and if it can't check the session it says so with a Retry.
 
 **Skill contents:** Settings → Harnesses → configured harness card (or gear),
 then Skills → a skill, or Plugins → a plugin → a skill. Back returns to the

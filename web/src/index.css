@@ -1217,6 +1217,13 @@ html:not(.dark) .conversations-sidebar:not(.is-peek) {
   -webkit-mask-image: linear-gradient(to bottom, black calc(100% - 32px), transparent 100%);
 }
 
+/* Keep the Lead's desktop portrait and harness badge clear of transcript navigation. */
+.chat-header:has(> [data-factory-lead-avatar]) ~ main[data-session-id] .chat-jump-to-top > button {
+  @variant md {
+    translate: 0 34px;
+  }
+}
+
 .session-chat-transcript > [role="log"] {
   @variant max-md {
     --chat-edge-fade: linear-gradient(
