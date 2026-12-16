@@ -39,7 +39,7 @@ export interface FileEditRequest {
   toolInput: Record<string, unknown>;
 }
 
-/** Persistence scopes advertised by Codex for MCP tool approvals. */
+/** Persistence scopes advertised for a Codex approval (MCP tool calls, file changes). */
 export type CodexPersistMode = "session" | "always";
 
 /**
