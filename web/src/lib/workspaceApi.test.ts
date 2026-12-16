@@ -268,7 +268,7 @@ describe("readFileViaWorkspaceApi", () => {
     expect(socket.mock.calls[1]![0]).toMatchObject({ hostId: "host-1" });
   });
 
-  it.each(["invalid_argument", "unavailable"])(
+  it.each(["not_found", "invalid_argument", "unavailable"])(
     "leaves a %s error to REST without giving up on the route",
     async (code) => {
       enable("workspace_api_server_access");
@@ -281,15 +281,28 @@ describe("readFileViaWorkspaceApi", () => {
     },
   );
 
-  it("answers a missing file with REST's 404, without giving up on the route", async () => {
+  it("answers a file the host's workspace lacks with REST's 404, keeping the route", async () => {
     enable("workspace_api_server_access");
-    serve(() => stream([], { error: { code: "not_found", message: "no" } }));
+    serve(() =>
+      stream([], { error: { code: "not_found", message: "Path 'missing.md' not found" } }),
+    );
 
     const read = () => readFileViaWorkspaceApi("s-missing", "missing.md");
     await expect(read()).rejects.toBeInstanceOf(ApiError);
     await expect(read()).rejects.toMatchObject({ status: 404, message: "404 Not Found" });
 
     expect(authenticatedFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("leaves a workspace the host doesn't hold to REST", async () => {
+    enable("workspace_api_server_access");
+    serve(() =>
+      stream([], {
+        error: { code: "not_found", message: "The session's workspace is not on this host" },
+      }),
+    );
+
+    expect(await readFileViaWorkspaceApi("s-elsewhere", "notes.md")).toBeNull();
   });
 
   it("stops waiting for a stalled grant when the read is cancelled", async () => {
@@ -997,14 +1010,8 @@ describe("searchFilesViaWorkspaceApi", () => {
         fromSocket(frames([], { error: { code, message: code } })),
       );
 
-      const read = () => readFileViaWorkspaceApi(`s-answers-${code}`, "missing.md");
-      if (code === "not_found") {
-        await expect(read()).rejects.toMatchObject({ status: 404 });
-        await expect(read()).rejects.toMatchObject({ status: 404 });
-      } else {
-        expect(await read()).toBeNull();
-        expect(await read()).toBeNull();
-      }
+      expect(await readFileViaWorkspaceApi(`s-answers-${code}`, "missing.md")).toBeNull();
+      expect(await readFileViaWorkspaceApi(`s-answers-${code}`, "missing.md")).toBeNull();
 
       // An answer: the same grant serves the next read on the same route.
       expect(socket).toHaveBeenCalledTimes(2);

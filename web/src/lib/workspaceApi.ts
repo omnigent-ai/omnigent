@@ -570,6 +570,11 @@ export function listDirectoryViaWorkspaceApi(
   );
 }
 
+// The host's reader says this only when it holds the session's workspace and the path
+// isn't a readable regular file there. Any other NotFound, e.g. "The session's workspace
+// is not on this host", or a host that words it differently, still falls back to REST.
+const MISSING_FILE = /^Path .+ not found$/;
+
 /**
  * Read a workspace file through the workspace API, on the first route that
  * works (see :func:`viaWorkspaceApi`).
@@ -579,10 +584,12 @@ export function listDirectoryViaWorkspaceApi(
  * :param sshTarget: An SSH alias the desktop may try for a host on another
  *     machine it has no destination for, e.g. from the host's provider.
  * :returns: The REST route's payload, or null when the caller should read
- *     through REST: no route is enabled or working, or the API refused the
- *     path, e.g. a link out of the workspace, which REST may follow for the owner.
- * :raises ApiError: 404 when the host has no such file. REST reads the same
- *     workspace on the same host, so asking it too would only cost a second trip.
+ *     through REST: no route is enabled or working, or the API answered with
+ *     any other error, e.g. a link out of the workspace, which REST may follow
+ *     for the owner, or a workspace the host doesn't hold, which the runner may.
+ * :raises ApiError: 404 when the host holds the workspace but not the file.
+ *     REST reads that same workspace on that host, so asking it would cost a
+ *     second trip for the same 404.
  */
 export async function readFileViaWorkspaceApi(
   sessionId: string,
@@ -600,7 +607,9 @@ export async function readFileViaWorkspaceApi(
   } catch (error) {
     if (!(error instanceof ConnectError)) throw error;
     // REST answers a missing file with this status and text, so callers see the same error.
-    if (error.code === Code.NotFound) throw new ApiError("404 Not Found", 404, null);
+    if (error.code === Code.NotFound && MISSING_FILE.test(error.rawMessage)) {
+      throw new ApiError("404 Not Found", 404, null);
+    }
     return null;
   }
 }
