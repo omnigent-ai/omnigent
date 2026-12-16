@@ -85,11 +85,11 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "pull_requests_v2": False,
         "pull_request_open_in_omnigent": False,
         "factory": False,
+        "desktop_viewer": False,
         "terminal_theme_colors": False,
         "terminal_file_upload": False,
         "comparison_patch_diffs": True,
         "github_read_budget": True,
-        "desktop_viewer": False,
     }
 
 

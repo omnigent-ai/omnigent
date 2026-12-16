@@ -107,7 +107,6 @@ def host_api_app(
 
 def _build_host_api_app(
     db_uri: str,
-    feature_flags: FeatureFlags | None = None,
     *,
     harness_install: bool | Callable[[], bool] | None = None,
     chrome_profile_setup: ChromeBrowserProfileSetup | None = None,
@@ -119,8 +118,6 @@ def _build_host_api_app(
     an empty registry.
 
     :param db_uri: SQLite URI from the shared fixture.
-    :param feature_flags: Release features for the hosts router; ``None``
-        resolves ``OMNIGENT_FEATURES`` (all off in tests).
     :param harness_install: Optional harness-repair feature override.
     :param chrome_profile_setup: Chrome browser profile setup sent to capable hosts.
     :returns: Tuple of (app, registry, host_store, conv_store).
@@ -145,7 +142,6 @@ def _build_host_api_app(
             host_store,
             conv_store,
             harness_install=harness_install,
-            feature_flags=feature_flags,
         ),
         prefix="/v1",
     )
@@ -451,11 +447,11 @@ async def test_desktop_viewer_support_follows_the_live_host_while_the_flag_is_on
     db_uri: str, capabilities: list[str], supported: bool
 ) -> None:
     flags = FeatureFlags(enabled_features=frozenset({Feature.DESKTOP_VIEWER}))
-    app, registry, _hs, _cs = _build_host_api_app(db_uri, flags)
+    app, registry, _hs, _cs = _build_host_api_app(db_uri)
+    app.state.feature_flags = flags
     _comm = await _connect_host(app, registry, capabilities=capabilities)
-    other_app, _other_registry, _other_store, _other_conversations = _build_host_api_app(
-        db_uri, flags
-    )
+    other_app, _other_registry, _other_store, _other_conversations = _build_host_api_app(db_uri)
+    other_app.state.feature_flags = flags
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         listed = (await client.get("/v1/hosts")).json()["hosts"][0]
@@ -475,7 +471,8 @@ async def test_desktop_viewer_support_follows_the_live_host_while_the_flag_is_on
 
 
 async def test_hosts_omit_desktop_viewer_support_while_the_flag_is_off(db_uri: str) -> None:
-    app, registry, _hs, _cs = _build_host_api_app(db_uri, FeatureFlags())
+    app, registry, _hs, _cs = _build_host_api_app(db_uri)
+    app.state.feature_flags = FeatureFlags()
     _comm = await _connect_host(app, registry, capabilities=[CAP_DESKTOP_VNC])
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:

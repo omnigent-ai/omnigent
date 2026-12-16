@@ -80,6 +80,7 @@ class Feature(StrEnum):
     SIDEBAR_SAVED_VIEWS = "sidebar_saved_views"
     CHROME_BROWSER = "chrome_browser"
     CHROME_BROWSER_AGENT_TOOLS = "chrome_browser_agent_tools"
+    DESKTOP_VIEWER = "desktop_viewer"
     SPACES = "spaces"
     SPACE_SHARING = "space_sharing"
     SHARED_SESSION_UPDATES_SOCKET = "shared_session_updates_socket"
@@ -101,7 +102,6 @@ class Feature(StrEnum):
     SERVING_CAPACITY = "serving_capacity"
     SAVED_MESSAGE_DELIVERY = "saved_message_delivery"
     TRANSIENT_ERROR_RETRIES = "transient_error_retries"
-    DESKTOP_VIEWER = "desktop_viewer"
 
 
 class FeatureIntent(StrEnum):
@@ -600,6 +600,15 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.30.0",
     ),
     FeatureDefinition(
+        feature=Feature.DESKTOP_VIEWER,
+        description=(
+            "Let a host's owner watch and drive the host's VNC desktop from a session's "
+            "Desktop view"
+        ),
+        owner="server",
+        review_by_release="0.30.0",
+    ),
+    FeatureDefinition(
         feature=Feature.REDUCED_UI_POLLING,
         description="Pause hidden-tab polls and slow healthy sidebar polling during live updates",
         owner="web",
@@ -730,15 +739,6 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="server",
         review_by_release="0.34.0",
         frontend_visible=False,
-    ),
-    FeatureDefinition(
-        feature=Feature.DESKTOP_VIEWER,
-        description=(
-            "Let a host's owner watch and drive the host's VNC desktop from a session's "
-            "Desktop view"
-        ),
-        owner="server",
-        review_by_release="0.30.0",
     ),
 )
 

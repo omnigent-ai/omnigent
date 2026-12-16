@@ -1014,6 +1014,18 @@ def create_hosts_router(
         if not harness_install_enabled(harness_install_gate):
             raise HTTPException(status_code=404, detail="not found")
 
+    def _desktop_viewer_field(request: Request, conn: HostConnection | None) -> dict[str, Any]:
+        """``desktop_viewer_supported`` while ``desktop_viewer`` is on, read live."""
+        live_flags = getattr(request.app.state, "feature_flags", flags)
+        if not live_flags.enabled(Feature.DESKTOP_VIEWER):
+            return {}
+        # False also when another replica holds the tunnel: unverified.
+        return {
+            "desktop_viewer_supported": bool(
+                conn is not None and CAP_DESKTOP_VNC in conn.hello.capabilities
+            )
+        }
+
     def prune_terminal_harness_logins(conn: HostConnection) -> None:
         cutoff = now_epoch() - _HARNESS_LOGIN_TERMINAL_GRACE_S
         for login_id, state in list(conn.harness_logins.items()):
@@ -1037,18 +1049,6 @@ def create_hosts_router(
         if isinstance(result_accounts, dict):
             update_harness_accounts(conn, result_accounts)
         return conn.hello.configured_harnesses, conn.hello.harness_accounts
-
-    def _desktop_viewer_field(request: Request, conn: HostConnection | None) -> dict[str, Any]:
-        """``desktop_viewer_supported`` while ``desktop_viewer`` is on, read live."""
-        live_flags = getattr(request.app.state, "feature_flags", flags)
-        if not live_flags.enabled(Feature.DESKTOP_VIEWER):
-            return {}
-        # False also when another replica holds the tunnel: unverified.
-        return {
-            "desktop_viewer_supported": bool(
-                conn is not None and CAP_DESKTOP_VNC in conn.hello.capabilities
-            )
-        }
 
     @router.get("/hosts", responses={200: {"model": HostListDiskStatusResponse}})
     async def list_hosts(request: Request) -> dict[str, list[dict[str, Any]]]:
@@ -1108,11 +1108,11 @@ def create_hosts_router(
                 "gateway_inference": host_registry.gateway_inference(host.host_id),
                 "interactive_shells": host_registry.interactive_shells(host.host_id),
                 "workspace_file_mentions": conn.hello.workspace_file_mentions if conn else None,
+                **_desktop_viewer_field(request, conn),
                 # False also when another replica holds the tunnel: unverified.
                 "long_session_messages_supported": bool(
                     conn is not None and CAP_LONG_SESSION_MESSAGES in conn.hello.capabilities
                 ),
-                **_desktop_viewer_field(request, conn),
             }
             if (
                 harness_setup_enabled
@@ -1176,11 +1176,11 @@ def create_hosts_router(
             "gateway_inference": host_registry.gateway_inference(host.host_id),
             "interactive_shells": host_registry.interactive_shells(host.host_id),
             "workspace_file_mentions": conn.hello.workspace_file_mentions if conn else None,
+            **_desktop_viewer_field(request, conn),
             "long_session_messages_supported": bool(
                 conn is not None and CAP_LONG_SESSION_MESSAGES in conn.hello.capabilities
             ),
             "runners": [],
-            **_desktop_viewer_field(request, conn),
         }
         if (
             harness_setup_enabled

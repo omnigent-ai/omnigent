@@ -91,6 +91,8 @@ export type FeatureKey =
   | "workspace_sidebar_v2"
   | "sidebar_saved_views"
   | "chrome_browser"
+  /** A session's Desktop view of its host's VNC desktop, for the host's owner. */
+  | "desktop_viewer"
   | "spaces"
   | "pull_requests_v2"
   | "pull_request_open_in_omnigent"
@@ -100,9 +102,7 @@ export type FeatureKey =
   | "terminal_theme_colors"
   | "terminal_file_upload"
   | "comparison_patch_diffs"
-  | "github_read_budget"
-  /** A session's Desktop view of its host's VNC desktop, for the host's owner. */
-  | "desktop_viewer";
+  | "github_read_budget";
 
 /** Deployment-wide release-feature values advertised by the server. */
 export type FeatureValues = Record<string, boolean>;
