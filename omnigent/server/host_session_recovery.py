@@ -224,7 +224,6 @@ class HostSessionRecoverer:
         self.app = app
         self._retirement_tasks: set[asyncio.Task[None]] = set()
         self._shut_down = False
-        # Queued-input delivery per (workspace, session), for the skip-while-running check.
         # Sessions with a queued or in-flight delivery, so a later pass skips them.
         self._queued: set[_Scope] = set()
         # Keyed by id(connection); each entry holds its connection, so the id stays unique.

@@ -7515,7 +7515,7 @@ async def _launch_runner_on_host_locked(
 
     if recovery is not None:
         launching = replace(recovery, launch_runner_id=new_runner_id)
-        if not await asyncio.to_thread(
+        if not await to_thread_joined(
             conversation_store.replace_session_recovery, conv.id, recovery, launching
         ):
             return _HostLaunchAttempt(
@@ -7528,7 +7528,7 @@ async def _launch_runner_on_host_locked(
         # Only while the runner is still the one this launch read, so a claim a
         # move took meanwhile isn't overwritten. The host may have changed: an
         # admitted launch still goes ahead after its host is revoked.
-        bound_conv = await asyncio.to_thread(
+        bound_conv = await to_thread_joined(
             conversation_store.replace_runner_id,
             conv.id,
             new_runner_id,
@@ -7543,7 +7543,7 @@ async def _launch_runner_on_host_locked(
     _notify_runner_rebound(conv.id)
     if recovery:
         rebound_recovery = replace(recovery, runner_id=new_runner_id)
-        if not await asyncio.to_thread(
+        if not await to_thread_joined(
             conversation_store.replace_session_recovery,
             conv.id,
             recovery,
@@ -7558,7 +7558,7 @@ async def _launch_runner_on_host_locked(
     if bound_conv.runner_last_seen is not None:
         # The new token has not reached the host, so this stamp can only
         # belong to the previous runner. Clear it before launching.
-        await asyncio.to_thread(conversation_store.clear_runner_liveness, new_runner_id)
+        await to_thread_joined(conversation_store.clear_runner_liveness, new_runner_id)
     _logger.info(
         "Session bound to runner",
         extra=debug_event(

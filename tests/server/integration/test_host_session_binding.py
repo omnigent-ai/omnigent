@@ -1992,6 +1992,63 @@ async def test_move_launch_queued_behind_a_refused_relaunch_still_starts(
     assert not is_move_claim(conv.runner_id)
 
 
+async def test_cancelled_relaunch_holds_the_lock_until_its_binding_write_commits(
+    managed_session_env: ManagedSessionEnv,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A relaunch cancelled while its binding write runs in a worker thread keeps the
+    session's relaunch lock until that write commits. A launch that follows reads
+    the new binding and rides it, instead of racing the abandoned write and failing
+    its compare-and-set with ``session_binding_changed``.
+    """
+    import threading
+    from typing import cast
+
+    from omnigent.server.routes._sessions import helpers
+    from omnigent.server.routes._sessions.helpers import _launch_runner_on_host_impl
+
+    env = managed_session_env
+    session_id = await _session_released_from_laptop(env, agent_name="cancelled-relaunch-agent")
+    seen = env.conv_store.get_conversation(session_id)
+    assert seen is not None
+    writing, release = threading.Event(), threading.Event()
+    replace_runner_id = env.conv_store.replace_runner_id
+
+    def write_held_until_released(conversation_id: str, runner_id: str, **kwargs: Any) -> Any:
+        if not writing.is_set():
+            writing.set()
+            release.wait(timeout=10)
+        return replace_runner_id(conversation_id, runner_id, **kwargs)
+
+    monkeypatch.setattr(env.conv_store, "replace_runner_id", write_held_until_released)
+
+    class _Registry:
+        async def admit_launch(self, conn: object, conversation_id: str, **_: object) -> None:
+            return None
+
+    registry = cast(Any, _Registry())
+    host_conn = SimpleNamespace(host_id=_LAPTOP_HOST_ID, pending_launches={})
+    first = asyncio.create_task(
+        _launch_runner_on_host_impl(seen, env.conv_store, registry, host_conn)
+    )
+    assert await asyncio.to_thread(writing.wait, 10)
+    first.cancel()
+    await asyncio.sleep(0)
+    # The abandoned launch still holds the lock while its worker thread writes.
+    assert helpers._relaunch_locks[session_id].locked()
+
+    second = asyncio.create_task(
+        _launch_runner_on_host_impl(seen, env.conv_store, registry, host_conn)
+    )
+    release.set()
+    attempt = await second
+
+    conv = env.conv_store.get_conversation(session_id)
+    assert conv is not None and conv.runner_id is not None
+    assert (attempt.error_code, attempt.runner_id) == (None, conv.runner_id)
+
+
 @pytest.mark.parametrize("runner_id", ["", "runner_other_tab"])
 async def test_runner_change_waits_for_a_move_to_release_its_claim(
     managed_session_env: ManagedSessionEnv,
