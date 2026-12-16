@@ -767,6 +767,37 @@ describe("ComposerMicButton (iOS on-device dictation)", () => {
     expect(startSpy).toHaveBeenCalledTimes(1);
     expect(showToastMock).not.toHaveBeenCalled();
   });
+
+  it("tries the device's transcriber again for another language", async () => {
+    nativeStartMock = vi.fn(async () => {
+      throw new NativeDictationUnavailableError();
+    });
+    const { rerender } = render(<ComposerMicButton lang="xx-XX" onTranscript={vi.fn()} />);
+    await clickMic();
+    act(() => handlers.start?.({}));
+    act(() => handlers.end?.({}));
+
+    nativeStartMock = vi.fn(async () => ({ stop: sessionStopMock, cancel: sessionCancelMock }));
+    rerender(<ComposerMicButton lang="en-US" onTranscript={vi.fn()} />);
+    await clickMic();
+    expect(nativeStartMock).toHaveBeenCalledWith(expect.anything(), "en-US");
+  });
+
+  it("cancels a take that starts after the composer unmounts", async () => {
+    let resolveStart!: (session: SessionStub) => void;
+    nativeStartMock = vi.fn(
+      () =>
+        new Promise<SessionStub>((resolve) => {
+          resolveStart = resolve;
+        }),
+    );
+    const { unmount } = render(<ComposerMicButton onTranscript={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "Voice dictation" }));
+    unmount();
+
+    await act(async () => resolveStart({ stop: sessionStopMock, cancel: sessionCancelMock }));
+    expect(sessionCancelMock).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("ComposerMicButton (server dictation)", () => {

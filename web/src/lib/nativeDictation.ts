@@ -18,6 +18,8 @@ export interface NativeDictationSessionEvents extends DictationSessionEvents {
 }
 
 const STOP_TIMEOUT_MS = 10_000;
+// Covers the first take's download of the language's speech model.
+const START_TIMEOUT_MS = 120_000;
 
 function startError(event: NativeDictationEvent): Error {
   if (event.code === "busy") return new DictationBusyError();
@@ -34,6 +36,7 @@ export class NativeDictationSession {
   private readonly events: NativeDictationSessionEvents;
   private readonly unsubscribe: () => void;
   private stopResolve: ((tail: string) => void) | null = null;
+  private stopping: Promise<string> | null = null;
   private closed = false;
 
   private constructor(
@@ -58,14 +61,21 @@ export class NativeDictationSession {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
     return new Promise((resolve, reject) => {
       let session: NativeDictationSession | null = null;
+      const timeout = setTimeout(() => {
+        unsubscribe();
+        bridge.cancelDictation(id);
+        reject(new Error("Native dictation did not start"));
+      }, START_TIMEOUT_MS);
       const unsubscribe = bridge.onDictation((event) => {
         if (event.id !== id) return;
         if (session) {
           session.handle(event);
         } else if (event.type === "started") {
+          clearTimeout(timeout);
           session = new NativeDictationSession(bridge, id, events, unsubscribe);
           resolve(session);
         } else if (event.type === "error") {
+          clearTimeout(timeout);
           unsubscribe();
           reject(startError(event));
         }
@@ -76,16 +86,14 @@ export class NativeDictationSession {
 
   /** Ends the take once the shell has sent its last finals. */
   stop(): Promise<string> {
+    if (this.stopping) return this.stopping;
     if (this.closed) return Promise.resolve("");
-    return new Promise((resolve) => {
+    this.stopping = new Promise((resolve) => {
       this.stopResolve = resolve;
       this.bridge.stopDictation(this.id);
-      setTimeout(() => {
-        if (this.stopResolve !== resolve) return;
-        this.cancel();
-        resolve("");
-      }, STOP_TIMEOUT_MS);
+      setTimeout(() => this.cancel(), STOP_TIMEOUT_MS);
     });
+    return this.stopping;
   }
 
   cancel(): void {
@@ -99,17 +107,19 @@ export class NativeDictationSession {
     if (event.type === "partial") this.events.onPartial(event.text ?? "");
     else if (event.type === "final") this.events.onFinal(event.text ?? "");
     else if (event.type === "stopped" || event.type === "error") {
-      const resolve = this.stopResolve;
+      const stopRequested = this.stopResolve !== null;
       this.close();
-      if (resolve) resolve("");
-      else if (event.type === "stopped") this.events.onEnded();
+      if (stopRequested) return;
+      if (event.type === "stopped") this.events.onEnded();
       else this.events.onError(event.code ?? "failed");
     }
   }
 
   private close(): void {
     this.closed = true;
+    const resolve = this.stopResolve;
     this.stopResolve = null;
     this.unsubscribe();
+    resolve?.("");
   }
 }

@@ -88,4 +88,29 @@ describe("NativeDictationSession", () => {
     shell.emit({ type: "stopped" });
     expect(next.onEnded).toHaveBeenCalledTimes(1);
   });
+
+  it("cancel settles a pending stop", async () => {
+    const starting = NativeDictationSession.start(sessionEvents(), "en-US");
+    shell.emit({ type: "started" });
+    const session = await starting;
+
+    const stopping = session.stop();
+    expect(session.stop()).toBe(stopping);
+    session.cancel();
+    await expect(stopping).resolves.toBe("");
+    expect(shell.cancelDictation).toHaveBeenCalledTimes(1);
+  });
+
+  it("gives up on a start the shell never answers", async () => {
+    vi.useFakeTimers();
+    try {
+      const starting = NativeDictationSession.start(sessionEvents(), "en-US");
+      const rejected = expect(starting).rejects.toThrow();
+      await vi.advanceTimersByTimeAsync(120_000);
+      await rejected;
+      expect(shell.cancelDictation).toHaveBeenCalledWith(shell.startDictation.mock.lastCall?.[0]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

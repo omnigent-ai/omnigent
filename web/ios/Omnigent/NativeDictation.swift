@@ -29,7 +29,11 @@ final class NativeDictation {
   private var engine: AVAudioEngine?
   private var results: Task<Void, Never>?
   private var previousAudioSession:
-    (category: AVAudioSession.Category, mode: AVAudioSession.Mode, options: AVAudioSession.CategoryOptions)?
+    (
+      category: AVAudioSession.Category, mode: AVAudioSession.Mode,
+      options: AVAudioSession.CategoryOptions
+    )?
+  private var captureObservers: [NSObjectProtocol] = []
 
   init(emit: @escaping (Event) -> Void) {
     self.emit = emit
@@ -46,7 +50,13 @@ final class NativeDictation {
 
   /// Finalizes what was heard, sends the last finals, then "stopped".
   func stop(id: String) {
-    guard takeID == id, !stopping, let analyzer else { return }
+    guard takeID == id, !stopping else { return }
+    // Still starting (e.g. downloading the model): nothing was heard yet.
+    guard let analyzer else {
+      cancel(id: id)
+      emit(Event(id: id, type: "error", code: "failed"))
+      return
+    }
     stopping = true
     stopCapture()
     Task {
@@ -142,6 +152,19 @@ final class NativeDictation {
       block: Self.tapBlock(converter: converter, format: format, input: input))
     engine.prepare()
     try engine.start()
+    // A call, Siri, or a route change stops the engine; end the take with what was heard.
+    let center = NotificationCenter.default
+    captureObservers = [
+      AVAudioSession.interruptionNotification, AVAudioSession.mediaServicesWereResetNotification,
+      .AVAudioEngineConfigurationChange,
+    ].map { name in
+      center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+        let interruption = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+        guard interruption == nil || interruption == AVAudioSession.InterruptionType.began.rawValue
+        else { return }
+        MainActor.assumeIsolated { self?.stopCurrent() }
+      }
+    }
   }
 
   /// Built outside the main actor: the engine calls it on its audio thread.
@@ -172,6 +195,8 @@ final class NativeDictation {
   }
 
   private func stopCapture() {
+    for observer in captureObservers { NotificationCenter.default.removeObserver(observer) }
+    captureObservers = []
     if let engine {
       engine.stop()
       engine.inputNode.removeTap(onBus: 0)
