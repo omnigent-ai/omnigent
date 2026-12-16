@@ -6545,6 +6545,7 @@ async def test_sandbox_reuse_checks_ownership_before_waking(
 async def test_sandbox_start_checks_ownership_before_launching(
     monkeypatch: pytest.MonkeyPatch, host_case: str
 ) -> None:
+    from omnigent.factory import slack_manager_fire
     from omnigent.server.managed_hosts import ManagedLaunchTracker
     from omnigent.server.routes import sessions
 
@@ -6563,6 +6564,7 @@ async def test_sandbox_start_checks_ownership_before_launching(
 
     run_launch = AsyncMock(side_effect=launch)
     fail_run = AsyncMock()
+    clear_marker = AsyncMock()
     monkeypatch.setattr(sessions, "_run_managed_launch", run_launch)
     monkeypatch.setattr(sessions, "_publish_sandbox_status", Mock())
     monkeypatch.setattr(
@@ -6571,7 +6573,7 @@ async def test_sandbox_start_checks_ownership_before_launching(
         lambda _session_id, coro, **_kwargs: asyncio.create_task(coro),
     )
     monkeypatch.setattr(fire_mod, "_end_failed_first_start", fail_run)
-    monkeypatch.setattr(fire_mod, "clear_manager_initializing", AsyncMock())
+    monkeypatch.setattr(slack_manager_fire, "clear_manager_initializing", clear_marker)
     deps = _deps(
         FakeScheduledTaskStore(),
         host_store=FakeHostStore({host_id: host}),
@@ -6596,6 +6598,7 @@ async def test_sandbox_start_checks_ownership_before_launching(
         run_launch.assert_not_awaited()
         assert fail_run.await_args.args[4] == "host_not_owned"
         assert tracker.get("conv_prev").settled.is_set()
+    clear_marker.assert_not_awaited()
 
 
 @pytest.mark.asyncio
