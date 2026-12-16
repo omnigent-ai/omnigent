@@ -90,20 +90,26 @@ def _write_launch_log(
 
 
 @pytest.mark.parametrize(
-    ("listener", "lower_plain_http_port"),
-    [("HTTPS (gRPC)", None), ("HTTPS (gRPC)", 52547), ("HTTP", None)],
-    ids=["tls", "tls_with_lower_plain_http", "plain_http_only"],
+    ("listeners", "lower_plain_http_port"),
+    [
+        (("HTTPS (gRPC)", "HTTPS (gRPC)"), None),
+        (("HTTPS (gRPC)", "HTTPS (gRPC)"), 52547),
+        (("HTTP", "HTTP"), None),
+        (("HTTPS (gRPC)", "HTTP"), None),
+    ],
+    ids=["tls", "tls_with_lower_plain_http", "plain_http_only", "tls_and_plain_http_only"],
 )
 def test_authenticated_discovery_without_socket_attribution(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     authenticated_agy: dict[int, Mock],
-    listener: str,
+    listeners: tuple[str, str],
     lower_plain_http_port: int | None,
 ) -> None:
+    ports = {101: 52548, 102: 52550}
     logs = {
         pid: _write_launch_log(tmp_path / str(pid), pid, port, authenticated_agy[pid], listener)
-        for pid, port in [(101, 52548), (102, 52550)]
+        for (pid, port), listener in zip(ports.items(), listeners, strict=True)
     }
     if lower_plain_http_port is not None:
         with logs[101].open("a") as log:
@@ -111,8 +117,10 @@ def test_authenticated_discovery_without_socket_attribution(
                 "I0916 21:44:59.899400 67 server.go:637] Language server listening on "
                 f"random port at {lower_plain_http_port} for HTTP\n"
             )
-    scheme = "http" if listener == "HTTP" else "https"
-    schemes = {52547: "http", 52548: scheme, 52550: scheme}
+    schemes = {52547: "http"} | {
+        port: "http" if listener == "HTTP" else "https"
+        for port, listener in zip(ports.values(), listeners, strict=True)
+    }
     monkeypatch.setattr(rpc, "_pid_listen_ports", lambda pid: [])
     monkeypatch.setattr(rpc, "_list_loopback_listen_ports", lambda: [52548, 52549, 52550])
     seen: list[tuple[int, str | None]] = []
@@ -139,6 +147,27 @@ def test_authenticated_discovery_without_socket_attribution(
     assert rpc.resolve_language_server_port(_CONVERSATION_ID) == 52550
     assert rpc._csrf_token_for_port(52549) is None
     assert set(seen) == {(52548, "first"), (52550, "second")}
+
+
+def test_rpc_scheme_follows_port_from_plain_http_to_tls(
+    monkeypatch: pytest.MonkeyPatch, authenticated_agy: dict[int, Mock]
+) -> None:
+    serving = {"scheme": "http"}
+    seen: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.scheme)
+        if request.url.scheme != serving["scheme"]:
+            raise httpx.ConnectError("wrong protocol", request=request)
+        return httpx.Response(200, json={"metadata": {"rootConversationId": _CONVERSATION_ID}})
+
+    monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(respond))
+    for scheme in ("http", "https"):
+        serving["scheme"] = scheme
+        assert rpc.discover_language_server_port(101) == 52548
+        seen.clear()
+        assert rpc._conversation_matches(52548, _CONVERSATION_ID)
+        assert seen == [scheme]
 
 
 @pytest.fixture
