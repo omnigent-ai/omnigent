@@ -34,7 +34,7 @@ from omnigent.db.utils import (
     now_epoch,
     run_write_transaction,
 )
-from omnigent.entities import Project
+from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, parse_id
 from omnigent.factory.project_settings import (
@@ -387,6 +387,19 @@ class SqlProjectShareProvider:
                 session.delete(preference)
 
         run_write_transaction(self._session_immediate, "revoke_project_share", write)
+
+    def session_level_from_project(
+        self, project: Project, user_id: str, checked_level: int, conversation: Conversation
+    ) -> int | None:
+        """Derive session access from a grant checked in this same authorization hop."""
+        if type(self) is not SqlProjectShareProvider:
+            return self.session_levels(user_id, [conversation.id]).get(conversation.id)
+        if (
+            conversation.project_id != project.id
+            or conversation.parent_conversation_id is not None
+        ):
+            return None
+        return session_level_via_project(checked_level)
 
     def session_levels(self, user_id: str, session_ids: Sequence[str]) -> dict[str, int]:
         """Levels on sessions filed in projects that have turned Factory on."""

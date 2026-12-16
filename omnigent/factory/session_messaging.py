@@ -12,6 +12,7 @@ from omnigent.factory.instructions import fenced_data
 if TYPE_CHECKING:
     from omnigent.entities import Conversation
     from omnigent.factory.runtime import FactoryRuntime
+    from omnigent.factory.source_intake import IntakeAuthorization
     from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 
 # Clients cannot change this label, even when Factory is disabled.
@@ -23,7 +24,7 @@ class ForwardingDestination:
     session_id: str
     context: str
     source_intake: bool = False
-    project_owner: str | None = None
+    intake_authorization: IntakeAuthorization | None = None
 
 
 def forwarding_destination(

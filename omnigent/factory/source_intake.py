@@ -29,6 +29,41 @@ class IntakeTarget:
     provider: str
 
 
+@dataclass(frozen=True)
+class IntakeAuthorization:
+    project: Project
+    user_id: str | None
+    level: int
+
+    def session_level(
+        self,
+        factory: FactoryRuntime,
+        user_id: str,
+        target_id: str,
+        conversation: Conversation,
+        own_level: int | None,
+    ) -> int | None:
+        """Reuse this hop's grant while applying the destination's session-sharing policy."""
+        if (
+            user_id != self.user_id
+            or conversation.id != target_id
+            or conversation.project_id != self.project.id
+            or conversation.parent_conversation_id is not None
+            or (own_level is not None and own_level >= LEVEL_MANAGE)
+        ):
+            return None
+        provider = factory.access_provider
+        reader = getattr(provider, "session_level_from_project", None)
+        level = (
+            provider.session_levels(user_id, [target_id]).get(target_id)
+            if reader is None
+            else reader(self.project, user_id, self.level, conversation)
+        )
+        from omnigent.stores.project_store.access import GRANTABLE_LEVELS
+
+        return level if level in GRANTABLE_LEVELS else None
+
+
 def is_source_intake(prompt: str) -> bool:
     if not prompt.startswith("<!-- omnigent-trigger "):
         return False
@@ -81,6 +116,12 @@ def bind_intake(prompt: str, task_id: str) -> str:
 def authorized_project(
     factory: FactoryRuntime | None, target: IntakeTarget, owner: str | None
 ) -> Project:
+    return _authorize_project(factory, target, owner).project
+
+
+def _authorize_project(
+    factory: FactoryRuntime | None, target: IntakeTarget, owner: str | None
+) -> IntakeAuthorization:
     """Resolve only a live destination; never change the creator or its accounts."""
     if factory is None or not factory.may_be_enabled():
         raise OmnigentError("Factory is unavailable", code=ErrorCode.FORBIDDEN)
@@ -95,10 +136,14 @@ def authorized_project(
     level = factory.access_provider.level(project, owner)
     if level is None or level < LEVEL_MANAGE:
         raise OmnigentError("Project management access is required", code=ErrorCode.FORBIDDEN)
-    return project
+    return IntakeAuthorization(project, owner, level)
 
 
 def validate_task(factory: FactoryRuntime | None, task: ScheduledTask) -> Project:
+    return _authorize_task(factory, task).project
+
+
+def _authorize_task(factory: FactoryRuntime | None, task: ScheduledTask) -> IntakeAuthorization:
     target = intake_target(task.prompt)
     if (
         target is None
@@ -111,7 +156,7 @@ def validate_task(factory: FactoryRuntime | None, task: ScheduledTask) -> Projec
         or task.workflow_id is not None
     ):
         raise OmnigentError("Invalid private project intake", code=ErrorCode.FORBIDDEN)
-    return authorized_project(factory, target, task.user_id)
+    return _authorize_project(factory, target, task.user_id)
 
 
 def fire_problem(factory: FactoryRuntime | None, task: ScheduledTask) -> tuple[str, str] | None:
@@ -182,7 +227,8 @@ def forwarding_destination(
 
     if task is None or task.state != "active" or task.session_id != source.id:
         raise OmnigentError("Project intake is unavailable", code=ErrorCode.FORBIDDEN)
-    project = validate_task(factory, task)
+    authorization = _authorize_task(factory, task)
+    project = authorization.project
     assert factory is not None
     target = intake_target(task.prompt)
     assert target is not None
@@ -206,5 +252,5 @@ def forwarding_destination(
         "Do not access or change the submitter's private session or source accounts."
     )
     return ForwardingDestination(
-        router.id, context, source_intake=True, project_owner=project.user_id
+        router.id, context, source_intake=True, intake_authorization=authorization
     )

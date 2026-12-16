@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 import uuid
 from collections.abc import Iterator
@@ -1824,6 +1825,11 @@ async def test_private_source_unavailable_pauses_after_one_skip(
         "marker-missing",
         "sharing-read-only",
         "sharing-off",
+        "sharing-read-only-uncapped",
+        "sharing-restricted-uncapped",
+        "custom-session-denied",
+        "custom-session-unknown-level",
+        "custom-project-only",
         "beta-unready",
     ],
 )
@@ -1852,7 +1858,37 @@ async def test_private_source_forward_preserves_manager_author_and_cap(
         from omnigent.server.sharing_settings import write_sharing_mode_override
 
         write_sharing_mode_override(
-            SharingMode.OFF if condition == "sharing-off" else SharingMode.READ_ONLY
+            SharingMode.OFF
+            if condition == "sharing-off"
+            else SharingMode.RESTRICTED_READ_ONLY
+            if condition == "sharing-restricted-uncapped"
+            else SharingMode.READ_ONLY
+        )
+        if condition.endswith("uncapped"):
+            env.app.state.factory_cap_project_levels = False
+    elif condition.startswith("custom-"):
+        from omnigent.factory.share_provider import SqlProjectShareProvider
+        from omnigent.server.auth import LEVEL_MANAGE
+
+        class StricterSessionProvider(SqlProjectShareProvider):
+            def session_levels(self, user_id: str, session_ids: Any) -> dict[str, int]:
+                return dict.fromkeys(session_ids, 5) if condition.endswith("unknown-level") else {}
+
+        class ProjectOnlyProvider(SqlProjectShareProvider):
+            def level(self, project: Any, user_id: str | None) -> int:
+                return LEVEL_MANAGE
+
+        if condition == "custom-project-only":
+            env.shares.grant(env.factory.project(env.project), BOB, LEVEL_READ, actor=ALICE)
+            env.app.state.project_access_provider.inner = ProjectOnlyProvider(env.db_uri)
+        else:
+            env.app.state.project_access_provider.inner = StricterSessionProvider(env.db_uri)
+    if condition.endswith("uncapped") or condition.startswith("custom-"):
+        from omnigent.server.auth import LEVEL_MANAGE
+
+        assert (
+            env.factory.access_provider.level(env.factory.project(env.project), BOB)
+            == LEVEL_MANAGE
         )
     headers = {
         **_bind_runner(env.db_uri, source.id),
@@ -1869,7 +1905,12 @@ async def test_private_source_forward_preserves_manager_author_and_cap(
             with recorded_statements(env.db_uri, own_work_only=True) as sql:
                 result = authorize(*args, **kwargs)
             if kwargs.get("target_id") is not None:
-                project_reads.append(sum("FROM projects" in query for query in sql))
+                project_reads.append(
+                    sum(
+                        len(re.findall(r'\b(?:FROM|JOIN)\s+"?projects\b', query, re.IGNORECASE))
+                        for query in sql
+                    )
+                )
             return result
 
         monkeypatch.setattr(routes_events, "require_orchestration_source", observed_authorize)
@@ -1890,8 +1931,8 @@ async def test_private_source_forward_preserves_manager_author_and_cap(
             return
         assert response.is_success, response.text
         if condition == "allowed":
-            # Intake authorization and destination EDIT access each resolve the project once.
-            assert project_reads and set(project_reads) == {2}
+            # Destination access reuses this hop's project and grant, including joined reads.
+            assert project_reads and set(project_reads) == {1}
         [saved] = env.conversations.list_pending_inputs(env.router)
         assert saved.data.startup_options.factory_level_cap == LEVEL_EDIT
         assert saved.data.startup_options.factory_source_session_id is None

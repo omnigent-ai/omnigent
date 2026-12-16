@@ -477,6 +477,25 @@ def usable_private_manager_session(
     require_target: bool = False,
     source: Conversation | None = None,
 ) -> str | None:
+    source = private_manager_session(
+        factory, task, target_label=target_label, require_target=require_target, source=source
+    )
+    if source is None or source.archived:
+        return None
+    problem = factory.slack_manager_session_problem
+    if problem is not None and problem(task, source) is not None:
+        return None
+    return source.id
+
+
+def private_manager_session(
+    factory: FactoryRuntime,
+    task: ScheduledTask,
+    *,
+    target_label: str | None = None,
+    require_target: bool = False,
+    source: Conversation | None = None,
+) -> Conversation | None:
     """Keep a private continuation with the expected agent, origin and target label."""
     from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
     from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_LOCAL
@@ -492,7 +511,6 @@ def usable_private_manager_session(
         )
     if (
         source is None
-        or source.archived
         or source.project_id is not None
         or source.parent_conversation_id is not None
         or source.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY) != task.id
@@ -503,12 +521,9 @@ def usable_private_manager_session(
         )
     ):
         return None
-    problem = factory.slack_manager_session_problem
-    if problem is not None and problem(task, source) is not None:
-        return None
     permissions = factory.slack_manager_permissions
     if permissions is None:
-        return source.id if task.user_id is None else None
+        return source if task.user_id is None else None
     owner = task.user_id or RESERVED_USER_LOCAL
     grants, after = permissions.list_direct_for_session(source.id, limit=2)
     if (
@@ -518,7 +533,7 @@ def usable_private_manager_session(
         or grants[0].level != LEVEL_OWNER
     ):
         return None
-    return source.id
+    return source
 
 
 def _prepare_manager_session(
@@ -1196,7 +1211,7 @@ def carried_checkpoint(
         previous is None
         or previous.session_id is None
         or factory.conversation_store is None
-        or usable_private_manager_session(factory, previous) is None
+        or private_manager_session(factory, previous) is None
     ):
         return stored
     # Only the newest few messages are read; the manager's reply ends with its checkpoint.
@@ -1280,7 +1295,7 @@ def repair_sandbox_manager(
                 recovery = {**recovery, "older": True}
             if live:
                 assert task is not None
-                valid_session = usable_private_manager_session(factory, task) is not None
+                valid_session = private_manager_session(factory, task) is not None
                 if valid_session and payload.get(INITIALIZING_FIELD) == task.id:
                     _refuse_a_start_in_flight(tasks, task)
                 # The watcher still exists, so its own transcript is the newest state.

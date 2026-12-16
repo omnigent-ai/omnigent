@@ -1719,8 +1719,10 @@ async def test_ticket_thread_labels_validate_both_writes_against_live_links(
 # Guards the checkpoint a connected Repair carries: once, into the first run only, kept by a
 # second Repair; a reviewer would miss it because the stored cursor and the per-run note differ.
 @pytest.mark.asyncio
+@pytest.mark.parametrize("context_full", [False, True])
 async def test_a_connected_repair_carries_the_checkpoint_into_the_first_prompt(
     make: Any,
+    context_full: bool,
 ) -> None:
     from omnigent.entities import MessageData, NewConversationItem
 
@@ -1734,6 +1736,14 @@ async def test_a_connected_repair_carries_the_checkpoint_into_the_first_prompt(
     app.state.factory.conversation_store.append(
         original.session_id, [NewConversationItem(type="message", response_id="t", data=reply)]
     )
+    if context_full:
+        app.state.factory.conversation_store.set_labels(
+            original.session_id,
+            {
+                "omnigent.last_task_error_code": "context_length_exceeded",
+                "omnigent.last_task_error_message": "Context limit reached",
+            },
+        )
 
     def stored() -> Any:
         doc = app.state.factory.beta.get_doc(project, slack_link.BINDING_KIND, binding["id"])

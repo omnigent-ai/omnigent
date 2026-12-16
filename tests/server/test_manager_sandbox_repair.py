@@ -310,12 +310,17 @@ async def _old_watcher(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("misbound", [False, True])
+@pytest.mark.parametrize(
+    "misbound,context_full,as_manager",
+    [(False, False, True), (True, False, True), (False, True, False), (False, True, True)],
+)
 async def test_manager_repairs_only_the_links_bound_private_sandbox_watcher(
     make: Any,  # noqa: F811
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
     misbound: bool,
+    context_full: bool,
+    as_manager: bool,
 ) -> None:
     from omnigent.factory.share_provider import SqlProjectShareProvider
     from omnigent.server.auth import LEVEL_MANAGE
@@ -331,12 +336,21 @@ async def test_manager_repairs_only_the_links_bound_private_sandbox_watcher(
 
         unrelated = await create_test_session(client)
         watcher = app.state.scheduled_task_store.update(watcher.id, session_id=unrelated["id"])
-    _seed_record(app, watcher.session_id)
-    began = int(time.time()) - 20 * 60
-    app.state.scheduled_task_store.create_run(
-        uuid.uuid4().hex, watcher.id, "running", began, conversation_id=watcher.session_id
-    )
-    factory.conversation_store.set_session_live_status(watcher.session_id, "running")
+    facts = _seed_record(app, watcher.session_id)
+    if context_full:
+        factory.conversation_store.set_labels(
+            watcher.session_id,
+            {
+                "omnigent.last_task_error_code": "context_length_exceeded",
+                "omnigent.last_task_error_message": "Context limit reached",
+            },
+        )
+    else:
+        began = int(time.time()) - 20 * 60
+        app.state.scheduled_task_store.create_run(
+            uuid.uuid4().hex, watcher.id, "running", began, conversation_id=watcher.session_id
+        )
+        factory.conversation_store.set_session_live_status(watcher.session_id, "running")
     stopped = []
 
     async def stop(_request: Any, session_id: str, owner: str) -> None:
@@ -344,20 +358,31 @@ async def test_manager_repairs_only_the_links_bound_private_sandbox_watcher(
         factory.conversation_store.set_session_live_status(session_id, "idle")
 
     monkeypatch.setattr(app.state, "role_session_stop", stop, raising=False)
-    response = await client.post(f"{_links(project)}/{binding['id']}/repair", headers=BOB_HEADERS)
+    response = await client.post(
+        f"{_links(project)}/{binding['id']}/repair", headers=BOB_HEADERS if as_manager else {}
+    )
     assert response.status_code == 200, response.text
-    assert stopped == ([] if misbound else [(watcher.session_id, ALICE)])
+    assert stopped == ([] if misbound or context_full else [(watcher.session_id, ALICE)])
     if misbound:
         assert (
             factory.conversation_store.get_conversation(watcher.session_id).live_status
             == "running"
         )
         assert not (await _shown(client, project, binding["id"]))["manager_recovery"]["complete"]
-    assert "manager_task_id" not in response.json() and "manager_recovery" not in response.json()
+    if as_manager:
+        assert (
+            "manager_task_id" not in response.json() and "manager_recovery" not in response.json()
+        )
     shown = await _shown(client, project, binding["id"])
     replacement = app.state.scheduled_task_store.get(shown["manager_task_id"])
     assert replacement.user_id == ALICE and replacement.execution_target == "managed_sandbox"
     assert app.state.scheduled_task_store.get(watcher.id).state == "deleted"
+    if context_full:
+        from omnigent.factory.beta.slack_recovery import RECOVERY_FIELD, recovery_residual
+
+        record = _binding_payload(app, project, binding["id"])[RECOVERY_FIELD]
+        replacement, prompt = await _deliver(app, replacement.id, fake, monkeypatch)
+        _assert_full_record(prompt, recovery_residual(record), facts)
 
 
 def _crash_once(monkeypatch: Any, owner: Any, name: str, error: Exception) -> None:

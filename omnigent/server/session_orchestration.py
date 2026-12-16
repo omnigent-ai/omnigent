@@ -358,16 +358,28 @@ def require_orchestration_source(
         if intake:
             from omnigent.server.routes._auth_helpers import require_access_and_level_sync
 
+            if (
+                destination is None
+                or not destination.source_intake
+                or destination.intake_authorization is None
+            ):
+                raise OmnigentError("Project intake is unavailable", code=ErrorCode.FORBIDDEN)
+            authorization = destination.intake_authorization
             access = require_access_and_level_sync(
-                user_id, target_id, LEVEL_EDIT, permissions, conversations
+                user_id,
+                target_id,
+                LEVEL_EDIT,
+                permissions,
+                conversations,
+                project_level_resolver=lambda conversation, own_level: authorization.session_level(
+                    request.app.state.factory, user_id, target_id, conversation, own_level
+                ),
             )
             target = access.conversation or conversations.get_conversation(target_id)
             if target is None or target.archived or is_session_closed(target.labels, target.title):
                 raise OmnigentError("Project intake is unavailable", code=ErrorCode.FORBIDDEN)
-            if destination is None or not destination.source_intake:
-                raise OmnigentError("Project intake is unavailable", code=ErrorCode.FORBIDDEN)
             # Only the cap gate uses the project owner; the Manager remains the sender.
-            request.state.factory_intake_project_owner = destination.project_owner
+            request.state.factory_intake_project_owner = authorization.project.user_id
             request.state.factory_same_project_message = False
             return source
         target = destination_root()
