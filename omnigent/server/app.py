@@ -13,7 +13,7 @@ import posixpath
 import re
 import tarfile
 import time
-from collections.abc import AsyncIterator, Callable, Iterable, Mapping
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, asynccontextmanager, suppress
 from dataclasses import dataclass
 from functools import partial
@@ -42,7 +42,6 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from omnigent._platform import resolve_repo_symlink
 from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
 from omnigent.db.account_authority import account_authority_scope
-from omnigent.db.db_models import InvalidUuidError
 from omnigent.db.envelope import EnvelopeCipherUnavailableError, EnvelopeDecodeError
 from omnigent.db.utils import shared_read_scope
 from omnigent.debug_logging import (
@@ -66,8 +65,6 @@ from omnigent.errors import (
     OmnigentError,
     RateLimitedError,
     WrongReplicaError,
-    is_cancelled_rpc_error,
-    is_permission_denied_rpc_error,
 )
 from omnigent.extensions import ExtensionPluginState
 from omnigent.extensions.assets import (
@@ -144,6 +141,7 @@ from omnigent.server.feature_flags import (
     serve_feature_flags,
 )
 from omnigent.server.fork_environment_instructions import ForkEnvironmentInstructionsProvider
+from omnigent.server.known_errors import known_exception_error
 from omnigent.server.managed_hosts import ManagedSandboxDeployment
 from omnigent.server.managed_sandbox_reaper import ManagedSandboxReaper
 from omnigent.server.mcp_gateway import McpGatewayBackend
@@ -962,6 +960,35 @@ def _session_id_from_request(request: Request) -> str | None:
     """
     match = _SESSION_PATH_RE.search(request.url.path)
     return match.group(1) if match else None
+
+
+# A 422 audit row names each rejected field by its location and pydantic's built-in
+# error type, not by the rejected value. Integer indices become "*" and any part that
+# isn't identifier-shaped "?"; an identifier-shaped dictionary key is kept as sent.
+_VALIDATION_AUDIT_MAX_ERRORS = 8
+_VALIDATION_AUDIT_MAX_DEPTH = 12
+_VALIDATION_AUDIT_PART_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+
+
+def _validation_audit_part(part: object) -> str:
+    if isinstance(part, int):
+        return "*"
+    if isinstance(part, str) and _VALIDATION_AUDIT_PART_RE.fullmatch(part):
+        return part
+    return "?"
+
+
+def _validation_audit_errors(errors: Sequence[Any]) -> str:
+    """``loc.path:error_type`` for the first few validation errors, ``;``-joined."""
+    entries = []
+    for error in errors[:_VALIDATION_AUDIT_MAX_ERRORS]:
+        if not isinstance(error, Mapping):
+            continue
+        loc = error.get("loc")
+        parts = tuple(loc)[:_VALIDATION_AUDIT_MAX_DEPTH] if isinstance(loc, (list, tuple)) else ()
+        path = ".".join(_validation_audit_part(part) for part in parts) or "?"
+        entries.append(f"{path}:{_validation_audit_part(error.get('type'))}")
+    return ";".join(entries)
 
 
 def _error_audit_extra(
@@ -3264,6 +3291,7 @@ def create_app(
                     dispatch_enabled=dispatch_hooks.dispatch_enabled,
                     poll_interval=dispatch_hooks.poll_interval,
                     fire_stagger=dispatch_hooks.fire_stagger,
+                    trigger_poll_policy=dispatch_hooks.trigger_poll_policy,
                     # Skipping assumes the built-in executor's continued-session delivery.
                     busy_until=(
                         build_busy_until(fire_deps) if dispatch_hooks.on_fire is None else None
@@ -4291,6 +4319,12 @@ def create_app(
             error_impact=exc.impact.value,
             error_phase=exc.phase.value,
         )
+        # An import rejected before its stream starts (host offline, unreachable, ...)
+        # is a 4xx whose only specific signal is the import code in the body; record it
+        # too.
+        import_code = exc.fields.get("import_code")
+        if isinstance(import_code, str):
+            add_audit_attrs(import_code=import_code)
         if exc.code in {ErrorCode.RUNNER_UNAVAILABLE, ErrorCode.SANDBOX_STARTING}:
             # A session state, not a fault: the user's machine is asleep, the
             # host disconnected or the sandbox is still starting, and clients
@@ -4355,10 +4389,12 @@ def create_app(
                     error_phase=exc.phase.value,
                 ),
             )
+        # ``fields`` only add to the error object: ``code``/``message`` keep the
+        # shape every existing client parses.
         error: dict[str, Any] = (
-            _wrong_replica_error_body(request, exc)
+            {**exc.fields, **_wrong_replica_error_body(request, exc)}
             if isinstance(exc, WrongReplicaError)
-            else {"code": exc.code, "message": exc.message}
+            else {**exc.fields, "code": exc.code, "message": exc.message}
         )
         if getattr(exc, "details", None):
             error["details"] = exc.details
@@ -4395,6 +4431,11 @@ def create_app(
             error_impact=ErrorImpact.BENIGN.value,
             error_phase=ErrorPhase.REQUEST.value,
         )
+        errors = exc.errors()
+        add_audit_attrs(
+            validation_error_count=str(len(errors)),
+            validation_errors=_validation_audit_errors(errors),
+        )
         return await request_validation_exception_handler(request, exc)
 
     @app.exception_handler(ConversationNotFoundError)
@@ -4416,12 +4457,14 @@ def create_app(
         :param exc: The store's not-found error.
         :returns: A 404 JSON response with the ``not_found`` code.
         """
+        not_found = known_exception_error(exc, request.url.path)
+        assert not_found is not None  # a missing conversation is always mapped
         add_audit_attrs(
-            code=str(ErrorCode.NOT_FOUND),
-            http_status="404",
-            error_category=ErrorCategory.USER.value,
-            error_impact=ErrorImpact.BENIGN.value,
-            error_phase=ErrorPhase.REQUEST.value,
+            code=str(not_found.code),
+            http_status=str(not_found.http_status),
+            error_category=not_found.category.value,
+            error_impact=not_found.impact.value,
+            error_phase=not_found.phase.value,
         )
         # Keep a trace: usually a caller referencing a deleted row, but this
         # branch would otherwise mask a server-side id-threading defect. The
@@ -4433,13 +4476,13 @@ def create_app(
             extra=_error_audit_extra(
                 request,
                 phase="not_found",
-                code=str(ErrorCode.NOT_FOUND),
-                http_status="404",
+                code=str(not_found.code),
+                http_status=str(not_found.http_status),
             ),
         )
         return JSONResponse(
-            status_code=404,
-            content={"error": {"code": ErrorCode.NOT_FOUND, "message": "Not found."}},
+            status_code=not_found.http_status,
+            content={"error": {"code": not_found.code, "message": not_found.message}},
         )
 
     @app.exception_handler(EnvelopeCipherUnavailableError)
@@ -4447,17 +4490,10 @@ def create_app(
     async def _handle_envelope_error(
         request: Request, exc: EnvelopeCipherUnavailableError | EnvelopeDecodeError
     ) -> JSONResponse:
-        unavailable = isinstance(exc, EnvelopeCipherUnavailableError)
-        code = (
-            ErrorCode.STORAGE_UNAVAILABLE if unavailable else ErrorCode.STORED_CONTENT_UNREADABLE
-        )
-        message = (
-            "Stored content is temporarily unavailable."
-            if unavailable
-            else "Stored content could not be read."
-        )
-        response = await _handle_omnigent_error(request, OmnigentError(message, code=code))
-        if unavailable:
+        error = known_exception_error(exc, request.url.path)
+        assert error is not None  # every envelope failure is mapped
+        response = await _handle_omnigent_error(request, error)
+        if error.code == ErrorCode.STORAGE_UNAVAILABLE:
             response.headers["Retry-After"] = "1"
         return response
 
@@ -4483,23 +4519,24 @@ def create_app(
         """
         if isinstance(exc.orig, EnvelopeCipherUnavailableError | EnvelopeDecodeError):
             return await _handle_envelope_error(request, exc.orig)
-        if isinstance(exc.orig, InvalidUuidError):
+        malformed_id = known_exception_error(exc, request.url.path)
+        if malformed_id is not None:
             # A malformed id is caller-side input (a value no row can ever
             # address), not a human referencing a real-but-gone one.
             add_audit_attrs(
-                code=str(ErrorCode.NOT_FOUND),
-                http_status="404",
-                error_category=ErrorCategory.USER.value,
-                error_impact=ErrorImpact.BENIGN.value,
-                error_phase=ErrorPhase.REQUEST.value,
+                code=str(malformed_id.code),
+                http_status=str(malformed_id.http_status),
+                error_category=malformed_id.category.value,
+                error_impact=malformed_id.impact.value,
+                error_phase=malformed_id.phase.value,
             )
             # Keep a trace: a malformed id is usually a client bug, but this
             # branch would otherwise mask a server-side id-generation defect
             # as a routine 404.
             _logger.debug("Malformed id mapped to 404: %s", exc.orig)
             return JSONResponse(
-                status_code=404,
-                content={"error": {"code": ErrorCode.NOT_FOUND, "message": "Not found."}},
+                status_code=malformed_id.http_status,
+                content={"error": {"code": malformed_id.code, "message": malformed_id.message}},
             )
         _logger.error(
             "Database error: %s",
@@ -4538,15 +4575,13 @@ def create_app(
         :param exc: The unhandled exception.
         :returns: A 500 JSON response with ``internal_error`` code.
         """
-        if is_cancelled_rpc_error(exc):
+        known = known_exception_error(exc, request.url.path)
+        if known is not None and known.code == ErrorCode.UPSTREAM_CANCELLED:
             # A peer-cancelled backing call (upstream teardown/restart) is an
             # expected, retryable condition, not a fault: attribute it as
             # transient upstream at WARNING — keeping the ERROR stream for real
             # 500s — and answer with the coded 499 via the standard handler.
-            cancelled = OmnigentError(
-                "The backing service cancelled the call; please retry.",
-                code=ErrorCode.UPSTREAM_CANCELLED,
-            )
+            cancelled = known
             _logger.warning(
                 "Upstream call cancelled by its peer: %s",
                 exc,
@@ -4563,16 +4598,11 @@ def create_app(
                 ),
             )
             return await _handle_omnigent_error(request, cancelled)
-        if is_permission_denied_rpc_error(exc):
+        if known is not None and known.code == ErrorCode.UPSTREAM_PERMISSION_DENIED:
             # An upstream PERMISSION_DENIED (e.g. a proxied workspace-hierarchy
             # 403) is an access outcome, not a fault: answer the coded 403 naming
             # the resource instead of an unhandled 500 on every client retry.
-            denied = OmnigentError(
-                f"Access to {request.url.path} was denied by a backing "
-                "service. Verify you still have access to the underlying "
-                "resource, or ask an administrator to grant it.",
-                code=ErrorCode.UPSTREAM_PERMISSION_DENIED,
-            )
+            denied = known
             _logger.warning(
                 "Upstream call denied by a backing service: %s",
                 exc,

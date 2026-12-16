@@ -22,7 +22,9 @@ from omnigent.harnesses.claude_native.bridge import (
     BRIDGE_ID_LABEL_KEY,
     CLAUDE_FRAMEWORK_CONTEXT_FILE,
     CLAUDE_FRAMEWORK_CONTEXT_PROMPT_FILE,
+    CLAUDE_INSTRUCTIONS_UPDATE_FILE,
     CLAUDE_STARTUP_CONTEXT_FILE,
+    CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE,
     _offset_after_last_main_reply,
     approval_wait_marker_path,
     hold_approval_wait_marker,
@@ -190,8 +192,12 @@ def main(argv: list[str] | None = None) -> int:
         return _main_evaluate_policy(raw_argv[1:])
     if raw_argv and raw_argv[0] == "route-turn":
         return _main_route_turn(raw_argv[1:])
-    if raw_argv and raw_argv[0] in ("framework-context", "startup-context"):
-        return _main_framework_context(raw_argv[1:], startup=raw_argv[0] == "startup-context")
+    if raw_argv and raw_argv[0] in ("framework-context", "startup-context", "instructions-update"):
+        return _main_framework_context(
+            raw_argv[1:],
+            startup=raw_argv[0] == "startup-context",
+            instructions_update=raw_argv[0] == "instructions-update",
+        )
     # Backwards compat: older bridge dirs may still reference the
     # pre-tool-use subcommand before the terminal is restarted.
     if raw_argv and raw_argv[0] == "pre-tool-use":
@@ -1422,23 +1428,47 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def _main_framework_context(argv: list[str], *, startup: bool = False) -> int:
+def _main_framework_context(
+    argv: list[str], *, startup: bool = False, instructions_update: bool = False
+) -> int:
     """Return persistent startup context or consume one pending prompt notice."""
     args = _parse_evaluate_policy_args(argv)
     payload = sys.stdin.read()
     filename = CLAUDE_STARTUP_CONTEXT_FILE if startup else CLAUDE_FRAMEWORK_CONTEXT_FILE
+    if instructions_update:
+        filename = CLAUDE_INSTRUCTIONS_UPDATE_FILE
     path = Path(args.bridge_dir) / filename
     prompt_path = Path(args.bridge_dir) / CLAUDE_FRAMEWORK_CONTEXT_PROMPT_FILE
+    claimed_path = None
     try:
-        text = path.read_text(encoding="utf-8")
+        if instructions_update:
+            claimed = path.with_name(f"{path.name}.{secrets.token_hex(16)}.claimed")
+            os.rename(path, claimed)
+            claimed_path = path = claimed
+        if startup:
+            text = ""
+            with contextlib.suppress(FileNotFoundError):
+                text = path.read_text(encoding="utf-8")
+            with contextlib.suppress(FileNotFoundError):
+                current = (path.parent / CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE).read_text(
+                    encoding="utf-8"
+                )
+                text = "\n\n".join(part for part in (current, text) if part)
+        else:
+            text = path.read_text(encoding="utf-8")
         if not startup:
-            if not _context_matches_prompt(prompt_path, payload):
+            if not instructions_update and not _context_matches_prompt(prompt_path, payload):
                 # Another prompt's context, e.g. one written after Claude queued this prompt.
                 return 0
-            path.unlink(missing_ok=True)
-            prompt_path.unlink(missing_ok=True)
+            if not instructions_update:
+                path.unlink(missing_ok=True)
+                prompt_path.unlink(missing_ok=True)
     except OSError:
         return 0
+    finally:
+        if claimed_path is not None:
+            with contextlib.suppress(OSError):
+                claimed_path.unlink(missing_ok=True)
     if text:
         sys.stdout.write(
             json.dumps(

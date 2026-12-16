@@ -17,12 +17,13 @@ import {
   usePaletteCommandsStore,
 } from "@/store/paletteCommands";
 
-import type { UserMessageBlock } from "@/lib/blocks";
+import type { ElicitationBlock, UserMessageBlock } from "@/lib/blocks";
 import type * as HotkeysModule from "@/lib/hotkeys";
 import { writePeerSessionMessageDisplay } from "@/lib/peerSessionMessagePreferences";
 import { useChatStore } from "@/store/chatStore";
 
 import { useStopResponsePaletteCommand } from "./stopResponse";
+import { ApprovalAnswerableContext } from "@/components/blocks/ApprovalCard";
 import { Transcript } from "./Transcript";
 import { NO_PROMPT_YET } from "./latestMessageCommands";
 import { AT_NEWEST_MESSAGE, TranscriptPaletteCommands } from "./TranscriptPaletteCommands";
@@ -360,26 +361,29 @@ describe("useStopResponsePaletteCommand", () => {
 });
 
 /** The real transcript of conversation c1, holding whatever `useChatStore` holds. */
-function renderTranscript(quickPick: boolean) {
+function renderTranscript(quickPick: boolean, readOnly = false, answerable = true) {
   const Flag = withFlag(quickPick);
   render(
     <QueryClientProvider client={new QueryClient()}>
       <MemoryRouter initialEntries={["/c/c1"]}>
         <Flag>
-          <Transcript
-            setConversationEl={vi.fn()}
-            containerEl={null}
-            scroller={null}
-            setScroller={vi.fn()}
-            sendScrollNonce={0}
-            hasMoreHistory={false}
-            loadingMoreHistory={false}
-            isMobileViewport={false}
-            showsWorking={false}
-            agentsError={null}
-            sandboxLaunching={false}
-            spacerMeasureRef={{ current: null }}
-          />
+          <ApprovalAnswerableContext.Provider value={answerable}>
+            <Transcript
+              setConversationEl={vi.fn()}
+              containerEl={null}
+              scroller={null}
+              setScroller={vi.fn()}
+              sendScrollNonce={0}
+              hasMoreHistory={false}
+              loadingMoreHistory={false}
+              isMobileViewport={false}
+              showsWorking={false}
+              agentsError={null}
+              sandboxLaunching={false}
+              spacerMeasureRef={{ current: null }}
+              readOnly={readOnly}
+            />
+          </ApprovalAnswerableContext.Provider>
         </Flag>
       </MemoryRouter>
     </QueryClientProvider>,
@@ -440,5 +444,43 @@ describe("Transcript message steps", () => {
     });
     act(() => command("Go to next message").run());
     expect(landedOn).toEqual(["u2", "u1", "u2"]);
+  });
+});
+
+describe("Transcript pending approvals", () => {
+  it.each([
+    [
+      "a read-only session",
+      true,
+      true,
+      "This session is read only, so this request can't be answered here.",
+    ],
+    [
+      "a viewer without edit access",
+      false,
+      false,
+      "Only people with edit access can answer this request.",
+    ],
+  ])("hides a pending approval's verdict actions for %s", (_case, readOnly, answerable, notice) => {
+    // WHY: the chat passes session state and viewer access apart, each with its own text.
+    const pending: ElicitationBlock = {
+      type: "elicitation",
+      ctx: { agent: null, depth: 0, turn: 0, timestamp: 0, responseId: "r1", itemId: null },
+      elicitationId: "elic_1",
+      targetSessionId: null,
+      message: "Allow shell command?",
+      phase: "tool_call",
+      policyName: "ask-before-shell",
+      contentPreview: "{}",
+      requestedSchema: {},
+      url: null,
+      status: "pending",
+      response: null,
+    };
+    useChatStore.setState({ conversationId: "c1", blocks: [pending] });
+    renderTranscript(false, readOnly, answerable);
+
+    expect(screen.getByText(notice)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Approve/ })).toBeNull();
   });
 });
