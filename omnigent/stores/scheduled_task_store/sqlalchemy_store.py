@@ -1050,6 +1050,7 @@ def _newest_run(workspace_id: int, task_id: str, *where: ColumnElement[bool]) ->
     return (
         select(
             SqlScheduledTaskRun.id,
+            SqlScheduledTaskRun.scheduled_task_id,
             SqlScheduledTaskRun.status,
             SqlScheduledTaskRun.trigger_kind,
             SqlScheduledTaskRun.conversation_id,
@@ -1067,7 +1068,13 @@ def _newest_run(workspace_id: int, task_id: str, *where: ColumnElement[bool]) ->
     )
 
 
-def _latest_run(session: Session, workspace_id: int, task_id: str) -> Row[Any] | None:
+def _latest_run(
+    session: Session,
+    workspace_id: int,
+    task_id: str,
+    *,
+    newest: Row[Any] | None = None,
+) -> Row[Any] | None:
     """The task's newest run, passing over retries that never started.
 
     The failure behind such a retry is the newest run that says how the task went.
@@ -1076,7 +1083,8 @@ def _latest_run(session: Session, workspace_id: int, task_id: str) -> Row[Any] |
     newest run is one, this seeks ``ix_scheduled_task_runs_task_status`` once per
     other status and kind for the newest run of each, and returns the newest of those.
     """
-    newest = session.execute(_newest_run(workspace_id, task_id)).first()
+    if newest is None:
+        newest = session.execute(_newest_run(workspace_id, task_id)).first()
     if newest is None or not _is_skipped_retry(newest.status, newest.trigger_kind):
         return newest
     candidates = session.execute(
@@ -2196,7 +2204,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         limit: int = 50,
         exclude_agent_ids: frozenset[str] = frozenset(),
     ) -> tuple[builtins.list[AutomationFailure], tuple[int, str] | None]:
-        """Bound discovery by the owner/task index, then read one indexed run/task."""
+        """Bound discovery by the owner/task index, then batch indexed newest-run reads."""
         if not 1 <= limit <= 100:
             raise ValueError("limit must be between 1 and 100")
         with self._session("list_inbox_failures") as session:
@@ -2227,18 +2235,35 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             ).all()
             page = tasks[:limit]
             cursor = (page[-1].created_at, page[-1].id) if len(tasks) > limit else None
+            # Filter after paging to bound scans even through deleted/rotated owners
+            # and timers, whose missed wakes belong to their sessions, not the Inbox.
+            page = [
+                task
+                for task in page
+                if task.user_id == owner_user_id
+                and task.kind != _TIMER_KIND
+                and task.state != encode_scheduled_task_state("deleted")
+                and (not check_generation or task.account_generation == generation)
+            ]
+            if not page:
+                return [], cursor
+            # The task-page cap bounds the UNION to 100 indexed one-row reads.
+            newest_runs = {
+                run.scheduled_task_id: run
+                for run in session.execute(
+                    union_all(
+                        *(
+                            select(_newest_run(current_workspace_id(), task.id).subquery())
+                            for task in page
+                        )
+                    )
+                )
+            }
             failures = []
             for task in page:
-                # Filter after paging to bound scans even through deleted/rotated owners
-                # and timers, whose missed wakes belong to their sessions, not the Inbox.
-                if (
-                    task.user_id != owner_user_id
-                    or task.kind == _TIMER_KIND
-                    or task.state == encode_scheduled_task_state("deleted")
-                    or (check_generation and task.account_generation != generation)
-                ):
-                    continue
-                run = _latest_run(session, current_workspace_id(), task.id)
+                run = newest_runs.get(task.id)
+                if run is not None and _is_skipped_retry(run.status, run.trigger_kind):
+                    run = _latest_run(session, current_workspace_id(), task.id, newest=run)
                 if run is not None and (
                     run.status == encode_scheduled_task_run_status("failed")
                     and run.conversation_id is None

@@ -14,6 +14,7 @@ import {
   withBranchChoice,
   withBranchPullRequest,
 } from "@/lib/branchPullRequest";
+import { githubReadBudgetEnabled } from "@/lib/capabilities";
 import { readPullRequestRpc } from "@/lib/pullRequestRpc";
 import { pacedPollInterval } from "@/lib/pullRequestPolling";
 import { usePullRequestMethodServed } from "@/pullRequestPage/pullRequestPageRoute";
@@ -68,9 +69,13 @@ export function useBranchPullRequest(
     enabled: active,
     retry: false,
     staleTime: 30_000,
+    // With the read budget on, a branch whose PR was found isn't asked again until a refresh.
     refetchInterval:
       active && poll
-        ? (current) => pacedPollInterval(current, BRANCH_POLL_MS, null, { idlePaced: true })
+        ? (current) =>
+            githubReadBudgetEnabled() && current.state.data?.status === "found"
+              ? false
+              : pacedPollInterval(current, BRANCH_POLL_MS, null, { idlePaced: true })
         : false,
     refetchIntervalInBackground: false,
   });

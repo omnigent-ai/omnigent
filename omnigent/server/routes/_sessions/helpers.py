@@ -360,7 +360,7 @@ from omnigent.server.schemas import (
 )
 from omnigent.server.session_instructions import (
     current_session_skills,
-    with_session_instructions,
+    session_init_payload_with_window,
 )
 from omnigent.server.session_metadata_logging import harness_attributes
 from omnigent.server.session_provenance import with_execution_source
@@ -4244,7 +4244,10 @@ def _find_claude_native_subagent_child(
     after: str | None = None
     while True:
         page = conversation_store.find_sub_agent_children_by_label_page(
-            parent_id, {_CLAUDE_NATIVE_SUBAGENT_ID_LABEL_KEY: [subagent_id]}, after=after
+            parent_id,
+            {_CLAUDE_NATIVE_SUBAGENT_ID_LABEL_KEY: [subagent_id]},
+            after=after,
+            include_archived=True,
         )
         for child in page.data:
             if child.labels.get(_CLAUDE_NATIVE_SUBAGENT_ID_LABEL_KEY) == subagent_id:
@@ -4275,7 +4278,10 @@ def _find_acp_subagent_child(
     after: str | None = None
     while True:
         page = conversation_store.find_sub_agent_children_by_label_page(
-            parent_id, {_ACP_SUBAGENT_ID_LABEL_KEY: [subagent_id]}, after=after
+            parent_id,
+            {_ACP_SUBAGENT_ID_LABEL_KEY: [subagent_id]},
+            after=after,
+            include_archived=True,
         )
         for child in page.data:
             if child.labels.get(_ACP_SUBAGENT_ID_LABEL_KEY) == subagent_id:
@@ -4428,6 +4434,7 @@ def _find_subagent_child_by_title(
         page = conversation_store.list_conversations(
             kind="sub_agent",
             parent_conversation_id=parent_id,
+            title=title,
             limit=100,
             after=after,
             include_archived=include_archived,
@@ -4816,7 +4823,10 @@ def _find_codex_native_subagent_child(
     after: str | None = None
     while True:
         page = conversation_store.find_sub_agent_children_by_label_page(
-            parent_id, {_CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY: [thread_id]}, after=after
+            parent_id,
+            {_CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY: [thread_id]},
+            after=after,
+            include_archived=True,
         )
         for child in page.data:
             if child.labels.get(_CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY) == thread_id:
@@ -5116,7 +5126,10 @@ def _find_devin_native_subagent_child(
     after: str | None = None
     while True:
         page = conversation_store.find_sub_agent_children_by_label_page(
-            parent_id, {_DEVIN_NATIVE_SUBAGENT_AGENT_ID_LABEL_KEY: [agent_id]}, after=after
+            parent_id,
+            {_DEVIN_NATIVE_SUBAGENT_AGENT_ID_LABEL_KEY: [agent_id]},
+            after=after,
+            include_archived=True,
         )
         for child in page.data:
             if child.labels.get(_DEVIN_NATIVE_SUBAGENT_AGENT_ID_LABEL_KEY) == agent_id:
@@ -12601,6 +12614,7 @@ def _reject_server_reserved_label_seed(
     if any(key.startswith(FAMILY_PIN_LABEL_PREFIX) for key in labels):
         raise OmnigentError("Family pins are server-owned", code=ErrorCode.INVALID_INPUT)
     from omnigent.stores.conversation_store import (
+        AUTO_COMPACT_WINDOW_LABEL_KEY,
         FACTORY_STARTED_BY_LABEL_KEY,
         FACTORY_STOPPED_BY_LABEL_KEY,
         PROJECT_IDENTITY_LABEL_KEY,
@@ -12627,6 +12641,13 @@ def _reject_server_reserved_label_seed(
         raise OmnigentError(
             "The project identity label is server-owned", code=ErrorCode.INVALID_INPUT
         )
+    if AUTO_COMPACT_WINDOW_LABEL_KEY in labels:
+        if not at_creation:
+            raise OmnigentError(
+                "The auto-compaction window is server-owned", code=ErrorCode.INVALID_INPUT
+            )
+        # Clients copy a snapshot's labels on /clear; the server sets the window itself.
+        del labels[AUTO_COMPACT_WINDOW_LABEL_KEY]
     for key in list(labels):
         if key.startswith(LOOP_TIMER_LABEL_PREFIX):
             if not at_creation:
@@ -13148,7 +13169,7 @@ async def _notify_runner_of_bundled_child(
                 # The route forwards any initial input itself right after
                 # this notify, so a recovery turn would run it twice.
                 body = await with_execution_source(
-                    await with_session_instructions(
+                    await session_init_payload_with_window(
                         build_runner_session_init_payload(
                             conversation,
                             server_version=VERSION,
