@@ -251,18 +251,34 @@ async def run_write(
         except BaseException:
             # The write may have committed before the failure. An error response carries no
             # background tasks, so its triggers and push run now, bounded, before it goes out.
-            if changes:
-                if session_triggers.records_ticket_writes():
-                    await _record_triggers(list(changes))
-                if push is not None:
-                    await push.after_write(list(changes))
+            await handle_ticket_writes(None, push, changes)
             raise
-    if changes:
-        if session_triggers.records_ticket_writes():
-            background.add_task(_record_triggers, list(changes))
-        if push is not None:
-            background.add_task(push.after_write, list(changes))
+    await handle_ticket_writes(background, push, changes)
     return result
+
+
+async def handle_ticket_writes(
+    background: BackgroundTasks | None,
+    push: Any,
+    changes: list[TicketActivityChange],
+) -> None:
+    """Push *changes* and, without a ticket listener, record their triggers.
+
+    With *background*, both run after the response, in that request's background tasks;
+    without it they run now, bounded, for a caller whose request is still open.
+    """
+    if not changes:
+        return
+    if background is None:
+        if session_triggers.records_ticket_writes():
+            await _record_triggers(list(changes))
+        if push is not None:
+            await push.after_write(list(changes))
+        return
+    if session_triggers.records_ticket_writes():
+        background.add_task(_record_triggers, list(changes))
+    if push is not None:
+        background.add_task(push.after_write, list(changes))
 
 
 def create_ticket_router(access: FactoryAccess) -> APIRouter:

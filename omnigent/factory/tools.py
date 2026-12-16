@@ -54,6 +54,7 @@ from omnigent.factory.intake import FileTicket, file_ticket
 from omnigent.factory.notifications import tool_turn
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.router_source import require_router_source
+from omnigent.factory.runtime import collect_ticket_writes
 from omnigent.factory.session_control import interrupt_session
 from omnigent.factory.stages import project_stages
 from omnigent.factory.ticket_routes import (
@@ -62,6 +63,7 @@ from omnigent.factory.ticket_routes import (
     SessionLink,
     TicketCreate,
     TicketEdit,
+    handle_ticket_writes,
 )
 from omnigent.factory.ticket_store import EVENT_PAGE_MAX, TICKET_PAGE_MAX
 from omnigent.factory.work_rules import WORK_RULES_SETTING, project_work_rules
@@ -903,6 +905,29 @@ class FactoryTools:
         return None
 
     async def call(
+        self,
+        conversation: Conversation,
+        name: str,
+        arguments: dict[str, Any],
+        actor: dict[str, str] | None,
+        *,
+        request: Request | None = None,
+    ) -> dict[str, Any]:
+        # Push the tool's ticket writes before it returns, as the ticket routes do after
+        # their response. The gateway's request is still open, so the push runs inline under
+        # its own bound.
+
+        push = getattr(request.app.state, "factory_push", None) if request else None
+        with collect_ticket_writes() as changes:
+            try:
+                return await self._call(conversation, name, arguments, actor, request=request)
+            finally:
+                try:
+                    await handle_ticket_writes(None, push, changes)
+                except Exception:
+                    _logger.exception("Could not push a Factory tool's ticket writes")
+
+    async def _call(
         self,
         conversation: Conversation,
         name: str,

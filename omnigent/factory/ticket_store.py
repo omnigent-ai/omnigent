@@ -3694,20 +3694,23 @@ def move_locked_ticket(
     payload: dict[str, Any],
     actor: EventActor,
     session_ids: SessionIdCodec,
-) -> bool:
+) -> TicketEvent | None:
     """Move a ticket that *session* has locked to *stage_id*, recording an ``updated`` event.
 
     It may use the events :data:`STAGE_MOVE_RESERVE` keeps. A ticket with no room
     left still moves, without the event, so a stage edit is never blocked by one
     ticket's history.
 
-    :returns: Whether the event was recorded.
+    :returns: The recorded event, or ``None`` when the ticket had no room for one.
     """
     ticket.stage_id = stage_id
     ticket.latest_update = latest_update
     _keep_filter_columns(session, ticket)
     if not _has_room(ticket, stage_move=True):
         ticket.updated_at = now_epoch()
-        return False
-    _append(session, ticket, "updated", payload, actor, stage_move=True, session_ids=session_ids)
-    return True
+        return None
+    # Return the event, so a stage edit can hand it to its write's push.
+    row = _append(
+        session, ticket, "updated", payload, actor, stage_move=True, session_ids=session_ids
+    )
+    return _event(row, session_ids)
