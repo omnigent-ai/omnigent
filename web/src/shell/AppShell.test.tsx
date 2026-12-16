@@ -3276,6 +3276,8 @@ describe("space full screen contract", () => {
       expect(sidebar()).toHaveAttribute("data-open", String(open));
 
       fireEvent.click(screen.getByRole("button", { name: "open space" }));
+      // The tabs sidebar renders no Workspace region until its lazy host loads.
+      await act(() => vi.dynamicImportSettled());
 
       await expectSpaceFullScreen();
       expect(sidebar()).toHaveAttribute("data-open", String(open));
