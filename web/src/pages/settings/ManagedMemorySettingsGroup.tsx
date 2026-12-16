@@ -213,9 +213,13 @@ function MemorySettings({ server, viewer, searchAvailable }: MemorySettingsProps
             .json()
             .catch(() => null)) as {
             detail?: unknown;
+            error?: { code?: unknown; message?: unknown };
           } | null;
           missingRoute =
             (response.status === 404 && error?.detail === "Not Found") ||
+            (response.status === 404 &&
+              error?.error?.code === "not_found" &&
+              error.error.message === "Not found") ||
             (response.status === 405 && error?.detail === "Method Not Allowed");
         }
         if (missingRoute) {

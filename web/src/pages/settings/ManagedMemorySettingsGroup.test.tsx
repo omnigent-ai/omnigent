@@ -110,6 +110,33 @@ it("limits concurrent deletions and stops scheduling them after unmount", async 
   expect(started).toBe(4);
 });
 
+it("falls back for the legacy SPA missing-route response", async () => {
+  vi.mocked(authenticatedFetch).mockImplementation(async (input, init) => {
+    if (String(input) === "/v1/settings/managed-memory") return Response.json({ enabled: true });
+    if (init?.method === "POST") {
+      return Response.json({ error: { code: "not_found", message: "Not found" } }, { status: 404 });
+    }
+    if (init?.method === "DELETE") return Response.json({ deleted: true });
+    return Response.json({
+      entries: [{ path: "/saved", description: null }],
+      next_page_token: null,
+    });
+  });
+  mount(true);
+  await screen.findByText("/saved");
+  fireEvent.click(screen.getByRole("checkbox", { name: "Select /saved" }));
+  fireEvent.click(screen.getByRole("button", { name: "Delete selected memories" }));
+  fireEvent.click(screen.getByRole("button", { name: "Delete memories" }));
+
+  expect(await screen.findByText("1 removed or already absent.")).toBeVisible();
+  expect(
+    vi.mocked(authenticatedFetch).mock.calls.filter(([, init]) => init?.method === "POST"),
+  ).toHaveLength(1);
+  expect(
+    vi.mocked(authenticatedFetch).mock.calls.filter(([, init]) => init?.method === "DELETE"),
+  ).toHaveLength(1);
+});
+
 it("navigates 25-entry pages and preserves selections across pages", async () => {
   const entries = Array.from({ length: 30 }, (_, index) => ({
     path: `memory-${String(index).padStart(3, "0")}`,
@@ -380,13 +407,19 @@ it("browses pages, loads content on demand, and retries partial deletion", async
   expect(await screen.findByText("1 removed or already absent.")).toBeTruthy();
 });
 
-it.each(["connection lost", "unknown 404"])(
+it.each(["connection lost", "unknown 404", "legacy catch-all 404"])(
   "keeps an ambiguous batch selected without replaying individual deletes (%s)",
   async (failure) => {
     vi.mocked(authenticatedFetch).mockImplementation(async (input, init) => {
       if (String(input) === "/v1/settings/managed-memory") return Response.json({ enabled: true });
       if (init?.method === "POST") {
         if (failure === "unknown 404") return Response.json({ detail: "unknown" }, { status: 404 });
+        if (failure === "legacy catch-all 404") {
+          return Response.json(
+            { error: { code: "not_found", message: "Not Found" } },
+            { status: 404 },
+          );
+        }
         throw new Error("connection lost");
       }
       return Response.json({
@@ -401,6 +434,9 @@ it.each(["connection lost", "unknown 404"])(
     fireEvent.click(screen.getByRole("button", { name: "Delete memories" }));
     expect(await screen.findByText(/1 could not be deleted/)).toBeVisible();
     expect(screen.getByRole("checkbox", { name: "Select /saved" })).toBeChecked();
+    expect(
+      vi.mocked(authenticatedFetch).mock.calls.filter(([, init]) => init?.method === "POST"),
+    ).toHaveLength(1);
     expect(
       vi.mocked(authenticatedFetch).mock.calls.some(([, init]) => init?.method === "DELETE"),
     ).toBe(false);
