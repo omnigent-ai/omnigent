@@ -1,4 +1,5 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
+import type { ShellCommandApproval } from "@/lib/types";
 import { ApprovalCard } from "./ApprovalCard";
 
 const meta = {
@@ -23,6 +24,90 @@ export const PolicyApproval: Story = {
     phase: "tool_call",
     policyName: "approve_shell_commands",
     contentPreview: 'Bash({"command":"rm -rf .cache/generated"})',
+  },
+};
+
+const shellPolicyReason =
+  "blast_radius: High-blast-radius command needs approval. Operation: git push publishes " +
+  "commits to a remote. Triggered by statement 3 of 3: 'git push origin fix/login-redirect'.";
+const shellPolicyCommand = "cd web && pnpm test && git push origin fix/login-redirect";
+const shellPolicyArgs = {
+  message: shellPolicyReason,
+  phase: "tool_call",
+  policyName: "blast_radius",
+  contentPreview: JSON.stringify({ command: shellPolicyCommand }),
+};
+const shellCommand: ShellCommandApproval = {
+  source: "policy",
+  command: shellPolicyCommand,
+  purpose: null,
+  cwd: "/workspace/omnigent",
+  fields: [],
+  sandboxDisabled: false,
+  targets: [],
+  targetsOmitted: 0,
+  trigger: { start: 23, end: 57 },
+};
+
+export const PolicyShellCommand: Story = {
+  // Out of visual snapshots until it has a committed baseline.
+  tags: ["!visual-snapshot"],
+  args: { ...shellPolicyArgs, shellCommand },
+};
+
+export const PolicyShellCommandWithPurpose: Story = {
+  tags: ["!visual-snapshot"],
+  args: {
+    ...shellPolicyArgs,
+    shellCommand: {
+      ...shellCommand,
+      purpose: "Publish the login redirect fix so the reviewer can see it on the PR.",
+      fields: [{ name: "timeout", value: "120" }],
+    },
+  },
+};
+
+const shellDeleteCommand = "cd tmp_sparse_test && rm -rf portfolio-analytics-projects";
+
+export const PolicyShellDelete: Story = {
+  tags: ["!visual-snapshot"],
+  args: {
+    ...shellPolicyArgs,
+    message:
+      "blast_radius: High-blast-radius command needs approval. Operation: recursive rm deletes " +
+      "a directory tree. Triggered by statement 2 of 2: 'rm -rf portfolio-analytics-projects', " +
+      "which deletes 'tmp_sparse_test/portfolio-analytics-projects' (relative to where the " +
+      "command starts).",
+    contentPreview: JSON.stringify({ command: shellDeleteCommand }),
+    shellCommand: {
+      ...shellCommand,
+      command: shellDeleteCommand,
+      purpose: "Remove the scratch checkout left by the sparse-checkout test.",
+      targets: [
+        {
+          path: "/workspace/omnigent/tmp_sparse_test/portfolio-analytics-projects",
+          resolved: true,
+        },
+      ],
+      trigger: { start: 22, end: 57 },
+    },
+  },
+};
+
+export const NativeBashPermission: Story = {
+  tags: ["!visual-snapshot"],
+  args: {
+    message: "Claude wants to call **Bash**",
+    phase: "pre_tool_use",
+    policyName: "claude_native_permission",
+    contentPreview: `Bash(${JSON.stringify({ command: shellPolicyCommand })})`,
+    shellCommand: {
+      ...shellCommand,
+      source: "native",
+      purpose: "Run the web tests, then push the branch",
+      fields: [{ name: "timeout", value: "120000" }],
+      trigger: null,
+    },
   },
 };
 

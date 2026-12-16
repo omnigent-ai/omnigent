@@ -60,7 +60,7 @@ def test_ctrl_enter_accepts_pending_approval(
     # The agent calls the gated push; the policy ASK surfaces a pending card.
     card = page.locator(f'{_APPROVAL_CARD}[data-state="pending"]').first
     expect(card).to_be_visible(timeout=_AGENT_TURN_TIMEOUT_MS)
-    expect(card.get_by_text("Approval required")).to_be_visible()
+    expect(card.get_by_text("Command approval")).to_be_visible()
     # The server is genuinely parked on this prompt, not just an optimistic UI.
     assert _pending_elicitations(base_url, session_id), "server has no parked elicitation"
 

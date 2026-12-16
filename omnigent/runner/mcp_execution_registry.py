@@ -29,6 +29,8 @@ _executing_operation: ContextVar[tuple[str, str] | None] = ContextVar(
 # Private runner/server protocol fields. The detached error is only actionable
 # when the caller can prove it still owns the matching operation locally.
 MCP_OPERATION_ID_PARAM = "_omnigent_operation_id"
+# Directory a runner-local shell call starts in, shown on its approval card only.
+MCP_TOOL_CWD_PARAM = "_omnigent_cwd"
 RUNNER_MCP_EXECUTION_DETACHED_CODE = -32098
 RUNNER_MCP_EXECUTION_DETACHED_MESSAGE = "Runner MCP execution detached."
 

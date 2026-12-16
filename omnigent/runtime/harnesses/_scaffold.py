@@ -742,7 +742,12 @@ class TurnContext:
         return True
 
     async def evaluate_policy(
-        self, evaluation_id: str, phase: str, data: dict[str, Any]
+        self,
+        evaluation_id: str,
+        phase: str,
+        data: dict[str, Any],
+        *,
+        context: dict[str, Any] | None = None,
     ) -> PolicyVerdictPayload:
         """
         Emit a policy evaluation request and park until the verdict.
@@ -761,6 +766,8 @@ class TurnContext:
             ``"PHASE_LLM_REQUEST"`` or ``"PHASE_LLM_RESPONSE"``.
         :param data: Event data dict for the policy engine, e.g.
             ``{"model": "gpt-4o", "messages_count": 42}``.
+        :param context: Display context for an approval card, e.g.
+            ``{"cwd": "/work/repo"}``; policies don't read it.
         :returns: The verdict payload from the Omnigent server.
         :raises asyncio.CancelledError: If the turn is cancelled.
         """
@@ -784,6 +791,7 @@ class TurnContext:
                 evaluation_id=evaluation_id,
                 phase=phase,
                 data=data,
+                context=context,
             )
         )
         try:

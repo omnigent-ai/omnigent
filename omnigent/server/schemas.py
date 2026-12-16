@@ -6471,12 +6471,16 @@ class PolicyEvaluationRequestEvent(_SSEEventBase):
     :param data: Event data dict passed to the Omnigent server's
         policy evaluate endpoint, e.g.
         ``{"model": "gpt-4o", "messages_count": 42}``.
+    :param context: Display context the harness reports with the call, e.g.
+        ``{"cwd": "/work/repo"}``, forwarded as the evaluate request's event
+        ``context``; ``None`` when there is none.
     """
 
     type: Literal["policy_evaluation.requested"]
     evaluation_id: str
     phase: str
     data: dict[str, Any]
+    context: dict[str, Any] | None = None
 
 
 class SubagentStartedEvent(_SSEEventBase):

@@ -154,6 +154,17 @@ implements them separately, so a fix for one harness does not reach the others.
   session a person started in auto or in a mode that skips approval, the
   scheduled-task review allows some changes without asking (see
   `docs/AUTOMATIONS.md`).
+  A policy prompt on a shell command (for example `blast_radius` on
+  `git push`, from an SDK or native harness) shows the policy's reason naming
+  the operation and the statement that triggered it, the whole command with
+  that statement highlighted, the directory it starts in, the paths its `rm`
+  statements delete (unresolved ones marked), and, when the agent gave one, its
+  stated purpose marked as unverified agent text. A path is shown as resolved
+  only when nothing in the command could move it; one after `eval`, `source`,
+  a `CDPATH` lookup, a login shell or `..` is marked unresolved. Claude's own
+  Bash permission prompts (the native permission-request hook, which carries
+  the call as `tool_input`, with no policy involved) use the same command
+  layout, reading the command and the agent's `description` from `tool_input`.
 - `questions`: Claude's questions show an answer form in chat. An answer
   submitted during a brief Omnigent outage still reaches Claude. If the web
   question can't be shown or its wait expires, Claude receives a request to
@@ -1092,6 +1103,18 @@ Cross-harness journeys:
   sends from both chat and the embedded terminal, answers the web form, and
   separately injects the server's empty-200 timeout response to check the
   chat-text fallback.
+- **`approvals`, policy prompts on shell commands:**
+  `tests/inner/test_claude_sdk_shell_approval.py::test_claude_sdk_shell_call_card_has_reason_command_and_purpose`
+  drives a claude-sdk `sys_os_shell` call with a `description` through the real
+  `blast_radius` policy to the card;
+  `tests/server/integration/test_sessions_policy_evaluate.py::test_tool_call_ask_holds_gate_and_returns_allow_on_accept`
+  covers a native `Bash` prompt and its standalone approval endpoint;
+  `tests/server/routes/test_sessions_mcp_proxy_policy_retry.py::test_retry_dispatches_policy_owned_arguments`
+  checks that an approval runs only the call its card showed, and refuses one a
+  policy changed while the card waited. To check the
+  card by hand, give an SDK agent the `blast_radius` guardrail, ask it to run
+  `cd repo && git push origin main` with a description, and compare Chat, Inbox,
+  and the approval link.
 - **`approvals`, Claude directory access:**
   `tests/e2e_ui/approvals/test_claude_permission_auto_mode.py::test_permission_card_grants_directories_without_changing_auto_mode`
   checks Chat (including reload), Inbox, and standalone approval links against

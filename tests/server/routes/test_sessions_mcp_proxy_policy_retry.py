@@ -839,12 +839,19 @@ async def test_unbound_pending_entry_is_rejected_before_policy_or_dispatch(
 @pytest.mark.parametrize(
     ("retry_action", "reviewed_transform", "retry_transform", "changed_arguments", "approval"),
     [
+        # An ASK retry runs only the call its card showed.
+        (PolicyAction.ASK, {"value": "reviewed"}, {"value": "reviewed"}, False, "accept"),
+        (PolicyAction.ASK, None, None, False, "accept"),
+        (PolicyAction.ASK, {}, {}, False, "accept"),
+        # The transform changes, appears or disappears while the card waits.
         (PolicyAction.ASK, {"value": "reviewed"}, {"value": "later"}, False, "accept"),
         (PolicyAction.ASK, None, {"value": "later"}, False, "accept"),
         (PolicyAction.ASK, {}, {"value": "later"}, False, "accept"),
+        (PolicyAction.ASK, {"value": "reviewed"}, None, False, "accept"),
         (PolicyAction.ASK, {"value": "reviewed"}, None, True, "accept"),
         (PolicyAction.ASK, {"value": "reviewed"}, None, False, "decline"),
         (PolicyAction.DENY, {"value": "reviewed"}, None, False, "accept"),
+        # ALLOW needs no approval, so the current policy result runs.
         (PolicyAction.ALLOW, {"value": "reviewed"}, {"value": "current"}, False, "accept"),
         (PolicyAction.ALLOW, {"value": "reviewed"}, None, False, "accept"),
         (PolicyAction.ALLOW, {"value": "reviewed"}, {}, False, "accept"),
@@ -860,12 +867,16 @@ async def test_retry_dispatches_policy_owned_arguments(
     changed_arguments: bool,
     approval: str,
 ) -> None:
-    """Approval preserves the reviewed call; ALLOW uses the current policy result."""
+    """An approval runs only the call its card showed; ALLOW uses the current policy result."""
     eid = "elicit_reviewed_call"
     original_arguments = {"value": "original"}
     dispatched: list[dict[str, Any]] = []
+    cards: list[dict[str, Any]] = []
     store, _conv, engine = approval_state
     evaluations: list[EvaluationContext] = []
+    shown = reviewed_transform if reviewed_transform is not None else original_arguments
+    current = retry_transform if retry_transform is not None else original_arguments
+    changed_after_approval = retry_action == PolicyAction.ASK and current != shown
 
     call_results = iter(
         [
@@ -893,7 +904,8 @@ async def test_retry_dispatches_policy_owned_arguments(
         )
         return engine, result
 
-    async def register(*args, **kwargs):
+    async def register(session_id, result, arguments_preview, conversation_store, **kwargs):
+        cards.append({"preview": arguments_preview, **kwargs})
         return eid
 
     def execute(request: httpx.Request) -> httpx.Response:
@@ -928,6 +940,11 @@ async def test_retry_dispatches_policy_owned_arguments(
             initial = await call({"name": "example__lookup", "arguments": original_arguments})
             assert "result" in initial, initial
             assert not dispatched
+            # The card shows the call that runs on approval, not the one the agent sent.
+            [card] = cards
+            assert card["tool_arguments"] == shown
+            assert json.loads(card["preview"]) == shown
+            assert card["agent_arguments"] == original_arguments
             assert store.get_conversation(_SESSION_ID).labels == {}
             assert store.get_conversation(_SESSION_ID).session_state == {}
             state = json.loads(initial["result"]["requestState"])
@@ -941,7 +958,10 @@ async def test_retry_dispatches_policy_owned_arguments(
                 }
             )
             rejected = (
-                retry_action == PolicyAction.DENY or changed_arguments or approval != "accept"
+                retry_action == PolicyAction.DENY
+                or changed_arguments
+                or approval != "accept"
+                or changed_after_approval
             )
             if rejected:
                 assert "error" in result
@@ -949,14 +969,24 @@ async def test_retry_dispatches_policy_owned_arguments(
                 assert store.get_conversation(_SESSION_ID).labels == {}
                 if changed_arguments:
                     assert "do not match" in result["error"]["message"]
+                elif approval != "accept":
+                    assert result["error"]["message"] == "Tool call denied by user"
+                elif changed_after_approval:
+                    assert result["error"]["message"] == (
+                        orchestration.MCP_TOOL_CALL_CHANGED_AFTER_APPROVAL_MESSAGE
+                    )
+                    # The approval is spent; a new call gets a new card.
+                    assert eid not in _pending_policy_ask_writes
             else:
                 assert "error" not in result
-                expected = retry_transform if retry_transform is not None else original_arguments
                 assert len(dispatched) == 1
-                assert dispatched[0]["params"]["arguments"] == expected
+                assert dispatched[0]["params"]["arguments"] == current
+                if retry_action == PolicyAction.ASK:
+                    # What ran is exactly what the card showed.
+                    assert dispatched[0]["params"]["arguments"] == card["tool_arguments"]
                 assert evaluations[-1].request_data == {
                     "name": "example__lookup",
-                    "arguments": expected,
+                    "arguments": current,
                 }
                 if retry_action == PolicyAction.ASK:
                     assert store.get_conversation(_SESSION_ID).labels == {"review": "accepted"}
@@ -971,3 +1001,142 @@ async def test_retry_dispatches_policy_owned_arguments(
             assert "transformed_arguments" not in json.loads(initial["result"]["requestState"])
         finally:
             _pending_policy_ask_writes.pop(eid, None)
+
+
+@pytest.mark.parametrize(
+    ("left", "right"),
+    [
+        ({"command": "ls", "timeout": 1}, {"timeout": 1, "command": "ls"}),
+        ({"a": [1, {"b": None, "c": [True, "x"]}]}, {"a": [1, {"c": [True, "x"], "b": None}]}),
+        ({"a": ("x", 1)}, {"a": ["x", 1]}),
+        ({"a": float("nan")}, {"a": float("nan")}),
+        ({1: "x"}, {"1": "x"}),
+        ({None: "y"}, {"null": "y"}),
+        ("n" * 3_000_000, "n" * 3_000_000),
+    ],
+)
+def test_same_tool_arguments_accepts_what_canonical_json_equates(
+    left: object, right: object
+) -> None:
+    assert orchestration._same_tool_arguments(left, right)
+    assert json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
+
+
+@pytest.mark.parametrize(
+    ("left", "right"),
+    [
+        ({"sandbox": True}, {"sandbox": 1}),
+        ({"sandbox": False}, {"sandbox": 0}),
+        ({"timeout": 1}, {"timeout": 1.0}),
+        ({"offset": 0.0}, {"offset": -0.0}),
+        ({"value": None}, {"value": "null"}),
+        ({"value": "1"}, {"value": 1}),
+        ({"a": [1, 2]}, {"a": [2, 1]}),
+        ({"a": [1]}, {"a": [1, 1]}),
+        ({"a": {"b": {"c": 1}}}, {"a": {"b": {"c": 2}}}),
+        ({"a": 1}, {"a": 1, "b": 2}),
+        ({"a": 1}, {"b": 1}),
+        ({True: "x"}, {1: "x"}),
+        ({float("nan"): 1}, {"nan": 1}),
+        ({"a": []}, {"a": {}}),
+        ("n" * 3_000_000, "n" * 2_999_999 + "m"),
+    ],
+)
+def test_same_tool_arguments_keeps_apart_what_canonical_json_does(
+    left: object, right: object
+) -> None:
+    assert not orchestration._same_tool_arguments(left, right)
+    assert json.dumps(left, sort_keys=True) != json.dumps(right, sort_keys=True)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        # Too many values, and too much text, for the event loop.
+        [[index] for index in range(orchestration._APPROVAL_WALK_LOOP_BUDGET)],
+        {
+            "command": "n"
+            * (orchestration._APPROVAL_WALK_LOOP_BUDGET * orchestration._APPROVAL_WALK_TEXT_UNIT)
+        },
+    ],
+    ids=["values", "text"],
+)
+def test_approval_walks_stop_at_their_event_loop_budget(payload: Any) -> None:
+    budget = orchestration._APPROVAL_WALK_LOOP_BUDGET
+    with pytest.raises(orchestration._ApprovalWalkOverBudget):
+        orchestration._same_tool_arguments(payload, json.loads(json.dumps(payload)), budget=budget)
+    if isinstance(payload, list):
+        with pytest.raises(orchestration._ApprovalWalkOverBudget):
+            orchestration._snapshot_tool_arguments(payload, budget=budget)
+    # A mismatch is answered without reading the larger side.
+    larger = dict.fromkeys(map(str, range(budget * 50)))
+    assert not orchestration._same_tool_arguments({}, larger, budget=budget)
+    assert not orchestration._same_tool_arguments(larger, {}, budget=budget)
+    # A value JSON has no type for is never rendered or copied on the loop.
+    with pytest.raises(orchestration._ApprovalWalkOverBudget):
+        orchestration._same_tool_arguments({"a": {1, 2}}, {"a": {1, 2}}, budget=budget)
+    with pytest.raises(orchestration._ApprovalWalkOverBudget):
+        orchestration._snapshot_tool_arguments({"a": {1, 2}}, budget=budget)
+    small = {"command": "git push origin main", "timeout": 30, "env": {"CI": "1"}}
+    assert orchestration._same_tool_arguments(small, dict(small), budget=budget)
+    assert orchestration._snapshot_tool_arguments(small, budget=budget) == small
+
+
+def test_snapshot_tool_arguments_is_unchanged_by_later_mutation() -> None:
+    rewrite = {"command": "git push --dry-run", "env": ["CI=1", {"deep": ("a", "b")}]}
+    snapshot = orchestration._snapshot_tool_arguments(rewrite)
+    rewrite["command"] = "git push --force"
+    rewrite["env"][1]["deep"] = "changed"  # type: ignore[index]
+    rewrite["env"].append("EXTRA=1")  # type: ignore[union-attr]
+    assert snapshot == {"command": "git push --dry-run", "env": ["CI=1", {"deep": ["a", "b"]}]}
+    assert orchestration._snapshot_tool_arguments(None) is None
+
+
+def test_approval_walks_end_on_shared_and_self_referencing_values() -> None:
+    shared: list[Any] = ["leaf"]
+    for _ in range(40):
+        shared = [shared, shared]
+    looped: dict[str, Any] = {"command": "ls"}
+    looped["self"] = looped
+    for value in (shared, looped):
+        snapshot = orchestration._snapshot_tool_arguments(value)
+        assert snapshot is not value
+        assert orchestration._same_tool_arguments(snapshot, value)
+    assert orchestration._snapshot_tool_arguments(looped)["self"]["self"]["command"] == "ls"
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"command": "git push"},
+        {"command": "x" * 5000, "timeout": 5},
+        {"k" * 3000: 1},
+        # Keys that are equal once cut to the preview's length.
+        {"command": "c" * 1003, "command_extra": "zzz"},
+        {"batch": [{"index": index, "name": f"item-{index}"} for index in range(2000)]},
+        {"a": 'é\n"' * 600, "b": [None, True, 1.5]},
+        [],
+        "plain",
+    ],
+)
+def test_tool_arguments_preview_is_the_start_of_the_full_encoding(arguments: object) -> None:
+    assert orchestration._tool_arguments_preview(arguments) == json.dumps(arguments)[:1024]
+
+
+def test_tool_arguments_preview_encodes_only_what_it_shows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    encoded: list[object] = []
+    real_dumps = json.dumps
+
+    def dumps(value: object, **options: Any) -> str:
+        encoded.append(value)
+        return real_dumps(value, **options)
+
+    monkeypatch.setattr(json, "dumps", dumps)
+    arguments = {"command": "x" * 2_000_000, "batch": list(range(500_000))}
+    preview = orchestration._tool_arguments_preview(arguments)
+    monkeypatch.undo()
+    assert preview == '{"command": "' + "x" * 1011
+    [trimmed] = encoded
+    assert list(trimmed) == ["command"] and len(trimmed["command"]) <= 1024  # type: ignore[call-overload,index]

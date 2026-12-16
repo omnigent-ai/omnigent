@@ -64,6 +64,7 @@ async def _evaluate_policy_via_omnigent(
     phase: str,
     data: dict[str, Any],
     on_delivery_failure: Callable[[str], Awaitable[None]] | None = None,
+    context: dict[str, Any] | None = None,
 ) -> None:
     """
     Proxy a policy evaluation request from the harness to the Omnigent server.
@@ -104,6 +105,8 @@ async def _evaluate_policy_via_omnigent(
     :param phase: Proto-style phase string, e.g.
         ``"PHASE_LLM_REQUEST"``.
     :param data: Event data dict for the policy engine.
+    :param context: The harness's display context, e.g. ``{"cwd": "/work/repo"}``,
+        sent as the event's ``context`` so an approval card can show it.
     :param on_delivery_failure: Called with *conversation_id* when the verdict
         cannot be delivered after retry; wired by callers to cancel the wedged turn.
     """
@@ -129,6 +132,7 @@ async def _evaluate_policy_via_omnigent(
                 "event": {
                     "type": phase,
                     "data": data,
+                    **({"context": context} if context else {}),
                 },
             },
             # A TOOL_CALL/LLM_REQUEST/REQUEST ASK parks server-side in

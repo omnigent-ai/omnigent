@@ -726,6 +726,10 @@ async def test_permission_request_hook_directory_grant_round_trip(
     pending = await client.get(elicitation_url)
     assert pending.status_code == 200, pending.text
     assert pending.json()["permission_directories"] == directories
+    assert pending.json()["tool_name"] == tool_name
+    if tool_name == "Bash":
+        # The approval page gets the whole call, so it can show the command uncut.
+        assert pending.json()["tool_input"] == payload["tool_input"]
     content = {
         "allow_directories": True,
         "permission_directories": ["/"],

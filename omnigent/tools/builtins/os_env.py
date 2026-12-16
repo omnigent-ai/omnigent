@@ -130,6 +130,16 @@ _OS_SHELL_SCHEMA: dict[str, Any] = {
             "type": "integer",
             "description": "Timeout in seconds.",
         },
+        "description": {
+            "type": "string",
+            "description": (
+                "Short statement of what the command is for, e.g. 'Delete the "
+                "stale build output'. Set it whenever the command deletes, "
+                "overwrites, or publishes anything (rm, git push, a deploy); "
+                "the user reads it when the command needs approval. It does "
+                "not change what runs."
+            ),
+        },
     },
     "required": ["command"],
 }
@@ -369,7 +379,8 @@ class SysOsShellTool(_OSEnvBackedTool):
         """
         Forward to :meth:`OSEnvironment.shell`.
 
-        :param kwargs: Parsed args; ``command`` is required.
+        :param kwargs: Parsed args; ``command`` is required. The optional
+            ``description`` is approval-card context only and never runs.
         :returns: OpResult from the OSEnvironment.
         """
         return dict(

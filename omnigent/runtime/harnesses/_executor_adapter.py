@@ -1206,10 +1206,12 @@ class ExecutorAdapter(HarnessApp):
         self,
         phase: str,
         data: dict[str, Any],
+        context: dict[str, Any] | None = None,
     ) -> PolicyVerdictPayload:
         """Stable bridge for policy evaluation; routes through ``ctx.evaluate_policy``.
 
         Fails closed (DENY) for tool-call phases when no turn context is active.
+        *context* carries display-only details such as the call's ``cwd``.
         """
         ctx = self._current_ctx
         if ctx is None:
@@ -1232,7 +1234,7 @@ class ExecutorAdapter(HarnessApp):
                 ),
             )
         evaluation_id = f"poleval_{secrets.token_hex(16)}"
-        return await ctx.evaluate_policy(evaluation_id, phase, data)
+        return await ctx.evaluate_policy(evaluation_id, phase, data, context=context)
 
     def supports_live_mcp_control(self) -> bool:
         """Whether the inner executor reports its MCP connections.

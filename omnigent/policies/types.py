@@ -79,6 +79,15 @@ _log = logging.getLogger(__name__)
 # can't drift if the set of fail-closed phases changes.
 FAIL_CLOSED_PHASES: tuple[str, ...] = ("PHASE_TOOL_CALL", "PHASE_REQUEST")
 
+# Tool arguments that only explain a call to the person approving it. They never
+# change what runs, so policies don't see them: rewording one can't dodge a loop
+# check keyed on arguments or reach an LLM judge. Native ``Bash`` keeps its
+# ``description``: it is part of that harness's policy-visible input contract.
+_DISPLAY_ONLY_TOOL_ARGUMENTS: Mapping[str, str] = {
+    "sys_os_shell": "description",
+    "mcp__omnigent__sys_os_shell": "description",
+}
+
 # Cumulative usage the policy engine reports before a session's first LLM call.
 INITIAL_USAGE: Mapping[str, float] = {
     "input_tokens": 0,
@@ -243,6 +252,36 @@ class EvaluationContext:
     conversation_id: str | None = None
     conversation_title: str | None = None
     turn_final: bool | None = None
+
+    def __post_init__(self) -> None:
+        """Hide display-only tool arguments from every policy."""
+        if self.phase == Phase.TOOL_CALL:
+            object.__setattr__(self, "content", _without_display_only_arguments(self.content))
+        elif self.phase == Phase.TOOL_RESULT:
+            object.__setattr__(
+                self, "request_data", _without_display_only_arguments(self.request_data)
+            )
+
+
+def _without_display_only_arguments(call: object) -> object:
+    """
+    Drop a tool call's display-only argument, leaving everything else as is.
+
+    :param call: A ``{"name": ..., "arguments": {...}}`` tool call, e.g.
+        ``{"name": "sys_os_shell", "arguments": {"command": "ls",
+        "description": "List files"}}``; any other value is returned unchanged.
+    :returns: The call without that argument, e.g. ``{"name": "sys_os_shell",
+        "arguments": {"command": "ls"}}``; a new dict when one was dropped.
+    """
+    if not isinstance(call, dict):
+        return call
+    name = call.get("name")
+    hidden = _DISPLAY_ONLY_TOOL_ARGUMENTS.get(name) if isinstance(name, str) else None
+    arguments = call.get("arguments")
+    if hidden is None or not isinstance(arguments, dict) or hidden not in arguments:
+        return call
+    visible = {key: value for key, value in arguments.items() if key != hidden}
+    return {**call, "arguments": visible}
 
 
 @dataclass(frozen=True)

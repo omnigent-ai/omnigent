@@ -13,6 +13,7 @@ import posixpath
 import re
 import shlex
 from collections.abc import Callable, Collection
+from dataclasses import dataclass, field
 from typing import Any, TypeAlias
 
 from omnigent.policies.builtins._shell import (
@@ -75,15 +76,38 @@ def _tool_call(event: _Json, tool_names: Collection[str]) -> _Json | None:
 # (``rm -r -f``, ``rm --recursive --force``), root children (``rm -rf /etc``),
 # and force/delete refspecs (``git push origin +main`` / ``--delete``). They are
 # classified by the flag/refspec-robust helpers below instead.
-_DENY_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\bgit\b.*\breset\s+--hard\s+\w+/"),  # hard-reset to a remote ref
+#
+# Each rule pairs a pattern with a description of the operation it caught,
+# used only to explain the decision on the approval prompt.
+_PatternRule: TypeAlias = tuple[re.Pattern[str], Callable[[re.Match[str]], str]]
+_DENY_RULES: tuple[_PatternRule, ...] = (
+    (
+        re.compile(r"\bgit\b.*\breset\s+--hard\s+\w+/"),  # hard-reset to a remote ref
+        lambda _match: "git reset --hard to a remote ref discards local commits and changes",
+    ),
 )
 
 # Outward / destructive but recoverable — ASK the human first.
-_ASK_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\bgh\s+(pr\s+merge|release|repo\s+delete)\b"),
-    re.compile(r"\b(kubectl|helm|terraform|databricks)\b.*\b(apply|deploy|destroy|delete)\b"),
+_ASK_RULES: tuple[_PatternRule, ...] = (
+    (
+        re.compile(r"\bgh\s+(pr\s+merge|release|repo\s+delete)\b"),
+        lambda match: f"gh {' '.join(match.group(1).split())} changes shared GitHub state",
+    ),
+    (
+        re.compile(r"\b(kubectl|helm|terraform|databricks)\b.*\b(apply|deploy|destroy|delete)\b"),
+        lambda match: f"{match.group(1)} {match.group(2)} can change deployed infrastructure",
+    ),
 )
+_DENY_PATTERNS: tuple[re.Pattern[str], ...] = tuple(pattern for pattern, _ in _DENY_RULES)
+_ASK_PATTERNS: tuple[re.Pattern[str], ...] = tuple(pattern for pattern, _ in _ASK_RULES)
+
+# Statement / pipe separators understood by the best-effort splitter.
+_STATEMENT_SEPARATOR_RE: re.Pattern[str] = re.compile(r"&&|\|\||[;|\n]")
+# The same separators for naming a statement: the ``|`` of a ``>|`` redirection
+# belongs to its statement.
+_NAMED_STATEMENT_SEPARATOR_RE: re.Pattern[str] = re.compile(r"&&|\|\||(?<!>)\||[;\n]")
+# Longest command excerpt quoted in a decision reason; the card shows it all.
+_REASON_EXCERPT_MAX_CHARS = 200
 
 # Recursive-force ``rm`` of one of these (the directory itself) is catastrophic.
 _RM_CRITICAL_DIRS: frozenset[str] = frozenset(
@@ -159,18 +183,57 @@ def _quote_blind_statements(command: str) -> list[list[str]]:
     :returns: One token list per piece, e.g.
         ``[["cd", "repo"], ["rm", "-rf", "build"]]``.
     """
-    statements: list[list[str]] = []
-    for piece in re.split(r"&&|\|\||[;|\n]", command):
-        piece = piece.strip()
-        if not piece:
-            continue
-        try:
-            argv = shlex.split(piece)
-        except ValueError:
-            argv = piece.split()
-        if argv:
-            statements.append(argv)
-    return statements
+    statements = (_tokenize_statement(text) for text in _shell_statement_texts(command))
+    return [argv for argv in statements if argv]
+
+
+def _shell_statement_texts(command: str) -> list[str]:
+    """
+    Split a command line into its non-empty statement texts, in order.
+
+    :param command: A shell command string, e.g. ``"cd repo && git push"``.
+    :returns: The stripped statements, e.g. ``["cd repo", "git push"]``.
+    """
+    return [text for _start, _end, text in _shell_statement_spans(command)]
+
+
+def _shell_statement_spans(
+    command: str, separators: re.Pattern[str] = _STATEMENT_SEPARATOR_RE
+) -> list[tuple[int, int, str]]:
+    """
+    Split a command line like :func:`_shell_statement_texts`, keeping each statement's offsets.
+
+    :param command: A shell command string, e.g. ``"cd repo && git push"``.
+    :param separators: What ends a statement.
+    :returns: ``(start, end, text)`` per non-empty statement, where
+        ``command[start:end] == text``, e.g.
+        ``[(0, 7, "cd repo"), (11, 19, "git push")]``.
+    """
+    spans: list[tuple[int, int, str]] = []
+    piece_start = 0
+    for separator in [*separators.finditer(command), None]:
+        piece_end = separator.start() if separator is not None else len(command)
+        piece = command[piece_start:piece_end]
+        text = piece.strip()
+        if text:
+            start = piece_start + (len(piece) - len(piece.lstrip()))
+            spans.append((start, start + len(text), text))
+        if separator is not None:
+            piece_start = separator.end()
+    return spans
+
+
+def _tokenize_statement(text: str) -> list[str]:
+    """
+    Tokenize one statement, falling back to a whitespace split.
+
+    :param text: One statement, e.g. ``"git push origin main"``.
+    :returns: Its tokens, e.g. ``["git", "push", "origin", "main"]``.
+    """
+    try:
+        return shlex.split(text)
+    except ValueError:
+        return text.split()
 
 
 def _interpreter_command_string(tokens: list[str]) -> tuple[str | None, bool] | None:
@@ -402,6 +465,23 @@ def _rm_severity(argv: list[str]) -> str | None:
     :param argv: One statement's tokens, e.g. ``["rm", "-rf", "/etc"]``.
     :returns: ``"DENY"``, ``"ASK"``, or ``None``.
     """
+    invocation = _rm_invocation(argv)
+    if invocation is None:
+        return None
+    recursive, targets = invocation
+    if not recursive:
+        return None
+    return "DENY" if any(_rm_target_is_catastrophic(t) for t in targets) else "ASK"
+
+
+def _rm_invocation(argv: list[str]) -> tuple[bool, list[str]] | None:
+    """
+    Parse one ``rm`` statement into whether it recurses and what it deletes.
+
+    :param argv: One statement's tokens, e.g. ``["sudo", "rm", "-rf", "--", "-x"]``.
+    :returns: ``(recursive, targets)``, e.g. ``(True, ["-x"])``; ``None`` when
+        the statement is not an ``rm``.
+    """
     i = _command_index_after_shell_prefixes(argv)
     if i >= len(argv) or argv[i] != "rm":
         return None
@@ -421,9 +501,7 @@ def _rm_severity(argv: list[str]) -> str | None:
             recursive = recursive or "r" in tok[1:] or "R" in tok[1:]
         elif not tok.startswith("-"):
             targets.append(tok)
-    if not recursive:
-        return None
-    return "DENY" if any(_rm_target_is_catastrophic(t) for t in targets) else "ASK"
+    return recursive, targets
 
 
 def _push_short_option_is_destructive(token: str) -> bool:
@@ -485,6 +563,736 @@ def _push_severity(argv: list[str]) -> str | None:
     return "ASK"
 
 
+def _statement_operation(argv: list[str], text: str, severity: str) -> str | None:
+    """
+    Describe the operation that puts one statement in *severity*'s tier.
+
+    :param argv: The statement's tokens, e.g. ``["git", "push", "-f"]``.
+    :param text: The statement's raw text, e.g. ``"git push -f"``.
+    :param severity: The tier being explained, ``"DENY"`` or ``"ASK"``.
+    :returns: A short description, e.g. ``"git push publishes commits to a
+        remote"``, or ``None`` when this statement is not in that tier.
+    """
+    deny = severity == "DENY"
+    if _rm_severity(argv) == severity:
+        return (
+            "recursive rm of the root, home, or a system directory"
+            if deny
+            else "recursive rm deletes a directory tree"
+        )
+    if _push_severity(argv) == severity:
+        return (
+            "git push that force-updates or deletes remote refs"
+            if deny
+            else "git push publishes commits to a remote"
+        )
+    for pattern, describe in _DENY_RULES if deny else _ASK_RULES:
+        match = pattern.search(text)
+        if match is not None:
+            return describe(match)
+    return None
+
+
+# Characters that can hide a statement separator inside one statement: quoting,
+# subshells, comments and heredocs.
+_QUOTING_CHARS = ("'", '"', "\\", "`", "(", "#", "<")
+
+
+def _excerpt(text: str) -> str:
+    """
+    Quote a command excerpt for a reason, cut to a readable length.
+
+    :param text: Command text, e.g. ``"git push origin main"``.
+    :returns: Its ``repr``, e.g. ``"'git push origin main'"``; text past
+        :data:`_REASON_EXCERPT_MAX_CHARS` is replaced by ``"…"``.
+    """
+    if len(text) > _REASON_EXCERPT_MAX_CHARS:
+        text = text[: _REASON_EXCERPT_MAX_CHARS - 1] + "…"
+    return repr(text)
+
+
+def _explain_blast_radius(command: str, severity: str) -> str:
+    """
+    Explain which operation, and which statement, put *command* in a tier.
+
+    Only explains a decision already made; it never changes it. The first
+    statement in that tier is named; a pattern that only matched across
+    statements is described against the whole command. An ``rm`` after a
+    directory change also names the path it deletes from where the command starts.
+
+    :param command: The full shell command, e.g. ``"cd r && git push"``.
+    :param severity: The tier that decided, ``"DENY"`` or ``"ASK"``.
+    :returns: e.g. ``"Operation: git push publishes commits to a remote.
+        Triggered by statement 2 of 2: 'git push'."``; a DENY explanation
+        says ``"Irreversible operation: ..."`` instead.
+    """
+    label = "Irreversible operation" if severity == "DENY" else "Operation"
+    spans = _shell_statement_spans(command, _NAMED_STATEMENT_SEPARATOR_RE)
+    for position, (_start, _end, text) in enumerate(spans, start=1):
+        argv = _invocation_tokens(_tokenize_statement(text))
+        operation = _statement_operation(argv, text, severity)
+        if operation is None:
+            continue
+        if len(spans) == 1:
+            return f"{label}: {operation}. Command: {_excerpt(text)}."
+        if any(char in command for char in _QUOTING_CHARS):
+            # Splitting ignores quoting, so a quoted separator would skew the count.
+            return f"{label}: {operation}. Triggered by: {_excerpt(text)}."
+        deleted = ""
+        if _rm_severity(argv) == severity:
+            preceding = [span[2] for span in spans[:position]]
+            deleted = _deleted_paths_clause(preceding, _start_walk(command, None))
+        return (
+            f"{label}: {operation}. Triggered by statement {position} of "
+            f"{len(spans)}: {_excerpt(text)}{deleted}."
+        )
+    for pattern, describe in _DENY_RULES if severity == "DENY" else _ASK_RULES:
+        match = pattern.search(command)
+        if match is not None:
+            return f"{label}: {describe(match)}. Command: {_excerpt(command)}."
+    return f"Command: {_excerpt(command)}."
+
+
+# Most deleted paths a decision reason names; the approval card lists them all.
+_REASON_MAX_PATHS = 3
+
+
+def _deleted_paths_clause(texts: list[str], walk: _ShellWalk) -> str:
+    """
+    Name the paths the last of *texts* deletes, when a directory change came before it.
+
+    :param texts: Statements up to and including an ``rm``, e.g. ``["cd tmp", "rm -rf x"]``.
+    :param walk: A walk started for the whole command, from an unknown directory.
+    :returns: e.g. ``", which deletes 'tmp/x' (relative to where the command
+        starts)"``, or ``", after 'cd $DIR'"`` when the directory can't be
+        followed; ``""`` when no ``cd`` / ``pushd`` / ``popd`` came first.
+    """
+    statements = [_tokenize_statement(text) for text in texts]
+    changes = [
+        text
+        for text, argv in zip(texts[:-1], statements, strict=False)
+        if _directory_command(_invocation_tokens(_statement_words(argv)[1]))
+    ]
+    if not changes:
+        return ""
+    (_known, directory), targets = _walk_statements(statements, walk)[-1]
+    if not targets:
+        return ""
+    if directory is None or any(
+        _UNRESOLVED_PATH_RE.search(target.path) or _has_redirection(target.path)
+        for target in targets
+    ):
+        # Where the rm runs, or what it expands to, isn't known, so name the
+        # directory changes instead.
+        return ", after " + ", ".join(_excerpt(text) for text in changes)
+    named = ", ".join(_excerpt(target.path) for target in targets[:_REASON_MAX_PATHS])
+    if len(targets) > _REASON_MAX_PATHS:
+        named += f" and {len(targets) - _REASON_MAX_PATHS} more"
+    relative = any(not target.path.startswith("/") for target in targets)
+    return f", which deletes {named}" + (
+        " (relative to where the command starts)" if relative else ""
+    )
+
+
+# A path the server can't resolve: variables, command substitution, globs
+# (extended ones too), brace expansion, a home directory (``~``, ``a=~``) or
+# zsh's ``=command``.
+_UNRESOLVED_PATH_RE: re.Pattern[str] = re.compile(r"[$`*?\[{~^!]|^=")
+# A ``cd`` may not apply to later statements: it runs in a subshell, pipeline or
+# background job, or a later statement runs even when it failed (``;``, ``||``).
+_UNCERTAIN_CD_RE: re.Pattern[str] = re.compile(r"[()`;\n|]|(?<!&)&(?!&)")
+# A ``cd`` operand may be looked up somewhere other than the current directory.
+_CD_SEARCH_PATH_RE: re.Pattern[str] = re.compile(r"\b(?:CDPATH|cdpath)\b")
+# A word that changes directory, wherever it appears in the command.
+_DIRECTORY_WORD_RE: re.Pattern[str] = re.compile(r"\b(?:cd|chdir|pushd|popd)\b")
+# Syntax the walk doesn't read the way a shell does, so nothing in a command
+# using it is placed: substitutions, groups, subshells, function bodies,
+# comments, backslash escapes, ``$[ ]`` arithmetic, and whitespace other than
+# a space, tab or newline.
+_UNREAD_SYNTAX_RE: re.Pattern[str] = re.compile(r"[`(){}\\#]|\$\[|[^\S \t\n]")
+# Names that change what a shell runs before, or instead of, the commands
+# shown: a function definition, a startup file or option set for a child
+# shell, or a shell table of functions, aliases, options or directories.
+_UNPLACEABLE_NAME_RE: re.Pattern[str] = re.compile(
+    r"\bfunction\b|\b(?:BASH_ENV|BASHOPTS|SHELLOPTS|ZDOTDIR)\b|\b(?:ENV|HOME)="
+    r"|\b(?:dirstack|DIRSTACK|functions|aliases|galiases|options|chpwd_functions)\b"
+)
+# The only ``cd`` / ``pushd`` option the walk follows; ``-P`` resolves symlinks
+# and ``pushd -n`` doesn't change directory at all.
+_CD_FLAGS: frozenset[str] = frozenset({"-L"})
+_DIRECTORY_COMMANDS: frozenset[str] = frozenset({"cd", "pushd", "popd"})
+# Commands that run unseen code in the current shell, or change what a later
+# command or ``cd`` means; nothing after one is shown as resolved.
+_SHELL_CHANGING_COMMANDS: frozenset[str] = frozenset(
+    {
+        "eval",
+        "source",
+        ".",
+        "trap",
+        "alias",
+        "unalias",
+        "shopt",
+        "setopt",
+        "unsetopt",
+        "emulate",
+        "enable",
+        "disable",
+        "autoload",
+        "chdir",
+        "dirs",
+        "set",
+        "mapfile",
+        "readarray",
+        "builtin",
+        "command",
+        # zsh precommand modifiers: what follows runs in the current shell.
+        "noglob",
+        "nocorrect",
+        "-",
+    }
+)
+# Builtins that set a variable. With a computed name (``export CD$v=/opt``)
+# one can set any of the names above, so the walk gives up on it.
+_VARIABLE_SETTING_COMMANDS: frozenset[str] = frozenset(
+    {
+        "export",
+        "declare",
+        "typeset",
+        "local",
+        "readonly",
+        "integer",
+        "float",
+        "let",
+        "unset",
+        "getopts",
+        "read",
+        "printf",
+        "print",
+    }
+)
+# Builtins that change nothing in the shell that runs them.
+_INERT_BUILTINS: frozenset[str] = frozenset({"echo", "true", "false", "pwd", "test", "[", "[["})
+# Test operators that evaluate an operand as arithmetic, which can assign a
+# variable: ksh ``test PATH=5 -eq 5`` or ``[ -v a[PATH=0] ]``, zsh ``test -t PATH=0``.
+_ARITHMETIC_TEST_OPERATORS: frozenset[str] = frozenset(
+    {"-eq", "-ne", "-lt", "-le", "-gt", "-ge", "-t", "-v", "-R"}
+)
+# The bracket and comparison words of a test, which hold no expression.
+_TEST_SYNTAX_WORDS: frozenset[str] = frozenset({"[", "[[", "]", "]]", "=", "==", "!=", "=~"})
+# Programs, not builtins of any supported shell, so they can't change the
+# shell that runs them. A command outside these lists (or a path) may be a
+# builtin that sets ``CDPATH`` or changes directory, so the walk gives up on it.
+_INERT_PROGRAMS: frozenset[str] = frozenset(
+    {
+        *SHELL_INTERPRETERS,
+        *("rm", "ls", "mkdir", "rmdir", "cp", "mv", "touch", "cat", "ln", "chmod", "chown"),
+        *("grep", "rg", "sed", "awk", "find", "xargs", "sort", "uniq", "head", "tail", "wc"),
+        *("diff", "tee", "date", "tar", "zip", "unzip", "curl", "wget", "git", "gh", "just"),
+        *("npm", "npx", "pnpm", "yarn", "node", "bun", "deno", "tsc", "vitest", "jest"),
+        *("python", "python3", "pip", "pip3", "uv", "pytest", "ruff", "pre-commit"),
+        *("make", "cmake", "cargo", "rustc", "go", "java", "mvn", "gradle"),
+        *("docker", "kubectl", "helm", "terraform"),
+    }
+)
+# Run code in the current shell wherever they appear in a statement, e.g.
+# after a leading redirection (``2>/dev/null eval ...``).
+_SHELL_CODE_COMMANDS: frozenset[str] = frozenset({"eval", "source"})
+# Words that open a compound command: what follows may run conditionally or repeatedly.
+_SHELL_KEYWORDS: frozenset[str] = frozenset(
+    {
+        *("if", "then", "elif", "else", "fi", "while", "until", "do", "done", "for"),
+        *("case", "esac", "!", "{", "time"),
+    }
+)
+# A redirection operator, alone (``>``) or with its target attached (``2>/dev/null``).
+_REDIRECTION_RE: re.Pattern[str] = re.compile(r"(\d*|&)(>>|>\||>&|<<<|<<|<>|<&|>|<)")
+# Wrapper options that start the command somewhere else: another directory
+# (``env -C``, ``sudo -D``), another root (``sudo -R``), another host
+# (``sudo -h``) or a login shell (``sudo -i``).
+_RELOCATING_OPTION_RE: re.Pattern[str] = re.compile(
+    r"-[A-Za-z]*[iCDRh].*|--(?:login|chdir|chroot|host)(?:=.*)?"
+)
+# Interpreter options that read no startup file, so a ``-c`` body starts where its shell does.
+_PLAIN_INTERPRETER_OPTION_RE: re.Pattern[str] = re.compile(r"-[cefuvx]+")
+# Most delete targets listed on an approval card.
+DELETE_TARGETS_MAX_COUNT = 50
+
+
+@dataclass(frozen=True)
+class DeleteTarget:
+    """
+    A path an ``rm`` in a shell command deletes, shown on its approval card.
+
+    :param path: The absolute path when resolved, e.g. ``"/work/repo/build"``;
+        otherwise the best known form, e.g. ``"tmp/build"`` (relative to an
+        unknown starting directory) or ``"$OUT/build"`` as written.
+    :param resolved: Whether *path* is exactly the absolute path deleted.
+    """
+
+    path: str
+    resolved: bool
+
+
+# A working directory while walking a command: ``(known, path)``. Known means an
+# absolute path; otherwise *path* is relative to an unknown start, or ``None``.
+_Directory: TypeAlias = tuple[bool, str | None]
+_UNKNOWN_DIRECTORY: _Directory = (False, None)
+
+
+@dataclass
+class _ShellWalk:
+    """
+    What a walk knows about the shell running a command's statements.
+
+    :param directory: The current directory, e.g. ``(True, "/work/repo")``.
+    :param follows_cd: Whether a ``cd`` carries over to the statements after it.
+    :param cd_search_path: Whether the command, or one enclosing it, names ``CDPATH``.
+    :param exact: ``False`` once unseen code may have changed the shell; no
+        path is shown as resolved after that.
+    :param stack: The ``pushd`` stack.
+    """
+
+    directory: _Directory
+    follows_cd: bool
+    cd_search_path: bool = False
+    exact: bool = True
+    stack: list[_Directory] = field(default_factory=list)
+
+    def lose_directory(self) -> None:
+        """Forget the current directory and the ``pushd`` stack."""
+        self.directory = _UNKNOWN_DIRECTORY
+        self.stack.clear()
+
+    def lose_track(self) -> None:
+        """Stop showing any later path as resolved."""
+        self.exact = False
+        self.lose_directory()
+
+
+def _start_walk(
+    command: str,
+    directory: _Directory | None,
+    *,
+    parent: _ShellWalk | None = None,
+    exact: bool = True,
+) -> _ShellWalk:
+    """
+    Begin a walk of *command*, deciding how much of it can be followed.
+
+    :param command: The command text, e.g. ``"cd tmp && rm -rf x"``.
+    :param directory: Where it starts; ``None`` means unknown, with relative
+        paths kept relative to it.
+    :param parent: The walk of the command that runs this one as a child
+        shell's ``-c`` body, if any.
+    :param exact: ``False`` when the caller already knows no path can be placed.
+    :returns: e.g. ``_ShellWalk((False, ""), follows_cd=True)``.
+    """
+    # Quotes can split a name (``CD''PATH``) without changing what the shell reads.
+    unquoted = command.replace("'", "").replace('"', "")
+    cd_search_path = (parent is not None and parent.cd_search_path) or (
+        _CD_SEARCH_PATH_RE.search(unquoted) is not None
+    )
+    walk = _ShellWalk(
+        directory=directory if directory is not None else (False, ""),
+        follows_cd=_cd_is_certain(command) and not cd_search_path,
+        cd_search_path=cd_search_path,
+    )
+    if (
+        not exact
+        or _UNREAD_SYNTAX_RE.search(command) is not None
+        or _UNPLACEABLE_NAME_RE.search(unquoted) is not None
+    ):
+        walk.lose_track()
+    elif not walk.follows_cd and _DIRECTORY_WORD_RE.search(unquoted) is not None:
+        # A directory change that may or may not apply, e.g. in a loop body,
+        # can reach a statement written before it.
+        walk.lose_directory()
+    return walk
+
+
+def resolve_delete_targets(command: str, cwd: str | None) -> list[DeleteTarget]:
+    """
+    List the paths every ``rm`` in *command* deletes, applying ``cd`` / ``pushd`` / ``popd``.
+
+    Display only: a reading of the command that never feeds a policy decision.
+    A path is reported resolved only when nothing in the command could move it:
+    one with a variable, glob, home directory, ``..`` or command substitution,
+    or one after anything the walk can't follow (``eval``, ``source``, a
+    ``CDPATH`` lookup, a login wrapper, a ``cd`` that may not apply, or any
+    command not known to leave the shell alone) is reported unresolved.
+    Settings the command doesn't mention, such as an inherited ``CDPATH`` or a
+    shell startup file, are not seen.
+
+    :param command: A shell command, e.g. ``"cd tmp && rm -rf build"``.
+    :param cwd: The absolute directory the command starts in, e.g.
+        ``"/work/repo"``; ``None`` when unknown.
+    :returns: e.g. ``[DeleteTarget("/work/repo/tmp/build", True)]``.
+    """
+    start: _Directory = (
+        (True, posixpath.normpath(cwd))
+        if isinstance(cwd, str) and cwd.startswith("/") and not _has_parent_component(cwd)
+        else (False, "")
+    )
+    walked = _delete_targets_by_statement(command, _start_walk(command, start), 0)
+    return [target for targets in walked for target in targets]
+
+
+def _delete_targets_by_statement(
+    command: str, walk: _ShellWalk, depth: int
+) -> list[list[DeleteTarget]]:
+    """
+    Resolve each statement's ``rm`` targets, quote-aware where the shared parser can split.
+
+    :param command: A shell command, e.g. ``"cd tmp; rm x"``.
+    :param walk: The walk started for *command*.
+    :param depth: Nesting of ``bash -c`` / ``eval`` bodies walked so far.
+    :returns: One target list per statement.
+    """
+    try:
+        statements = [shlex.split(text) for text in split_command_segments(command)]
+    except ValueError:
+        # Command substitution, a comment, a here-document or unbalanced
+        # quoting: the plain split can misread these, so its targets are
+        # listed but none is resolved.
+        walk.lose_track()
+        statements = _quote_blind_statements(command)
+    return [targets for _directory, targets in _walk_statements(statements, walk, depth=depth)]
+
+
+def _cd_is_certain(command: str) -> bool:
+    """Whether each ``cd`` in *command* applies to the statements after it (``cd x && rm y``)."""
+    return _UNCERTAIN_CD_RE.search(command) is None
+
+
+def _walk_statements(
+    statements: list[list[str]],
+    walk: _ShellWalk,
+    *,
+    depth: int = 0,
+) -> list[tuple[_Directory, list[DeleteTarget]]]:
+    """
+    Walk tokenized statements in order, following directory changes, and resolve ``rm`` targets.
+
+    :param statements: e.g. ``[["cd", "tmp"], ["rm", "-rf", "x"]]``.
+    :param walk: The shell state, updated as statements change it.
+    :param depth: Nesting of ``bash -c`` / ``eval`` bodies walked so far.
+    :returns: Per statement, the directory its command runs in (unknown when
+        it can't be placed) and its targets, e.g.
+        ``[((False, ""), []), ((False, "tmp"), [DeleteTarget("tmp/x", False)])]``.
+    """
+    per_statement: list[tuple[_Directory, list[DeleteTarget]]] = []
+    for argv in statements:
+        keywords, words = _statement_words(argv)
+        invocation = _invocation_tokens(words)
+        command_index = _command_index_after_shell_prefixes(invocation)
+        head = invocation[command_index] if command_index < len(invocation) else None
+        # Assignments and wrappers (``sudo``, ``env`` ...) ahead of the command.
+        prefix = [*words[: len(words) - len(invocation)], *invocation[:command_index]]
+        change = _directory_command(invocation)
+        if change is not None:
+            # Behind a wrapper, ``cd`` is a separate program that moves nothing.
+            followed = (
+                walk.exact
+                and walk.follows_cd
+                and not keywords
+                and all(_ENV_ASSIGNMENT_RE.fullmatch(token) for token in prefix)
+            )
+            if followed:
+                walk.directory = _change_directory(walk, *change)
+            else:
+                walk.lose_directory()
+            per_statement.append((walk.directory, []))
+            continue
+        if any(token in _DIRECTORY_COMMANDS for token in argv):
+            # A directory change this walk can't read; later paths can't be trusted.
+            walk.lose_directory()
+        if (
+            any(token in _SHELL_CODE_COMMANDS for token in argv)
+            # An assignment alone, or one a builtin could evaluate.
+            or (head is None and words)
+            or (head in _INERT_BUILTINS and prefix)
+            or (head in ("test", "[", "[[") and _test_may_assign(argv))
+        ) or (
+            head is not None
+            and head not in _INERT_BUILTINS
+            and (
+                head in _SHELL_CHANGING_COMMANDS
+                or not ("/" in head or head in _INERT_PROGRAMS)
+                # ``$CMD``, or a leading option or redirection taken for the command.
+                or _UNRESOLVED_PATH_RE.search(head)
+                or head.startswith("-")
+                or _has_redirection(head)
+                or (
+                    head in _VARIABLE_SETTING_COMMANDS
+                    and any(_UNRESOLVED_PATH_RE.search(token) for token in argv)
+                )
+            )
+        ):
+            # ``eval`` / ``source`` / ``$CMD`` may change directory or redefine a command.
+            walk.lose_track()
+        placed = walk.exact and not any(
+            _RELOCATING_OPTION_RE.fullmatch(token) or _UNRESOLVED_PATH_RE.search(token)
+            for token in prefix
+        )
+        here = walk.directory if placed else _UNKNOWN_DIRECTORY
+        body = _wrapped_command(invocation)
+        if body is not None and depth < MAX_SHELL_NESTING:
+            # A ``bash -c`` body starts where the wrapper runs; its own
+            # directory changes stay inside it.
+            child = _start_walk(
+                body,
+                here,
+                parent=walk,
+                exact=placed and _reads_no_startup_file(invocation, body),
+            )
+            nested = _delete_targets_by_statement(body, child, depth + 1)
+            per_statement.append((here, [target for targets in nested for target in targets]))
+            continue
+        rm = _rm_invocation(invocation)
+        operands = _without_redirections(rm[1]) if rm is not None else []
+        per_statement.append(
+            (here, [_delete_target(here if placed else None, operand) for operand in operands])
+        )
+    return per_statement
+
+
+def _statement_words(argv: list[str]) -> tuple[int, list[str]]:
+    """
+    Strip the compound-command keywords and ``builtin`` before a statement's command.
+
+    ``command cd`` is left alone: zsh runs the external ``cd`` for it, which moves nothing.
+
+    :param argv: e.g. ``["then", "cd", "/tmp"]`` or ``["builtin", "cd", "x"]``.
+    :returns: How many keywords led it (a statement after one may not run, or
+        may run repeatedly) and the remaining words, e.g. ``(1, ["cd", "/tmp"])``.
+    """
+    keywords = 0
+    while keywords < len(argv) and argv[keywords] in _SHELL_KEYWORDS:
+        keywords += 1
+    words = argv[keywords:]
+    # With an option the word stays and the walk gives up on it.
+    while words[:1] == ["builtin"] and words[1:2] and words[1][:1] != "-":
+        words = words[1:]
+    return keywords, words
+
+
+def _test_may_assign(argv: list[str]) -> bool:
+    """
+    Whether a ``test`` / ``[`` / ``[[`` statement may assign a variable.
+
+    An arithmetic operator, or a word holding an assignment or subscript a
+    shell may evaluate, is enough.
+
+    :param argv: e.g. ``["[", "-v", "a[PATH=0]", "]"]``.
+    :returns: ``True`` for that example; ``False`` for ``["[", "-d", "a", "]"]``.
+    """
+    return any(
+        token in _ARITHMETIC_TEST_OPERATORS
+        or (token not in _TEST_SYNTAX_WORDS and ("=" in token or "[" in token))
+        for token in argv
+    )
+
+
+def _reads_no_startup_file(invocation: list[str], body: str) -> bool:
+    """
+    Whether a shell interpreter runs its ``-c`` *body* without a startup file first.
+
+    A login or interactive shell (``bash -lc``, ``zsh -ic``) runs profile
+    files that may change directory before the body.
+
+    :param invocation: e.g. ``["bash", "-lc", "rm -rf x"]``.
+    :param body: The command string it runs, e.g. ``"rm -rf x"``.
+    :returns: ``False`` for that example; ``True`` for ``["sh", "-c", "rm -rf x"]``.
+    """
+    if invocation[0].rsplit("/", 1)[-1] not in SHELL_INTERPRETERS or body not in invocation:
+        return False
+    options = invocation[1 : invocation.index(body)]
+    return all(_PLAIN_INTERPRETER_OPTION_RE.fullmatch(option) for option in options)
+
+
+def _change_directory(walk: _ShellWalk, head: str, operands: list[str], plain: bool) -> _Directory:
+    """
+    Apply one ``cd`` / ``pushd`` / ``popd`` to the walk's ``pushd`` stack.
+
+    :param walk: The walk; its stack is updated in place.
+    :param head: ``"cd"``, ``"pushd"`` or ``"popd"``.
+    :param operands: Its operands, e.g. ``["tmp"]``.
+    :param plain: ``False`` when it carries an option the walk doesn't follow.
+    :returns: The directory after it; unknown for forms the walk doesn't follow
+        (``cd -``, ``cd`` alone, ``cd -P x``, ``cd ..``, ``pushd +1``, ``popd +1``).
+    """
+    after = _UNKNOWN_DIRECTORY
+    if head == "popd":
+        if plain and walk.stack and not operands:
+            return walk.stack.pop()
+    elif plain and len(operands) == 1 and not re.fullmatch(r"[-+]\d*", operands[0]):
+        after = _join_directory(walk.directory, operands[0])
+    if after == _UNKNOWN_DIRECTORY:
+        # The stack can't be trusted either, e.g. after ``pushd -n`` or ``popd +1``.
+        walk.stack.clear()
+    elif head == "pushd":
+        walk.stack.append(walk.directory)
+    return after
+
+
+def _without_redirections(operands: list[str]) -> list[str]:
+    """
+    Drop redirections and empty words from ``rm`` operands.
+
+    :param operands: e.g. ``["build", "2>/dev/null", ">", "log"]``.
+    :returns: e.g. ``["build"]``.
+    """
+    kept: list[str] = []
+    skip_next = False
+    for operand in operands:
+        if skip_next:
+            skip_next = False
+            continue
+        redirection = _REDIRECTION_RE.match(operand)
+        if redirection is not None:
+            # A bare operator's target is the next word.
+            skip_next = redirection.end() == len(operand)
+            continue
+        if operand:
+            kept.append(operand)
+    return kept
+
+
+def _has_redirection(operand: str) -> bool:
+    """Whether *operand* may hold an attached redirection, e.g. ``x>log``."""
+    return "<" in operand or ">" in operand
+
+
+def _has_parent_component(path: str) -> bool:
+    """Whether *path* has a ``..`` component, e.g. ``"a/../b"``."""
+    return ".." in path.split("/")
+
+
+def _invocation_tokens(argv: list[str]) -> list[str]:
+    """
+    Reduce a statement to the command it runs, past env assignments and wrappers.
+
+    :param argv: e.g. ``["sudo", "rm", "-rf", "x"]``.
+    :returns: e.g. ``["rm", "-rf", "x"]``; *argv* itself when no wrapper applies.
+    """
+    resolved = real_invocation_tokens(argv)
+    while resolved and resolved[0] == "--":
+        resolved = real_invocation_tokens(resolved[1:])
+    if not resolved or is_unresolved_invocation(resolved):
+        return argv
+    return resolved
+
+
+def _directory_command(argv: list[str]) -> tuple[str, list[str], bool] | None:
+    """
+    Parse a ``cd`` / ``pushd`` / ``popd`` statement.
+
+    :param argv: e.g. ``["cd", "-L", "--", "tmp"]``.
+    :returns: The command, its operands, and whether every option is one the
+        walk follows, e.g. ``("cd", ["tmp"], True)``; ``None`` for any other
+        statement.
+    """
+    index = _skip_shell_assignments(argv, 0)
+    if index >= len(argv) or argv[index] not in _DIRECTORY_COMMANDS:
+        return None
+    operands: list[str] = []
+    options_done = False
+    plain = True
+    for token in argv[index + 1 :]:
+        if options_done or not token.startswith("-") or token == "-":
+            operands.append(token)
+        elif token == "--":
+            options_done = True
+        elif token not in _CD_FLAGS:
+            plain = False
+    return argv[index], operands, plain
+
+
+def _wrapped_command(argv: list[str]) -> str | None:
+    """
+    Return the command string a ``bash -c`` / ``eval`` / ``env -S`` statement runs.
+
+    :param argv: e.g. ``["bash", "-c", "cd x && rm -rf y"]``.
+    :returns: e.g. ``"cd x && rm -rf y"``; ``None`` when it runs none, or only
+        checks syntax (``bash -n -c ...``).
+    """
+    if not argv:
+        return None
+    parsed = _interpreter_command_string(argv)
+    if parsed is not None:
+        body, syntax_only = parsed
+        return None if syntax_only else body
+    return unwrap_shell_command(argv)
+
+
+def _join_directory(directory: _Directory, path: str) -> _Directory:
+    """
+    Apply a ``cd`` operand to *directory*.
+
+    ``..`` isn't followed: where it leads depends on symlinks the server can't see.
+
+    :param directory: e.g. ``(True, "/work")``.
+    :param path: e.g. ``"tmp/build"``.
+    :returns: e.g. ``(True, "/work/tmp/build")``; unknown when *path* can't be resolved.
+    """
+    if not path or _UNRESOLVED_PATH_RE.search(path) or _has_parent_component(path):
+        return _UNKNOWN_DIRECTORY
+    if path.startswith("/"):
+        return True, posixpath.normpath(path)
+    known, current = directory
+    if current is None:
+        return _UNKNOWN_DIRECTORY
+    return known, posixpath.normpath(posixpath.join(current, path))
+
+
+def _delete_target(directory: _Directory | None, operand: str) -> DeleteTarget:
+    """
+    Resolve one ``rm`` operand against the current directory.
+
+    :param directory: e.g. ``(True, "/work/tmp")``; ``None`` when nothing about
+        the command can be placed, so even an absolute operand stays unresolved.
+    :param operand: e.g. ``"build"``.
+    :returns: e.g. ``DeleteTarget("/work/tmp/build", True)``.
+    """
+    if directory is None or _has_redirection(operand) or _UNRESOLVED_PATH_RE.search(operand):
+        return DeleteTarget(operand, False)
+    known, current = directory
+    if operand.startswith("/"):
+        known, joined = True, operand
+    elif current is None:
+        return DeleteTarget(operand, False)
+    else:
+        joined = posixpath.join(current, operand)
+    if operand.rstrip("/").rsplit("/", 1)[-1] == "." or _has_parent_component(operand):
+        # Collapsing ``..`` would name the wrong path when a symlink precedes
+        # it, and ``rm`` refuses a path ending in ``.``.
+        return DeleteTarget(joined, False)
+    return DeleteTarget(posixpath.normpath(joined), known)
+
+
+def blast_radius_trigger_span(command: str, reason: object) -> tuple[int, int] | None:
+    """
+    Locate the statement a :func:`blast_radius` reason names, for highlighting.
+
+    Display only: the span is given only when *reason* names that statement
+    by number, so the highlight always matches the reason the card shows.
+
+    :param command: e.g. ``"npm test && git push origin main"``.
+    :param reason: The decision's reason, e.g. ``"... Triggered by statement
+        2 of 2: 'git push origin main'."``.
+    :returns: ``(start, end)`` offsets into *command* of that statement, e.g.
+        ``(12, 32)``; ``None`` when the reason names no statement of it.
+    """
+    if not isinstance(reason, str) or any(char in command for char in _QUOTING_CHARS):
+        return None
+    spans = _shell_statement_spans(command, _NAMED_STATEMENT_SEPARATOR_RE)
+    for position, (start, end, text) in enumerate(spans, start=1):
+        named = f"Triggered by statement {position} of {len(spans)}: {_excerpt(text)}"
+        if len(spans) > 1 and named in reason:
+            return start, end
+    return None
+
+
 def blast_radius(
     *,
     gate_pushes: bool = True,
@@ -499,7 +1307,9 @@ def blast_radius(
     recoverable commands (``git push``, ``gh pr merge``, ``rm -rf`` of a
     path, infra deploy/destroy) return ``risky_action``. Everything else
     — reads, tests, edits, and local git (commit / merge / worktree) — is
-    ALLOWED.
+    ALLOWED. ASK and DENY reasons name the triggering operation and, for a
+    compound command, the statement that triggered it. Only ``command`` is
+    read: an agent-written ``description`` never affects the decision.
 
     :param gate_pushes: When ``True`` (default), recoverable-but-outward
         commands return ``risky_action``. When ``False`` only the
@@ -544,15 +1354,19 @@ def blast_radius(
         severities = {
             sev for stmt in statements for sev in (_rm_severity(stmt), _push_severity(stmt))
         }
+        # The decision reads only ``command``; the explanation is built after
+        # the tier is chosen, so it can never change the verdict.
         if "DENY" in severities or any(p.search(command) for p in _DENY_PATTERNS):
-            return _decision("DENY", f"{deny_reason} (irreversible: {command!r})")
+            explanation = _explain_blast_radius(command, "DENY")
+            return _decision("DENY", f"{deny_reason} {explanation}")
         if gate_pushes and ("ASK" in severities or any(p.search(command) for p in _ASK_PATTERNS)):
+            explanation = _explain_blast_radius(command, "ASK")
             reason = (
-                "High-blast-radius command needs approval"
+                "High-blast-radius command needs approval."
                 if normalized_risky_action == "ASK"
                 else deny_reason
             )
-            return _decision(normalized_risky_action, f"{reason}: {command!r}")
+            return _decision(normalized_risky_action, f"{reason} {explanation}")
         return _ALLOW
 
     return _evaluate

@@ -177,6 +177,52 @@ describe("ApprovePage states", () => {
     expect(await screen.findByText("Approved")).toBeInTheDocument();
   });
 
+  it("shows a policy shell prompt's reason, command and agent purpose", async () => {
+    vi.mocked(identity.authenticatedFetch).mockResolvedValueOnce(
+      jsonResponse({
+        status: "pending",
+        message: "blast_radius: High-blast-radius command needs approval.",
+        phase: "tool_call",
+        policy_name: "blast_radius",
+        content_preview: '{"command": "git push"}',
+        shell_command: {
+          command: "git push",
+          purpose: "Publish the fix",
+          cwd: null,
+        },
+      }),
+    );
+    renderPage();
+
+    expect(await screen.findByTestId("approval-card-command")).toHaveTextContent("git push");
+    expect(screen.getByTestId("approval-card-reason")).toHaveTextContent(
+      "Policy: blast_radius: High-blast-radius command needs approval.",
+    );
+    expect(screen.getByTestId("approval-card-agent-purpose")).toHaveTextContent("Publish the fix");
+    expect(screen.getByRole("button", { name: "Approve" })).toBeInTheDocument();
+  });
+
+  it("shows a native Bash prompt's whole call from tool_input", async () => {
+    vi.mocked(identity.authenticatedFetch).mockResolvedValueOnce(
+      jsonResponse({
+        status: "pending",
+        message: "Claude wants to call **Bash**",
+        phase: "pre_tool_use",
+        policy_name: "claude_native_permission",
+        content_preview: 'Bash({"command": "rm -rf out"})',
+        tool_name: "Bash",
+        tool_input: { command: "rm -rf out", description: "Clean up" },
+        cwd: "/work/repo",
+      }),
+    );
+    renderPage();
+
+    expect(await screen.findByTestId("approval-card-command")).toHaveTextContent("rm -rf out");
+    expect(screen.getByTestId("approval-card-cwd")).toHaveTextContent("/work/repo");
+    expect(screen.getByTestId("approval-card-agent-purpose")).toHaveTextContent("Clean up");
+    expect(screen.queryByTestId("approval-card-reason")).toBeNull();
+  });
+
   it("shows the resolved state when the elicitation is no longer pending", async () => {
     // WHY: a `status: "resolved"` payload means the prompt was already
     // resolved/timed-out/cancelled — no buttons, just an informational alert.

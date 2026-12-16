@@ -22,6 +22,7 @@ import type {
   RememberScope,
   Response,
   SandboxLaunchStage,
+  ShellCommandApproval,
 } from "./types";
 
 /** Provider-native tool item types. */
@@ -299,6 +300,8 @@ export interface ElicitationRequest {
   codexPersistModes?: CodexPersistMode[];
   /** Optional Antigravity action description and advertised persist pattern. */
   agyPermission?: AgyPermission | null;
+  /** Policy prompt on a shell command: the exact command and the agent's stated purpose. */
+  shellCommand?: ShellCommandApproval | null;
 }
 
 /**
