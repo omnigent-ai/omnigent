@@ -24,7 +24,6 @@ import {
 } from "@/lib/factoryApi";
 import { copyText } from "@/lib/clipboard";
 import { countHiddenCharacters } from "@/lib/hiddenCharacters";
-import { isReplacedProposal } from "@/lib/mandateProposals";
 import { isRetryableRequestError } from "@/lib/queryRetry";
 import { ApiError } from "@/lib/sessionsApi";
 import { Link } from "@/lib/routing";
@@ -44,10 +43,10 @@ interface ProposalsPage {
 }
 
 /**
- * Where the card's proposal stands. `replaced` is pending with a newer pending proposal;
- * `gone` left the pending list while shown, with no record of how.
+ * Where the card's proposal stands. `gone` left the pending list while shown, with no record
+ * of how.
  */
-type CardState = MandateProposalState | "replaced" | "gone";
+type CardState = MandateProposalState | "gone";
 
 const STATUS_LABEL: Record<CardState, string> = {
   pending: "Waiting for review",
@@ -97,8 +96,10 @@ export function MandateProposalCard({
     retry: (failures, error) => failures < 3 && isRetryableRequestError(error),
   });
   const client = useQueryClient();
-  // Read before the list caught up with a new proposal: read the list again.
-  const pendingButUnlisted = status.data?.state === "pending" && listed === undefined;
+  // Read before the list caught up with a new proposal: read the list again. An older server
+  // still lists one it says was replaced, which the list leaves out.
+  const pendingButUnlisted =
+    status.data?.state === "pending" && status.data.replaced !== true && listed === undefined;
   useEffect(() => {
     if (pendingButUnlisted && tracked !== null)
       void client.invalidateQueries({ queryKey: factoryKeys.mandateProposals(tracked) });
@@ -118,13 +119,12 @@ export function MandateProposalCard({
     cardState = resolution.state;
     text = resolution.text;
   } else if (listed !== undefined) {
-    cardState = isReplacedProposal(listed, proposals.data!.items) ? "replaced" : "pending";
+    // The list holds only waiting proposals.
+    cardState = "pending";
     text = listed.text;
   } else if (status.data !== undefined) {
-    cardState =
-      status.data.state === "pending" && status.data.replaced === true
-        ? "replaced"
-        : status.data.state;
+    // An older server keeps a replaced proposal pending, and says so.
+    cardState = status.data.replaced === true ? "replaced" : status.data.state;
     text = status.data.text;
   } else if (missing && seenText !== null) {
     cardState = "gone";
@@ -132,7 +132,7 @@ export function MandateProposalCard({
   }
 
   const canAccept = known && teamAccess(owner, settings.data?.permission_level ?? 0).canManage;
-  const open = cardState === "pending" || cardState === "replaced";
+  const open = cardState === "pending";
   const current = settings.data?.mandate ?? null;
   const [editingOpen, setEditing] = useState(false);
   // Only a waiting proposal takes an edit: one replaced or resolved mid-edit closes it.
@@ -361,30 +361,26 @@ export function MandateProposalCard({
               >
                 Dismiss
               </Button>
-              {cardState === "pending" && (
-                <>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    disabled={resolve.isPending}
-                    onClick={() => {
-                      setDraft(text ?? "");
-                      setEditing(true);
-                    }}
-                  >
-                    Edit
-                  </Button>
-                  <Button
-                    type="button"
-                    size="sm"
-                    loading={resolve.isPending}
-                    onClick={() => resolve.mutate({ accept: true })}
-                  >
-                    Accept
-                  </Button>
-                </>
-              )}
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={resolve.isPending}
+                onClick={() => {
+                  setDraft(text ?? "");
+                  setEditing(true);
+                }}
+              >
+                Edit
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                loading={resolve.isPending}
+                onClick={() => resolve.mutate({ accept: true })}
+              >
+                Accept
+              </Button>
             </>
           )}
         </div>

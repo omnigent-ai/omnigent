@@ -1,8 +1,8 @@
-// Guards the one rule on whether a waiting mandate proposal was replaced, which the chat card
-// and the Mandate dialog share.
+// Guards the rule on which proposals an older server lists as waiting were replaced, which
+// the proposals list leaves out for the chat card, the Mandate dialog and the counts.
 import { describe, expect, it } from "vitest";
 import type { MandateProposal } from "./factoryApi";
-import { isReplacedProposal } from "./mandateProposals";
+import { isReplacedProposal, waitingProposals } from "./mandateProposals";
 
 // A numeric session id, as some deployments write them, not 32 hex.
 const SESSION = "9007199254740993";
@@ -68,7 +68,21 @@ describe("isReplacedProposal", () => {
       { ...proposal("a", 1), source_session_id: null },
       [{ ...proposal("b", 2), source_session_id: null }],
     ],
+    [
+      "neither has a session id at all",
+      { ...proposal("a", 1), source_session_id: undefined } as unknown as MandateProposal,
+      [{ ...proposal("b", 2), source_session_id: undefined } as unknown as MandateProposal],
+    ],
   ])("reads current when %s", (_case, subject, others) => {
     expect(isReplacedProposal(subject, [subject, ...others])).toBe(false);
+  });
+});
+
+describe("waitingProposals", () => {
+  it("keeps the newest of each session's proposals, and every one a person made", () => {
+    const person = { ...proposal("c", 1), source_session_id: null };
+    const other = { ...proposal("d", 1), source_session_id: "another-session" };
+    const listed = [proposal("a", 1, { replaced: true }), proposal("b", 2), person, other];
+    expect(waitingProposals(listed).map((item) => item.id)).toEqual(["b", "c", "d"]);
   });
 });
