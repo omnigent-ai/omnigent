@@ -214,8 +214,9 @@ the header menu), and each place is a separate entry point.
   role) and follows the normal composer send-key setting: Enter posts by default,
   Shift+Enter adds a line, and the alternate setting uses Ctrl/Cmd+Enter to post.
   Mobile Enter adds a line. Ctrl/Cmd+Enter in the New ticket description still
-  files the ticket, and the question's **Reply in your own words** goes to the comment box. Unsent
-  comments and new tickets stay as drafts in this browser window for the
+  files the ticket. To focus the comment box, choose **Reply** on a question
+  without suggested replies or **Or reply in your own words** below the suggestions.
+  Unsent comments and new tickets stay as drafts in this browser window for the
   signed-in person, and a ticket's or project's go once
   the viewer is refused it. Viewers can read; Editors and Managers can create,
   edit, label, assign and move tickets, and the server still refuses protected
@@ -273,6 +274,10 @@ the header menu), and each place is a separate entry point.
   role's **Remove** button to keep an ordered list of up to five reviewers.
   Any selected reviewer can approve changes; tickets entering review go to the
   first listed role. Additional reviewers must be roles created by a person.
+  On a project whose Factory was first turned on since the Lead could, the Lead's
+  own session can also choose them, once, with its `reviewer_set` tool, as
+  `/setup-project` does. Any choice of reviewers, or deleting a reviewing role, ends
+  that, and on older projects the owner chooses them here.
   Removing one preserves the remaining order. With an automatic review stage,
   removing all shows **No reviewer set** because automatic handoffs need an
   explicit role; a project without that stage shows **Project owner only**.
@@ -292,7 +297,7 @@ the header menu), and each place is a separate entry point.
   with **Reviewer setup**: the configured reviewers or **No reviewer set**. When
   one is missing, it offers the owner **Choose an existing role**; selecting one
   writes immediately through the existing reviewer setting.
-  While a review project has no reviewer, the owner, who alone sets reviewers,
+  While a review project has no reviewer, the owner, who sets reviewers,
   sees a dot on the rail's **Team** tab (on phones, on the header's ⋯ menu and
   its **Team** item). For that, Board opening reads the project's roles, for the
   owner only. The Team tool then starts with a **No reviewer set** notice whose
@@ -456,6 +461,11 @@ the header menu), and each place is a separate entry point.
   including for the session being viewed. Its dot appears once the turn is
   idle; approval and error indicators can take precedence. A row showing the
   unread dot offers Mark as read instead. Bulk selection also offers these actions.
+  Reading a session or marking it read or unread usually reaches the user's other
+  open clients on their next session-list update, without a reload (best-effort
+  while read state lives in server memory). Opening an explicitly-unread session
+  from Inbox or another page clears its unread state on both clients; reloading
+  that session without navigating away keeps it unread.
   Unread sessions are not listed in the Inbox and add nothing to its sidebar
   badge; their approvals and questions still are and do
   (`tests/e2e_ui/approvals/test_inbox_unread.py`).
@@ -906,8 +916,9 @@ the header menu), and each place is a separate entry point.
   them. If the proposals fail to load, the alert's **Try again** reads them again
   and lists them. Proposals still listed after an Accept are marked as predating
   it and can't be accepted (`web/src/projectHome/FactoryMandateDialog.test.tsx`).
-  One a newer proposal from the same session replaced offers only **Dismiss**, as
-  in the chat card, and the server refuses to accept it.
+  When a session proposes again, the server resolves its earlier waiting proposal as
+  replaced, so only the newest is listed and counted, and the owner has nothing to
+  dismiss. One an older server still lists as replaced is left out too.
   While proposals wait, the owner and Managers see their count on the menu's
   **Edit mandate** and on Rules → Mandate's **Edit mandate**, and a dot on ⋯; the
   count re-reads every minute and clears as each one is accepted or dismissed.
@@ -917,10 +928,11 @@ the header menu), and each place is a separate entry point.
   project, shows it rendered with **What changed** (not for a first mandate), and
   lets the owner and Managers **Accept**, **Edit** then **Save as mandate**, or
   **Dismiss**; others read it. It reads Waiting for review, Replaced by a newer
-  proposal (Dismiss only), Accepted, Accepted with edits (pointing to Edit mandate),
-  Dismissed, or No longer waiting; once resolved its text folds under **Proposed
-  text**. An edit closed because the proposal was replaced or resolved elsewhere
-  offers **Copy your edits**. Outcomes are kept 30 days. An invalid block, or an
+  proposal, Accepted, Accepted with edits (pointing to Edit mandate), Dismissed, or
+  No longer waiting; once resolved, replaced included, it offers no actions and its
+  text folds under **Proposed text**. An edit closed because the proposal was
+  replaced or resolved elsewhere offers **Copy your edits**. Outcomes are kept 30
+  days. An invalid block, or an
   id unknown to the project, stays a code block, and the `mandate_propose` call
   stays a tool row
   (`web/src/components/blocks/MandateProposalCard.test.tsx`). Resolving it in either
@@ -1319,7 +1331,7 @@ Projects header holds Grouping, Owner, Ordering, Property visibility and a separ
 Status, Harness, Created or Updated grouping, Projects is hidden and the funnel sits in the same spot on the
 first group's header. The Select sessions button sits beside it and selects
 project, Shared and Sessions rows together; the Sessions header keeps only New
-session. Owner defaults to Me, which lists only owned projects; a picked Owner is remembered. While someone else's shared Factory project is open, the Projects list shows it temporarily with its owner's name and a trailing people icon button. Its tooltip and accessible name are Show projects shared with you; clicking it selects and remembers both Me and Others without opening the project. Others shows shared projects and sessions, and selecting both lists all accessible work. Owned folders keep their own management actions; shared projects are read-only links. Hovering a row opens
+session. Owner defaults to Me, which lists only owned projects; a picked Owner is remembered. While someone else's shared Factory project is open, the Projects list shows it temporarily with its owner's name and a trailing Show shared pill styled like Needs response. Its tooltip and accessible name are Show projects shared with me; clicking it selects and remembers both Me and Others without opening the project. Others shows shared projects and sessions, and selecting both lists all accessible work. Owned folders keep their own management actions; shared projects are read-only links. Hovering a row opens
 its tooltip; the repo and PR rows load from the session's GitHub info only once
 the tooltip opens, and fall back to the PR the server stored for the session
 when the live lookup has none, with its age once that state is over five
@@ -1788,6 +1800,9 @@ feature overrides cannot enable unavailable ticket routes.
 - **`unread`, sidebar row menu:**
   `tests/e2e_ui/sessions/test_sidebar_mark_unread.py::test_mark_unread_lights_the_dot_and_persists_across_reload`,
   `tests/e2e_ui/sessions/test_sidebar_mark_unread.py::test_unread_dot_survives_reload_from_localStorage_when_server_seed_is_empty`.
+  Cross-client sync:
+  `tests/e2e_ui/sessions/test_sidebar_mark_unread.py::test_reading_on_one_client_clears_the_dot_on_another_open_client`,
+  `tests/e2e_ui/sessions/test_sidebar_mark_unread.py::test_marking_unread_on_one_client_lights_the_dot_on_another_open_client`.
   The header-menu rename test above lists Mark as unread; manually choose it
   and expect the row's dot. The row dropdown's Mark as read action has coverage
   in `web/src/shell/Sidebar.readStateActions.test.tsx`. Right-click read-state

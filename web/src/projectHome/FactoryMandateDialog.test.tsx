@@ -505,7 +505,7 @@ describe("mandate proposals", () => {
     ]);
   });
 
-  it("offers only Dismiss for a proposal its session replaced, as the chat card does", async () => {
+  it("lists only waiting proposals, leaving out one an older server lists replaced", async () => {
     const server = serve({
       mandate: "Keep payments safe.",
       level: LEVEL_MANAGE,
@@ -513,18 +513,17 @@ describe("mandate proposals", () => {
     });
     await propose("Keep payments fast.");
     await propose("Keep payments fast and safe.");
+    // The same session proposed again, which this server would have resolved.
     server.proposals[1]!.updated_at = 2;
     renderHeader();
     const { dialog } = await openMandateEditor();
-    const [earlier, newer] = await within(dialog).findAllByRole("group", {
+    const [newer, ...others] = await within(dialog).findAllByRole("group", {
       name: "Proposed mandate",
     });
-    expect(earlier).toHaveTextContent(
-      "Replaced by a newer proposal, so only the newer one can be accepted.",
-    );
-    expect(within(earlier!).queryByRole("button", { name: "Accept" })).toBeNull();
-    expect(within(earlier!).getByRole("button", { name: "Dismiss" })).toBeEnabled();
+    expect(others).toEqual([]);
+    expect(newer).toHaveTextContent("Keep payments fast and safe.");
     expect(within(newer!).getByRole("button", { name: "Accept" })).toBeEnabled();
+    expect(within(dialog).queryByText(/Replaced by a newer proposal/)).toBeNull();
   });
 
   it("waits for unsaved edits before accepting a replacement", async () => {

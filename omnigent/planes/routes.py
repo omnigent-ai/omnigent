@@ -20,8 +20,20 @@ RoutePlane = Literal["session", "project", "shared"]
 SHARED_ROUTES = {"omnigent.server.app:create_app.health": "Process health probe"}
 
 # Phase 0 serves only this read on project. Phase 2 moves targets here one at a time.
+# Ticket writes move here so that their notifications are planned right after commit.
 PROJECT_SERVED_NOW = frozenset(
-    {"omnigent.factory.module:create_factory_router.get_factory_settings"}
+    {
+        "omnigent.factory.module:create_factory_router.get_factory_settings",
+        "omnigent.factory.ticket_routes:create_ticket_router.delete_all_tickets",
+        "omnigent.factory.ticket_routes:create_ticket_router.create_ticket",
+        "omnigent.factory.ticket_routes:create_ticket_router.reassign_ticket_owner",
+        "omnigent.factory.ticket_routes:create_ticket_router.update_ticket",
+        "omnigent.factory.ticket_routes:create_ticket_router.comment_on_ticket",
+        "omnigent.factory.ticket_routes:create_ticket_router.approve_sign_off",
+        "omnigent.factory.ticket_routes:create_ticket_router.link_session",
+        "omnigent.factory.ticket_routes:create_ticket_router.unlink_session",
+        "omnigent.factory.ticket_routes:create_ticket_router.mark_seen",
+    }
 )
 
 # Match complete path segments. All other URLs, including docs and the SPA, use session.

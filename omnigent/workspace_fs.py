@@ -118,7 +118,8 @@ def _read_git_pointer(path: Path) -> str | None:
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
         fd = os.open(path, flags)
-    except OSError:
+    except (OSError, ValueError):
+        # ValueError: a path holding a NUL byte, e.g. from a malformed ``gitdir:`` line.
         return None
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
@@ -142,7 +143,10 @@ def _checkout_branch(checkout: Path) -> str | None:
         first_line = pointer.splitlines()[0] if pointer else ""
         if not first_line.startswith("gitdir: "):
             return None
-        git_dir = checkout / first_line.removeprefix("gitdir: ").strip()
+        target = first_line.removeprefix("gitdir: ").strip()
+        if not target or "\0" in target:
+            return None
+        git_dir = checkout / target
     head = _read_git_pointer(git_dir / "HEAD")
     if head is None:
         return None

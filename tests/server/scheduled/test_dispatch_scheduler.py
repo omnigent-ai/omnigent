@@ -3156,7 +3156,7 @@ async def test_busy_trigger_automation_skips_its_poll_without_a_run(store, caplo
     )
     await scheduler.poll_once()
     await _drain(scheduler)
-    busy.assert_awaited_once_with(task, task.next_run_at)
+    busy.assert_awaited_once_with(task, task.next_run_at, TRIGGER_POLL_SECONDS)
     fire.assert_not_awaited()
     assert store.list_runs(task.id)[0] == []
     saved = store.get(task.id)
@@ -3260,7 +3260,7 @@ async def test_a_trigger_still_ends_when_its_saved_schedule_does(store, end, bus
     clock = FakeClock(task.next_run_at)
     fire = AsyncMock()
     # A busy session is always checked again two minutes later.
-    check = AsyncMock(side_effect=lambda task, now: now + TRIGGER_POLL_SECONDS if busy else None)
+    check = AsyncMock(side_effect=lambda task, now, recheck_s: now + recheck_s if busy else None)
     scheduler = PersistentTaskScheduler(
         store, fire, AsyncMock(return_value=None), now=clock.now, busy_until=check
     )

@@ -15,7 +15,7 @@ from tests.e2e_ui.sessions._sidebar_helpers import choose_session_filter
 def choose_all_owners(page: Page) -> None:
     """The palette retains the all-owner view on a loopback-only test server."""
     run_palette_command(page, "sidebar owner", "Sidebar: Owner")
-    page.get_by_role("dialog").get_by_role("option", name="Me and Others", exact=True).click()
+    page.get_by_role("dialog").get_by_role("option", name="All", exact=True).click()
     page.keyboard.press("Escape")
     expect(page.get_by_role("dialog")).to_have_count(0)
 
@@ -639,7 +639,7 @@ def test_admin_identity_resolves_after_shared_sessions_and_pins(
             list_responses.append(response.url) if "/v1/sessions?" in response.url else None
         ),
     )
-    page.add_init_script("localStorage.setItem('omnigent:session-filter', 'all')")
+    page.add_init_script("localStorage.setItem('omnigent:sidebar-owner:v2', 'all')")
     page.clock.install()
     with page.expect_response(
         lambda response: (
