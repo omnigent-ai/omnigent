@@ -9158,7 +9158,8 @@ async def _record_turn_actor(
 ) -> None:
     """Record the trusted author before forwarding; system inputs leave it alone."""
     if created_by is not None:
-        await asyncio.to_thread(
+        # Joined: a cancelled send must not release its dispatch turn mid-write.
+        await to_thread_joined(
             conversation_store.set_labels, session_id, {_TURN_ACTOR_LABEL: created_by}
         )
 
@@ -9221,7 +9222,8 @@ async def _forward_event_to_runner(
     item = item.model_copy(update={"replaces_pending_id": startup_input_id})
 
     async def persist_input() -> list[ConversationItem]:
-        persisted = await asyncio.to_thread(
+        # Joined: a cancelled send must not release its dispatch turn mid-write.
+        persisted = await to_thread_joined(
             conversation_store.append,
             session_id,
             [item],
@@ -9233,7 +9235,7 @@ async def _forward_event_to_runner(
         ):
             # An edited restored draft reusing a stable ID is a new message.
             replacement = _build_new_item(body, turn_id, created_by=created_by)
-            persisted = await asyncio.to_thread(
+            persisted = await to_thread_joined(
                 conversation_store.append, session_id, [replacement]
             )
         return persisted

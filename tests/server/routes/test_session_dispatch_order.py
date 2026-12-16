@@ -56,3 +56,32 @@ async def test_a_request_cancelled_before_its_turn_does_not_hold_up_later_ones()
 
     order.finish(last)
     assert await _has_turn(order, order.take())
+
+
+async def test_a_cancelled_send_finishes_its_actor_write_before_releasing_its_turn() -> None:
+    # The ticket is released when the request exits, so a cancelled send must
+    # not exit while its write still runs in a thread: the next input's write
+    # could then land first.
+    import threading
+
+    from omnigent.server.routes._sessions.orchestration import _record_turn_actor
+
+    started, release = threading.Event(), threading.Event()
+    written: list[dict[str, str]] = []
+
+    class _Store:
+        def set_labels(self, session_id: str, labels: dict[str, str]) -> None:
+            started.set()
+            release.wait(5)
+            written.append(labels)
+
+    task = asyncio.create_task(_record_turn_actor(_Store(), "conv_a", "user_a"))  # type: ignore[arg-type]
+    await asyncio.to_thread(started.wait, 5)
+    task.cancel()
+    await asyncio.sleep(0.05)
+    assert not task.done()
+
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert len(written) == 1
