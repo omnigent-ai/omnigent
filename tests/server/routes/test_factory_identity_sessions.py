@@ -36,6 +36,7 @@ from omnigent.native.native_coding_agents import (
     CLAUDE_NATIVE_AGENT_NAME,
     CLAUDE_NATIVE_CODING_AGENT,
     CODEX_NATIVE_AGENT_NAME,
+    CODEX_NATIVE_CODING_AGENT,
 )
 from omnigent.native.permission_modes import (
     APPROVAL_SKIPPING_PERMISSION_MODES,
@@ -911,25 +912,36 @@ async def test_clients_cant_set_the_identity_label(
 
         # The web UI and CLI echo the terminal labels for the selected native harness.
         labels = CLAUDE_NATIVE_CODING_AGENT.presentation_labels
-        for agent_id, status in ((PROJECT_AGENT_ID, 400), (NATIVE_AGENT_ID, 201)):
+        for agent_id, harness, hint, expected_wrapper in (
+            (
+                NATIVE_AGENT_ID,
+                "claude-native",
+                CODEX_NATIVE_CODING_AGENT.presentation_labels,
+                seed,
+            ),
+            (NATIVE_AGENT_ID, "claude-native", labels, seed),
+            (PROJECT_AGENT_ID, "claude-sdk", labels, None),
+            (NATIVE_AGENT_ID, "claude-sdk", labels, None),
+        ):
             from_agent = await client.post(
-                "/v1/sessions", json={"agent_id": agent_id, "labels": labels}, headers=HEADERS
+                "/v1/sessions",
+                json={"agent_id": agent_id, "harness_override": harness, "labels": hint},
+                headers=HEADERS,
             )
-            assert from_agent.status_code == status, from_agent.text
-            harness = "claude-native" if agent_id == NATIVE_AGENT_ID else "claude-sdk"
+            assert from_agent.status_code == 201, from_agent.text
             uploaded = await post_session_bundle(
                 client.post,
                 "/v1/sessions",
                 build_agent_bundle("worker", executor={"config": {"harness": harness}}),
-                metadata={"labels": labels},
+                metadata={"labels": hint},
                 headers=HEADERS,
             )
-            assert uploaded.status_code == status, uploaded.text
-            if status == 201:
-                store = SqlAlchemyConversationStore(db_uri)
-                for session_id in (from_agent.json()["id"], uploaded.json()["session_id"]):
-                    saved = store.get_conversation(session_id)
-                    assert saved is not None and saved.labels[label] == seed
+            assert uploaded.status_code == 201, uploaded.text
+            store = SqlAlchemyConversationStore(db_uri)
+            for session_id in (from_agent.json()["id"], uploaded.json()["session_id"]):
+                saved = store.get_conversation(session_id)
+                assert saved is not None
+                assert saved.labels.get(label) == expected_wrapper, (agent_id, harness, hint)
 
 
 @pytest.mark.parametrize(
@@ -5028,7 +5040,8 @@ async def test_factory_agent_interprets_profile_arguments_for_the_targets_harnes
 
 
 @pytest.mark.parametrize(
-    "mode", ["plan", "read-only", "default", pytest.param(None, id="unlabeled")]
+    "mode",
+    ["plan", "read-only", "default", pytest.param(None, id="unlabeled"), "stale-wrapper"],
 )
 async def test_factory_child_keeps_default_when_parent_mode_is_not_inherited(
     client_for: Any, db_uri: str, mode: str | None
@@ -5039,15 +5052,22 @@ async def test_factory_child_keeps_default_when_parent_mode_is_not_inherited(
     client.headers.update(HEADERS)
     project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
     codex = mode == "read-only"
+    parent_agent_id = NATIVE_AGENT_ID
+    if codex:
+        parent_agent_id = await _upload_native_worker(client)
+    elif mode == "stale-wrapper":
+        parent_agent_id = SDK_PARENT_AGENT_ID
     parent = _agent_in(
         db_uri,
         project_id,
-        agent_id=await _upload_native_worker(client) if codex else NATIVE_AGENT_ID,
+        agent_id=parent_agent_id,
         launch_args=PERMISSION_LAUNCH_ARGS["codex-native" if codex else "claude-native"][mode]
-        if mode is not None
+        if mode not in (None, "stale-wrapper")
         else None,
     )[ORCHESTRATION_SOURCE_HEADER]
     store = SqlAlchemyConversationStore(db_uri)
+    if mode == "stale-wrapper":
+        store.set_labels(parent, CLAUDE_NATIVE_CODING_AGENT.presentation_labels)
     if mode == "plan":
         # A live switch takes precedence over the earlier automatic launch.
         store.update_conversation(parent, terminal_launch_args=["--permission-mode", "auto"])

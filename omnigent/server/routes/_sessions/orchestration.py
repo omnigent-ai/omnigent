@@ -14302,21 +14302,29 @@ def _factory_project_active(factory: Any, project_id: str | None) -> bool:
 
 
 def _factory_worker_launch_args(
-    harness: str | None, source: Conversation | None, *, headless: bool
+    harness: str | None,
+    source: Conversation | None,
+    *,
+    headless: bool,
+    bound_agent: Agent | None = None,
 ) -> list[str] | None:
     """An unset SDK parent or an unlabeled parent gets no Factory default for Claude."""
     from omnigent.factory.role_launch import factory_default_launch_args
 
     if harness == "claude-native" and source is not None:
-        # Fail closed for unlabeled parents without a native override. Even an SDK
-        # parent with no visible mode can have a restrictive setting in its spec.
+        # Legacy labels alone cannot establish the parent's harness. Reuse the
+        # bound agent only when it is also the parent's; otherwise fail closed.
         wrapper = source.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY)
-        native = (
-            native_coding_agent_for_harness(source.harness_override)
-            if source.harness_override
-            else native_coding_agent_for_wrapper_label(wrapper)
-        )
-        if native is None:
+        native = native_coding_agent_for_harness(source.harness_override)
+        if (
+            not source.harness_override
+            and wrapper
+            and bound_agent is not None
+            and source.agent_id == bound_agent.id
+            and source.sub_agent_name is None
+        ):
+            native = native_coding_agent_for_agent_name(bound_agent.name)
+        if native is None or (wrapper is not None and wrapper != native.wrapper_label):
             return None
     return factory_default_launch_args(harness, source=source, headless=headless)
 
@@ -15349,7 +15357,7 @@ async def _create_session_from_existing_agent(
         and _spec_leaves_permission_mode_open(sub_spec or own_spec or approval_spec)
     ):
         default_args = _factory_worker_launch_args(
-            selected_harness, worker_source, headless=sub_spec is not None
+            selected_harness, worker_source, headless=sub_spec is not None, bound_agent=agent
         )
         if default_args and factory_active is None:
             factory_active = await asyncio.to_thread(

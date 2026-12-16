@@ -12657,11 +12657,14 @@ def _reject_server_reserved_label_seed(
 def _apply_native_wrapper_hint(
     labels: dict[str, str], wrapper_hint: str, harness: str | None
 ) -> None:
-    """Accept the UI and CLI's presentation labels only for the matching native harness."""
-    native = native_coding_agent_for_harness(harness)
-    if native is None or native.wrapper_label != wrapper_hint:
-        raise OmnigentError("The wrapper label is server-owned", code=ErrorCode.INVALID_INPUT)
-    labels.update(native.presentation_labels)
+    """Drop stale UI and CLI hints, deriving presentation labels from the registry."""
+    from omnigent.harness_aliases import canonicalize_harness
+
+    native = native_coding_agent_for_wrapper_label(wrapper_hint)
+    if native is None or native.harness != canonicalize_harness(harness):
+        native = native_coding_agent_for_harness(harness)
+    if native is not None:
+        labels.update(native.presentation_labels)
 
 
 def _require_cost_control_label_authority(
