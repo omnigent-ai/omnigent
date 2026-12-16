@@ -778,6 +778,24 @@ def test_rejected_api_error_ignores_a_record_stamped_in_the_future(
     assert _lookup(follower) is None
 
 
+@pytest.mark.parametrize(
+    ("skew_s", "accepted"),
+    [
+        pytest.param(1.5, True, id="within-tolerance"),
+        pytest.param(2.5, False, id="beyond-tolerance"),
+    ],
+)
+def test_rejected_api_error_tolerates_only_a_short_clock_skew(
+    capture_file: Path, now: list[float], skew_s: float, accepted: bool
+) -> None:
+    """A record may be stamped up to the two-second skew tolerance ahead of this clock."""
+    capture_file.write_text(_api_error_line(3, _FULL_BUDGET_ERROR, at=now[0] + skew_s))
+    follower = diagnostics.ClaudeDebugLogFollower(capture_file.parent)
+    follower.poll("conv_test")
+
+    assert (_lookup(follower) == _FULL_BUDGET_ERROR) is accepted
+
+
 def test_rejected_api_error_forgets_records_of_a_previous_launch(
     capture_file: Path, bridge_dir: Path, now: list[float]
 ) -> None:
@@ -809,16 +827,64 @@ def test_rejected_api_error_without_a_readable_file_returns_none(
     assert _lookup(follower) is None
 
 
-def test_rejected_api_error_is_redacted_and_bounded(capture_file: Path, now: list[float]) -> None:
-    """Credentials in the provider's text are redacted and very long text is cut."""
-    error = "403 Budget refused; api_key=sk-example-secret-value " + "x" * 5000
+_REDACTION_PREFIX = "403 Budget refused; "
+_MAX_EXPORTED_CHARS = 2000
+
+
+@pytest.mark.parametrize(
+    ("credential", "start", "leaked"),
+    [
+        # The quoted value's closing quote lies past the cap, so clipping first leaves
+        # an unclosed quote whose later words are not redacted.
+        pytest.param(
+            'api_key="sk-quoted-alpha beta-gamma delta-epsilon"',
+            1961,
+            ("sk-quoted-alpha", "beta-gamma", "delta-epsilon"),
+            id="quoted-crossing-cap",
+        ),
+        # The '@' ends the userinfo; past the cap, the clipped URL has none to redact.
+        pytest.param(
+            "https://svc-user:url-secret-token@example.com/v1",
+            1975,
+            ("svc-user", "url-secret"),
+            id="url-at-past-cap",
+        ),
+        pytest.param(
+            "api_key=sk-example-secret-value",
+            20,
+            ("sk-example-secret-value",),
+            id="unquoted",
+        ),
+    ],
+)
+def test_rejected_api_error_is_redacted_and_bounded(
+    capture_file: Path,
+    now: list[float],
+    credential: str,
+    start: int,
+    leaked: tuple[str, ...],
+) -> None:
+    """
+    Credentials are redacted before the text is cut, and the export stays within the cap.
+
+    Redaction runs on the whole record, so a credential whose delimiter falls past
+    the cap is still removed, both from the returned detail and from the failure
+    telemetry normalized from it.
+    """
+    from omnigent.native.failure_telemetry import normalize_failure_context
+
+    padding = "x" * (start - len(_REDACTION_PREFIX))
+    error = _REDACTION_PREFIX + padding + credential + " trailing words " + "y" * 3000
     capture_file.write_text(_api_error_line(3, error))
     follower = diagnostics.ClaudeDebugLogFollower(capture_file.parent)
     follower.poll("conv_test")
 
     full = _lookup(follower)
     assert full is not None
+    telemetry = normalize_failure_context({"native_error_message": full})
+    for secret in leaked:
+        assert secret not in full
+        assert secret not in telemetry["native_error_message"]
     assert full.startswith("403 Budget refused")
-    assert "sk-example-secret-value" not in full
-    assert len(full) <= 2001
+    assert len(full) <= _MAX_EXPORTED_CHARS
     assert full.endswith("…")

@@ -1123,6 +1123,9 @@ class _ForwardDedupeState:
     api_retry_interrupted: bool = False
     api_retry_prompt_cursor: int | None = None
     api_retry_observed_hooks: HookForwardState | None = None
+    # Claude's logged text for that row, kept until its failed post lands: the lookup
+    # consumes the log record, so a retried post could not select it again.
+    api_retry_full_error: str | None = None
     # Session already logged as moved off this runner, so the notice is not
     # repeated for every item dropped afterwards.
     session_not_bound_logged_for: str | None = None
@@ -7238,6 +7241,7 @@ async def _stop_rejected_api_retry(
         dedupe.api_retry_interrupted = False
         dedupe.api_retry_prompt_cursor = dedupe.prompt_submit_cursor
         dedupe.api_retry_observed_hooks = None
+        dedupe.api_retry_full_error = None
     if retry is None:
         return
     if retry.status not in _REJECTED_API_RETRY_STATUSES or dedupe.api_retry_interrupted:
@@ -7252,11 +7256,15 @@ async def _stop_rejected_api_retry(
             observed_hooks=dedupe.api_retry_observed_hooks,
         ):
             return
-        full_error = (
-            await asyncio.to_thread(rejected_api_error, retry, dedupe.prompt_submitted_at)
-            if rejected_api_error is not None and dedupe.prompt_submitted_at is not None
-            else None
-        )
+        if (
+            dedupe.api_retry_full_error is None
+            and rejected_api_error is not None
+            and dedupe.prompt_submitted_at is not None
+        ):
+            dedupe.api_retry_full_error = await asyncio.to_thread(
+                rejected_api_error, retry, dedupe.prompt_submitted_at
+            )
+        full_error = dedupe.api_retry_full_error
         error = full_error or retry.error
         detail = _display_text(
             f"API Error: {error}\n\nOmnigent stopped Claude Code from retrying this "

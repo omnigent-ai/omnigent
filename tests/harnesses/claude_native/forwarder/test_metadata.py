@@ -1311,6 +1311,66 @@ async def test_forward_pane_signals_reports_the_logged_text_of_a_cut_rejected_re
     assert sent_keys[0][-1] == "Escape"
 
 
+@pytest.mark.asyncio
+async def test_forward_pane_signals_keeps_the_logged_text_until_its_failed_post_lands(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """
+    A failed status post does not lose the logged text of a cut rejected retry.
+
+    The lookup consumes its record, so the selected text is kept on the dedupe
+    state and reported by the next capture once the post succeeds.
+    """
+    from omnigent.harnesses.claude_native import bridge, diagnostics
+    from omnigent.process_logging import HARNESS_STDERR_ENABLED_ENV_VAR
+
+    monkeypatch.setattr(bridge, "_BRIDGE_ROOT", tmp_path)
+    monkeypatch.setattr(bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setenv(HARNESS_STDERR_ENABLED_ENV_VAR, "1")
+    bridge_dir, panes, sent_keys = _fake_tmux_pane(monkeypatch, tmp_path)
+    debug_file = Path(diagnostics.augment_claude_debug_args([], bridge_dir)[1])
+    prompt_at = time.time() - 5
+    logged_at = datetime.fromtimestamp(prompt_at + 2, UTC).isoformat(timespec="milliseconds")
+    debug_file.write_text(
+        f"{logged_at} [ERROR] API error (attempt 3/11): 403 {_BUDGET_RETRY_ERROR}\n"
+    )
+    panes.append(_claude_pane(_CUT_BUDGET_RETRY_ROW))
+    posted: list[dict[str, Any]] = []
+    failures_left = [1]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        data = body["data"]
+        if body["type"] == "external_session_status" and data["status"] == "failed":
+            if failures_left[0]:
+                failures_left[0] -= 1
+                return httpx.Response(503, json={"detail": "unavailable"})
+            posted.append(data)
+        return httpx.Response(200, json={"queued": False, "item_id": "item_x"})
+
+    dedupe = forwarder._ForwardDedupeState(prompt_submitted_at=prompt_at)
+    async with (
+        forwarder._forward_claude_diagnostics(bridge_dir, "conv1", 60) as claude_diagnostics,
+        httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="http://ap") as client,
+    ):
+        for _ in range(2):
+            dedupe.pane_next_read = 0.0
+            await forwarder._forward_pane_signals(
+                client,
+                session_id="conv1",
+                bridge_dir=bridge_dir,
+                dedupe=dedupe,
+                response_id="resp_1",
+                rejected_api_error=claude_diagnostics.rejected_api_error,
+            )
+
+    (failed,) = posted
+    assert failed["failure_detail"].startswith(f"API Error: {_BUDGET_RETRY_ERROR}\n")
+    assert failed["failure_context"]["inference_detail_source"] == "claude_debug_log"
+    assert len(sent_keys) == 1
+
+
 @pytest.mark.parametrize(
     "status_row",
     [

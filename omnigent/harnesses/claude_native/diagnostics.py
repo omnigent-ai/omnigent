@@ -37,8 +37,9 @@ _API_ERROR_RECORD = re.compile(
     r"(?P<status>[1-5]\d\d) (?P<error>\S.*)$"
 )
 _MAX_API_ERROR_CHARS = 2000
-# A row shows the attempt Claude just logged; an older record is another turn's,
-# and one stamped ahead of this clock cannot be placed in a turn at all.
+# A row shows the attempt Claude just logged; an older record is another turn's.
+# Claude stamps records on this host, so only a small lead over this clock is
+# accepted (rounding or a clock step); a record further ahead is not this turn's.
 _API_ERROR_MAX_AGE_S = 60.0
 _API_ERROR_MAX_CLOCK_SKEW_S = 2.0
 _PANE_CUT_MARKER = "…"
@@ -402,7 +403,9 @@ class ClaudeDebugLogFollower:
                 launch_id=self._capture.launch_id,
                 attempt=int(match["attempt"]),
                 status=int(match["status"]),
-                error=match["error"][: _MAX_API_ERROR_CHARS + 1],
+                # The record is already bounded by _MAX_RECORD_BYTES; clipping here would
+                # cut a credential before sanitization can recognize its delimiter.
+                error=match["error"],
                 logged_at=logged_at,
             )
             return
@@ -438,9 +441,12 @@ class ClaudeDebugLogFollower:
         if not prefix or not record.error.startswith(prefix):
             return None
         self._latest_api_error = None
+        # Sanitize the whole record first; the cap then applies to the redacted text.
         error = sanitize_diagnostic_text(record.error)
-        if len(record.error) > _MAX_API_ERROR_CHARS or len(error) > _MAX_API_ERROR_CHARS:
-            error = error[:_MAX_API_ERROR_CHARS].rstrip() + _PANE_CUT_MARKER
+        if len(error) > _MAX_API_ERROR_CHARS:
+            error = (
+                error[: _MAX_API_ERROR_CHARS - len(_PANE_CUT_MARKER)].rstrip() + _PANE_CUT_MARKER
+            )
         return error
 
     def poll(self, session_id: str) -> None:
