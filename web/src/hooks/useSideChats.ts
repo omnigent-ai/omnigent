@@ -79,6 +79,11 @@ export function useSideChats(conversationId: string) {
   }
   // A pending tab's React key, kept after it's rekeyed so an open editor survives.
   const tabKeys = useRef(new Map<string, string>());
+  const renamingTab = useRef<string | null>(null);
+  const setRenaming = useCallback((tabId: string, renaming: boolean) => {
+    if (renaming) renamingTab.current = tabId;
+    else if (renamingTab.current === tabId) renamingTab.current = null;
+  }, []);
   const openState = useRef({ conversationId, viewerId, state });
   openState.current = { conversationId, viewerId, state };
   useEffect(() => {
@@ -195,12 +200,15 @@ export function useSideChats(conversationId: string) {
         context.conversationId === conversationId
           ? context.state
           : readSideChatTabsState(conversationId, namingViewerId);
+      const pendingEditor = renamingTab.current === oldId;
       if (
         context.conversationId === conversationId &&
         openTabsState.tabs.includes(oldId) &&
-        !openTabsState.tabs.includes(newId)
+        (!openTabsState.tabs.includes(newId) || pendingEditor)
       ) {
+        // A live pending editor takes precedence over an already-open destination.
         tabKeys.current.set(newId, tabKeys.current.get(oldId) ?? oldId);
+        if (pendingEditor) renamingTab.current = newId;
       }
       // Keep the name in the replay closure if only one storage write succeeds.
       const openNames =
@@ -287,6 +295,7 @@ export function useSideChats(conversationId: string) {
     /** Whether names can be saved: only for a signed-in account. */
     canRename: viewerId !== null,
     tabKey,
+    setRenaming,
     open,
     openPending,
     rekey,

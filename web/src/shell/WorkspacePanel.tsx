@@ -271,10 +271,19 @@ function SideChatNameInput({
  * Whether a tab's name is being edited. An edit ended with Enter or Escape puts focus
  * back on the tab, so tab shortcuts keep acting on the rail; a click away leaves it there.
  */
-function useTabRename() {
+function useTabRename(onRenamingChange?: (renaming: boolean) => void) {
   const [renaming, setRenaming] = useState(false);
   const tabButtonRef = useRef<HTMLButtonElement>(null);
   const refocusTab = useRef(false);
+  const renamingRef = useRef(false);
+  const notifyRef = useRef(onRenamingChange);
+  notifyRef.current = onRenamingChange;
+  useEffect(
+    () => () => {
+      if (renamingRef.current) notifyRef.current?.(false);
+    },
+    [],
+  );
   useEffect(() => {
     if (renaming || !refocusTab.current) return;
     refocusTab.current = false;
@@ -283,8 +292,14 @@ function useTabRename() {
   return {
     renaming,
     tabButtonRef,
-    start: () => setRenaming(true),
+    start: () => {
+      renamingRef.current = true;
+      notifyRef.current?.(true);
+      setRenaming(true);
+    },
     finish: (fromKeyboard: boolean) => {
+      renamingRef.current = false;
+      notifyRef.current?.(false);
       refocusTab.current = fromKeyboard;
       setRenaming(false);
     },
@@ -370,6 +385,7 @@ function OpenTab({
   onSelect,
   onClose,
   onRename,
+  onRenamingChange,
   closeActions,
   selectDisabled = false,
   closeDisabled = false,
@@ -382,6 +398,7 @@ function OpenTab({
   onSelect: () => void;
   onClose: () => void;
   onRename?: (name: string) => void;
+  onRenamingChange?: (renaming: boolean) => void;
   closeActions: OpenTabCloseActions;
   /** The tab can't be picked for now, as a Chrome tab while Draw holds another's page. */
   selectDisabled?: boolean;
@@ -389,7 +406,7 @@ function OpenTab({
   closeDisabled?: boolean;
 }) {
   const compact = useCompactWorkspaceTabs();
-  const rename = useTabRename();
+  const rename = useTabRename(onRenamingChange);
   const startRename = onRename ? rename.start : undefined;
   if (rename.renaming && onRename) {
     return (
@@ -472,6 +489,7 @@ function SideChatDrawerTab({
   onSelect,
   onClose,
   onRename,
+  onRenamingChange,
 }: {
   label: string;
   active: boolean;
@@ -479,8 +497,9 @@ function SideChatDrawerTab({
   onSelect: () => void;
   onClose: () => void;
   onRename?: (name: string) => void;
+  onRenamingChange?: (renaming: boolean) => void;
 }) {
-  const rename = useTabRename();
+  const rename = useTabRename(onRenamingChange);
   return (
     <div
       className={cn(
@@ -2830,6 +2849,7 @@ function WorkspacePanelImpl({
                       }}
                       onClose={() => void closeSideChat(childId)}
                       onRename={renameSideChatFor(childId)}
+                      onRenamingChange={(renaming) => sideChats.setRenaming(childId, renaming)}
                       closeActions={closeActionsFor(`sidechat:${childId}`)}
                     />
                   );
@@ -3172,6 +3192,7 @@ function WorkspacePanelImpl({
                 onSelect={() => sideChats.select(childId)}
                 onClose={() => void closeSideChat(childId)}
                 onRename={renameSideChatFor(childId)}
+                onRenamingChange={(renaming) => sideChats.setRenaming(childId, renaming)}
               />
             ))}
             {onNewSideChat && (
