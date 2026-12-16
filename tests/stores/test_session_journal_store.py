@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import random
+import sqlite3
 import string
 import threading
 from collections.abc import Sequence
+from dataclasses import replace
 
 import pytest
 import sqlalchemy as sa
+from sqlalchemy.dialects import registry
 
 from omnigent.db import current_query_name
 from omnigent.db.compression import EncryptedTextPayload, decode, encode_encrypted
@@ -882,6 +885,127 @@ def test_legacy_graph_revisions_ignore_saves_and_isolate_replans_and_invocations
         sa.event.remove(engine, "before_cursor_execute", capture)
     assert len(transactions) > 4
     assert len({id(transaction) for transaction in transactions}) == len(transactions)
+
+
+@pytest.mark.parametrize("batch_size", [1, 2, 50])
+def test_run_latest_plans_batches_scoped_probes_in_input_order(
+    journal: SessionJournalStore, monkeypatch: pytest.MonkeyPatch, batch_size: int
+) -> None:
+    from omnigent.db.db_models import current_workspace_id, workspace_scope
+    from tests._helpers.statements import recorded_statements
+
+    monkeypatch.setattr(session_journal_store, "_RUN_BOUNDARY_BATCH_SIZE", batch_size)
+    sealed = _SealedJournal(journal.storage_location)
+    first = sealed.append(
+        SESSION, "plan", _plan("first"), idempotency_key="first", workflow_id=WORKFLOW
+    ).entry
+    replan = sealed.append(SESSION, "plan", _plan("replan"), idempotency_key="replan").entry
+    other = sealed.append(
+        OTHER, "plan", _plan("other"), idempotency_key="other", workflow_id=WORKFLOW
+    ).entry
+    later = sealed.append(
+        SESSION, "plan", _plan("later"), idempotency_key="later", workflow_id=OTHER_WORKFLOW
+    ).entry
+    missing = replace(first, conversation_id=MISSING)
+    plans = [later, first, missing, other, replan, other, first] * 15
+    expected = [later, replan, missing, other, replan, other, replan] * 15
+    engine = get_or_create_engine(sealed.storage_location)
+    sealed.calls.clear()
+    with recorded_statements(engines=[engine]) as statements:
+        assert sealed.run_latest_plans(plans) == expected
+    reads = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
+    assert len(reads) == (len(plans) + batch_size - 1) // batch_size
+    assert sum(sql.upper().count("LIMIT") for sql in reads) == len(plans)
+    assert sealed.calls == [("decrypt", 90)]
+
+    with workspace_scope(current_workspace_id() + 1):
+        assert sealed.run_latest_plans(plans) == plans
+    with recorded_statements(engines=[engine]) as statements:
+        assert sealed.run_latest_plans([]) == []
+    assert statements == []
+
+
+@pytest.mark.parametrize(
+    ("dialect", "budget", "count", "expected_queries"),
+    [("cloudflare_d1", 100, 15, 3), ("sqlite", 999, 151, 4)],
+)
+def test_run_latest_plan_batches_fit_parameter_budgets(
+    journal: SessionJournalStore,
+    dialect: str,
+    budget: int,
+    count: int,
+    expected_queries: int,
+) -> None:
+    first = journal.append(
+        SESSION, "plan", _plan("first"), idempotency_key="first", workflow_id=WORKFLOW
+    ).entry
+    journal._dialect = dialect
+    parameter_counts: list[int] = []
+    previous_limits = {}
+
+    def enforce_parameter_budget(connection, _cursor, statement, parameters, *_args):
+        if statement.lstrip().upper().startswith("SELECT"):
+            parameter_counts.append(len(parameters))
+            assert len(parameters) <= budget
+            if connection.dialect.name == "sqlite":
+                raw = connection.connection.driver_connection
+                if raw not in previous_limits:
+                    previous_limits[raw] = raw.setlimit(
+                        sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, budget
+                    )
+
+    engine = get_or_create_engine(journal.storage_location)
+    sa.event.listen(engine, "before_cursor_execute", enforce_parameter_budget)
+    try:
+        assert journal.run_latest_plans([first] * count) == [first] * count
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", enforce_parameter_budget)
+        for raw, previous in previous_limits.items():
+            raw.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, previous)
+    assert len(parameter_counts) == expected_queries
+
+
+@pytest.mark.parametrize("dialect_name", ["sqlite", "cloudflare_d1", "postgresql", "mysql"])
+def test_run_latest_plan_statements_preserve_dialect_bounds(
+    journal: SessionJournalStore, dialect_name: str
+) -> None:
+    first = journal.append(
+        SESSION, "plan", _plan("first"), idempotency_key="first", workflow_id=WORKFLOW
+    ).entry
+    journal._dialect = dialect_name
+    capacity = 7 if dialect_name == "cloudflare_d1" else 50
+    statements = []
+
+    def capture(_connection, statement, *_args):
+        if current_query_name() == "omnigent.session_journal.read_run_latest_plans" and getattr(
+            statement, "is_select", False
+        ):
+            statements.append(statement)
+
+    engine = get_or_create_engine(journal.storage_location)
+    sa.event.listen(engine, "before_execute", capture)
+    try:
+        assert journal.run_latest_plans([first] * (capacity + 1)) == [first] * (capacity + 1)
+    finally:
+        sa.event.remove(engine, "before_execute", capture)
+    assert len(statements) == 2
+    dialect = registry.load(dialect_name)()
+    for statement, count in zip(statements, (capacity, 1), strict=True):
+        compiled = statement.compile(dialect=dialect)
+        sql = str(compiled)
+        assert sql.upper().count("LIMIT") == count
+        assert sql.count("min(") == count
+        assert sql.count("ORDER BY session_journal_entries.position DESC") == count
+        assert sql.count("session_journal_entries.workspace_id =") == 2 * count
+        assert len(compiled.positiontup or compiled.params) <= (
+            100 if dialect_name == "cloudflare_d1" else 999
+        )
+        if dialect_name == "mysql":
+            assert sql.startswith("SELECT /*+ MAX_EXECUTION_TIME(1000) */")
+            assert sql.count("FORCE INDEX (ix_session_journal_entries_kind)") == 2 * count
+        else:
+            assert "MAX_EXECUTION_TIME" not in sql
+            assert "FORCE INDEX" not in sql
 
 
 @pytest.mark.parametrize("next_workflow", [None, WORKFLOW, OTHER_WORKFLOW])
