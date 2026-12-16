@@ -368,7 +368,10 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             project_id = caller.project.id
             doc = runtime.beta.get_doc(project_id, "mandate_proposal", proposal_id)
             if not runtime.beta.delete_doc(project_id, "mandate_proposal", proposal_id):
-                return False
+                # An older web still offers Dismiss on one already resolved as replaced, which
+                # leaves nothing to do; its outcome stays as it is.
+                state = proposal_state(runtime, project_id, proposal_id)
+                return state is not None and state["state"] == "replaced"
             # Only the request whose delete removed it says how it ended.
             text = _proposal_text(doc) if doc is not None else None
             if text is not None:

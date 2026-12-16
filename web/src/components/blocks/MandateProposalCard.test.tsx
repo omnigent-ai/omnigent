@@ -632,20 +632,27 @@ describe("the mandate proposal card", () => {
     },
   );
 
-  it("reads as no longer waiting when it leaves the list with no outcome on record", async () => {
-    const server = serve();
-    const { client } = renderTranscript([proposalReply()]);
-    await statusOf("Waiting for review");
-    // Another server resolved it without recording how.
-    server.proposals = [];
-    await act(() =>
-      client.invalidateQueries({ queryKey: factoryKeys.mandateProposals(PROJECT_ID) }),
-    );
-    await statusOf("No longer waiting");
-    // It keeps the text it showed, folded like any resolved proposal's.
-    fireEvent.click(within(card()).getByRole("button", { name: "Proposed text" }));
-    expect(within(card()).getByText("Ship daily.")).toBeVisible();
-  });
+  it.each([
+    ["waiting", [PROPOSAL], undefined, "Waiting for review"],
+    ["replaced", [PROPOSAL, NEWER], [PROPOSAL], "Replaced by a newer proposal"],
+  ] as const)(
+    "reads as no longer waiting when, shown %s, it leaves the list with no outcome on record",
+    async (_case, pending, replacedIds, label) => {
+      const server = serve({ pending: [...pending], replacedIds: replacedIds && [...replacedIds] });
+      const { client } = renderTranscript([proposalReply()]);
+      await statusOf(label);
+      // Another server resolved it without recording how.
+      server.proposals = server.proposals.filter((item) => item.id !== PROPOSAL);
+      await act(() =>
+        client.invalidateQueries({ queryKey: factoryKeys.mandateProposals(PROJECT_ID) }),
+      );
+      await statusOf("No longer waiting");
+      expect(within(card()).queryByRole("button", { name: /Dismiss|Edit|Accept/ })).toBeNull();
+      // It keeps the text it showed, folded like any resolved proposal's.
+      fireEvent.click(within(card()).getByRole("button", { name: "Proposed text" }));
+      expect(within(card()).getByText("Ship daily.")).toBeVisible();
+    },
+  );
 
   it("is read-only for someone who can't accept it", async () => {
     serve({ level: LEVEL_EDIT });

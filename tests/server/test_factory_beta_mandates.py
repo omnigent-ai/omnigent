@@ -69,6 +69,8 @@ async def test_propose_list_accept_and_dismiss(make: Any, db_uri: str) -> None:
     assert (await client.post(f"{path}/{key}/dismiss")).json() == {"dismissed": True}
     assert (await client.get(path)).json()["items"] == []
     assert (await client.post(f"{path}/{key}/accept")).status_code == 404
+    assert (await client.post(f"{path}/{key}/dismiss")).status_code == 404
+    assert (await client.post(f"{path}/{uuid.uuid4().hex}/dismiss")).status_code == 404
     expected = {
         (await client.post(path, json={"text": text})).json()["id"]
         for text in ("First suggestion", "Second suggestion", "Third suggestion")
@@ -312,8 +314,13 @@ async def test_proposing_again_resolves_the_sessions_earlier_proposal_as_replace
     assert beta.get_doc(project, "mandate_proposal", first["id"]) is None
     state = (await client.get(f"{path}/{first['id']}")).json()
     assert state == {"id": first["id"], "state": "replaced", "text": "Ship weekly."}
-    for route in ("accept", "dismiss"):
-        assert (await client.post(f"{path}/{first['id']}/{route}")).status_code == 404
+    assert (await client.post(f"{path}/{first['id']}/accept")).status_code == 404
+    # An older web still offers Dismiss on it: that succeeds and changes nothing.
+    before = SqlAlchemyProjectStore(db_uri).get(project, user_id=None)
+    assert (await client.post(f"{path}/{first['id']}/dismiss")).json() == {"dismissed": True}
+    after = SqlAlchemyProjectStore(db_uri).get(project, user_id=None)
+    assert before is not None and after is not None and after.config == before.config
+    assert (await client.get(f"{path}/{first['id']}")).json()["state"] == "replaced"
     # Its session's newest proposal waits, and accepting it leaves the replaced outcome be.
     newer = items["Ship daily."]
     assert (await client.get(f"{path}/{newer}")).json() == {

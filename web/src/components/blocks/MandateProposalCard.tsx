@@ -106,7 +106,9 @@ export function MandateProposalCard({
   // A proposal shown waiting that then leaves with no outcome on record, such as one
   // another server resolved mid-rollout, says so rather than turning back into code.
   const [seenText, setSeenText] = useState<string | null>(null);
-  if (listed !== undefined && seenText !== listed.text) setSeenText(listed.text);
+  const shown =
+    listed ?? listedReplaced ?? (status.data?.state === "pending" ? status.data : undefined);
+  if (shown !== undefined && seenText !== shown.text) setSeenText(shown.text);
   const missing = status.error instanceof ApiError && status.error.status === 404;
 
   let cardState: CardState | null = null;
