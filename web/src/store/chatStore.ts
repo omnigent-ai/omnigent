@@ -869,7 +869,7 @@ export interface ConversationState {
    * position its first chunk arrived, updated in place as chunks stream
    * and replaced by the authoritative item when it commits. Keeping the
    * preview in `blocks` (not a separate lane) is what makes a later
-   * tool/elicitation card render below it. See `applyLiveDelta` and the
+   * tool/elicitation card render below it. See `applyLiveDeltas` and the
    * `text_done` branch of `pumpStreamEvents`.
    */
   blocks: AnyBlock[];
@@ -8618,16 +8618,10 @@ function withoutInterruptedNativePreviews(
  * turn's bubble).
  *
  * :param itemId: the provisional id, e.g. ``"live:2ca51d97-..."``.
- * :param text: the text accumulated so far, e.g. ``"Hello"``.
- * :param responseId: the live turn's id, or `itemId` when none.
- * :returns: a `TextDone` block ready to push into `blocks`.
+ * :param activeResponse: the live turn, if any.
+ * :returns: a new preview ready for its first chunks.
  */
-function makeLiveTextBlock(
-  itemId: string,
-  text: string,
-  responseId: string,
-  streamIndex?: number,
-): TextDone {
+function makeLiveTextBlock(itemId: string, activeResponse: ActiveResponse | null): TextDone {
   return {
     type: "text_done",
     // ``timestamp`` matches the reducer's monotonic source (not wall
@@ -8637,12 +8631,11 @@ function makeLiveTextBlock(
       depth: 0,
       turn: 0,
       timestamp: performance.now() / 1000,
-      responseId,
+      responseId: activeResponse?.state === "streaming" ? activeResponse.responseId : itemId,
       itemId,
     },
-    fullText: text,
-    hasCodeBlocks: text.includes("```"),
-    ...(streamIndex !== undefined ? { streamIndex } : {}),
+    fullText: "",
+    hasCodeBlocks: false,
   };
 }
 
@@ -8653,7 +8646,7 @@ interface LiveDeltaChunk {
 }
 
 /**
- * Fold one streamed chunk into its in-flight preview block in `blocks`.
+ * Fold a message's buffered chunks into one copy of its preview and transcript.
  *
  * The streamed text lives in `blocks` (not a separate lane) as a
  * provisional `text_done` block keyed `live:<messageId>`, inserted at the
@@ -8666,33 +8659,35 @@ interface LiveDeltaChunk {
  * :param blocks: the current blocks.
  * :param activeResponse: the live turn, whose id a new preview joins.
  * :param itemId: the provisional id, e.g. ``"live:2ca51d97-..."``.
- * :param chunk: incremental text for this chunk and its stream index.
- * :returns: the new blocks, or `blocks` itself when the chunk is ignored.
+ * :param chunks: the message's chunks in arrival order.
+ * :returns: the new blocks, or `blocks` itself when the batch is ignored.
  */
-function foldLiveDelta(
+function foldLiveDeltas(
   blocks: AnyBlock[],
   activeResponse: ActiveResponse | null,
   itemId: string,
-  { delta, index }: LiveDeltaChunk,
+  chunks: LiveDeltaChunk[],
 ): AnyBlock[] {
+  if (chunks.length === 0) return blocks;
   const at = blocks.findIndex((b) => b.ctx.itemId === itemId);
-  if (at === -1) {
-    const responseId = activeResponse?.state === "streaming" ? activeResponse.responseId : itemId;
-    return [...blocks, makeLiveTextBlock(itemId, delta, responseId, index)];
+  const existing = blocks[at];
+  if (existing && existing.type !== "text_done") return blocks;
+
+  const preview = existing ? { ...existing } : makeLiveTextBlock(itemId, activeResponse);
+  for (const { delta, index } of chunks) {
+    preview.fullText += delta;
+    // Unindexed chunks add text without resetting the last known index.
+    if (index === undefined) continue;
+    if (preview.streamIndex !== undefined && index > preview.streamIndex + 1) {
+      preview.previewInterrupted = true;
+    }
+    preview.streamIndex = index;
   }
-  const existing = blocks[at]!;
-  if (existing.type !== "text_done") return blocks;
-  const fullText = existing.fullText + delta;
+  preview.hasCodeBlocks = preview.fullText.includes("```");
+
+  if (at === -1) return [...blocks, preview];
   const next = blocks.slice();
-  const missedChunk =
-    index !== undefined && existing.streamIndex !== undefined && index > existing.streamIndex + 1;
-  next[at] = {
-    ...existing,
-    fullText,
-    hasCodeBlocks: fullText.includes("```"),
-    ...(index !== undefined ? { streamIndex: index } : {}),
-    ...(missedChunk ? { previewInterrupted: true } : {}),
-  };
+  next[at] = preview;
   return next;
 }
 
@@ -8707,10 +8702,7 @@ function foldLiveDelta(
 function applyLiveDeltas(set: Setter, messageId: string, chunks: LiveDeltaChunk[]): void {
   const itemId = LIVE_ITEM_PREFIX + messageId;
   set((s) => {
-    const blocks = chunks.reduce(
-      (acc, chunk) => foldLiveDelta(acc, s.activeResponse, itemId, chunk),
-      s.blocks,
-    );
+    const blocks = foldLiveDeltas(s.blocks, s.activeResponse, itemId, chunks);
     if (blocks === s.blocks) return {};
     const startupPatch = chunks.some((chunk) => chunk.delta.length > 0)
       ? {
@@ -8837,7 +8829,7 @@ async function* drainLiveDeltasBeforeOtherEvents(
  *
  * A `text_delta` carrying a `messageId` is native live streaming:
  * it is queued in `live` for the next frame's commit into its provisional
- * preview block in `blocks` (see `foldLiveDelta`) and NOT yielded
+ * preview block in `blocks` (see `foldLiveDeltas`) and NOT yielded
  * downstream, because the `BlockStream` reducer's response-scoped text
  * path would otherwise emit a stray bubble
  * (these deltas carry no response id and their authoritative text arrives
