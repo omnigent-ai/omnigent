@@ -83,6 +83,7 @@ import {
   splitNativeShellCommand,
   usePublishedComposerCommands,
 } from "@/components/composer/composerHighlight";
+import { useSessionField } from "@/components/composer/sessionPickerInputs";
 import { readableSentText, replaceSentMentions } from "@/lib/composerMentions";
 import { mentionPillMarkdown } from "@/lib/mentionPills";
 import { splitSessionMessageOrigin, type SessionMessageOrigin } from "@/lib/sessionMessageOrigin";
@@ -1788,22 +1789,16 @@ function AssistantBubble({
   // block exists. The "Working…" shimmer for the empty-items / streaming gap
   // is rendered at the page level, not inside this component.
   //
-  // Scoped so a side-chat bubble reads the CHILD's status and targets the child
-  // for retry — not whatever the root store currently projects. Unscoped (the
-  // main transcript) reads the root store exactly as before; `useConversationEntryState(null)`
-  // is inert (no subscription, stable empty snapshot).
-  const scopedConversationId = useContext(ConversationScopeContext);
-  const scopedState = useConversationEntryState(scopedConversationId);
-  const activeConversationId = useChatStore((s) => s.conversationId);
-  const conversationId = scopedConversationId ?? activeConversationId;
-  const rootSessionStatus = useChatStore((s) => s.sessionStatus);
-  const rootHasPendingElicitation = useChatStore((s) => hasPendingElicitationBlock(s.blocks));
-  const sessionStatus = scopedConversationId ? scopedState.sessionStatus : rootSessionStatus;
+  // Subscribing to the whole side chat would bypass BubbleView's memo on every
+  // streaming frame, including for replies whose content hasn't changed.
+  const scopedConversationId = useContext(ConversationScopeContext) ?? undefined;
+  const conversationId = useChatStore((s) => scopedConversationId ?? s.conversationId);
+  const sessionStatus = useSessionField(scopedConversationId, (s) => s.sessionStatus);
   // A pending blocking elicitation means the turn is parked awaiting the user — still in
   // flight even when its lifecycle or the session status reads settled.
-  const hasPendingElicitation = scopedConversationId
-    ? hasPendingElicitationBlock(scopedState.blocks)
-    : rootHasPendingElicitation;
+  const hasPendingElicitation = useSessionField(scopedConversationId, (s) =>
+    hasPendingElicitationBlock(s.blocks),
+  );
   // Getter computes the markdown lazily at click time.
   const { isCopied, handleCopy } = useCopyMessage(
     () => collectBubbleMarkdown(bubble.items),
@@ -2003,7 +1998,7 @@ function AssistantBubble({
                       data-testid="fork-from-response"
                       onClick={() =>
                         forkDialog.openForkDialog({
-                          sourceSessionId: scopedConversationId ?? undefined,
+                          sourceSessionId: scopedConversationId,
                           upToResponseId: bubble.responseId,
                         })
                       }

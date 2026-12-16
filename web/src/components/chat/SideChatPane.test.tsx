@@ -42,6 +42,7 @@ import type * as UseWorkspaceChangedFilesModule from "@/hooks/useWorkspaceChange
 import { gridCellComposerKey, useChatStore, type ChatState } from "@/store/chatStore";
 import { conversationRegistry } from "@/store/conversationRegistry";
 import { itemsToBlocks } from "@/lib/itemsToBlocks";
+import * as blockRenderer from "@/components/blocks/BlockRenderer";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import * as CodeMirrorModule from "@/components/composer/engine/codeMirrorComposerModule";
 import {
@@ -2454,6 +2455,48 @@ describe("history a side chat copied from its parent", () => {
     mockSession.labels = { "omnigent.side_chat": "1" };
     mockSession.snapshot = { sideChatParentId: "conv_main" };
   }
+
+  it("renders only the live reply as a follow-up streams past settled replies", async () => {
+    listSideChat();
+    const entry = conversationRegistry.acquire(childId);
+    const history = Array.from({ length: 12 }, (_, index) => [
+      userItem(`question_${index}`, `turn_${index}`, `Question ${index}`),
+      {
+        id: `answer_${index}`,
+        response_id: `turn_${index}`,
+        type: "message" as const,
+        role: "assistant" as const,
+        status: "completed" as const,
+        content: [{ type: "output_text" as const, text: `Answer ${index}` }],
+      },
+    ]).flat();
+    const blocks = itemsToBlocks([...history, userItem("followup", "live", "What next?")]);
+    const ctx = { ...blocks.at(-1)!.ctx, itemId: null };
+    entry.setState({
+      sessionHarness: "openai-agents",
+      activeResponse: { responseId: "live", state: "streaming", error: null },
+      blocks: [...blocks, { type: "text_chunk", ctx, text: "Next" }],
+    });
+    const renders = vi.spyOn(blockRenderer, "BlockRenderer");
+    renderPane(<SideChatPane childId={childId} />);
+    expect(screen.getAllByText(/^Answer \d+$/)).toHaveLength(12);
+    renders.mockClear();
+
+    for (let frame = 1; frame <= 8; frame++) {
+      act(() =>
+        entry.setState({
+          blocks: [...entry.getState().blocks, { type: "text_chunk", ctx, text: ` ${frame}` }],
+        }),
+      );
+    }
+
+    const live = renders.mock.calls.filter(([props]) => props.isLastAssistant).length;
+    expect({ live, settled: renders.mock.calls.length - live }).toEqual({ live: 8, settled: 0 });
+    renders.mockClear();
+    act(() => useChatStore.setState({ sessionStatus: "waiting" }));
+    expect(renders).not.toHaveBeenCalled();
+    expect(await screen.findByText("Next 1 2 3 4 5 6 7 8")).toBeInTheDocument();
+  });
 
   it("hides exactly the items the fork copied, on any device", () => {
     listSideChat();
