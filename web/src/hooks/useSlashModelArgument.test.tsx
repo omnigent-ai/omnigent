@@ -124,7 +124,7 @@ it("stays closed when the filter matches no row", () => {
 });
 
 it("auto-highlights the first match for an exact or partial query, case-insensitively", () => {
-  const { view } = stage("/model ");
+  const { view, onChoose } = stage("/model ");
   view.rerender({ text: "/model sonnet", draftKey: "a" });
   expect(view.result.current.index).toBe(0);
   view.rerender({ text: "/model SONNET", draftKey: "a" });
@@ -132,6 +132,8 @@ it("auto-highlights the first match for an exact or partial query, case-insensit
   // A partial query highlights the best-ranked row, not only an exact match.
   view.rerender({ text: "/model son", draftKey: "a" });
   expect(view.result.current.index).toBe(0);
+  expect(view.result.current.handleKey(key("Enter"), intent)).toBe(true);
+  expect(onChoose).toHaveBeenCalledWith("sonnet");
   // An exact display label whose id differs also auto-highlights.
   view.rerender({ text: "/model FABLE", draftKey: "a" });
   expect(view.result.current.index).toBe(0);
@@ -152,14 +154,6 @@ it("arrows and Ctrl-N/P move the highlight with wrap; modified arrows fall throu
     expect(view.result.current.handleKey(event, intent)).toBe(false);
     expect(event.preventDefault).not.toHaveBeenCalled();
   }
-});
-
-it("Enter chooses the first filtered row without the arrows once a query is typed", () => {
-  const { view, onChoose } = stage("/model op");
-  expect(view.result.current.rows.map((row) => row.value)).toEqual(["opus", "claude-opus-x"]);
-  expect(view.result.current.index).toBe(0);
-  expect(view.result.current.handleKey(key("Enter"), intent)).toBe(true);
-  expect(onChoose).toHaveBeenCalledWith("opus");
 });
 
 it("Enter falls through with no query until the arrows highlight a row", () => {

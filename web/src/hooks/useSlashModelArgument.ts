@@ -99,7 +99,8 @@ export function useSlashModelArgument({
   let index = -1;
   // A typed query auto-highlights the best-ranked row, so Enter chooses it; no query
   // highlights nothing until the arrows move.
-  if (open) index = highlight.key === rowsKey ? highlight.index : filter ? 0 : -1;
+  if (open && highlight.key === rowsKey) index = highlight.index;
+  else if (open && filter) index = 0;
 
   const choose = (row: ModelArgumentRow) => {
     if (open) onChoose(row.value);
