@@ -126,6 +126,7 @@ import {
 } from "@/lib/rateLimitedRetry";
 import { isRetryableRequestError, queryRetryDelay } from "@/lib/queryRetry";
 import { conversationRegistry, type ConversationEntry } from "./conversationRegistry";
+import type { LaunchNote } from "./launchNotes";
 import {
   createInitialConversationState,
   hasUnsentWorkToCarry,
@@ -142,7 +143,11 @@ import {
   type SseStreamResult,
 } from "@/lib/sse";
 import { clearSseLog, pushSseEvent } from "@/lib/sseEventLog";
-import { childSessionsQueryKey, type ChildSessionInfo } from "@/hooks/useChildSessions";
+import {
+  childSessionsQueryKey,
+  refreshChildSessions,
+  type ChildSessionInfo,
+} from "@/hooks/useChildSessions";
 import { applyJournalEntry } from "@/hooks/useSessionJournal";
 import { isFirstPlan } from "@/lib/sessionJournal";
 import { showTasksTabBesideChat } from "@/store/sessionTasksActions";
@@ -746,6 +751,8 @@ export interface PendingUserMessage {
   stillSending?: boolean;
   /** Replayed from the snapshot's `pending_inputs`: the session accepted it, though this page didn't post it. */
   replayed?: boolean;
+  /** Still pending after a turn-end edge, so the agent has not taken it yet. */
+  outlivedTurn?: boolean;
   /**
    * The server's pending-input id from the accepted POST. The bubble keeps
    * `tempId` as its React key, so this is its only link to the entry a
@@ -2544,8 +2551,6 @@ export interface PendingInitialPrompt {
    *  first message. Skill invocations don't carry files (same as the
    *  in-session composer's slash-command path). */
   files?: File[];
-  /** The bubble `showHandedOffPrompt` already shows for this prompt, which its send takes over. */
-  pendingTempId?: string;
 }
 
 // First-message handoff from NewChatDialog to ChatPage, keyed by the
@@ -2638,53 +2643,9 @@ export function returnPendingInitialPrompt(
   ]);
 }
 
-/**
- * Show a first message handed to this page (a floating-panel launch) on its session at once, as
- * New Chat's optimistic bubble, with Working, and queue it for ChatPage to send under that bubble.
- * Only while the page's URL names the session.
- */
-export function showHandedOffPrompt(conversationId: string, prompt: PendingInitialPrompt): void {
-  // Switch before the route commits so the page's first paint is this session.
-  void useChatStore.getState().switchTo(conversationId);
-  pendingSeq += 1;
-  const pendingTempId = `pend_${pendingSeq}`;
-  setterFor(conversationId)((s) => ({
-    pendingUserMessages: [
-      ...s.pendingUserMessages,
-      initialDraftBubble(pendingTempId, prompt.text, prompt.files),
-    ],
-  }));
-  setPendingInitialPrompt(conversationId, { ...prompt, pendingTempId });
-}
-
-/**
- * Send a prompt `showHandedOffPrompt` showed under its bubble, as New Chat's hydrate does; nothing
- * once Stop has taken it back. A skill's bubble gives way to the one `sendSlashCommand` shows.
- */
-export function sendHandedOffPrompt(
-  conversationId: string,
-  prompt: PendingInitialPrompt,
-  agentId: string,
-): void {
-  const tempId = prompt.pendingTempId;
-  const shown = setterForState(conversationId)?.pendingUserMessages.some(
-    (p) => p.tempId === tempId && p.initialDraft,
-  );
-  if (!shown) return;
-  const store = useChatStore.getState();
-  if (prompt.skill) {
-    setterFor(conversationId)((s) => ({
-      pendingUserMessages: s.pendingUserMessages.filter((p) => p.tempId !== tempId),
-    }));
-    void store.sendSlashCommand(prompt.skill.name, prompt.skill.args, agentId, {
-      pinnedConversationId: conversationId,
-    });
-    return;
-  }
-  void store.send(prompt.text, agentId, prompt.files ?? [], {
-    pinnedConversationId: conversationId,
-    reusePendingTempId: tempId,
-  });
+/** A launch note's bubble, built from the note each time it renders; the store never holds it. */
+export function launchNoteBubble(note: LaunchNote): PendingUserMessage {
+  return initialDraftBubble(`note_${note.stableId}`, note.text, note.files);
 }
 
 const HARNESS_CATALOG_QUERY = {
@@ -10358,6 +10319,27 @@ function contentKeyOf(content: MessageContentBlock[]): string {
  *
  * No-op for events outside the `session.*` family.
  */
+/** A send the server saved: sent with a pending id, or replayed from the snapshot. */
+function isSavedSend(p: PendingUserMessage): boolean {
+  return p.pendingId !== undefined || p.replayed === true;
+}
+
+/**
+ * Drops the saved copy of an origin-bearing message whose consumed event names no entry.
+ * Matches the oldest saved entry with the same origin and content; human input is never touched.
+ */
+function withoutSavedEcho(
+  pending: PendingUserMessage[],
+  origin: string,
+  content: MessageContentBlock[],
+): PendingUserMessage[] {
+  const key = contentKeyOf(content);
+  const index = pending.findIndex(
+    (p) => isSavedSend(p) && p.origin === origin && contentKeyOf(p.content) === key,
+  );
+  return index === -1 ? pending : pending.filter((_, i) => i !== index);
+}
+
 export function handleSessionEvent(event: StreamEvent, streamConversationId?: string): void {
   // Routing is by DELIVERING STREAM, not by event payload: several events
   // (`session.input.consumed`, `session.interrupted`, `session.resource.created`)
@@ -10912,9 +10894,19 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
           //
           // A held first message (`initialDraft`) is not sent yet, so no turn
           // edge settles it; only Stop takes it back.
-          if (!s.isNativeTerminalSession && s.pendingUserMessages.some((p) => !p.initialDraft)) {
-            patch.pendingUserMessages = s.pendingUserMessages.filter((p) => p.initialDraft);
-          }
+          // A send the server saved (sent with a pending id, or replayed from a reload) stays
+          // until its consumed event or a failed-input receipt settles it, past a turn end.
+          const keepsBubble = (p: PendingUserMessage) =>
+            p.initialDraft ||
+            (isSavedSend(p) &&
+              !s.failedInputs.some((input) => input.pendingId === (p.pendingId ?? p.tempId)));
+          const survivors = s.isNativeTerminalSession
+            ? s.pendingUserMessages
+            : s.pendingUserMessages.filter(keepsBubble);
+          if (survivors.length !== s.pendingUserMessages.length || survivors.some((p) => p.posted))
+            patch.pendingUserMessages = survivors.map((p) =>
+              p.posted === true ? { ...p, outlivedTurn: true } : p,
+            );
         }
         // Surface terminal-native failures carried only by session status.
         // Deduplicate repeated status edges for one response, but preserve the
@@ -11162,6 +11154,10 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
             };
           }
           if (settledShell) return {};
+          if (origin !== undefined && eventContent !== null) {
+            const pending = withoutSavedEcho(s.pendingUserMessages, origin, eventContent);
+            return pending === s.pendingUserMessages ? {} : { pendingUserMessages: pending };
+          }
           // FIFO-head fallback — same marker guard as the promote path below. A
           // mirrored system marker (the vendor CLI's own `[Request interrupted
           // by user]` record) is synthesized by the CLI, owns no pending entry,
@@ -11251,6 +11247,10 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         //    event payload fresh.
         if (eventContent === null) return {};
         return {
+          pendingUserMessages:
+            origin !== undefined
+              ? withoutSavedEcho(s.pendingUserMessages, origin, eventContent)
+              : s.pendingUserMessages,
           blocks: [
             ...s.blocks,
             committedUserBlock(
@@ -11315,6 +11315,16 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       // the responses-API path emits. Sets the active response's
       // state to `cancelled`; the response_end branch of the pump
       // becomes a no-op when it sees the existing terminal state.
+      // Stop deletes the saved sends the agent has not taken, with no
+      // receipt, so drop their bubbles here (as the Stop tab does).
+      applyToConversation((s) => {
+        if (s.isNativeTerminalSession || !s.pendingUserMessages.some(isSavedSend)) return {};
+        return {
+          pendingUserMessages: s.pendingUserMessages.filter(
+            (p) => p.initialDraft || !isSavedSend(p),
+          ),
+        };
+      });
       if (event.responseId !== undefined) {
         const interruptedResponseId = event.responseId;
         applyToConversation((s) => {
@@ -11353,10 +11363,8 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       // Sub-agent spawn signal. Invalidate the parent's child-sessions
       // query so the execution-log panel re-fetches and renders the
       // new child without waiting for the next poll or manual refresh.
-      if (event.conversationId) {
-        queryClient?.invalidateQueries({
-          queryKey: childSessionsQueryKey(event.conversationId),
-        });
+      if (event.conversationId && queryClient) {
+        refreshChildSessions(queryClient, event.conversationId);
       }
       return;
     case "session_superseded":

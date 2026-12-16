@@ -97,8 +97,7 @@ import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useQuery } from "@tanstack/react-query";
 import { authenticatedFetch } from "@/lib/identity";
 import { MobilePanelDrawer } from "./MobilePanelDrawer";
-import { useFloatingPanesShown } from "./useFloatingPanes";
-import { WorkspaceRailEdgeHandle, WorkspaceRailGutterHandle } from "./WorkspaceRailResizeHandle";
+import { WorkspaceRailEdgeHandle } from "./WorkspaceRailResizeHandle";
 import { SUBAGENT_TAB_FALLBACK_LABEL, SubagentTabPane, useSubagentTabLabels } from "./SubagentTab";
 import { type SubagentPanelOpener, SubagentPanelOpenerContext } from "./subagentPanelOpener";
 import { SideChatPane } from "@/components/chat/SideChatPane";
@@ -213,6 +212,15 @@ interface OpenTabCloseActions {
 }
 
 const NO_CLOSING_TERMINALS: readonly string[] = [];
+/** Frames a content-search focus request keeps trying before it gives up. */
+const SEARCH_FOCUS_FRAMES = 10;
+/** User actions that cancel a pending content-search focus request. */
+const SEARCH_FOCUS_ABANDON_EVENTS = ["pointerdown", "keydown", "focusin"] as const;
+
+/** Whether *event* is the content-search shortcut, Cmd/Ctrl+Shift+F. */
+function isContentSearchChord(event: globalThis.KeyboardEvent): boolean {
+  return event.code === "KeyF" && hasCommandModifier(event) && event.shiftKey && !event.altKey;
+}
 
 const OPEN_TAB_ACTIVE_CLASS =
   "bg-[color-mix(in_srgb,var(--muted-foreground)_15%,var(--card))] text-foreground";
@@ -1350,7 +1358,6 @@ function WorkspacePanelImpl({
     routed: !contained,
     panelOpen: open,
   });
-  const floatingPanes = useFloatingPanesShown();
   // The server refuses everyone but the root's owner grant, admins included, so others get
   // no entry or tab. Until the session says, a restored tab waits rather than closing.
   const sessionOwner = useIsSessionOwner(conversationId);
@@ -1753,15 +1760,7 @@ function WorkspacePanelImpl({
   useEffect(() => {
     if (!showContentSearch || !showFilesPanel || pending || isMobile) return;
     const handleKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (
-        event.code !== "KeyF" ||
-        !hasCommandModifier(event) ||
-        !event.shiftKey ||
-        event.altKey ||
-        event.repeat ||
-        event.isComposing
-      )
-        return;
+      if (!isContentSearchChord(event) || event.repeat || event.isComposing) return;
       event.preventDefault();
       event.stopPropagation();
       onRightRailTabChange("content-search");
@@ -1791,9 +1790,39 @@ function WorkspacePanelImpl({
       setContentSearchFocusSession(null);
       return;
     }
-    if (!open || inert) return;
-    contentSearchInputRef.current?.focus();
-    setContentSearchFocusSession(null);
+    // A reopening rail may not take focus on its first frame, so retry for a few frames.
+    let frame = 0;
+    let attempts = 0;
+    // A press, key or focus move by the user while the request waits wins over the retry.
+    // Window capture sees keys that other window-capture shortcuts stop from propagating.
+    const abandon = (event: Event) => {
+      if (event.type === "focusin" && event.target === contentSearchInputRef.current) return;
+      // Pressing or holding the shortcut again asks for the same focus, so it keeps the retry.
+      if (event instanceof globalThis.KeyboardEvent && isContentSearchChord(event)) return;
+      cancelAnimationFrame(frame);
+      setContentSearchFocusSession(null);
+    };
+    for (const type of SEARCH_FOCUS_ABANDON_EVENTS) {
+      window.addEventListener(type, abandon, true);
+    }
+    const focusSearch = () => {
+      const input = contentSearchInputRef.current;
+      input?.focus();
+      attempts += 1;
+      if ((input !== null && document.activeElement === input) || attempts >= SEARCH_FOCUS_FRAMES) {
+        setContentSearchFocusSession(null);
+        return;
+      }
+      frame = requestAnimationFrame(focusSearch);
+    };
+    // A rail that is closed or inert, such as a narrow window still widening, waits to try.
+    if (open && !inert) focusSearch();
+    return () => {
+      cancelAnimationFrame(frame);
+      for (const type of SEARCH_FOCUS_ABANDON_EVENTS) {
+        window.removeEventListener(type, abandon, true);
+      }
+    };
   }, [
     contentSearchFocusSession,
     conversationId,
@@ -1971,8 +2000,6 @@ function WorkspacePanelImpl({
       menuAlign={menuAlign}
     />
   );
-  // Floating panes leave a gutter beside the rail; dragging it resizes the rail too.
-  const gutterHandle = floatingPanes && !contained && !maximized;
   const shortcutFor = (tab: RightRailTab) => {
     const index = visiblePermanentTabs.findIndex((candidate) => candidate === tab);
     return index === -1 ? undefined : String(index + 1);
@@ -2482,13 +2509,7 @@ function WorkspacePanelImpl({
         style={{ width: maximized ? "100%" : width }}
       >
         {/* Left-edge horizontal resize handle — suppressed while maximized. */}
-        {!maximized && (
-          <WorkspaceRailEdgeHandle
-            handleProps={handleProps}
-            pending={pending}
-            bare={gutterHandle}
-          />
-        )}
+        {!maximized && <WorkspaceRailEdgeHandle handleProps={handleProps} pending={pending} />}
         {/* The default nav tab comes first; the remaining tabs keep their relative order. */}
         {/* Narrow rails use the picker for fixed panels, leaving room for open tabs. */}
         <div
@@ -2944,14 +2965,6 @@ function WorkspacePanelImpl({
     <>
       {rail}
       {isMobile && <SpaceMobileDrawer state={spaceRail} />}
-      {gutterHandle && (
-        <WorkspaceRailGutterHandle
-          onMouseDown={handleProps.onMouseDown}
-          pending={pending}
-          railWidth={width}
-          shown={open}
-        />
-      )}
       {/* The rail is `hidden` on phones, so the drawer renders beside it. A
         portal to the body would escape the embed's scoped styles. */}
       {isMobile && (

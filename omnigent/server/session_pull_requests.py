@@ -16,6 +16,7 @@ import asyncio
 import logging
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Annotated, Any
 
@@ -403,8 +404,9 @@ class PullRequestRefresher:
         self._delay_s = turn_end_delay_s
         # Sessions with a turn no read has covered yet, by when that turn ended.
         self._turn_ended: dict[tuple[int, str], float] = {}
-        # When each listed session was last refreshed, on the monotonic clock.
-        self._attempted: dict[tuple[int, str], float] = {}
+        # Attempt-time order lets cleanup stop at the first fresh session.
+        self._attempted: OrderedDict[tuple[int, str], float] = OrderedDict()
+        self._expired_attempts_since_compaction = 0
         self._running: dict[tuple[int, str], asyncio.Task[None]] = {}
         self._closed = False
 
@@ -440,10 +442,23 @@ class PullRequestRefresher:
         if last is not None and now - last < FRESHNESS_S:
             return
         if len(self._attempted) >= _ATTEMPTS_MAX:
-            self._attempted = {
-                key: value for key, value in self._attempted.items() if now - value < FRESHNESS_S
-            }
+            previous_size = len(self._attempted)
+            if now - next(reversed(self._attempted.values())) >= FRESHNESS_S:
+                self._attempted.clear()
+                self._expired_attempts_since_compaction = 0
+            else:
+                while self._attempted:
+                    oldest = next(iter(self._attempted.values()))
+                    if now - oldest < FRESHNESS_S:
+                        break
+                    self._attempted.popitem(last=False)
+                self._expired_attempts_since_compaction += previous_size - len(self._attempted)
+                # Accumulated removals pay for copying survivors and release peak capacity.
+                if self._expired_attempts_since_compaction >= len(self._attempted):
+                    self._attempted = OrderedDict(self._attempted)
+                    self._expired_attempts_since_compaction = 0
         self._attempted[key] = now
+        self._attempted.move_to_end(key)
         self._start(key, refresh_now=True)
 
     def _start(self, key: tuple[int, str], *, refresh_now: bool) -> None:

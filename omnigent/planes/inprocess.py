@@ -17,9 +17,10 @@ from omnigent.db.account_authority import (
     target_account_scope,
 )
 from omnigent.db.db_models import current_workspace_id, workspace_scope
-from omnigent.entities import Conversation
+from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.project_settings import factory_enabled
+from omnigent.factory.session_overlay import identity_launch_label_updates
 from omnigent.planes.api import (
     RoleSessionReply,
     RoleSessionRequest,
@@ -324,6 +325,9 @@ class InProcessRoleSessions:
             _record_kept_role_session()
             _logger.warning("Failed to archive losing role session %s", session_id, exc_info=True)
 
+    def _request(self, headers: list[tuple[bytes, bytes]]) -> Request:
+        return Request({"type": "http", "app": self._app, "headers": headers, "query_string": b""})
+
     async def _discard(self, session_id: str) -> None:
         with self._starts_lock:
             found = next(
@@ -365,7 +369,7 @@ class InProcessRoleSessions:
             )
             if owner != request.user_id:
                 return
-        context = Request({"type": "http", "app": self._app, "headers": []})
+        context = self._request([])
         await self._app.state.session_archive(context, request.user_id, session_id)
 
     async def _join(self, request: RoleSessionRequest) -> RoleSessionReply:
@@ -430,7 +434,7 @@ class InProcessRoleSessions:
                                 code=ErrorCode.RUNNER_UNAVAILABLE,
                             )
                     entry = _RoleStart(request)
-                    entry.task = asyncio.create_task(self._create(request))
+                    entry.task = asyncio.create_task(self._create(request, project))
                     self._starts[key] = entry
                     entry.task.add_done_callback(
                         lambda done, slot=entry: self._finished(key, slot, done)
@@ -493,7 +497,7 @@ class InProcessRoleSessions:
                 else:
                     entry.completed_at = time.monotonic()
 
-    async def _create(self, request: RoleSessionRequest) -> RoleSessionReply:
+    async def _create(self, request: RoleSessionRequest, project: Project) -> RoleSessionReply:
         if not request.fields.get("agent_id"):
             raise OmnigentError(
                 "agent_id is required to start this role", code=ErrorCode.INVALID_INPUT
@@ -522,7 +526,12 @@ class InProcessRoleSessions:
             headers.append(
                 (b"x-omnigent-browser-agent-tools", request.browser_agent_tools.encode("ascii"))
             )
-        context = Request({"type": "http", "app": self._app, "headers": headers})
+        context = self._request(headers)
+        context.state.role_project = project
+        # Set after the create's reserved-label check, as the identity's own labels are.
+        context.state.role_launch_labels = identity_launch_label_updates(
+            request.fields.get("labels")
+        )
         session = await self._app.state.session_create(
             context,
             request.user_id,

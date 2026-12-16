@@ -21,7 +21,8 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Collection, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from itertools import batched
@@ -59,7 +60,11 @@ from omnigent.factory.project_settings import (
 from omnigent.factory.role_launch import role_requires_approval
 from omnigent.factory.seen import SqlAlchemyFactorySeenStore
 from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec
-from omnigent.factory.session_overlay import identity_create_fields, with_project_defaults
+from omnigent.factory.session_overlay import (
+    identity_create_fields,
+    identity_launch_labels,
+    with_project_defaults,
+)
 from omnigent.factory.slack_trigger import ManagerPlacement, PreparedManagerSession
 from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore, Ticket, TicketEvent
 from omnigent.planes.api import CostEvent, SessionEvents, TurnEndedEvent
@@ -165,14 +170,39 @@ class IdentitySessionLive(OmnigentError):
         self.session_id = session_id
 
 
+_TICKET_WRITE_CHANGES: contextvars.ContextVar[list[TicketActivityChange] | None] = (
+    contextvars.ContextVar("factory_ticket_write_changes", default=None)
+)
+
+
+@contextmanager
+def collect_ticket_writes() -> Iterator[list[TicketActivityChange]]:
+    """Collect the ticket writes this context records, for work to run after its response.
+
+    Worker threads started from this context share the list, so writes made in
+    ``asyncio.to_thread`` are collected too.
+    """
+    changes: list[TicketActivityChange] = []
+    token = _TICKET_WRITE_CHANGES.set(changes)
+    try:
+        yield changes
+    finally:
+        _TICKET_WRITE_CHANGES.reset(token)
+
+
 @dataclass(frozen=True)
 class TicketActivityChange:
-    """A committed ticket write; only a hint to recheck authorized state."""
+    """A committed ticket write; a hint to recheck authorized state.
+
+    :param events: The events the write recorded, when its writer has them. The
+        project plane plans these right after commit; other listeners ignore them.
+    """
 
     workspace_id: int
     project_id: str
     ticket_id: str
     position: int
+    events: tuple[TicketEvent, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -349,6 +379,9 @@ class FactoryRuntime:
         self.slack_manager_first_start: Callable[..., bool] | None = None
         # Stops naming a replaced manager's checkpoint once its replacement's prompt went in.
         self.slack_manager_clear_checkpoint: Callable[[tuple[str, str], str], None] | None = None
+        self.slack_reply_instructions: Callable[[Conversation, str, bool], str | None] | None = (
+            None
+        )
         self.agent_store = agent_store
         self.agent_cache = agent_cache
         self.artifact_store = artifact_store
@@ -659,8 +692,10 @@ class FactoryRuntime:
             if entry is not None:
                 self._gate_cache.move_to_end(key)
         if entry is None or self._monotonic() - entry[2] >= BETA_GATE_TTL_SECONDS:
-            project = self.project(scope_id)
+            project = self.project(scope_id, refresh_gate=False)
             active = project is not None and self.project_active(project)
+            # Records this check, so the Lead witness is queried once per read.
+            self._note_gate(scope_id, project, turned_on=active)
         else:
             owner_id, turned_on, _ = entry
             active = turned_on and self._enabled_for(owner_id)
@@ -668,11 +703,16 @@ class FactoryRuntime:
 
     def _remember(self, project_id: str, project: Project | None) -> None:
         """Note for the beta gate what a read found; ``None`` closes it until the next read."""
+        if parse_id(project_id) is not None:
+            turned_on = project is not None and self.project_active(project)
+            self._note_gate(project_id, project, turned_on=turned_on)
+
+    def _note_gate(self, project_id: str, project: Project | None, *, turned_on: bool) -> None:
+        """Cache a gate check of *project*, as read for *project_id*."""
         parsed = parse_id(project_id)
         if parsed is None:
             return
         owner_id = project.user_id if project is not None else None
-        turned_on = project is not None and self.project_active(project)
         key = (current_workspace_id(), parsed)
         with self._lock:
             self._gate_cache[key] = (owner_id, turned_on, self._monotonic())
@@ -1008,14 +1048,20 @@ class FactoryRuntime:
 
         return remove
 
-    def ticket_events_written(self, ticket: Ticket | TicketEvent) -> None:
-        """Tell the listeners a ticket write recorded activity. Runs no query."""
+    def ticket_events_written(
+        self, ticket: Ticket | TicketEvent, events: Sequence[TicketEvent] = ()
+    ) -> None:
+        """Tell the listeners a ticket write recorded activity, and its *events*. Runs no query."""
         change = TicketActivityChange(
             current_workspace_id(),
             ticket.project_id,
             ticket.ticket_id if isinstance(ticket, TicketEvent) else ticket.id,
             ticket.position if isinstance(ticket, TicketEvent) else ticket.next_event_position - 1,
+            tuple(events),
         )
+        collected = _TICKET_WRITE_CHANGES.get()
+        if collected is not None and change.events:
+            collected.append(change)
         with self._lock:
             listeners = tuple(self._ticket_listeners)
         for listener in listeners:
@@ -1360,6 +1406,7 @@ class FactoryRuntime:
             managed=managed,
             identity=identity,
             check_live=check_live,
+            project_checked=True,
         )
         if agent is not None:
             require_agent_keeps_approval(self, agent, identity.name if identity else "This role")
@@ -1376,6 +1423,7 @@ class FactoryRuntime:
         managed: bool = False,
         identity: ProjectIdentity | None = None,
         check_live: bool = True,
+        project_checked: bool = False,
     ) -> tuple[IdentityStart, Agent | None]:
         """Return the identity's create fields and agent without loading the agent artifact.
 
@@ -1401,7 +1449,7 @@ class FactoryRuntime:
             caller may not make; :class:`IdentitySessionLive` (``CONFLICT``) when the
             identity is already working; ``NOT_FOUND`` without the identity.
         """
-        if not self.project_active(project):
+        if not project_checked and not self.project_active(project):
             raise OmnigentError(
                 "This project hasn't turned Factory on", code=ErrorCode.INVALID_INPUT
             )
@@ -1418,10 +1466,11 @@ class FactoryRuntime:
             raise OmnigentError(
                 "This server can't check the agents identities run", code=ErrorCode.INVALID_INPUT
             )
-        fields = identity_create_fields(
-            with_project_defaults(identity.session_overrides, project.config, managed=managed),
-            explicit=explicit,
+        launch_settings = with_project_defaults(
+            identity.session_overrides, project.config, managed=managed
         )
+        fields = identity_create_fields(launch_settings, explicit=explicit)
+        fields["labels"] = identity_launch_labels(launch_settings)
         agent_id = None
         if "agent_id" not in explicit:
             agent_id = resolved_agent_id(self, project, identity.agent_id)

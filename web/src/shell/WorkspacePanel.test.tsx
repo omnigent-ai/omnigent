@@ -236,11 +236,6 @@ vi.mock("@/hooks/usePermissions", async (importOriginal) => ({
 }));
 const isMobileMock = vi.hoisted(() => vi.fn(() => false));
 vi.mock("@/hooks/useIsMobileViewport", () => ({ useIsMobileViewport: () => isMobileMock() }));
-const floatingPanesMock = vi.hoisted(() => vi.fn(() => false));
-vi.mock("./useFloatingPanes", () => ({
-  useFloatingPanes: () => floatingPanesMock(),
-  useFloatingPanesShown: () => floatingPanesMock(),
-}));
 
 const useTerminalsMock = vi.mocked(useTerminals);
 const useCreateTerminalMock = vi.mocked(useCreateTerminal);
@@ -258,7 +253,6 @@ afterEach(() => {
   vi.clearAllMocks();
   vi.restoreAllMocks();
   isMobileMock.mockReturnValue(false);
-  floatingPanesMock.mockReturnValue(false);
   canEditMock.mockReturnValue(true);
   isSessionOwnerMock.mockReturnValue(true);
   Reflect.deleteProperty(window, "omnigentDesktop");
@@ -515,32 +509,6 @@ describe("WorkspacePanel render failures", () => {
       }
     },
   );
-});
-
-describe("WorkspacePanel beside floating panes", () => {
-  const gutter = () => document.querySelector<HTMLElement>("[data-workspace-rail-gutter-handle]");
-
-  it("drags the docked rail from a band in the gutter, with one separator inside the rail", () => {
-    floatingPanesMock.mockReturnValue(true);
-    renderWorkspace({ open: true });
-    const rail = document.querySelector('aside[aria-label="Workspace"]')!;
-    expect(rail.nextElementSibling).toBe(gutter());
-    expect(gutter()).toHaveAttribute("aria-hidden", "true");
-    expect(gutter()!.style.right).toBe("355px");
-    expect(screen.getAllByRole("separator", { name: "Resize panel", hidden: true })).toHaveLength(
-      1,
-    );
-  });
-
-  it.each([
-    ["without floating panes", false, {}],
-    ["full screen", true, { maximized: true }],
-    ["in a grid cell", true, { contained: true }],
-  ])("has no band %s", (_case, floating, overrides) => {
-    floatingPanesMock.mockReturnValue(floating);
-    renderWorkspace({ open: true, ...overrides });
-    expect(gutter()).toBeNull();
-  });
 });
 
 describe("WorkspacePanel warm-switch mask", () => {
@@ -870,6 +838,105 @@ describe("WorkspacePanel surface presentation", () => {
       expect(screen.getByTestId("content-search-stub")).toHaveFocus();
     },
   );
+
+  it("keeps a search focus request until the reopened rail's input takes focus", () => {
+    // A frame queue that honours cancellation, as the browser's does.
+    const frames = new Map<number, FrameRequestCallback>();
+    let lastFrame = 0;
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => {
+      frames.set(++lastFrame, callback);
+      return lastFrame;
+    });
+    vi.spyOn(window, "cancelAnimationFrame").mockImplementation((id) => frames.delete(id));
+    const runFrame = () => {
+      const [id, callback] = [...frames][0] ?? [];
+      if (id === undefined || callback === undefined) return;
+      frames.delete(id);
+      act(() => callback(0));
+    };
+    const { view, rerender } = renderWorkspace({
+      showContentSearch: true,
+      rightRailTab: "content-search",
+      open: true,
+    });
+    const input = screen.getByTestId("content-search-stub");
+    const focus = vi.spyOn(input, "focus");
+    const press = (init: object, target: Window | Element = window) =>
+      act(() => {
+        fireEvent.keyDown(target, init);
+      });
+    const chord = { code: "KeyF", ctrlKey: true, shiftKey: true };
+
+    // Retry: a first try refused by a still-hidden input, which fast local runs never hit.
+    focus.mockImplementationOnce(() => {});
+    press(chord);
+    expect(frames.size).toBe(1);
+    runFrame();
+    expect(input).toHaveFocus();
+
+    // Repeat: pressing the shortcut again mid-retry keeps the request instead of cancelling it.
+    act(() => input.blur());
+    focus.mockImplementationOnce(() => {});
+    press(chord);
+    press(chord);
+    runFrame();
+    expect(input).toHaveFocus();
+
+    // Inert: acting in the composer while the rail is inert, as after a resize, keeps focus there.
+    const composer = document.createElement("textarea");
+    document.body.append(composer);
+    act(() => input.blur());
+    focus.mockImplementationOnce(() => {});
+    press(chord);
+    rerender({ inert: true });
+    act(() => {
+      fireEvent.pointerDown(composer);
+      composer.focus();
+    });
+    rerender({ inert: false });
+    runFrame();
+    expect(composer).toHaveFocus();
+    composer.remove();
+
+    // Narrow window: a request made while the rail is inert focuses search once it is usable.
+    act(() => document.body.focus());
+    rerender({ inert: true });
+    press(chord);
+    expect(frames.size).toBe(0);
+    rerender({ inert: false });
+    expect(input).toHaveFocus();
+
+    // Abandonment: a click away, and a window-capture shortcut that stops propagation elsewhere.
+    const stopPropagation = (event: Event) => event.stopPropagation();
+    window.addEventListener("keydown", stopPropagation, true);
+    for (const intervene of [
+      () => act(() => void fireEvent.pointerDown(document.body)),
+      () => press({ code: "KeyB", ctrlKey: true }, document.body),
+    ]) {
+      act(() => input.blur());
+      focus.mockImplementationOnce(() => {});
+      press(chord);
+      expect(frames.size).toBe(1);
+      intervene();
+      runFrame();
+      expect(input).not.toHaveFocus();
+    }
+    window.removeEventListener("keydown", stopPropagation, true);
+
+    // Bound: an input that never takes focus is tried exactly 10 times, not forever.
+    focus.mockClear();
+    focus.mockImplementation(() => {});
+    press(chord);
+    expect(frames.size).toBe(1);
+    while (frames.size > 0 && focus.mock.calls.length < 100) runFrame();
+    expect(focus).toHaveBeenCalledTimes(10);
+
+    // Cleanup: unmounting mid-retry leaves no frame to run against a gone panel.
+    press(chord);
+    expect(frames.size).toBe(1);
+    view.unmount();
+    expect(frames.size).toBe(0);
+  });
 
   it.each([
     { showContentSearch: false },

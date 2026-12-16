@@ -2871,7 +2871,7 @@ async def test_handle_launch_configured_harness_proceeds_to_spawn(
     )
     try:
         with patch("omnigent.host.connect.subprocess.Popen", side_effect=_fake_popen):
-            result = await asyncio.wait_for(host._handle_launch(frame), timeout=2.0)
+            result = await asyncio.wait_for(host._handle_launch(frame), timeout=budget(2.0))
 
         assert result.status == "launched", (
             f"Configured harness must launch, got {result.status!r}: {result.error}"
@@ -6870,12 +6870,15 @@ def test_build_runner_env_allowlists_host_env_and_strips_secrets(tmp_path: Path)
         "DATABRICKS_CONFIG_PROFILE": "ambient",
         "DATABRICKS_CONFIG_FILE": "/tmp/databrickscfg",
         "DATABRICKS_AUTH_STORAGE": "plaintext",
+        "GENIE_HOME": "/home/alice/.genie-work",
         "ANTHROPIC_API_KEY": "sk-harness",
         "IS_SANDBOX": "1",
         "DATABRICKS_TOKEN": "dapi-secret",
         "AWS_SECRET_ACCESS_KEY": "aws-secret",
         "SOME_RANDOM_VAR": "x",
         "OMNIGENT_CLAUDE_SDK_NO_SANDBOX": "1",
+        "OMNIGENT_CLAUDE_CONFIG_EDIT_GUARD_ENABLED": "0",
+        "OMNIGENT_GOOSE_APPROVAL_GUARD": "0",
         "OMNIGENT_CLAUDE_CODE_ENTRYPOINT": "gateway-client",
         "KUBECONFIG": "/home/alice/.kube/config",
         "SSH_AUTH_SOCK": "/private/tmp/com.apple.launchd.7Qk/Listeners",
@@ -6923,6 +6926,8 @@ def test_build_runner_env_allowlists_host_env_and_strips_secrets(tmp_path: Path)
     # falls back to the ~/.databrickscfg default and can read a different token
     # store than the host/daemon, failing to mint a token (runner tunnel 401).
     assert env["DATABRICKS_AUTH_STORAGE"] == "plaintext"
+    # Genie reads its sign-in from this home; the runner must copy the same one.
+    assert env["GENIE_HOME"] == "/home/alice/.genie-work"
     assert env["OMNIGENT_DEBUG_LOG_CLIENT_SECRET_COMMAND"] == "credential-helper --format raw"
     # Harness credentials forward — they exist FOR the runner's
     # harnesses (laptop: exported keys; managed sandbox: the
@@ -6937,6 +6942,8 @@ def test_build_runner_env_allowlists_host_env_and_strips_secrets(tmp_path: Path)
     # must reach the runner without also forcing
     # ``OMNIGENT_RUNNER_ENV_PASSTHROUGH=OMNIGENT_CLAUDE_SDK_NO_SANDBOX``.
     assert env["OMNIGENT_CLAUDE_SDK_NO_SANDBOX"] == "1"
+    assert env["OMNIGENT_CLAUDE_CONFIG_EDIT_GUARD_ENABLED"] == "0"
+    assert env["OMNIGENT_GOOSE_APPROVAL_GUARD"] == "0"
     # The claude-sdk harness sends this as the Claude CLI entrypoint.
     assert env["OMNIGENT_CLAUDE_CODE_ENTRYPOINT"] == "gateway-client"
     # The executor must read the same MCP sign-in status file the host lists.
@@ -13582,30 +13589,49 @@ async def test_dispatch_fs_write_op_routes_github_set_preference(
 
 @pytest.mark.parametrize(
     ("params", "on"),
-    [({}, True), ({"github_read_budget": True}, True), ({"github_read_budget": False}, False)],
-    ids=["older-server", "on", "off"],
+    [
+        ({}, (True, False)),
+        ({"github_read_budget": True}, (True, False)),
+        ({"github_read_budget": False, "github_etag_reads": True}, (False, False)),
+        ({"github_read_budget": True, "github_etag_reads": True}, (True, True)),
+    ],
+    ids=["older-server", "on", "off", "etag-reads-on"],
 )
 def test_host_reads_github_under_the_servers_read_budget_stamp(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, params: dict[str, object], on: bool
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    params: dict[str, object],
+    on: tuple[bool, bool],
 ) -> None:
     from omnigent.host.frames import HostFsWriteFrame
-    from omnigent.runner import github_resource, pr_resource
+    from omnigent.runner import github_etag_reads, github_resource, pr_resource
 
     monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
     monkeypatch.setattr(github_resource, "_pr_token", lambda *_a: None)
-    seen: list[bool] = []
+    seen: list[tuple[bool, bool]] = []
 
-    def gh(*_args: object, **_kwargs: object) -> tuple[int, str, str]:
-        seen.append(pr_resource.github_read_budget_on())
+    # Only the gh process is faked, so the real ``_gh`` and everything above it run.
+    def gh_process(_argv: list[str], **_kwargs: object) -> tuple[int, str, str]:
+        seen.append((pr_resource.github_read_budget_on(), github_etag_reads.enabled()))
         return 0, "{}", ""
 
-    monkeypatch.setattr(github_resource, "_gh", gh)
+    monkeypatch.setattr(github_resource, "_run", gh_process)
     host = _make_host_process()
     stamped = {
         "pr_url": "https://github.com/example/one/pull/42",
         "server_tracked": True,
         **params,
     }
+    github_etag_reads.forget_all()
+    kept = github_etag_reads.Pass(
+        ("https://github.com/example/one/pull/42", ""),
+        github_etag_reads.generation(),
+        None,
+        {},
+        None,
+    )
+    github_etag_reads.keep(kept, {"number": 42}, "a" * 40)
+    assert github_etag_reads._kept
     try:
         # The write first, so it can't take the stamp the read leaves behind for later work.
         written = host._handle_fs_write(
@@ -13618,6 +13644,8 @@ def test_host_reads_github_under_the_servers_read_budget_stamp(
             )
         )
         write_seen, seen[:] = list(seen), []
+        # The write may change the PR in ways no ETag probe sees, so nothing kept outlives it.
+        assert not github_etag_reads._kept
         served = host._handle_fs_request(
             HostFsRequestFrame(
                 request_id="merge-options",

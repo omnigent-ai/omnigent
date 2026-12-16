@@ -6,7 +6,7 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled } from "@/lib/capabilities";
 
 export const FACTORY_WATCHER_SETTINGS_MESSAGE =
-  "This automation is run by the project's Slack link. Use Connections to pause, resume, repair or unlink it.";
+  "This automation is managed by the project's Slack link. Go to the project's Connections → Manage channel links to Pause, Resume, Repair or Unlink it. Unlink removes the watcher.";
 
 const ordinary = { restricted: false, canRun: true };
 const unavailable = { restricted: true, canRun: false };

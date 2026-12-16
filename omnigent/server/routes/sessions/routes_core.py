@@ -27,10 +27,11 @@ from fastapi import (
     WebSocketException,
     status,
 )
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 from pydantic import ValidationError
 from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.requests import HTTPConnection
+from starlette.websockets import WebSocketState
 
 from omnigent.codex_approval_modes import (
     CODEX_NATIVE_PERMISSION_VALUES,
@@ -80,6 +81,7 @@ from omnigent.models.model_override import validate_model_override
 from omnigent.native._native_supersession import supersession_notice_text
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
 from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
+from omnigent.onboarding.sandboxes.registry import SandboxRegistryError
 from omnigent.planes.api import RoleSessionRequest
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
@@ -119,7 +121,12 @@ from omnigent.server.background_session_titles import (
     BackgroundSessionTitleCoordinator,
     BackgroundTitleRequest,
 )
-from omnigent.server.bundles import agent_needs_own_copy, copy_agent_bundle, validate_agent_bundle
+from omnigent.server.bundles import (
+    agent_needs_own_copy,
+    copy_agent_bundle,
+    validate_agent_bundle,
+    validate_cross_user_agent,
+)
 from omnigent.server.creation_logging import creation_metadata, creation_stage, session_created
 from omnigent.server.failed_status_diagnostics import bound_runner_connection
 from omnigent.server.feature_flags import Feature
@@ -246,6 +253,7 @@ from omnigent.server.routes._sessions.helpers import (
     _validated_cost_control_mode_override,
     _validated_subagent_routing_override,
     reconcile_orphaned_running_status,
+    tunnel_is_local,
 )
 from omnigent.server.routes._sessions.orchestration import (
     HOST_OFFLINE_HOLD_S,
@@ -273,6 +281,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _settle_orphaned_running_rows,
     _spawn_archive_stop,
     _validate_session_model_selection,
+    agent_home_factory_active,
     ensure_runner_connected,
 )
 from omnigent.server.routes.scheduled_task_permissions import request_from_agent
@@ -306,7 +315,7 @@ from omnigent.server.schemas import (
     SupersessionReason,
     UpdateSessionRequest,
 )
-from omnigent.server.session_instructions import with_session_instructions
+from omnigent.server.session_instructions import session_init_payload_with_window
 from omnigent.server.session_journal import titled_for_workflow_run
 from omnigent.server.session_level_cap import continuation_level_cap, has_level_cap
 from omnigent.server.session_orchestration import (
@@ -421,7 +430,7 @@ def _project_levels(
     return project_session_levels(user_id, below)
 
 
-def _update_skips_approval(body: UpdateSessionRequest) -> bool:
+def _update_skips_approval(body: UpdateSessionRequest, *, harness: str | None = None) -> bool:
     """Whether a session edit asks for a mode or launch args that skip approval, or turns
     on Codex's sandbox bypass."""
     from omnigent.server.scheduled.fire import launch_args_skip_approval
@@ -429,20 +438,19 @@ def _update_skips_approval(body: UpdateSessionRequest) -> bool:
     return (
         body.permission_mode in APPROVAL_SKIPPING_PERMISSION_MODES
         or body.approval_mode in APPROVAL_SKIPPING_PERMISSION_MODES
-        or launch_args_skip_approval(body.terminal_launch_args or [])
+        or launch_args_skip_approval(body.terminal_launch_args or [], harness=harness)
         or (body.labels or {}).get(_CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY) == "1"
         or (body.labels or {}).get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
         in APPROVAL_SKIPPING_PERMISSION_MODES
     )
 
 
-async def _validate_factory_role_edit(
-    session_id: str,
-    conversation_store: ConversationStore,
+def _validate_factory_role_edit(
+    session: Conversation | None,
     body: UpdateSessionRequest,
     *,
-    agent_store: AgentStore,
-    agent_cache: AgentCache | None,
+    harness: str | None,
+    skips_approval: bool,
 ) -> None:
     """Validate a Factory role's permission or launch-argument edit.
 
@@ -453,19 +461,16 @@ async def _validate_factory_role_edit(
 
     :raises OmnigentError: ``INVALID_INPUT`` for a role's session.
     """
-    session = await asyncio.to_thread(conversation_store.get_conversation, session_id)
     from omnigent.factory.role_launch import role_requires_approval
 
     if session is not None and role_requires_approval(session.labels or {}):
-        from omnigent.factory.role_launch import require_role_launch_flags, role_permission_args
+        from omnigent.factory.role_launch import role_permission_args
 
-        require_role_launch_flags(body.terminal_launch_args)
-        if _update_skips_approval(body):
+        if skips_approval:
             raise OmnigentError(
                 "A Factory role's session can't use a mode that skips approval",
                 code=ErrorCode.INVALID_INPUT,
             )
-        harness = _resolve_harness(session, agent_store=agent_store, agent_cache=agent_cache)
         if body.permission_mode is not None or body.approval_mode is not None:
             role_permission_args(harness, body.permission_mode or body.approval_mode)
         labels = body.labels or {}
@@ -473,6 +478,42 @@ async def _validate_factory_role_edit(
             role_permission_args("claude-native", labels[_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY])
         if body.terminal_launch_args is not None:
             body.terminal_launch_args = role_permission_args(harness, None)
+
+
+def _validate_session_approval_edit(
+    session: Conversation | None,
+    body: UpdateSessionRequest,
+    *,
+    agent_scoped: bool,
+    agent_store: AgentStore,
+    agent_cache: AgentCache | None,
+) -> bool:
+    """Validate role edits and interpret launch settings once, in a worker thread."""
+    from omnigent.factory.role_launch import require_role_launch_flags, role_requires_approval
+    from omnigent.harness_aliases import canonicalize_harness
+
+    role_edit = session is not None and role_requires_approval(session.labels or {})
+    if not agent_scoped and not role_edit:
+        return False
+    if role_edit:
+        require_role_launch_flags(body.terminal_launch_args)
+    # Explicit skip flags apply to every harness; only Codex interprets config policy.
+    skips_approval = _update_skips_approval(body, harness="claude-native")
+    codex_might_skip = (
+        not skips_approval and bool(body.terminal_launch_args) and _update_skips_approval(body)
+    )
+    role_needs_harness = role_edit and (
+        body.permission_mode is not None
+        or body.approval_mode is not None
+        or body.terminal_launch_args is not None
+    )
+    harness = None
+    if (agent_scoped and (skips_approval or codex_might_skip)) or role_needs_harness:
+        harness = _resolve_harness(session, agent_store=agent_store, agent_cache=agent_cache)
+    if codex_might_skip:
+        skips_approval = canonicalize_harness(harness) in (None, "codex-native")
+    _validate_factory_role_edit(session, body, harness=harness, skips_approval=skips_approval)
+    return skips_approval
 
 
 async def _require_role_sessions_stay(
@@ -858,6 +899,9 @@ class _SessionBatchReads:
     comments_fingerprints: dict[str, CommentsFingerprint]
     pull_request_summaries: dict[str, SessionSummary]
     project_levels: dict[str, int] = dataclasses.field(default_factory=dict)
+    # Resolved after the read scope closes: a harness lookup may fetch a bundle.
+    agent_names_by_id: dict[str, str] = dataclasses.field(default_factory=dict)
+    harnesses_by_id: dict[str, str | None] = dataclasses.field(default_factory=dict)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -869,6 +913,16 @@ class _SessionPageReads:
     family_info: dict[str, SessionFamily] = dataclasses.field(default_factory=dict)
     user_is_admin: bool = False
     batches: list[_SessionBatchReads] = dataclasses.field(default_factory=list)
+
+
+@dataclasses.dataclass(frozen=True)
+class _WatchedRowReads:
+    """Per-row enrichment reads behind one ``WS /sessions/updates`` pull."""
+
+    agents_by_id: dict[str, Agent]
+    child_ids_by_parent: dict[str, list[str]]
+    comments_fingerprints: dict[str, CommentsFingerprint]
+    pull_request_summaries: dict[str, SessionSummary]
 
 
 # Request work running on after its request was cancelled.
@@ -1345,8 +1399,21 @@ def register_core_routes(
         # API callers). Resolve the provider the launch will actually use.
         if len(workspaces) > 1:
             resolved = sandbox_provider or sandbox_config.default.provider
-            caps = sandbox_config.provider_ui_capabilities().get(resolved or "", {})
-            if not caps.get("multi_repo", False):
+            if sandbox_config.factory_allowed_providers is None:
+                caps = sandbox_config.provider_ui_capabilities().get(resolved or "", {})
+                multi_repo = caps.get("multi_repo", False)
+            else:
+                # Build only the resolved launcher; another allowed provider may fail to load.
+                target = sandbox_config.for_provider(resolved)
+                try:
+                    multi_repo = (
+                        target is not None and target.launcher_factory().capabilities.multi_repo
+                    )
+                except SandboxRegistryError:
+                    raise OmnigentError(
+                        "Sandbox provider is unavailable", code=ErrorCode.INVALID_INPUT
+                    ) from None
+            if not multi_repo:
                 raise OmnigentError(
                     f"sandbox provider '{resolved}' clones only one repository; "
                     "select a single repository or choose a provider that supports several",
@@ -2384,7 +2451,7 @@ def register_core_routes(
                             # now, so suppress the runner's recovery turn or they run
                             # twice.
                             init_body = await with_execution_source(
-                                await with_session_instructions(
+                                await session_init_payload_with_window(
                                     build_runner_session_init_payload(
                                         conv,
                                         server_version=VERSION,
@@ -2731,6 +2798,11 @@ def register_core_routes(
         )
         _reject_reserved_cost_control_label_seed(parsed_metadata.labels)
         _reject_server_reserved_label_seed(parsed_metadata.labels, at_creation=True)
+        if project_resolution.launch_labels:
+            parsed_metadata.labels = {
+                **(parsed_metadata.labels or {}),
+                **project_resolution.launch_labels,
+            }
         _scope_muted_label_seed(parsed_metadata.labels, user_id)
         from omnigent.tools.browser_agent_tools import apply_browser_agent_tools_creation_labels
 
@@ -2752,6 +2824,8 @@ def register_core_routes(
             parsed_metadata,
             user_id=user_id,
             inherited_session_id=parsed_metadata.parent_session_id,
+            inherits_runner=inherited_runner_id is not None,
+            project=project_resolution.project,
         )
         if sandbox_profile is not None and parsed_metadata.host_type == "managed":
             parsed_metadata = parsed_metadata.model_copy(
@@ -3441,7 +3515,7 @@ def register_core_routes(
         pinned: bool = Query(default=False),
         expand_families: bool = Query(default=False),
         visibility: str = Query(default="all", pattern="^(all|mine|shared|archived)$"),
-    ) -> dict[str, Any]:
+    ) -> Response:
         """
         List sessions with cursor-based pagination.
 
@@ -3666,13 +3740,20 @@ def register_core_routes(
                             pull_request_summaries=_pull_request_summaries_sync(conv_ids),
                         )
                     )
-                return _SessionPageReads(
-                    page=page,
-                    page_boundary=page_boundary,
-                    family_info=family_info,
-                    user_is_admin=user_is_admin,
-                    batches=batches,
+            # Harness resolution may load agent bundles, so it runs after the
+            # scope closes, still in this worker hop.
+            for index, batch in enumerate(batches):
+                names, harnesses = _session_agent_metadata(batch.conversations, batch.agents_by_id)
+                batches[index] = dataclasses.replace(
+                    batch, agent_names_by_id=names, harnesses_by_id=harnesses
                 )
+            return _SessionPageReads(
+                page=page,
+                page_boundary=page_boundary,
+                family_info=family_info,
+                user_is_admin=user_is_admin,
+                batches=batches,
+            )
 
         reads = await asyncio.to_thread(_read_page)
         page = reads.page
@@ -3685,16 +3766,14 @@ def register_core_routes(
             perms_by_conv = batch.perms_by_conv
             child_ids_by_parent = batch.child_ids_by_parent
             comments_fingerprints = batch.comments_fingerprints
-            # Harness resolution may load agent bundles, so it runs after the scope closes.
-            agent_names_by_id, harnesses_by_id = await asyncio.to_thread(
-                _session_agent_metadata, list_batch, batch.agents_by_id
-            )
             # In-memory lookup — no I/O, so batching avoids re-acquiring
             # the index's lock per row but otherwise has no DB cost.
             pending_counts, pending_revisions = pending_elicitations.counts_and_revisions_for(
                 conv_ids
             )
-            pull_requests = _pull_requests_from_summaries(batch.pull_request_summaries)
+            pull_requests = _pull_requests_from_summaries(
+                batch.pull_request_summaries, batch.conversations
+            )
             # Settle orphaned running/waiting rows only after stale heartbeats
             # and a missing local cache entry justify a cross-replica probe.
             await _settle_orphaned_running_rows(
@@ -3719,8 +3798,8 @@ def register_core_routes(
                 [
                     _build_session_list_item(
                         conv,
-                        agent_names_by_id=agent_names_by_id,
-                        harness=harnesses_by_id.get(conv.id),
+                        agent_names_by_id=batch.agent_names_by_id,
+                        harness=batch.harnesses_by_id.get(conv.id),
                         grants=perms_by_conv.get(conv.id, []),
                         user_id=user_id,
                         user_is_admin=user_is_admin,
@@ -3757,13 +3836,21 @@ def register_core_routes(
             )
             items = [item for item in items if item.id not in hidden]
         result = PaginatedList(
-            data=[item.model_dump(exclude_none=True) for item in items],
+            # Preserve FastAPI's SQLAlchemy-prefix label filtering without
+            # recursively re-encoding every field of these JSON-ready rows.
+            data=[
+                item.model_dump(
+                    exclude_none=True,
+                    exclude={"labels": {key for key in item.labels if key.startswith("_sa")}},
+                )
+                for item in items
+            ],
             first_id=page.first_id,
             last_id=page.last_id,
             has_more=page.has_more,
         ).model_dump()
         result["page_boundary"] = reads.page_boundary
-        return result
+        return JSONResponse(content=result)
 
     def _comments_fingerprints_sync(
         conv_ids: list[str],
@@ -3787,12 +3874,6 @@ def register_core_routes(
             return {}
         return comment_store.get_comments_fingerprints(conv_ids)
 
-    async def _comments_fingerprints_for(
-        conv_ids: list[str],
-    ) -> dict[str, CommentsFingerprint]:
-        """Threaded :func:`_comments_fingerprints_sync` for the updates stream."""
-        return await asyncio.to_thread(_comments_fingerprints_sync, conv_ids)
-
     pull_request_store = server_prs.open_store(conversation_store)
 
     def _pull_request_summaries_sync(conv_ids: list[str]) -> dict[str, SessionSummary]:
@@ -3814,39 +3895,31 @@ def register_core_routes(
             _logger.warning("Could not load session pull requests", exc_info=True)
             return {}
 
-    async def _pull_requests_for(
-        conv_ids: list[str],
-    ) -> dict[str, tuple[SessionPullRequestSummary | None, bool]]:
-        """
-        Batch-fetch each session's first linked pull request in one query.
-
-        Shared by the ``GET /v1/sessions`` page builder and
-        ``WS /v1/sessions/updates``, so a PR the host reports reaches the
-        sidebar and canvas through the stream's diff. Listed sessions the
-        server hasn't imported, or whose first open PR is stale, are
-        refreshed from their runner or host in the background.
-
-        :param conv_ids: Session ids to summarize, e.g. ``["conv_abc123"]``.
-        :returns: Map from session id to its first PR (or ``None``) and whether
-            it is synced; the map is empty without PR storage.
-        """
-        summaries = await asyncio.to_thread(_pull_request_summaries_sync, conv_ids)
-        return _pull_requests_from_summaries(summaries)
-
     def _pull_requests_from_summaries(
         summaries: dict[str, SessionSummary],
+        conversations: Sequence[Conversation],
     ) -> dict[str, tuple[SessionPullRequestSummary | None, bool]]:
         """Shape store summaries for list items, requesting refreshes of stale ones.
 
+        A refresh only reads from the session's runner or host, so one is
+        requested only when this replica holds that tunnel. Otherwise the
+        refresh would read the session and return, once per listed row.
+
         :param summaries: Output of :func:`_pull_request_summaries_sync`.
+        :param conversations: The sessions the summaries describe.
         :returns: Map from session id to its first PR (or ``None``) and whether
             it is synced.
         """
         now = time.time()
         if pull_request_refresher is not None:
-            for conv_id, summary in summaries.items():
-                if server_prs.needs_refresh(summary, now=now):
-                    pull_request_refresher.request(conv_id)
+            for conv in conversations:
+                summary = summaries.get(conv.id)
+                if (
+                    summary is not None
+                    and server_prs.needs_refresh(summary, now=now)
+                    and tunnel_is_local(conv, host_registry)
+                ):
+                    pull_request_refresher.request(conv.id)
         return {
             conv_id: (
                 SessionPullRequestSummary(**server_prs.primary_summary(summary.primary))
@@ -3899,6 +3972,7 @@ def register_core_routes(
             bool,
             dict[str, int],
             dict[str, SessionFamily],
+            _WatchedRowReads | None,
         ]:
             # Keep the serial store reads on one thread and one checkout per engine.
             with shared_read_scope():
@@ -3941,29 +4015,38 @@ def register_core_routes(
                     if convs
                     else ([], {})
                 )
-                return convs, perms_by_conv, user_is_admin, project_levels, family_info
+                if not convs:
+                    return convs, perms_by_conv, user_is_admin, project_levels, family_info, None
+                # Reuse the scoped connections for per-row enrichment.
+                conv_ids = [c.id for c in convs]
+                rows = _WatchedRowReads(
+                    agents_by_id=_session_agents(convs),
+                    child_ids_by_parent=conversation_store.list_child_conversation_ids_by_parent(
+                        conv_ids
+                    ),
+                    comments_fingerprints=_comments_fingerprints_sync(conv_ids),
+                    pull_request_summaries=_pull_request_summaries_sync(conv_ids),
+                )
+                return convs, perms_by_conv, user_is_admin, project_levels, family_info, rows
 
-        convs, perms_by_conv, user_is_admin, project_levels, family_info = await asyncio.to_thread(
-            _read_watched
-        )
-        if not convs:
-            return []
-        conv_ids = [c.id for c in convs]
         (
-            agent_metadata,
-            child_ids_by_parent,
-            comments_fingerprints,
-            pull_requests,
-        ) = await asyncio.gather(
-            asyncio.to_thread(_session_agent_metadata, convs),
-            asyncio.to_thread(
-                conversation_store.list_child_conversation_ids_by_parent,
-                conv_ids,
-            ),
-            _comments_fingerprints_for(conv_ids),
-            _pull_requests_for(conv_ids),
+            convs,
+            perms_by_conv,
+            user_is_admin,
+            project_levels,
+            family_info,
+            rows,
+        ) = await asyncio.to_thread(_read_watched)
+        if not convs or rows is None:
+            return []
+        # Harness resolution may load agent bundles, so it runs after the scope closes.
+        agent_names_by_id, harnesses_by_id = await asyncio.to_thread(
+            _session_agent_metadata, convs, rows.agents_by_id
         )
-        agent_names_by_id, harnesses_by_id = agent_metadata
+        child_ids_by_parent = rows.child_ids_by_parent
+        comments_fingerprints = rows.comments_fingerprints
+        pull_requests = _pull_requests_from_summaries(rows.pull_request_summaries, convs)
+        conv_ids = [c.id for c in convs]
         pending_counts, pending_revisions = pending_elicitations.counts_and_revisions_for(conv_ids)
         items = [
             _build_session_list_item(
@@ -4360,8 +4443,16 @@ def register_core_routes(
                 "session-updates stream disconnected",
                 extra=debug_event("session_updates", phase="disconnected"),
             )
-            with contextlib.suppress(RuntimeError):
-                await websocket.close()
+            # A close to a client that already left has no receiver. When the
+            # client drops before uvicorn's legacy websockets protocol finishes
+            # its handshake, close() raises AttributeError on the missing
+            # transfer_data_task; that is teardown noise, not a failed stream.
+            if (
+                websocket.client_state != WebSocketState.DISCONNECTED
+                and websocket.application_state != WebSocketState.DISCONNECTED
+            ):
+                with contextlib.suppress(RuntimeError, AttributeError):
+                    await websocket.close()
 
     # ── Codex-native goal controls ───────────────────────────────
 
@@ -4747,14 +4838,34 @@ def register_core_routes(
             pre_write_conv = await asyncio.to_thread(
                 conversation_store.get_conversation, session_id
             )
+        # Bound the launch args before any check scans them.
+        try:
+            _validate_terminal_launch_args(body.terminal_launch_args)
+        except ValueError as exc:
+            raise OmnigentError(
+                f"invalid terminal_launch_args: {exc}", code=ErrorCode.INVALID_INPUT
+            ) from exc
+        # An agent in a Factory project never switches any session to a mode that skips
+        # approval. Its project is read only for an edit that asks for one.
         if set_launch_args:
-            await _validate_factory_role_edit(
-                session_id,
-                conversation_store,
+            agent_scoped = agent_scope_enabled(request)
+            skips_approval = await asyncio.to_thread(
+                _validate_session_approval_edit,
+                pre_write_conv,
                 body,
+                agent_scoped=agent_scoped,
                 agent_store=agent_store,
                 agent_cache=agent_cache,
             )
+            if (
+                agent_scoped
+                and skips_approval
+                and await asyncio.to_thread(agent_home_factory_active, request)
+            ):
+                raise OmnigentError(
+                    "An agent can't switch a session to a mode that skips approval",
+                    code=ErrorCode.INVALID_INPUT,
+                )
         # A session shared with edit access must not let collaborators refile,
         # rename, pin or archive the owner's other sessions through agent tools.
         # Only those tools name a calling session, so other PATCHes are unaffected.
@@ -5276,7 +5387,7 @@ def register_core_routes(
                         runner_init_resp = await _runner_client.post(
                             "/v1/sessions",
                             json=await with_execution_source(
-                                await with_session_instructions(
+                                await session_init_payload_with_window(
                                     build_runner_session_init_payload(
                                         conv,
                                         server_version=VERSION,
@@ -6081,12 +6192,15 @@ def register_core_routes(
             )
         continuation_cap = continuation_level_cap(source) if continue_source else None
 
-        sandbox_profile = await prepare_profile(
-            request, body, user_id=user_id, inherited_session_id=source_id
-        )
-        if sandbox_profile is not None and body.host_type == "managed":
-            body = body.model_copy(update={"sandbox_provider": sandbox_profile["provider"]})
-
+        deployment = getattr(request.app.state, "sandbox_config", None)
+        factory_admission = getattr(deployment, "factory_allowed_providers", None) is not None
+        sandbox_profile = None
+        if not factory_admission:
+            sandbox_profile = await prepare_profile(
+                request, body, user_id=user_id, inherited_session_id=source_id
+            )
+            if sandbox_profile is not None and body.host_type == "managed":
+                body = body.model_copy(update={"sandbox_provider": sandbox_profile["provider"]})
         from omnigent.server.routes.sandbox_inference import (
             actual_harness,
             configured_snapshot,
@@ -6252,7 +6366,10 @@ def register_core_routes(
                 conversation=source,
             )
         )
-        needs_own_copy = redacted_fork or agent_needs_own_copy(base_agent, user_id)
+        cross_user = agent_needs_own_copy(base_agent, user_id)
+        if not redacted_fork:
+            await asyncio.to_thread(validate_cross_user_agent, base_agent, user_id, artifact_store)
+        needs_own_copy = redacted_fork or cross_user
         if needs_own_copy and artifact_store is None:
             raise OmnigentError("artifact store is not configured", code=ErrorCode.INTERNAL_ERROR)
 
@@ -6558,6 +6675,7 @@ def register_core_routes(
         # semantics. A shared source's foreign project retains the historical
         # terminal behavior: silently leave the fork unfiled.
         fork_project_id = None
+        fork_project = None
         from omnigent.server.routes._session_create_validation import (
             resolve_project_session_create,
         )
@@ -6602,6 +6720,31 @@ def register_core_routes(
                 raise
         else:
             fork_project_id = fork_resolution.project_id
+            fork_project = fork_resolution.project
+
+        from omnigent.server.managed_hosts import read_managed_repo_workspaces
+
+        # Explicit workspaces, else workspace, else every repository recorded on the source.
+        fork_workspaces: list[str] = []
+        if body.host_type == "managed":
+            if "workspaces" in fields_set:
+                fork_workspaces = list(body.workspaces or [])
+            elif workspace_set:
+                fork_workspaces = [body.workspace] if body.workspace is not None else []
+            else:
+                fork_workspaces = read_managed_repo_workspaces(source.labels)
+
+        if factory_admission:
+            sandbox_profile = await prepare_profile(
+                request,
+                body,
+                user_id=user_id,
+                inherited_session_id=source_id,
+                project=fork_project,
+                workspaces=fork_workspaces,
+            )
+            if sandbox_profile is not None and body.host_type == "managed":
+                body = body.model_copy(update={"sandbox_provider": sandbox_profile["provider"]})
 
         # The deep-copied items reference the source's session-scoped file
         # resources by raw file_id (attachment blocks are persisted
@@ -6676,6 +6819,7 @@ def register_core_routes(
                 fork_agent_id,
                 redacted_name=base_agent.name if redacted_fork else None,
                 operator_authored=base_agent.operator_authored,
+                cross_user=cross_user,
             )
 
         async def drop_unused_copy() -> None:
@@ -6802,18 +6946,9 @@ def register_core_routes(
         if permission_store is not None and user_id is not None and not continue_source:
             await asyncio.to_thread(permission_store.ensure_user, user_id)
             await asyncio.to_thread(permission_store.grant, user_id, new_conv.id, LEVEL_OWNER)
-        from omnigent.server.managed_hosts import read_managed_repo_workspaces
-
-        # Provision in the background with the caller's credentials. Use explicit
-        # workspaces, else workspace, else every repository recorded on the source.
+        # Provision in the background with the caller's credentials.
         try:
             if body.host_type == "managed":
-                if "workspaces" in fields_set:
-                    fork_workspaces = list(body.workspaces or [])
-                elif workspace_set:
-                    fork_workspaces = [body.workspace] if body.workspace is not None else []
-                else:
-                    fork_workspaces = read_managed_repo_workspaces(source.labels)
                 await _schedule_managed_launch(
                     request,
                     session_id=new_conv.id,
@@ -6977,6 +7112,20 @@ def register_core_routes(
                     code=ErrorCode.INVALID_INPUT,
                 )
         sandbox_config = getattr(request.app.state, "sandbox_config", None)
+        if (
+            not attach
+            and sandbox_config is not None
+            and sandbox_config.factory_allowed_providers is not None
+        ):
+            from omnigent.server.auth import RESERVED_USER_LOCAL
+
+            body.sandbox_provider, _ = await asyncio.to_thread(
+                sandbox_config.factory_provider,
+                body.sandbox_provider,
+                user_id or RESERVED_USER_LOCAL,
+                conv.project_id,
+                moving=True,
+            )
         if attach:
             # The launch resolves the provider's default profile for a session
             # with none; a saved profile is immutable, so the provider must match it.
@@ -6986,6 +7135,15 @@ def register_core_routes(
                 if profile_catalog is not None
                 else None
             )
+            factory_active = None
+            if sandbox_config is not None and sandbox_config.factory_allowed_providers is not None:
+                factory_active = sandbox_config.factory_project_enabled is not None and (
+                    await asyncio.to_thread(
+                        sandbox_config.factory_project_enabled, conv.project_id
+                    )
+                )
+            if body.sandbox_provider is None and saved_profile is not None and factory_active:
+                body.sandbox_provider = saved_profile["provider"]
             requested_provider = body.sandbox_provider or (
                 sandbox_config.default.provider if sandbox_config is not None else None
             )
@@ -6994,6 +7152,17 @@ def register_core_routes(
                     f"This session already has a sandbox profile for "
                     f"'{saved_profile['provider']}'; attach a sandbox from that provider.",
                     code=ErrorCode.INVALID_INPUT,
+                )
+            if sandbox_config is not None and factory_active is not None:
+                from omnigent.server.auth import RESERVED_USER_LOCAL
+
+                body.sandbox_provider, _ = await asyncio.to_thread(
+                    sandbox_config.factory_provider,
+                    body.sandbox_provider,
+                    user_id or RESERVED_USER_LOCAL,
+                    conv.project_id,
+                    factory_active=factory_active,
+                    catalog=profile_catalog,
                 )
         elif (
             sandbox_config is not None

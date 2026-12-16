@@ -50,6 +50,7 @@ const HIDDEN_SECTION: SettingsEntry = {
 };
 
 const SHOWN: SettingsAvailability = {
+  notificationSettings: true,
   globalShortcut: true,
   floatingComposerShortcut: true,
   widenWindowForRightSidebar: true,
@@ -63,11 +64,12 @@ const SHOWN: SettingsAvailability = {
   integrationProviders: { github: true, databricks: true },
   projectKanban: true,
   sessionTitleInstructions: true,
-  floatingPanes: true,
   proactiveAgent: true,
   pullRequestsV2: true,
+  githubReadBudget: true,
 };
 const HIDDEN: SettingsAvailability = {
+  notificationSettings: false,
   globalShortcut: false,
   floatingComposerShortcut: false,
   widenWindowForRightSidebar: false,
@@ -81,9 +83,9 @@ const HIDDEN: SettingsAvailability = {
   integrationProviders: { github: false, databricks: false },
   projectKanban: false,
   sessionTitleInstructions: false,
-  floatingPanes: false,
   proactiveAgent: false,
   pullRequestsV2: false,
+  githubReadBudget: false,
 };
 
 const targets = settingsSearchTargets(
@@ -258,6 +260,20 @@ describe("availability", () => {
     expect(offered(HIDDEN)).toContain("shortcuts-search");
   });
 
+  it("offers notification settings only when the shell supports them", () => {
+    const sections = [{ id: "notifications", label: "Notifications" }] as const;
+    const offered = (availability: SettingsAvailability) =>
+      settingsSearchTargets(SETTINGS_ENTRIES, sections, availability).map((target) => target.key);
+    expect(offered(SHOWN)).toEqual(
+      expect.arrayContaining([
+        "notification-mode",
+        "notification-sound-choice:preview",
+        "notification-test:test",
+      ]),
+    );
+    expect(offered(HIDDEN)).toEqual([]);
+  });
+
   it("keeps a row without an availability rule, whatever is hidden", () => {
     expect(settingsSearchTargets([STEER], SECTIONS, HIDDEN).map((target) => target.key)).toEqual([
       "fixture.steer",
@@ -270,11 +286,12 @@ describe("availability", () => {
     ["browser-agent-tools", "inAppBrowser"],
     ["open-in-desktop-app", "desktopAppHandoff"],
     ["project-kanban-board", "projectKanban"],
+    ["project-kanban-nested-cards", "projectKanban"],
     ["session-title-instructions", "sessionTitleInstructions"],
     ["proactive-agent", "proactiveAgent"],
     ["widen-window-for-right-sidebar", "widenWindowForRightSidebar"],
-    ["pane-corners", "floatingPanes"],
     ["pull-request-open-destination", "pullRequestsV2"],
+    ["pull-request-refresh", "githubReadBudget"],
     ["default-browser", "chromeBrowser"],
   ] as const)("offers the catalog's %s only where %s is on", (id, gate) => {
     const offered = (availability: SettingsAvailability) =>
@@ -284,6 +301,17 @@ describe("availability", () => {
     expect(offered({ ...HIDDEN, [gate]: true })).toContain(id);
   });
 });
+
+it.each(["pull request refresh", "faster", "api budget"])(
+  "finds the open pull request's refresh by %s",
+  (query) => {
+    const found = searchSettings(
+      query,
+      settingsSearchTargets(SETTINGS_ENTRIES, SECTIONS, SHOWN),
+    ).map((result) => result.target.key);
+    expect(found).toContain("pull-request-refresh");
+  },
+);
 
 // With the Chrome browser, Default browser replaces the in-app switch, which otherwise stays as is.
 it("offers the in-app links switch only where the Chrome browser isn't offered", () => {

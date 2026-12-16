@@ -827,7 +827,11 @@ class QwenExecutor(Executor):
         if policy_eval is None:
             return False
         try:
-            verdict = await policy_eval("PHASE_TOOL_CALL", {"name": tool_name, "arguments": args})
+            # A write carries the session cwd, so worktree_guard can place absolute paths.
+            data: dict[str, object] = {"name": tool_name, "arguments": args}
+            if tool_name == "write_text_file":
+                data["cwd"] = self._cwd
+            verdict = await policy_eval("PHASE_TOOL_CALL", data)
         except Exception as exc:  # noqa: BLE001 — call phase fails closed for side effects
             logger.warning("qwen TOOL_CALL policy eval failed for %s: %s", tool_name, exc)
             return True

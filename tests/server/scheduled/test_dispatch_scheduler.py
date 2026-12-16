@@ -87,6 +87,33 @@ async def _drain(scheduler: PersistentTaskScheduler) -> None:
     await asyncio.gather(*list(scheduler._startups.values()))
 
 
+async def test_a_rule_is_validated_until_it_passes_then_not_again(store, monkeypatch) -> None:
+    """Each validation is a thread hop that enumerates the rule; a passed rule needs neither."""
+    from omnigent.server.scheduled import dispatch_scheduler
+    from omnigent.server.scheduled.rrule import RRuleSearchError
+
+    task = _task(store)
+    original = dispatch_scheduler.validate_rrule
+    validated: list[str] = []
+
+    def validate(rule, **kwargs):
+        validated.append(rule)
+        if len(validated) == 1:
+            raise RRuleSearchError("RRULE validation exceeds the supported time limit")
+        return original(rule, **kwargs)
+
+    monkeypatch.setattr(dispatch_scheduler, "validate_rrule", validate)
+    scheduler = PersistentTaskScheduler(store, AsyncMock(), AsyncMock(return_value=None))
+    try:
+        with pytest.raises(RRuleSearchError):
+            await scheduler._validate_schedule(task)
+        assert await scheduler._validate_schedule(task)
+        assert await scheduler._validate_schedule(task)
+        assert validated == [task.rrule, task.rrule]
+    finally:
+        await scheduler.stop()
+
+
 async def test_enabling_dispatch_does_not_replay_legacy_timer_occurrences(store, monkeypatch):
     from omnigent.stores.scheduled_task_store import sqlalchemy_store
 
@@ -3874,24 +3901,34 @@ async def test_a_wake_queued_before_triggers_were_turned_off_reads_nothing(store
         pending_reads.append(None)
         return list_pending(*args, **kwargs)
 
+    store.list_pending_runs = counting_list_pending
     fire = AsyncMock()
     scheduler = PersistentTaskScheduler(
         store, fire, AsyncMock(), now=clock.now, poll_seconds=3_600
     )
+    wake_pass = scheduler._claim_pending_once
+    wake_pass_queued, wake_pass_done = asyncio.Event(), asyncio.Event()
+
+    async def observed_wake_pass():
+        wake_pass_queued.set()
+        await wake_pass()
+        wake_pass_done.set()
+
+    scheduler._claim_pending_once = observed_wake_pass
     try:
         await scheduler.start()
-        # The first poll runs at start; the next is an hour away.
-        await poll_until_async(lambda: scheduler._wake_loop is not None)
-        await asyncio.sleep(0.2)
-        _record_events(store, task, ["s1"], int(clock.now()))
-        store.list_pending_runs = counting_list_pending
+        # The first poll runs at start and reads pending runs under the lock; the next
+        # is an hour away.
+        await poll_until_async(lambda: pending_reads)
         # A poll holds the lock while an event wakes the scheduler, and triggers are
         # turned off before the wake's pass gets it.
         async with scheduler._poll_lock:
+            pending_reads.clear()
+            _record_events(store, task, ["s1"], int(clock.now()))
             await asyncio.to_thread(scheduler.wake)
-            await asyncio.sleep(0.2)
+            await asyncio.wait_for(wake_pass_queued.wait(), 10)
             enabled = False
-        await asyncio.sleep(0.5)
+        await asyncio.wait_for(wake_pass_done.wait(), 10)
         assert pending_reads == []
         fire.assert_not_awaited()
     finally:
