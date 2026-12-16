@@ -1015,7 +1015,7 @@ def _fetch_labels_bulk(
     Load labels for many conversations in a single query.
 
     Used by ``list_conversations`` to avoid an N+1 fan-out.
-    Empty input returns an empty map without touching the
+    Empty input or empty keys return an empty map without touching the
     database.
 
     :param session: The active SQLAlchemy session.
@@ -1028,7 +1028,7 @@ def _fetch_labels_bulk(
         Conversations with no label rows are absent from the
         outer map (callers should default to ``{}``).
     """
-    if not conversation_ids:
+    if not conversation_ids or keys == ():
         return {}
     params: dict[str, Any] = {
         "workspace_id": current_workspace_id(),

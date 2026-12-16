@@ -1017,18 +1017,42 @@ class SessionJournalStore:
     def first_workflow_runs(self, conversation_ids: Sequence[str]) -> dict[str, JournalEntry]:
         """The workflow run each session began with: its first plan, if that named a workflow.
 
-        One single-row index read per session.
+        Batches single-row index probes without walking each session's history.
 
         :param conversation_ids: The sessions, e.g. those a run's session started.
         :returns: Each such session's first plan, by session ID.
         """
+        if not conversation_ids:
+            return {}
+        entries = SqlSessionJournalEntry
+        rows: list[Row[Any]] = []
         with self._session("read_first_workflow_runs") as session:
-            rows = [
-                row
-                for conversation_id in dict.fromkeys(conversation_ids)
-                if (row := self._oldest_kind_row(session, conversation_id, _PLAN_KIND)) is not None
-                and row.workflow_id is not None
-            ]
+            for batch in batched(dict.fromkeys(conversation_ids), self._run_boundary_batch_size):
+                # SQLite needs each compound member's LIMIT inside a subquery.
+                members = [
+                    select(
+                        _using(
+                            select(entries.__table__)
+                            .where(
+                                entries.workspace_id == current_workspace_id(),
+                                entries.conversation_id == conversation_id,
+                                entries.kind == _PLAN_KIND,
+                            )
+                            .order_by(entries.position)
+                            .limit(1),
+                            "ix_session_journal_entries_kind",
+                        ).subquery()
+                    )
+                    for conversation_id in batch
+                ]
+                members[0] = members[0].prefix_with(
+                    "/*+ MAX_EXECUTION_TIME(1000) */", dialect="mysql"
+                )
+                rows.extend(
+                    row
+                    for row in session.execute(union_all(*members))
+                    if row.workflow_id is not None
+                )
         return {entry.conversation_id: entry for entry in self._entries(rows)}
 
     def current_workflow_run(self, conversation_id: str) -> JournalEntry | None:

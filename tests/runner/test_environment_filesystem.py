@@ -4163,3 +4163,61 @@ async def test_runner_listing_matches_the_host_reader(
     assert runner.status_code == 200, runner.text
     assert runner.json()["data"] == host.data
     assert runner.json()["has_more"] is host.has_more
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["src/main.py", "latest.py"])
+async def test_download_resolves_workspace_files(workspace: Path, path: str) -> None:
+    from unittest.mock import AsyncMock
+
+    (workspace / "latest.py").symlink_to("src/main.py")
+    target = (workspace / "src" / "main.py").stat()
+    fs = CallerProcessFilesystem(SimpleNamespace(cwd=str(workspace), sandbox=None))  # type: ignore[arg-type]
+    fs._helper_stat = AsyncMock(
+        return_value={"r": True, "dev": target.st_dev, "ino": target.st_ino}
+    )
+    handle, _, size = await fs.open_download(path)
+    with handle:
+        assert handle.read() == b"print('hi')"
+    assert size == len(b"print('hi')")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path_open", [False, True])
+async def test_download_checks_path_components(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path_open: bool
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from omnigent.runner import environment_filesystem
+
+    if not environment_filesystem._BENEATH_SUPPORTED:
+        pytest.skip("requires directory-relative opens")
+    if path_open:
+        monkeypatch.setenv("OMNIGENT_DOWNLOAD_PATH_OPEN", "1")
+    else:
+        monkeypatch.delenv("OMNIGENT_DOWNLOAD_PATH_OPEN", raising=False)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "main.py").write_text("external")
+    target = (outside / "main.py").stat()
+    fs = CallerProcessFilesystem(SimpleNamespace(cwd=str(workspace), sandbox=None))  # type: ignore[arg-type]
+    fs._helper_stat = AsyncMock(
+        return_value={"r": True, "dev": target.st_dev, "ino": target.st_ino}
+    )
+    original = fs._resolve
+
+    def resolve_then_replace(path: str, *, need_write: bool = False) -> Path:
+        resolved = original(path, need_write=need_write)
+        (workspace / "src").rename(workspace / "src-original")
+        (workspace / "src").symlink_to(outside, target_is_directory=True)
+        return resolved
+
+    monkeypatch.setattr(fs, "_resolve", resolve_then_replace)
+    if path_open:
+        handle, _, _ = await fs.open_download("src/main.py")
+        with handle:
+            assert handle.read() == b"external"
+    else:
+        with pytest.raises(FilesystemPathNotFound):
+            await fs.open_download("src/main.py")

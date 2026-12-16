@@ -79,7 +79,7 @@ from omnigent.models.model_override import (
 from omnigent.native.native_coding_agents import public_agent_name
 from omnigent.policies.builtins.safety import scheduled_task_review_error
 from omnigent.runner.bounded_queue import INBOX_CAP, bounded_put
-from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+from omnigent.runner.identity import AGENT_DOWNLOAD_TOOL_HEADER, ORCHESTRATION_SOURCE_HEADER
 from omnigent.runner.journal_tools import (
     JOURNAL_TOOL_NAMES,
     execute_journal_tool,
@@ -7441,7 +7441,12 @@ async def _agent_download_via_rest(
         or a JSON error object.
     """
     try:
-        resp = await server_client.get(f"{_session_url(session_id)}/agent/contents", timeout=60.0)
+        resp = await server_client.get(
+            f"{_session_url(session_id)}/agent/contents",
+            timeout=60.0,
+            # The server redacts unless the turn's actor may read the bundle verbatim.
+            headers={AGENT_DOWNLOAD_TOOL_HEADER: conversation_id or ""},
+        )
     except Exception as exc:  # noqa: BLE001
         return json.dumps({"error": f"sys_agent_download failed: {exc}"})
     if resp.status_code == 404:

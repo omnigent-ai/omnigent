@@ -16,7 +16,7 @@ import contextlib
 from collections.abc import Callable
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, Path, Query, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, Path, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 from python_multipart.exceptions import FormParserError
 from starlette.datastructures import FormData, UploadFile
@@ -26,7 +26,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import file_comments, file_folders, files
 from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for
 from omnigent.factory.module import gate
-from omnigent.factory.ticket_routes import Cursor, TicketId
+from omnigent.factory.ticket_routes import Cursor, TicketId, run_write
 from omnigent.runtime.content_resolver import _COMPRESSIBLE_IMAGE_MIMES, MAX_IMAGE_UPLOAD_BYTES
 from omnigent.server.auth import LEVEL_EDIT
 from omnigent.server.routes._origin import require_trusted_origin
@@ -126,6 +126,7 @@ def create_file_router(access: FactoryAccess) -> APIRouter:
         request: Request,
         caller: FactoryCaller,
         ticket_id: str | None,
+        background: BackgroundTasks | None = None,
         *,
         require_image: bool = False,
     ) -> dict[str, Any]:
@@ -172,6 +173,22 @@ def create_file_router(access: FactoryAccess) -> APIRouter:
             raise OmnigentError(
                 "Malformed multipart upload", code=ErrorCode.INVALID_INPUT
             ) from exc
+        if ticket_id is not None and background is not None:
+            # An attachment records the ticket's output event, so it runs as a ticket write
+            # and that event is pushed after the response, like the other ticket writes'.
+
+            return await run_write(
+                background,
+                request,
+                caller,
+                files.save_file,
+                new,
+                title=title,
+                description=description,
+                ticket_id=ticket_id,
+                folder=folder,
+                replace_id=replace_id,
+            )
         return await run(
             request,
             caller,
@@ -365,16 +382,18 @@ def create_file_router(access: FactoryAccess) -> APIRouter:
 
     @router.post(attachments_path + "/images/v1", status_code=201)
     async def attach_image(
-        request: Request, ticket_id: TicketId, caller: editor
+        request: Request, ticket_id: TicketId, caller: editor, background: BackgroundTasks
     ) -> dict[str, Any]:
         """Attach a verified raster image; older servers do not serve this path."""
-        return await upload(request, caller, ticket_id, require_image=True)
+        return await upload(request, caller, ticket_id, background, require_image=True)
 
     @router.post(attachments_path, status_code=201)
-    async def attach_file(request: Request, ticket_id: TicketId, caller: editor) -> dict[str, Any]:
+    async def attach_file(
+        request: Request, ticket_id: TicketId, caller: editor, background: BackgroundTasks
+    ) -> dict[str, Any]:
         """Attach a file to a ticket (Editor): it's saved to the project and recorded as the
         ticket's output."""
-        return await upload(request, caller, ticket_id)
+        return await upload(request, caller, ticket_id, background)
 
     @router.get(attachments_path)
     async def list_attachments(
