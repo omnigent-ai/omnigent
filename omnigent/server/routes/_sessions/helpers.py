@@ -8406,7 +8406,9 @@ async def _await_settled_managed_launch(launch: ManagedLaunch) -> None:
                 "The host in the session's managed sandbox has not connected to the server"
                 + (f" — {hint}" if hint else " yet; try again shortly")
             )
-        raise ManagedLaunchWaitTimeoutError(message, provider_hint=hint) from None
+        # Provider advice can outlast the launch; its settled outcome takes precedence.
+        if not launch.settled.is_set():
+            raise ManagedLaunchWaitTimeoutError(message, provider_hint=hint) from None
     if launch.error is not None:
         raise OmnigentError(
             f"The session's managed sandbox failed to launch: {launch.error}",

@@ -561,39 +561,35 @@ async def test_server_internal_wake_is_not_guarded(
 
 
 @pytest.mark.parametrize("two_replica_stack", ["managed"], indirect=True)
-@pytest.mark.parametrize(
-    ("client_holds", "resume_outcome", "expected_code"),
-    [
-        (True, "still-running", "sandbox_starting"),
-        (False, "still-running", "runner_unavailable"),
-        (True, "failed", "runner_unavailable"),
-    ],
-)
+@pytest.mark.parametrize("fails_during_hint", [False, True])
 async def test_message_that_outwaits_a_wake_is_refused_without_being_recorded(
     two_replica_stack: Any,
     managed_wake: Any,
     monkeypatch: pytest.MonkeyPatch,
-    client_holds: bool,
-    resume_outcome: str,
-    expected_code: str,
+    fails_during_hint: bool,
 ) -> None:
-    """Only a client that holds sends gets sandbox_starting for a wake that is still running."""
-    from fastapi import HTTPException
-
+    """The routed wake preserves a failure that arrives while provider advice is being read."""
     arrange, _events = managed_wake
     session_id = await arrange(keyed=True)
     monkeypatch.setattr(managed_hosts, "MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S", 0.2)
     resume_finishes = asyncio.Event()
+    tracker = two_replica_stack.tunnel_replica.state.managed_launches
+    loop = asyncio.get_running_loop()
+
+    async def fail_launch() -> None:
+        tracker.fail(session_id, "resume failed")
+
+    def provider_hint() -> str:
+        if fails_during_hint:
+            asyncio.run_coroutine_threadsafe(fail_launch(), loop).result(timeout=5)
+        return "Check the sandbox's network."
 
     async def resume(*_args: object, **_kwargs: object) -> None:
-        if resume_outcome == "failed":
-            raise HTTPException(status_code=502, detail="resume failed")
+        tracker.get(session_id).host_online_failure_hint = provider_hint
         await resume_finishes.wait()
 
     monkeypatch.setattr(managed_hosts, "resume_managed_host", resume)
-    headers = _headers(HOST_ID)
-    if client_holds:
-        headers["x-omnigent-hold-when-host-offline"] = "on"
+    headers = {**_headers(HOST_ID), "x-omnigent-hold-when-host-offline": "on"}
     try:
         response = await two_replica_stack.tunnel_client.post(
             f"/v1/sessions/{session_id}/events", headers=headers, json=MESSAGE
@@ -602,5 +598,10 @@ async def test_message_that_outwaits_a_wake_is_refused_without_being_recorded(
         await sessions_module.cancel_managed_launch_tasks()
 
     assert response.status_code == 503, response.text
-    assert response.json()["error"]["code"] == expected_code
+    error = response.json()["error"]
+    assert error["code"] == ("runner_unavailable" if fails_during_hint else "sandbox_starting")
+    assert ("resume failed" if fails_during_hint else "Check the sandbox's network.") in error[
+        "message"
+    ]
     assert two_replica_stack.conv_store.list_items(session_id, type="message").data == []
+    assert two_replica_stack.conv_store.list_pending_inputs(session_id) == []

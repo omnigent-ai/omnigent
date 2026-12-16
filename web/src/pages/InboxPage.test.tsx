@@ -1196,46 +1196,34 @@ describe("interrupted runs", () => {
     expect(toasts).toContain("Resumed Migrate tables");
   });
 
-  it("keeps the card and explains when the host is still offline, retrying under the same id", async () => {
+  it.each([
+    {
+      code: sessionsApi.HOST_OFFLINE_CODE,
+      message: "The host for this session is still offline, so the run can’t resume yet.",
+    },
+    {
+      code: sessionsApi.SANDBOX_STARTING_CODE,
+      message:
+        "The session's sandbox is still starting, so the run can’t resume yet. Try again shortly.",
+    },
+  ])("keeps a refused $code card and retries under the same id", async ({ code, message }) => {
     const row = interruptedConversation("sess_interrupted_offline", { host_online: false });
     vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
     vi.mocked(sessionsApi.postEvent).mockRejectedValueOnce(
-      new sessionsApi.ApiError("The host is offline.", 503, sessionsApi.HOST_OFFLINE_CODE),
+      new sessionsApi.ApiError("Not accepted yet.", 503, code),
     );
     renderPage();
 
     const item = await screen.findByTestId("inbox-interrupted");
     expect(within(item).getByText(/The host is still offline/)).toBeInTheDocument();
     fireEvent.click(within(item).getByRole("button", { name: "Resume" }));
-    expect(await within(item).findByRole("alert")).toHaveTextContent(
-      "The host for this session is still offline, so the run can’t resume yet.",
-    );
+    expect(await within(item).findByRole("alert")).toHaveTextContent(message);
     expect(screen.getByTestId("inbox-interrupted")).toBeInTheDocument();
 
     fireEvent.click(within(item).getByRole("button", { name: "Resume" }));
     await waitFor(() => expect(screen.queryByTestId("inbox-interrupted")).toBeNull());
     const [first, second] = vi.mocked(sessionsApi.postEvent).mock.calls;
     expect(second![1]).toEqual(first![1]);
-  });
-
-  it("says a resume wasn't sent while the session's sandbox is still starting", async () => {
-    const row = interruptedConversation("sess_interrupted_starting");
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    vi.mocked(sessionsApi.postEvent).mockRejectedValueOnce(
-      new sessionsApi.ApiError(
-        "The session's sandbox is still starting; try again shortly.",
-        503,
-        sessionsApi.SANDBOX_STARTING_CODE,
-      ),
-    );
-    renderPage();
-
-    const item = await screen.findByTestId("inbox-interrupted");
-    fireEvent.click(within(item).getByRole("button", { name: "Resume" }));
-    expect(await within(item).findByRole("alert")).toHaveTextContent(
-      "The session's sandbox is still starting, so the run can’t resume yet. Try again shortly.",
-    );
-    expect(screen.getByTestId("inbox-interrupted")).toBeInTheDocument();
   });
 
   it("reports a policy-denied resume, and drops that failure once a new interruption arrives", async () => {

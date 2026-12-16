@@ -3272,18 +3272,49 @@ async def test_message_that_outwaits_a_sandbox_launch_is_refused_without_being_r
     assert env.conv_store.list_items(session_id, type="message").data == []
 
 
+@pytest.mark.parametrize("launch_path", ["create", "relaunch"])
+@pytest.mark.parametrize("fails_during_hint", [False, True])
 async def test_sandbox_starting_refusal_keeps_the_provider_recovery_hint(
     managed_session_env: ManagedSessionEnv,
     monkeypatch: pytest.MonkeyPatch,
+    launch_path: str,
+    fails_during_hint: bool,
 ) -> None:
-    """A held send refused while the sandbox's host registers still shows the provider's hint."""
+    """Provider advice accompanies an ongoing launch, never a failure that overtook the read."""
     env = managed_session_env
-    session_id = await _hostless_session(env, agent_name="outwaited-hint-agent")
+    if launch_path == "create":
+        session_id = await _hostless_session(env, agent_name="outwaited-hint-agent")
+    else:
+        agent = await create_test_agent(env.client, name="outwaited-relaunch-agent")
+        host_id = "5e1a0b1c2d3e4f5061728394a5b6c7d8"
+        # An offline managed host joins the relaunch another message started.
+        env.host_store.register_managed_host(
+            host_id=host_id,
+            name="managed-dead-sandbox",
+            user_id=RESERVED_USER_LOCAL,
+            token="tok-dead-sandbox",
+            provider="modal",
+            sandbox_id="sb-dead",
+            token_expires_at=2**31 - 1,
+        )
+        session_id = env.conv_store.create_conversation(
+            agent_id=agent["id"], host_id=host_id, workspace="/root/workspace"
+        ).id
     monkeypatch.setattr("omnigent.server.managed_hosts.MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S", 0.2)
     tracker = env.app.state.managed_launches
     tracker.begin(session_id)
-    tracker.get(session_id).host_online_failure_hint = lambda: "Check the sandbox's network."
+    loop = asyncio.get_running_loop()
 
+    async def fail_launch() -> None:
+        tracker.fail(session_id, "provider quota exceeded")
+
+    def provider_hint() -> str:
+        if fails_during_hint:
+            # The provider callback runs off-loop; settle before its result returns.
+            asyncio.run_coroutine_threadsafe(fail_launch(), loop).result(timeout=5)
+        return "Check the sandbox's network."
+
+    tracker.get(session_id).host_online_failure_hint = provider_hint
     resp = await env.client.post(
         f"/v1/sessions/{session_id}/events",
         headers={"x-omnigent-hold-when-host-offline": "on"},
@@ -3295,54 +3326,14 @@ async def test_sandbox_starting_refusal_keeps_the_provider_recovery_hint(
 
     assert resp.status_code == 503, resp.text
     error = resp.json()["error"]
-    assert error["code"] == "sandbox_starting"
-    assert error["message"].endswith("Check the sandbox's network.")
-
-
-@pytest.mark.parametrize(
-    ("client_holds", "expected_code"),
-    [(True, "sandbox_starting"), (False, "runner_unavailable")],
-)
-async def test_message_that_waits_out_a_dead_sandbox_relaunch_is_refused_without_being_recorded(
-    managed_session_env: ManagedSessionEnv,
-    monkeypatch: pytest.MonkeyPatch,
-    client_holds: bool,
-    expected_code: str,
-) -> None:
-    """A message to a dead sandbox whose relaunch is still running is refused as at create."""
-    env = managed_session_env
-    agent = await create_test_agent(env.client, name="outwaited-relaunch-agent")
-    host_id = "5e1a0b1c2d3e4f5061728394a5b6c7d8"
-    # Registered offline with no tunnel: the state a dead sandbox leaves behind.
-    env.host_store.register_managed_host(
-        host_id=host_id,
-        name="managed-dead-sandbox",
-        user_id=RESERVED_USER_LOCAL,
-        token="tok-dead-sandbox",
-        provider="modal",
-        sandbox_id="sb-dead",
-        token_expires_at=2**31 - 1,
-    )
-    session_id = env.conv_store.create_conversation(
-        agent_id=agent["id"], host_id=host_id, workspace="/root/workspace"
-    ).id
-    monkeypatch.setattr("omnigent.server.managed_hosts.MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S", 0.2)
-    # A relaunch another message started: this one joins it on the host-gone path.
-    env.app.state.managed_launches.begin(session_id)
-    headers = {"x-omnigent-hold-when-host-offline": "on"} if client_holds else {}
-
-    resp = await env.client.post(
-        f"/v1/sessions/{session_id}/events",
-        headers=headers,
-        json={
-            "type": "message",
-            "data": {"role": "user", "content": [{"type": "input_text", "text": "hello"}]},
-        },
-    )
-
-    assert resp.status_code == 503, resp.text
-    assert resp.json()["error"]["code"] == expected_code
+    if fails_during_hint:
+        assert error["code"] == "runner_unavailable"
+        assert "provider quota exceeded" in error["message"]
+    else:
+        assert error["code"] == "sandbox_starting"
+        assert error["message"].endswith("Check the sandbox's network.")
     assert env.conv_store.list_items(session_id, type="message").data == []
+    assert env.conv_store.list_pending_inputs(session_id) == []
 
 
 async def test_concurrent_sandbox_attaches_launch_one_sandbox(

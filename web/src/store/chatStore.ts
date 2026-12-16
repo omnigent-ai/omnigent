@@ -3145,6 +3145,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       // re-hydrates from the snapshot on return. On failure re-queue at the
       // head (preserving this conversation's FIFO order) and set a cooldown so
       // the next trigger backs off instead of hammering a failing runner.
+      let sandboxStatusAtPost: SandboxStatus | null | undefined;
       void (async () => {
         await waitForPrior();
         // A send refused for a rate limit while this one waited: wait behind it.
@@ -3164,6 +3165,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           ...fileBlocks,
           ...(head.text.trim() ? [{ type: "input_text" as const, text: head.text }] : []),
         ];
+        sandboxStatusAtPost = conversationRegistry.peek(conversationId)?.getState().sandboxStatus;
         await postEvent(
           conversationId,
           {
@@ -3195,7 +3197,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           if (err instanceof ApiError && err.code === SANDBOX_STARTING_CODE) {
             const deadline = head.sandboxStartDeadline ?? Date.now() + SANDBOX_LAUNCH_MAX_WAIT_MS;
             if (deadline > Date.now()) {
-              outdateSandboxFailure(conversationId);
+              outdateSandboxFailure(sandboxStatusAtPost);
               holdSendForHost(conversationId, err.message, {
                 ...head,
                 sandboxStartDeadline: deadline,
@@ -3542,6 +3544,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       for (const file of files ?? []) endUploadProgress(uploadKeyOf(file));
     };
 
+    let sandboxStatusAtPost: SandboxStatus | null | undefined;
     inFlightSends.set(stableId, false);
     try {
       await waitForPrior();
@@ -3693,6 +3696,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       publishUploads(sessionId, uploads.owned);
       posting = true;
       const postResult = await withStillSendingMark(sessionId, tempId, () => {
+        sandboxStatusAtPost = conversationRegistry.peek(sessionId)?.getState().sandboxStatus;
         const post = postEvent(
           sessionId,
           {
@@ -3859,7 +3863,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         clearSandboxHoldRetry(holdTarget);
       }
       if (heldForHost) {
-        if (sandboxStarting) outdateSandboxFailure(holdTarget);
+        if (sandboxStarting) outdateSandboxFailure(sandboxStatusAtPost);
         holdSendForHost(holdTarget, message, {
           ...priorSandboxHold,
           ...priorRateLimit,
@@ -5356,20 +5360,21 @@ export const SANDBOX_HOLD_RETRY_MS = 30_000;
 const SANDBOX_HOLD_EXPIRED_MESSAGE =
   "The sandbox did not finish starting. Your message was not sent.";
 
-/** Whether a conversation has a message held for its starting sandbox. */
-function waitsForSandbox(queuedMessages: QueuedMessage[], conversationId: string): boolean {
-  return queuedMessages.some(
-    (m) =>
-      m.conversationId === conversationId &&
-      m.waitingForHost === true &&
-      m.sandboxStartDeadline !== undefined,
+/** Released sandbox sends keep their deadline while a busy session delays dispatch. */
+function isSandboxHeldSend(
+  message: QueuedMessage,
+  conversationId: string,
+): message is QueuedMessage & { sandboxStartDeadline: number } {
+  return (
+    message.conversationId === conversationId &&
+    message.sandboxStartDeadline !== undefined &&
+    !message.requiresRetry
   );
 }
 
-/** The server just saw a launch still running, so a `failed` stage showing now is older. */
-function outdateSandboxFailure(conversationId: string): void {
-  const sandboxStatus = conversationRegistry.peek(conversationId)?.getState().sandboxStatus;
-  if (sandboxStatus?.stage === "failed") outdatedSandboxFailures.add(sandboxStatus);
+/** A refusal can obsolete a preexisting failure, never one that overtook its response. */
+function outdateSandboxFailure(sandboxStatusAtPost: SandboxStatus | null | undefined): void {
+  if (sandboxStatusAtPost?.stage === "failed") outdatedSandboxFailures.add(sandboxStatusAtPost);
 }
 
 function clearSandboxHoldRetry(conversationId: string): void {
@@ -5386,12 +5391,7 @@ function scheduleSandboxHoldRetry(conversationId: string): void {
   const timer = setTimeout(() => {
     sandboxHoldRetryTimers.delete(conversationId);
     const store = useChatStore.getState();
-    const waiting = store.queuedMessages.filter(
-      (m) =>
-        m.conversationId === conversationId &&
-        m.sandboxStartDeadline !== undefined &&
-        !m.requiresRetry,
-    );
+    const waiting = store.queuedMessages.filter((m) => isSandboxHeldSend(m, conversationId));
     if (waiting.length === 0) return;
     store.releaseHostHeldMessages(conversationId);
     if (conversationId === store.conversationId) store.maybeFlushQueuedHead();
@@ -5401,18 +5401,14 @@ function scheduleSandboxHoldRetry(conversationId: string): void {
     const unsent = useChatStore
       .getState()
       .queuedMessages.some(
-        (m) =>
-          m.conversationId === conversationId &&
-          m.sandboxStartDeadline !== undefined &&
-          m.sandboxStartDeadline <= now &&
-          !m.requiresRetry,
+        (m) => isSandboxHeldSend(m, conversationId) && m.sandboxStartDeadline <= now,
       );
     if (unsent) {
       failSandboxHeldSend(conversationId, null, SANDBOX_HOLD_EXPIRED_MESSAGE);
       return;
     }
     // A session not ready to send yet keeps the message queued: try again until it gives up.
-    if (waiting.some((m) => m.sandboxStartDeadline! > now)) {
+    if (waiting.some((m) => m.sandboxStartDeadline > now)) {
       scheduleSandboxHoldRetry(conversationId);
     }
   }, SANDBOX_HOLD_RETRY_MS);
@@ -5448,7 +5444,7 @@ function failSandboxHeldSend(
     }
     return {
       queuedMessages: s.queuedMessages.map((m) =>
-        m.conversationId === conversationId && m.sandboxStartDeadline !== undefined ? failed(m) : m,
+        isSandboxHeldSend(m, conversationId) ? failed(m) : m,
       ),
     };
   });
@@ -6206,7 +6202,7 @@ conversationRegistry.subscribe(scheduleEntryFlush);
 conversationRegistry.subscribe((id) => {
   const sandboxStatus = conversationRegistry.peek(id)?.getState().sandboxStatus;
   if (sandboxStatus?.stage !== "failed" || outdatedSandboxFailures.has(sandboxStatus)) return;
-  if (!waitsForSandbox(useChatStore.getState().queuedMessages, id)) return;
+  if (!useChatStore.getState().queuedMessages.some((m) => isSandboxHeldSend(m, id))) return;
   const reason = sandboxStatus.error;
   failSandboxHeldSend(
     id,

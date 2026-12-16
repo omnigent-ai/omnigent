@@ -1,10 +1,10 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { browserViewId } from "@/hooks/useBrowserTabs";
 import { conversationRegistry } from "@/store/conversationRegistry";
 import type * as ChatStore from "@/store/chatStore";
 import type * as Identity from "@/lib/identity";
 import { nativePendingId } from "./pendingInputId";
-import { useChatStore, type SendOptions } from "@/store/chatStore";
+import { bindConversationForTest, useChatStore, type SendOptions } from "@/store/chatStore";
 
 // What the chat store tells the outbox: sends the runner took.
 const chat = vi.hoisted(() => ({ delivered: new Set<(stableId: string) => void>() }));
@@ -191,24 +191,47 @@ describe("design outbox", () => {
   });
 
   it("says a send refused while the sandbox starts wasn't sent, keeping any provider advice", async () => {
-    send.mockImplementationOnce(async (_t, _a, _f, opts) =>
-      opts?.onError?.("The session's sandbox is still starting; try again shortly.", true),
+    vi.useFakeTimers();
+    setSession({ send: initial.send });
+    bindConversationForTest(SESSION, {
+      boundAgentId: "agent_1",
+      abortController: new AbortController(),
+    });
+    onTestFinished(() => conversationRegistry.release(SESSION));
+    let message = "The session's sandbox is still starting; try again shortly.";
+    const postedIds: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input).endsWith(`/v1/sessions/${SESSION}/events`) && init?.method === "POST") {
+          postedIds.push(JSON.parse(init.body as string).data.stable_id);
+          return new Response(JSON.stringify({ error: { code: "sandbox_starting", message } }), {
+            status: 503,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response("{}", { headers: { "Content-Type": "application/json" } });
+      }),
     );
-    queueDesignRequest({ tabId: TAB, label: "Annotate", text: "Plain" });
-    await flush();
+    const plain = queueDesignRequest({ tabId: TAB, label: "Annotate", text: "Plain" });
+    await vi.advanceTimersByTimeAsync(1);
     expect(useDesignOutbox.getState().requests[0]).toMatchObject({
       status: "failed",
+      delivery: "refused",
       error: "The session's sandbox is still starting, so this wasn't sent. Retry once it's ready.",
     });
-    const advice =
+    message =
       "The session's sandbox is still starting; its host has not connected to the server — Check its network.";
-    send.mockImplementationOnce(async (_t, _a, _f, opts) => opts?.onError?.(advice, true));
-    queueDesignRequest({ tabId: TAB, label: "Annotate", text: "Advised" });
-    await flush();
+    const advised = queueDesignRequest({ tabId: TAB, label: "Annotate", text: "Advised" });
+    await vi.advanceTimersByTimeAsync(1);
     expect(useDesignOutbox.getState().requests.at(-1)).toMatchObject({
       status: "failed",
-      error: `Couldn't send: ${advice}`,
+      delivery: "refused",
+      error: `Couldn't send: ${message}`,
     });
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(postedIds).toEqual([plain, advised]);
+    expect(useChatStore.getState().queuedMessages).toEqual([]);
   });
 
   it("says a slow send is slow, but never sends it again while it runs", async () => {

@@ -15742,72 +15742,64 @@ describe("chatStore — background cross-session flush", () => {
         hold: new Headers((init as RequestInit).headers).get("x-omnigent-hold-when-host-offline"),
       }));
 
-  it("does not flush a non-active conversation while its host reads offline or unknown", async () => {
-    for (const hostOnline of [false, undefined, null]) {
-      seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", hostOnline)]);
+  it.each(["host", "sandbox"])(
+    "releases background %s holds in order only once the host is known to be back",
+    async (hold) => {
+      const sandbox = hold === "sandbox" ? { sandboxStartDeadline: Date.now() + 60_000 } : {};
       useChatStore.setState({
         conversationId: "conv_active",
         queuedMessages: [
-          { queueId: "q_1", text: "before", conversationId: "conv_bg" },
-          { queueId: "q_2", text: "held", conversationId: "conv_bg", waitingForHost: true },
-          { queueId: "q_3", text: "after", conversationId: "conv_bg" },
+          { queueId: "q_1", text: "before", stableId: "s1", conversationId: "conv_bg" },
+          {
+            queueId: "q_2",
+            text: "held",
+            stableId: "s2",
+            conversationId: "conv_bg",
+            waitingForHost: true,
+            ...sandbox,
+          },
+          {
+            queueId: "q_3",
+            text: "also held",
+            stableId: "s3",
+            conversationId: "conv_bg",
+            waitingForHost: true,
+            ...sandbox,
+          },
+          { queueId: "q_4", text: "after", stableId: "s4", conversationId: "conv_bg" },
         ],
       });
+      for (const hostOnline of [false, undefined, null]) {
+        seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", hostOnline)]);
+        useChatStore.getState().flushBackgroundQueues();
+        // eslint-disable-next-line no-await-in-loop -- check each liveness observation before the next.
+        await tick();
+        expect(backgroundPosts()).toEqual([]);
+        expect(useChatStore.getState().queuedMessages.map((m) => m.stableId)).toEqual([
+          "s1",
+          "s2",
+          "s3",
+          "s4",
+        ]);
+      }
 
-      useChatStore.getState().flushBackgroundQueues();
-      // eslint-disable-next-line no-await-in-loop -- each host reading is checked on its own.
-      await tick();
+      seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", true)]);
+      for (let i = 0; i < 5; i += 1) {
+        useChatStore.getState().flushBackgroundQueues();
+        useChatStore.getState().flushBackgroundQueues();
+        // eslint-disable-next-line no-await-in-loop -- each POST settles before the next flush.
+        await tick();
+      }
 
-      expect(eventPosts()).toEqual([]);
-      expect(useChatStore.getState().queuedMessages.map((m) => m.text)).toEqual([
-        "before",
-        "held",
-        "after",
+      expect(backgroundPosts()).toEqual([
+        { stableId: "s1", hold: "on" },
+        { stableId: "s2", hold: "on" },
+        { stableId: "s3", hold: "on" },
+        { stableId: "s4", hold: "on" },
       ]);
-    }
-  });
-
-  it("sends a non-active conversation's held messages in order once its host is back", async () => {
-    seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", false)]);
-    useChatStore.setState({
-      conversationId: "conv_active",
-      queuedMessages: [
-        {
-          queueId: "q_1",
-          text: "one",
-          stableId: "s1",
-          conversationId: "conv_bg",
-          waitingForHost: true,
-        },
-        {
-          queueId: "q_2",
-          text: "two",
-          stableId: "s2",
-          conversationId: "conv_bg",
-          waitingForHost: true,
-        },
-        { queueId: "q_3", text: "three", stableId: "s3", conversationId: "conv_bg" },
-      ],
-    });
-    useChatStore.getState().flushBackgroundQueues();
-    await tick();
-    expect(backgroundPosts()).toEqual([]);
-
-    seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", true)]);
-    for (let i = 0; i < 4; i += 1) {
-      useChatStore.getState().flushBackgroundQueues();
-      useChatStore.getState().flushBackgroundQueues();
-      // eslint-disable-next-line no-await-in-loop -- each POST settles before the next flush.
-      await tick();
-    }
-
-    expect(backgroundPosts()).toEqual([
-      { stableId: "s1", hold: "on" },
-      { stableId: "s2", hold: "on" },
-      { stableId: "s3", hold: "on" },
-    ]);
-    expect(useChatStore.getState().queuedMessages).toEqual([]);
-  });
+      expect(useChatStore.getState().queuedMessages).toEqual([]);
+    },
+  );
 
   it("sends a held background message after the recheck when its host read online all along", async () => {
     const now = vi.spyOn(Date, "now");
@@ -16969,76 +16961,111 @@ describe("chatStore — background cross-session flush", () => {
     });
   });
 
-  it("sends a sandbox-held message once its host is back", async () => {
-    seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", false)]);
-    useChatStore.setState({
-      conversationId: "conv_active",
-      queuedMessages: [{ ...heldBg("s1"), sandboxStartDeadline: Date.now() + 60 * 60_000 }],
-    });
-    useChatStore.getState().flushBackgroundQueues();
-    await tick();
-    expect(backgroundPosts()).toEqual([]);
+  it.each([false, true])(
+    "fails sandbox work on a launch failure (released while busy: %s)",
+    async (released) => {
+      vi.useFakeTimers();
+      refuseBackgroundSendsAsSandboxStarting();
+      const entry = conversationRegistry.acquire("conv_bg");
+      seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", false)]);
+      useChatStore.setState({
+        conversationId: "conv_active",
+        queuedMessages: [
+          { queueId: "q_s1", text: "one", stableId: "s1", conversationId: "conv_bg" },
+          { queueId: "q_s2", text: "two", stableId: "s2", conversationId: "conv_bg" },
+        ],
+      });
+      useChatStore.getState().flushBackgroundQueues();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(heldForSandbox()[0]).toEqual(["s1", true, false]);
+      if (released) {
+        seedConversationsCache([
+          conv("conv_active", "running"),
+          { ...hostRow("conv_bg", false), status: "running" },
+        ]);
+        await vi.advanceTimersByTimeAsync(SANDBOX_HOLD_RETRY_MS);
+        expect(heldForSandbox()[0]).toEqual(["s1", false, false]);
+      }
 
-    seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", true)]);
-    useChatStore.getState().flushBackgroundQueues();
-    await tick();
+      entry.setState({ sandboxStatus: { stage: "failed", error: "quota exceeded" } });
 
-    expect(backgroundPosts()).toEqual([{ stableId: "s1", hold: "on" }]);
-    expect(useChatStore.getState().queuedMessages).toEqual([]);
-  });
+      expect(heldForSandbox()).toEqual([
+        ["s1", false, true],
+        ["s2", false, false],
+      ]);
+      expect(backgroundErrors().at(-1)).toMatchObject({
+        message: "The session's managed sandbox failed to launch: quota exceeded",
+      });
+      useChatStore.getState().flushBackgroundQueues();
+      await vi.advanceTimersByTimeAsync(5 * SANDBOX_HOLD_RETRY_MS);
+      expect(backgroundPosts()).toHaveLength(1);
+    },
+  );
 
-  it("fails a send held for a starting sandbox once the sandbox reports it failed", async () => {
-    vi.useFakeTimers();
-    refuseBackgroundSendsAsSandboxStarting();
-    const entry = conversationRegistry.acquire("conv_bg");
-    seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", false)]);
-    useChatStore.setState({
-      conversationId: "conv_active",
-      queuedMessages: [
-        { queueId: "q_s1", text: "one", stableId: "s1", conversationId: "conv_bg" },
-        { queueId: "q_s2", text: "two", stableId: "s2", conversationId: "conv_bg" },
-      ],
-    });
-    useChatStore.getState().flushBackgroundQueues();
-    await vi.advanceTimersByTimeAsync(1);
-    expect(heldForSandbox()[0]).toEqual(["s1", true, false]);
+  it.each([
+    { background: false, failureTiming: "before send" },
+    { background: true, failureTiming: "before send" },
+    { background: false, failureTiming: "during response" },
+    { background: true, failureTiming: "during response" },
+  ])(
+    "keeps only preexisting sandbox failures obsolete ($failureTiming, background: $background)",
+    async ({ background, failureTiming }) => {
+      vi.useFakeTimers();
+      if (!background) {
+        seedSession("conv_bg");
+        await useChatStore.getState().switchTo("conv_bg");
+      }
+      const entry = conversationRegistry.acquire("conv_bg");
+      if (failureTiming === "before send") {
+        entry.setState({ sandboxStatus: { stage: "failed", error: "old failure" } });
+      }
+      let answerPost: ((response: Response) => void) | null = null;
+      fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        if (/\/v1\/sessions\/conv_bg\/events$/.test(String(input)) && init?.method === "POST") {
+          return new Promise<Response>((resolve) => {
+            answerPost = resolve;
+          });
+        }
+        return defaultFetchHandler(input, init);
+      });
+      let sent: Promise<void> | undefined;
+      if (background) {
+        seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", false)]);
+        useChatStore.setState({
+          conversationId: "conv_active",
+          queuedMessages: [
+            { queueId: "q_s1", text: "hello", stableId: "s1", conversationId: "conv_bg" },
+          ],
+        });
+        useChatStore.getState().flushBackgroundQueues();
+      } else {
+        sent = useChatStore.getState().send("hello", "agent_xyz");
+      }
+      await vi.advanceTimersByTimeAsync(1);
+      if (failureTiming === "during response") {
+        entry.setState({ sandboxStatus: { stage: "failed", error: "quota exceeded" } });
+      }
+      answerPost!(
+        await mockResponse(
+          { error: { code: "sandbox_starting", message: "Still starting." } },
+          { ok: false, status: 503 },
+        ),
+      );
+      await sent;
+      await vi.advanceTimersByTimeAsync(1);
+      if (failureTiming === "before send") {
+        expect(useChatStore.getState().queuedMessages).toMatchObject([{ waitingForHost: true }]);
+        entry.setState({ sandboxStatus: { stage: "failed", error: "quota exceeded" } });
+      }
 
-    entry.setState({ sandboxStatus: { stage: "failed", error: "quota exceeded" } });
-
-    expect(heldForSandbox()).toEqual([
-      ["s1", false, true],
-      ["s2", false, false],
-    ]);
-    expect(backgroundErrors().at(-1)).toMatchObject({
-      message: "The session's managed sandbox failed to launch: quota exceeded",
-    });
-    useChatStore.getState().flushBackgroundQueues();
-    await vi.advanceTimersByTimeAsync(5 * SANDBOX_HOLD_RETRY_MS);
-    expect(backgroundPosts()).toHaveLength(1);
-  });
-
-  it("keeps a sandbox hold through an earlier launch's failure, but not a new one", async () => {
-    vi.useFakeTimers();
-    refuseBackgroundSendsAsSandboxStarting();
-    const entry = conversationRegistry.acquire("conv_bg");
-    // An earlier launch failed; snapshots never replace that stage.
-    entry.setState({ sandboxStatus: { stage: "failed", error: "old failure" } });
-    seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", false)]);
-    useChatStore.setState({
-      conversationId: "conv_active",
-      queuedMessages: [{ queueId: "q_s1", text: "one", stableId: "s1", conversationId: "conv_bg" }],
-    });
-    useChatStore.getState().flushBackgroundQueues();
-    await vi.advanceTimersByTimeAsync(1);
-    expect(heldForSandbox()).toEqual([["s1", true, false]]);
-
-    entry.setState({ sandboxStatus: { stage: "failed", error: "quota exceeded" } });
-
-    expect(heldForSandbox()).toEqual([["s1", false, true]]);
-    expect(backgroundErrors().at(-1)).toMatchObject({
-      message: "The session's managed sandbox failed to launch: quota exceeded",
-    });
-  });
+      expect(useChatStore.getState().queuedMessages).toMatchObject([{ requiresRetry: true }]);
+      expect(backgroundErrors().at(-1)).toMatchObject({
+        message: "The session's managed sandbox failed to launch: quota exceeded",
+      });
+      await vi.advanceTimersByTimeAsync(5 * SANDBOX_HOLD_RETRY_MS);
+      expect(backgroundPosts()).toHaveLength(1);
+    },
+  );
 
   it("fails a sandbox-held background send when the launch fails while the resend is in flight", async () => {
     vi.useFakeTimers();
@@ -17190,22 +17217,6 @@ describe("chatStore — background cross-session flush", () => {
       expect(useChatStore.getState().queuedMessages).toMatchObject([{ requiresRetry: true }]);
     },
   );
-
-  it("keeps the open session's sandbox hold through an earlier launch's failure", async () => {
-    vi.useFakeTimers();
-    seedSession("conv_bg");
-    await useChatStore.getState().switchTo("conv_bg");
-    conversationRegistry
-      .peek("conv_bg")!
-      .setState({ sandboxStatus: { stage: "failed", error: "old failure" } });
-    refuseBackgroundSendsAsSandboxStarting();
-
-    await useChatStore.getState().send("hello", "agent_xyz");
-
-    expect(useChatStore.getState().queuedMessages).toMatchObject([
-      { conversationId: "conv_bg", waitingForHost: true, text: "hello" },
-    ]);
-  });
 
   it("holds the open session's send while its sandbox starts and resends it on a timer", async () => {
     vi.useFakeTimers();
