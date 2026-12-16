@@ -24,7 +24,7 @@ interface SideChatTabsState {
   names: Record<string, string>;
 }
 
-type TabsChange = (current: SideChatTabsState) => SideChatTabsState;
+type TabsChange = (current: SideChatTabsState, viewerId: string | null) => SideChatTabsState;
 
 const MAX_UNSAVED_CHANGES = 50;
 
@@ -60,30 +60,40 @@ export function useSideChats(conversationId: string) {
   const [state, setState] = useState(() => readSideChatTabsState(conversationId, viewerId));
   // Changes a failed storage write couldn't save. Each update replays them on
   // fresh storage, so they survive without undoing other windows' changes.
-  const unsaved = useRef<{ stateKey: string; changes: TabsChange[] } | null>(null);
+  const unsaved = useRef<{ conversationId: string; changes: TabsChange[] } | null>(null);
   // WorkspacePanel isn't keyed by conversationId, so reload tabs during render
   // on a switch; the previous session's tabs never reach the new first frame.
-  // A change of account reloads them too, with that account's names.
-  const stateKey = `${viewerId ?? ""}\n${conversationId}`;
-  const [loadedStateKey, setLoadedStateKey] = useState(stateKey);
-  if (loadedStateKey !== stateKey) {
-    setLoadedStateKey(stateKey);
+  const [loadedConversationId, setLoadedConversationId] = useState(conversationId);
+  const [loadedViewerId, setLoadedViewerId] = useState(viewerId);
+  if (loadedConversationId !== conversationId) {
+    setLoadedConversationId(conversationId);
+    setLoadedViewerId(viewerId);
     setState(readSideChatTabsState(conversationId, viewerId));
+  } else if (loadedViewerId !== viewerId) {
+    setLoadedViewerId(viewerId);
+    // Identity owns names, not tabs or their unsaved lifecycle changes.
+    setState({
+      ...state,
+      names: namesForTabs(readSideChatNames(viewerId, conversationId), state.tabs),
+    });
   }
   // A pending tab's React key, kept after it's rekeyed so an open editor survives.
   const tabKeys = useRef(new Map<string, string>());
-  const openState = useRef(state);
-  openState.current = state;
+  const openState = useRef({ conversationId, viewerId, state });
+  openState.current = { conversationId, viewerId, state };
   useEffect(() => {
     unsaved.current = null;
-  }, [stateKey]);
+  }, [conversationId]);
   const update = useCallback(
     (mutate: TabsChange) => {
-      const pending = unsaved.current?.stateKey === stateKey ? unsaved.current.changes : [];
+      // Creation callbacks can outlive an identity change or the mounted parent.
+      const currentViewerId = getCurrentUserId();
+      const pending =
+        unsaved.current?.conversationId === conversationId ? unsaved.current.changes : [];
       const changes = [...pending, mutate];
       const next = changes.reduce(
-        (current, change) => change(current),
-        readSideChatTabsState(conversationId, viewerId),
+        (current, change) => change(current, currentViewerId),
+        readSideChatTabsState(conversationId, currentViewerId),
       );
       const savedTabs = saveSessionWorkspaceState(conversationId, {
         openSideChats: next.tabs,
@@ -93,15 +103,25 @@ export function useSideChats(conversationId: string) {
         selectedSideChatId: next.selected,
       });
       const savedNames =
-        viewerId === null ||
-        saveSideChatNames(viewerId, conversationId, namesForTabs(next.names, next.tabs));
+        currentViewerId === null ||
+        saveSideChatNames(currentViewerId, conversationId, namesForTabs(next.names, next.tabs));
       const saved = savedTabs && savedNames;
       // Past the cap, keep only the result so a long storage outage can't grow the replay.
-      const kept = changes.length > MAX_UNSAVED_CHANGES ? [() => next] : changes;
-      unsaved.current = saved ? null : { stateKey, changes: kept };
-      setState(next);
+      const kept: TabsChange[] =
+        changes.length > MAX_UNSAVED_CHANGES
+          ? [
+              (current, accountId) => ({
+                ...next,
+                names: accountId === currentViewerId ? next.names : current.names,
+              }),
+            ]
+          : changes;
+      if (openState.current.conversationId === conversationId) {
+        unsaved.current = saved ? null : { conversationId, changes: kept };
+        setState(next);
+      }
     },
-    [conversationId, stateKey, viewerId],
+    [conversationId],
   );
 
   /** Select a side-chat tab, or clear the selection (null). */
@@ -169,20 +189,34 @@ export function useSideChats(conversationId: string) {
    *  already a tab, the pending one is just dropped. */
   const rekey = useCallback(
     (oldId: string, newId: string) => {
-      const { tabs: openTabs, names: openNames } = openState.current;
-      if (openTabs.includes(oldId) && !openTabs.includes(newId)) {
+      const namingViewerId = getCurrentUserId();
+      const context = openState.current;
+      const openTabsState =
+        context.conversationId === conversationId
+          ? context.state
+          : readSideChatTabsState(conversationId, namingViewerId);
+      if (
+        context.conversationId === conversationId &&
+        openTabsState.tabs.includes(oldId) &&
+        !openTabsState.tabs.includes(newId)
+      ) {
         tabKeys.current.set(newId, tabKeys.current.get(oldId) ?? oldId);
       }
       // Keep the name in the replay closure if only one storage write succeeds.
-      const pendingName = openTabs.includes(oldId) ? openNames[oldId] : undefined;
-      update((current) => {
+      const openNames =
+        context.viewerId === namingViewerId
+          ? openTabsState.names
+          : readSideChatNames(namingViewerId, conversationId);
+      const pendingName = openTabsState.tabs.includes(oldId) ? openNames[oldId] : undefined;
+      update((current, accountId) => {
+        const fallbackName = accountId === namingViewerId ? pendingName : undefined;
         const index = current.tabs.indexOf(oldId);
-        if (index === -1 && (pendingName === undefined || !current.tabs.includes(newId))) {
+        if (index === -1 && (fallbackName === undefined || !current.tabs.includes(newId))) {
           return current;
         }
         const selected = current.selected === oldId ? newId : current.selected;
         // A name given to the pending tab follows it to the real child.
-        const oldName = current.names[oldId] ?? pendingName;
+        const oldName = current.names[oldId] ?? fallbackName;
         const names =
           oldName === undefined || current.names[newId] !== undefined
             ? withoutName(current.names, oldId)
@@ -195,7 +229,7 @@ export function useSideChats(conversationId: string) {
         return { ...current, tabs, selected, names };
       });
     },
-    [update],
+    [conversationId, update],
   );
 
   /** Close a tab. Drops only the client-side reference — an ephemeral Codex
@@ -228,8 +262,8 @@ export function useSideChats(conversationId: string) {
   /** Name an open side-chat tab for the signed-in account; a blank name restores its number. */
   const rename = useCallback(
     (childId: string, name: string) =>
-      update((current) => {
-        if (viewerId === null) return current;
+      update((current, accountId) => {
+        if (viewerId === null || viewerId !== accountId) return current;
         if (!current.tabs.includes(childId)) return current;
         const names = withoutName(current.names, childId);
         const trimmed = name.trim().slice(0, USER_SESSION_TITLE_MAX_CHARS);
@@ -238,8 +272,11 @@ export function useSideChats(conversationId: string) {
     [update, viewerId],
   );
 
-  /** A tab's React key, which stays the same when a pending tab is rekeyed. */
-  const tabKey = useCallback((tabId: string) => tabKeys.current.get(tabId) ?? tabId, []);
+  /** Keep a pending editor through creation, but not across account changes. */
+  const tabKey = useCallback(
+    (tabId: string) => JSON.stringify([viewerId, tabKeys.current.get(tabId) ?? tabId]),
+    [viewerId],
+  );
 
   // Side chats, then sub-agent tabs: the order the strip shows them in.
   const tabs = useMemo(() => [...state.tabs, ...state.subagentTabs], [state]);

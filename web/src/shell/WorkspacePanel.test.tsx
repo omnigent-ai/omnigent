@@ -2873,24 +2873,27 @@ describe("WorkspacePanel mobile side chats", () => {
     },
   );
 
-  it("offers no rename before the account is known, and hides names from other accounts", () => {
-    const userId = vi.spyOn(identity, "getCurrentUserId").mockReturnValue(null);
+  it("offers no rename before the account is known", () => {
+    vi.spyOn(identity, "getCurrentUserId").mockReturnValue(null);
     openTabs();
     renderWorkspace({ rightRailTab: "sidechat" });
     fireEvent.doubleClick(screen.getByRole("tab", { name: "Side chat 2" }));
     expect(screen.queryByRole("textbox", { name: "Side chat name" })).toBeNull();
-    cleanup();
+  });
 
-    userId.mockReturnValue("user_a");
-    renderWorkspace({ rightRailTab: "sidechat" });
+  it("cancels an in-progress rename when the account changes", () => {
+    const userId = vi.spyOn(identity, "getCurrentUserId").mockReturnValue("user_a");
+    openTabs();
+    const { rerender } = renderWorkspace({ rightRailTab: "sidechat" });
     fireEvent.doubleClick(screen.getByRole("tab", { name: "Side chat 2" }));
-    const input = screen.getByRole("textbox", { name: "Side chat name" });
-    fireEvent.change(input, { target: { value: "Mine" } });
-    fireEvent.keyDown(input, { key: "Enter" });
-    cleanup();
+    fireEvent.change(screen.getByRole("textbox", { name: "Side chat name" }), {
+      target: { value: "Private draft" },
+    });
     userId.mockReturnValue("user_b");
-    renderWorkspace({ rightRailTab: "sidechat" });
+    rerender({});
+    expect(screen.queryByRole("textbox", { name: "Side chat name" })).toBeNull();
     expect(screen.getByRole("tab", { name: "Side chat 2" })).toBeInTheDocument();
+    expect(readSideChatNames("user_b", "conv_ws")).toEqual({});
   });
 
   it("shows the selected side chat in the drawer, not the hidden rail", () => {

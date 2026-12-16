@@ -2062,13 +2062,14 @@ feature overrides cannot enable unavailable ticket routes.
 - **`side-chat-rename`, desktop rail and mobile drawer:**
   `web/src/shell/WorkspacePanel.test.tsx` renames through rail double-click, the
   rail tab menu, the drawer's double-click handler and its Rename button, then
-  checks focus after Enter and Escape, the per-account saved name, and an edit
-  kept while a pending tab's chat is created. The drawer case dispatches a
-  synthetic `dblclick`; it does not prove real touch delivery, so check a
+  checks focus after Enter and Escape, the per-account saved name, edits kept
+  through child creation, and editor cancellation on account changes. The drawer
+  case dispatches a synthetic `dblclick`; it does not prove real touch delivery, so check a
   double-tap on a phone. `web/src/hooks/useSideChats.test.tsx` checks blank
-  names, accounts, an older client's store rewrite, pending-tab creation
-  (including onto an already-open tab, named or not), recovery when only one
-  storage write succeeds, reload and close; `web/src/lib/sideChatNames.test.ts`
+  names, same-mount identity changes, an older client's store rewrite,
+  pending-tab creation (including onto an already-open tab, named or not),
+  delayed creation across identity changes or navigation, recovery when only
+  one storage write succeeds, reload and close; `web/src/lib/sideChatNames.test.ts`
   checks the stored format. To see it in the
   app, start two side chats, rename one by double-click and the other from its
   tab menu, reload, and expect both names.

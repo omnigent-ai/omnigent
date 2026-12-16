@@ -1,3 +1,4 @@
+// Guards side-chat name storage, account isolation, and malformed persisted data.
 import { afterEach, describe, expect, it } from "vitest";
 import { readSideChatNames, saveSideChatNames, sideChatNamesKey } from "./sideChatNames";
 
