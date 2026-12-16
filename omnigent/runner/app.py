@@ -6427,7 +6427,7 @@ def create_runner_app(
             cached_spec = _unwrap_spec_entry(spec_entry)
             memory_suppressed = (
                 current.memory_suppressed
-                if current is not None and current.spec_entry is spec_entry
+                if current is not None
                 else bool(cached_spec is not None and cached_spec.memory_opted_out)
             )
         if (

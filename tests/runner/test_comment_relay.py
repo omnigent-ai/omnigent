@@ -1636,7 +1636,11 @@ async def test_native_relay_follows_launch_memory_preference(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_mcp: bool
 ) -> None:
     import omnigent.runner.app as runner_app
-    from omnigent.memory_availability import with_memory_preference, without_memory_tools
+    from omnigent.memory_availability import (
+        with_authored_memory_tools,
+        with_memory_preference,
+        without_memory_tools,
+    )
 
     register = runner_app.register_resource_routes
     callbacks: dict[str, Any] = {}
@@ -1698,9 +1702,19 @@ async def test_native_relay_follows_launch_memory_preference(
                 )
                 assert json.loads(result.json()["result"]["output"])["content"] == "saved"
                 assert server.memory_reads == 1
-                await ensure(session_id, explicit_bridge_dir=bridge_dir, memory_suppressed=True)
+                enabled_spec = with_authored_memory_tools(spec)
+                await ensure(
+                    session_id,
+                    explicit_bridge_dir=bridge_dir,
+                    effective_spec_entry=ResolvedSpec(spec=enabled_spec, workdir=tmp_path),
+                    memory_suppressed=True,
+                )
                 assert not (_relay_tool_names(relay_file) & MEMORY_TOOL_NAMES)
-                await ensure(session_id, explicit_bridge_dir=bridge_dir)
+                await ensure(
+                    session_id,
+                    explicit_bridge_dir=bridge_dir,
+                    effective_spec_entry=ResolvedSpec(spec=enabled_spec, workdir=tmp_path),
+                )
                 assert not (_relay_tool_names(relay_file) & MEMORY_TOOL_NAMES)
                 await ensure(session_id, explicit_bridge_dir=bridge_dir, memory_suppressed=False)
                 assert _relay_tool_names(relay_file) & MEMORY_TOOL_NAMES
