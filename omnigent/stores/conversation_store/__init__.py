@@ -130,6 +130,11 @@ FORK_CARRY_HISTORY_LABEL_KEY = "omnigent.fork.carry_history"
 # normal approval/sandbox stance.
 CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY = "omnigent.codex_native.bypass_sandbox"
 
+# Live session state used by both continuation validation and session routes.
+CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY = "omnigent.claude_native.permission_mode"
+LAST_TASK_ERROR_CODE_LABEL_KEY = "omnigent.last_task_error_code"
+LAST_TASK_ERROR_MESSAGE_LABEL_KEY = "omnigent.last_task_error_message"
+
 # Codex collaboration mode of a codex-native session (``"plan"`` / ``"default"``),
 # persisted by the in-session Plan toggle or seeded by the New Session screen.
 CODEX_NATIVE_COLLABORATION_MODE_LABEL_KEY = "omnigent.codex_native.collaboration_mode"
@@ -1899,6 +1904,16 @@ class ConversationStore(ABC):
         if conversation is None:
             return {}
         return {key: conversation.labels[key] for key in keys if key in conversation.labels}
+
+    def get_labels_with_prefix(
+        self, conversation_id: str, prefix: str, *, limit: int
+    ) -> tuple[dict[str, str], bool]:
+        """Read at most ``limit + 1`` physical label rows; report overflow separately.
+
+        The nonempty prefix must end in an ASCII character. Implementations must
+        bound the indexed key range in SQL, before materializing any labels.
+        """
+        raise NotImplementedError
 
     def replace_label_if(
         self,

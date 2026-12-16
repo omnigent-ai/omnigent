@@ -25,6 +25,7 @@ class ForwardingDestination:
     context: str
     source_intake: bool = False
     intake_authorization: IntakeAuthorization | None = None
+    conversation: Conversation | None = None
 
 
 def forwarding_destination(

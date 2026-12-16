@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 
 INTAKE_TARGET_LABEL = "omnigent.factory_intake_target"
 INTAKE_PROVIDERS = frozenset(("jira", "linear", "github", "pagerduty"))
+INTAKE_REPOSITORY_LABEL_LIMIT = 100
 
 
 @dataclass(frozen=True)
@@ -194,6 +195,7 @@ def require_private_task(
     allow_missing_session: bool = False,
 ) -> None:
     from omnigent.factory.beta.slack_manager import usable_private_manager_session
+    from omnigent.server.managed_hosts import MANAGED_REPO_LABEL_KEY
     from omnigent.server.routes.scheduled_task_permissions import has_scheduled_task_grants
 
     permissions = factory.slack_manager_permissions
@@ -202,7 +204,39 @@ def require_private_task(
     if task.session_id is None:
         return
     if source is None and factory.conversation_store is not None:
-        source = factory.conversation_store.get_conversation(task.session_id)
+        from omnigent.server.routes._host_worktree import WORKTREE_ROOT_LABEL_KEY
+        from omnigent.stores.conversation_store import (
+            CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
+            CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
+            LAST_TASK_ERROR_CODE_LABEL_KEY,
+            LAST_TASK_ERROR_MESSAGE_LABEL_KEY,
+            SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+            SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
+        )
+
+        source = factory.conversation_store.get_conversation(
+            task.session_id,
+            label_keys=(
+                INTAKE_TARGET_LABEL,
+                SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+                CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
+                CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
+                WORKTREE_ROOT_LABEL_KEY,
+                SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
+                LAST_TASK_ERROR_CODE_LABEL_KEY,
+                LAST_TASK_ERROR_MESSAGE_LABEL_KEY,
+                MANAGED_REPO_LABEL_KEY,
+            ),
+        )
+        if source is not None and task.execution_target == "managed_sandbox":
+            repositories, overflow = factory.conversation_store.get_labels_with_prefix(
+                task.session_id,
+                MANAGED_REPO_LABEL_KEY + ".",
+                limit=INTAKE_REPOSITORY_LABEL_LIMIT,
+            )
+            if overflow:
+                raise OmnigentError("Too many intake repository labels", code=ErrorCode.FORBIDDEN)
+            source.labels.update(repositories)
     if source is None and allow_missing_session:
         return
     if (
@@ -252,5 +286,9 @@ def forwarding_destination(
         "Do not access or change the submitter's private session or source accounts."
     )
     return ForwardingDestination(
-        router.id, context, source_intake=True, intake_authorization=authorization
+        router.id,
+        context,
+        source_intake=True,
+        intake_authorization=authorization,
+        conversation=router,
     )

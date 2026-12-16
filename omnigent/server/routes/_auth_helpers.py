@@ -336,6 +336,7 @@ def require_access_and_level_sync(
     *,
     label_keys: tuple[str, ...] | None = None,
     project_level_resolver: Callable[[Conversation, int | None], int | None] | None = None,
+    conversation: Conversation | None = None,
 ) -> SessionAccess:
     """Synchronous core of :func:`require_access_and_level`.
 
@@ -363,12 +364,16 @@ def require_access_and_level_sync(
     :param conversation_store: Conversation store for sub-agent lookups.
     :param project_level_resolver: Optional server-owned resolver reusing a project
         grant checked in this same call; it must bind the caller and conversation.
+    :param conversation: Server-owned snapshot of this exact destination read in
+        the same synchronous hop. Permissions are still resolved live.
     :returns: A :class:`SessionAccess` with the level and (for non-admin
         callers) the fetched conversation.
     :raises OmnigentError: 401 unauthenticated, 403 insufficient level,
         404 no access at all / conversation not found.
     """
     _require_persisted_session_id(conversation_id)
+    if conversation is not None and conversation.id != conversation_id:
+        raise ValueError("The supplied conversation must match the destination")
     if permission_store is None:
         return SessionAccess(level=None, conversation=None)
     if user_id is None:
@@ -395,7 +400,7 @@ def require_access_and_level_sync(
         if effective_admin(access.is_admin):
             return SessionAccess(level=level, conversation=None)
 
-        conv = (
+        conv = conversation or (
             conversation_store.get_conversation(conversation_id)
             if label_keys is None
             else conversation_store.get_conversation(conversation_id, label_keys=label_keys)

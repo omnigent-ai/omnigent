@@ -311,14 +311,20 @@ async def _old_watcher(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "misbound,context_full,as_manager",
-    [(False, False, True), (True, False, True), (False, True, False), (False, True, True)],
+    "damage,context_full,as_manager",
+    [
+        (None, False, True),
+        ("origin", False, True),
+        ("owner", False, True),
+        (None, True, False),
+        (None, True, True),
+    ],
 )
 async def test_manager_repairs_only_the_links_bound_private_sandbox_watcher(
     make: Any,  # noqa: F811
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
-    misbound: bool,
+    damage: str | None,
     context_full: bool,
     as_manager: bool,
 ) -> None:
@@ -331,11 +337,17 @@ async def test_manager_repairs_only_the_links_bound_private_sandbox_watcher(
     app, client, project, binding, watcher = await _old_watcher(make, fake, monkeypatch)
     factory = app.state.factory
     SqlProjectShareProvider(db_uri).grant(factory.project(project), BOB, LEVEL_MANAGE, actor=ALICE)
-    if misbound:
+    if damage == "origin":
         from tests.server.helpers import create_test_session
 
         unrelated = await create_test_session(client)
         watcher = app.state.scheduled_task_store.update(watcher.id, session_id=unrelated["id"])
+    elif damage == "owner":
+        from omnigent.server.auth import LEVEL_OWNER
+
+        permissions = app.state.permission_store
+        assert permissions.revoke(ALICE, watcher.session_id)
+        permissions.grant(BOB, watcher.session_id, LEVEL_OWNER)
     facts = _seed_record(app, watcher.session_id)
     if context_full:
         factory.conversation_store.set_labels(
@@ -362,8 +374,8 @@ async def test_manager_repairs_only_the_links_bound_private_sandbox_watcher(
         f"{_links(project)}/{binding['id']}/repair", headers=BOB_HEADERS if as_manager else {}
     )
     assert response.status_code == 200, response.text
-    assert stopped == ([] if misbound or context_full else [(watcher.session_id, ALICE)])
-    if misbound:
+    assert stopped == ([] if damage or context_full else [(watcher.session_id, ALICE)])
+    if damage:
         assert (
             factory.conversation_store.get_conversation(watcher.session_id).live_status
             == "running"

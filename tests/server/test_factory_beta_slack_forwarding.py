@@ -1896,15 +1896,28 @@ async def test_private_source_forward_preserves_manager_author_and_cap(
         "X-Forwarded-Email": BOB,
     }
     project_reads: list[int] = []
+    lead_reads: list[int] = []
     if condition == "allowed":
         from omnigent.server.routes.sessions import routes_events
 
         authorize = routes_events.require_orchestration_source
+        get_conversation = env.conversations.get_conversation
+        lead_read_count = 0
+
+        def observed_conversation(conversation_id: str, **kwargs: Any) -> Any:
+            nonlocal lead_read_count
+            if conversation_id == env.router:
+                lead_read_count += 1
+            return get_conversation(conversation_id, **kwargs)
+
+        monkeypatch.setattr(env.conversations, "get_conversation", observed_conversation)
 
         def observed_authorize(*args: Any, **kwargs: Any) -> Any:
+            before = lead_read_count
             with recorded_statements(env.db_uri, own_work_only=True) as sql:
                 result = authorize(*args, **kwargs)
             if kwargs.get("target_id") is not None:
+                lead_reads.append(lead_read_count - before)
                 project_reads.append(
                     sum(
                         len(re.findall(r'\b(?:FROM|JOIN)\s+"?projects\b', query, re.IGNORECASE))
@@ -1933,6 +1946,7 @@ async def test_private_source_forward_preserves_manager_author_and_cap(
         if condition == "allowed":
             # Destination access reuses this hop's project and grant, including joined reads.
             assert project_reads and set(project_reads) == {1}
+            assert lead_reads and set(lead_reads) == {1}
         [saved] = env.conversations.list_pending_inputs(env.router)
         assert saved.data.startup_options.factory_level_cap == LEVEL_EDIT
         assert saved.data.startup_options.factory_source_session_id is None
@@ -1943,7 +1957,20 @@ async def test_private_source_forward_preserves_manager_author_and_cap(
         await runner.aclose()
 
 
-@pytest.mark.parametrize("damage", ["reader", "public", "filed", "origin", "target", "agent"])
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "reader",
+        "public",
+        "filed",
+        "origin",
+        "target",
+        "agent",
+        "permission",
+        "context",
+        "worktree",
+    ],
+)
 async def test_private_source_continuation_refuses_lost_privacy(
     source_intake: Any, damage: str
 ) -> None:
@@ -1964,8 +1991,21 @@ async def test_private_source_continuation_refuses_lost_privacy(
         env.conversations.delete_label(
             source_id, ORIGIN_LABEL if damage == "origin" else INTAKE_TARGET_LABEL
         )
-    else:
+    elif damage == "agent":
         env.tasks.update(task.id, agent_id=env.agent_id)
+    elif damage == "permission":
+        env.tasks.update(task.id, permission_mode="default")
+        env.conversations.set_labels(source_id, {"omnigent.codex_native.bypass_sandbox": "1"})
+    elif damage == "context":
+        env.conversations.set_labels(
+            source_id,
+            {
+                "omnigent.last_task_error_code": "context_length_exceeded",
+                "omnigent.last_task_error_message": "Context limit reached",
+            },
+        )
+    elif damage == "worktree":
+        env.tasks.update(task.id, base_branch="main")
     current = env.tasks.get(task.id)
     source = env.conversations.get_conversation(source_id)
     assert _unlinked_manager_input(env.app, source)
@@ -1973,6 +2013,47 @@ async def test_private_source_continuation_refuses_lost_privacy(
         forwarding_destination(env.factory, current, source, input_available=True)
     await _fire(env, task.id)
     assert env.launched == [(task.id, source_id)]
+
+
+async def test_private_source_preflight_bounds_repository_labels(source_intake: Any) -> None:
+    from omnigent.factory.source_intake import INTAKE_REPOSITORY_LABEL_LIMIT, require_private_task
+    from omnigent.server.managed_hosts import MANAGED_REPO_LABEL_KEY
+    from omnigent.server.scheduled.fire import continued_sandbox_host_id
+
+    env = source_intake
+    await _fire(env, env.intake_id)
+    task = env.tasks.update(
+        env.intake_id, execution_target="managed_sandbox", host_id=None, workspace=None
+    )
+    env.conversations.set_host_id(
+        task.session_id, continued_sandbox_host_id(task.id, task.workspace_id)
+    )
+    prefix = MANAGED_REPO_LABEL_KEY + "."
+    # Nonnumeric keys still consume physical work; unrelated labels must not be loaded.
+    env.conversations.set_labels(
+        task.session_id,
+        {
+            **{f"unrelated.{i}": "ignored" for i in range(150)},
+            **{f"{prefix}unused{i}": "ignored" for i in range(INTAKE_REPOSITORY_LABEL_LIMIT)},
+        },
+    )
+    with recorded_statements(env.db_uri, own_work_only=True) as sql:
+        require_private_task(env.factory, task)
+    label_reads = [query.replace('"', "") for query in sql if "FROM conversation_labels" in query]
+    assert label_reads and all(" IN (" in query or "LIMIT" in query for query in label_reads)
+    assert any(
+        "LIMIT" in query and "key >=" in query and "key <" in query for query in label_reads
+    )
+    env.conversations.set_labels(task.session_id, {prefix + "overflow": "ignored"})
+    with pytest.raises(OmnigentError, match="Too many intake repository labels"):
+        require_private_task(env.factory, task)
+    env.conversations.delete_label(task.session_id, prefix + "overflow")
+    env.conversations.delete_label(task.session_id, prefix + "unused0")
+    env.conversations.set_labels(
+        task.session_id, {prefix + "0": "https://example.com/repository.git"}
+    )
+    with pytest.raises(OmnigentError, match="must remain private"):
+        require_private_task(env.factory, task)
 
 
 @pytest.mark.parametrize("enabled", [True, False])
