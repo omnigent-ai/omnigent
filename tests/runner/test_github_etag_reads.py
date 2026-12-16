@@ -509,6 +509,10 @@ def _thread_read(page: dict[str, Any]) -> str:
 
 def test_an_unchanged_first_page_of_review_threads_is_reused_for_60_s(github: FakeGitHub) -> None:
     assert _thread_read(_threads()) == "PRRT_1"
+    # With no account chosen, the read runs as the account its probes asked as, so the page
+    # kept under that account's key holds that account's rights.
+    reads = [env for argv, env in github.calls if "graphql" in argv]
+    assert [env["GH_TOKEN"] if env else None for env in reads] == ["active-token"]
     github.calls.clear()
     assert _thread_read(_threads()) == "PRRT_1"
     assert github.thread_reads == 1
