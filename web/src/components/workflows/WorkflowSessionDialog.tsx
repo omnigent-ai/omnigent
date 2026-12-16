@@ -43,7 +43,12 @@ import { ProjectPicker, ProjectRowIcon } from "@/shell/ProjectPicker";
 /** What the session is for: running a workflow, planning one, or editing its plan. */
 export type WorkflowSessionRequest =
   | { kind: "run"; workflow: SavedWorkflow }
-  | { kind: "plan"; workflow: WorkflowDetail }
+  | {
+      kind: "plan";
+      workflow: WorkflowDetail;
+      /** The user's first edit for the planning chat, e.g. a comment on one step. */
+      firstRequest?: string;
+    }
   | { kind: "create"; name: string; description: string };
 
 export interface WorkflowSessionDialogProps {
@@ -144,7 +149,7 @@ export function WorkflowSessionForm({
     request.kind === "run"
       ? ""
       : request.kind === "plan"
-        ? editWorkflowPlanPrompt(request.workflow)
+        ? editWorkflowPlanPrompt(request.workflow, request.firstRequest)
         : createWorkflowPrompt(request.name, request.description),
   );
   // A saved workflow runs without a plan review unless asked.

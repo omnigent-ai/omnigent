@@ -217,6 +217,22 @@ describe("WorkflowSessionDialog", () => {
     expect(localStorage.getItem(CHOICES)).toEqual(savedChoices);
   });
 
+  it("starts planning from a step comment the user sent before the chat existed", async () => {
+    setHosts([{ host_id: "host_1" }]);
+    localStorage.setItem("omnigent:recent-workspaces", JSON.stringify({ host_1: ["/srv/app"] }));
+    startedSession();
+    const attached = vi.fn().mockResolvedValue(undefined);
+    const firstRequest = 'Comment on step 2, "Fix the test" (ID fix):\n\nRerun it first.';
+    renderDialog({}, { kind: "plan", workflow: WORKFLOW, firstRequest }, attached);
+    fireEvent.click(submit());
+    await waitFor(() =>
+      expect(attached).toHaveBeenCalledExactlyOnceWith(
+        { id: "conv_run" },
+        editWorkflowPlanPrompt(WORKFLOW, firstRequest),
+      ),
+    );
+  });
+
   it("leaves a sandbox's durable planning prompt to the server", async () => {
     setHosts([]);
     localStorage.setItem("omnigent:last-host-choice", "sandbox");

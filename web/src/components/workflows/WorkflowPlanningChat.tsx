@@ -20,11 +20,14 @@ import { useChatStore } from "@/store/chatStore";
 /** A real session attached to a workflow, with its own scoped composer and stream. */
 export function WorkflowPlanningChat({
   workflow,
+  firstRequest,
   onClose,
   expanded = false,
   onExpandedChange,
 }: {
   workflow: WorkflowDetail;
+  /** A request, such as a step comment, for the first message when the chat starts. */
+  firstRequest?: string;
   onClose: () => void;
   /** Whether the page shows the panel enlarged in place; the toggle needs `onExpandedChange`. */
   expanded?: boolean;
@@ -75,7 +78,9 @@ export function WorkflowPlanningChat({
           )}
         >
           <WorkflowSessionForm
-            request={{ kind: "plan", workflow }}
+            // A new request rewrites the first message.
+            key={firstRequest ?? ""}
+            request={{ kind: "plan", workflow, firstRequest }}
             onClose={onClose}
             onStarted={async (created, initialPrompt) => {
               await attach.mutateAsync(created.id);

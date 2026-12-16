@@ -196,6 +196,36 @@ describe("WorkflowStepsGraph", () => {
     await userEvent.hover(fix);
     expectMarkdownGoal(await screen.findByTestId("workflow-step-card"));
   });
+
+  it("opens a step on click or Enter only when given a way to open it", async () => {
+    const { rerender } = render(<WorkflowStepsGraph steps={STEPS} title="Triage flaky tests" />);
+    expect(screen.queryByRole("button", { name: /^Open step/ })).toBeNull();
+
+    const onStepClick = vi.fn();
+    rerender(
+      <WorkflowStepsGraph steps={STEPS} title="Triage flaky tests" onStepClick={onStepClick} />,
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Open step 2: Fix the test" }));
+    expect(onStepClick).toHaveBeenLastCalledWith("fix");
+    screen.getByRole("button", { name: "Open step 1: Explore the failures" }).focus();
+    await userEvent.keyboard("{Enter}");
+    expect(onStepClick).toHaveBeenLastCalledWith("explore");
+    expect(onStepClick).toHaveBeenCalledTimes(2);
+  });
+
+  it("leaves full screen to open a step clicked there", async () => {
+    const onStepClick = vi.fn();
+    render(
+      <WorkflowStepsGraph steps={STEPS} title="Triage flaky tests" onStepClick={onStepClick} />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "View fullscreen" }));
+    const overlay = screen.getByRole("dialog", { name: "Triage flaky tests" });
+    await userEvent.click(
+      within(overlay).getByRole("button", { name: "Open step 2: Fix the test" }),
+    );
+    expect(onStepClick).toHaveBeenCalledExactlyOnceWith("fix");
+    expect(screen.queryByTestId("workflow-graph-overlay")).toBeNull();
+  });
 });
 
 describe("WorkflowGraphOverlay", () => {

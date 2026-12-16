@@ -36,6 +36,10 @@ import {
   WorkflowSessionDialog,
 } from "@/components/workflows/WorkflowSessionDialog";
 import { WorkflowRunRow } from "@/components/workflows/WorkflowRunRow";
+import {
+  WorkflowStepDialog,
+  type WorkflowStepEdit,
+} from "@/components/workflows/WorkflowStepDialog";
 import { WorkflowStepsGraph } from "@/components/workflows/WorkflowStepsGraph";
 import { useNow } from "@/hooks/useNow";
 import {
@@ -59,11 +63,16 @@ import { UNSHAREABLE_WORKFLOW_MESSAGE, workflowSharingAvailable } from "@/lib/pe
 import { Link, useNavigate, useParams } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import { currentPlan, planDescription, planSteps } from "@/lib/sessionJournal";
+import { stepCommentMessage } from "@/lib/workflow";
 import { ApiError } from "@/lib/sessionsApi";
 import { useChatStore } from "@/store/chatStore";
 
 // The planning chat's outline flash lasts as long as `.animate-user-msg-flash`.
 const PLANNING_CHAT_FLASH_MS = 800;
+
+/** Why a step can't be edited while the planning chat's proposal waits for Save plan. */
+const UNSAVED_PROPOSAL_REASON =
+  "Save the proposed plan before editing a step, or comment on it for the planning chat.";
 
 /** Why someone a workflow is shared with can't take each action only its owner takes. */
 const OWNER_ONLY_REASONS = {
@@ -98,6 +107,10 @@ function WorkflowDetail({ workflowId }: { workflowId: string }) {
   const [plannerFlash, setPlannerFlash] = useState(0);
   // The proposal whose description the user chose over the current one; each is reviewed anew.
   const [acceptedProposalId, setAcceptedProposalId] = useState<string | null>(null);
+  // The step whose editor is open, from the plan's graph.
+  const [openStepId, setOpenStepId] = useState<string | null>(null);
+  // A step comment waiting for the planning chat to start, which makes it its first message.
+  const [plannerComment, setPlannerComment] = useState<string | null>(null);
   // Someone it is shared with only reads it, and its planning chat is its owner's.
   const isViewer = workflow?.viewer_role === "viewer";
   const showPlanner = !isViewer && (plannerOpen ?? workflow?.is_draft ?? false);
@@ -123,6 +136,8 @@ function WorkflowDetail({ workflowId }: { workflowId: string }) {
     source,
   );
   const savePlan = useSaveWorkflowPlan(workflowId);
+  // A step's own save, so its errors stay in its editor rather than under Save plan.
+  const saveStep = useSaveWorkflowPlan(workflowId);
   useEffect(() => {
     if (plannerFlash === 0) return;
     const timer = setTimeout(() => setPlannerFlash(0), PLANNING_CHAT_FLASH_MS);
@@ -190,13 +205,26 @@ function WorkflowDetail({ workflowId }: { workflowId: string }) {
       ? proposedDescription
       : null;
   const proposedChosen = newDescription !== null && acceptedProposalId === proposal?.id;
+  // A proposal at or before the description's source was saved or set aside, e.g. by a step
+  // edited here since, so it no longer offers its steps.
+  const proposalSetAside =
+    proposal !== null &&
+    !!source &&
+    sourceAt !== null &&
+    sourceAt !== undefined &&
+    proposal.position <= sourceAt;
   const stepSignature = (steps: typeof workflow.steps) =>
     JSON.stringify(
       steps.map(({ id, name, goal, depends_on }) => [id, name, goal ?? null, depends_on]),
     );
   const hasChanges =
     !!proposedSteps?.length &&
+    !proposalSetAside &&
     (stepSignature(proposedSteps) !== stepSignature(workflow.steps) || newDescription !== null);
+  // The graph shows a pending proposal in place of the saved steps.
+  const shownSteps = hasChanges && proposedSteps ? proposedSteps : workflow.steps;
+  const openStepIndex = shownSteps.findIndex((step) => step.id === openStepId);
+  const openStep = openStepIndex === -1 ? undefined : shownSteps[openStepIndex];
   const isDraft = workflow.is_draft ?? workflow.steps.length === 0;
   const canRun = !isDraft && !hasChanges;
   const canShare = !isViewer && workflowSharingAvailable(info);
@@ -218,6 +246,7 @@ function WorkflowDetail({ workflowId }: { workflowId: string }) {
   const closePlanner = () => {
     setPlannerOpen(false);
     setPlannerExpanded(false);
+    setPlannerComment(null);
   };
   // Opens the planning chat ready to type, or flashes it when it's already open.
   const openPlanner = () => {
@@ -226,6 +255,46 @@ function WorkflowDetail({ workflowId }: { workflowId: string }) {
     // A session still loading keeps the request until its composer mounts.
     const sessionId = workflow.planning_session_id;
     if (sessionId && !planningSessionGone) useChatStore.getState().requestSideChatFocus(sessionId);
+  };
+  // Saves one step's name and description, keeping its ID and dependencies. The planning
+  // chat's current proposal is set aside with it, so the proposal doesn't undo the edit.
+  const saveOneStep = (stepId: string, edit: WorkflowStepEdit) => {
+    const steps = workflow.steps.map((step) =>
+      step.id === stepId ? { ...step, name: edit.name, goal: edit.goal } : step,
+    );
+    const setAside =
+      proposal && !proposalSetAside
+        ? {
+            description: workflow.description,
+            expected_description: workflow.description,
+            description_source: proposal.id,
+          }
+        : {};
+    return saveStep.mutateAsync(
+      { steps, ...setAside },
+      { onSuccess: () => showToast("Step saved") },
+    );
+  };
+  // Sends the comment to the planning chat, or makes it the first message of one not started.
+  const commentOnStep = (step: { id: string; name: string }, number: number, comment: string) => {
+    const message = stepCommentMessage({
+      step,
+      number,
+      comment,
+      revises: hasChanges ? "proposal" : "saved",
+    });
+    const sessionId = workflow.planning_session_id;
+    if (sessionId && !planningSessionGone) {
+      // The chat sends its draft once its agent is known.
+      useChatStore.setState((state) => ({
+        sideChatDrafts: { ...state.sideChatDrafts, [sessionId]: message },
+      }));
+      setPlannerComment(null);
+    } else {
+      setPlannerComment(message);
+    }
+    if (showPlanner) setPlannerFlash((count) => count + 1);
+    setPlannerOpen(true);
   };
 
   return (
@@ -411,8 +480,12 @@ function WorkflowDetail({ workflowId }: { workflowId: string }) {
               </Button>
             </div>
           )}
-          {(proposedSteps ?? workflow.steps).length > 0 ? (
-            <WorkflowStepsGraph steps={proposedSteps ?? workflow.steps} title={workflow.name} />
+          {shownSteps.length > 0 ? (
+            <WorkflowStepsGraph
+              steps={shownSteps}
+              title={workflow.name}
+              onStepClick={isViewer ? undefined : setOpenStepId}
+            />
           ) : (
             <div className="flex flex-col items-center gap-2 rounded-xl border border-dashed border-border bg-card px-6 py-16 text-center">
               <WorkflowIcon className="size-8 text-muted-foreground/50" />
@@ -489,6 +562,18 @@ function WorkflowDetail({ workflowId }: { workflowId: string }) {
           </>
         )}
 
+        {openStep && !isViewer && (
+          <WorkflowStepDialog
+            key={openStep.id}
+            step={openStep}
+            number={openStepIndex + 1}
+            total={shownSteps.length}
+            editDisabledReason={hasChanges ? UNSAVED_PROPOSAL_REASON : undefined}
+            onClose={() => setOpenStepId(null)}
+            onSave={(edit) => saveOneStep(openStep.id, edit)}
+            onComment={(comment) => commentOnStep(openStep, openStepIndex + 1, comment)}
+          />
+        )}
         {deleteOpen && (
           <DeleteWorkflowDialog
             workflow={workflow}
@@ -531,7 +616,11 @@ function WorkflowDetail({ workflowId }: { workflowId: string }) {
               <DialogTitle className="sr-only">
                 {workflow.steps.length > 0 ? "Edit plan" : "Create plan"}
               </DialogTitle>
-              <WorkflowPlanningChat workflow={workflow} onClose={closePlanner} />
+              <WorkflowPlanningChat
+                workflow={workflow}
+                firstRequest={plannerComment ?? undefined}
+                onClose={closePlanner}
+              />
             </DialogContent>
           </Dialog>
         ) : (
@@ -547,6 +636,7 @@ function WorkflowDetail({ workflowId }: { workflowId: string }) {
               <div className="relative h-full">
                 <WorkflowPlanningChat
                   workflow={workflow}
+                  firstRequest={plannerComment ?? undefined}
                   expanded={plannerFillsPage}
                   onExpandedChange={setPlannerExpanded}
                   onClose={closePlanner}
