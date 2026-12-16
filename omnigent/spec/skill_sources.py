@@ -420,11 +420,40 @@ def resolve_session_skills(
     return merged
 
 
+# Largest settings or manifest file read: ``~/.claude.json`` carries project history,
+# so the cap is generous, but a FIFO or runaway file is never read.
+CONFIG_FILE_MAX_BYTES = 64 * 1024 * 1024
+
+
+def read_config_text(path: Path, max_bytes: int = CONFIG_FILE_MAX_BYTES) -> str:
+    """A config file's UTF-8 text, opened without blocking and read under ``max_bytes``.
+
+    :raises FileNotFoundError: When the file is absent.
+    :raises OSError: When it is not a regular file, is over the cap, or cannot be read.
+    :raises UnicodeDecodeError: When it is not UTF-8.
+    """
+    # O_NONBLOCK so a FIFO opens at once instead of waiting for a writer.
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(f"not a regular file: {path}")
+        if info.st_size > max_bytes:
+            raise OSError(f"larger than {max_bytes} bytes: {path}")
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            raw = handle.read(max_bytes + 1)
+    finally:
+        os.close(fd)
+    if len(raw) > max_bytes:
+        raise OSError(f"larger than {max_bytes} bytes: {path}")
+    return raw.decode("utf-8")
+
+
 def _read_json(path: Path) -> dict[str, object] | None:
     """Best-effort JSON read; ``None`` unless it is a string-keyed object."""
     try:
-        data = json.loads(path.read_text())
-    except (OSError, ValueError):
+        data = json.loads(read_config_text(path))
+    except (OSError, ValueError, RecursionError):
         return None
     if not isinstance(data, dict) or not all(isinstance(key, str) for key in data):
         return None
@@ -558,9 +587,17 @@ def _trusted_plugin_roots(plugins_root: Path) -> tuple[Path, ...]:
 
 
 def _plugin_install_paths(
-    ctx: SkillSourceContext, enabled: set[str] | None = None
+    ctx: SkillSourceContext,
+    enabled: set[str] | None = None,
+    skipped: set[str] | None = None,
 ) -> dict[str, Path]:
-    """Map installed plugin keys to trusted paths, optionally filtering by enablement."""
+    """Map installed plugin keys to trusted paths, optionally filtering by enablement.
+
+    ``skipped``, when given, collects the enabled keys that had registry entries
+    but no usable install path — unresolvable, outside the trusted roots,
+    unreadable, or not a directory — so a strict caller can refuse rather than
+    silently omit them.
+    """
     data = _read_json(_claude_user_dir(ctx) / "plugins" / "installed_plugins.json")
     if data is None:
         return {}
@@ -577,6 +614,7 @@ def _plugin_install_paths(
         # A plugin may have multiple scope entries (user/project); take the
         # first one carrying a usable installPath rather than assuming it's
         # entries[0], whose scope may not have an installed path.
+        usable = False
         for entry in entries:
             path = entry.get("installPath") if isinstance(entry, dict) else None
             if not (isinstance(path, str) and path):
@@ -621,7 +659,10 @@ def _plugin_install_paths(
                 )
                 continue
             out[key] = resolved
+            usable = True
             break
+        if not usable and skipped is not None:
+            skipped.add(key)
     return out
 
 

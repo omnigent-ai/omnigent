@@ -219,9 +219,14 @@ def is_disabled(key: ServerKey) -> bool:
     return key in read_disabled_servers()
 
 
-def _active_entries(
-    harness: HarnessKey, active_harnesses: Collection[str] | None
+def active_disabled_entries(
+    harness: str, active_harnesses: Collection[str] | None
 ) -> list[ServerKey]:
+    """The saved disables for one harness key, when the launch activation includes it.
+
+    A harness with no saved-disable support (only Claude and Codex have entries) never
+    activates, so any other key reads as empty.
+    """
     if not active_harnesses or harness not in active_harnesses:
         return []
     return [key for key in _read(global_config_path().parent / FILENAME) if key.harness == harness]
@@ -243,7 +248,7 @@ def _claude_inherited_settings_paths(
     sources = {"user", "project", "local"} if setting_sources is None else set(setting_sources)
     paths = [ambient.claude_user_settings_path(cwd, env)] if "user" in sources else []
     if sources & {"project", "local"}:
-        for directory in _claude_project_directories(cwd):
+        for directory in claude_project_directories(cwd):
             if "project" in sources:
                 paths.append(directory / ".claude" / "settings.json")
             if "local" in sources:
@@ -261,7 +266,7 @@ def _claude_inherited_settings_paths(
     return list(dict.fromkeys(paths))
 
 
-def _claude_project_directories(cwd: Path) -> list[Path]:
+def claude_project_directories(cwd: Path) -> list[Path]:
     """The launch directory, its Git root and, for a linked worktree, the main checkout.
 
     Claude versions differ in which of these they read project and local settings
@@ -271,6 +276,29 @@ def _claude_project_directories(cwd: Path) -> list[Path]:
         (directory for directory in (cwd, *cwd.parents) if (directory / ".git").exists()), cwd
     )
     return list(dict.fromkeys(path for path in (cwd, git_root, _canonical_git_root(cwd)) if path))
+
+
+def mcp_config_flag_values(claude_args: Sequence[str]) -> list[str]:
+    """Every ``--mcp-config`` value, variadic: one flag may name several values.
+
+    ``--mcp-config first.json second.json`` names both files. Values collect after
+    the flag — or after ``--mcp-config=first`` — until the next option or ``--``.
+    """
+    configs: list[str] = []
+    collecting = False
+    for arg in claude_args:
+        if arg == "--":
+            break
+        if arg == "--mcp-config":
+            collecting = True
+        elif arg.startswith("--mcp-config="):
+            configs.append(arg.partition("=")[2])
+            collecting = True
+        elif arg.startswith("-"):
+            collecting = False
+        elif collecting:
+            configs.append(arg)
+    return configs
 
 
 def _claude_allowlisted_servers(
@@ -309,27 +337,13 @@ def _claude_allowlisted_servers(
         user = read(claude_global_config_path(cwd, env))
         projects = user.get("projects")
         tables.append(servers_in(user))
-        for directory in _claude_project_directories(cwd):
+        for directory in claude_project_directories(cwd):
             # Claude keys projects by its physical working directory.
             for key in dict.fromkeys((str(directory), os.path.realpath(directory))):
                 project = projects.get(key) if isinstance(projects, dict) else None
                 tables.append(servers_in(project))
             tables.append(servers_in(read(directory / ".mcp.json")))
-    configs: list[str] = []
-    collecting = False
-    for arg in claude_args:
-        if arg == "--":
-            break
-        if arg == "--mcp-config":
-            collecting = True
-        elif arg.startswith("--mcp-config="):
-            configs.append(arg.partition("=")[2])
-            collecting = True
-        elif arg.startswith("-"):
-            collecting = False
-        elif collecting:
-            configs.append(arg)
-    for config in configs:
+    for config in mcp_config_flag_values(claude_args):
         try:
             payload = json.loads(config)
         except (ValueError, RecursionError):
@@ -514,7 +528,7 @@ def apply_claude_settings(
     :raises McpStrictModeError: In strict mode, when the caller's settings or an
         inherited settings file cannot be read as a JSON object.
     """
-    entries = _active_entries("claude", active_harnesses)
+    entries = active_disabled_entries("claude", active_harnesses)
     inheritance = resolve_mcp_inheritance(executor)
     if not entries and inheritance.inherit:
         return settings
@@ -562,7 +576,7 @@ def claude_loaded_anyway(
     loaded_names: Iterable[str], *, active_harnesses: Collection[str] | None
 ) -> tuple[str, ...]:
     """Identify disabled names in an SDK init event, then any outside a strict allowlist."""
-    entries = _active_entries("claude", active_harnesses)
+    entries = active_disabled_entries("claude", active_harnesses)
     loaded = list(dict.fromkeys(loaded_names))
     found = [_claude_name(key) for key in entries if _claude_name(key) in loaded]
     inheritance = resolve_mcp_inheritance("claude-sdk")
@@ -680,29 +694,21 @@ def _codex_layer_trusted(projects: Any, *candidates: Path | None) -> bool:
     return False
 
 
-def _codex_server_names(
-    codex_home: Path,
-    cwd: Path,
-    config_overrides: Sequence[str],
-    unreadable: list[Path],
-    managed_enabled: list[str] | None = None,
-) -> set[str]:
-    """Read system and already-materialized profile MCPs, then trusted project, CLI and
-    managed layers. Paths of layers that exist but cannot be read go to *unreadable*,
-    and servers the managed layer sets ``enabled = true`` go to *managed_enabled*."""
-    config_path = codex_home / "config.toml"
-    config: dict[str, Any] = {}
-    if os.name == "posix":
-        _merge_tables(config, _read_codex_config(CODEX_SYSTEM_CONFIG_PATH, unreadable))
-    _merge_tables(config, _read_codex_config(config_path, unreadable))
-    cli = _codex_cli_overrides(config_overrides, config_path, unreadable)
-    discovery: dict[str, Any] = {}
-    _merge_tables(discovery, config)
-    _merge_tables(discovery, cli)
+def _codex_trusted_project_layers(
+    codex_home: Path, cwd: Path, discovery: Mapping[str, Any], unreadable: list[Path]
+) -> list[dict[str, Any]]:
+    """Read each trusted project layer applicable to ``cwd``, outermost first.
+
+    Trust and the project root are discovered exactly as ``codex_server_names`` does,
+    from the same merged *discovery* configuration. Paths of layers that exist but
+    cannot be read go to *unreadable*.
+    """
     markers = discovery.get("project_root_markers", [".git"])
     if not isinstance(markers, list) or any(not isinstance(marker, str) for marker in markers):
         _log_read_failure(
-            config_path, "InvalidProjectRootMarkers", event="mcp_disabled_codex_config_read_failed"
+            codex_home / "config.toml",
+            "InvalidProjectRootMarkers",
+            event="mcp_disabled_codex_config_read_failed",
         )
         markers = []
     directories = (cwd, *cwd.parents)
@@ -722,12 +728,71 @@ def _codex_server_names(
     git_root = _canonical_git_root(cwd)
     projects = discovery.get("projects", {})
     layers = list(directories[: directories.index(root) + 1])
+    out: list[dict[str, Any]] = []
     for directory in reversed(layers):
         # Trust is checked per layer: a trusted cwd does not trust its parents.
         trusted = _codex_layer_trusted(projects, directory, root, git_root)
         project_home = directory / ".codex"
         if trusted and project_home.resolve() != codex_home.resolve():
-            _merge_tables(config, _read_codex_config(project_home / "config.toml", unreadable))
+            out.append(_read_codex_config(project_home / "config.toml", unreadable))
+    return out
+
+
+def _codex_server_names_in(config: Mapping[str, Any]) -> set[str]:
+    """The server names one parsed Codex config's ``[mcp_servers]`` table defines."""
+    servers = config.get("mcp_servers", {})
+    return (
+        {name for name, server in servers.items() if isinstance(server, dict)}
+        if isinstance(servers, dict)
+        else set()
+    )
+
+
+def codex_foreign_layer_servers(codex_home: Path, cwd: Path, unreadable: list[Path]) -> set[str]:
+    """MCP server names any applicable Codex layer besides the private home defines.
+
+    System, managed and trusted project layers can override or disable an entry the
+    private home also names, so their presence — not only a new name — leaves the
+    session's effective servers unresolvable from the private table.
+    """
+    names: set[str] = set()
+    discovery: dict[str, Any] = {}
+    if os.name == "posix":
+        for path in (CODEX_SYSTEM_CONFIG_PATH, CODEX_MANAGED_CONFIG_PATH):
+            config = _read_codex_config(path, unreadable)
+            names |= _codex_server_names_in(config)
+            # Project trust is discovered from the same merged configuration the
+            # launch reads: a system layer can establish trust for a project
+            # without naming any server of its own.
+            if path == CODEX_SYSTEM_CONFIG_PATH:
+                _merge_tables(discovery, config)
+    _merge_tables(discovery, _read_codex_config(codex_home / "config.toml", unreadable))
+    for layer in _codex_trusted_project_layers(codex_home, cwd, discovery, unreadable):
+        names |= _codex_server_names_in(layer)
+    return names
+
+
+def codex_server_names(
+    codex_home: Path,
+    cwd: Path,
+    config_overrides: Sequence[str],
+    unreadable: list[Path],
+    managed_enabled: list[str] | None = None,
+) -> set[str]:
+    """Read system and already-materialized profile MCPs, then trusted project, CLI and
+    managed layers. Paths of layers that exist but cannot be read go to *unreadable*,
+    and servers the managed layer sets ``enabled = true`` go to *managed_enabled*."""
+    config_path = codex_home / "config.toml"
+    config: dict[str, Any] = {}
+    if os.name == "posix":
+        _merge_tables(config, _read_codex_config(CODEX_SYSTEM_CONFIG_PATH, unreadable))
+    _merge_tables(config, _read_codex_config(config_path, unreadable))
+    cli = _codex_cli_overrides(config_overrides, config_path, unreadable)
+    discovery: dict[str, Any] = {}
+    _merge_tables(discovery, config)
+    _merge_tables(discovery, cli)
+    for layer in _codex_trusted_project_layers(codex_home, cwd, discovery, unreadable):
+        _merge_tables(config, layer)
     _merge_tables(config, cli)
     if os.name == "posix":
         managed = _read_codex_config(CODEX_MANAGED_CONFIG_PATH, unreadable)
@@ -801,7 +866,7 @@ def plan_codex_launch(
         outside the allowlist, since it outranks the ``-c`` disables.
     """
     original = tuple(config_overrides)
-    entries = _active_entries("codex", active_harnesses)
+    entries = active_disabled_entries("codex", active_harnesses)
     inheritance = resolve_mcp_inheritance(executor)
     if not entries and inheritance.inherit:
         return CodexLaunchPlan(original, original, "none", ())
@@ -810,7 +875,7 @@ def plan_codex_launch(
     unreadable: list[Path] = []
     managed_enabled: list[str] = []
     try:
-        servers = _codex_server_names(
+        servers = codex_server_names(
             codex_home.resolve(), cwd.absolute(), effective_overrides, unreadable, managed_enabled
         )
     except (OSError, ValueError, RuntimeError, RecursionError) as error:

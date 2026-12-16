@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,7 @@ from omnigent.host.mcp_inventory import (
     read_auth_status_overlay,
 )
 from omnigent.spec.skill_sources import _plugin_asset_id
+from tests._helpers.claude_plugins import install_claude_plugin
 
 _SECRET = "sk-live-secret-token"
 
@@ -523,15 +525,9 @@ def test_a_managed_config_lists_only_the_servers_claude_code_loads(
     managed.write_text("not json")
     assert discover_mcp_servers() == []
 
-    managed.write_text(json.dumps({"mcpServers": {"linear": _stdio()}}))
-    read_text = Path.read_text
-
-    def deny_managed(path: Path, *args: object, **kwargs: object) -> str:
-        if path == managed:
-            raise PermissionError(13, "Permission denied", str(path))
-        return read_text(path, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "read_text", deny_managed)
+    # A path the real reader refuses for every user: a FIFO, not a regular file.
+    managed.unlink()
+    os.mkfifo(managed)
     assert discover_mcp_servers() == []
 
 
@@ -686,3 +682,161 @@ def test_enablement_reads_one_snapshot_per_discovery(home, monkeypatch):
     )
     assert [row["enabled"] for row in HostMcpInventory().discover()] == ["false", "true"]
     assert reads == [True]
+
+
+# The session layers: what one session's working directory adds for its own harness.
+
+
+def test_a_claude_session_includes_its_project_mcp_json_layers(home, tmp_path) -> None:
+    _write_json(
+        home / ".claude.json",
+        {"mcpServers": {"github": _stdio()}},
+    )
+    project = tmp_path / "project"
+    _write_json(
+        project / ".mcp.json",
+        {"mcpServers": {"github": _stdio(), "jira": _stdio()}},
+    )
+
+    servers = mcp_inventory.session_configured_mcp_servers(
+        "claude-native", project, claude_launch_env={"HOME": str(home)}
+    )
+
+    # Both layers stay visible, so a same-named server stays ambiguous to a caller
+    # instead of hiding the project's instance behind the user's.
+    assert [server.summary["name"] for server in servers] == ["github", "github", "jira"]
+
+
+def test_a_claude_session_includes_its_per_project_user_config_entries(home, tmp_path) -> None:
+    project = tmp_path / "project"
+    _write_json(
+        home / ".claude.json",
+        {
+            "mcpServers": {},
+            "projects": {
+                str(project): {"mcpServers": {"github": _stdio()}},
+                "/somewhere/else": {"mcpServers": {"slack": _stdio()}},
+            },
+        },
+    )
+
+    servers = mcp_inventory.session_configured_mcp_servers(
+        "claude-sdk", project, claude_launch_env={"HOME": str(home)}
+    )
+
+    assert [server.summary["name"] for server in servers] == ["github"]
+
+
+def test_a_managed_config_keeps_exclusive_control_of_a_session_too(
+    home, tmp_path, monkeypatch
+) -> None:
+    _write_json(home / ".claude.json", {"mcpServers": {"github": _stdio()}})
+    project = tmp_path / "project"
+    _write_json(project / ".mcp.json", {"mcpServers": {"jira": _stdio()}})
+    _write_managed_mcp(tmp_path, monkeypatch, {"atlassian": _stdio()})
+
+    servers = mcp_inventory.session_configured_mcp_servers(
+        "claude-native", project, claude_launch_env={"HOME": str(home)}
+    )
+
+    assert [server.summary["name"] for server in servers] == ["atlassian"]
+
+
+def test_sessions_of_other_harnesses_never_list_claude_servers(home, tmp_path) -> None:
+    _write_json(home / ".claude.json", {"mcpServers": {"github": _stdio()}})
+    _write_json(home / ".cursor" / "mcp.json", {"mcpServers": {"slack": _stdio()}})
+
+    servers = mcp_inventory.session_configured_mcp_servers(
+        "claude-native", tmp_path, claude_launch_env={"HOME": str(home)}
+    )
+
+    # A Claude session reads only Claude's configuration; Cursor's server, which sits
+    # right beside it, never appears.
+    assert [server.summary["name"] for server in servers] == ["github"]
+    with pytest.raises(ValueError):
+        mcp_inventory.session_configured_mcp_servers("openai-agents", tmp_path)
+
+
+def test_a_claude_session_refuses_an_unreadable_project_layer(home, tmp_path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / ".mcp.json").write_text("{not json")
+
+    with pytest.raises(ValueError, match="unreadable harness MCP layer"):
+        mcp_inventory.session_configured_mcp_servers(
+            "claude-native", project, claude_launch_env={"HOME": str(home)}
+        )
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs named pipes")
+async def test_a_project_layer_that_is_a_fifo_is_refused_without_blocking(home, tmp_path) -> None:
+    # A FIFO with no writer would block a plain read forever and hold the worker
+    # thread; the bounded reader opens it without waiting and refuses it as an
+    # unreadable layer, so the listing declines promptly.
+    project = tmp_path / "project"
+    project.mkdir()
+    os.mkfifo(project / ".mcp.json")
+
+    with pytest.raises(ValueError, match="unreadable harness MCP layer"):
+        await asyncio.wait_for(
+            asyncio.to_thread(
+                mcp_inventory.session_configured_mcp_servers,
+                "claude-native",
+                project,
+                claude_launch_env={"HOME": str(home)},
+            ),
+            timeout=10,
+        )
+
+
+def test_the_config_reader_reads_only_bounded_regular_files(tmp_path) -> None:
+    from omnigent.spec.skill_sources import read_config_text
+
+    regular = tmp_path / "settings.json"
+    regular.write_text('{"a": 1}')
+    assert read_config_text(regular) == '{"a": 1}'
+    with pytest.raises(OSError, match="larger than"):
+        read_config_text(regular, max_bytes=4)
+    if hasattr(os, "mkfifo"):
+        fifo = tmp_path / "pipe.json"
+        os.mkfifo(fifo)
+        with pytest.raises(OSError, match="not a regular file"):
+            read_config_text(fifo)
+    with pytest.raises(FileNotFoundError):
+        read_config_text(tmp_path / "absent.json")
+
+
+def test_a_claude_session_applies_project_plugin_settings(home, tmp_path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    install_claude_plugin(home, "tools@local", {"github": _stdio()})
+    (home / ".claude" / "settings.json").write_text(
+        json.dumps({"enabledPlugins": {"tools@local": True}})
+    )
+
+    listed = mcp_inventory.session_configured_mcp_servers(
+        "claude-native", project, claude_launch_env={"HOME": str(home)}
+    )
+    assert [server.summary["name"] for server in listed] == ["github"]
+
+    # The project tier overrides the user's enablement in both directions.
+    (project / ".claude").mkdir()
+    (project / ".claude" / "settings.local.json").write_text(
+        json.dumps({"enabledPlugins": {"tools@local": False}})
+    )
+    listed = mcp_inventory.session_configured_mcp_servers(
+        "claude-native", project, claude_launch_env={"HOME": str(home)}
+    )
+    assert [server.summary["name"] for server in listed] == []
+
+    (project / ".claude" / "settings.local.json").unlink()
+    (home / ".claude" / "settings.json").write_text(
+        json.dumps({"enabledPlugins": {"tools@local": False}})
+    )
+    (project / ".claude" / "settings.json").write_text(
+        json.dumps({"enabledPlugins": {"tools@local": True}})
+    )
+    listed = mcp_inventory.session_configured_mcp_servers(
+        "claude-native", project, claude_launch_env={"HOME": str(home)}
+    )
+    assert [server.summary["name"] for server in listed] == ["github"]

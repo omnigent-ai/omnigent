@@ -65,6 +65,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import time
 import uuid
@@ -82,7 +83,7 @@ from starlette.datastructures import Headers
 
 from omnigent.db.account_authority import account_authority_scope, account_checks_enabled
 from omnigent.db.db_models import workspace_scope
-from omnigent.debug_logging import set_current_session_id
+from omnigent.debug_logging import debug_event, set_current_session_id
 from omnigent.entities import Agent, Conversation, ScheduledTask, ScheduledTaskRun
 from omnigent.entities.workflow import Workflow
 from omnigent.errors import ErrorCode, OmnigentError
@@ -104,6 +105,7 @@ from omnigent.native.permission_modes import (
     APPROVAL_SKIPPING_PERMISSION_MODES,
     PERMISSION_LAUNCH_ARGS,
 )
+from omnigent.runner.routing import ROUTING_LABEL_KEYS
 from omnigent.scheduled_context import current_scheduled_run
 from omnigent.server.auth import (
     LEVEL_EDIT,
@@ -116,6 +118,7 @@ from omnigent.server.bundles import agent_for_user
 from omnigent.server.feature_flags import Feature, deployment_gate_enabled
 from omnigent.server.host_registry import host_owner_scope
 from omnigent.server.managed_hosts import (
+    MANAGED_REPO_LABEL_KEY,
     is_repo_workspace,
     managed_repo_labels,
     parse_repo_workspace,
@@ -124,16 +127,27 @@ from omnigent.server.managed_hosts import (
 )
 from omnigent.server.permissions import check_session_access
 from omnigent.server.proactive_agent import fire_skip_reason, is_proactive_task
+from omnigent.server.routes._host_worktree import WORKTREE_ROOT_LABEL_KEY
 from omnigent.server.routes._session_create_validation import (
     validate_existing_host_workspace,
     validate_session_agent,
     validate_session_model_metadata,
 )
-from omnigent.server.routes._sessions.common import _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY
+from omnigent.server.routes._sessions.common import (
+    _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
+    _LAST_TASK_ERROR_AGENT_NAME_LABEL_KEY,
+    _LAST_TASK_ERROR_CAUSE_LABEL_KEY,
+    _LAST_TASK_ERROR_CODE_LABEL_KEY,
+    _LAST_TASK_ERROR_ITEM_ID_LABEL_KEY,
+    _LAST_TASK_ERROR_MESSAGE_LABEL_KEY,
+    _LAST_TASK_ERROR_REMEDIATION_LABEL_KEY,
+    _LAST_TASK_ERROR_TITLE_LABEL_KEY,
+)
 from omnigent.server.routes._sessions.helpers import (
     _announce_session_added,
     _session_status_from_cache,
 )
+from omnigent.server.runtime_compatibility import agent_read_scope, scoped_agent_row
 from omnigent.server.scheduled import session_triggers
 from omnigent.server.scheduled.dispatch_scheduler import (
     TRIGGER_POLL_SECONDS,
@@ -195,6 +209,47 @@ from omnigent.server.scheduled.telemetry import (
     start_fire_stage,
     startup_failure_stage,
 )
+from omnigent.server.scheduled.trigger_check import (
+    TRIGGER_CHECK_MAX_CALLS,
+    TRIGGER_CHECK_MAX_COMBINED_KEYS,
+    TRIGGER_CHECK_MAX_HANDLED_PER_POLL,
+    TRIGGER_CHECK_MAX_TOOLS,
+    TRIGGER_CHECK_PROJECTED_HEADER,
+    TRIGGER_CHECK_REQUEST_FIELD,
+    TRIGGER_CHECK_RESPONSE_MAX_BYTES,
+    TRIGGER_CHECK_TIMEOUT_SECONDS,
+    CheckResult,
+    PlannedCall,
+    TriggerCheckAdapter,
+    TriggerCheckRequest,
+    TriggerPollResolver,
+    check_tool_allowed,
+    combine_results,
+    decide_check,
+    declared_search_tools,
+    format_accepted,
+    format_seen,
+    format_since,
+    item_key_hash,
+    parse_accepted,
+    parse_seen,
+    parse_since,
+    parse_trigger_config,
+    part_within_bounds,
+    plan_calls,
+    query_since,
+    reply_fields_valid,
+    seen_keys,
+    seen_label_room,
+    tools_serving_source,
+    trigger_check_accepted_key,
+    trigger_check_adapter,
+    trigger_check_label_keys,
+    trigger_check_wanted,
+    trigger_config_fingerprint,
+    trigger_prompt_certifiable,
+    valid_seen,
+)
 from omnigent.server.scheduled.workflow_automations import task_workflow_id
 from omnigent.server.schemas import SessionEventInput
 from omnigent.server.session_journal import (
@@ -218,6 +273,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
     ConversationNotFoundError,
+    ConversationStore,
     muted_labels,
 )
 from omnigent.util.session_lifecycle import is_session_closed
@@ -247,6 +303,24 @@ class _PromptSendProgress:
 
 # Set around a run's dispatch; ``_send_prompt`` marks it just before sending.
 # A shared object rather than a flag, so a mark made in a child task is still seen.
+
+
+def _check_state_expected(task: ScheduledTask, labels: Any) -> dict[str, str | None]:
+    """The label values a check's state write is conditional on.
+
+    Everything the check read and reasoned about: the since anchor, the seen
+    state and the accepted count. A write carrying these expectations is a
+    no-op when any of them changed, so a stale write from a retired check
+    cannot overwrite a successor's state however late it lands.
+    """
+    since_key, seen_key = trigger_check_label_keys(task.id)
+    return {
+        since_key: labels.get(since_key),
+        seen_key: labels.get(seen_key),
+        trigger_check_accepted_key(task.id): labels.get(trigger_check_accepted_key(task.id)),
+    }
+
+
 _PROMPT_SEND_PROGRESS: ContextVar[_PromptSendProgress | None] = ContextVar(
     "scheduled_prompt_send_progress", default=None
 )
@@ -368,6 +442,9 @@ class FireDeps:
     single_user_owner: str | None = RESERVED_USER_LOCAL
     # Embedders may retain immediate failure; the app supplies the configured grace.
     host_reconnect_grace_s: float = 0.0
+    # The resolver the trigger check reads; ``None`` (tests, embedders, the
+    # legacy scheduler) keeps origin behavior.
+    trigger_poll_resolver: TriggerPollResolver | None = None
 
 
 @dataclass
@@ -813,6 +890,706 @@ def build_busy_until(deps: FireDeps) -> Callable[[ScheduledTask, int], Awaitable
         return min(until, backstop) if backstop > now else None
 
     return busy_until
+
+
+async def enter_owner_identity(
+    stack: contextlib.AsyncExitStack, task: ScheduledTask, fire_identity: FireIdentity | None
+) -> None:
+    """Act as the task's owner until *stack* closes: the identity hook, then the authority scopes.
+
+    A fire and a trigger check both enter this, so both act with the same owner authority.
+    Raises :class:`FireIdentityRevoked` when the owner can no longer be acted for.
+    """
+    if fire_identity is not None:
+        await stack.enter_async_context(fire_identity(task))
+    stack.enter_context(account_authority_scope(task.user_id, task.account_generation))
+    stack.enter_context(host_owner_scope(task.user_id, task.account_generation))
+
+
+class TriggerCheckRunner:
+    """Runs one trigger check under a single deadline, from identity entry through identity exit.
+
+    A stalled identity hook, on entry or exit, cannot hold the scheduler's pending check past the
+    deadline: the check returns ``timeout`` and the poll is sent. A lifecycle task that does not
+    finish when cancelled is kept until it does, so it is not garbage-collected, it counts
+    against the scheduler's check capacity (:meth:`abandoned_running`), and
+    :meth:`cancel_abandoned` cancels it again when the scheduler stops.
+    """
+
+    def __init__(
+        self,
+        deps: FireDeps,
+        settings: TriggerPollResolver,
+        fire_identity: FireIdentity | None,
+    ) -> None:
+        self._deps = deps
+        self._settings = settings
+        self._fire_identity = fire_identity
+        self._abandoned: set[asyncio.Task[bool | None]] = set()
+
+    async def __call__(self, task: ScheduledTask, now: int) -> bool | None:
+        lifecycle = asyncio.create_task(self._lifecycle(task, now))
+        try:
+            done, _ = await asyncio.wait({lifecycle}, timeout=TRIGGER_CHECK_TIMEOUT_SECONDS)
+        except asyncio.CancelledError:
+            # The caller is going away; the child is kept until it finishes,
+            # as on a timeout. Its writes are conditional, so one that lands
+            # late is a no-op, not a state race.
+            self._abandon(lifecycle)
+            raise
+        if lifecycle not in done:
+            self._abandon(lifecycle)
+            return _inconclusive(task, "timeout")
+        if lifecycle.cancelled():
+            # Cancelled by something other than this call; no answer.
+            return _inconclusive(task, "error")
+        try:
+            return lifecycle.result()
+        except Exception:  # noqa: BLE001
+            return _inconclusive(task, "error")
+
+    async def _lifecycle(self, task: ScheduledTask, now: int) -> bool | None:
+        # Bound here, so the conversation read, runner routing and label writes all act in the
+        # task's workspace. The owner's identity is entered first, as a fire enters it.
+        with workspace_scope(task.workspace_id):
+            async with contextlib.AsyncExitStack() as stack:
+                try:
+                    await enter_owner_identity(stack, task, self._fire_identity)
+                except FireIdentityRevoked:
+                    return _inconclusive(task, "not_authorized")
+                return await _run_trigger_check(self._deps, task, now, self._settings)
+
+    def _abandon(self, lifecycle: asyncio.Task[bool | None]) -> None:
+        """Cancel a lifecycle task that has not answered, and keep it until it finishes."""
+        lifecycle.cancel()
+        self._abandoned.add(lifecycle)
+        lifecycle.add_done_callback(self._abandoned.discard)
+
+    def cancel_abandoned(self) -> None:
+        """Cancel the lifecycle tasks that timed out and have not finished yet."""
+        for lifecycle in list(self._abandoned):
+            lifecycle.cancel()
+
+    def abandoned_running(self) -> int:
+        """Lifecycle tasks that timed out and still run; they count against capacity."""
+        return sum(not lifecycle.done() for lifecycle in self._abandoned)
+
+
+def build_trigger_check(
+    deps: FireDeps,
+    resolver: TriggerPollResolver | None = None,
+    fire_identity: FireIdentity | None = None,
+) -> TriggerCheckRunner:
+    """Build the check that tells the scheduler a trigger's poll can be skipped.
+
+    ``resolver`` supplies each trigger's enablement and safety-net window, and is consulted
+    again during each check, so disabling a trigger stops its check before its next runner
+    call or label write. Any failure, timeout or unknown answer means "not unchanged", so
+    the poll is sent as it would be without the check.
+    """
+    settings = (
+        resolver if resolver is not None else TriggerPollResolver(feature_enabled=lambda: True)
+    )
+    return TriggerCheckRunner(deps, settings, fire_identity)
+
+
+# The conversation labels a check reads, in one projected read with the routing keys.
+
+
+def _inconclusive(task: ScheduledTask, reason: str) -> None:
+    """Log why a check gave no definite answer; ``None`` leaves the poll to the fallback."""
+    _logger.info(
+        "Trigger check for task %s was inconclusive (%s); sending its prompt",
+        task.id,
+        reason,
+        extra=debug_event(
+            "scheduled_trigger_check_inconclusive",
+            task_id=task.id,
+            task_workspace_id=task.workspace_id,
+            reason=reason,
+        ),
+    )
+
+
+async def _runner_result(
+    runner_client: Any, session_id: str, request: dict[str, Any]
+) -> dict[str, Any] | None:
+    """The ``result`` of a runner MCP reply, or ``None`` for an error or an input request.
+
+    Only a reply the runner cut down to what the check asked for (marked with
+    ``TRIGGER_CHECK_PROJECTED_HEADER``) is read: an older runner's full listing or tool
+    output is refused unread. The reply is read in chunks and abandoned once it passes
+    ``TRIGGER_CHECK_RESPONSE_MAX_BYTES``, so what is parsed stays small.
+    """
+    async with runner_client.stream(
+        "POST",
+        f"/v1/sessions/{session_id}/mcp/execute",
+        json=request,
+        timeout=TRIGGER_CHECK_TIMEOUT_SECONDS,
+    ) as response:
+        if response.status_code != 200:
+            return None
+        if response.headers.get(TRIGGER_CHECK_PROJECTED_HEADER) != "1":
+            _logger.debug("Runner reply for session %s was not cut down for a check", session_id)
+            return None
+        chunks: list[bytes] = []
+        size = 0
+        async for chunk in response.aiter_bytes():
+            size += len(chunk)
+            if size > TRIGGER_CHECK_RESPONSE_MAX_BYTES:
+                return None
+            chunks.append(chunk)
+    try:
+        body = await asyncio.to_thread(json.loads, b"".join(chunks))
+    except ValueError:
+        return None
+    if not isinstance(body, dict) or body.get("error") is not None:
+        return None
+    result = body.get("result")
+    if not isinstance(result, dict) or "input_required" in result:
+        return None
+    return result
+
+
+# The two runner calls of a check go straight to the runner's MCP route, which bypasses the
+# server's tool policy. These helpers are the only place to route checks through policy.
+
+
+async def _runner_tools(
+    runner_client: Any,
+    session_id: str,
+    source: str,
+    tool_names: tuple[str, ...],
+    *,
+    harness_source: str | None = None,
+) -> list[Any] | None:
+    """The session's ``tool_names`` of servers serving ``source``, or ``None`` when unlisted.
+
+    The runner sends only those schemas. A reply that reports discovery ``failures`` (a
+    server whose tools were not listed) is unavailable too: a search over the surviving
+    tools can come back empty while the failed server holds new items. With
+    ``harness_source``, the runner instead lists the MCP servers the harness itself is
+    configured with for that trigger source, and any server of them that cannot be listed
+    makes the whole listing unavailable.
+    """
+    body: dict[str, Any] = {
+        "method": "tools/list",
+        TRIGGER_CHECK_REQUEST_FIELD: TriggerCheckRequest(source, tools=tool_names).to_json(),
+    }
+    if harness_source is not None:
+        body["harness_tools"] = {"source": harness_source}
+    listed = await _runner_result(runner_client, session_id, body)
+    if listed is None or listed.get("failures"):
+        return None
+    tools = listed.get("schemas")
+    if not isinstance(tools, list) or len(tools) > TRIGGER_CHECK_MAX_TOOLS:
+        return None
+    return tools
+
+
+async def _runner_call(
+    runner_client: Any,
+    session_id: str,
+    planned: PlannedCall,
+    source: str,
+    tool_names: tuple[str, ...],
+    *,
+    harness_source: str | None = None,
+) -> Any | None:
+    """The planned call's output, cut down to its reply fields, or ``None`` with no result.
+
+    The call names the tools the check declared, so the runner runs it only when its
+    tool is one of them by its exact name.
+    """
+    body: dict[str, Any] = {
+        "method": "tools/call",
+        "params": {"name": planned.tool_name, "arguments": planned.arguments},
+        TRIGGER_CHECK_REQUEST_FIELD: TriggerCheckRequest(
+            source, tools=tool_names, reply_fields=planned.reply_fields
+        ).to_json(),
+    }
+    if harness_source is not None:
+        body["harness_tools"] = {"source": harness_source}
+    called = await _runner_result(runner_client, session_id, body)
+    return None if called is None else called.get("output")
+
+
+def _accepted_anchor(accepted_label: str | None, fingerprint: str) -> int | None:
+    """The start of the accepted poll the accepted label names, for this config.
+
+    The label is server-written only while the task's checks were enabled, so its
+    start is positive acceptance evidence. ``parse_accepted`` already rejects
+    another configuration's label, so after an edit the check has no trustworthy
+    window until this configuration's own first accepted poll establishes one.
+    """
+    accepted = parse_accepted(accepted_label, fingerprint)
+    return accepted[1] if accepted is not None else None
+
+
+def _outstanding_debt(seen_label: str | None, accepted_label: str | None, fingerprint: str) -> int:
+    """Polls an outstanding seen state still owes, whatever an answer holds.
+
+    Hashed debt owes one poll per ten keys the accepted polls have not covered;
+    a positive marker owes its recorded count less the acceptances since its
+    base. Zero means nothing is owed — a covered state, or none at all — and
+    the search proceeds, since its answer can still change the decision.
+    """
+    prior = parse_seen(seen_label, fingerprint)
+    if prior is None:
+        return 0
+    if prior[1]:
+        uncovered = len(prior[1] - seen_keys(seen_label, accepted_label, fingerprint))
+        return -(-uncovered // TRIGGER_CHECK_MAX_HANDLED_PER_POLL)
+    if prior[2] <= 0 or valid_seen(seen_label, accepted_label, fingerprint) is not None:
+        return 0
+    accepted = parse_accepted(accepted_label, fingerprint)
+    credited = (accepted[2] - prior[3]) if accepted is not None else 0
+    return max(prior[2] - credited, 0)
+
+
+async def _record_prompt_accepted(deps: FireDeps, task: ScheduledTask, conv: Conversation) -> None:
+    """Count an accepted poll toward a seen state's outstanding debt, and only while it has one.
+
+    Evidence only: no failure here may touch the delivered prompt's run, so
+    the whole recording is guarded and an error is logged, not raised.
+    """
+    try:
+        await _record_prompt_accepted_once(deps, task, conv)
+    except Exception:  # noqa: BLE001 — evidence only; the delivered poll stands
+        _logger.warning(
+            "Trigger check acceptance bookkeeping failed for task %s; the poll stands",
+            task.id,
+            extra=debug_event(
+                "scheduled_trigger_check_acceptance_failed",
+                task_id=task.id,
+                task_workspace_id=task.workspace_id,
+            ),
+        )
+
+
+async def _record_prompt_accepted_once(
+    deps: FireDeps, task: ScheduledTask, conv: Conversation
+) -> None:
+    if not _checks_enabled_for(deps, task):
+        return
+    context = current_scheduled_run()
+    if context is None or context.run_id is None:
+        return
+    config = parse_trigger_config(task.prompt)
+    if config is None:
+        return
+    fingerprint = trigger_config_fingerprint(config)
+    since_key, seen_key = trigger_check_label_keys(task.id)
+    accepted_key = trigger_check_accepted_key(task.id)
+    # The fire path already loaded this conversation, after the check wrote its
+    # prospective seen label; its labels are the state to attribute the run to,
+    # with no second read of the same conversation.
+    pending = parse_seen(conv.labels.get(seen_key), fingerprint)
+    prior = parse_accepted(conv.labels.get(accepted_key), fingerprint)
+    if pending is not None and prior is not None and prior[2] - pending[3] >= pending[2]:
+        # The debt is already covered: a later accepted poll needs no credit.
+        return
+    if pending is None:
+        # No seen state is pending. The accepted poll still establishes the
+        # first trustworthy window anchor when none exists, so the first check
+        # after enabling does not fall back to run-time stamps.
+        anchor_exists = (
+            parse_since(conv.labels.get(since_key), fingerprint) is not None
+            or valid_seen(conv.labels.get(seen_key), conv.labels.get(accepted_key), fingerprint)
+            is not None
+            or prior is not None
+        )
+        if anchor_exists:
+            return
+    get_run = getattr(deps.scheduled_task_store, "get_run", None)
+    if get_run is None:
+        return
+    try:
+        # The run id is known; a primary-key read replaces a history scan.
+        run = await asyncio.to_thread(get_run, context.run_id)
+    except Exception:  # noqa: BLE001 — evidence only; a miss skips the write
+        return
+    if run is None or run.fired_at is None:
+        return
+    # Each accepted poll of this configuration counts once toward the deficit
+    # the pending seen state carries, from the count that state started at.
+    count = (prior[2] + 1) if prior is not None else 1
+    try:
+        await asyncio.to_thread(
+            deps.conversation_store.set_labels,
+            conv.id,
+            {accepted_key: format_accepted(fingerprint, run.id, run.fired_at, count)},
+        )
+    except Exception:  # noqa: BLE001 — evidence only; a write failure skips it
+        return
+
+
+def _live_check_enabled(resolver: TriggerPollResolver, task: ScheduledTask, now: int) -> bool:
+    """Whether checks are still enabled for ``task``, read at each use."""
+    return resolver.resolve(task, now).check_enabled
+
+
+def _checks_enabled_for(deps: FireDeps, task: ScheduledTask) -> bool:
+    """Whether this task's trigger checks run, read live at each use.
+
+    Only a trigger automation qualifies: a non-trigger continued automation keeps
+    the origin behavior even with the flag on. The read goes through the same
+    resolver the check uses, so a flag flip between runs is honored without a
+    restart. Without a resolver the origin behavior stands: the accepted polls
+    are not counted.
+    """
+    if not is_trigger_automation(task):
+        return False
+    resolver = deps.trigger_poll_resolver
+    if resolver is None:
+        return False
+    return resolver.resolve(task, int(time.time())).check_enabled
+
+
+async def _record_unresolved(
+    deps: FireDeps,
+    conversation: Any,
+    task: ScheduledTask,
+    labels: Any,
+    since: Any,
+    now: int,
+    fingerprint: str,
+    polls_needed: int,
+) -> None:
+    """Record unresolved coverage without replacing outstanding debt."""
+    _since_key, seen_key = trigger_check_label_keys(task.id)
+    standing = parse_seen(labels.get(seen_key), fingerprint)
+    accepted = parse_accepted(labels.get(trigger_check_accepted_key(task.id)), fingerprint)
+    if standing is not None and standing[1]:
+        # Recorded hashes stand only while their debt is outstanding: uncovered
+        # debt is left untouched (a rewrite could shrink it), but covered state
+        # is done, and a later burst takes its marker so the window can resolve.
+        if (
+            valid_seen(
+                labels.get(seen_key), labels.get(trigger_check_accepted_key(task.id)), fingerprint
+            )
+            is None
+        ):
+            return
+    updates = {
+        seen_key: format_seen(
+            now,
+            (),
+            fingerprint,
+            polls_needed=polls_needed,
+            accepted_base=accepted[2] if accepted is not None else 0,
+            searched_from=int(since.timestamp()),
+        )
+    }
+    try:
+        await asyncio.to_thread(
+            deps.conversation_store.set_labels_if,
+            conversation.id,
+            _check_state_expected(task, labels),
+            updates,
+        )
+    except Exception:  # noqa: BLE001 — evidence only; a write failure skips it
+        return
+
+
+async def _run_trigger_check(
+    deps: FireDeps,
+    task: ScheduledTask,
+    now: int,
+    resolver: TriggerPollResolver,
+) -> bool | None:
+    """Whether a trigger automation's source has nothing new since its last check.
+
+    Returns ``True`` only for a definite "nothing new", and then stores the check time;
+    ``False`` for definite new items (or a poll that is due anyway), and ``None`` when the
+    check cannot decide. A "new" answer stores its keys as seen when the poll goes out,
+    so the next check does not report them again. Labels written under another trigger
+    configuration are ignored.
+    The runner is read without being woken; with no live runner the poll is sent as usual.
+
+    The check runs inside one agent-read scope, so the admission read and the
+    runtime-compatibility read of the same agent row are one read.
+    """
+    with agent_read_scope():
+        return await _run_trigger_check_once(deps, task, now, resolver)
+
+
+def _plan_source(
+    adapter: TriggerCheckAdapter,
+    config: Mapping[str, Any],
+    tools: Sequence[Mapping[str, Any]],
+    source: str,
+    since: datetime,
+    check_now: datetime,
+) -> tuple[list[Mapping[str, Any]], tuple[PlannedCall, ...]]:
+    """The tools whose server serves ``source``, and the adapter's plan over only those.
+
+    A tool of the right name from an unrelated server never answers for the source.
+    """
+    serving = tools_serving_source(tools, source)
+    return serving, plan_calls(adapter.plan(config, serving, since, check_now))
+
+
+async def _run_trigger_check_once(
+    deps: FireDeps,
+    task: ScheduledTask,
+    now: int,
+    resolver: TriggerPollResolver,
+) -> bool | None:
+    from omnigent.server.routes.sessions import _get_runner_client
+
+    # A store without conditional label writes cannot safely run checks.
+    if (
+        getattr(deps.conversation_store, "set_labels_if", None) is None
+        or type(deps.conversation_store).set_labels_if is ConversationStore.set_labels_if
+    ):
+        return _inconclusive(task, "no_conditional_label_write")
+
+    if not _live_check_enabled(resolver, task, now):
+        return _inconclusive(task, "disabled")
+    settings = resolver.resolve(task, now)
+    if not trigger_check_wanted(task, now, settings.check_max_skip_seconds):
+        return False
+    config = parse_trigger_config(task.prompt)
+    adapter = trigger_check_adapter(config.get("source")) if config is not None else None
+    if config is None or adapter is None or task.session_id is None:
+        return None
+    # Bounded by the header and body caps; hashed off the event loop.
+    reason = await asyncio.to_thread(trigger_prompt_certifiable, task.prompt)
+    if reason is not None:
+        # The check answers for the configuration the trigger form saved; a
+        # prompt it cannot certify — a newer header version, a body edited as
+        # free text, an unverifiable fingerprint — polls normally instead.
+        return _inconclusive(task, reason)
+    # The owner registration is checked first, as a fire checks it before anything else.
+    if await _owner_is_deleted(deps, task):
+        return _inconclusive(task, "not_authorized")
+    # The owner's automations gate comes next, as in a fire: with it off, the check never
+    # reaches the conversation, the runner or the source, and the fire records its refusal.
+    if _automations_off_for_owner(deps, task):
+        return _inconclusive(task, "not_authorized")
+    # Fire steps the check does not take: a proactive task has its own skip, and only the two
+    # supported targets reach the continued-session path.
+    if is_proactive_task(task) or task.execution_target not in (
+        "managed_sandbox",
+        "connected_host",
+    ):
+        return _inconclusive(task, "not_authorized")
+    # The cost cap is written by the fire, and its conflict refusal needs a read the fire avoids.
+    if deps.policy_store is not None and task.max_cost_usd is not None:
+        return _inconclusive(task, "not_authorized")
+    # A factory-managed trigger's gate prepares the manager, so only a fire runs it.
+    if factory_target(task.prompt) is not None:
+        return _inconclusive(task, "not_authorized")
+    fingerprint = trigger_config_fingerprint(config)
+    since_key, seen_key = trigger_check_label_keys(task.id)
+    conversation = await asyncio.to_thread(
+        deps.conversation_store.get_conversation,
+        task.session_id,
+        label_keys=_trigger_check_label_keys_for(task.id),
+    )
+    if conversation is None:
+        return _inconclusive(task, "no_runner")
+    # The projection lists a bounded number of repositories; more than that is not admitted.
+    if f"{MANAGED_REPO_LABEL_KEY}.{CONTINUED_SESSION_MAX_REPOSITORIES - 1}" in conversation.labels:
+        return _inconclusive(task, "not_authorized")
+    # The same admission a continued fire applies before it sends a prompt.
+    if await continued_fire_admission_problem(deps, task, conversation) is not None:
+        return _inconclusive(task, "not_authorized")
+    if task.execution_target == "managed_sandbox" and conversation.host_id != (
+        continued_task_sandbox_host_id(task)
+    ):
+        return _inconclusive(task, "no_runner")
+    labels = conversation.labels
+    standing = parse_seen(labels.get(seen_key), fingerprint)
+    if (
+        standing is not None
+        and not standing[1]
+        and standing[2] == 0
+        and now - int(standing[0].timestamp()) < settings.check_max_skip_seconds
+    ):
+        # An incomplete marker is retried once per safety-net window: a
+        # transient blip recovers on that retry, and a window that genuinely
+        # holds more than a page polls once per window.
+        return _inconclusive(task, "incomplete_marker")
+    # Seen keys count as handled only once the accepted polls their check requires
+    # are counted: a refused or failed dispatch leaves them unhandled, and so does
+    # a burst larger than one poll until the manager has been polled enough times.
+    accepted_label = labels.get(trigger_check_accepted_key(task.id))
+    accepted_poll_at = _accepted_anchor(accepted_label, fingerprint)
+    since = query_since(
+        labels.get(since_key),
+        labels.get(seen_key),
+        accepted_label,
+        now,
+        fingerprint,
+        accepted_poll_at,
+    )
+    if since is None:
+        # No trustworthy window and no last poll to reach back to: an empty
+        # answer over a shorter window could certify a gap that went unsearched.
+        return _inconclusive(task, "no_window")
+    if _outstanding_debt(labels.get(seen_key), accepted_label, fingerprint) > 0:
+        # Outstanding debt — hashed keys the accepted polls have not covered,
+        # or a marker's owed polls — cannot be changed by any answer, so its
+        # poll is sent without a search.
+        return False
+    runner_client = await _get_runner_client(
+        conversation.id, deps.runner_router, conversation=conversation
+    )
+    if runner_client is None:
+        return _inconclusive(task, "no_runner")
+    # Enablement may have changed while the runner was being looked up.
+    if not _live_check_enabled(resolver, task, now):
+        return _inconclusive(task, "disabled")
+    source = config.get("source")
+    # The runner sends back only the tools the adapter searches with, so an adapter
+    # that names none for this configuration declines before any runner call.
+    declared = declared_search_tools(adapter, config)
+    if not isinstance(source, str) or not declared:
+        return _inconclusive(task, "adapter_declined")
+    check_now = datetime.fromtimestamp(now, tz=UTC)
+    tools = await _runner_tools(runner_client, conversation.id, source, declared)
+    if tools is None:
+        return _inconclusive(task, "tools_unavailable")
+    # A plan walks the whole schema list, and a result walk grows with the reply, so both
+    # run off the loop; the reply itself was bounded before parsing.
+    tools, calls = await asyncio.to_thread(
+        _plan_source, adapter, config, tools, source, since, check_now
+    )
+    harness_source: str | None = None
+    if not calls:
+        # Only a session whose own listing genuinely lacks the source's tool
+        # falls back to the harness's MCP servers; anything ambiguous stays
+        # inconclusive.
+        session_lacks_tool = not any(
+            check_tool_allowed(tool["name"], source, declared) for tool in tools
+        )
+        if not session_lacks_tool:
+            return _inconclusive(task, "adapter_declined")
+        if not _live_check_enabled(resolver, task, now):
+            return _inconclusive(task, "disabled")
+        harness_source = source
+        tools = await _runner_tools(
+            runner_client, conversation.id, source, declared, harness_source=harness_source
+        )
+        if tools is None:
+            return _inconclusive(task, "harness_tools_unavailable")
+        _, calls = await asyncio.to_thread(
+            _plan_source, adapter, config, tools, source, since, check_now
+        )
+    if not 0 < len(calls) <= TRIGGER_CHECK_MAX_CALLS:
+        return _inconclusive(task, "adapter_declined")
+    if not all(reply_fields_valid(call.reply_fields) for call in calls):
+        # Without a selection the runner would send the whole tool output.
+        return _inconclusive(task, "adapter_declined")
+    parts: list[CheckResult] = []
+    for call in calls:
+        # Each call is made only while checks are still enabled. No partial answer is kept: a
+        # failure in any call makes the whole check inconclusive, and nothing is recorded.
+        if not _live_check_enabled(resolver, task, now):
+            return _inconclusive(task, "disabled")
+        output = await _runner_call(
+            runner_client, conversation.id, call, source, declared, harness_source=harness_source
+        )
+        if output is None:
+            return _inconclusive(task, "call_failed")
+        part = await asyncio.to_thread(adapter.items, output, since, call)
+        if part is None or not part_within_bounds(part.keys):
+            # A deployment adapter's oversized part would push the combination's
+            # on-loop work past the central bound, so it is read as no answer.
+            return _inconclusive(task, "result_unknown")
+        parts.append(part)
+    result = combine_results(parts)
+
+    if len(result.keys) > TRIGGER_CHECK_MAX_COMBINED_KEYS:
+        # The combined answer is larger than one check may read, so its later on-loop
+        # work stays bounded and this poll is sent without recording anything.
+        return _inconclusive(task, "result_unknown")
+    handled = seen_keys(labels.get(seen_key), accepted_label, fingerprint)
+    prior = parse_seen(labels.get(seen_key), fingerprint)
+    if decide_check(result, handled) == "nothing_new":
+        if not _live_check_enabled(resolver, task, now):
+            return _inconclusive(task, "disabled")
+        updates = {since_key: format_since(now, fingerprint)}
+        deletes: tuple[str, ...] = ()
+        if prior is not None and not prior[1] and prior[2] == 0:
+            # The complete answer covered the incomplete marker's window: the
+            # since anchor takes over and the marker's job is done.
+            deletes = (seen_key,)
+        written = await asyncio.to_thread(
+            deps.conversation_store.set_labels_if,
+            conversation.id,
+            _check_state_expected(task, labels),
+            updates,
+            deletes,
+        )
+        if not written:
+            # Another writer changed the state this check reasoned about, so
+            # its proof does not stand: the poll goes out.
+            return _inconclusive(task, "state_changed")
+        return True
+    if not result.complete:
+        # Keep this search bound until a complete answer resolves it.
+        if not _live_check_enabled(resolver, task, now):
+            return _inconclusive(task, "disabled")
+        await _record_unresolved(
+            deps,
+            conversation,
+            task,
+            labels,
+            since,
+            now,
+            fingerprint,
+            polls_needed=0,
+        )
+        # An unseen item on the page is new; a page of handled items decides nothing.
+        if any(item_key_hash(key) not in handled for key in result.keys):
+            return False
+        return _inconclusive(task, "incomplete_page")
+    unseen = {key for key in result.keys if item_key_hash(key) not in handled}
+    accepted = parse_accepted(accepted_label, fingerprint)
+    polls_needed = max(1, -(-len(unseen) // TRIGGER_CHECK_MAX_HANDLED_PER_POLL))
+    accepted_base = accepted[2] if accepted is not None else 0
+    if len({item_key_hash(key) for key in result.keys}) > seen_label_room(
+        fingerprint, polls_needed, accepted_base, searched_from=int(since.timestamp())
+    ):
+        # The label cannot hold every key, so a partial record would hide some
+        # of them later. Keep this search bound until a complete answer
+        # resolves it.
+        if not _live_check_enabled(resolver, task, now):
+            return _inconclusive(task, "disabled")
+        await _record_unresolved(
+            deps,
+            conversation,
+            task,
+            labels,
+            since,
+            now,
+            fingerprint,
+            polls_needed=polls_needed,
+        )
+        return False
+    if not _live_check_enabled(resolver, task, now):
+        return _inconclusive(task, "disabled")
+    # The label records the poll debt and the searched-from bound. The write
+    # is conditional: a successor's newer state keeps its own.
+    await asyncio.to_thread(
+        deps.conversation_store.set_labels_if,
+        conversation.id,
+        _check_state_expected(task, labels),
+        {
+            seen_key: format_seen(
+                now,
+                result.keys,
+                fingerprint,
+                polls_needed=polls_needed,
+                accepted_base=accepted_base,
+                searched_from=int(since.timestamp()),
+            )
+        },
+    )
+    return False
 
 
 def build_run_now(
@@ -1560,34 +2337,28 @@ async def _continue_session(
     MANAGER_RECOVERY.set(None)
     start_fire_stage("session_validation", session_id=session_id)
     conv = await asyncio.to_thread(deps.conversation_store.get_conversation, session_id)
-    agent = (
-        await asyncio.to_thread(deps.agent_store.get, task.agent_id)
-        if conv is not None and conv.agent_id == task.agent_id
-        else None
-    )
-    agents_by_id = {agent.id: agent} if agent is not None and agent.bundle_location else {}
-    problem = await continued_session_problem(
-        task,
-        conv,
-        host_store=deps.host_store,
-        permission_store=deps.permission_store,
-        agents_by_id=agents_by_id,
-    )
-    if problem is not None:
-        reason, error_code = problem
-        _logger.warning("scheduled fire: task %s cannot continue its session: %s", task.id, reason)
-        await recorder.finish(
-            "failed", error=f"{reason}; {_recovery_hint(task)}", error_code=error_code
-        )
+    refusal = await continued_fire_admission_problem(deps, task, conv)
+    if refusal is not None:
+        if refusal.stage == "session":
+            _logger.warning(
+                "scheduled fire: task %s cannot continue its session: %s",
+                task.id,
+                refusal.reason,
+            )
+            await recorder.finish(
+                "failed",
+                error=f"{refusal.reason}; {_recovery_hint(task)}",
+                error_code=refusal.error_code,
+            )
+        else:
+            await recorder.finish(
+                "failed",
+                conversation_id=session_id,
+                error=refusal.reason,
+                error_code=refusal.error_code,
+            )
         return
     assert conv is not None
-    inherited = await _inherited_permission_problem(deps, task, agent, continued=True)
-    if inherited is not None:
-        reason, error_code = inherited
-        await recorder.finish(
-            "failed", conversation_id=session_id, error=reason, error_code=error_code
-        )
-        return
 
     await recorder.check()
     start_fire_stage("budget_validation", session_id=session_id)
@@ -1870,6 +2641,73 @@ async def continued_session_problem(
         permission_store=permission_store,
         agents_by_id=agents_by_id,
     )
+
+
+@dataclass(frozen=True)
+class ContinuedAdmissionProblem:
+    """A decision that refuses a continued fire before its prompt is sent."""
+
+    stage: Literal["session", "permission"]
+    reason: str
+    error_code: str
+
+
+async def continued_fire_admission_problem(
+    deps: FireDeps, task: ScheduledTask, conv: Conversation | None
+) -> ContinuedAdmissionProblem | None:
+    """Return why this session cannot be continued, or None.
+
+    Reads only; nothing is written. The continued fire and the trigger check both call it.
+    """
+    # One agent-row read serves both checks, as the continued fire's own admission does.
+    agent = (
+        await asyncio.to_thread(scoped_agent_row, deps.agent_store, task.agent_id)
+        if conv is not None and conv.agent_id == task.agent_id
+        else None
+    )
+    agents_by_id = {agent.id: agent} if agent is not None and agent.bundle_location else {}
+    problem = await continued_session_problem(
+        task,
+        conv,
+        host_store=deps.host_store,
+        permission_store=deps.permission_store,
+        agents_by_id=agents_by_id,
+    )
+    if problem is not None:
+        return ContinuedAdmissionProblem("session", *problem)
+    assert conv is not None  # a missing session is refused by continued_session_problem
+    inherited = await _inherited_permission_problem(deps, task, agent, continued=True)
+    if inherited is not None:
+        return ContinuedAdmissionProblem("permission", *inherited)
+    return None
+
+
+# Project admission labels with bounded repository keys; decline the pre-check at the cap
+# rather than admit from a partial list.
+CONTINUED_SESSION_MAX_REPOSITORIES = 64
+CONTINUED_SESSION_LABEL_KEYS: tuple[str, ...] = (
+    _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
+    CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
+    WORKTREE_ROOT_LABEL_KEY,
+    SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+    SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
+    MANAGED_REPO_LABEL_KEY,
+    *(f"{MANAGED_REPO_LABEL_KEY}.{index}" for index in range(CONTINUED_SESSION_MAX_REPOSITORIES)),
+    _LAST_TASK_ERROR_CODE_LABEL_KEY,
+    _LAST_TASK_ERROR_MESSAGE_LABEL_KEY,
+    _LAST_TASK_ERROR_AGENT_NAME_LABEL_KEY,
+    _LAST_TASK_ERROR_TITLE_LABEL_KEY,
+    _LAST_TASK_ERROR_CAUSE_LABEL_KEY,
+    _LAST_TASK_ERROR_REMEDIATION_LABEL_KEY,
+    _LAST_TASK_ERROR_ITEM_ID_LABEL_KEY,
+)
+
+
+def _trigger_check_label_keys_for(task_id: str) -> tuple[str, ...]:
+    """The exact label keys one check reads: its routing, admission, and own state labels."""
+    since_key, seen_key = trigger_check_label_keys(task_id)
+    accepted_key = trigger_check_accepted_key(task_id)
+    return (*ROUTING_LABEL_KEYS, since_key, seen_key, accepted_key, *CONTINUED_SESSION_LABEL_KEYS)
 
 
 def check_continued_session(
@@ -3534,8 +4372,12 @@ def _make_reuse_dispatch(deps: FireDeps) -> LaunchDispatch:
 
 async def _send_prompt(
     deps: FireDeps, conv: Conversation, runner_client: Any, task: ScheduledTask
-) -> None:
-    """Initialize the runner's session if needed and dispatch the task's prompt."""
+) -> bool:
+    """Initialize the runner's session if needed and dispatch the task's prompt.
+
+    :returns: Whether the runner took the prompt. A refusal is not an exception
+        here: the caller decides whether the unaccepted prompt fails its run.
+    """
     from omnigent.server.routes.sessions import (
         _dispatch_session_event_to_runner,
         _ensure_runner_session_initialized,
@@ -3571,17 +4413,19 @@ async def _send_prompt(
         )
         if result.accepted:
             log_prompt_sent(conv.id, dispatch_id=dispatch_id)
-        else:
-            log_delivery(
-                "scheduled_run_prompt_not_accepted",
-                session_id=conv.id,
-                dispatch_id=dispatch_id,
-                failure_stage="prompt_send",
-                outcome="not_sent",
-            )
-            if task.kind == "timer":
-                # The timer's run must say its wake never went in; nothing resends it.
-                raise RuntimeError(f"session {conv.id} did not accept the timer's wake")
+            await _record_prompt_accepted(deps, task, conv)
+            return True
+        log_delivery(
+            "scheduled_run_prompt_not_accepted",
+            session_id=conv.id,
+            dispatch_id=dispatch_id,
+            failure_stage="prompt_send",
+            outcome="not_sent",
+        )
+        if task.kind == "timer":
+            # The timer's run must say its wake never went in; nothing resends it.
+            raise RuntimeError(f"session {conv.id} did not accept the timer's wake")
+        return False
 
 
 def _make_managed_sandbox_dispatch(deps: FireDeps) -> LaunchDispatch:
@@ -4476,10 +5320,7 @@ class ClaimedRunExecutor:
     async def _enter_owner_identity(
         self, stack: contextlib.AsyncExitStack, task: ScheduledTask
     ) -> None:
-        if self._fire_identity is not None:
-            await stack.enter_async_context(self._fire_identity(task))
-        stack.enter_context(account_authority_scope(task.user_id, task.account_generation))
-        stack.enter_context(host_owner_scope(task.user_id, task.account_generation))
+        await enter_owner_identity(stack, task, self._fire_identity)
 
     async def _inspect_startup(self, run: ScheduledTaskRun) -> RecoveryResult | None:
         from omnigent.server.scheduled.schedule import sandbox_host_id

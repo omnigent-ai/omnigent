@@ -9,12 +9,13 @@ import logging
 import os
 import re
 import sys
+from collections.abc import Mapping
 from dataclasses import asdict
 from pathlib import Path
 from typing import TypedDict, cast
 
 from cachetools import TTLCache
-from mcp.client.stdio import get_default_environment
+from mcp.client.stdio import DEFAULT_INHERITED_ENV_VARS, get_default_environment
 
 from omnigent.host.mcp_inventory import (
     ConfiguredMcpServer,
@@ -85,10 +86,21 @@ def _expand(value: str, harness: str, env: dict[str, str]) -> str:
     return re.sub(r"\$\{([^}]+)\}", replace, value)
 
 
-def _effective_config(server: ConfiguredMcpServer) -> tuple[MCPServerConfig, Path, str]:
+def effective_mcp_config(
+    server: ConfiguredMcpServer,
+    *,
+    launch_env: Mapping[str, str] | None = None,
+) -> tuple[MCPServerConfig, Path, str]:
+    """The connection settings of one configured server.
+
+    ``launch_env`` is the environment the owning session's terminal launches with; the
+    process environment is only the fallback for host-level probes. Variable expansion,
+    credential variables and the stdio child's inherited environment all read it, so a
+    session that overrides or unsets a variable is not served the runner's value.
+    """
     raw = server.config
     harness = server.summary["harness"]
-    env = dict(os.environ)
+    env = dict(launch_env) if launch_env is not None else dict(os.environ)
     if server.plugin_root is not None:
         env["CLAUDE_PLUGIN_ROOT"] = str(server.plugin_root)
 
@@ -98,7 +110,14 @@ def _effective_config(server: ConfiguredMcpServer) -> tuple[MCPServerConfig, Pat
     kind = raw.get("type", "auto")
     if kind not in {"auto", "stdio", "http", "streamable-http", "sse"}:
         raise ValueError("unsupported transport")
-    cwd = Path.home()
+    if launch_env is None:
+        # A host-level probe resolves against the account home, as it always has.
+        cwd = Path.home()
+    elif env.get("HOME"):
+        cwd = Path(env["HOME"])
+    else:
+        # A session environment without HOME cannot say where its relative paths live.
+        raise ValueError("the launch environment has no HOME")
     if harness == "codex" and "cwd" in raw:
         if not isinstance(raw["cwd"], str):
             raise ValueError("invalid working directory")
@@ -133,9 +152,18 @@ def _effective_config(server: ConfiguredMcpServer) -> tuple[MCPServerConfig, Pat
             or not all(isinstance(arg, str) for arg in args)
         ):
             raise ValueError("invalid stdio configuration")
-        inherited = (
-            get_default_environment() if harness == "codex" else strip_runner_auth_secrets(env)
-        )
+        if harness != "codex":
+            inherited = strip_runner_auth_secrets(env)
+        elif launch_env is None:
+            inherited = get_default_environment()
+        else:
+            # Codex hands a server its own defaults from its launch environment, which
+            # can lack some of the runner's (``USER``, ``SHELL``).
+            inherited = {
+                key: env[key]
+                for key in DEFAULT_INHERITED_ENV_VARS
+                if key in env and not env[key].startswith("()")
+            }
         inherited = {k: v for k, v in inherited.items() if not k.startswith("OMNIGENT_")}
         if harness == "codex":
             variables = raw.get("env_vars", [])
@@ -162,6 +190,10 @@ def _effective_config(server: ConfiguredMcpServer) -> tuple[MCPServerConfig, Pat
     return config, cwd, transport
 
 
+# An alias of ``effective_mcp_config`` for callers that import the private name.
+_effective_config = effective_mcp_config
+
+
 class HostMcpTools:
     def __init__(self) -> None:
         self._slots = asyncio.Semaphore(2)
@@ -173,7 +205,7 @@ class HostMcpTools:
         servers = await asyncio.to_thread(configured_mcp_servers)
         server = find_configured_server(harness, name, plugin, source_id, servers=servers)
         try:
-            config, cwd, transport = _effective_config(server)
+            config, cwd, transport = effective_mcp_config(server)
         except PermissionError:
             return _result("needs_auth")
         except (ValueError, TypeError):

@@ -101,6 +101,9 @@ _MCP_CONFIG_FILE = "bridge.json"
 # prep time (the Omnigent URL + auth do not change across thread rotations),
 # whereas ``state.json`` mutates on every turn/thread change.
 _POLICY_HOOK_FILE = "policy_hook.json"
+# What the latest app-server launch added to the runner's filtered environment,
+# so a reader can rebuild the environment the session's harness runs in.
+_LAUNCH_ENV_FILE = "launch_env.json"
 _BRIDGE_ROOT = native_bridge_common.native_bridge_data_dir() / "codex-native"
 _ORPHAN_RETENTION_SECONDS = 7 * 24 * 60 * 60
 
@@ -546,6 +549,76 @@ def read_policy_hook_config(bridge_dir: Path) -> dict[str, object] | None:
     if not isinstance(raw, dict):
         return None
     return raw
+
+
+def _environment_digest(environment: Mapping[str, str]) -> str:
+    """A digest identifying one environment's exact contents."""
+    return hashlib.sha256(json.dumps(sorted(environment.items())).encode("utf-8")).hexdigest()
+
+
+def write_launch_env(
+    bridge_dir: Path, base: Mapping[str, str], launched: Mapping[str, str]
+) -> None:
+    """
+    Record how one app-server launch's environment differs from *base*.
+
+    Like ``policy_hook.json``, the record stays in the private bridge dir. A
+    previous launch's record is removed first, so a failed write leaves none,
+    and a digest of *base* lets a reader refuse a base that has since changed.
+
+    :param bridge_dir: Native Codex bridge directory.
+    :param base: The runner's filtered Codex environment at launch.
+    :param launched: The environment the app-server is spawned with.
+    :returns: None.
+    """
+    path = bridge_dir / _LAUNCH_ENV_FILE
+    with contextlib.suppress(FileNotFoundError):
+        path.unlink()
+    payload = {
+        "base": _environment_digest(base),
+        "set": {key: value for key, value in launched.items() if base.get(key) != value},
+        "unset": sorted(key for key in base if key not in launched),
+    }
+    bridge_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f"{_LAUNCH_ENV_FILE}.", dir=str(bridge_dir))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, sort_keys=True)
+            handle.write("\n")
+        os.replace(tmp_name, path)
+    finally:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+
+
+def read_launch_env(bridge_dir: Path, base: Mapping[str, str]) -> dict[str, str] | None:
+    """
+    Rebuild the session's latest app-server launch environment over *base*.
+
+    :param bridge_dir: Native Codex bridge directory.
+    :param base: The runner's filtered Codex environment now.
+    :returns: The launch environment, or ``None`` when no readable record exists
+        or *base* differs from the one the launch started from.
+    """
+    from omnigent.spec.skill_sources import read_config_text
+
+    try:
+        payload = json.loads(read_config_text(bridge_dir / _LAUNCH_ENV_FILE))
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(payload, dict) or payload.get("base") != _environment_digest(base):
+        return None
+    added, removed = payload.get("set"), payload.get("unset")
+    if not (
+        isinstance(added, dict)
+        and all(isinstance(key, str) and isinstance(value, str) for key, value in added.items())
+        and isinstance(removed, list)
+        and all(isinstance(key, str) for key in removed)
+    ):
+        return None
+    environment = {key: value for key, value in base.items() if key not in removed}
+    environment.update(added)
+    return environment
 
 
 def socket_path_for_bridge_dir(bridge_dir: Path) -> Path:

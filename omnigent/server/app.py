@@ -2780,6 +2780,7 @@ def create_app(
     )
 
     from omnigent.server.server_config import (
+        automation_trigger_check_max_skip_seconds,
         automation_trigger_poll_minutes,
         load_branding_snapshot,
         load_picker_curation,
@@ -2793,6 +2794,11 @@ def create_app(
     picker_curation = load_picker_curation(resolved_server_config)
     title_instructions = session_title_instructions(resolved_server_config)
     trigger_poll_minutes = automation_trigger_poll_minutes(resolved_server_config)
+    from omnigent.server.scheduled.trigger_check import TriggerPollSettings
+
+    trigger_poll_defaults = TriggerPollSettings(
+        check_max_skip_seconds=automation_trigger_check_max_skip_seconds(resolved_server_config),
+    )
     read_only_hosts = read_only_code_hosts(resolved_server_config)
     resolved_feature_flags = feature_flags or resolve_feature_flags()
     if harness_install is None:
@@ -3175,8 +3181,27 @@ def create_app(
                 build_on_missed,
                 build_run_now,
                 build_session_busy,
+                build_trigger_check,
+            )
+            from omnigent.server.scheduled.trigger_check import TriggerPollResolver
+            from omnigent.server.scheduled.trigger_check_adapters import (
+                register_builtin_trigger_check_adapters,
             )
 
+            # The same resolver the trigger checks read, so the fire path's
+            # flag-gated refusal recording matches them; built before the deps
+            # that capture it.
+            trigger_poll = TriggerPollResolver(
+                # The app's current flags, read at each use, so replacing them
+                # turns checks on or off without a restart.
+                feature_enabled=lambda: app_inst.state.feature_flags.enabled(
+                    Feature.TRIGGER_MCP_CHECK
+                ),
+                defaults=trigger_poll_defaults,
+                hook=(
+                    scheduled_task_dispatch or ScheduledTaskDispatchHooks()
+                ).trigger_poll_settings,
+            )
             fire_deps = FireDeps(
                 scheduled_task_store=scheduled_task_store,
                 agent_store=agent_store,
@@ -3200,6 +3225,7 @@ def create_app(
                 project_store=project_store,
                 single_user_owner=RESERVED_USER_LOCAL if auth_provider is not None else None,
                 host_reconnect_grace_s=dispatch_config.host_reconnect_grace_seconds,
+                trigger_poll_resolver=trigger_poll,
             )
             if not automations_v2_enabled:
                 # Legacy Run now uses this fire path, including for paused tasks.
@@ -3217,6 +3243,8 @@ def create_app(
                     fire_deps, fire_identity=dispatch_hooks.fire_identity
                 )
 
+                register_builtin_trigger_check_adapters()
+
                 scheduled_task_scheduler = PersistentTaskScheduler(
                     store=scheduled_task_store,
                     on_fire=dispatch_hooks.on_fire or executor.fire,
@@ -3230,6 +3258,13 @@ def create_app(
                         build_busy_until(fire_deps) if dispatch_hooks.on_fire is None else None
                     ),
                     session_busy=build_session_busy(fire_deps),
+                    # Like busy checks, the check assumes the built-in executor's delivery.
+                    trigger_check=(
+                        build_trigger_check(fire_deps, trigger_poll, dispatch_hooks.fire_identity)
+                        if dispatch_hooks.on_fire is None
+                        else None
+                    ),
+                    trigger_poll=trigger_poll,
                     groups_events=dispatch_hooks.groups_events,
                     poll_seconds=dispatch_config.poll_seconds,
                     renewal_seconds=dispatch_config.renewal_seconds,

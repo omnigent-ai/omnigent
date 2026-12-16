@@ -7,13 +7,14 @@ import json
 import sys
 from contextlib import suppress
 from dataclasses import asdict
+from pathlib import Path
 
 import psutil
 import pytest
 
 from omnigent.host import mcp_tools
 from omnigent.host.mcp_inventory import ConfiguredMcpServer
-from omnigent.host.mcp_tools import HostMcpTools, _effective_config
+from omnigent.host.mcp_tools import HostMcpTools, effective_mcp_config
 from tests.budgets import budget
 
 SERVER_SCRIPT = """import json, os, subprocess, sys, time
@@ -121,7 +122,7 @@ async def test_stdio_caps_pagination_private_output_and_cleanup(
 async def test_timeout_reaps_stdio_tree(tmp_path, monkeypatch, startup_delay):
     entry = _stdio(tmp_path, HANG="1", STARTUP_DELAY=str(startup_delay))
     monkeypatch.setattr(mcp_tools, "configured_mcp_servers", lambda: [entry])
-    config, cwd, transport = _effective_config(entry)
+    config, cwd, transport = effective_mcp_config(entry)
     payload = json.dumps({"config": asdict(config), "cwd": str(cwd), "transport": transport})
     worker = asyncio.create_task(mcp_tools._probe_worker(payload))
 
@@ -251,16 +252,16 @@ def test_effective_config_expansion_and_inheritance(tmp_path, monkeypatch):
         }
     )
     entry.plugin_root = tmp_path
-    config, _cwd, _transport = _effective_config(entry)
+    config, _cwd, _transport = effective_mcp_config(entry)
     assert config.command == f"{tmp_path}/run"
     assert config.args == ["fallback"]
     assert config.env["TOKEN"] == "value"
     assert "OMNIGENT_RUNNER_TOKEN" not in config.env
-    config, _, _ = _effective_config(
+    config, _, _ = effective_mcp_config(
         _entry({"command": "fixture", "env_vars": ["EXPLICIT_TOKEN"]}, harness="codex")
     )
     assert config.env["EXPLICIT_TOKEN"] == "value"
-    config, _, _ = _effective_config(
+    config, _, _ = effective_mcp_config(
         _entry(
             {
                 "url": "https://example.test/mcp",
@@ -271,7 +272,7 @@ def test_effective_config_expansion_and_inheritance(tmp_path, monkeypatch):
         )
     )
     assert config.headers == {"Authorization": "Bearer value", "X-Token": "value"}
-    config, _, _ = _effective_config(
+    config, _, _ = effective_mcp_config(
         _entry({"command": "fixture", "args": ["${env:EXPLICIT_TOKEN}"]}, harness="cursor")
     )
     assert config.args == ["value"]
@@ -425,3 +426,24 @@ async def test_source_id_also_requires_matching_name_and_plugin(monkeypatch, nam
     monkeypatch.setattr(mcp_tools, "configured_mcp_servers", lambda: [entry])
     with pytest.raises(LookupError):
         await HostMcpTools().probe("claude", name, plugin, "a" * 64)
+
+
+def test_a_host_probe_keeps_the_account_home_without_home_set(tmp_path, monkeypatch):
+    # A host-level probe resolves relative paths against the account home even when
+    # HOME is unset; a session's own environment without HOME cannot say where its
+    # relative paths live, so it is refused rather than resolved against the cwd.
+    account_home = tmp_path / "account"
+    account_home.mkdir()
+    monkeypatch.delenv("HOME", raising=False)
+    monkeypatch.setattr(Path, "home", lambda: account_home)
+    entry = _entry({"command": "fixture", "cwd": "work"}, harness="codex")
+
+    _config, cwd, _transport = effective_mcp_config(entry)
+    assert cwd == account_home / "work"
+
+    with pytest.raises(ValueError, match="no HOME"):
+        effective_mcp_config(entry, launch_env={"PATH": "/usr/bin"})
+    _config, cwd, _transport = effective_mcp_config(
+        entry, launch_env={"HOME": str(tmp_path / "session")}
+    )
+    assert cwd == tmp_path / "session" / "work"

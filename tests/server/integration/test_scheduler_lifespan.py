@@ -859,3 +859,33 @@ async def test_shutdown_during_legacy_read_does_not_wait_or_arm_late_timers(
     assert not scheduler.is_started
     assert scheduler.job_count == 0
     assert scheduler.next_run_at(task.id) is None
+
+
+async def test_trigger_checks_follow_the_apps_current_feature_flags(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The scheduler's trigger-check resolver reads the app's current flags at
+    # each use, so replacing them turns checks on and off without a restart.
+    from types import SimpleNamespace
+
+    from omnigent.server.feature_flags import resolve_feature_flags
+
+    monkeypatch.delenv("OMNIGENT_FEATURES", raising=False)
+    app = _build_app(db_uri, tmp_path, scheduled_task_store=SqlAlchemyScheduledTaskStore(db_uri))
+    on = resolve_feature_flags({"OMNIGENT_FEATURES": "trigger_mcp_check"})
+    off = resolve_feature_flags({"OMNIGENT_FEATURES": "-trigger_mcp_check"})
+    task = SimpleNamespace(id=_uid("flag-follows"), workspace_id=0, prompt="")
+    async with app.router.lifespan_context(app):
+        scheduler = app.state.scheduled_task_scheduler
+        assert isinstance(scheduler, PersistentTaskScheduler)
+        resolver = scheduler._trigger_poll
+
+        app.state.feature_flags = off
+        assert resolver.resolve(task, 0).check_enabled is False
+        app.state.feature_flags = on
+        assert resolver.resolve(task, 0).check_enabled is True
+        app.state.feature_flags = off
+        assert resolver.resolve(task, 0).check_enabled is False

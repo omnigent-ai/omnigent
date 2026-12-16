@@ -25,6 +25,7 @@ from omnigent.server.server_config import (
     BRANDING_ASSET_MAX_DIMENSION,
     BRANDING_ASSET_MAX_FRAMES,
     BRANDING_ASSETS_DIRNAME,
+    automation_trigger_check_max_skip_seconds,
     automation_trigger_poll_minutes,
     branding_config,
     branding_logo_asset,
@@ -341,6 +342,26 @@ def test_automation_trigger_poll_minutes(value: int) -> None:
 def test_automation_trigger_poll_minutes_rejects_invalid_values(value: object) -> None:
     with pytest.raises(ValueError, match="integer from 10 to 240"):
         automation_trigger_poll_minutes({"automation_trigger_poll_minutes": value})
+
+
+def test_automation_trigger_check_max_skip_seconds_defaults_and_clamps() -> None:
+    assert automation_trigger_check_max_skip_seconds({}) == 3600
+    assert (
+        automation_trigger_check_max_skip_seconds(
+            {"automation_trigger_check_max_skip_seconds": 10}
+        )
+        == 300
+    )
+    assert (
+        automation_trigger_check_max_skip_seconds(
+            {"automation_trigger_check_max_skip_seconds": 10**6}
+        )
+        == 86400
+    )
+    with pytest.raises(ValueError, match="must be an integer"):
+        automation_trigger_check_max_skip_seconds(
+            {"automation_trigger_check_max_skip_seconds": "3600"}
+        )
 
 
 def test_session_title_instructions_accepts_trimmed_string() -> None:

@@ -5280,6 +5280,46 @@ class SqlAlchemyConversationStore(ConversationStore):
                     )
             return [row[0] for row in ap_sess.execute(stmt).all()]
 
+    def set_labels_if(
+        self,
+        conversation_id: str,
+        expected: Mapping[str, str | None],
+        updates: dict[str, str],
+        deletes: Sequence[str] = (),
+    ) -> bool:
+        """Upsert ``updates`` and delete ``deletes`` only while ``expected`` still holds.
+
+        One transaction, portable across dialects (no ``RETURNING``): the
+        conversation row is locked, the current value of every expected key is
+        read inside the transaction, and only when each equals the caller's
+        expectation — ``None`` meaning absent — are the updates applied and the
+        deletes removed. A concurrent writer that changed any expected key makes
+        the whole write a no-op returning ``False``, so a stale write is
+        harmless however late it lands.
+        """
+        reject_recovery_labels([*updates, *deletes])
+        stamp = now_epoch()
+
+        def write(session: Session) -> bool:
+            self._lock_conversation(session, conversation_id)
+            current = _fetch_labels(session, conversation_id, keys=tuple(expected))
+            for key, value in expected.items():
+                if current.get(key) != value:
+                    return False
+            if updates:
+                _upsert_labels(session, conversation_id, updates, stamp)
+            for key in deletes:
+                session.execute(
+                    delete(SqlConversationLabel).where(
+                        SqlConversationLabel.workspace_id == current_workspace_id(),
+                        SqlConversationLabel.conversation_id == conversation_id,
+                        SqlConversationLabel.key == key,
+                    )
+                )
+            return True
+
+        return run_write_transaction(self._conv_session_immediate, "set_labels_if", write)
+
     def delete_label(
         self,
         conversation_id: str,

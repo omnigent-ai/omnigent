@@ -422,8 +422,8 @@ It records `succeeded` once the prompt is delivered, without waiting for the tur
 Trigger automations are the exception. A trigger automation is such a task whose
 prompt starts with the opening sentence of a Jira, Slack, GitHub, Linear, PagerDuty or
 Google Calendar trigger template, the same check the web form uses. The database scheduler
-checks a trigger again two minutes after each poll (`TRIGGER_POLL_SECONDS`)
-instead of on its saved schedule, though never past the schedule's next
+checks a trigger again after each poll's interval (`TRIGGER_POLL_SECONDS`, two minutes by
+default; see [Trigger polling settings](#trigger-polling-settings)) instead of on its saved schedule, though never past the schedule's next
 occurrence: a schedule that ends (`COUNT` or `UNTIL`) still ends the trigger,
 and its last occurrence is sent even while the session is busy. It also
 configures the store so that a trigger
@@ -443,6 +443,91 @@ poll does not act as the owner. A failed check sends the prompt. Other continued
 tasks, legacy timers and a scheduler with a custom `on_fire` hook (it has no busy
 check) follow the saved schedule, and so does Run now. Of these, only an
 automation whose [overlap mode](#overlap-mode) is `skip` skips an occurrence.
+
+With the `trigger_mcp_check` feature on (default off), a due trigger poll of an eligible
+source (a registered adapter, a session, and a poll recorded within the last hour) first
+asks the session's runner for one coarse search. A complete answer with no unseen items
+skips the poll; anything else sends it. Each check costs at most two `tools/list`s (the
+session's own, and the harness's only when the session's listing serves no usable search
+tool), five `tools/call`s, and one conditional label write. Each request names what the
+runner may send back (the adapter's search tools for a listing, the reply fields it reads
+for a call); the runner sends only that and marks the reply, and a reply without the mark,
+over 32 KiB, or over the tool caps is no answer. Through the harness, the listing
+starts each matching server (at most 8) and each call starts its server again, so one
+check can start up to 13 server processes or connections; with a 30-second cadence that
+is up to twice a minute per trigger. A deployment's hook registers or
+replaces adapters and supplies per-trigger settings: `check_enabled` (opt a trigger out),
+`check_max_skip_seconds` (the safety net, default 3600, never below the base interval),
+and `check_seconds` — a check cadence, clamped to 30 through 600, that applies only while
+the trigger's checks can run. With a cadence, the next due time is the cadence after the
+last check or poll, so nothing-new checks skip more often, while an undecided check never
+speeds full polls: it sends one only once the base interval has passed since the last
+actual poll, and otherwise waits for the next check. With the feature off, or no cadence
+set, the schedule is exactly what it is without this feature, and the hook is not called.
+Built-in adapters: GitHub (verified against the official server v2.3.0), Jira
+(`searchJiraIssuesUsingJql`, unverified against a live server), Slack
+(`slack_search_public_and_private` per channel, verified, index lag well under the
+5-minute overlap) and Linear (`list_issues`, verified). Sources with no adapter, or a
+check that declines, poll as before. Checks run only for these and for adapters a
+deployment registers with `register_trigger_check_adapter`.
+
+Every stored value starts with a fingerprint of the trigger's source, event, scope and
+scope operator; a value written for another configuration is ignored, and a pending
+check started for one is discarded when the trigger is edited. Three labels on the
+manager session hold each trigger's state, named with the first 16 hex characters of
+the SHA-256 of the trigger's task ID:
+
+- `omnigent.trigger_check.since.<digest>`: `<fingerprint> <ISO 8601 UTC>`, the time of
+  the last "nothing new" answer.
+- `omnigent.trigger_check.seen.<digest>`: `<fingerprint> <ISO 8601 UTC> <polls needed>
+  <acceptance base> <searched-from> <hash>...` — the last check that sent a poll, how
+  many accepted polls cover its keys (one poll handles at most 10), the acceptance
+  count it measured from, the bound its search started at, and the first 10 hex
+  characters of the SHA-256 of each reported key. More keys than the 256-character
+  cap holds, or an incomplete page whose total is unknown, leaves an unresolved
+  marker instead: no hashes, and the polls owed (an over-capacity answer) or zero
+  (an incomplete one). The marker keeps the window at its bound until its polls are
+  counted or — for the zero-debt one — a complete answer resolves it on the
+  once-per-safety-net-window retry; an incomplete check that declines logs
+  `incomplete_marker`.
+- `omnigent.trigger_check.accepted.<digest>`: `<fingerprint> <run id> <start>
+  <count>`, the accepted poll the window anchors on and how many accepted polls of
+  the configuration have been counted. Only an accepted dispatch writes it; a
+  refused prompt never counts. An accepted prompt counts as coverage even if the
+  agent then stops early or fails, so work it left undone waits for the
+  safety-net poll, not the next normal poll.
+
+Every write a check makes is one conditional store transaction: it applies only while
+the since, seen and accepted labels still hold the values the check read, so a stale
+write is a no-op however late it lands, and a store without the primitive never checks.
+The accepted-poll count a delivered prompt records is a plain label write; a check that
+read the label before it lands makes its own write a no-op, so that race costs at most
+an extra poll. The
+coverage labels' provenance is the server-first rollout: every server replica must run
+a version that rejects client writes to these three namespaces — labels patches and
+create-time stripping both do — before the feature is enabled, because only servers
+write them. Hosts and runners may lag; that is already handled. A label written by an
+older server before the rollout is the one residual risk: it is client-reachable,
+unauthenticated, and bounded by the safety-net poll. Enable `trigger_mcp_check` only
+after every server replica runs this version. Before enabling it for the first time,
+after that upgrade, check that no such label exists:
+`SELECT count(*) FROM conversation_labels WHERE substr(key, 1, 23) = 'omnigent.trigger_check.'`
+should return zero, since only an enabled check writes them. Any row it finds came from a
+client and can be deleted.
+
+The check acts with the owner's identity, under the same admission a continued fire
+applies, and refuses what a fire would refuse. Each check that ends without a definite
+answer logs `scheduled_trigger_check_inconclusive` with a `reason`: `disabled`,
+`no_runner`, `tools_unavailable`, `adapter_declined`, `call_failed`, `result_unknown`,
+`timeout`, `error`, `not_authorized`, `no_window`, `no_conditional_label_write`,
+`state_changed` or `concurrency_limit`; the poll is sent in each case. A skipped check
+logs `scheduled_run_skipped_trigger_check` and records no run. The check has one
+20-second deadline covering identity entry, the check and identity exit, with a
+scheduler backstop 30 seconds after it started. On the runner, harness connections are
+request-scoped: each check opens its matching servers, lists or calls, and closes them
+— stdio children reaped — before the route returns, so nothing persists between
+checks.
+
 If the replica stops before recording, recovery finds no session on the run and
 records `failed`; it never resends. A first run of such a task records its
 session on the task once the session exists and its owner is granted, so a run
@@ -960,6 +1045,7 @@ it leaves out use the defaults:
 | `dispatch_enabled()` | Whether this replica may dispatch. Checked at the start of each poll. See [Pausing dispatch](#pausing-dispatch). | Always on |
 | `poll_interval()` | Seconds to wait before the next poll, read before each wait. Overrides `poll_seconds` without a restart. | `poll_seconds` |
 | `fire_stagger()` | Seconds past its scheduled time over which a task's fire is spread, read at each poll. See [Fire stagger](#fire-stagger). | No stagger |
+| `trigger_poll_settings(task)` | Whether its trigger check is enabled, its safety-net window, and its optional check cadence. Read on every due trigger poll and each schedule computation; not called with the feature flag off. See [Trigger polling settings](#trigger-polling-settings). | The server configuration, then the feature flag |
 
 Replace `on_fire` and `on_expired` together or not at all. `fire_identity` only
 works with the built-in executor; a replacement executor acts as the owner itself.
@@ -968,6 +1054,34 @@ Give each app its own scheduled-task store object. `create_app()` sets that
 object's scheduling mode, so a shared object lets one app overwrite another's
 mode. Separate objects can share a database, as long as every replica uses the
 same mode.
+
+### Trigger polling settings
+
+A trigger's check settings come from three sources, in order: the deployment's
+`trigger_poll_settings(task)` hook, the server configuration, and built-in defaults.
+The `trigger_mcp_check` feature flag is a prerequisite: the check runs only while it
+is on, and `check_enabled` can only restrict it, so `False` opts a trigger out while
+`True` never enables a check the flag has turned off. A deployment rolls out per
+trigger by turning the feature on and answering `False` for the triggers not yet
+included. The server configuration key is `automation_trigger_check_max_skip_seconds`
+(default 3600, clamped to 300 through 86400, and never below the trigger's base poll
+interval); it must be an integer, and any other value fails at startup. The trigger's
+base poll interval is whatever the schedule computes without this feature — this
+feature adds no setting for it. The hook returns a `TriggerPollSettings`, whose
+fields are each optional: `None` leaves a field to the next source. Its values are
+clamped the same way, and `check_seconds` (a per-trigger check cadence, 30 through
+600) applies only while the trigger's checks can run.
+
+The hook runs on every due trigger poll and on each schedule computation while the
+feature is on, so it must be cheap: serve it from a cached snapshot. It must not
+raise. A raising hook, or one that returns anything other than `TriggerPollSettings`,
+is treated as unset for that call and logged once per poll pass. Turning a trigger's
+check off through the hook, or turning the feature off, stops its pending check at
+the next poll, and before its next runner call or label write. With the flag off the
+hook is not called and the schedule is exactly what it is without this feature.
+
+The safety-net window is read when each due poll is decided, so a change applies to
+the next poll. It does not change the busy-check timings.
 
 ### Host ownership
 

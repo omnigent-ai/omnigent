@@ -20,7 +20,7 @@ import logging
 import os
 import shlex
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -133,6 +133,13 @@ def _resolve_databricks_token(profile: str) -> str:
 # time to come back; short enough that recovery isn't delayed
 # excessively.
 _CIRCUIT_BREAKER_COOLDOWN_SECONDS = 30.0
+
+# Bound for ``McpServerConnection.abandon`` to give a cancelled lifecycle's
+# unwinding — which terminates a stdio subprocess — time to finish.
+_ABANDON_TIMEOUT_SECONDS = 10.0
+# Abandoned lifecycles still unwinding past that bound, held until they finish so
+# their cleanup is never garbage-collected midway.
+_UNWINDING_LIFECYCLES: set[asyncio.Task[Any]] = set()
 
 
 class McpServerDisabledError(Exception):
@@ -489,6 +496,48 @@ class _TransportErrorRecordingStream(httpx.AsyncByteStream):
         await self._inner.aclose()
 
 
+def _refuse_sdk_default_gap(env: Mapping[str, str]) -> None:
+    """Refuse an exact stdio environment the SDK would silently complete.
+
+    The SDK's stdio transport fills its default variables (PATH, HOME, ...) into
+    any environment that omits them, so an ``exact_env`` caller whose session
+    environment lacks one would get the runner's value instead of the session's.
+    Such an environment cannot be reproduced exactly; the connection is refused.
+    """
+    from mcp.client.stdio import get_default_environment
+
+    missing = sorted(set(get_default_environment()) - set(env))
+    if missing:
+        raise ValueError(
+            "the environment omits SDK default variables the child would "
+            f"inherit elsewhere: {', '.join(missing)}"
+        )
+
+
+def _exact_stdio_command(
+    command: str, args: Sequence[str], env: Mapping[str, str]
+) -> tuple[str, list[str]]:
+    """The command that runs ``command`` with exactly ``env``.
+
+    The SDK's stdio transport fills its default variables the session's environment
+    lacks (``USER``, ``SHELL``, ...) with the runner's values; on POSIX the child
+    unsets them again through ``env -u``. A missing ``PATH``, which decides how the
+    command itself is found, or a platform without ``/usr/bin/env`` is refused.
+    """
+    from mcp.client.stdio import get_default_environment
+
+    missing = sorted(set(get_default_environment()) - set(env))
+    if not missing:
+        return command, list(args)
+    if "PATH" in missing or os.name != "posix" or not os.path.isfile(_ENV_COMMAND):
+        _refuse_sdk_default_gap(env)
+    unset = [flag for name in missing for flag in ("-u", name)]
+    return _ENV_COMMAND, [*unset, "--", command, *args]
+
+
+_ENV_COMMAND = "/usr/bin/env"
+
+
 @dataclass
 class McpServerConnection:
     """
@@ -510,6 +559,9 @@ class McpServerConnection:
     cwd: Path | None = None
     # Explicit harness transports must not be inferred from the URL path.
     http_transport: str = "auto"
+    # Start stdio servers with exactly ``config.env`` — no merge of the runner's
+    # variables — for callers that resolved the owning session's environment.
+    exact_env: bool = False
     # Limited discovery follows pagination without populating the shared full-tool cache.
     discovery_limit: int | None = None
     # Elicitation callback invoked when the MCP server sends
@@ -572,6 +624,9 @@ class McpServerConnection:
         default=None, init=False, repr=False
     )
     _discovered_tools: list[McpToolDef] = field(default_factory=list, init=False, repr=False)
+    # Whether the last discovery stopped at its limit with more tools known to exist,
+    # so a caller can refuse to reason about a truncated listing.
+    _discovery_overflowed: bool = field(default=False, init=False, repr=False)
     _breaker: _CircuitBreaker = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -938,6 +993,7 @@ class McpServerConnection:
             raise RuntimeError("MCP session not initialized — call connect() first")
         tools_result = await self._session.list_tools()
         tools = list(tools_result.tools)
+        overflowed = False
         if self.discovery_limit is not None:
             seen_cursors: set[str] = set()
             while tools_result.nextCursor and len(tools) < self.discovery_limit:
@@ -947,10 +1003,12 @@ class McpServerConnection:
                 seen_cursors.add(cursor)
                 tools_result = await self._session.list_tools(cursor=cursor)
                 tools.extend(tools_result.tools)
+            overflowed = tools_result.nextCursor is not None or len(tools) > self.discovery_limit
             tools = tools[: self.discovery_limit]
         else:
             self._update_cache(tools)
         self._discovered_tools = tools
+        self._discovery_overflowed = bool(overflowed)
         _logger.info(
             "MCP server %r: discovered %d tool(s)",
             self.config.name,
@@ -980,6 +1038,38 @@ class McpServerConnection:
         self._close_event = None
         self._ready_future = None
         self._session = None
+
+    async def abandon(self) -> None:
+        """
+        Cancel a lifecycle that never reached steady state, bounded.
+
+        :meth:`close` waits for the lifecycle task to observe its close event,
+        which a transport stuck in ``initialize()`` never does. Cancelling the
+        task instead unwinds its ``AsyncExitStack`` on the task that entered it,
+        terminating a stdio subprocess. The wait for that unwinding is bounded,
+        so a server that even ignores cancellation cannot hold its caller; a
+        task still running past the bound is left to finish on its own.
+        """
+        task = self._lifecycle_task
+        self._lifecycle_task = None
+        self._close_event = None
+        self._ready_future = None
+        self._session = None
+        if task is None or task.done():
+            return
+        task.cancel()
+        # ``asyncio.wait`` never raises the task's own cancellation and does
+        # not cancel it on timeout, unlike ``wait_for``.
+        _done, pending = await asyncio.wait({task}, timeout=_ABANDON_TIMEOUT_SECONDS)
+        if pending:
+            _UNWINDING_LIFECYCLES.add(task)
+            task.add_done_callback(_UNWINDING_LIFECYCLES.discard)
+            _logger.error(
+                "MCP server %r: cancellation did not finish within %.1fs; "
+                "its cleanup continues in the background",
+                self.config.name,
+                _ABANDON_TIMEOUT_SECONDS,
+            )
 
     def _check_cache(self) -> list[McpToolDef] | None:
         """
@@ -1338,18 +1428,28 @@ class McpServerConnection:
                 f"MCP server {self.config.name!r} transport='stdio' but command is "
                 "None — validator should have caught this"
             )
+        command, args = self.config.command, list(self.config.args)
+        if self.exact_env:
+            command, args = _exact_stdio_command(command, args, self.config.env)
         params = StdioServerParameters(
-            command=self.config.command,
-            args=list(self.config.args),
+            command=command,
+            args=args,
             cwd=self.cwd,
             # ``env=None`` inherits the SDK's ``get_default_environment``
             # allowlist (no runner-auth secret). The ``config.env`` branch
             # overlays author-declared vars (e.g. ``GITHUB_TOKEN``) on the
             # full parent env, so strip the runner tunnel binding token
             # first: an MCP server command is spec-author code.
-            env=(strip_runner_auth_secrets(os.environ) | self.config.env)
-            if self.config.env
-            else None,
+            env=(
+                # An exact env is the session's own; never merge the runner's.
+                dict(self.config.env)
+                if self.exact_env
+                else (
+                    (strip_runner_auth_secrets(os.environ) | self.config.env)
+                    if self.config.env
+                    else None
+                )
+            ),
         )
         read_stream, write_stream = await stack.enter_async_context(stdio_client(params))
         return read_stream, write_stream
