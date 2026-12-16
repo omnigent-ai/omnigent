@@ -86,6 +86,14 @@ class _ProcessLogFileHandler(logging.FileHandler):
     _omnigent_process_log_path: str
 
 
+#: Marks the CLI diagnostics (``cli-*.log``) file handler, so a process log
+#: configured later in the same process can take its package loggers over.
+CLI_DIAGNOSTICS_HANDLER_ATTR = "_omnigent_cli_diagnostics_log"
+#: Logger the CLI diagnostics handler keeps once a process log takes over: CLI
+#: start, fatal-error and exception records still land in ``cli-*.log``.
+CLI_DIAGNOSTICS_LOGGER = "omnigent.cli_diagnostics"
+
+
 DEFAULT_LOG_SOURCE_WIDTH = 32
 DEFAULT_LOG_FUNC_WIDTH = 18
 DEFAULT_LOG_PREFIX_FORMAT = (
@@ -1100,6 +1108,7 @@ def configure_process_logging(
         if not logger.propagate or not root:
             for handler in handlers:
                 _add_handler_once(logger, handler)
+            _hand_off_cli_diagnostics_log(logger, destination=destination, path=path)
 
     # Mirror the file handler's reach with the optional debug-log upload sink,
     # so it captures the same records this process writes to disk.
@@ -1138,6 +1147,29 @@ def _debug_sink_target_loggers(logger_names: Sequence[str], *, root: bool) -> li
         if not logger.propagate or not root:
             targets.append(logger)
     return targets
+
+
+def _hand_off_cli_diagnostics_log(logger: logging.Logger, *, destination: str, path: Path) -> None:
+    """Stop *logger* writing every record to ``cli-*.log`` as well as *path*.
+
+    A long-lived ``omnigent server`` or foreground host runs inside the CLI
+    process, whose diagnostics handler already sits on the ``omnigent`` logger.
+    Leaving it there handles each record twice, on the event loop, into two
+    files; the rotating handler's per-record size check alone makes several
+    GIL-releasing syscalls. The process log now holds every such record, so the
+    diagnostics handler moves to :data:`CLI_DIAGNOSTICS_LOGGER`: ``cli-*.log``
+    keeps the CLI's own start, fatal-error and exception records (which also
+    reach *path* through propagation) and the records written before this call.
+    """
+    moved = [h for h in logger.handlers if getattr(h, CLI_DIAGNOSTICS_HANDLER_ATTR, False)]
+    if not moved:
+        return
+    diagnostics = logging.getLogger(CLI_DIAGNOSTICS_LOGGER)
+    for handler in moved:
+        logger.removeHandler(handler)
+        if handler not in diagnostics.handlers:
+            diagnostics.addHandler(handler)
+    diagnostics.info("%s logs continue in %s", destination, path)
 
 
 def _add_handler_once(logger: logging.Logger, handler: logging.Handler) -> None:
