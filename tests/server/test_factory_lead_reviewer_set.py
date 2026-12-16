@@ -117,6 +117,35 @@ async def test_a_choice_the_owner_made_stays_theirs_even_once_cleared(
     assert _reviewer(client, project) is None
 
 
+async def test_the_router_check_reuses_the_session_it_read(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without a conversation, live_router_session reads the router's session as before;
+    given that very session, it reads nothing more; given another, it ignores it."""
+    client, project, _, lead = await _team(client_for, db_uri)
+    factory = client._transport.app.state.factory
+    store = factory.conversation_store
+    source, _ = _session_of(lead)
+    other, _ = _session_of(_agent_in(db_uri, project))
+    stored = factory.project(project)
+    real_get = store.get_conversation
+    given, unrelated = real_get(source), real_get(other)
+    reads: list[str] = []
+
+    def counted(session_id: str, **kwargs: Any) -> Any:
+        reads.append(session_id)
+        return real_get(session_id, **kwargs)
+
+    monkeypatch.setattr(store, "get_conversation", counted)
+    for conversation, expected in ((None, [source]), (given, []), (unrelated, [source])):
+        reads.clear()
+        router = factory.live_router_session(stored, conversation=conversation)
+        assert router is not None and router.id == source
+        assert reads == expected
+
+
 @pytest.mark.parametrize(
     "caller",
     [

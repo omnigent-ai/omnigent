@@ -30,7 +30,7 @@ def test_a_decimal_session_id_is_compared_as_given(header: str, accepted: bool) 
         conversation_store=sessions,
         project=lambda _project_id: project,
         project_active=lambda _project: True,
-        live_router_session=lambda _project: source,
+        live_router_session=lambda _project, conversation=None: source,
         require_coordination=lambda *args, **kwargs: checked.append(args),
     )
     request = SimpleNamespace(

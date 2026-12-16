@@ -120,6 +120,12 @@ COORDINATION_LABEL_KEYS = (
     PROJECT_IDENTITY_LABEL_KEY,
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
 )
+#: The labels that say whether a session still works as its identity.
+LIVE_IDENTITY_LABEL_KEYS = (
+    PROJECT_IDENTITY_LABEL_KEY,
+    PROJECT_IDENTITY_PENDING_LABEL_KEY,
+    CLOSED_LABEL_KEY,
+)
 
 #: Most ticket batches one project delete removes, so a delete request stays bounded.
 PROJECT_DELETE_MAX_BATCHES = 50
@@ -1083,8 +1089,14 @@ class FactoryRuntime:
             except Exception:
                 _logger.exception("A Factory session hook failed")
 
-    def live_router_session(self, project: Project) -> Conversation | None:
-        """Resolve manager placement through keyed identity/session reads, without writes."""
+    def live_router_session(
+        self, project: Project, *, conversation: Conversation | None = None
+    ) -> Conversation | None:
+        """Resolve manager placement through keyed identity/session reads, without writes.
+
+        A *conversation* already read, with :data:`LIVE_IDENTITY_LABEL_KEYS`, stands in for
+        the router's session read when it's that session.
+        """
         lead = self.identities.get_identity(project.id, LEAD_IDENTITY_UUID)
         if lead is None:
             return None
@@ -1098,7 +1110,10 @@ class FactoryRuntime:
                 router = found
         if router.id in retired:
             return None
-        return self.live_identity_session(project, router, read_only=True)
+        known = (
+            conversation if conversation and conversation.id == router.active_session_id else None
+        )
+        return self.live_identity_session(project, router, read_only=True, conversation=known)
 
     def live_identity_session(
         self,
@@ -1111,18 +1126,13 @@ class FactoryRuntime:
         """The identity's active session while it still works as the identity: not
         deleted, archived or closed, and still in the project under its label.
 
-        A supplied conversation must include all its labels. Otherwise, read only
-        the labels these checks need; other labels need a separate read.
+        A supplied conversation must include at least :data:`LIVE_IDENTITY_LABEL_KEYS`.
+        Otherwise, read only those labels; other labels need a separate read.
         """
         if identity.active_session_id is None or self._sessions is None:
             return None
         session = conversation or self._sessions.get_conversation(
-            identity.active_session_id,
-            label_keys=(
-                PROJECT_IDENTITY_LABEL_KEY,
-                PROJECT_IDENTITY_PENDING_LABEL_KEY,
-                CLOSED_LABEL_KEY,
-            ),
+            identity.active_session_id, label_keys=LIVE_IDENTITY_LABEL_KEYS
         )
         if session is None or session.id != identity.active_session_id:
             return None

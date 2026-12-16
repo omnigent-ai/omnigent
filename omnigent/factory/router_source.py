@@ -6,7 +6,11 @@ from typing import TYPE_CHECKING
 
 from omnigent.errors import OmnigentError
 from omnigent.factory.access import FactoryCaller
-from omnigent.factory.runtime import COORDINATION_LABEL_KEYS, FactoryRuntime
+from omnigent.factory.runtime import (
+    COORDINATION_LABEL_KEYS,
+    LIVE_IDENTITY_LABEL_KEYS,
+    FactoryRuntime,
+)
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
@@ -40,7 +44,11 @@ def require_router_source(
     sessions = factory.conversation_store
     if not source_id or source_id != caller.source_session_id or sessions is None:
         raise refusal
-    source = sessions.get_conversation(source_id, label_keys=COORDINATION_LABEL_KEYS)
+    # One read serves the runner, live-role and ancestry checks.
+    source = sessions.get_conversation(
+        source_id,
+        label_keys=tuple(dict.fromkeys((*COORDINATION_LABEL_KEYS, *LIVE_IDENTITY_LABEL_KEYS))),
+    )
     if (
         source is None
         or not token
@@ -54,7 +62,7 @@ def require_router_source(
     project = factory.project(caller.project.id)
     if project is None or not factory.project_active(project):
         raise refusal
-    router = factory.live_router_session(project)
+    router = factory.live_router_session(project, conversation=source)
     if router is None or router.id != source_id:
         raise refusal
     factory.require_coordination(
