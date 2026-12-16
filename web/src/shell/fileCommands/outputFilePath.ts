@@ -45,8 +45,10 @@ export function outputFilePathAtOffset(text: string, offset: number): string | n
   return isOutputFilePath(candidate) ? candidate : null;
 }
 
-function isOutputFilePath(text: string): boolean {
+/** Recognize path-shaped output without treating URLs or slash commands as files. */
+export function isOutputFilePath(text: string): boolean {
   if (!text || text.includes("://")) return false;
+  if (/^\/[\w-]+:[A-Za-z][\w-]*(?:\s|$)/.test(text)) return false;
   const { path } = splitWorkspaceFileCitation(text);
   return (
     looksLikeWorkspaceFilePath(path) ||

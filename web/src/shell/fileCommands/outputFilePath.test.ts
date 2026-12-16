@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { outputFilePathAtOffset } from "./outputFilePath";
+import { isOutputFilePath, outputFilePathAtOffset } from "./outputFilePath";
 
 describe("outputFilePathAtOffset", () => {
   it.each([
@@ -62,5 +62,26 @@ describe("outputFilePathAtOffset", () => {
   it("preserves a quoted filename containing numeric colon fields", () => {
     const text = 'Read "src/report:2024:final.ts"';
     expect(outputFilePathAtOffset(text, text.indexOf("final"))).toBe("src/report:2024:final.ts");
+  });
+
+  it("leaves a slash command and its URL argument alone at every offset", () => {
+    const text = "/review:post https://example.test/project/pull/123";
+    for (let offset = 0; offset <= text.length; offset++) {
+      expect(outputFilePathAtOffset(text, offset)).toBeNull();
+    }
+  });
+});
+
+describe("isOutputFilePath", () => {
+  it.each([
+    ["/review:post https://example.test/project/pull/123", false],
+    ["/review:post", false],
+    ["/review:post docs/notes.md", false],
+    ["/tmp/Design Notes.md:12:4", true],
+    ["/tmp/name:part.ts", true],
+    ["/report:final.ts", true],
+    ["/notes.md:12", true],
+  ])("recognizes %s as a path: %s", (text, expected) => {
+    expect(isOutputFilePath(text)).toBe(expected);
   });
 });

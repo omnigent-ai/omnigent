@@ -212,11 +212,7 @@ export function fileCommands(facts: FileCommandFacts): FileCommand[] {
       label: "Copy link to file",
       keywords: ["url", "clipboard", "share"],
       // A link opens the file in the session's viewer, which shows files, not folders.
-      availability: when(
-        facts.linkable &&
-          (facts.relativePath !== null || facts.absolutePath !== null) &&
-          !facts.directory,
-      ),
+      availability: when(facts.linkable && facts.relativePath !== null && !facts.directory),
     },
     {
       id: "share",

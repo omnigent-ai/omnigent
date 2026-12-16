@@ -115,6 +115,7 @@ import {
   FilePathContextMenu,
   useOutputFilePathMenu,
 } from "@/shell/fileCommands/FilePathContextMenu";
+import { isOutputFilePath } from "@/shell/fileCommands/outputFilePath";
 
 // Streamdown hands each component override the source hast node alongside the
 // element's own props. Overrides here spread their props onto a DOM element, so
@@ -130,8 +131,6 @@ interface WorkspaceFileOpener {
    * FileViewer, unresolvable path, or no such file).
    */
   open: (() => void) | null;
-  /** Explicit menu activation can attempt a resolved absolute path outside the workspace. */
-  openFromMenu: (() => void) | null;
   /**
    * True when the path is *definitively* not openable — resolution rejected
    * it outright (traversal segments, the root itself, …), or a parent
@@ -147,8 +146,6 @@ interface WorkspaceFileOpener {
   copyPath: string;
   /** True when `open` shows a folder in the Files tree rather than a file. */
   isFolder: boolean;
-  /** What its file actions act on: the resolved path; null when the cited path doesn't resolve. */
-  targetPath: string | null;
 }
 
 /**
@@ -181,8 +178,6 @@ function useWorkspaceFileOpener(text: string, explicitLink = false): WorkspaceFi
   const resolution = cited ? resolveChatFilePath(cited, root, home) : null;
   const linkPath = resolution?.path ?? null;
   const copyPath = linkPath === null ? cited : (absoluteWorkspacePath(linkPath, root) ?? linkPath);
-  // Only paths accepted by the resolver get shared file actions.
-  const targetPath = linkPath;
 
   // Only relative paths can be in the changed-files list (it speaks
   // workspace-relative); an outside-workspace absolute is never a change.
@@ -203,32 +198,14 @@ function useWorkspaceFileOpener(text: string, explicitLink = false): WorkspaceFi
       looksLikeWorkspaceFilePath(cited) ||
       isVideoFile(cited));
 
-  const openResolvedFile =
-    openFile && linkPath
-      ? () => {
-          if (sandboxResumable && serveable !== true && conversationId) {
-            requestSandboxWake(conversationId);
-          }
-          if (citedLine === null) openFile(linkPath);
-          else
-            openFile(linkPath, {
-              line: citedLine,
-              ...(citation.column ? { column: citation.column } : {}),
-              ...(citation.endLine ? { endLine: citation.endLine } : {}),
-            });
-        }
-      : null;
-
   // Only explicit links open folders; the Files tree navigates by host-absolute path.
   if (openFolder && explicitLink && isDirectory && linkPath && copyPath.startsWith("/")) {
     return {
       open: () => openFolder(copyPath),
-      openFromMenu: null,
       unopenable: false,
       resolvedPath: linkPath,
       copyPath,
       isFolder: true,
-      targetPath,
     };
   }
 
@@ -239,7 +216,6 @@ function useWorkspaceFileOpener(text: string, explicitLink = false): WorkspaceFi
     const rootPending = root === null && (cited.startsWith("/") || cited.startsWith("~"));
     return {
       open: null,
-      openFromMenu: linkPath?.startsWith("/") ? openResolvedFile : null,
       // Without a FileViewer nothing could ever open, so "unopenable" would
       // be noise; with one, a hard-rejected resolution is final immediately
       // and a resolved path is final once its existence check settles with a
@@ -249,17 +225,27 @@ function useWorkspaceFileOpener(text: string, explicitLink = false): WorkspaceFi
       resolvedPath: linkPath ?? "",
       copyPath,
       isFolder: false,
-      targetPath,
     };
   }
   return {
-    open: openResolvedFile,
-    openFromMenu: openResolvedFile,
+    open: () => {
+      if (sandboxResumable && serveable !== true && conversationId) {
+        requestSandboxWake(conversationId);
+      }
+      if (citedLine === null) {
+        openFile(linkPath);
+      } else {
+        openFile(linkPath, {
+          line: citedLine,
+          ...(citation.column ? { column: citation.column } : {}),
+          ...(citation.endLine ? { endLine: citation.endLine } : {}),
+        });
+      }
+    },
     unopenable: false,
     resolvedPath: linkPath,
     copyPath,
     isFolder: false,
-    targetPath,
   };
 }
 
@@ -296,13 +282,7 @@ function WorkspacePathInlineCode({
   // A backtick span is prose by default (`git status`, `useState`), so a
   // non-openable one just stays styled inline code — only an explicit
   // markdown link (WorkspaceFileLink) earns dead-path feedback.
-  const {
-    open: openWorkspaceFile,
-    openFromMenu,
-    copyPath,
-    targetPath,
-    isFolder,
-  } = useWorkspaceFileOpener(text);
+  const { open: openWorkspaceFile, copyPath } = useWorkspaceFileOpener(text);
 
   const shortLabel = openWorkspaceFile ? shortFileCitationLabel(text) : null;
   const code = openWorkspaceFile ? (
@@ -347,21 +327,11 @@ function WorkspacePathInlineCode({
   const citedPath = splitWorkspaceFileCitation(text).path;
   const pathShaped =
     openWorkspaceFile ||
-    looksLikeWorkspaceFilePath(citedPath) ||
-    citedPath.startsWith("/") ||
-    citedPath.startsWith("~/");
-  return pathShaped ? (
-    <FilePathContextMenu
-      copyPath={copyPath}
-      targetPath={targetPath}
-      directory={isFolder}
-      onOpen={openFromMenu}
-    >
-      {code}
-    </FilePathContextMenu>
-  ) : (
-    code
-  );
+    (isOutputFilePath(text) &&
+      (looksLikeWorkspaceFilePath(citedPath) ||
+        citedPath.startsWith("/") ||
+        citedPath.startsWith("~/")));
+  return pathShaped ? <FilePathContextMenu copyPath={copyPath}>{code}</FilePathContextMenu> : code;
 }
 
 // Streamdown's own anchor styling and marker attribute. Overriding the `a`
@@ -507,12 +477,10 @@ export function WorkspaceFileLink({
   const path = typeof marked === "string" ? marked : "";
   const {
     open: openWorkspaceFile,
-    openFromMenu,
     unopenable,
     resolvedPath,
     copyPath,
     isFolder,
-    targetPath,
   } = useWorkspaceFileOpener(path, true);
   // Scopes the desktop in-app browser route to this conversation's view.
   const conversationId = useFileViewerConversationId();
@@ -628,12 +596,7 @@ export function WorkspaceFileLink({
             : `Can't open ${path}: it doesn't resolve to an openable file path.`,
         );
       return (
-        <FilePathContextMenu
-          copyPath={copyPath}
-          targetPath={targetPath}
-          directory={isFolder}
-          onOpen={openFromMenu}
-        >
+        <FilePathContextMenu copyPath={copyPath}>
           <span
             role="button"
             tabIndex={0}
@@ -658,12 +621,7 @@ export function WorkspaceFileLink({
     // Not verified yet (existence check still in flight, or it can't run), or
     // a folder with no Files tree to show it: plain text, with the path on hover.
     return (
-      <FilePathContextMenu
-        copyPath={copyPath}
-        targetPath={targetPath}
-        directory={isFolder}
-        onOpen={openFromMenu}
-      >
+      <FilePathContextMenu copyPath={copyPath}>
         <span className={className} title={title ?? path}>
           {children}
         </span>
@@ -682,12 +640,7 @@ export function WorkspaceFileLink({
   // No href: the parked fragment would still navigate on cmd/middle-click, and
   // no URL opens the FileViewer. role/tabIndex/onKeyDown restore button semantics.
   const link = (
-    <FilePathContextMenu
-      copyPath={copyPath}
-      targetPath={targetPath}
-      directory={isFolder}
-      onOpen={openFromMenu}
-    >
+    <FilePathContextMenu copyPath={copyPath}>
       <a
         {...props}
         role="button"

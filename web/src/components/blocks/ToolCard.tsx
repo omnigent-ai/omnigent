@@ -694,9 +694,6 @@ function ToolTitleBody({
           ? title.filePath
           : (absoluteWorkspacePath(displayPath, root) ?? displayPath)
       }
-      targetPath={displayPath}
-      directory={false}
-      onOpen={onBodyClick ?? null}
     >
       {body}
     </FilePathContextMenu>
