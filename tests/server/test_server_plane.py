@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import uuid
 from pathlib import Path
 from typing import Any
@@ -14,7 +13,6 @@ from fastapi import FastAPI, Request
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.ticket_store import (
-    NOTIFICATION_AWAITING_WORKER,
     NOTIFICATION_PENDING,
     NOTIFICATION_QUEUED,
     NOTIFICATION_ROUTER_PENDING,
@@ -29,6 +27,7 @@ from omnigent.planes.routes import (
     route_identity,
 )
 from omnigent.server import app as app_module
+from omnigent.server import session_live_state
 from omnigent.server.auth import LEVEL_OWNER
 from omnigent.stores.conversation_store import ConversationStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -55,14 +54,21 @@ PROJECT_TICKET_WRITES = {
 def plane_app(runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     opened = []
 
-    def build(plane: str | None, features: str = "factory") -> FastAPI:
-        app, _ = _app(db_uri, tmp_path, features, plane=plane)
+    def build(
+        plane: str | None, features: str = "factory", *, scheduled_task_store: Any = None
+    ) -> FastAPI:
+        app, _ = _app(
+            db_uri, tmp_path, features, plane=plane, scheduled_task_store=scheduled_task_store
+        )
         opened.append(app)
         return app
 
     yield build
     for app in opened:
         app.state.factory.close()
+    # Building an app installs its conversation store process-wide; a project-plane store is
+    # read-only, so later tests in this process must not inherit it.
+    session_live_state.configure(None)
 
 
 def _routes(app: FastAPI) -> list[tuple[str, tuple[str, ...], Any]]:
@@ -340,22 +346,6 @@ def _project_with_lead_session(db_uri: str, factory) -> tuple[str, str]:
     return project.id, session.id
 
 
-async def _until(condition, timeout: float = 10.0) -> None:
-    deadline = asyncio.get_running_loop().time() + timeout
-    while not condition():
-        assert asyncio.get_running_loop().time() < deadline, "timed out waiting for a push"
-        await asyncio.sleep(0.01)
-
-
-async def _pushes_done(worker, timeout: float = 10.0) -> None:
-    """Wait for the pushes a write scheduled, if it scheduled any, to finish."""
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout
-    while not worker._push_tasks and loop.time() < deadline:
-        await asyncio.sleep(0.01)
-    await asyncio.gather(*tuple(worker._push_tasks))
-
-
 async def _write_comment(client: httpx.AsyncClient, project_id: str) -> str:
     created = await client.post(
         f"/v1/projects/{project_id}/tickets", json={"title": "Fix login"}, headers=AS_ALICE
@@ -372,7 +362,7 @@ async def _write_comment(client: httpx.AsyncClient, project_id: str) -> str:
 
 
 @pytest.mark.asyncio
-async def test_project_plane_serves_ticket_writes_and_pushes_their_turns(
+async def test_project_plane_pushes_a_write_to_the_lead_after_its_response(
     plane_app, db_uri: str
 ) -> None:
     app = plane_app("project")
@@ -384,21 +374,10 @@ async def test_project_plane_serves_ticket_writes_and_pushes_their_turns(
             transport=httpx.ASGITransport(app=app), base_url="http://test"
         ) as client:
             ticket_id = await _write_comment(client, project_id)
-
-            def settled() -> bool:
-                comments = app.state.factory.tickets.list_events(project_id, ticket_id).items
-                # Wait for the final state, not the router claim the push passes through.
-                return all(
-                    e.notification_state in (NOTIFICATION_QUEUED, NOTIFICATION_AWAITING_WORKER)
-                    for e in comments
-                    if e.kind == "comment"
-                )
-
-            await _until(settled)
-    await _until(lambda: delivery.calls)
-    # The filing and the comment are two events, each delivered once to the Lead.
+    # Background tasks finish before the response returns: the filing and the comment both went.
     assert {session for session, _ in delivery.calls} == {lead_session}
-    assert len({request.stable_id for _, request in delivery.calls}) == len(delivery.calls)
+    assert len(delivery.calls) == 2
+    assert len({request.stable_id for _, request in delivery.calls}) == 2
     comments = [
         e
         for e in app.state.factory.tickets.list_events(project_id, ticket_id, limit=100).items
@@ -408,7 +387,7 @@ async def test_project_plane_serves_ticket_writes_and_pushes_their_turns(
 
 
 @pytest.mark.asyncio
-async def test_a_failed_push_leaves_the_write_and_its_turn_for_the_outbox(
+async def test_a_failed_push_leaves_the_write_and_its_event_for_the_outbox(
     plane_app, db_uri: str
 ) -> None:
     app = plane_app("project")
@@ -420,7 +399,8 @@ async def test_a_failed_push_leaves_the_write_and_its_turn_for_the_outbox(
             transport=httpx.ASGITransport(app=app), base_url="http://test"
         ) as client:
             ticket_id = await _write_comment(client, project_id)
-            await _until(lambda: delivery.calls)
+    # The attempt happened and failed, so the write stands and the event waits for the outbox.
+    assert delivery.calls
     comments = [
         e
         for e in app.state.factory.tickets.list_events(project_id, ticket_id, limit=100).items
@@ -433,29 +413,56 @@ async def test_a_failed_push_leaves_the_write_and_its_turn_for_the_outbox(
 
 
 @pytest.mark.asyncio
-async def test_project_plane_default_delivery_leaves_pushed_turns_for_the_outbox(
+async def test_project_plane_ticket_write_records_a_matching_automation_once(
     plane_app, db_uri: str
 ) -> None:
-    # The default in-process delivery refuses this turn from the project plane, so the push
-    # settles nothing and the outbox delivers the event.
-    app = plane_app("project")
-    assert isinstance(app.state.turn_delivery, InProcessTurnDelivery)
+    # Regression: the project plane has no ticket listener, so its own write must record it.
+    from omnigent.server.scheduled.session_triggers import EVENT_TRIGGER_RULE, invalidate_tasks
+    from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
+
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
+    tasks.configure_dispatch(True)
+    tasks.create(
+        uuid.uuid4().hex,
+        "watcher",
+        "Review tickets.",
+        EVENT_TRIGGER_RULE,
+        ALICE,
+        uuid.uuid4().hex,
+        "UTC",
+        host_id=uuid.uuid4().hex,
+        session_mode="new",
+        session_id=None,
+        trigger_config={"provider": "omnigent", "events": ["ticket.created"]},
+    )
+    invalidate_tasks()
+    app = plane_app(
+        "project",
+        "factory,automations,automations_v2,session_triggers",
+        scheduled_task_store=tasks,
+    )
+    delivery = _SessionPlane()
+    app.state.turn_delivery = delivery
     project_id, _ = _project_with_lead_session(db_uri, app.state.factory)
+    recorded: list[Any] = []
+    original = tasks.record_event_runs
+
+    def spy(task, **kwargs):
+        recorded.append(kwargs["events"])
+        return original(task, **kwargs)
+
+    tasks.record_event_runs = spy
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://test"
         ) as client:
-            ticket_id = await _write_comment(client, project_id)
-            await _pushes_done(app.state.factory_push)
-    comments = [
-        e
-        for e in app.state.factory.tickets.list_events(project_id, ticket_id, limit=100).items
-        if e.kind == "comment"
-    ]
-    assert [e.notification_state for e in comments] in (
-        [NOTIFICATION_PENDING],
-        [NOTIFICATION_ROUTER_PENDING],
-    )
+            created = await client.post(
+                f"/v1/projects/{project_id}/tickets", json={"title": "Fix login"}, headers=AS_ALICE
+            )
+            assert created.status_code < 300, created.text
+    assert len(recorded) == 1
+    [(occurrence, _)] = recorded[0]
+    assert f"ticket:{project_id}:" in occurrence and occurrence.endswith(":ticket.created")
 
 
 @pytest.mark.parametrize("plane", ["all", "session"])

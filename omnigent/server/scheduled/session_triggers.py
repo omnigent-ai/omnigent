@@ -38,7 +38,7 @@ from pydantic import (
     model_validator,
 )
 
-from omnigent.db.db_models import current_workspace_id
+from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.debug_logging import debug_event
 from omnigent.entities import Conversation, ScheduledTask
@@ -611,12 +611,17 @@ def configure(
     *,
     factory_runtime: FactoryRuntime | None = None,
     is_enabled: Callable[[], bool] | None = None,
+    listen_for_tickets: bool = True,
 ) -> None:
     """Turn omnigent event triggers on with the server's stores, or off with ``None``.
 
     Only the database scheduler claims the pending runs this records, so the
     server configures it only when that scheduler runs. Passing *is_enabled*
     lets deployments turn event triggers on and off live without restarting.
+
+    With *listen_for_tickets* off, ticket writes are recorded by
+    :func:`record_ticket_changes` instead, from a request's own background task. A
+    process that does this starts no worker thread for them.
     """
     global _wiring, _worker
     previous = _wiring
@@ -641,7 +646,9 @@ def configure(
         notify_ticket_change(change)
 
     unsubscribe = (
-        factory_runtime.on_ticket_events(_on_ticket_event) if factory_runtime is not None else None
+        factory_runtime.on_ticket_events(_on_ticket_event)
+        if factory_runtime is not None and listen_for_tickets
+        else None
     )
     _wiring = _Wiring(
         scheduled_task_store=scheduled_task_store,
@@ -751,6 +758,19 @@ def notify(
         type=event_type, session_id=session_id, occurrence=occurrence or uuid.uuid4().hex
     )
     return _submit(_record, event, conversation)
+
+
+def record_ticket_changes(changes: Sequence[TicketActivityChange]) -> None:
+    """Record the automation occurrences of ticket writes a request just made.
+
+    Blocking: call it through a joined worker thread from a request's background task.
+    Each change is recorded in its own workspace, as the trigger worker would.
+    """
+    if not enabled():
+        return
+    for change in changes:
+        with workspace_scope(change.workspace_id):
+            _record_ticket(change)
 
 
 def notify_ticket_change(change: TicketActivityChange) -> Future[None] | None:
@@ -1425,19 +1445,22 @@ def _hold_matching(
     written, the event is matched against it as read then, so an edit on another
     replica loses no event; see :func:`_record_held`.
     """
-    worker = _worker
-    if worker is None or not matches(task, config):
+    if not matches(task, config):
         return
-    worker.hold(
-        _Held(
-            task=task,
-            trigger_key=trigger_key,
-            matched_at=now,
-            matches=matches,
-            report=report,
-            ctx=contextvars.copy_context(),
-        )
+    held = _Held(
+        task=task,
+        trigger_key=trigger_key,
+        matched_at=now,
+        matches=matches,
+        report=report,
+        ctx=contextvars.copy_context(),
     )
+    worker = _worker
+    if worker is None:
+        # A request-scoped write, on a process with no batching worker, records at once.
+        _record_held([held])
+        return
+    worker.hold(held)
 
 
 def _clip(text: str, limit: int) -> str:

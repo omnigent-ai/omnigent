@@ -21,7 +21,8 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Collection, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from itertools import batched
@@ -167,6 +168,26 @@ class IdentitySessionLive(OmnigentError):
             code=ErrorCode.CONFLICT,
         )
         self.session_id = session_id
+
+
+_TICKET_WRITE_CHANGES: contextvars.ContextVar[list[TicketActivityChange] | None] = (
+    contextvars.ContextVar("factory_ticket_write_changes", default=None)
+)
+
+
+@contextmanager
+def collect_ticket_writes() -> Iterator[list[TicketActivityChange]]:
+    """Collect the ticket writes this context records, for work to run after its response.
+
+    Worker threads started from this context share the list, so writes made in
+    ``asyncio.to_thread`` are collected too.
+    """
+    changes: list[TicketActivityChange] = []
+    token = _TICKET_WRITE_CHANGES.set(changes)
+    try:
+        yield changes
+    finally:
+        _TICKET_WRITE_CHANGES.reset(token)
 
 
 @dataclass(frozen=True)
@@ -1038,6 +1059,9 @@ class FactoryRuntime:
             ticket.position if isinstance(ticket, TicketEvent) else ticket.next_event_position - 1,
             tuple(events),
         )
+        collected = _TICKET_WRITE_CHANGES.get()
+        if collected is not None and change.events:
+            collected.append(change)
         with self._lock:
             listeners = tuple(self._ticket_listeners)
         for listener in listeners:

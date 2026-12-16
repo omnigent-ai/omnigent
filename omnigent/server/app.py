@@ -2993,15 +2993,22 @@ def create_app(
                     server_metrics, otel_publisher=server_metrics_otel
                 )
             )
-            push_factory = app_inst.state.factory_push
-            stop_push = push_factory.push_on_writes() if push_factory is not None else None
+            # Ticket writes here record automation occurrences from their own request tasks, so
+            # the project plane configures triggers without a ticket listener or worker thread.
+            session_triggers.configure(
+                scheduled_task_store if automations_enabled and automations_v2_enabled else None,
+                # The factory holds the plane-guarded conversation store.
+                app_inst.state.factory.conversation_store,
+                permission_store,
+                factory_runtime=app_inst.state.factory,
+                is_enabled=lambda: app_inst.state.feature_flags.enabled(Feature.SESSION_TRIGGERS),
+                listen_for_tickets=False,
+            )
             try:
                 with monitor_event_loop():
                     yield
             finally:
-                if stop_push is not None:
-                    stop_push()
-                    await push_factory.stop_push()
+                session_triggers.configure(None)
                 metrics_publish_task.cancel()
                 with suppress(asyncio.CancelledError):
                     await metrics_publish_task

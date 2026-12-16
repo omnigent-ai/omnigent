@@ -98,6 +98,7 @@ from omnigent.factory.ticket_store import (
     notification_batch,
     notification_singleton_recipient,
 )
+from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
 from omnigent.runtime.telemetry import telemetry_guarded
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
@@ -181,8 +182,12 @@ _LANES = (
 PENDING_MAX_AGE_SECONDS = 24 * 3600
 HANDOFF_SAVE_GRACE_SECONDS = 3600
 DELIVERY_TIMEOUT_SECONDS = 600
-#: Longest a push from a ticket write may run; an unsettled event stays for the outbox.
+#: Longest a push may wait for the lock and plan; an unsettled event stays for the outbox.
 PUSH_TIMEOUT_SECONDS = 5.0
+#: Longest one network delivery in a push may take, separate from the database steps.
+PUSH_DELIVERY_TIMEOUT_SECONDS = 4.0
+#: Pushes admitted at once, waiting or running; beyond this a push is skipped.
+PUSH_QUEUE_MAX = 8
 #: Most comments relayed on one ticket in review per window, so two agents can't loop.
 RELAY_LIMIT = 30
 RELAY_WINDOW_SECONDS = 3600.0
@@ -399,9 +404,9 @@ class FactoryNotifications:
         self._wake = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
         self._delivery_tasks: set[asyncio.Task[bool | None]] = set()
-        self._push_tasks: set[asyncio.Task[None]] = set()
         # Pushes run one at a time, in write order, as the outbox plans its events.
         self._push_lock = asyncio.Lock()
+        self._push_admitted = 0
         self._stops: list[Callable[[], None]] = []
         self._enabled: Callable[[], bool] = lambda: True
 
@@ -435,90 +440,100 @@ class FactoryNotifications:
         for task in tuple(self._delivery_tasks):
             task.cancel()
 
-    def push_on_writes(self) -> Callable[[], None]:
-        """Plan the events each ticket write records, from its writer's replica, right after
-        commit. Each event is planned and settled as the outbox would; one left unsettled
-        stays pending for the outbox. Needs the running loop; returns the stop function.
+    async def after_write(self, changes: Sequence[TicketActivityChange]) -> None:
+        """Plan and deliver the events one request's ticket writes recorded.
+
+        Runs as a request-scoped background task, after the response, so it ends with its
+        request and never outlives it. The deadline covers the wait for the push lock and
+        the planning; each network delivery has its own shorter deadline inside
+        :meth:`_event`. A push that can't start in time, or finds the queue full, is
+        skipped, and its events stay PENDING for the outbox.
         """
-        loop = asyncio.get_running_loop()
-
-        def written(change: TicketActivityChange) -> None:
-            if change.events:
-                # Runs on the writer's thread; the task is created on the loop.
-                with contextlib.suppress(RuntimeError):
-                    loop.call_soon_threadsafe(self._spawn_push, change)
-
-        return self._runtime.on_ticket_events(written)
-
-    def _spawn_push(self, change: TicketActivityChange) -> None:
-        task = asyncio.create_task(self._push(change), name="factory-ticket-push")
-        self._push_tasks.add(task)
-        task.add_done_callback(self._push_tasks.discard)
-
-    async def _push(self, change: TicketActivityChange) -> None:
-        try:
-            async with self._push_lock, asyncio.timeout(PUSH_TIMEOUT_SECONDS):
-                await self._deliver_written(change)
-        except TimeoutError:
+        if self._push_admitted >= PUSH_QUEUE_MAX:
             _logger.warning(
-                "Ticket activity push for %s timed out; the outbox will deliver it",
-                change.ticket_id,
+                "Skipped %d ticket activity pushes: the queue is full; the outbox delivers them",
+                len(changes),
             )
-        except Exception as error:  # noqa: BLE001 - Logged by kind; the outbox still holds it.
-            _log_push_failure(change.ticket_id, error)
+            return
+        self._push_admitted += 1
+        try:
+            async with asyncio.timeout(PUSH_TIMEOUT_SECONDS):
+                async with self._push_lock:
+                    # Cancellation waits for in-flight writes, so the lock is released only
+                    # after the work has finished, never while a thread still writes.
+                    await await_joined(self._deliver_written(changes))
+        except TimeoutError:
+            _logger.warning("Ticket activity push timed out; the outbox delivers it")
+        except Exception as error:  # noqa: BLE001 - Logged by kind; the events stay pending.
+            _log_push_failure(changes[0].ticket_id, error)
+        finally:
+            self._push_admitted -= 1
 
-    async def _deliver_written(self, change: TicketActivityChange) -> None:
-        """Plan the written events in the outbox's order, then deliver the digest ones now due.
+    async def _deliver_written(self, changes: Sequence[TicketActivityChange]) -> None:
+        """Plan each project's written events in order, then deliver the digest ones now due.
 
         Each event is re-read first, so one already settled or claimed by the outbox, or by an
         earlier event in this push, is left alone.
         """
-        with workspace_scope(change.workspace_id):
-            project = await asyncio.to_thread(self._runtime.project, change.project_id)
+        try:
+            groups: dict[tuple[int, str], list[TicketActivityChange]] = {}
+            for change in changes:
+                groups.setdefault((change.workspace_id, change.project_id), []).append(change)
+            for (workspace_id, project_id), group in groups.items():
+                await self._deliver_project_writes(workspace_id, project_id, group)
+        finally:
+            # Invocation-scoped: a push-only instance never runs a pass that would clear it.
+            self._attempted_batches.clear()
+
+    async def _deliver_project_writes(
+        self, workspace_id: int, project_id: str, group: Sequence[TicketActivityChange]
+    ) -> None:
+        with workspace_scope(workspace_id):
+            project = await asyncio.to_thread(
+                self._runtime.project, project_id, refresh_gate=False
+            )
             if project is None:
                 return
             owner_scope = await asyncio.to_thread(self._owner_scope, project.user_id)
             with owner_scope:
                 if not await asyncio.to_thread(self._runtime.project_active, project):
                     return
-                due: list[TicketEvent] = []
                 try:
-                    for written in change.events:
-                        try:
-                            event = await self._current(written)
-                            if event is None:
-                                continue
-                            if event.notification_state in _IMMEDIATE_STATES:
-                                state = await self._event(project, event)
-                                if state is None:
-                                    continue
-                                await self._settle_all([event], state)
-                                event = await self._current(event)
+                    due: list[TicketEvent] = []
+                    for change in group:
+                        for written in change.events:
+                            try:
+                                event = await self._current(written)
                                 if event is None:
                                     continue
-                            if event.notification_state == NOTIFICATION_DIGEST_PENDING and (
-                                self._digest_due(event)
-                            ):
-                                due.append(event)
-                        except Exception as error:  # noqa: BLE001 - Logged by kind; left pending.
-                            _log_push_failure(change.ticket_id, error, event_id=written.id)
+                                if event.notification_state in _IMMEDIATE_STATES:
+                                    state = await self._event(
+                                        project,
+                                        event,
+                                        delivery_timeout=PUSH_DELIVERY_TIMEOUT_SECONDS,
+                                    )
+                                    if state is None:
+                                        continue
+                                    await self._settle_all([event], state)
+                                    event = await self._current(event)
+                                    if event is None:
+                                        continue
+                                if event.notification_state == NOTIFICATION_DIGEST_PENDING and (
+                                    self._digest_due(event)
+                                ):
+                                    due.append(event)
+                            except Exception as error:  # noqa: BLE001 - Logged by kind; left pending.
+                                _log_push_failure(change.ticket_id, error, event_id=written.id)
                     if due:
                         await self._digest_events(project, due)
                 except Exception as error:  # noqa: BLE001 - Logged by kind; left pending.
-                    _log_push_failure(change.ticket_id, error)
+                    _log_push_failure(project_id, error)
                 finally:
                     self._pass_roles.pop(project.id, None)
 
     async def _current(self, event: TicketEvent) -> TicketEvent | None:
         """The event as stored now, or ``None`` when it can't be read."""
         return await asyncio.to_thread(self._runtime.tickets.notification_event, event)
-
-    async def stop_push(self) -> None:
-        """Cancel pushes still running; the events they hold stay pending for the outbox."""
-        tasks = tuple(self._push_tasks)
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
 
     def _delivery_finished(self, task: asyncio.Task[bool | None]) -> None:
         self._delivery_tasks.discard(task)
@@ -789,7 +804,7 @@ class FactoryNotifications:
     ) -> None:
         for event in events:
             self._candidate_cursors.pop((event.workspace_id, event.id), None)
-            settled = await asyncio.to_thread(
+            settled = await to_thread_joined(
                 self._runtime.tickets.set_notification_state,
                 event,
                 state,
@@ -1149,7 +1164,12 @@ class FactoryNotifications:
             self._latest_delivery.pop(expired_id, None)
 
     async def _event(
-        self, project: Project, event: TicketEvent, load_roles: _HopRoles | None = None
+        self,
+        project: Project,
+        event: TicketEvent,
+        load_roles: _HopRoles | None = None,
+        *,
+        delivery_timeout: float | None = None,
     ) -> int | None:
         """Deliver *event*; its new state, or ``None`` while nobody could take it."""
         if self._clock() - event.created_at >= PENDING_MAX_AGE_SECONDS:
@@ -1208,7 +1228,9 @@ class FactoryNotifications:
                 try:
                     accepted = await asyncio.wait_for(
                         asyncio.shield(attempt),
-                        timeout=DELIVERY_TIMEOUT_SECONDS,
+                        timeout=DELIVERY_TIMEOUT_SECONDS
+                        if delivery_timeout is None
+                        else delivery_timeout,
                     )
                 except TimeoutError:
                     _logger.warning("Ticket event delivery timed out for %s", event.id)
