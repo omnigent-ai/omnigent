@@ -3233,6 +3233,109 @@ async def test_attach_refused_while_a_sandbox_is_already_starting(
     assert "not configured" in retry.json()["error"]["message"]
 
 
+@pytest.mark.parametrize(
+    ("client_holds", "launch_fails", "expected_code"),
+    [
+        (True, False, "sandbox_starting"),
+        (False, False, "runner_unavailable"),
+        (True, True, "runner_unavailable"),
+    ],
+)
+async def test_message_that_outwaits_a_sandbox_launch_is_refused_without_being_recorded(
+    managed_session_env: ManagedSessionEnv,
+    monkeypatch: pytest.MonkeyPatch,
+    client_holds: bool,
+    launch_fails: bool,
+    expected_code: str,
+) -> None:
+    """Only a client that holds sends gets sandbox_starting for a launch that is still running."""
+    env = managed_session_env
+    session_id = await _hostless_session(env, agent_name="outwaited-launch-agent")
+    monkeypatch.setattr("omnigent.server.managed_hosts.MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S", 0.2)
+    tracker = env.app.state.managed_launches
+    tracker.begin(session_id)
+    if launch_fails:
+        tracker.fail(session_id, "provider quota exceeded")
+    headers = {"x-omnigent-hold-when-host-offline": "on"} if client_holds else {}
+
+    resp = await env.client.post(
+        f"/v1/sessions/{session_id}/events",
+        headers=headers,
+        json={
+            "type": "message",
+            "data": {"role": "user", "content": [{"type": "input_text", "text": "hello"}]},
+        },
+    )
+
+    assert resp.status_code == 503, resp.text
+    assert resp.json()["error"]["code"] == expected_code
+    assert env.conv_store.list_items(session_id, type="message").data == []
+
+
+@pytest.mark.parametrize("launch_path", ["create", "relaunch"])
+@pytest.mark.parametrize("fails_during_hint", [False, True])
+async def test_sandbox_starting_refusal_keeps_the_provider_recovery_hint(
+    managed_session_env: ManagedSessionEnv,
+    monkeypatch: pytest.MonkeyPatch,
+    launch_path: str,
+    fails_during_hint: bool,
+) -> None:
+    """Provider advice accompanies an ongoing launch, never a failure that overtook the read."""
+    env = managed_session_env
+    if launch_path == "create":
+        session_id = await _hostless_session(env, agent_name="outwaited-hint-agent")
+    else:
+        agent = await create_test_agent(env.client, name="outwaited-relaunch-agent")
+        host_id = "5e1a0b1c2d3e4f5061728394a5b6c7d8"
+        # An offline managed host joins the relaunch another message started.
+        env.host_store.register_managed_host(
+            host_id=host_id,
+            name="managed-dead-sandbox",
+            user_id=RESERVED_USER_LOCAL,
+            token="tok-dead-sandbox",
+            provider="modal",
+            sandbox_id="sb-dead",
+            token_expires_at=2**31 - 1,
+        )
+        session_id = env.conv_store.create_conversation(
+            agent_id=agent["id"], host_id=host_id, workspace="/root/workspace"
+        ).id
+    monkeypatch.setattr("omnigent.server.managed_hosts.MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S", 0.2)
+    tracker = env.app.state.managed_launches
+    tracker.begin(session_id)
+    loop = asyncio.get_running_loop()
+
+    async def fail_launch() -> None:
+        tracker.fail(session_id, "provider quota exceeded")
+
+    def provider_hint() -> str:
+        if fails_during_hint:
+            # The provider callback runs off-loop; settle before its result returns.
+            asyncio.run_coroutine_threadsafe(fail_launch(), loop).result(timeout=5)
+        return "Check the sandbox's network."
+
+    tracker.get(session_id).host_online_failure_hint = provider_hint
+    resp = await env.client.post(
+        f"/v1/sessions/{session_id}/events",
+        headers={"x-omnigent-hold-when-host-offline": "on"},
+        json={
+            "type": "message",
+            "data": {"role": "user", "content": [{"type": "input_text", "text": "hello"}]},
+        },
+    )
+
+    assert resp.status_code == 503, resp.text
+    error = resp.json()["error"]
+    if fails_during_hint:
+        assert error["code"] == "runner_unavailable"
+        assert "provider quota exceeded" in error["message"]
+    else:
+        assert error["code"] == "sandbox_starting"
+        assert error["message"].endswith("Check the sandbox's network.")
+    assert env.conv_store.list_items(session_id, type="message").data == []
+    assert env.conv_store.list_pending_inputs(session_id) == []
+
+
 async def test_concurrent_sandbox_attaches_launch_one_sandbox(
     managed_session_env: ManagedSessionEnv,
     monkeypatch: pytest.MonkeyPatch,

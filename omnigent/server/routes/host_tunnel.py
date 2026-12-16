@@ -25,7 +25,7 @@ import threading
 import time
 from collections.abc import Awaitable, Callable, Coroutine
 from time import monotonic
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import anyio
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
@@ -906,7 +906,10 @@ async def _sender_loop(ws: WebSocket, conn: HostConnection) -> None:
             return
         conn.diagnostics.dequeued(frame)
         try:
-            await conn.diagnostics.send(ws.send_text, frame.data, app_ping_ts=frame.app_ping_ts)
+            # Host tunnels queue only JSON text; binary request-body chunks
+            # exist only on runner tunnels.
+            data = cast(str, frame.data)
+            await conn.diagnostics.send(ws.send_text, data, app_ping_ts=frame.app_ping_ts)
         except RuntimeError:
             if WebSocketState.DISCONNECTED in (ws.application_state, ws.client_state):
                 # A local close (ping timeout, retire) or the peer's close won the

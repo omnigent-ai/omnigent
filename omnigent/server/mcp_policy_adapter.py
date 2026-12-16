@@ -129,7 +129,9 @@ class McpPolicyAdapter:
             self.conversation_store,
             ancestry=ancestry,
         )
-        conv = await asyncio.to_thread(self.conversation_store.get_conversation, session_id)
+        conv = ancestry.get(session_id)
+        if conv is None:
+            conv = await asyncio.to_thread(self.conversation_store.get_conversation, session_id)
         if conv is None or conv.archived:
             raise HTTPException(404, "MCP session is unavailable")
         if service_id == FACTORY_MCP_SERVICE:
@@ -229,12 +231,8 @@ class McpPolicyAdapter:
             return request.app.state.factory.tool_schemas()
         backend = gateway_backend(request.app.state.mcp_registry, request.app.state)
         tools = await backend.list_tools(context.service, context.credential_user)
-        return [
-            t.model_dump(by_alias=True, exclude_none=True)
-            for t in tools
-            if t.name in context.service.tools
-            and (context.config.tools is None or t.name in context.config.tools)
-        ]
+        allowed = context.service.allowed_tool_names(context.config.tools)
+        return [t.model_dump(by_alias=True, exclude_none=True) for t in tools if t.name in allowed]
 
     async def call_tool(
         self,
@@ -286,6 +284,7 @@ class McpPolicyAdapter:
                 "link_update",
                 "file_comments",
                 "session_interrupt",
+                "reviewer_set",
                 "slack_thread_reply_slot",
                 "slack_thread_reply_record",
                 "line_stats_record",

@@ -733,9 +733,6 @@ def build_on_fire(
 # A trigger's session must be quiet this long after its last change before it is polled,
 # since an agent can pause between steps.
 BUSY_QUIET_SECONDS = 2 * 60
-# A session still shown as running is checked again this often, since its work could end
-# at any time.
-BUSY_RECHECK_SECONDS = 2 * 60
 # While its session looks busy, a trigger automation still gets a prompt this often, so a
 # stale "running" status cannot stall it.
 BUSY_SKIP_MAX_SECONDS = 10 * 60
@@ -779,19 +776,19 @@ def build_session_busy(deps: FireDeps) -> Callable[[ScheduledTask], Awaitable[bo
     return session_busy
 
 
-def build_busy_until(deps: FireDeps) -> Callable[[ScheduledTask, int], Awaitable[int | None]]:
+def build_busy_until(deps: FireDeps) -> Callable[[ScheduledTask, int, int], Awaitable[int | None]]:
     """Build the persistent scheduler's check for when to poll a trigger automation.
 
     The check returns ``None`` to poll now, or the time to check again. A continue task
     with a recorded session waits while the session is busy: until
-    :data:`BUSY_QUIET_SECONDS` after its last change if it is idle, or
-    :data:`BUSY_RECHECK_SECONDS` from now while it shows as running (a turn in progress,
-    or waiting on an approval or question), has an approval or question pending, or the
-    previous poll is still being delivered. It never waits past
+    :data:`BUSY_QUIET_SECONDS` after its last change if it is idle, or *recheck_s* from
+    now, the trigger's poll delay as the scheduler passes it, while it shows as running
+    (a turn in progress, or waiting on an approval or question), has an approval or
+    question pending, or the previous poll is still being delivered. It never waits past
     :data:`BUSY_SKIP_MAX_SECONDS` after the latest poll went out.
     """
 
-    async def busy_until(task: ScheduledTask, now: int) -> int | None:
+    async def busy_until(task: ScheduledTask, now: int, recheck_s: int) -> int | None:
         if manager_poll_held(deps.app_state, task):
             # Factory is off: move the poll on without recording a skipped run.
             return now + TRIGGER_POLL_SECONDS
@@ -803,7 +800,7 @@ def build_busy_until(deps: FireDeps) -> Callable[[ScheduledTask, int], Awaitable
         # The previous poll may still be on its way in, e.g. while a sandbox starts.
         delivering = latest is not None and latest.status in ("scheduled", "starting")
         if _session_is_busy(task.session_id or "", session) or delivering:
-            until = now + BUSY_RECHECK_SECONDS
+            until = now + recheck_s
         else:
             until = session.updated_at + BUSY_QUIET_SECONDS
         if until <= now:
@@ -2105,6 +2102,11 @@ def continued_session_placement_problem(
         else None
     )
     if host is not None:
+        if task.execution_target == "managed_sandbox" and not _task_owns_host(task, host):
+            return (
+                "the session runs in a sandbox the automation's owner does not own",
+                "host_not_owned",
+            )
         in_sandbox = host.sandbox_provider is not None
         if in_sandbox != (task.execution_target == "managed_sandbox"):
             where = "in a sandbox" if in_sandbox else "on a connected host"
@@ -2249,6 +2251,8 @@ async def _continued_host_binding(deps: FireDeps, task: ScheduledTask) -> tuple[
     host = await asyncio.to_thread(deps.host_store.get_host, host_id)
     if host is None or host.sandbox_provider is None:
         return None
+    if not _task_owns_host(task, host):
+        return None
     earlier = await asyncio.to_thread(
         deps.conversation_store.get_conversation, task.last_run_conversation_id
     )
@@ -2324,6 +2328,15 @@ async def _resolve_effective_task(deps: FireDeps, task: ScheduledTask) -> Schedu
                 "managed sandboxes are not configured on this server",
                 error_code="managed_sandbox_unavailable",
             )
+        if task.session_mode == "continue" and deps.host_store is not None:
+            host = await _read_host_row(
+                deps, continued_sandbox_host_id(task.id, task.workspace_id)
+            )
+            if host is not None and not _task_owns_host(task, host):
+                raise _CannotLaunchScheduledFire(
+                    f"sandbox host {host.host_id!r} is not owned by the scheduled task owner",
+                    error_code="host_not_owned",
+                )
         return replace(task, host_id=None, workspace=None)
 
     host_id = await _await_host_reconnect(deps, task)
@@ -3285,6 +3298,26 @@ def _validate_connected_host_inputs(task: ScheduledTask) -> tuple[str, str] | No
     return None
 
 
+def _task_owns_host(task: ScheduledTask, host: Any) -> bool:
+    """Whether the host belongs to the task owner's current account."""
+    if task.user_id is None:
+        return True
+    return host.user_id == task.user_id and host.account_generation == task.account_generation
+
+
+async def _read_host_row(deps: FireDeps, host_id: str) -> Any:
+    """Read a host row or record a launch refusal on store failure."""
+    assert deps.host_store is not None
+    try:
+        return await asyncio.to_thread(deps.host_store.get_host, host_id)
+    except Exception as exc:
+        _logger.exception("scheduled fire: could not read sandbox host %s", host_id)
+        raise _CannotLaunchScheduledFire(
+            "could not read the automation's sandbox host registration",
+            error_code="host_store_failed",
+        ) from exc
+
+
 async def _authorize_pinned_host(
     deps: FireDeps,
     owner: str | None,
@@ -3430,6 +3463,8 @@ def _is_unreachable_session(exc: Exception) -> bool:
 
 def _launch_failure(exc: Exception) -> dict[str, str]:
     """The error and code a failed launch or dispatch records; a rate-limited start is deferred."""
+    if isinstance(exc, _CannotLaunchScheduledFire):
+        return {"error": str(exc), "error_code": exc.error_code}
     if isinstance(exc, RunnerConnectRateLimited):
         return {"error": _RATE_LIMITED_START_ERROR, "error_code": RATE_LIMITED_STARTUP_ERROR_CODE}
     return {"error": "runner launch/dispatch failed", "error_code": "launch_failed"}
@@ -3580,6 +3615,21 @@ def _make_reuse_dispatch(deps: FireDeps) -> LaunchDispatch:
                 raise _SessionUnreachableError(
                     f"session {conv.id} is not bound to the automation's sandbox"
                 )
+            if task.execution_target == "managed_sandbox":
+                host = (
+                    await _read_host_row(deps, conv.host_id)
+                    if deps.host_store is not None and conv.host_id is not None
+                    else None
+                )
+                if host is None:
+                    raise _CannotLaunchScheduledFire(
+                        "the automation's sandbox host was not found", error_code="host_not_found"
+                    )
+                if not _task_owns_host(task, host):
+                    raise _CannotLaunchScheduledFire(
+                        f"sandbox host {host.host_id!r} is not owned by the scheduled task owner",
+                        error_code="host_not_owned",
+                    )
             runner_client, conv = await ensure_runner_connected(
                 session_id=conv.id,
                 conv=conv,
@@ -3731,6 +3781,11 @@ def _make_managed_sandbox_start(deps: FireDeps) -> ManagedLaunchStart:
                     if host_id is not None
                     else None
                 )
+                if existing is not None and not _task_owns_host(task, existing):
+                    raise _CannotLaunchScheduledFire(
+                        f"sandbox host {host_id!r} is not owned by the scheduled task owner",
+                        error_code="host_not_owned",
+                    )
                 await _run_managed_launch(
                     session_id=conv.id,
                     owner=task.user_id or RESERVED_USER_LOCAL,
@@ -3767,7 +3822,9 @@ def _make_managed_sandbox_start(deps: FireDeps) -> ManagedLaunchStart:
                     task,
                     conv.id,
                     reason,
-                    _launch_error_code(tracker, conv.id, begun, error_codes),
+                    exc.error_code
+                    if isinstance(exc, _CannotLaunchScheduledFire)
+                    else _launch_error_code(tracker, conv.id, begun, error_codes),
                     launch=begun,
                 )
                 raise

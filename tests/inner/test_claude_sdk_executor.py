@@ -16,7 +16,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
-from omnigent.inner.claude_sdk_executor import _to_anthropic_content_blocks
+from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor, _to_anthropic_content_blocks
 from omnigent.inner.executor import (
     INTERRUPTION_MARKER_TEXT,
     ExecutorConfig,
@@ -9140,7 +9140,7 @@ async def test_inherited_mcp_elicitation_preserves_the_user_verdict(mode, action
     result = await executor._handle_mcp_elicitation(payload)
 
     elicitation_id, params = handler.await_args.args
-    assert elicitation_id.startswith("elicit_")
+    assert elicitation_id.startswith("elicit_claude_mcp_")
     assert params == ElicitationRequestParams(
         mode=mode,
         message=payload["message"],
@@ -9942,3 +9942,51 @@ async def test_inherited_mcp_url_consent_reaches_turn_event_and_returns(action):
     resolved = await asyncio.wait_for(queue.get(), 5)
     assert resolved.elicitation_id == event.elicitation_id
     assert resolved.action == action
+
+
+_GATED_SHELL_SWITCH = "OMNIGENT_CLAUDE_SDK_GATED_SHELL_VIA_OS_TOOL_ENABLED"
+
+
+def _executor_with_policy(policy_evaluator: object | None) -> ClaudeSDKExecutor:
+    executor = ClaudeSDKExecutor.__new__(ClaudeSDKExecutor)
+    if policy_evaluator is not None:
+        executor._policy_evaluator = policy_evaluator  # type: ignore[attr-defined]
+    return executor
+
+
+@pytest.mark.parametrize(
+    ("switch", "has_policy", "expected"),
+    [
+        ("1", True, True),
+        ("1", False, False),
+        ("", True, False),
+        ("0", True, False),
+        (None, True, False),
+    ],
+)
+def test_gated_shell_via_os_tool_needs_the_opt_in_and_a_policy(
+    monkeypatch: pytest.MonkeyPatch, switch: str | None, has_policy: bool, expected: bool
+) -> None:
+    if switch is None:
+        monkeypatch.delenv(_GATED_SHELL_SWITCH, raising=False)
+    else:
+        monkeypatch.setenv(_GATED_SHELL_SWITCH, switch)
+    executor = _executor_with_policy(object() if has_policy else None)
+    assert executor._gated_shell_via_os_tool() is expected
+
+
+def test_gated_shell_switch_set_on_the_host_reaches_the_runner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.host.connect import _build_runner_env
+
+    runner_env = _build_runner_env(
+        {_GATED_SHELL_SWITCH: "1"},
+        server_url="https://example.com",
+        runner_id="runner_gated_shell",
+        binding_token="binding-token",
+        workspace="/tmp/workspace",
+        parent_pid=123,
+    )
+    monkeypatch.setattr(os, "environ", runner_env)
+    assert _executor_with_policy(object())._gated_shell_via_os_tool() is True

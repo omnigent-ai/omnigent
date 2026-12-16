@@ -22,7 +22,10 @@ class ScheduledTaskDispatchStore(Protocol):
         """Select persisted cursor maintenance before serving requests."""
         ...
 
-    def configure_trigger_polling(self, seconds: int | None) -> None:
+    def configure_trigger_polling(
+        self,
+        seconds: int | Callable[[ScheduledTask], int] | None,
+    ) -> None:
         """Set how soon a saved trigger automation first polls; ``None`` keeps its schedule."""
         ...
 

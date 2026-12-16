@@ -30,6 +30,14 @@ answer, how a pending review is finished or discarded, and the commit history.
   the repository first, under **Recent**, from this device. They show as soon
   as the picker opens, with **Loading the rest of the labels…** while GitHub's
   list loads, and stay usable when that list can't be read.
+- `recent-reviewers`: Before anything is typed, the reviewer picker lists under
+  **Recent** the people this user requested reviews from on this device, then
+  those asked on the same author's other PRs that the app has read. Each Recent
+  row has an X, **Remove <login> from recent**, shown on hover, on the
+  highlighted row and on focus. Tab from the filter reaches it, and Enter or
+  Space presses it. Delete removes the highlighted Recent row. Removing someone
+  neither requests nor withdraws a review, and keeps them out of Recent in the
+  organization until this user requests a review from them again.
 - `comment-recovery`: A comment box, in Overview's Activity or on a line in
   Changes, whose review was started but whose comment wasn't added, says
   **Your review was started, but this comment wasn’t added.** Its **Add to review** button sends the comment again. If the review
@@ -138,6 +146,12 @@ manual steps after them check the labels.
   host again and choose **Check again**. The pull request shows. Then stop the
   host while the pull request shows: it stays, with the **Showing what was
   loaded before** notice.
+- `recent-reviewers`: `web/src/lib/requestedReviewers.test.ts` and
+  `web/src/newPullRequestPage/shell/PullRequestReviewers.recent.test.tsx`.
+  Manually, request a review from someone, then open the picker on another PR
+  in the organization. They show under **Recent**. Press Tab to reach their X
+  and press Enter. They're gone from Recent, no review change is sent, and they
+  stay gone on the next PR.
 - `comment-recovery`: `web/src/pullRequestReviews/pendingComposer.test.ts` and
   `web/src/pullRequestReviews/usePendingReview.host.test.tsx`.
 - `finish-review`: `web/src/pullRequestReviews/usePendingFinish.hosts.test.tsx`
