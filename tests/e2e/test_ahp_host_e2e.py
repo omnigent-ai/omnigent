@@ -155,6 +155,6 @@ async def test_ahp_client_sends_a_message_and_streams_the_reply(
         assert echo["origin"] == {"clientId": "e2e-client", "clientSeq": 1}
         assert "rejectionReason" not in echo
         assert complete["action"]["turnId"] == "turn-e2e-1"
-        assert marker in client.streamed_text(chat)
+        assert client.streamed_text(chat).count(marker) == 1
     finally:
         _stop_local_server(server)

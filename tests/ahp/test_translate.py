@@ -235,3 +235,52 @@ def test_status_flags_map_session_states() -> None:
     assert status_flags("running", pending_elicitations=0) == SessionStatus.IN_PROGRESS
     assert status_flags("running", pending_elicitations=1) == SessionStatus.INPUT_NEEDED
     assert status_flags("failed", pending_elicitations=0) & SessionStatus.ERROR
+
+
+def test_reply_streamed_without_a_message_id_shows_once() -> None:
+    translator = ChatTranslator(SESSION, CHAT, None)
+    translator.client_started_turn("turn_1")
+
+    streamed = translator.on_event({"type": "response.output_text.delta", "delta": "Hi "})
+    streamed += translator.on_event({"type": "response.output_text.delta", "delta": "there"})
+    finished = translator.on_event(
+        {"type": "response.output_item.done", "item": _assistant("msg_a1", "Hi there, friend!")}
+    )
+    repeated = translator.on_event(
+        {"type": "response.output_item.done", "item": _assistant("msg_a1", "Hi there, friend!")}
+    )
+
+    part_id = streamed[0][1]["part"]["id"]
+    assert _types(streamed) == [(CHAT, "chat/responsePart"), (CHAT, "chat/delta")]
+    assert finished == [
+        (
+            CHAT,
+            {"type": "chat/delta", "turnId": "turn_1", "partId": part_id, "content": ", friend!"},
+        )
+    ]
+    assert repeated == []
+
+
+def test_text_after_a_tool_call_starts_a_new_part() -> None:
+    translator = ChatTranslator(SESSION, CHAT, None)
+    translator.client_started_turn("turn_1")
+    translator.on_event({"type": "response.output_text.delta", "delta": "Checking."})
+    translator.on_event(
+        {
+            "type": "response.output_item.done",
+            "item": {"type": "function_call", "call_id": "c1", "name": "ls", "arguments": "{}"},
+        }
+    )
+
+    after = translator.on_event({"type": "response.output_text.delta", "delta": "Done."})
+
+    assert _types(after) == [(CHAT, "chat/responsePart")]
+    assert after[0][1]["part"]["content"] == "Done."
+
+
+def test_items_before_the_first_message_that_show_nothing_make_no_turn() -> None:
+    system = {"id": "sys_1", "type": "message", "role": "system", "content": []}
+
+    turns, _, _ = build_turns([system, _user("msg_u1", "hello")], active=False)
+
+    assert [turn["id"] for turn in turns] == ["msg_u1"]

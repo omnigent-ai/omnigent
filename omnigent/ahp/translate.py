@@ -375,6 +375,10 @@ def build_turns(
         if is_active:
             seed = TurnSeed(turn_id=turn_id, started_monotonic=time.monotonic())
         parts = _turn_parts(rest, active=is_active, seed=seed if is_active else None)
+        if text is None and not parts and not is_active:
+            # Items before the first user message that show nothing (a system
+            # prompt, say) would otherwise appear as an empty exchange.
+            continue
         if is_active:
             for prompt in prompts:
                 elicitation_id = str(prompt.get("elicitation_id") or "")
@@ -435,6 +439,9 @@ class ChatTranslator:
         self.chat_channel = chat_channel
         self._turn: TurnSeed | None = seed
         self._reasoning_part: str | None = None
+        #: Markdown part streamed from deltas that carry no message id, until
+        #: the finished assistant message claims it.
+        self._open_text_part: str | None = None
         self._part_counter = 0
         #: A turn the client started; its user message must not start another.
         self._client_turn_pending = False
@@ -469,6 +476,7 @@ class ChatTranslator:
         """
         self._turn = TurnSeed(turn_id=turn_id, started_monotonic=time.monotonic())
         self._reasoning_part = None
+        self._open_text_part = None
         self._client_turn_pending = True
         self._errored = False
 
@@ -489,6 +497,7 @@ class ChatTranslator:
     ) -> list[tuple[str, dict[str, Any]]]:
         self._turn = TurnSeed(turn_id=turn_id, started_monotonic=time.monotonic())
         self._reasoning_part = None
+        self._open_text_part = None
         self._errored = False
         return [
             self._chat(
@@ -518,6 +527,7 @@ class ChatTranslator:
         )
         self._turn = None
         self._reasoning_part = None
+        self._open_text_part = None
         self._client_turn_pending = False
         return actions
 
@@ -545,8 +555,9 @@ class ChatTranslator:
             item = event.get("item")
             return self._on_item(item) if isinstance(item, dict) else []
         if event_type == "response.output_text.delta":
+            message_id = event.get("message_id")
             return self._on_text_delta(
-                str(event.get("message_id") or "text"), str(event.get("delta") or "")
+                str(message_id) if message_id else None, str(event.get("delta") or "")
             )
         if event_type in (
             "response.reasoning_text.delta",
@@ -589,8 +600,18 @@ class ChatTranslator:
         item_type = item.get("type")
         reply = assistant_text(item)
         if reply is not None:
-            message_id = str(item.get("id") or "text")
+            message_id = str(item.get("id") or self._next_part_id("text"))
             shown = self._turn.message_texts.get(message_id)
+            if shown is None and self._open_text_part is not None:
+                # The deltas streamed this message without naming it: finish
+                # that part instead of showing the reply a second time.
+                open_part = self._open_text_part
+                self._open_text_part = None
+                streamed = self._turn.message_texts.get(open_part, "")
+                self._turn.message_texts[message_id] = reply
+                if reply.startswith(streamed) and len(reply) > len(streamed):
+                    actions.extend(self._on_text_delta(open_part, reply[len(streamed) :]))
+                return actions
             if shown is None:
                 if reply:
                     self._turn.message_texts[message_id] = reply
@@ -607,6 +628,8 @@ class ChatTranslator:
                 # Deltas we missed before the item finished: append the rest.
                 actions.extend(self._on_text_delta(message_id, reply[len(shown) :]))
             return actions
+        if item_type in ("reasoning", "function_call"):
+            self._open_text_part = None
         if item_type == "reasoning":
             if self._reasoning_part is None:
                 text = reasoning_text(item)
@@ -675,12 +698,18 @@ class ChatTranslator:
             )
         return actions
 
-    def _on_text_delta(self, message_id: str, delta: str) -> list[tuple[str, dict[str, Any]]]:
+    def _on_text_delta(
+        self, message_id: str | None, delta: str
+    ) -> list[tuple[str, dict[str, Any]]]:
         if not delta:
             return []
         actions = self._ensure_turn()
         assert self._turn is not None
         self._reasoning_part = None
+        if message_id is None:
+            if self._open_text_part is None:
+                self._open_text_part = self._next_part_id("text")
+            message_id = self._open_text_part
         shown = self._turn.message_texts.get(message_id)
         if shown is None:
             self._turn.message_texts[message_id] = delta

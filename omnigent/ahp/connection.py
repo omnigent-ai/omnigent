@@ -22,6 +22,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, Final, Protocol
+from urllib.parse import unquote, urlparse
 
 from omnigent.ahp.backend import AgentEntry, SessionBackend
 from omnigent.ahp.protocol import (
@@ -102,6 +103,8 @@ class _SessionView:
     session_id: str | None
     provider: str
     title: str = "Untitled session"
+    #: Working directory a client-created session should start in.
+    workspace: str | None = None
     row: dict[str, Any] = field(default_factory=dict)
     ready: asyncio.Event = field(default_factory=asyncio.Event)
     creation_error: str | None = None
@@ -688,7 +691,13 @@ class AhpConnection:
         if provider not in {agent.agent_id for agent in self._agents}:
             raise AhpError(AhpErrorCode.PROVIDER_NOT_FOUND, f"Unknown provider {provider}")
         view = self._register(
-            _SessionView(uri=uri, chat=chat_uri_for(uri), session_id=None, provider=provider)
+            _SessionView(
+                uri=uri,
+                chat=chat_uri_for(uri),
+                session_id=None,
+                provider=provider,
+                workspace=_working_directory(params),
+            )
         )
         self._spawn(self._finish_create(view), "ahp-create-session")
         return
@@ -696,7 +705,9 @@ class AhpConnection:
     async def _finish_create(self, view: _SessionView) -> None:
         backend = self._require_backend()
         try:
-            row = await backend.create_session(view.provider, labels={SESSION_URI_LABEL: view.uri})
+            row = await backend.create_session(
+                view.provider, labels={SESSION_URI_LABEL: view.uri}, workspace=view.workspace
+            )
         except Exception as error:
             _logger.info("AHP createSession failed", exc_info=True)
             view.creation_error = str(error) or "Could not create the session"
@@ -902,6 +913,30 @@ class AhpConnection:
             ),
             "ahp-resolve-elicitation",
         )
+
+
+def _working_directory(params: dict[str, Any]) -> str | None:
+    """Return the local path of the folder a client asked a new session to use.
+
+    AHP 1.1 sends ``workingDirectories`` (the first entry is primary); 1.0
+    sends ``workingDirectory``. Only ``file:`` URIs name a path on the host.
+
+    :param params: ``createSession`` params, e.g.
+        ``{"workingDirectories": ["file:///Users/dev/project"]}``.
+    :returns: The path, e.g. ``"/Users/dev/project"``, or ``None``.
+    """
+    candidates = params.get("workingDirectories")
+    uri = (
+        candidates[0]
+        if isinstance(candidates, list) and candidates
+        else params.get("workingDirectory")
+    )
+    if not isinstance(uri, str):
+        return None
+    parsed = urlparse(uri)
+    if parsed.scheme != "file" or not parsed.path:
+        return None
+    return unquote(parsed.path)
 
 
 def _trim_to_turn_start(

@@ -229,7 +229,13 @@ async def test_create_session_keeps_the_client_uri(
     await _initialize(connection, client)
 
     created = await client.request(
-        connection, "createSession", {"channel": uri, "provider": "ag_coder"}
+        connection,
+        "createSession",
+        {
+            "channel": uri,
+            "provider": "ag_coder",
+            "workingDirectories": ["file:///Users/dev/My%20Project"],
+        },
     )
     added = await client.wait_for(lambda frame: frame.get("method") == "root/sessionAdded")
     listed = await client.request(connection, "listSessions")
@@ -240,7 +246,7 @@ async def test_create_session_keeps_the_client_uri(
     )
 
     assert created["result"] is None
-    assert backend.created == [("ag_coder", {"ahp_session_uri": uri})]
+    assert backend.created == [("ag_coder", {"ahp_session_uri": uri}, "/Users/dev/My Project")]
     assert added["params"]["summary"]["resource"] == uri
     assert uri in [item["resource"] for item in listed["result"]["items"]]
     assert unknown["error"]["code"] == AhpErrorCode.PROVIDER_NOT_FOUND

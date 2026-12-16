@@ -71,8 +71,10 @@ class SessionBackend(Protocol):
         """Return the newest page of items older than *cursor* (newest page when ``None``)."""
         ...
 
-    async def create_session(self, agent_id: str, *, labels: dict[str, str]) -> dict[str, Any]:
-        """Create a session for *agent_id* and return its snapshot dict."""
+    async def create_session(
+        self, agent_id: str, *, labels: dict[str, str], workspace: str | None
+    ) -> dict[str, Any]:
+        """Create a session for *agent_id* in *workspace* and return its snapshot dict."""
         ...
 
     async def send_message(self, session_id: str, text: str) -> None:
@@ -146,12 +148,21 @@ class ClientSessionBackend:
         items = [item for item in reversed(page.data) if isinstance(item, dict)]
         return ItemPage(items=items, older_cursor=page.last_id if page.has_more else None)
 
-    async def create_session(self, agent_id: str, *, labels: dict[str, str]) -> dict[str, Any]:
-        """Create a session on the user's first launchable host."""
+    async def create_session(
+        self, agent_id: str, *, labels: dict[str, str], workspace: str | None
+    ) -> dict[str, Any]:
+        """Create a session on the user's first launchable host.
+
+        :param workspace: Absolute folder on that host the agent works in, e.g.
+            ``"/Users/dev/project"``. A host launch needs one.
+        :raises ValueError: When a host was found but no folder was given.
+        """
         hosts = await self._client.sessions.list_launch_hosts()
         host_id = next((host.host_id for host in hosts if host.launchable), None)
+        if host_id is not None and workspace is None:
+            raise ValueError("Open a folder first: a new session needs a working directory")
         session = await self._client.sessions.create_from_agent_id(
-            agent_id, labels=labels, host_id=host_id
+            agent_id, labels=labels, host_id=host_id, workspace=workspace
         )
         return _row_dict(session)
 

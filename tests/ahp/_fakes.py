@@ -22,7 +22,7 @@ class FakeBackend:
         self.sent: list[tuple[str, str]] = []
         self.interrupted: list[str] = []
         self.resolved: list[tuple[str, str, str]] = []
-        self.created: list[tuple[str, dict[str, str]]] = []
+        self.created: list[tuple[str, dict[str, str], str | None]] = []
         self.closed = False
         self._streams: dict[str, list[asyncio.Queue[dict[str, Any]]]] = {}
 
@@ -69,9 +69,11 @@ class FakeBackend:
     async def items_before(self, session_id: str, cursor: str | None) -> ItemPage:
         return ItemPage(items=list(self.items[session_id]), older_cursor=None)
 
-    async def create_session(self, agent_id: str, *, labels: dict[str, str]) -> dict[str, Any]:
+    async def create_session(
+        self, agent_id: str, *, labels: dict[str, str], workspace: str | None
+    ) -> dict[str, Any]:
         session_id = f"conv_new{len(self.created)}"
-        self.created.append((agent_id, labels))
+        self.created.append((agent_id, labels, workspace))
         self.add_session(session_id, title="New session", labels=labels)
         return dict(self.sessions[session_id])
 
