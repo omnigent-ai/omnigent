@@ -131,6 +131,7 @@ async def role_source_launch_options(
     *,
     harness_override: str | None = None,
     preserve_source_permissions: bool = False,
+    factory_active: bool = False,
 ) -> tuple[list[str] | None, dict[str, str]] | None:
     """Validate role-derived scheduled copies before persistence or dispatch.
 
@@ -138,6 +139,7 @@ async def role_source_launch_options(
     """
     from omnigent.factory.agent_rules import require_cached_agent_keeps_approval
     from omnigent.factory.role_launch import (
+        factory_default_launch_args,
         require_role_labels,
         role_permission_args,
         role_relaunch_args,
@@ -166,11 +168,16 @@ async def role_source_launch_options(
         raise OmnigentError(
             "Cannot resolve the role's automation harness", code=ErrorCode.INVALID_INPUT
         )
-    args = (
-        role_relaunch_args(harness, source.labels, source.terminal_launch_args)
-        if preserve_source_permissions
-        else role_permission_args(harness, permission_mode)
-    )
+    if preserve_source_permissions:
+        args = role_relaunch_args(harness, source.labels, source.terminal_launch_args)
+    else:
+        args = (
+            factory_default_launch_args(harness)
+            if factory_active and permission_mode is None
+            else None
+        )
+        if args is None:
+            args = role_permission_args(harness, permission_mode)
     labels = {ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1"}
     label = _REPORTED_PERMISSION_MODE_LABEL_KEYS.get(harness)
     if label is not None:

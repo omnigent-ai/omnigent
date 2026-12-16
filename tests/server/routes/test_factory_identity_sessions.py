@@ -35,7 +35,10 @@ from omnigent.native.native_coding_agents import (
     CLAUDE_NATIVE_AGENT_NAME,
     CODEX_NATIVE_AGENT_NAME,
 )
-from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
+from omnigent.native.permission_modes import (
+    APPROVAL_SKIPPING_PERMISSION_MODES,
+    PERMISSION_LAUNCH_ARGS,
+)
 from omnigent.planes.api import (
     DELEGATED_ROLE_SESSION_PATH,
     PLANE_API_VERSION,
@@ -3148,7 +3151,7 @@ async def test_the_lead_starts_without_a_bypass_mode_or_launch_args_and_override
     assert session is not None and (session.agent_id, session.title) == (NATIVE_AGENT_ID, "Lead")
     assert session.labels[PROJECT_IDENTITY_LABEL_KEY] == LEAD_IDENTITY_UUID
     assert session.labels[AUTO_COMPACT_WINDOW_LABEL_KEY] == "250000"
-    assert session.terminal_launch_args == ["--permission-mode", "default"]
+    assert session.terminal_launch_args == ["--permission-mode", "auto"]
     assert not [key for key in session.labels if "permission_mode" in key]
 
     # A mode that keeps approval applies, as its harness's own args.
@@ -4173,9 +4176,8 @@ async def test_an_identity_session_takes_no_mode_from_whoever_starts_it(
         conversations.update_conversation(session.id, archived=True)
         return session.terminal_launch_args, session.workspace
 
-    # It starts in its harness's default, whatever mode its starter runs in, and where
-    # the identity works, not on the agent's own workspace.
-    assert await start() == (["--permission-mode", "default"], "/work/reviewer")
+    # The starter's mode and workspace do not carry over.
+    assert await start() == (["--permission-mode", "auto"], "/work/reviewer")
     # A mode saved through the identity route reaches the next start, not a running session.
     running = await _start(client, project_id, identity_id, agent)
     assert running.status_code == 200, running.text
@@ -4187,7 +4189,7 @@ async def test_an_identity_session_takes_no_mode_from_whoever_starts_it(
     assert saved.status_code == 200, saved.text
     running_session = conversations.get_conversation(running.json()["session_id"])
     assert running_session is not None
-    assert running_session.terminal_launch_args == ["--permission-mode", "default"]
+    assert running_session.terminal_launch_args == ["--permission-mode", "auto"]
     conversations.update_conversation(running_session.id, archived=True)
     # With its saved mode, the next start runs in that one.
     assert await start() == (["--permission-mode", "acceptEdits"], "/work/reviewer")
@@ -4626,8 +4628,6 @@ async def test_a_role_whose_agent_bundle_is_unreadable_refuses_a_changed_mode(
 async def test_an_identity_session_keeps_its_role_mode_when_asked_for_automatic_review(
     client_for: Any, db_uri: str
 ) -> None:
-    from omnigent.factory.role_launch import role_permission_args
-
     client = client_for("factory")
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
 
@@ -4637,6 +4637,7 @@ async def test_an_identity_session_keeps_its_role_mode_when_asked_for_automatic_
             "project_id": project_id,
             "project_identity_id": identity_id,
             "agent_id": NATIVE_AGENT_ID,
+            "permission_mode": "default",
             "automatic_approval": True,
         },
         headers=HEADERS,
@@ -4645,13 +4646,12 @@ async def test_an_identity_session_keeps_its_role_mode_when_asked_for_automatic_
     assert created.status_code == 201, created.text
     session = SqlAlchemyConversationStore(db_uri).get_conversation(created.json()["id"])
     assert session is not None
-    assert session.terminal_launch_args == role_permission_args("claude-native", None)
+    assert session.terminal_launch_args == ["--permission-mode", "default"]
 
 
 async def test_no_identity_session_skips_approval_even_when_its_owner_asks_in_person(
     client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
     from omnigent.server.routes._sessions.common import _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY
 
     safe_specs = (
@@ -4956,7 +4956,6 @@ async def test_unfiled_creator_permission_inheritance_reuses_resolved_lineage(
     client_for: Any, db_uri: str
 ) -> None:
     from omnigent.host.frames import HostRunnerStatusFrame, decode_host_frame
-    from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
     from tests.server.helpers import register_test_runner
     from tests.server.integration.test_session_orchestration import (
         _answer_workspace_and_launch,
@@ -5143,10 +5142,12 @@ async def test_a_role_session_never_switches_to_a_mode_that_skips_approval(
         fork = await client.post(f"{role}/fork", json={}, headers=HEADERS)
         assert fork.status_code == 201, fork.text
         saved = conversations.get_conversation(fork.json()["id"])
-        assert saved is not None and saved.terminal_launch_args == ["--permission-mode", "default"]
+        assert saved is not None and saved.terminal_launch_args == ["--permission-mode", "auto"]
     session = SqlAlchemyConversationStore(db_uri).get_conversation(started.json()["id"])
+    assert session is not None
+    assert session.terminal_launch_args == (["--permission-mode", "auto"] if native else None)
+    # Clearing an existing session's flags retains the manual fallback.
     expected_args = ["--permission-mode", "default"] if native else None
-    assert session is not None and session.terminal_launch_args == expected_args
     cleared = await client.patch(role, json={"terminal_launch_args": []}, headers=HEADERS)
     assert cleared.status_code == 200, cleared.text
     session = SqlAlchemyConversationStore(db_uri).get_conversation(started.json()["id"])
@@ -5805,10 +5806,8 @@ async def test_role_default_agent_matches_the_target_hosts_harnesses(
         assert (session.host_id, session.agent_id) == (
             (None, NATIVE_AGENT_ID) if managed else (host_id, codex_agent_id)
         )
-        if local or managed:
-            from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
-
-            assert session.terminal_launch_args == PERMISSION_LAUNCH_ARGS[harness][mode]
+        expected_mode = mode if local or managed else "approve-for-me"
+        assert session.terminal_launch_args == PERMISSION_LAUNCH_ARGS[harness][expected_mode]
         if managed:
             await poll_until_async(lambda: launches, timeout_s=5)
             assert len(launches) == 1

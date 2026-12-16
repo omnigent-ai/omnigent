@@ -3103,6 +3103,8 @@ def register_core_routes(
                         created_by=user_id,
                         agent_store=agent_store,
                         parent=parent_conv,
+                        request=request,
+                        project=project_resolution.project,
                     )
                 )
                 try:

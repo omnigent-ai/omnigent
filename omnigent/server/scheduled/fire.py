@@ -93,7 +93,7 @@ from omnigent.factory.slack_manager_fire import (
     clear_manager_checkpoint_after_send,
     initializing_first_start_retry,
     manager_factory,
-    manager_fire_problem,
+    manager_fire_preflight,
     manager_poll_held,
     record_first_start_failure,
     skip_disabled_manager_fire,
@@ -1068,7 +1068,7 @@ async def _run_fire_for_task(
             error_code="automations_disabled",
         )
         return
-    manager_problem = await manager_fire_problem(
+    manager_project, manager_problem = await manager_fire_preflight(
         deps.app_state, deps.scheduled_task_store, task, recorder.check
     )
     if manager_problem is not None:
@@ -1217,13 +1217,15 @@ async def _run_fire_for_task(
     await _free_earlier_run_sandboxes(deps, task, recorder.run_id)
     try:
         start_fire_stage("session_create")
-        effective = await _own_task_agent(deps, effective)
+        effective, agent = await _own_task_agent(deps, effective)
         mcp_selection = await _run_mcp_selection(
             deps, task, effective.host_id or recorder.managed_host_id
         )
         conv = await _create_session(
             deps,
             effective,
+            agent=agent,
+            manager_project=manager_project,
             labels={
                 **_session_labels(task, mcp_selection, recorder.managed_host_id),
                 SCHEDULED_TASK_RUN_LABEL_KEY: recorder.run_id,
@@ -2577,6 +2579,7 @@ async def _permission_mode_launch_options(
     agent: Agent | None,
     harness: str | None,
     source: Conversation | None = None,
+    factory_active: bool = False,
 ) -> tuple[list[str] | None, dict[str, str]]:
     """Translate a saved mode, failing if its harness or launch options cannot be resolved."""
     if source is not None:
@@ -2587,6 +2590,7 @@ async def _permission_mode_launch_options(
                 task.permission_mode,
                 deps.agent_cache,
                 harness_override=harness,
+                factory_active=factory_active,
             )
         except OmnigentError as exc:
             raise _CannotLaunchScheduledFire(
@@ -2594,8 +2598,12 @@ async def _permission_mode_launch_options(
             ) from exc
         if role_options is not None:
             return role_options
-    if task.permission_mode is None:
+    if task.permission_mode is None and not factory_active:
         return None, {}
+    if task.permission_mode is None:
+        from omnigent.factory.role_launch import factory_default_launch_args
+
+        return factory_default_launch_args(harness), {}
     if harness is None:
         raise _CannotLaunchScheduledFire(
             "Cannot resolve the agent's harness to apply the saved permission setting. "
@@ -2698,26 +2706,29 @@ async def _presentation_labels(
         return {}
 
 
-async def _own_task_agent(deps: FireDeps, task: ScheduledTask) -> ScheduledTask:
+async def _own_task_agent(
+    deps: FireDeps, task: ScheduledTask
+) -> tuple[ScheduledTask, Agent | None]:
     """Move a task saved on another user's agent onto its owner's own copy, once.
 
     Tasks get the copy when created; this covers ones saved before that.
     """
     agent = await asyncio.to_thread(deps.agent_store.get, task.agent_id)
     if agent is None:
-        return task
+        return task, None
     bound = await asyncio.to_thread(
         agent_for_user, deps.agent_store, deps.artifact_store, agent, task.user_id
     )
     if bound.id == agent.id:
-        return task
+        return task, bound
     stored = await asyncio.to_thread(deps.scheduled_task_store.update, task.id, agent_id=bound.id)
     # The write moved updated_at; later checks of the snapshot compare against it.
-    return replace(
+    moved = replace(
         task,
         agent_id=bound.id,
         updated_at=stored.updated_at if stored is not None else task.updated_at,
     )
+    return moved, bound
 
 
 async def _agent_revision(deps: FireDeps, conv: Conversation) -> str | None:
@@ -2820,10 +2831,19 @@ async def _create_session(
     *,
     labels: dict[str, str],
     workflow: Workflow | None,
+    manager_project: Project | None = None,
+    agent: Agent | None = None,
 ) -> Conversation:
     # Host operations and database threads can commit after caller cancellation.
     creation = asyncio.create_task(
-        _create_session_resources(deps, task, labels=labels, workflow=workflow)
+        _create_session_resources(
+            deps,
+            task,
+            labels=labels,
+            workflow=workflow,
+            manager_project=manager_project,
+            agent=agent,
+        )
     )
     try:
         return await asyncio.shield(creation)
@@ -2851,6 +2871,8 @@ async def _create_session_resources(
     *,
     labels: dict[str, str],
     workflow: Workflow | None,
+    manager_project: Project | None = None,
+    agent: Agent | None = None,
 ) -> Conversation:
     """Create a conversation bound to the task's agent, carrying the stored spec.
 
@@ -2869,7 +2891,8 @@ async def _create_session_resources(
         worktree_root_fingerprint,
     )
 
-    agent = await asyncio.to_thread(deps.agent_store.get, task.agent_id)
+    if agent is None:
+        agent = await asyncio.to_thread(deps.agent_store.get, task.agent_id)
     project = await _fire_project(deps, task)
     source = (
         await asyncio.to_thread(deps.conversation_store.get_conversation, task.source_session_id)
@@ -2877,8 +2900,24 @@ async def _create_session_resources(
         else None
     )
     harness = await scheduled_agent_harness(agent, deps.agent_cache)
+    factory = getattr(deps.app_state, "factory", None)
+    owner = task.user_id if task.user_id is not None else deps.single_user_owner
+    check_factory = (
+        task.permission_mode is None
+        and (task.project_id is not None or manager_project is not None)
+        and factory is not None
+        and factory.may_be_enabled()
+        and factory.enabled_for(owner)
+    )
+    # Private managers stay unfiled and reuse the target from this fire's preflight.
+    target = project if task.project_id is not None else manager_project
+    factory_active = (
+        check_factory
+        and target is not None
+        and await asyncio.to_thread(factory.project_active, target)
+    )
     launch_args, permission_labels = await _permission_mode_launch_options(
-        deps, task, agent=agent, harness=harness, source=source
+        deps, task, agent=agent, harness=harness, source=source, factory_active=factory_active
     )
     workspace = task.workspace
     labels = {**labels, **permission_labels}

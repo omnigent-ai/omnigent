@@ -9,6 +9,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.native.permission_modes import (
     APPROVAL_SKIPPING_PERMISSION_MODES,
     PERMISSION_LAUNCH_ARGS,
+    automatic_review_launch_args,
     created_session_launch_args,
 )
 from omnigent.stores.conversation_store import (
@@ -21,6 +22,7 @@ ROLE_CONTINUATION_SOURCE_LABEL_KEY = "omnigent.role_continuation_source"
 
 # User pass-through flags need an explicit policy before roles can accept them.
 ROLE_LAUNCH_FLAGS: frozenset[str] = frozenset()
+# Explicit defaults and re-launches without stored flags keep their original policy.
 _DEFAULT_MODES = {"claude-native": "default", "codex-native": "approve-for-me"}
 
 
@@ -30,6 +32,13 @@ class MissingRolePermissionDefault(OmnigentError):
 
 class UnsupportedRolePermissionMode(OmnigentError):
     """The harness cannot express this role mode with explicit permission flags."""
+
+
+def factory_default_launch_args(harness: str | None) -> list[str] | None:
+    """Default for a fresh, unconfigured session in an active Factory project."""
+    if harness not in _DEFAULT_MODES:
+        return None
+    return automatic_review_launch_args(harness)
 
 
 def role_requires_approval(labels: Mapping[str, Any]) -> bool:

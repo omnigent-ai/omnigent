@@ -50,6 +50,7 @@ from omnigent.entities import (
     ErrorData,
     MessageData,
     NewConversationItem,
+    Project,
     ResourceEventData,
     SlashCommandData,
     TerminalCommandData,
@@ -14299,6 +14300,25 @@ def _factory_project_active(factory: Any, project_id: str | None) -> bool:
     return project is not None and factory.project_active(project)
 
 
+def _worker_factory_active(
+    request: Request,
+    project: Project | None,
+    parent: Conversation | None,
+    owner_id: str | None,
+) -> bool:
+    """Use the resolved project or the child's existing scope, without walking ancestry."""
+    factory = getattr(request.app.state, "factory", None)
+    if factory is None or not factory.may_be_enabled():
+        return False
+    if project is not None:
+        # project_active checks the owner flag and project opt-in before the Lead.
+        return factory.project_active(project)
+    if parent is None or not factory.enabled_for(owner_id):
+        return False
+    project_id = parent.project_id or getattr(request.state, "child_project_id", None)
+    return _factory_project_active(factory, project_id)
+
+
 def agent_home_factory_active(request: Request) -> bool:
     """Whether the request's agent is filed, directly or through its parents, in a project
     with Factory active; an origin that names no verified session counts as filed."""
@@ -14522,6 +14542,8 @@ async def _create_session_from_existing_agent(
             body=body,
             project_id=role_session.project_id,
             project_identity_id=role_session.identity_id,
+            # identity_session_settings checked project_active for this start.
+            factory_active=True,
             project=getattr(request.state, "role_project", None),
         )
     body = project_resolution.body
@@ -15212,6 +15234,7 @@ async def _create_session_from_existing_agent(
     # Inherit the creator's mode only when the request, automation and readable spec
     # select none.
     creator_permission_labels: dict[str, str] = {}
+    creator_launch_options = None
     inherits_factory_mode = False
     if (
         inherits_modes
@@ -15302,6 +15325,26 @@ async def _create_session_from_existing_agent(
                 from omnigent.factory.role_launch import role_permission_args
 
                 validated_launch_args = role_permission_args(selected_harness, stored_mode)
+
+    # Apply only to new roles and workers. A continuation keeps its source's mode.
+    worker_source = _parent_for_routing or created_by
+    if (
+        continuation is None
+        and (project_identity_id is not None or worker_source is not None)
+        and validated_launch_args is None
+        and (needs_launch_args_from_spec or sub_spec is not None)
+        and creator_launch_options is None
+        and _spec_leaves_permission_mode_open(sub_spec or own_spec or approval_spec)
+    ):
+        from omnigent.factory.role_launch import factory_default_launch_args
+
+        default_args = factory_default_launch_args(selected_harness)
+        if default_args and factory_active is None:
+            factory_active = await asyncio.to_thread(
+                _worker_factory_active, request, launch_project, _parent_for_routing, user_id
+            )
+        if factory_active:
+            validated_launch_args = default_args
 
     if approval_required or inherits_factory_mode:
         from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
@@ -15871,6 +15914,8 @@ def _create_session_from_bundle(
     created_by: str | None = None,
     agent_store: AgentStore | None = None,
     parent: Conversation | None = None,
+    request: Request | None = None,
+    project: Project | None = None,
 ) -> CreatedSessionResponse:
     """
     Validate, store, and persist a bundled session request.
@@ -15903,6 +15948,8 @@ def _create_session_from_bundle(
         gives every upload its own row.
     :param parent: The authorized parent session row of a child upload. A
         child whose spec sets no launch args starts in its current mode.
+    :param request: Request for checking a child upload's Factory project.
+    :param project: Project already loaded for this upload, if any.
     :returns: Response with the new session id.
     :raises OmnigentError: If bundle validation or agent insert
         integrity checks fail, or the parent session vanished
@@ -15931,23 +15978,30 @@ def _create_session_from_bundle(
         )
         metadata = metadata.model_copy(update={"reasoning_effort": seeded_effort})
 
-    from omnigent.factory.role_launch import role_requires_approval
+    from omnigent.factory.role_launch import factory_default_launch_args, role_requires_approval
 
     if metadata.parent_session_id is not None and parent is None:
         parent = conversation_store.get_conversation(metadata.parent_session_id)
+    factory_args = None
+    if (
+        parent is not None
+        and request is not None
+        and metadata.terminal_launch_args is None
+        and _spec_leaves_permission_mode_open(spec)
+    ):
+        default_args = factory_default_launch_args(_spec_harness(spec))
+        if default_args and _worker_factory_active(request, project, parent, created_by):
+            factory_args = default_args
     if parent is not None and role_requires_approval(parent.labels):
         from omnigent.factory.agent_rules import role_spec_launch_args
 
-        metadata = metadata.model_copy(
-            update={
-                "terminal_launch_args": role_spec_launch_args(
-                    spec, metadata.labels or {}, metadata.terminal_launch_args, "This role's child"
-                )
-            }
+        role_args = role_spec_launch_args(
+            spec, metadata.labels or {}, metadata.terminal_launch_args, "This role's child"
         )
+        metadata = metadata.model_copy(update={"terminal_launch_args": factory_args or role_args})
     elif metadata.parent_session_id is not None:
         try:
-            terminal_launch_args = _derive_terminal_launch_args_from_spec(spec)
+            terminal_launch_args = factory_args or _derive_terminal_launch_args_from_spec(spec)
         except ValueError as exc:
             raise OmnigentError(
                 f"invalid terminal_launch_args in bundled child spec: {exc}",

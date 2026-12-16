@@ -3098,23 +3098,45 @@ async def test_nested_agent_in_a_factory_project_refuses_its_creators_skip_mode(
         assert len(lead_reads) == 1, lead_reads
 
 
-async def test_factory_worker_reuses_activity_for_creator_permission_inheritance(
+@pytest.mark.parametrize(
+    ("placement", "role", "harness", "state"),
+    [
+        ("managed", False, "codex-native", "active"),
+        ("same_host", False, "claude-native", "active"),
+        ("same_host", False, "claude-native", "project-off"),
+        ("child", True, "claude-native", "owner-off"),
+        ("child", True, "claude-native", "explicit"),
+        *[
+            (placement, True, "claude-native", "active")
+            for placement in ("child", "same_host", "host", "managed")
+        ],
+    ],
+)
+async def test_factory_worker_permission_defaults_reuse_project_activity(
     factory_client_for,  # noqa: F811
     db_uri,
     monkeypatch,
+    placement,
+    role,
+    harness,
+    state,
 ):
     # Guards worker Lead reads; missed because admission and inheritance checked separately.
     from omnigent.server.managed_hosts import ManagedSandboxConfig, ManagedSandboxDeployment
     from omnigent.server.routes.sessions import routes_core
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
     from tests._helpers.statements import recorded_statements
     from tests.server.helpers import FakeSandboxLauncher
     from tests.server.routes.test_factory_identity_sessions import _project_with_identity
 
-    client = factory_client_for("factory")
+    client = factory_client_for("factory,scripted_sessions")
     app = client._transport.app
-    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    project_id, identity_id = await _project_with_identity(
+        client, db_uri, factory_on=state != "project-off"
+    )
     client.headers["X-Forwarded-Email"] = ALICE_EMAIL
     _stub_late_runner_bind(monkeypatch)
+    worker_id = await _upload_native_worker(client, harness=harness)
     creator = await _codex_creator(
         client,
         app,
@@ -3124,6 +3146,17 @@ async def test_factory_worker_reuses_activity_for_creator_permission_inheritance
         project_id=project_id,
         owner=ALICE_EMAIL,
     )
+    if role:
+        SqlAlchemyConversationStore(db_uri).set_labels(
+            creator["session_id"], {PROJECT_IDENTITY_LABEL_KEY: identity_id}
+        )
+    arguments = {"agent_id": worker_id, "placement": placement}
+    if state == "owner-off":
+        monkeypatch.setattr(app.state.factory, "_enabled_for", lambda owner: False)
+    if state == "explicit":
+        arguments["permission_mode"] = "default"
+    if placement == "host":
+        arguments.update(host_id=creator["host_id"], workspace="/tmp")
     app.state.sandbox_config = ManagedSandboxDeployment(
         configs=(
             ManagedSandboxConfig(
@@ -3140,24 +3173,36 @@ async def test_factory_worker_reuses_activity_for_creator_permission_inheritance
         pass
 
     monkeypatch.setattr(routes_core, "_run_managed_launch", launch)
+    if state in ("owner-off", "explicit"):
+
+        def unexpected_project_read(*args, **kwargs):
+            pytest.fail("The child's default must not load the project")
+
+        monkeypatch.setattr(app.state.factory, "project", unexpected_project_read)
     with recorded_statements(db_uri) as statements:
         raw = await execute_tool(
             tool_name="sys_session_create",
-            arguments=json.dumps({"agent_id": creator["agent_id"], "placement": "managed"}),
+            arguments=json.dumps(arguments),
             server_client=client,
             conversation_id=creator["session_id"],
         )
     result = json.loads(raw)
     assert result.get("conversation_id"), result
     worker = SqlAlchemyConversationStore(db_uri).get_conversation(result["conversation_id"])
-    assert worker.project_id == project_id
-    assert worker.terminal_launch_args == PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"]
+    if placement != "child":
+        assert worker.project_id == project_id
+    mode = "approve-for-me" if harness == "codex-native" else "auto"
+    if state in ("owner-off", "explicit"):
+        mode = "default"
+    assert worker.terminal_launch_args == (
+        None if state == "project-off" else PERMISSION_LAUNCH_ARGS[harness][mode]
+    )
     lead_reads = [
         sql
         for sql in statements
         if "select project_identities.id from project_identities" in " ".join(sql.lower().split())
     ]
-    assert len(lead_reads) == 1, lead_reads
+    assert len(lead_reads) == int(state == "active"), lead_reads
 
 
 async def test_a_persons_own_session_can_start_in_a_mode_that_skips_approval(
