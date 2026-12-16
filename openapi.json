@@ -5422,7 +5422,7 @@
         "type": "object"
       },
       "MCPServerSummary": {
-        "description": "Safe subset of an MCP server's configuration for API exposure.\n\nHeader values are redacted (`\"[REDACTED]\"`) so callers can see\nwhich headers are configured without leaking the actual secrets.\n`env` is still fully excluded.",
+        "description": "Safe subset of an MCP server's configuration for API exposure.\n\nHeader values are redacted (`\"[REDACTED]\"`) so callers can see\nwhich headers are configured without leaking the actual secrets.\n`env` is still fully excluded. Build it with `mcp_server_summary`,\nwhich also reduces `url` to its origin and empties `args` for callers\nwho can't edit the agent.",
         "properties": {
           "args": {
             "description": "Command-line arguments for `transport=\"stdio\"` servers, e.g. `[\"mcp-server-github\"]`. Empty list when unset.",
@@ -13925,6 +13925,13 @@
             "description": "Unix epoch seconds of creation.",
             "format": "int64",
             "title": "Created At",
+            "type": "integer"
+          },
+          "dropped_pending_inputs": {
+            "default": 0,
+            "description": "Waiting messages the in-memory index dropped past its per-session cap, as counted by the replica that served the read. `0` when none were dropped.",
+            "format": "int64",
+            "title": "Dropped Pending Inputs",
             "type": "integer"
           },
           "external_session_id": {
@@ -23235,7 +23242,7 @@
     },
     "/v1/scheduled-tasks/inbox": {
       "get": {
-        "description": "Latest sessionless failures; session-linked failures use the session Inbox.",
+        "description": "Latest sessionless failures; a session-linked failure shows on its session instead.",
         "operationId": "list_automation_inbox_v1_scheduled_tasks_inbox_get",
         "parameters": [
           {

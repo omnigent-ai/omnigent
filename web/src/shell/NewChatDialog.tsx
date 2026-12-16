@@ -5,6 +5,7 @@ import {
 } from "@/lib/nestedSessionDrafts";
 import { PROMPT_APPEND_PARAM, SPACE_START_PARAM } from "@/spaces/host/spacePages";
 import { landingDrafts } from "./landingDrafts";
+import { NewSessionFactory, NewSessionGreeting } from "./newSessionHome/NewSessionHome";
 import { useSiblingSessionDestinations } from "@/hooks/useSharing";
 import { useLoadedConversations } from "@/hooks/useSidebarData";
 import { useStableCallback } from "@/hooks/useStableCallback";
@@ -196,7 +197,7 @@ import {
   sandboxProfilesEnabled,
 } from "@/lib/capabilities";
 import { isBootFallbackInfo } from "@/lib/bootCapabilities";
-import { useHeading, usePoweredBy } from "@/lib/branding";
+import { useBranding, useHeading, usePoweredBy } from "@/lib/branding";
 import {
   isSlashCommandText,
   matchSlashCommandInvocation,
@@ -439,6 +440,7 @@ import {
   expandMentionTokens,
   hostAllowsAcpFileMentions,
   presentMentions,
+  readTaggedMentions,
   type TaggedMentions,
   withSessionMentionHint,
   detectMentionAt,
@@ -2174,10 +2176,10 @@ export function AgentHarnessPicker({
   );
 }
 
-// Drafts survive navigation within this page load, with one slot per source.
-// Successful creation clears only its slot; a page refresh starts clean.
+// Drafts survive navigation within this page load, with one slot per source; a
+// refresh keeps only the text and its tags. Successful creation clears only its slot.
 export interface LandingDraft {
-  /** Parked at prompt-link consumption: the composer keeps it in step with edits. */
+  /** Parked when a link or idea fills the composer; kept in step with edits. */
   fromLink?: boolean;
   /**
    * The space whose start message a link put in this draft. A link from anywhere else, or a
@@ -2226,6 +2228,10 @@ export interface LandingDraftState {
   draft: LandingDraft | null;
   revision: number;
   nestedProvisional?: ReturnType<typeof newTempConversation>;
+  /** The composer whose text the stored draft holds; a failed create stores only into its own. */
+  storedBy?: symbol;
+  /** Who a prompt kept before the viewer was known belongs to; nobody else stores its text. */
+  keptPromptOwner?: string;
 }
 
 function writeLandingDraft(state: LandingDraftState, draft: LandingDraft | null): void {
@@ -2239,6 +2245,7 @@ function writeLandingDraft(state: LandingDraftState, draft: LandingDraft | null)
 export function resetLandingDraft(): void {
   landingDrafts.clear();
   submittedKeptPromptIds.clear();
+  waitingDraftStores.clear();
 }
 
 // An embedding host can remount or reload the page right after the composer
@@ -2305,7 +2312,9 @@ function parseKeptLinkedPrompt(raw: string | null): (KeptLinkedPrompt & { user?:
     : null;
 }
 
-function readKeptLinkedPrompt(siblingSourceId: string | null): KeptLinkedPrompt | null {
+function readKeptLinkedPrompt(
+  siblingSourceId: string | null,
+): (KeptLinkedPrompt & { user?: unknown }) | null {
   const key = linkedPromptStorageKey(siblingSourceId);
   if (key === null) return null;
   try {
@@ -2319,8 +2328,7 @@ function readKeptLinkedPrompt(siblingSourceId: string | null): KeptLinkedPrompt 
       Date.now() - kept.at < LINKED_PROMPT_TTL_MS &&
       !(viewer !== null && typeof kept.user === "string" && kept.user !== viewer)
     ) {
-      if (submittedKeptPromptIds.has(kept.id)) return null;
-      return { id: kept.id, text: kept.text, at: kept.at };
+      return submittedKeptPromptIds.has(kept.id) ? null : kept;
     }
     sessionStorage.removeItem(key);
   } catch {
@@ -2345,6 +2353,89 @@ function forgetKeptLinkedPrompt(
   } catch {
     // Nothing was kept.
   }
+}
+
+type StoredLandingDraft = Pick<LandingDraft, "message" | "mentions">;
+
+// Scoped to the server, viewer and composer; nothing is stored or read until the viewer is known.
+function landingDraftStorageKey(
+  siblingSourceId: string | null,
+  viewer: string | null,
+): string | null {
+  const server = getOmnigentServerIdentity();
+  return server === null || viewer === null
+    ? null
+    : `omnigent:new-session-draft:${JSON.stringify([server, viewer, siblingSourceId])}`;
+}
+
+// A write made before the viewer is known applies once identity resolves; a later one replaces it.
+const waitingDraftStores = new Map<string | null, StoredLandingDraft | null>();
+
+/** Keep unsent text and its tags for a reload, which never parks the draft; `null` forgets them. */
+function storeLandingDraft(
+  siblingSourceId: string | null,
+  viewer: string | null,
+  draft: StoredLandingDraft | null,
+): void {
+  if (viewer === null) {
+    if (!waitingDraftStores.has(siblingSourceId)) {
+      void resolveIdentity().then((resolved) => {
+        if (!waitingDraftStores.has(siblingSourceId)) return;
+        const waiting = waitingDraftStores.get(siblingSourceId) ?? null;
+        waitingDraftStores.delete(siblingSourceId);
+        if (resolved !== null) storeLandingDraft(siblingSourceId, resolved, waiting);
+      });
+    }
+    waitingDraftStores.set(siblingSourceId, draft);
+    return;
+  }
+  waitingDraftStores.delete(siblingSourceId);
+  const owner = landingDrafts.get(siblingSourceId)?.keptPromptOwner;
+  const key = landingDraftStorageKey(siblingSourceId, viewer);
+  if (key === null || (draft !== null && owner !== undefined && owner !== viewer)) return;
+  try {
+    if (draft === null || draft.message.trim() === "") {
+      sessionStorage.removeItem(key);
+      return;
+    }
+    const mentions = readTaggedMentions(draft.mentions);
+    sessionStorage.setItem(key, JSON.stringify({ message: draft.message, mentions }));
+  } catch {
+    // An older draft must not outlive the text that failed to store.
+    try {
+      sessionStorage.removeItem(key);
+    } catch {
+      // Storage is unusable; only the reload case is lost.
+    }
+  }
+}
+
+function readStoredLandingDraft(
+  siblingSourceId: string | null,
+  viewer: string | null,
+): StoredLandingDraft | null {
+  const key = landingDraftStorageKey(siblingSourceId, viewer);
+  if (key === null) return null;
+  try {
+    const raw = sessionStorage.getItem(key);
+    if (raw === null) return null;
+    const stored: unknown = JSON.parse(raw);
+    if (
+      typeof stored === "object" &&
+      stored !== null &&
+      "message" in stored &&
+      typeof stored.message === "string"
+    ) {
+      return {
+        message: stored.message,
+        mentions: readTaggedMentions("mentions" in stored ? stored.mentions : undefined),
+      };
+    }
+    sessionStorage.removeItem(key);
+  } catch {
+    // Unreadable storage means there is nothing to restore.
+  }
+  return null;
 }
 
 function NewChatWorkspaceControls({ children }: { children: ReactNode }) {
@@ -2471,6 +2562,7 @@ function NewChatLandingContent({
   // submit the form and would otherwise bypass the Button entirely.
   const { trackClick } = useOmnigentAnalytics();
   const heading = useHeading();
+  const branding = useBranding();
   const poweredBy = usePoweredBy();
   const serverUrl = getCliServerUrl();
 
@@ -2745,9 +2837,27 @@ function NewChatLandingContent({
       forgetKeptLinkedPrompt(siblingSourceId, keptLinkedPrompt);
     }
   }, [keptLinkedPrompt, ownsKeptLinkedPrompt, siblingSourceId]);
+  // Restored before the viewer is known, the prompt is checked against its owner once it is.
+  const [keptPromptOwner] = useState(() =>
+    restoresKeptLinkedPrompt && cacheUser === null && typeof keptLinkedPrompt.user === "string"
+      ? keptLinkedPrompt.user
+      : undefined,
+  );
+  useEffect(() => {
+    if (keptPromptOwner !== undefined) draftState.keptPromptOwner = keptPromptOwner;
+  }, [draftState, keptPromptOwner]);
   // A handoff or prompt link replaces the parked draft's text, and with it the
   // tags that text's tokens pointed at.
   const restoresDraftText = handoff === null && !linkedPrompt?.trim() && !restoresKeptLinkedPrompt;
+  const restoresStoredDraft = landingDraft === null && restoresDraftText;
+  const [storedDraft] = useState(() =>
+    restoresStoredDraft ? readStoredLandingDraft(siblingSourceId, cacheUser) : null,
+  );
+  // Unknown viewer: restore once identity resolves, unless the composer is used first.
+  const storedDraftPendingRef = useRef(restoresStoredDraft && cacheUser === null);
+  const draftViewerRef = useRef(cacheUser);
+  draftViewerRef.current = cacheUser;
+  const [composerId] = useState(() => Symbol("new session composer"));
   // A link that adds text after the parked message keeps that message, and so its tags.
   const appendsToRestoredDraft =
     handoff === null &&
@@ -2761,7 +2871,7 @@ function NewChatLandingContent({
       return `${(restoredDraft?.message ?? "").trimEnd()}\n\n${linkedAppend}`;
     if (linkedPrompt?.trim()) return linkedPrompt;
     if (restoresKeptLinkedPrompt) return keptLinkedPrompt?.text ?? "";
-    return restoredDraft?.message ?? "";
+    return (restoredDraft ?? storedDraft)?.message ?? "";
   });
   // The message a link mounting this composer found here, before its prompt took the box: what
   // the link's added text goes after. Null once used, or when the composer mounted without one.
@@ -2769,7 +2879,7 @@ function NewChatLandingContent({
     handoff === null && linkedPrompt?.trim() ? (restoredDraft?.message ?? "") : null,
   );
   // Filled in once the mention browser below owns the tags.
-  const clearTaggedMentionsRef = useRef<() => void>(() => {});
+  const resetTaggedMentionsRef = useRef<(mentions?: TaggedMentions) => void>(() => {});
   // The link last taken: React's development replay of this effect, before the link's query is
   // removed, must not add its text a second time. Another navigation, even with the same text,
   // is a new link.
@@ -2788,9 +2898,10 @@ function NewChatLandingContent({
       // Added text keeps the draft's space; a replacing link's text is from its own.
       if (!appending) linkSpaceRef.current = searchParams.get(SPACE_START_PARAM) ?? undefined;
       setMessage(next);
+      if (!appending) draftState.keptPromptOwner = undefined;
       // Added text keeps the message's tags; a replacing link's text is literal, so the parked
       // copy carries none of the old tags.
-      if (!appending) clearTaggedMentionsRef.current();
+      if (!appending) resetTaggedMentionsRef.current();
       writeLandingDraft(draftState, {
         ...draftRef.current,
         message: next,
@@ -2803,6 +2914,7 @@ function NewChatLandingContent({
     } else if (handoff !== null) {
       // The handoff replaced the draft, so a prompt kept for this composer is stale.
       linkSpaceRef.current = undefined;
+      draftState.keptPromptOwner = undefined;
       keptLinkedRef.current = null;
       forgetKeptLinkedPrompt(siblingSourceId, null);
     }
@@ -3319,6 +3431,7 @@ function NewChatLandingContent({
       if (draftState.nestedProvisional?.id !== id) return;
       draftState.nestedProvisional = undefined;
       writeLandingDraft(draftState, null);
+      storeLandingDraft(siblingSourceId, draftViewerRef.current, null);
       forgetKeptLinkedPrompt(siblingSourceId, null);
     },
     [draftState, siblingSourceId],
@@ -5884,11 +5997,60 @@ function NewChatLandingContent({
     setText: setMessage,
     textareaRef,
     initialMentions:
-      restoresDraftText || appendsToRestoredDraft ? restoredDraft?.mentions : undefined,
+      restoresDraftText || appendsToRestoredDraft
+        ? (restoredDraft ?? storedDraft)?.mentions
+        : undefined,
   });
-  clearTaggedMentionsRef.current = resetMentions;
+  resetTaggedMentionsRef.current = resetMentions;
   // The draft snapshot is built above the hook; add the tags it owns.
   draftRef.current.mentions = { files: mentionedItems, sessions: mentionedSessions };
+  useEffect(() => {
+    const keptOwner = draftState.keptPromptOwner;
+    if (keptOwner !== undefined) {
+      if (cacheUser === null) return;
+      draftState.keptPromptOwner = undefined;
+      // Another viewer's prompt is dropped, as if they had been known when it was read.
+      if (keptOwner !== cacheUser && !submittedRef.current) {
+        keptLinkedRef.current = null;
+        forgetKeptLinkedPrompt(siblingSourceId, null);
+        linkSpaceRef.current = undefined;
+        const stored = readStoredLandingDraft(siblingSourceId, cacheUser);
+        setMessage(stored?.message ?? "");
+        resetTaggedMentionsRef.current(stored?.mentions);
+        return;
+      }
+    }
+    if (storedDraftPendingRef.current && (message !== "" || submittedRef.current)) {
+      storedDraftPendingRef.current = false;
+    } else if (storedDraftPendingRef.current) {
+      if (cacheUser === null) return;
+      storedDraftPendingRef.current = false;
+      const stored = readStoredLandingDraft(siblingSourceId, cacheUser);
+      if (stored !== null) {
+        setMessage(stored.message);
+        resetTaggedMentionsRef.current(stored.mentions);
+        return;
+      }
+    }
+    if (
+      submittedRef.current ||
+      (siblingSourceId && draftState.nestedProvisional !== nestedProvisionalRef.current)
+    )
+      return;
+    draftState.storedBy = composerId;
+    storeLandingDraft(siblingSourceId, cacheUser, {
+      message,
+      mentions: { files: mentionedItems, sessions: mentionedSessions },
+    });
+  }, [
+    message,
+    mentionedItems,
+    mentionedSessions,
+    draftState,
+    siblingSourceId,
+    cacheUser,
+    composerId,
+  ]);
   attachPastedFilesRef.current = attachPastedFiles;
   chipTokensRef.current = ownedChipTokens;
   dechipFileRef.current = dechipFile;
@@ -6459,6 +6621,10 @@ function NewChatLandingContent({
         ? { ...draftRef.current, message: "", files: [] }
         : draftRef.current;
     const returnedDraft = recoverFailedSessionDraft(originalDraft, temporaryConversationId);
+    // A composer opened since the submit keeps its own stored text.
+    if (draftState.storedBy === composerId) {
+      storeLandingDraft(siblingSourceId, draftViewerRef.current, returnedDraft);
+    }
     if (onScreenRef.current) {
       setMessage(returnedDraft.message);
       // The draft's files were validated when the user attached them, so
@@ -6546,6 +6712,8 @@ function NewChatLandingContent({
       // Spend the draft only once provisioning starts.
       // A composer remounted in this commit would otherwise restore the submitted text.
       if (draftState.draft !== null) writeLandingDraft(draftState, null);
+      storeLandingDraft(siblingSourceId, draftViewerRef.current, null);
+      draftState.storedBy = composerId;
       submittedDraftRevisionRef.current = draftState.revision;
       submittedRef.current = true;
       draftState.nestedProvisional = undefined;
@@ -7793,14 +7961,34 @@ function NewChatLandingContent({
   // The chord the panel advertises beside Send, in ARIA's spelling.
   const sendKeyShortcuts = submitWithModEnter ? `${ARIA_MOD_KEY}+Enter` : "Enter";
   let composerAppearance: "panel" | "glass" | "default" = "default";
+  const isPlainNewSession = !floating && !onProjectHome && !siblingSourceId && !selectedProject;
+  const showNewSessionHome = isPlainNewSession && !isMobileViewport;
+  const showFactoryIdeas =
+    showNewSessionHome && info !== "loading" && info.factory_available === true;
   if (floating) composerAppearance = "panel";
+  else if (showNewSessionHome) composerAppearance = "default";
   else if (isMobileViewport) composerAppearance = "glass";
   // The panel's prompt sits under the window's top edge, so suggestions open below it.
   const suggestionPlacement = floating ? "below" : "above";
 
+  const factoryIdeas = showFactoryIdeas && (
+    <NewSessionFactory
+      onChooseIdea={(prompt) => {
+        setMessage(prompt);
+        resetTaggedMentionsRef.current();
+        linkSpaceRef.current = undefined;
+        keptLinkedRef.current = null;
+        forgetKeptLinkedPrompt(siblingSourceId, null);
+        syncsParkedDraftRef.current = true;
+        textareaRef.current?.focus();
+        landingSurface?.scrollTo?.({ top: 0, behavior: "auto" });
+      }}
+    />
+  );
+
   return (
-    // Desktop keeps the centered composition; mobile docks the composer. The
-    // project home floats just the composer over its board.
+    // The full-page home scrolls as one column; project and floating composers
+    // keep their existing placement.
     <div
       ref={setLandingSurface}
       className={cn(
@@ -7808,27 +7996,32 @@ function NewChatLandingContent({
         floating
           ? "min-h-0 flex-1 overflow-y-auto"
           : !onProjectHome &&
-              "min-h-0 flex-1 items-stretch justify-center md:items-center md:pb-24",
+              (showNewSessionHome
+                ? "new-session-home min-h-0 flex-1 items-start justify-center overflow-y-auto"
+                : "min-h-0 flex-1 items-stretch justify-center md:items-center md:pb-24"),
       )}
       data-testid="new-chat-landing"
       data-presentation={presentation.kind}
     >
-      {/* Padding lives inside the 800px cap, so the composer surface reaches
-          its shared 48rem column (800 − 32 = 768px) on desktop. px-4 (16px
-          gutters) keeps the composer from feeling cramped against the
-          viewport edges on phones. */}
+      {/* The composer uses the shared 768px column width, with 16px gutters
+          keeping it clear of the viewport edges on phones. */}
       <div
         className={cn(
-          "flex min-h-0 w-full flex-col md:select-none",
+          "flex min-h-0 w-full flex-col",
+          !showNewSessionHome && "md:select-none",
           floating
             ? "flex-1"
-            : !onProjectHome &&
+            : showNewSessionHome
+              ? "new-session-home-content"
+              : !onProjectHome &&
                 "max-w-[800px] items-center px-4 pt-8 pb-[max(16px,env(safe-area-inset-bottom))] md:pb-16",
         )}
       >
         {/* The panel has its own header, so it shows no heading. */}
         {floating ? null : onProjectHome ? (
           isMobileViewport && workspaceControls
+        ) : showNewSessionHome ? (
+          <NewSessionGreeting heading={heading} showGreeting={branding.heading === null} />
         ) : (
           /* On phones the heading yields its height first, so a long draft cannot
             push Send below the keyboard. */
@@ -7889,6 +8082,7 @@ function NewChatLandingContent({
           className={cn(
             "relative flex min-w-0 flex-col gap-0",
             floating ? "min-h-0 w-full flex-1" : COMPOSER_COLUMN_WIDTH,
+            showNewSessionHome && "new-session-home-surface",
           )}
           data-testid="new-chat-landing-composer-surface"
         >
@@ -8895,6 +9089,7 @@ function NewChatLandingContent({
             </Button>
           </div>
         ) : null}
+        {showNewSessionHome && factoryIdeas}
       </div>
 
       {poweredBy ? (

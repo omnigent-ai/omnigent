@@ -367,14 +367,16 @@ def hook_payload_to_evaluation_request(
         return None
     tool_input = payload.get("tool_input") or {}
     if hook_event == _PRE_TOOL_USE:
+        data: dict[str, object] = {"name": tool_name, "arguments": tool_input}
+        # Codex's apply_patch names files by absolute path; the hook's cwd places them.
+        cwd = payload.get("cwd")
+        if isinstance(cwd, str):
+            data["cwd"] = cwd
         return {
             "event": {
                 "type": "PHASE_TOOL_CALL",
                 "target": "",
-                "data": {
-                    "name": tool_name,
-                    "arguments": tool_input,
-                },
+                "data": data,
                 "context": {},
             },
         }

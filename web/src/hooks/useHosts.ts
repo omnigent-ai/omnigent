@@ -7,6 +7,8 @@ import {
   type UseQueryResult,
 } from "@tanstack/react-query";
 import { useCallback, useEffect, useLayoutEffect, useRef } from "react";
+import { useSessionUpdatesConnected } from "@/hooks/useSessionUpdatesConnected";
+import { reducedUiPollingEnabled } from "@/lib/capabilities";
 import { authenticatedFetch, waitUnlessAborted } from "@/lib/identity";
 import { getOmnigentPollIntervals, getOmnigentServerIdentity } from "@/lib/host";
 import { harnessAccountKey } from "@/lib/nativeHarnessModes";
@@ -115,6 +117,7 @@ export function withoutSandboxHosts(hosts: Host[], sourceHostId?: string | null)
 
 /** The one cache entry every `useHosts` consumer reads: the unfiltered host list. */
 const HOSTS_QUERY_KEY = ["hosts", { includeSandbox: true }] as const;
+const CONNECTED_HOSTS_REFETCH_INTERVAL_MS = 5 * 60_000;
 
 export async function fetchHostDetail(hostId: string, signal: AbortSignal): Promise<Host> {
   const response = await authenticatedFetch(`/v1/hosts/${encodeURIComponent(hostId)}`, { signal });
@@ -172,6 +175,7 @@ interface UseHostsOptions {
 }
 
 export function useHosts(options: UseHostsOptions = {}) {
+  const streamConnected = useSessionUpdatesConnected();
   const enabled = options.enabled ?? true;
   const includeSandbox = options.includeSandbox ?? false;
   const refetchOnFocus = options.refetchOnFocus ?? false;
@@ -181,10 +185,11 @@ export function useHosts(options: UseHostsOptions = {}) {
     [sourceHostId],
   );
   // Fallback poll cadence behind the WS hosts_changed push: an embedding host
-  // can tune it via OmnigentHostConfig; standalone, or the value unset, keeps
-  // the built-in default (60s).
+  // can tune it via OmnigentHostConfig; otherwise healthy push uses a longer
+  // safety refresh and disconnected clients keep the built-in default (60s).
   const hostsPollSeconds = getOmnigentPollIntervals()?.hosts;
-  const pollMs = hostsPollSeconds && hostsPollSeconds > 0 ? hostsPollSeconds * 1000 : 60_000;
+  const hostsPollOverride = hostsPollSeconds !== undefined && hostsPollSeconds > 0;
+  const pollMs = hostsPollOverride ? hostsPollSeconds * 1000 : 60_000;
   return useQuery({
     // Every consumer shares the one unfiltered list, so a page mixing pickers
     // and badges polls /v1/hosts once; pickers filter it in `select`.
@@ -204,7 +209,17 @@ export function useHosts(options: UseHostsOptions = {}) {
     // interval remains the in-tab fallback.
     staleTime: refetchOnFocus ? 0 : 30_000,
     refetchOnWindowFocus: refetchOnFocus,
-    refetchInterval: enabled ? pollMs : false,
+    refetchInterval: ({ state }) => {
+      if (!enabled) return false;
+      return !refetchOnFocus &&
+        !hostsPollOverride &&
+        reducedUiPollingEnabled() &&
+        streamConnected &&
+        state.status === "success" &&
+        state.fetchFailureCount === 0
+        ? CONNECTED_HOSTS_REFETCH_INTERVAL_MS
+        : pollMs;
+    },
   });
 }
 

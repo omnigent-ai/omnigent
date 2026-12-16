@@ -847,6 +847,99 @@ def _fake_runner(
     return runner
 
 
+@pytest.mark.parametrize(
+    ("spec_error", "at_capacity"),
+    [(None, False), (KeyError, False), (ValueError, False), (None, True)],
+)
+async def test_registry_slack_watcher_forwards_a_mention_after_link_and_repair(
+    make: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    spec_error: type[Exception] | None,
+    at_capacity: bool,
+) -> None:
+    from unittest.mock import AsyncMock, Mock
+
+    from mcp.types import CallToolResult, TextContent
+
+    from omnigent.server.mcp_registry import McpRegistry, McpRegistryConfig
+    from omnigent.server.schemas import MAX_MCP_REGISTRY_SERVICES
+    from tests.server.test_factory_beta_slack_link import CHANNEL, _link
+    from tests.server.test_manager_first_start import _repair
+    from tests.server.test_manager_sandbox_repair import _lead_inputs, _ts
+    from tests.server.test_mcp_registry import service
+
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    app.state.factory_forwarded_caps_enabled = lambda: True
+    tasks = app.state.scheduled_task_store
+    slack = service(
+        id="slack", title="Slack", auth="none", allowed_users=[ALICE], tools=["history"]
+    )
+    count = MAX_MCP_REGISTRY_SERVICES if at_capacity else 1
+    trackers = tuple(f"tracker{index}" for index in range(count))
+    services = [slack, *(service(id=name, auth="none") for name in trackers)]
+    registry = McpRegistry(McpRegistryConfig(services=services), None)
+    app.state.mcp_registry = registry
+
+    async def watcher_session(response: httpx.Response, *expected: str) -> str:
+        assert response.is_success, response.text
+        task = tasks.get(response.json()["manager_task_id"])
+        agent = await client.get(f"/v1/sessions/{task.session_id}/agent")
+        assert agent.is_success, agent.text
+        servers = agent.json()["mcp_servers"]
+        assert sorted((server["name"], server["transport"]) for server in servers) == [
+            (name, "registry") for name in sorted(expected)
+        ]
+        assert task.mcp_services == expected
+        return task.session_id
+
+    cache = app.state.factory.agent_cache
+    load_spec = Mock(wraps=cache.load_spec, side_effect=spec_error)
+    with monkeypatch.context() as patch:
+        patch.setattr(cache, "load_spec", load_spec)
+        linked = await _link(client, project)
+    load_spec.assert_called_once()
+    assert linked.json()["manager_state"] == "active", linked.text
+    first = await watcher_session(linked, "slack")
+    stored = trackers if at_capacity else ("gone", *trackers)
+    tasks.update(linked.json()["manager_task_id"], mcp_services=stored)
+    repaired = await _repair(client, project, linked.json())
+    retained = trackers[:-1] if at_capacity else trackers
+    replacement = await watcher_session(repaired, "slack", *retained)
+    assert replacement != first
+
+    timestamp = _ts(5)
+    mention = (
+        f"author U0PERSON channel {CHANNEL} message {timestamp} root {timestamp} "
+        "<@U0BOT> Check this."
+    )
+    history = CallToolResult(content=[TextContent(type="text", text=mention)])
+    monkeypatch.setattr(registry, "execute", AsyncMock(return_value=history))
+    read = await client.post(
+        f"/v1/sessions/{replacement}/mcp",
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "slack__history", "arguments": {"channel": CHANNEL}},
+        },
+    )
+    assert "result" in read.json(), read.text
+    message = read.json()["result"]["content"][0]["text"]
+    async with _fake_runner(monkeypatch, []):
+        forwarded = await client.post(
+            "/v1/sessions/lead/events",
+            headers={
+                **_bind_runner(db_uri, replacement),
+                ORCHESTRATION_SOURCE_HEADER: replacement,
+            },
+            json={"type": "session_message", "data": {"message": message}},
+        )
+        assert forwarded.status_code == 202, forwarded.text
+        [saved] = _lead_inputs(app, project)
+        assert mention in saved and replacement in saved
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("switch_at_unlink", ["on", "off"])
 async def test_removing_a_link_drops_only_its_queued_forwards(
@@ -1327,6 +1420,53 @@ async def test_a_forward_reaches_a_ready_lead_and_is_refused_otherwise(
         transcript = [item.model_dump() for item in env.conversations.list_items(env.router).data]
         assert not env.conversations.list_pending_inputs(env.router) and not launched
         assert "Please investigate." not in json.dumps([transcript, sent], default=str)
+    finally:
+        await runner.aclose()
+
+
+async def test_a_stalled_setup_expires_and_the_next_message_starts_fresh(
+    manager: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A setup the runner never answers expires at its deadline, and a person's message after
+    the runner recovers starts a fresh setup that is delivered."""
+    from omnigent.server import runner_session_init
+    from omnigent.server.routes._sessions import orchestration
+
+    env, sent = manager, []
+    ready = httpx.Response(201, json={"session_init_protocol_version": 2, "terminal_ready": True})
+    faults: dict[str, httpx.Response | None] = {"/v1/sessions": None}  # Stalls until changed.
+    runner = _fake_runner(monkeypatch, sent, faults)
+    env.conversations.update_conversation(env.router, harness_override="claude-native")
+    env.conversations.set_runner_id(env.router, "lead-runner")
+    monkeypatch.setattr(orchestration, "_RUNNER_RELAY_READY_TIMEOUT_S", 0.2)
+    monkeypatch.setattr(runner_session_init, "SESSION_HANDSHAKE_DEADLINE_S", 0.2)
+    env.permissions.ensure_user(ALICE)
+    env.permissions.grant(ALICE, env.router, LEVEL_OWNER)
+
+    def person_message(text: str) -> dict[str, Any]:
+        content = [{"type": "input_text", "text": text}]
+        return {"type": "message", "data": {"role": "user", "content": content}}
+
+    def setups() -> int:
+        return sum("session_init" in json.dumps(body) for body in sent)
+
+    async def post(text: str) -> httpx.Response:
+        async with asyncio.timeout(15):
+            return await env.client.post(
+                f"/v1/sessions/{env.router}/events",
+                headers={"X-Forwarded-Email": ALICE},
+                json=person_message(text),
+            )
+
+    try:
+        # The first setup stalls; the message during it gets through once the deadline passes.
+        await post("Stalled during setup.")
+        assert setups() == 1
+        faults["/v1/sessions"] = ready
+        delivered = await post("After recovery.")
+        assert delivered.is_success, delivered.text
+        assert setups() == 2, "the expired setup was not reused"
+        assert sum("After recovery." in json.dumps(body) for body in sent) == 1
     finally:
         await runner.aclose()
 

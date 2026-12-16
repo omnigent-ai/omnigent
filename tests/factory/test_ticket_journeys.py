@@ -1467,7 +1467,16 @@ async def test_list_card_wait_contract(board: Any, reason: Any, waiting: Any, ki
 
 @pytest.mark.parametrize(
     "scenario",
-    ["quiet", "moving", "reminded", "waiting", "subagents", "failed-background", "overflow"],
+    [
+        "quiet",
+        "moving",
+        "reminded",
+        "waiting",
+        "untimed-wait",
+        "subagents",
+        "failed-background",
+        "overflow",
+    ],
 )
 async def test_list_card_stall_clock_follows_the_scanner(
     board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, scenario: str
@@ -1486,6 +1495,8 @@ async def test_list_card_stall_clock_follows_the_scanner(
     labels = [{"key": "assignee", "value": identity_assignee(role.id)}]
     if scenario == "waiting":
         labels.append({"key": "waiting", "value": "2030-01-01T10:00Z Later"})
+    if scenario == "untimed-wait":
+        labels.append({"key": "waiting", "value": "tomorrow Check the schema"})
     ticket = board.factory.tickets.create_ticket(
         board.project,
         title="Stuck work",
@@ -1548,6 +1559,9 @@ async def test_list_card_stall_clock_follows_the_scanner(
         assert (await board.request("GET"))["data"][0]["card_status"]["stall"] is not None
     elif scenario in ("waiting", "subagents", "failed-background"):
         assert stall is None
+    elif scenario == "untimed-wait":
+        # An untimed wait's clock runs from the last activity, and shows the day it waits.
+        assert stall == {"idle_since": long_ago, "after_s": 24 * 3600}
     elif scenario == "quiet" or scenario == "reminded":
         assert stall == {"idle_since": long_ago, "after_s": 1800}
     else:
@@ -1663,8 +1677,8 @@ async def test_list_card_query_budget_is_constant(
         return [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
 
     extra = len(selects(observed)) - len(selects(baseline))
-    assert extra == {"direct": 11, "project": 15, "restricted": 18}[access_mode], selects(observed)
-    assert len(selects(observed)) == {"direct": 15, "project": 21, "restricted": 24}[access_mode]
+    assert extra == {"direct": 11, "project": 15, "restricted": 17}[access_mode], selects(observed)
+    assert len(selects(observed)) == {"direct": 15, "project": 21, "restricted": 23}[access_mode]
     assert len(listed["data"]) == count
     assert all(row["card_status"]["agents_total"] == 4 for row in listed["data"])
     assert all(len(row["card_status"]["agents"]) == 3 for row in listed["data"])

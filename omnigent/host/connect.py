@@ -822,6 +822,9 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # ``OMNIGENT_RUNNER_ENV_PASSTHROUGH=OMNIGENT_CLAUDE_SDK_NO_SANDBOX``).
         # Safe to propagate: not a secret.
         "OMNIGENT_CLAUDE_SDK_NO_SANDBOX",
+        # Opt-in routing of policy-gated claude-sdk shell through sys_os_shell, read in
+        # the runner. A plain boolean switch, not a secret.
+        "OMNIGENT_CLAUDE_SDK_GATED_SHELL_VIA_OS_TOOL_ENABLED",
         # Native-Claude launcher plugin selector: the entry-point NAME of a
         # launcher registered in the ``omnigent.claude_launcher`` group (e.g.
         # ``isaac``). Read by omnigent.claude_launcher.resolve_claude_launch in
@@ -917,6 +920,9 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         "OMNIGENT_HARNESS_IDLE_TIMEOUT_S",
         "OMNIGENT_NATIVE_PANE_IDLE_TIMEOUT_S",
         "OMNIGENT_RUNNER_HUMAN_WAIT_HOLD_S",
+        # Preserve the Claude config-edit guard switch in spawned runners.
+        "OMNIGENT_CLAUDE_CONFIG_EDIT_GUARD_ENABLED",
+        "OMNIGENT_GOOSE_APPROVAL_GUARD",
         # Policy-server outage fallback the native policy hook reads in the
         # runner (``deny`` fails closed). Governance knob, not a secret.
         "OMNIGENT_POLICY_UNAVAILABLE_ACTION",
@@ -946,6 +952,17 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         "OMNIGENT_PROXY_BEARER_SERVER_URL",
         # The outer sandbox hint must survive both daemon and runner filtering.
         "OMNIGENT_HOST_SANDBOX_BACKEND",
+        # linux_bwrap's relative-grant kill switch; the runner that resolves the
+        # sandbox policy must see a host-set value.
+        "OMNIGENT_BWRAP_SINGLE_GRANT_RESOLUTION_ENABLED",
+        # The workspace git reads' no-fetch opt-out, read by spawned runners.
+        "OMNIGENT_GIT_READS_ALLOW_FETCH",
+        # Opt-in that puts Git's own message back into workspace git failure
+        # details; the runner-side reads honor it too.
+        "OMNIGENT_GIT_READS_VERBOSE_ERRORS",
+        # Antigravity's hidepid refusal switch; the runner runs the agy
+        # launch check, so a host-set value must reach it.
+        "OMNIGENT_ANTIGRAVITY_REQUIRE_HIDEPID",
         # Executable selection must survive CLI -> daemon -> runner. The
         # passthrough list is only applied at the second boundary.
         "OMNIGENT_CLAUDE_PATH",
@@ -4743,7 +4760,9 @@ class HostProcess:
                     pr_resource.server_tracking(
                         params.get("server_tracked"), params.get("default_pr_url")
                     ),
-                    pr_resource.github_read_budget_scope(params.get("github_read_budget")),
+                    pr_resource.github_read_budget_scope(
+                        params.get("github_read_budget"), params.get("github_etag_reads")
+                    ),
                 ):
                     payload = self._dispatch_fs_op(reader, frame.op, frame.session_id, params)
         except WorkspaceReaderError as exc:
@@ -5464,14 +5483,18 @@ class HostProcess:
                 error="workspace directory does not exist on host",
             )
         params = {**(frame.params or {}), "session_id": frame.session_id}
-        from omnigent.runner import pr_resource
+        from omnigent.runner import github_etag_reads, pr_resource
 
         try:
             with (
                 pr_resource.server_tracking(
                     params.get("server_tracked"), params.get("default_pr_url")
                 ),
-                pr_resource.github_read_budget_scope(params.get("github_read_budget")),
+                pr_resource.github_read_budget_scope(
+                    params.get("github_read_budget"), params.get("github_etag_reads")
+                ),
+                # A write may change a pull request in ways no ETag probe sees.
+                github_etag_reads.forgetting_after(),
             ):
                 payload = self._dispatch_fs_write_op(expanded, frame.op, params)
         except ValueError as exc:

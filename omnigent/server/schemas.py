@@ -12,7 +12,8 @@ delineator further down:
 from __future__ import annotations
 
 import re
-from typing import Annotated, Any, Literal, Self, get_args
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Self, get_args
+from urllib.parse import urlsplit
 
 from pydantic import (
     BaseModel,
@@ -88,7 +89,9 @@ class MCPServerSummary(BaseModel):
 
     Header values are redacted (``"[REDACTED]"``) so callers can see
     which headers are configured without leaking the actual secrets.
-    ``env`` is still fully excluded.
+    ``env`` is still fully excluded. Build it with :func:`mcp_server_summary`,
+    which also reduces ``url`` to its origin and empties ``args`` for callers
+    who can't edit the agent.
 
     :param name: Server name as declared in the agent spec,
         e.g. ``"github"``.
@@ -115,6 +118,59 @@ class MCPServerSummary(BaseModel):
     headers: dict[str, str] = Field(default_factory=dict)
     command: str | None = None
     args: list[str] = Field(default_factory=list)
+
+
+if TYPE_CHECKING:
+    from omnigent.spec.types import MCPServerConfig
+
+
+def _mcp_url_origin(url: str | None) -> str | None:
+    """
+    Reduce an MCP server URL to ``scheme://host[:port]``.
+
+    Credentials ride in the userinfo, path or query (``?api_key=...``), and the
+    server expands ``${VAR}`` in operator agents before this runs.
+
+    :param url: Configured URL, e.g. ``"https://u:p@mcp.example.com/v1?key=k"``.
+    :returns: The origin, e.g. ``"https://mcp.example.com"``, or ``None``.
+    """
+    if not url:
+        return None
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+        port = parts.port
+    except ValueError:
+        return None
+    if not parts.scheme or not host:
+        return None
+    if ":" in host:
+        host = f"[{host}]"
+    return f"{parts.scheme}://{host}" + (f":{port}" if port is not None else "")
+
+
+def mcp_server_summary(server: MCPServerConfig, *, reveal_endpoint: bool) -> MCPServerSummary:
+    """
+    Build the API summary of one MCP server.
+
+    Header values are always masked and ``env`` is never included. The URL and
+    ``args`` can carry credentials, or operator ``${VAR}`` values the server
+    expanded, so only callers who may edit this agent's MCP configuration see
+    them; everyone else gets the URL origin and no args.
+
+    :param server: Parsed MCP server config.
+    :param reveal_endpoint: Whether the caller may see the full URL and args.
+    :returns: The summary for the API response.
+    """
+    return MCPServerSummary(
+        name=server.name,
+        transport=server.transport,
+        description=server.description,
+        url=server.url if reveal_endpoint else _mcp_url_origin(server.url),
+        headers=dict.fromkeys(server.headers, "[REDACTED]") if server.headers else {},
+        command=server.command,
+        args=list(server.args or []) if reveal_endpoint else [],
+    )
 
 
 _MCP_SERVER_NAME_RE = r"^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}$"
@@ -2590,6 +2646,9 @@ class SessionResponse(BaseModel):
         Ordinary native sends use the in-memory
         :mod:`omnigent.runtime.pending_inputs` index; startup inputs also
         survive server restart in the conversation store.
+    :param dropped_pending_inputs: Waiting messages the in-memory index dropped
+        past its per-session cap, as counted by the replica that served the
+        read. ``0`` when none were dropped.
     :param failed_inputs: Durable managed-startup inputs that were never
         delivered, e.g. because the sandbox host did not come online. Same
         shape as ``pending_inputs``, in submission order; their file blocks
@@ -2706,6 +2765,8 @@ class SessionResponse(BaseModel):
     # Durable startup inputs plus ordinary native inputs awaiting a receipt.
     # Each {"pending_id", "content"} restores a pending bubble on reconnect.
     pending_inputs: list[dict[str, Any]] = Field(default_factory=list)
+    # Additive: older clients ignore it. Per process, like pending_inputs.
+    dropped_pending_inputs: int = 0
     # Startup inputs that were never delivered, shown as undelivered messages.
     failed_inputs: list[dict[str, Any]] = Field(default_factory=list)
     workspace: str | None = None

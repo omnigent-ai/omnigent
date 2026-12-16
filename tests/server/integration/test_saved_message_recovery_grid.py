@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import faulthandler
 import json
 import logging
 import os
+import threading
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
@@ -18,6 +20,7 @@ from uuid import uuid4
 import httpx
 import pytest
 import pytest_asyncio
+from _pytest.faulthandler import fault_handler_stderr_fd_key
 from asgiref.testing import ApplicationCommunicator
 from fastapi import FastAPI
 from starlette.datastructures import Headers
@@ -233,7 +236,12 @@ async def _recovery_stack(
                 "Origin": OMNIGENT_INTERNAL_WS_ORIGIN,
             },
         ) as server_client,
-        httpx.AsyncClient(base_url=mock_llm_server_url, timeout=5) as mock,
+        # Control polling must not race the mock server closing an idle socket.
+        httpx.AsyncClient(
+            base_url=mock_llm_server_url,
+            timeout=5,
+            limits=httpx.Limits(max_keepalive_connections=0),
+        ) as mock,
     ):
         manager = HarnessProcessManager()
         await manager.start()
@@ -292,6 +300,9 @@ async def _recovery_stack(
 
 @pytest_asyncio.fixture
 async def recovery(
+    pytestconfig: pytest.Config,
+    case: str,
+    features: str,
     budget_app: FastAPI,
     db_uri: str,
     tmp_path: Path,
@@ -306,7 +317,28 @@ async def recovery(
         monkeypatch,
         receipt_timeout_s=0.5,
     ) as env:
-        yield env
+        # Temporary hang diagnostic. Remove with the recovery fix.
+        delay = 120
+        stderr = pytestconfig.stash.get(fault_handler_stderr_fd_key, 2)
+        label = f"Recovery grid hang dump: case={case} flag={'on' if features else 'off'}"
+
+        def dump_tasks() -> None:
+            with open(stderr, "w", closefd=False) as stream:
+                print(f"\n{label} asyncio tasks", file=stream)
+                for task in asyncio.all_tasks():
+                    task.print_stack(file=stream)
+
+        # Label the native dump independently of the potentially blocked event loop.
+        header = threading.Timer(delay - 1, os.write, args=(stderr, f"\n{label}\n".encode()))
+        header.start()
+        tasks = asyncio.get_running_loop().call_later(delay + 1, dump_tasks)
+        try:
+            faulthandler.dump_traceback_later(delay, file=stderr, exit=False)
+            yield env
+        finally:
+            faulthandler.cancel_dump_traceback_later()
+            header.cancel()
+            tasks.cancel()
 
 
 @pytest.mark.asyncio
