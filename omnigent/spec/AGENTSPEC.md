@@ -164,8 +164,10 @@ by the client, not at runtime by the server — the spec is self-contained).
 - **WebRouter** (`search_provider: webrouter`): opt-in; install the extra with
   `pip install 'omnigent[webrouter]'`. Runs one search through
   [WebRouter](https://docs.webrouter.net), falling back across search
-  backends. Keyless by default; optional `webrouter_backend` plus `api_key`
-  put that keyed backend first. Never reads backend keys from the environment.
+  backends. Keyless by default: queries go anonymously to Nimble, Tavily,
+  You.com, Exa, Parallel and Keenable, trying each in turn. Optional
+  `webrouter_backend` plus `api_key` put that keyed backend first; it can still
+  fall back to the keyless ones. Never reads backend keys from the environment.
   Optional `max_results` (1-20, default 5).
 
 **`web_fetch` — zero-config web research:** Spawns an internal sub-agent with
