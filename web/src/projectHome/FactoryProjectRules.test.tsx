@@ -91,13 +91,14 @@ function renderRules(
     reviewer_identity_id: "reviewer",
     reviewer_identity_ids: ["reviewer"],
   });
+  let currentProjectId = projectId;
   let currentSettings = extra;
   let visibility = { active: true, viewActive: true };
   const tree = () => (
     <QueryClientProvider client={client}>
       <MemoryRouter initialEntries={[`${projectPath}?tab=rules&${search}`]}>
         <FactoryProjectRules
-          projectId={projectId}
+          projectId={currentProjectId}
           projectName="Example"
           settings={{ ...settings, permission_level: permissionLevel, ...currentSettings }}
           active={visibility.active}
@@ -114,7 +115,8 @@ function renderRules(
   );
   const view = render(tree());
   // A settings refresh, as when another Manager saves; the page keeps its state.
-  const refreshSettings = (changed: Partial<FactorySettings>) => {
+  const refreshSettings = (changed: Partial<FactorySettings>, nextProjectId = currentProjectId) => {
+    currentProjectId = nextProjectId;
     currentSettings = { ...extra, ...changed };
     view.rerender(tree());
   };
@@ -141,13 +143,14 @@ const sessionDefaults = {
 };
 
 /** The Rules page's other reads answer empty; settings writes are recorded or refused. */
-function serveSettings(refuseNextWrite: boolean) {
+function serveSettings(refuseNextWrite: boolean, patchPaths?: string[]) {
   const writes: unknown[] = [];
   let refuse = refuseNextWrite;
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     if (url.endsWith("/factory/settings") && init?.method === "PATCH") {
       const written = JSON.parse(String(init.body));
+      patchPaths?.push(new URL(url, "http://localhost").pathname);
       writes.push(written);
       if (refuse) {
         refuse = false;
@@ -191,10 +194,30 @@ it("lets the owner pick a board reader by name and saves the full list", async (
   );
   client.setQueryData(["projects"], [{ id: "new", name: "Design" }]);
   fireEvent.click(await screen.findByRole("button", { name: "Edit board readers" }));
-  await pick("Add board reader", "Design");
+  await pick("Add a project", "Design");
   fireEvent.click(screen.getByRole("button", { name: "Remove old" }));
   fireEvent.click(screen.getByRole("button", { name: "Save board readers" }));
   await waitFor(() => expect(writes).toEqual([{ board_readers: ["unknown", "new"] }]));
+});
+
+it("drops the board reader draft when switching projects and saves only the new list", async () => {
+  const paths: string[] = [];
+  const writes = serveSettings(false, paths);
+  const { refreshSettings } = renderRules(
+    "rules_section=people",
+    LEVEL_MANAGE,
+    { board_readers: ["first", "old"] },
+    true,
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "Edit board readers" }));
+  fireEvent.click(screen.getByRole("button", { name: "Remove old" }));
+  refreshSettings({ board_readers: ["second", "other"] }, "next-project");
+  expect(screen.queryByRole("button", { name: "Save board readers" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Edit board readers" }));
+  fireEvent.click(screen.getByRole("button", { name: "Remove other" }));
+  fireEvent.click(screen.getByRole("button", { name: "Save board readers" }));
+  await waitFor(() => expect(writes).toEqual([{ board_readers: ["second"] }]));
+  expect(paths).toEqual(["/v1/projects/next-project/factory/settings"]);
 });
 
 it("keeps a refused board reader draft so the owner can retry clearing the list", async () => {

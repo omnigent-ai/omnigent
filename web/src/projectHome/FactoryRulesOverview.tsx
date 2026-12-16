@@ -473,7 +473,11 @@ export function FactoryRulesOverview({
                 Lead reads here. The reading session still needs access to this project.
               </p>
               {settings.board_readers ? (
-                <FactoryBoardReadersField projectId={projectId} readers={settings.board_readers} />
+                <FactoryBoardReadersField
+                  key={projectId}
+                  projectId={projectId}
+                  readers={settings.board_readers}
+                />
               ) : (
                 <p>Board readers: Not available yet</p>
               )}

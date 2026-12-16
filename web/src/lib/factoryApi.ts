@@ -1519,8 +1519,8 @@ export async function setBoardReaders(
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ board_readers: readers }),
-    retryRateLimited: true,
-    replaces: `factory-project:${projectId}:board_readers`,
+    // Replaying the whole list later could overwrite a newer edit from another device.
+    retryRateLimited: false,
   });
   if (!response.ok) throw await apiErrorFromResponse(response);
   // A successful write without a settings snapshot needs a fresh read.

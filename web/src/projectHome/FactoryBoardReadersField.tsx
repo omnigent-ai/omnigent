@@ -67,6 +67,11 @@ export function FactoryBoardReadersField({
   const changedElsewhere = original.join() !== readers.join();
   const atLimit = ids.length >= MAX_BOARD_READERS;
   const choices = projects.filter(({ id }) => id && id !== projectId && !ids.includes(id));
+  const pickerLabel = atLimit
+    ? "Remove a reader to add another"
+    : choices.length
+      ? "Add a project"
+      : "No more projects available";
   function edit(action: "add" | "remove", readerId: string) {
     save.reset();
     setDraft({ original, ids: editBoardReaders(ids, projectId, action, readerId) });
@@ -100,12 +105,8 @@ export function FactoryBoardReadersField({
         disabled={save.isPending || atLimit || !choices.length}
         onValueChange={(id) => edit("add", id)}
       >
-        <SelectTrigger aria-label="Add board reader" className="w-full">
-          {atLimit
-            ? "Remove a reader to add another"
-            : choices.length
-              ? "Add a project"
-              : "No more projects available"}
+        <SelectTrigger aria-label={pickerLabel} className="w-full">
+          {pickerLabel}
         </SelectTrigger>
         <SelectContent position="popper">
           {choices.map((project) => (
