@@ -317,6 +317,7 @@ from omnigent.server.routes._sessions.helpers import (
     SessionLiveness,
     _antigravity_subagent_labels_from_body,
     _antigravity_subagent_title,
+    _apply_native_wrapper_hint,
     _attention_for_runner,
     _await_settled_managed_launch,
     _blocked_on_for,
@@ -14303,11 +14304,12 @@ def _factory_project_active(factory: Any, project_id: str | None) -> bool:
 def _factory_worker_launch_args(
     harness: str | None, source: Conversation | None, *, headless: bool
 ) -> list[str] | None:
-    """Keep Claude's previous fallback when the source may have an SDK-only mode."""
+    """An unset SDK parent or an unlabeled parent gets no Factory default for Claude."""
     from omnigent.factory.role_launch import factory_default_launch_args
 
     if harness == "claude-native" and source is not None:
-        # An SDK spec can set a restrictive mode without native labels or arguments.
+        # Fail closed for unlabeled parents without a native override. Even an SDK
+        # parent with no visible mode can have a restrictive setting in its spec.
         wrapper = source.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY)
         native = (
             native_coding_agent_for_harness(source.harness_override)
@@ -14622,7 +14624,7 @@ async def _create_session_from_existing_agent(
     assert body.agent_id is not None
 
     _reject_reserved_cost_control_label_seed(body.labels)
-    _reject_server_reserved_label_seed(body.labels, at_creation=True)
+    wrapper_hint = _reject_server_reserved_label_seed(body.labels, at_creation=True)
     _scope_muted_label_seed(body.labels, user_id)
     from omnigent.tools.browser_agent_tools import apply_browser_agent_tools_creation_labels
 
@@ -15105,6 +15107,8 @@ async def _create_session_from_existing_agent(
             runner_id=inherited_runner_id,
         )
 
+    if wrapper_hint is not None and not _native_smart_routing:
+        _apply_native_wrapper_hint(body.labels, wrapper_hint, selected_harness)
     if approval_spec is not None:
         from omnigent.factory.agent_rules import require_spec_keeps_approval
 

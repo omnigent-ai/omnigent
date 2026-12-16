@@ -20,6 +20,7 @@ import sqlalchemy as sa
 from fastapi import FastAPI, Request
 from sqlalchemy.exc import SQLAlchemyError
 
+from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
 from omnigent.entities.conversation import MessageData
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
@@ -33,6 +34,7 @@ from omnigent.factory.session_overlay import (
 )
 from omnigent.native.native_coding_agents import (
     CLAUDE_NATIVE_AGENT_NAME,
+    CLAUDE_NATIVE_CODING_AGENT,
     CODEX_NATIVE_AGENT_NAME,
 )
 from omnigent.native.permission_modes import (
@@ -857,6 +859,7 @@ async def test_a_project_without_factory_refuses_an_identity_session_without_a_f
         FACTORY_STARTED_BY_LABEL_KEY,
         FACTORY_STOPPED_BY_LABEL_KEY,
         AUTO_COMPACT_WINDOW_LABEL_KEY,
+        WRAPPER_LABEL_KEY,
     ],
 )
 async def test_clients_cant_set_the_identity_label(
@@ -870,7 +873,8 @@ async def test_clients_cant_set_the_identity_label(
         FACTORY_STOPPED_BY_LABEL_KEY,
         AUTO_COMPACT_WINDOW_LABEL_KEY,
     )
-    for value in (identity_id, "") if attribution else (identity_id,):
+    seed = CLAUDE_NATIVE_CODING_AGENT.wrapper_label if label == WRAPPER_LABEL_KEY else identity_id
+    for value in (seed, "") if attribution else (seed,):
         seeded = await client.post(
             "/v1/sessions",
             json={"project_id": project_id, "labels": {label: value}},
@@ -889,7 +893,7 @@ async def test_clients_cant_set_the_identity_label(
     assert created.status_code == 201, created.text
     patched = await client.patch(
         f"/v1/sessions/{created.json()['id']}",
-        json={"labels": {label: identity_id}},
+        json={"labels": {label: seed}},
         headers=HEADERS,
     )
     assert patched.status_code == 400
@@ -900,6 +904,32 @@ async def test_clients_cant_set_the_identity_label(
             headers=HEADERS,
         )
         assert cleared.status_code in {400, 422}
+
+    if label == WRAPPER_LABEL_KEY:
+        from tests._helpers.session import post_session_bundle
+        from tests.server.helpers import build_agent_bundle
+
+        # The web UI and CLI echo the terminal labels for the selected native harness.
+        labels = CLAUDE_NATIVE_CODING_AGENT.presentation_labels
+        for agent_id, status in ((PROJECT_AGENT_ID, 400), (NATIVE_AGENT_ID, 201)):
+            from_agent = await client.post(
+                "/v1/sessions", json={"agent_id": agent_id, "labels": labels}, headers=HEADERS
+            )
+            assert from_agent.status_code == status, from_agent.text
+            harness = "claude-native" if agent_id == NATIVE_AGENT_ID else "claude-sdk"
+            uploaded = await post_session_bundle(
+                client.post,
+                "/v1/sessions",
+                build_agent_bundle("worker", executor={"config": {"harness": harness}}),
+                metadata={"labels": labels},
+                headers=HEADERS,
+            )
+            assert uploaded.status_code == status, uploaded.text
+            if status == 201:
+                store = SqlAlchemyConversationStore(db_uri)
+                for session_id in (from_agent.json()["id"], uploaded.json()["session_id"]):
+                    saved = store.get_conversation(session_id)
+                    assert saved is not None and saved.labels[label] == seed
 
 
 @pytest.mark.parametrize(
@@ -3399,6 +3429,10 @@ async def test_an_agent_spec_that_skips_approval_never_starts_an_identity_sessio
     assert (await client.post("/v1/sessions", json=explicit, headers=HEADERS)).status_code == 201
 
 
+def _application_statement_count(statements: list[str]) -> int:
+    return sum(not sql.startswith(("PRAGMA", "BEGIN")) for sql in statements)
+
+
 @pytest.mark.parametrize("parent", PARENT_AGENT_IDS, ids=["native-parent", "sdk-parent"])
 async def test_no_sub_agent_that_skips_approval_runs_as_an_identity(
     client_for: Any, db_uri: str, parent: str, monkeypatch: pytest.MonkeyPatch
@@ -3471,28 +3505,30 @@ async def test_no_sub_agent_that_skips_approval_runs_as_an_identity(
         ordinary = _agent_in(db_uri, project_id, agent_id=parent)
         read_only = PERMISSION_LAUNCH_ARGS["codex-native"]["read-only"]
         automatic = PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"]
-        for features, name, expected in (
-            ("factory", "read_only", read_only),
-            ("", "read_only", read_only),
-            ("", "default_native", ["--dangerously-bypass-approvals-and-sandbox"]),
-            ("factory", "default_native", automatic),
+        for features, name, expected, expected_count in (
+            ("factory", "read_only", read_only, 34),
+            ("", "read_only", read_only, 34),
+            ("", "default_native", ["--dangerously-bypass-approvals-and-sandbox"], 34),
+            ("factory", "default_native", automatic, 36),
         ):
             client._transport.app.state.feature_flags = resolve_feature_flags(
                 {"OMNIGENT_FEATURES": features}
             )
-            worker = await client.post(
-                "/v1/sessions",
-                json={
-                    "agent_id": parent,
-                    "parent_session_id": ordinary[ORCHESTRATION_SOURCE_HEADER],
-                    "sub_agent_name": name,
-                },
-                headers=HEADERS,
-            )
+            with recorded_statements(db_uri, own_work_only=True) as statements:
+                worker = await client.post(
+                    "/v1/sessions",
+                    json={
+                        "agent_id": parent,
+                        "parent_session_id": ordinary[ORCHESTRATION_SOURCE_HEADER],
+                        "sub_agent_name": name,
+                    },
+                    headers=HEADERS,
+                )
             assert worker.status_code == 201, worker.text
             saved = conversations.get_conversation(worker.json()["id"])
             assert saved is not None
             assert saved.terminal_launch_args == expected
+            assert _application_statement_count(statements) == expected_count
 
     # The SDK role's explicit default is absent from native labels and launch args.
     native_child = await client.post(
@@ -4991,9 +5027,11 @@ async def test_factory_agent_interprets_profile_arguments_for_the_targets_harnes
         assert parse_loops == [False, False, False]
 
 
-@pytest.mark.parametrize("mode", ["plan", "read-only", "default"])
+@pytest.mark.parametrize(
+    "mode", ["plan", "read-only", "default", pytest.param(None, id="unlabeled")]
+)
 async def test_factory_child_keeps_default_when_parent_mode_is_not_inherited(
-    client_for: Any, db_uri: str, mode: str
+    client_for: Any, db_uri: str, mode: str | None
 ) -> None:
     from tests.server.integration.test_session_orchestration import _upload_native_worker
 
@@ -5005,7 +5043,9 @@ async def test_factory_child_keeps_default_when_parent_mode_is_not_inherited(
         db_uri,
         project_id,
         agent_id=await _upload_native_worker(client) if codex else NATIVE_AGENT_ID,
-        launch_args=PERMISSION_LAUNCH_ARGS["codex-native" if codex else "claude-native"][mode],
+        launch_args=PERMISSION_LAUNCH_ARGS["codex-native" if codex else "claude-native"][mode]
+        if mode is not None
+        else None,
     )[ORCHESTRATION_SOURCE_HEADER]
     store = SqlAlchemyConversationStore(db_uri)
     if mode == "plan":
@@ -5033,6 +5073,7 @@ async def test_factory_child_keeps_default_when_parent_mode_is_not_inherited(
         ("collaborator", "approve-for-me"),
         ("direct-grant", "approve-for-me"),
         ("direct-grant-owner-off", None),
+        ("direct-grant-collaborator-only", None),
         ("direct-grant-globally-off", None),
     ],
 )
@@ -5057,10 +5098,13 @@ async def test_uploaded_codex_child_uses_the_project_owners_factory_flag(
     if scenario == "collaborator":
         _share(db_uri, project_id, LEVEL_EDIT)
     client.headers.update(AS_BOB if collaborator else HEADERS)
+    enabled_users = {ALICE}
+    if scenario == "direct-grant-collaborator-only":
+        enabled_users = {BOB}
+    elif globally_off or scenario.endswith("owner-off"):
+        enabled_users = set()
     monkeypatch.setattr(
-        client._transport.app.state.factory,
-        "_enabled_for",
-        lambda user_id: user_id == ALICE and not scenario.endswith("owner-off"),
+        client._transport.app.state.factory, "_enabled_for", enabled_users.__contains__
     )
     agent_id = NATIVE_AGENT_ID
     parent_args = None if collaborator else ["--permission-mode", "plan"]
@@ -5097,7 +5141,7 @@ async def test_uploaded_codex_child_uses_the_project_owners_factory_flag(
             scenario == "direct-grant"
         )
         if globally_off:
-            assert sum(not sql.startswith(("PRAGMA", "BEGIN")) for sql in statements) == 21
+            assert _application_statement_count(statements) == 21
         assert SqlAlchemyPermissionStore(db_uri).revoke(BOB, parent)
         refused = await post_session_bundle(client.post, "/v1/sessions", bundle, metadata=metadata)
         assert refused.status_code == 404, refused.text

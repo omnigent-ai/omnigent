@@ -204,6 +204,7 @@ from omnigent.server.routes._sessions.helpers import (
     _agent_forks_opencode_native_session,
     _announce_session_added,
     _apply_liveness_to_items,
+    _apply_native_wrapper_hint,
     _authorize_bundled_parent_and_inherit_runner,
     _codex_plan_mode_enabled,
     _create_session_worktree,
@@ -2858,7 +2859,7 @@ def register_core_routes(
             host_type=parsed_metadata.host_type,
         )
         _reject_reserved_cost_control_label_seed(parsed_metadata.labels)
-        _reject_server_reserved_label_seed(parsed_metadata.labels, at_creation=True)
+        wrapper_hint = _reject_server_reserved_label_seed(parsed_metadata.labels, at_creation=True)
         if project_resolution.launch_labels:
             parsed_metadata.labels = {
                 **(parsed_metadata.labels or {}),
@@ -2924,6 +2925,11 @@ def register_core_routes(
             enforce_handler_allowlist=True,
             validate_policy_params=True,
         )
+
+        if wrapper_hint is not None:
+            _apply_native_wrapper_hint(
+                parsed_metadata.labels, wrapper_hint, spec.executor.harness_kind
+            )
 
         if parsed_metadata.mcp_registry_services:
             from omnigent.mcp_selection import registry_selection_labels, selected_mcp_spec

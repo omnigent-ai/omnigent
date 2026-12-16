@@ -12413,7 +12413,7 @@ def _reject_server_reserved_label_seed(
     labels: dict[str, str] | None,
     *,
     at_creation: bool = False,
-) -> None:
+) -> str | None:
     """
     Reject a client-supplied label map that touches server-internal keys.
 
@@ -12425,10 +12425,12 @@ def _reject_server_reserved_label_seed(
     :param at_creation: Whether a session is being created, when a continuation
         may carry its predecessor's browser-tool label and copied loop and
         lifecycle attribution labels are discarded.
+    :returns: A legacy terminal client's wrapper hint, removed for validation
+        against the resolved harness before the server stamps its own label.
     :raises OmnigentError: 400 when any reserved key is present.
     """
     if not labels:
-        return
+        return None
     from omnigent.server.startup_inputs import SENT_AT_LABEL
     from omnigent.stores.conversation_store import STUCK_LABEL_KEY, STUCK_NOTIFIED_LABEL_KEY
 
@@ -12534,7 +12536,11 @@ def _reject_server_reserved_label_seed(
         raise OmnigentError(
             "Scheduled run labels are server-internal", code=ErrorCode.INVALID_INPUT
         )
+    wrapper_hint = None
+    if at_creation and labels.get(_CLAUDE_NATIVE_UI_LABEL_KEY) == _CLAUDE_NATIVE_UI_LABEL_VALUE:
+        wrapper_hint = labels.pop(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY, None)
     for key in (
+        _CLAUDE_NATIVE_WRAPPER_LABEL_KEY,
         SCHEDULED_TASK_ORIGIN_LABEL_KEY,
         SCHEDULED_TASK_RUN_LABEL_KEY,
         SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
@@ -12645,6 +12651,17 @@ def _reject_server_reserved_label_seed(
             f"and cannot be set by clients",
             code=ErrorCode.INVALID_INPUT,
         )
+    return wrapper_hint
+
+
+def _apply_native_wrapper_hint(
+    labels: dict[str, str], wrapper_hint: str, harness: str | None
+) -> None:
+    """Accept the UI and CLI's presentation labels only for the matching native harness."""
+    native = native_coding_agent_for_harness(harness)
+    if native is None or native.wrapper_label != wrapper_hint:
+        raise OmnigentError("The wrapper label is server-owned", code=ErrorCode.INVALID_INPUT)
+    labels.update(native.presentation_labels)
 
 
 def _require_cost_control_label_authority(
@@ -14361,6 +14378,7 @@ __all__ = [
     "_antigravity_subagent_labels_from_body",
     "_antigravity_subagent_title",
     "_apply_liveness_to_items",
+    "_apply_native_wrapper_hint",
     "_apply_pending_policy_ask_writes",
     "_attachment_disposition",
     "_attention_for_runner",
