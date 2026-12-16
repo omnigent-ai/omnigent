@@ -14,7 +14,7 @@ import pytest
 import sqlalchemy as sa
 from sqlalchemy.exc import IntegrityError
 
-from omnigent.db.db_models import workspace_scope
+from omnigent.db.db_models import SqlAgent, current_workspace_id, workspace_scope
 from omnigent.db.utils import get_or_create_engine
 from omnigent.entities import Agent, PagedList
 from omnigent.errors import OmnigentError, StaleCursorError
@@ -58,16 +58,33 @@ def test_get_nonexistent(agent_store: SqlAlchemyAgentStore) -> None:
     assert agent_store.get("5ff5b2e31fe10beb80134394037b17b0") is None
 
 
-def test_get_by_name(agent_store: SqlAlchemyAgentStore) -> None:
+def test_get_by_name(agent_store: SqlAlchemyAgentStore, db_uri: str) -> None:
     agent_store.create(
         agent_id="d949d15d8243d399d68ce236abee269d",
         name="claude",
         bundle_location="ag_test_claude/fakehash",
     )
-    found = agent_store.get_by_name("claude")
+    with recorded_statements(db_uri) as statements:
+        found = agent_store.get_by_name("claude")
+        assert agent_store.get_by_name("missing") is None
     assert found is not None
     assert found.name == "claude"
-    assert agent_store.get_by_name("missing") is None
+    lookups = [statement for statement in statements if "FROM agents" in statement]
+    assert len(lookups) == 2
+    assert all("LIMIT" in statement for statement in lookups)
+
+    duplicate = agent_store.create(uuid.uuid4().hex, "second", "ag_second/fakehash")
+    with agent_store._engine.begin() as connection:
+        connection.execute(
+            sa.update(SqlAgent)
+            .where(
+                SqlAgent.workspace_id == current_workspace_id(),
+                SqlAgent.id == duplicate.id,
+            )
+            .values(name="claude")
+        )
+    with pytest.raises(sa.exc.MultipleResultsFound):
+        agent_store.get_by_name("claude")
 
 
 def test_create_rejects_duplicate_template_name(agent_store: SqlAlchemyAgentStore) -> None:

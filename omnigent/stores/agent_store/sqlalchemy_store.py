@@ -336,11 +336,13 @@ class SqlAlchemyAgentStore(AgentStore):
         """
         with self._session("select_agent_by_name") as session:
             row = session.execute(
-                select(SqlAgent).where(
+                select(SqlAgent)
+                .where(
                     SqlAgent.workspace_id == current_workspace_id(),
                     SqlAgent.name == name,
                     SqlAgent.kind == encode_agent_kind("server"),
                 )
+                .limit(2)
             ).scalar_one_or_none()
             return sql_agent_to_entity(row) if row else None
 

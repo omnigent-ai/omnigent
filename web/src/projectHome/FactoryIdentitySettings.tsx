@@ -393,10 +393,7 @@ function OwnerSettings({
         harnessOf(id) ||
         "",
     );
-  const harness =
-    permission?.effective_harness === undefined
-      ? effectiveHarness(agentId)
-      : (permission.effective_harness ?? "");
+  const harness = permission?.effective_harness ?? effectiveHarness(agentId);
   const modes = identityPermissionModes(harness).filter(
     ({ value }) => permission?.available_permission_modes?.includes(value) ?? true,
   );
@@ -407,8 +404,10 @@ function OwnerSettings({
     ? modes
     : [{ value: INHERIT, label: "Project / agent default" }, ...modes];
   const unsupportedMode =
-    (resolved || permission?.available_permission_modes !== undefined) &&
-    Boolean(displayedMode && !modes.some((option) => option.value === displayedMode));
+    Boolean(displayedMode) &&
+    (permission?.available_permission_modes !== undefined
+      ? !permission.available_permission_modes.includes(displayedMode)
+      : resolved && Boolean(harness) && !modes.some((option) => option.value === displayedMode));
   const defaultAgent = agentFor(projectConfig?.agent_id || "");
   const agentOptions = [
     {
