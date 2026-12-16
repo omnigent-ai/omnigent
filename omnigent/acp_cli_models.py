@@ -17,10 +17,16 @@ from __future__ import annotations
 
 import re
 import subprocess
+import threading
+import time
 
 from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES
 
 _MODEL_LIST_TIMEOUT_S = 15.0
+# The picker polls every 15s while Grok Build is selected; the catalog rarely changes.
+_GROK_CACHE_TTL_S = 300.0
+_grok_cache: dict[str, tuple[float, list[dict[str, object]]]] = {}
+_grok_cache_lock = threading.Lock()
 _DEFAULT_HEADER = re.compile(r"^default model:\s*(\S+)", re.IGNORECASE)
 _BULLET = re.compile(r"^\s*([*\-•])\s+(\S+)(.*)$")
 _DEFAULT_MARK = re.compile(r"\(default\)", re.IGNORECASE)
@@ -92,19 +98,34 @@ def resolve_acp_cli_executable(harness: str) -> str:
 
 
 def grok_model_options(*, timeout_s: float = _MODEL_LIST_TIMEOUT_S) -> list[dict[str, object]]:
-    """List Grok Build's models with ``grok models``.
+    """List Grok Build's models with ``grok models``, caching a non-empty listing.
 
     :param timeout_s: Bound on the CLI call.
     :returns: Picker rows; see :func:`parse_cli_model_list`.
     :raises subprocess.SubprocessError: When the CLI fails or times out.
     :raises OSError: When the binary cannot be started.
     """
+    executable = resolve_acp_cli_executable("grok")
+    with _grok_cache_lock:
+        cached = _grok_cache.get(executable)
+        if cached is not None and time.monotonic() - cached[0] < _GROK_CACHE_TTL_S:
+            return [dict(row) for row in cached[1]]
     completed = subprocess.run(
-        [resolve_acp_cli_executable("grok"), "models"],
+        [executable, "models"],
         check=True,
         capture_output=True,
         text=True,
         timeout=timeout_s,
         stdin=subprocess.DEVNULL,
     )
-    return parse_cli_model_list(completed.stdout)
+    rows = parse_cli_model_list(completed.stdout)
+    if rows:
+        with _grok_cache_lock:
+            _grok_cache[executable] = (time.monotonic(), rows)
+    return [dict(row) for row in rows]
+
+
+def clear_grok_model_cache() -> None:
+    """Drop the cached Grok Build listing (tests, and after a ``grok login``)."""
+    with _grok_cache_lock:
+        _grok_cache.clear()

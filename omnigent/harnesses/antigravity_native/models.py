@@ -66,8 +66,10 @@ def agy_model_options() -> list[dict[str, object]]:
         rows = _list_signed_in_models(binary)
     else:
         rows = probe_acp_model_catalog([binary], credentials.api_key)
-    with _cache_lock:
-        _cache[key] = (time.monotonic(), rows)
+    # An empty (signed-out) listing isn't cached, so a fresh agy login shows up at once.
+    if rows:
+        with _cache_lock:
+            _cache[key] = (time.monotonic(), rows)
     return [dict(row) for row in rows]
 
 

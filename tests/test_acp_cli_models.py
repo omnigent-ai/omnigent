@@ -8,6 +8,13 @@ from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES
 from omnigent.spec.types import AgentSpec, ExecutorSpec
 
 
+@pytest.fixture(autouse=True)
+def _fresh_grok_cache() -> None:
+    from omnigent.acp_cli_models import clear_grok_model_cache
+
+    clear_grok_model_cache()
+
+
 def _spec(harness: str, *, model: str | None = None) -> AgentSpec:
     return AgentSpec(
         spec_version=1,
@@ -112,3 +119,6 @@ def test_grok_model_options_shells_the_resolved_binary(
         {"id": "grok-4.6", "displayName": "grok-4.6", "isDefault": True}
     ]
     assert calls == [["/custom/grok", "models"]]
+    # Picker polling reuses the listing instead of relaunching the CLI.
+    assert acp_cli_models.grok_model_options(timeout_s=3.0)[0]["id"] == "grok-4.6"
+    assert len(calls) == 1
