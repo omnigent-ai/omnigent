@@ -93,16 +93,17 @@ export function useScheduledTasks({ active = true, loadIfMissing = false } = {})
 
 /**
  * The automations shared with the caller, a page at a time. Polls like
- * {@link useScheduledTasks}, under the same page-scoped contract: mount it only
- * on the Automations page. `enabled` is false where the server can't share them.
+ * {@link useScheduledTasks} while the Shared tab or a project's Automations panel is open.
  */
 export function useSharedScheduledTasks(enabled: boolean) {
   return useInfiniteQuery({
     queryKey: SHARED_SCHEDULED_TASKS_KEY,
-    queryFn: ({ pageParam }) => listSharedScheduledTasks(pageParam),
+    queryFn: ({ pageParam, signal }) => listSharedScheduledTasks(pageParam, signal),
     initialPageParam: null as string | null,
     getNextPageParam: (page) => page.nextCursor,
     enabled,
+    // A disabled observer would keep a refresh paging after the last reader leaves.
+    subscribed: enabled,
     staleTime: 30_000,
     refetchInterval: 60_000,
   });
