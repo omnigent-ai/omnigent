@@ -199,8 +199,10 @@ const SNAPSHOT_JS = `(() => {
     // A button-like input is named by its value; a field's value is its state (below).
     if (tag === 'input' && el.value && /^(submit|button|reset)$/i.test(el.type)) return String(el.value).slice(0, 80);
     let text = '';
-    // A slot reads as what it's given, as it shows that (or, given nothing, its own).
-    const nodes = el.localName === 'slot' && el.assignedNodes().length ? el.assignedNodes() : el.childNodes;
+    // A slot reads as what it's given, as it shows that (or, given nothing, its own), and
+    // a shadow host as what its shadow tree shows.
+    const assigned = el.localName === 'slot' ? el.assignedNodes() : [];
+    const nodes = el.shadowRoot ? el.shadowRoot.childNodes : assigned.length ? assigned : el.childNodes;
     for (const node of nodes) {
       if (node.nodeType === 3) text += node.textContent;
       else if (node.nodeType === 1) {

@@ -142,6 +142,42 @@ const DESCRIBE_JS =
   `const t = (node.innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 40); ` +
   `return t ? d + ' "' + t + '"' : d; }; `;
 
+/** In-page helper: whether `n` is `target` or shows inside it, through slots,
+ *  shadow roots and same-origin frames. */
+const WITHIN_JS =
+  `const within = (n, target) => { for (; n; n = n.assignedSlot || n.parentNode || n.host || (n.defaultView && n.defaultView.frameElement)) ` +
+  `if (n === target) return true; return false; }; `;
+
+/** In-page helper: the focused element, through open shadow roots and same-origin frames. */
+const FOCUSED_JS =
+  `const focused = () => { let a = document.activeElement; ` +
+  `for (let inner; a && (inner = a.shadowRoot ? a.shadowRoot.activeElement : a.contentDocument && a.contentDocument.activeElement); ) a = inner; ` +
+  `return a; }; `;
+
+/** In-page helper (needs WITHIN_JS): `pagePoint(node, x, y)` maps a point in the viewport of
+ *  `node`'s frame to the page, then hit-tests it there through shadow roots and frames.
+ *  `ownText`: the hit is a host's own text, which may show through a slot in node. */
+const PAGE_POINT_JS =
+  `const pagePoint = (node, x, y) => { let inView = true; const path = []; ` +
+  // The shadow hosts and same-origin frames node is in, outermost first, with each frame's
+  // content offset and scale (transform, zoom); in view only if in view in every frame.
+  `for (let n = node; ;) { const root = n.getRootNode(); ` +
+  `if (root.host) { path.unshift([root.host, 0, 0, 1, 1]); n = root.host; continue; } ` +
+  `const view = root.defaultView; inView = inView && !(x < 0 || y < 0 || x >= view.innerWidth || y >= view.innerHeight); ` +
+  `const frame = view.frameElement; if (!frame) break; ` +
+  `const f = frame.getBoundingClientRect(), s = getComputedStyle(frame); ` +
+  `const sx = frame.offsetWidth ? f.width / frame.offsetWidth : 1, sy = frame.offsetHeight ? f.height / frame.offsetHeight : 1; ` +
+  `const ox = f.left + (frame.clientLeft + parseFloat(s.paddingLeft)) * sx, oy = f.top + (frame.clientTop + parseFloat(s.paddingTop)) * sy; ` +
+  `x = ox + x * sx; y = oy + y * sy; path.unshift([frame, ox, oy, sx, sy]); n = frame; } ` +
+  `let hit = inView ? document.elementFromPoint(x, y) : null, ownText = false; ` +
+  `for (let i = 0, px = x, py = y; i < path.length && hit === path[i][0]; i++) { ` +
+  `const [outer, ox, oy, sx, sy] = path[i]; px = (px - ox) / sx; py = (py - oy) / sy; ` +
+  `const scope = outer.shadowRoot || outer.contentDocument; if (!scope) break; ` +
+  `const inner = scope.elementFromPoint(px, py); if (!inner) break; ` +
+  `if (inner === outer) { ownText = [...outer.childNodes].some((t) => t.nodeType === 3 && within(t.assignedSlot, node)); break; } ` +
+  `hit = inner; } ` +
+  `return { x, y, inView, hit, ownText }; }; `;
+
 /** Scroll the target into view (unless `scroll` is "none") and return its
  *  center plus what covers it, if anything. The scroll is instant even under
  *  CSS smooth scrolling, so the measurement is of where the element ends up. */
@@ -152,32 +188,13 @@ function locateJs(args) {
       ? ""
       : `el.scrollIntoView({ block: ${jsString(block)}, inline: ${jsString(block)}, behavior: 'instant' }); `;
   return (
-    `(() => { ${targetJs(args)}${DESCRIBE_JS}` +
+    `(() => { ${targetJs(args)}${DESCRIBE_JS}${WITHIN_JS}${PAGE_POINT_JS}` +
     scroll +
     `const r = el.getBoundingClientRect(); ` +
     `if (!r.width || !r.height) throw new Error('element has no visible size — call browser_snapshot again'); ` +
-    `let x = r.left + r.width / 2, y = r.top + r.height / 2, inView = true; ` +
-    // The shadow hosts and same-origin frames el is in, outermost first, with each frame's content
-    // offset: x, y become page coordinates, in view only if in view in every frame.
-    `const path = []; for (let n = el; ;) { const root = n.getRootNode(); ` +
-    `if (root.host) { path.unshift([root.host, 0, 0]); n = root.host; continue; } ` +
-    `const view = root.defaultView; inView = inView && x >= 0 && y >= 0 && x < view.innerWidth && y < view.innerHeight; ` +
-    `const frame = view.frameElement; if (!frame) break; ` +
-    `const f = frame.getBoundingClientRect(), s = getComputedStyle(frame); ` +
-    `const dx = f.left + frame.clientLeft + parseFloat(s.paddingLeft), dy = f.top + frame.clientTop + parseFloat(s.paddingTop); ` +
-    `x += dx; y += dy; path.unshift([frame, dx, dy]); n = frame; } ` +
-    // Whether n is el or shows inside it (through slots and shadow roots).
-    `const within = (n) => { for (; n; n = n.assignedSlot || n.parentNode || n.host) if (n === el) return true; return false; }; ` +
-    `let hit = inView ? document.elementFromPoint(x, y) : null, ownText = false; ` +
-    `for (let i = 0, px = x, py = y; i < path.length && hit === path[i][0]; i++) { ` +
-    `const [outer, dx, dy] = path[i]; px -= dx; py -= dy; ` +
-    `const scope = outer.shadowRoot || outer.contentDocument; if (!scope) break; ` +
-    `const inner = scope.elementFromPoint(px, py); ` +
-    // A host's own text there, which may show through a slot in el.
-    `if (inner === outer) { ownText = [...outer.childNodes].some((t) => t.nodeType === 3 && within(t.assignedSlot)); break; } ` +
-    `hit = inner; } ` +
+    `const { x, y, inView, hit, ownText } = pagePoint(el, r.left + r.width / 2, r.top + r.height / 2); ` +
     `const label = hit && hit.closest && hit.closest('label'); ` +
-    `const reachable = !!hit && (ownText || within(hit) || (label && label.control === el)); ` +
+    `const reachable = !!hit && (ownText || within(hit, el) || (label && label.control === el)); ` +
     // What a click there would open: the control hit, or the one its label is for.
     `const ctl = hit ? (hit.closest('select') || (hit.tagName === 'INPUT' ? hit : null) || (label && label.control) || null) : null; ` +
     `return JSON.stringify({ x, y, inView, covered: inView && !reachable ? describe(hit) : null, ` +
@@ -188,10 +205,9 @@ function locateJs(args) {
 
 function focusJs(args) {
   return (
-    `(() => { ${targetJs(args)}` +
+    `(() => { ${targetJs(args)}${WITHIN_JS}${FOCUSED_JS}` +
     `el.focus(); ` +
-    `if (document.activeElement !== el && !el.contains(document.activeElement)) ` +
-    `throw new Error('element is not focusable'); ` +
+    `if (!within(focused(), el)) throw new Error('element is not focusable'); ` +
     setSlotJs(FOCUS_TARGET_SLOT, "el") +
     `return 'ok'; })()`
   );
@@ -203,20 +219,19 @@ function focusJs(args) {
 function focusConfirmJs(args = {}) {
   const forget = args.keep === true ? "" : `delete window[${FOCUS_TARGET_SLOT}]; `;
   return (
-    `(async () => { const el = window[${FOCUS_TARGET_SLOT}]; ${forget}` +
+    `(async () => { ${WITHIN_JS}${FOCUSED_JS}const el = window[${FOCUS_TARGET_SLOT}]; ${forget}` +
     `if (!el || !el.isConnected) throw new Error('the element went away before the key press; nothing was pressed'); ` +
-    `const active = document.activeElement; ` +
-    `if (active !== el && !el.contains(active)) ` +
+    `if (!within(focused(), el)) ` +
     `throw new Error('the page moved focus to another element before the key press; nothing was pressed'); ` +
     `return 'ok'; })()`
   );
 }
 
-/** The focused control, through open shadow roots: what a key press reaches. */
+/** The focused control, through open shadow roots and same-origin frames: what a
+ *  key press reaches. */
 function keyTargetJs() {
   return (
-    `(() => { let el = document.activeElement; ` +
-    `while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement; ` +
+    `(() => { ${FOCUSED_JS}const el = focused(); ` +
     `return JSON.stringify({ tag: el ? el.tagName.toLowerCase() : null, ` +
     `input_type: el && el.tagName === 'INPUT' ? el.type : null }); })()`
   );
@@ -407,7 +422,7 @@ function checkBoxJs(args, gone, { remembered = false } = {}) {
 function checkTargetJs(args) {
   const want = args.checked !== false;
   return (
-    `(() => { ${checkBoxJs(args, CHECK_GONE_BEFORE, { remembered: args.again === true })}` +
+    `(() => { ${checkBoxJs(args, CHECK_GONE_BEFORE, { remembered: args.again === true })}${WITHIN_JS}${PAGE_POINT_JS}` +
     `const want = ${jsString(want)}; ` +
     `if (read() === want) { delete window[${CHECK_BOX_SLOT}]; return JSON.stringify({ checked: want, done: true }); } ` +
     `if (radio && !want) throw new Error("a radio button can't be unchecked — check another option in its group"); ` +
@@ -427,11 +442,10 @@ function checkTargetJs(args) {
     // The center first; a label's other spots when a link or button is there.
     `const spots = c === box ? [[0.5, 0.5]] : [0.5, 0.25, 0.75, 0.1, 0.9].flatMap((fy) => [0.5, 0.25, 0.75, 0.1, 0.9].map((fx) => [fx, fy])); ` +
     `for (const [fx, fy] of spots) { ` +
-    `const x = r.left + r.width * fx, y = r.top + r.height * fy; ` +
-    `if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) continue; ` +
-    `const hit = document.elementFromPoint(x, y); ` +
+    `const { x, y, inView, hit, ownText } = pagePoint(c, r.left + r.width * fx, r.top + r.height * fy); ` +
+    `if (!inView) continue; ` +
     `const label = hit && hit.closest && hit.closest('label'); ` +
-    `if (!hit || !(hit === c || c.contains(hit) || (label && label.control === box))) { blocker = blocker || hit; continue; } ` +
+    `if (!hit || !(ownText || within(hit, c) || (label && label.control === box))) { blocker = blocker || hit; continue; } ` +
     `if (activates(hit)) { ${setSlotJs(CHECK_BOX_SLOT, "{ el, box }")}return JSON.stringify({ x, y }); } ` +
     `onlyControls = true; } } ` +
     `if (onlyControls) throw new Error('the visible spots of ' + (radio ? "the radio button's" : "the checkbox's") + ' label are links or other controls, which a click would activate instead; nothing was clicked'); ` +
@@ -472,7 +486,7 @@ const NO_TEXT_INPUT_TYPES = [
  *  value set directly instead, as there is nothing to type into. */
 function typePrepareJs(args) {
   return (
-    `(() => { ${targetJs(args)}${DESCRIBE_JS}` +
+    `(() => { ${targetJs(args)}${DESCRIBE_JS}${WITHIN_JS}${FOCUSED_JS}` +
     `const text = ${jsString(args.text)}; ` +
     `if (el.tagName === 'INPUT' && ${JSON.stringify(NO_TEXT_INPUT_TYPES)}.includes(el.type)) ` +
     `throw new Error("can't type into <input type=" + el.type + ">" + ` +
@@ -523,10 +537,10 @@ function typePrepareJs(args) {
     `if (!field && !el.isContentEditable) throw new Error('element is not a text field or editable area (it is ' + describe(el) + ')'); ` +
     `el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); ` +
     `el.focus(); ` +
-    `if (document.activeElement !== el && !el.contains(document.activeElement)) throw new Error('element is not focusable'); ` +
+    `if (!within(focused(), el)) throw new Error('element is not focusable'); ` +
     `if (field) { el.select(); } else { ` +
-    `const range = document.createRange(); range.selectNodeContents(el); ` +
-    `const selection = getSelection(); selection.removeAllRanges(); selection.addRange(range); } ` +
+    `const range = el.ownerDocument.createRange(); range.selectNodeContents(el); ` +
+    `const selection = el.ownerDocument.getSelection(); selection.removeAllRanges(); selection.addRange(range); } ` +
     setSlotJs(TYPE_TARGET_SLOT, "{ el, field }") +
     `return JSON.stringify({ mode: 'insert' }); })()`
   );
@@ -540,16 +554,16 @@ function typePrepareJs(args) {
 function typeConfirmJs() {
   return (
     // async, so a refusal reaches the caller with its message.
-    `(async () => { const target = window[${TYPE_TARGET_SLOT}]; delete window[${TYPE_TARGET_SLOT}]; ` +
+    `(async () => { ${WITHIN_JS}${FOCUSED_JS}const target = window[${TYPE_TARGET_SLOT}]; delete window[${TYPE_TARGET_SLOT}]; ` +
     `if (!target || !target.el.isConnected) throw new Error('the field went away before typing; nothing was typed'); ` +
-    `const { el, field } = target; const active = document.activeElement; ` +
-    `if (active !== el && !(el.contains(active) && !field)) ` +
+    `const { el, field } = target; const active = focused(); ` +
+    `if (active !== el && !(within(active, el) && !field)) ` +
     `throw new Error('the page moved focus to another element before typing; nothing was typed'); ` +
     // Select everything again: the page may have moved the caret or
     // narrowed the selection, and the text replaces the whole content.
     `if (field) { el.select(); } else { ` +
-    `const range = document.createRange(); range.selectNodeContents(el); ` +
-    `const selection = getSelection(); selection.removeAllRanges(); selection.addRange(range); } ` +
+    `const range = el.ownerDocument.createRange(); range.selectNodeContents(el); ` +
+    `const selection = el.ownerDocument.getSelection(); selection.removeAllRanges(); selection.addRange(range); } ` +
     `return JSON.stringify({ ok: true }); })()`
   );
 }
