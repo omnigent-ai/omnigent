@@ -837,6 +837,64 @@ def test_parse_e2b_template_rejects_non_string(monkeypatch: pytest.MonkeyPatch) 
         )
 
 
+def test_parse_sandboxplease_config_builds_parameterized_factory(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The sandboxplease block reaches the launcher, routing preferences unchanged."""
+    import omnigent.onboarding.sandboxes.sandboxplease as sandboxplease_mod
+
+    fake = FakeSandboxLauncher()
+    received: dict[str, object] = {}
+
+    def _ctor(**kwargs: object) -> FakeSandboxLauncher:
+        received.update(kwargs)
+        return fake
+
+    monkeypatch.setattr(sandboxplease_mod, "SandboxPleaseSandboxLauncher", _ctor)
+    cfg = parse_sandbox_config(
+        {
+            "provider": "sandboxplease",
+            "server_url": "https://srv.example.com",
+            "sandboxplease": {
+                "template": "ghcr.io/me/omnigent-host:latest",
+                "env": ["OPENAI_API_KEY"],
+                "sandbox": "e2b/large",
+                "provider": {"only": ["e2b"], "allow_fallbacks": False},
+            },
+        }
+    )
+    assert cfg is not None
+    cfg = cfg.default
+    assert cfg.managed_launch_supported is True
+    assert cfg.token_ttl_s == sandboxplease_mod.managed_token_ttl_s()
+    assert cfg.launcher_factory() is fake
+    assert received == {
+        "template": "ghcr.io/me/omnigent-host:latest",
+        "env": ["OPENAI_API_KEY"],
+        "sandbox": "e2b/large",
+        "provider": {"only": ["e2b"], "allow_fallbacks": False},
+    }
+
+
+@pytest.mark.parametrize(
+    "section",
+    [
+        {"region": "eu"},
+        {"provider": ["e2b"]},
+        {"sandbox": ""},
+    ],
+)
+def test_parse_sandboxplease_rejects_invalid_config(section: dict[str, object]) -> None:
+    with pytest.raises(ValueError, match=r"sandbox\.sandboxplease"):
+        parse_sandbox_config(
+            {
+                "provider": "sandboxplease",
+                "server_url": "https://srv.example.com",
+                "sandboxplease": section,
+            }
+        )
+
+
 def test_parse_valid_openshell_config_builds_parameterized_factory(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

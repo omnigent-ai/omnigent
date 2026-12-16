@@ -191,6 +191,12 @@ def _builtin_contribution() -> SandboxProviderContribution:
                 name="e2b",
                 launcher_class="omnigent.onboarding.sandboxes.e2b:E2BSandboxLauncher",
             ),
+            "sandboxplease": SandboxProviderMetadata(
+                name="sandboxplease",
+                launcher_class=(
+                    "omnigent.onboarding.sandboxes.sandboxplease:SandboxPleaseSandboxLauncher"
+                ),
+            ),
             "gensee": SandboxProviderMetadata(
                 name="gensee",
                 launcher_class="omnigent.onboarding.sandboxes.gensee:GenseeSandboxLauncher",
