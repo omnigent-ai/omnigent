@@ -24,6 +24,7 @@ from omnigent.server import github_pr_status
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.stores.project_store.access import Grant, Page
+from tests._helpers.factory_followups import saved_ticket_digest
 
 # Reuse the existing ASGI server fixtures.
 from tests._helpers.statements import recorded_statements
@@ -229,10 +230,18 @@ async def test_follow_up_uses_source_owner_with_fresh_approvals(board: Any, db_u
     await call("POST", f"/{source['id']}/owner", owner_id=BOB, expected_owner_id=ALICE)
     board.app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
     agent = _from_agent(db_uri, ALICE)
+    source_event, _ = saved_ticket_digest(
+        board.factory,
+        board.project,
+        source["id"],
+        agent[ORCHESTRATION_SOURCE_HEADER],
+        ticket_store.EventActor(user_id=ALICE, session_id=uuid.uuid4().hex),
+    )
     follow_up = await call(
         "POST",
         title="Follow-up",
         source_ticket_id=source["id"],
+        source_event_id=source_event.id,
         related_ids=[source["id"]],
         user=agent,
     )
@@ -252,6 +261,7 @@ async def test_follow_up_uses_source_owner_with_fresh_approvals(board: Any, db_u
     asked = await call(
         "POST",
         title="Question about the source",
+        source_event_id=source_event.id,
         follow_up_for="source_owner",
         user=agent,
         source_ticket_id=source["id"],
@@ -299,11 +309,20 @@ async def test_follow_up_uses_source_owner_with_fresh_approvals(board: Any, db_u
     assert (await call("GET", f"/{owner_follow_up['id']}"))["ask"] is None
 
     # Automatic work on an owner-owned source follows that owner, irrespective of audit actor.
+    automatic_agent = _from_agent(db_uri, BOB)
+    automatic_event, _ = saved_ticket_digest(
+        board.factory,
+        board.project,
+        ordinary["id"],
+        automatic_agent[ORCHESTRATION_SOURCE_HEADER],
+        ticket_store.EventActor(user_id=BOB, session_id=uuid.uuid4().hex),
+    )
     automatic = await call(
         "POST",
         title="Automatic owner follow-up",
         source_ticket_id=ordinary["id"],
-        user=_from_agent(db_uri, BOB),
+        source_event_id=automatic_event.id,
+        user=automatic_agent,
     )
     assert automatic["requested_by"] == automatic["owner_id"] == ALICE
     await call(

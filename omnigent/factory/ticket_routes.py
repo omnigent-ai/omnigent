@@ -108,12 +108,22 @@ class TicketCreate(BaseModel):
     follow_up_for: Literal["source_owner", "caller"] | None = Field(
         default=None,
         description=(
-            "With source_ticket_id: source_owner attributes an automatic follow-up to the "
+            "With source_ticket_id: source_owner requests verified automatic attribution to the "
             "source owner; caller attributes a deliberately requested follow-up to the current "
             "person. Defaults to source_owner for agent calls and caller for direct human calls. "
             "Direct human calls must use caller. An agent acting on an explicit human "
             "request must select caller (the person this session acts for). "
             "Approval rules use the chosen requester; audit and permissions keep the caller."
+        ),
+    )
+    source_event_id: Id | None = Field(
+        default=None,
+        description=(
+            "For automatic follow-ups, the triggering source ticket event ID from ticket_events. "
+            "The server requires a settled digest reserved for this session, matching audit "
+            "actor, eligible event author, event age at most 15 minutes and delivered input "
+            "age at most 5 minutes. Missing/unverified evidence uses caller attribution. "
+            "Direct or legacy deliveries without a digest reservation also use caller."
         ),
     )
     external_ref: str | None = Field(
