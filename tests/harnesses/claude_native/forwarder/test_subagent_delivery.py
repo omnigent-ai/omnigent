@@ -157,20 +157,27 @@ async def test_subagent_watcher_forwards_transcript_items_to_child_session(
                 break
         assert batch is not None
         assert all(event["type"] == "external_conversation_item" for event in batch)
-        user_contents = [
-            event["data"]["item_data"]["content"]
+        contents = [
+            (event["data"]["item_data"].get("role"), event["data"]["item_data"]["content"])
             for event in batch
-            if event["data"]["item_data"].get("role") == "user"
         ]
         text = [{"type": "input_text", "text": "go"}]
+        reply = ("assistant", [{"type": "output_text", "text": "looking now"}])
         stored = [{"type": "input_image", "file_id": "stored-image", "filename": "image.png"}]
         if not image_count:
-            assert user_contents == [text]
+            assert contents == [("user", text), reply]
         elif mirrored:
-            assert user_contents == [text + stored * image_count, stored * image_count]
+            assert contents == [
+                ("user", text + stored * image_count),
+                reply,
+                ("user", stored * image_count),
+            ]
         else:
-            # The image-only message is left out, as single-item delivery leaves it out.
-            assert user_contents == [text]
+            # Labels stand in for the images of the message that held only images.
+            labels = [
+                {"type": "input_text", "text": "[Image #1] [Image #2] [Image #3] [Image #4]"}
+            ]
+            assert contents == [("user", text), reply, ("user", labels)]
         assert info_reads == (0 if not image_count else 2 if mirrored else 1)
     finally:
         task.cancel()
@@ -540,6 +547,193 @@ async def test_untruncatable_subagent_item_is_dead_lettered_and_checkpointed(
     assert row["attributes"]["response_id"] == "resp_oversized"
     assert "exception_type" not in row["attributes"]
     assert "x" * 100 not in json.dumps(row["attributes"])
+
+
+@pytest.mark.asyncio
+async def test_subagent_images_that_keep_failing_leave_their_text(tmp_path: Path) -> None:
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    subagents_dir = tmp_path / "subagents"
+    subagents_dir.mkdir()
+    image = {
+        "type": "image",
+        "source": {
+            "type": "base64",
+            "media_type": "image/png",
+            "data": base64.b64encode(b"image").decode(),
+        },
+    }
+    records = [
+        {
+            "isSidechain": True,
+            "type": "user",
+            "uuid": "with-text",
+            "message": {
+                "role": "user",
+                "content": [{"type": "text", "text": "[Image #1] go"}, image],
+            },
+        },
+        {
+            "isSidechain": True,
+            "type": "user",
+            "uuid": "image-only",
+            "message": {"role": "user", "content": [image]},
+        },
+    ]
+    transcript = "".join(json.dumps(record) + "\n" for record in records)
+    (subagents_dir / "agent-worker.jsonl").write_text(transcript, encoding="utf-8")
+    # Long quiet, so only a message still waiting keeps the child from being reported idle.
+    entry = forwarder.SubagentEntry(
+        subagent_id="worker", child_conversation_id="conv_child_worker", last_activity_ts=0.0
+    )
+    checkpoint = forwarder._SubagentStateCheckpoint(
+        bridge_dir, forwarder.SubagentForwardState(subagents={"worker": entry})
+    )
+    uploads = 0
+    batches: list[list[dict[str, Any]]] = []
+    statuses: list[dict[str, Any]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal uploads
+        if request.url.path == "/v1/info":
+            return httpx.Response(200, json={"features": {"claude_native_images": True}})
+        if request.method == "GET":
+            return httpx.Response(404)
+        if request.url.path.endswith("/resources/files"):
+            uploads += 1
+            return httpx.Response(403)
+        body = json.loads(request.content)
+        if not isinstance(body, list):
+            statuses.append(body)
+            return httpx.Response(202, json={})
+        batches.append(body)
+        return httpx.Response(
+            200,
+            json=[
+                {"queued": False, "item_id": f"item-{index}"} for index, _event in enumerate(body)
+            ],
+        )
+
+    tracker = forwarder._PostRetryTracker(base_delay_s=0.0)
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="http://ap"
+    ) as client:
+        # Three refusals per message, one message at a time, and a pass that reads the end.
+        for _ in range(6):
+            await forwarder._forward_one_subagent(
+                client=client,
+                parent_session_id="conv_parent",
+                bridge_dir=bridge_dir,
+                subagents_dir=subagents_dir,
+                entry=checkpoint.state.subagents["worker"],
+                agent_name="claude-native-ui",
+                checkpoint=checkpoint,
+                item_retry_tracker=tracker,
+                status_retry_tracker=forwarder._PostRetryTracker(base_delay_s=0.0),
+                batch_capability=forwarder._SessionEventBatchCapability(),
+                status_capability=forwarder._SubagentStatusCapability(),
+            )
+
+    assert uploads == 6
+    assert [[event["data"]["item_data"]["content"] for event in batch] for batch in batches] == [
+        [[{"type": "input_text", "text": "[Image #1] go"}]],
+        [[{"type": "input_text", "text": "[Image #1]"}]],
+    ]
+    assert checkpoint.state.subagents["worker"].byte_offset == len(transcript.encode("utf-8"))
+    assert not (bridge_dir / "dead_letter.jsonl").exists()
+    assert statuses == [{"type": "external_session_status", "data": {"status": "running"}}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refused", [(b"first",), (b"first", b"second")], ids=["one", "every"])
+@pytest.mark.parametrize("arrays", [True, False], ids=["batch", "one-by-one"])
+async def test_a_subagent_message_with_a_refused_image_keeps_its_image_count(
+    tmp_path: Path, arrays: bool, refused: tuple[bytes, ...]
+) -> None:
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    subagents_dir = tmp_path / "subagents"
+    subagents_dir.mkdir()
+    images = [
+        {
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": "image/png",
+                "data": base64.b64encode(image).decode(),
+            },
+        }
+        for image in (b"first", b"second")
+    ]
+    text = {"type": "text", "text": "[Image #1] [Image #2] describe"}
+    record = {
+        "isSidechain": True,
+        "type": "user",
+        "uuid": "two-images",
+        "message": {"role": "user", "content": [text, *images]},
+    }
+    (subagents_dir / "agent-worker.jsonl").write_text(json.dumps(record) + "\n", encoding="utf-8")
+    entry = forwarder.SubagentEntry(
+        subagent_id="worker", child_conversation_id="conv_child_worker"
+    )
+    checkpoint = forwarder._SubagentStateCheckpoint(
+        bridge_dir, forwarder.SubagentForwardState(subagents={"worker": entry})
+    )
+    events: list[dict[str, Any]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/info":
+            return httpx.Response(200, json={"features": {"claude_native_images": True}})
+        if request.method == "GET":
+            return httpx.Response(404)
+        if request.url.path.endswith("/resources/files"):
+            if any(image in request.read() for image in refused):
+                return httpx.Response(415)
+            return httpx.Response(201, json={"id": "second-upload", "name": "image.png"})
+        body = json.loads(request.content)
+        if isinstance(body, list):
+            events.extend(body)
+            return httpx.Response(
+                200,
+                json=[
+                    {"queued": False, "item_id": f"item-{index}"}
+                    for index, _event in enumerate(body)
+                ],
+            )
+        if body.get("type") == "external_conversation_item":
+            events.append(body)
+        return httpx.Response(202, json={})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="http://ap"
+    ) as client:
+        await forwarder._forward_one_subagent(
+            client=client,
+            parent_session_id="conv_parent",
+            bridge_dir=bridge_dir,
+            subagents_dir=subagents_dir,
+            entry=entry,
+            agent_name="claude-native-ui",
+            checkpoint=checkpoint,
+            item_retry_tracker=forwarder._PostRetryTracker(base_delay_s=0.0),
+            status_retry_tracker=forwarder._PostRetryTracker(base_delay_s=0.0),
+            # A server that predates event arrays gets each item on its own.
+            batch_capability=forwarder._SessionEventBatchCapability(
+                supported=None if arrays else False
+            ),
+            status_capability=forwarder._SubagentStatusCapability(),
+        )
+
+    # The server matches the echo to its queued message by both images, not the ones stored.
+    assert [event["data"].get("native_image_count") for event in events] == [2]
+    assert events[0]["data"]["item_data"]["content"] == (
+        [{"type": "input_text", "text": text["text"]}]
+        if len(refused) == 2
+        else [
+            {"type": "input_text", "text": "describe"},
+            {"type": "input_image", "file_id": "second-upload", "filename": "image.png"},
+        ]
+    )
 
 
 @pytest.mark.asyncio

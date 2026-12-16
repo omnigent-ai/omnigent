@@ -103,7 +103,12 @@ from omnigent.memory_availability import MEMORY_READ_TOOL_NAMES
 from omnigent.models.claude_model_vocabulary import MODEL_VOCABULARY_ENV_VARS
 from omnigent.models.model_metadata import concrete_reported_model
 from omnigent.native.failure_telemetry import FailureContext
-from omnigent.native.image_content import NativeUserInput, input_image_from_base64
+from omnigent.native.image_content import (
+    IMAGE_LABEL_PREFIX,
+    NativeUserInput,
+    input_image_from_base64,
+    strip_leading_image_labels,
+)
 from omnigent.native.mcp_startup_trace import trace as _startup_trace
 from omnigent.native.unprompted_tools import UNPROMPTED_MEMORY_TOOLS, UNPROMPTED_OMNIGENT_TOOLS
 from omnigent.runtime.tool_call_deadline import ToolCallDeadline, bind_tool_call_deadline
@@ -129,6 +134,8 @@ from omnigent.util.reasoning_effort import CLAUDE_EFFORTS
 CLAUDE_FRAMEWORK_CONTEXT_FILE = "pending_framework_context.txt"
 # The prompt that context belongs to, so a prompt Claude queued earlier can't take it.
 CLAUDE_FRAMEWORK_CONTEXT_PROMPT_FILE = "pending_framework_context.prompt"
+# How many images were pasted with that prompt; no file means none.
+CLAUDE_FRAMEWORK_CONTEXT_IMAGES_FILE = "pending_framework_context.images"
 CLAUDE_STARTUP_CONTEXT_FILE = "startup_context.txt"
 CLAUDE_STARTUP_PROMPT_FILE = "startup_prompt.txt"
 CLAUDE_INSTRUCTIONS_UPDATE_FILE = "instructions_update.txt"
@@ -1058,6 +1065,9 @@ class ClaudeTranscriptItem:
         must correlate it by text without draining unrelated pending input.
     :param failure_context: Explicit API-error evidence for diagnostic logging;
         kept outside model-visible conversation content.
+    :param native_image_count: Images Claude Code attached to a user message, counted
+        before the mirror stored or left them out; the server matches the echo to its
+        queued message by it.
     """
 
     source_id: str
@@ -1069,6 +1079,7 @@ class ClaudeTranscriptItem:
     subagent_return_id: str | None = None
     agent_message_candidate: bool = False
     failure_context: FailureContext | None = None
+    native_image_count: int = 0
 
     transcript_path: str | None = field(default=None, compare=False)
     transcript_offset: int | None = field(default=None, compare=False)
@@ -5667,7 +5678,7 @@ def inject_user_message(
     # that Omnigent cannot drive. Allowed commands (``/clear``,
     # ``/model``, ``/fork``, skills, etc.) pass through unchanged.
     injected_text = _escape_unsupported_slash_command(content)
-    needle = _submit_needle(content) or (_IMAGE_LABEL_PREFIX if message.image_paths else "")
+    needle = _submit_needle(content) or (IMAGE_LABEL_PREFIX if message.image_paths else "")
     socket_path = info["socket_path"]
     tmux_target = info["tmux_target"]
     # A leading ``/name`` that is neither allowed nor known-dropped passes
@@ -5890,36 +5901,7 @@ def _paste_and_submit(
     )
 
 
-# Claude Code's composer label for an attached image, e.g. ``[Image #2]``.
-_IMAGE_LABEL_PREFIX = "[Image #"
-_IMAGE_LABEL_RE = re.compile(rf"{re.escape(_IMAGE_LABEL_PREFIX)}\d+\]\s*")
-_COMPARABLE_IMAGE_LABEL_RE = re.compile(rf"{re.escape(_IMAGE_LABEL_PREFIX.replace(' ', ''))}\d+\]")
-
-
-def _strip_leading_image_labels(text: str, count: int) -> str:
-    """Drop up to *count* image labels from the front of a recorded prompt."""
-    offset = 0
-    for _ in range(count):
-        label = _IMAGE_LABEL_RE.match(text, offset)
-        if label is None:
-            break
-        offset = label.end()
-    return text[offset:]
-
-
-def strip_image_labels(content: Sequence[Any], image_count: int) -> list[Any]:
-    """Drop Claude Code's labels for *image_count* images from the text that opens a message."""
-    blocks = list(content)
-    for index, block in enumerate(blocks if image_count else []):
-        text = block.get("text") if isinstance(block, dict) else None
-        if isinstance(block, dict) and block.get("type") == "input_text" and isinstance(text, str):
-            stripped = _strip_leading_image_labels(text, image_count)
-            if stripped:
-                blocks[index] = {**block, "text": stripped}
-            else:
-                del blocks[index]
-            break
-    return blocks
+_COMPARABLE_IMAGE_LABEL_RE = re.compile(rf"{re.escape(IMAGE_LABEL_PREFIX.replace(' ', ''))}\d+\]")
 
 
 def _attached_image_count(pane: str) -> int:
@@ -6158,7 +6140,7 @@ def _fresh_matching_hook_block(
         return False
 
     def normalize_prompt(prompt: str) -> str:
-        return _strip_leading_image_labels(_unwrap_pasted_content_markers(prompt), image_count)
+        return strip_leading_image_labels(_unwrap_pasted_content_markers(prompt), image_count)
 
     return has_matching_hook_refusal(boundary, submitted_text, normalize_prompt=normalize_prompt)
 
@@ -11486,8 +11468,8 @@ def _attachment_transcript_items_from_entry(
         return current_response_id, []
     if attachment.get("type") != "queued_command":
         return current_response_id, []
-    prompt = attachment.get("prompt")
-    if not isinstance(prompt, str) or not prompt:
+    prompt, images = _queued_prompt_text_and_images(attachment.get("prompt"))
+    if not prompt and not images:
         return current_response_id, []
     return_id = _subagent_handback_id(attachment.get("origin"))
     if return_id is not None or _is_task_completion_text(prompt):
@@ -11515,19 +11497,49 @@ def _attachment_transcript_items_from_entry(
     ):
         return current_response_id, []
     source_key = _transcript_source_key(entry, line_number, record_offset)
+    text = _unwrap_pasted_content_markers(prompt)
     item = ClaudeTranscriptItem(
         source_id=_source_id(source_key, 0, "message"),
         item_type="message",
         data={
             "role": "user",
-            "content": [{"type": "input_text", "text": _unwrap_pasted_content_markers(prompt)}],
+            "content": [*([{"type": "input_text", "text": text}] if prompt else []), *images],
         },
         response_id=_response_id_from_source(source_key),
-        agent_message_candidate=_is_agent_notification_text(
-            _unwrap_pasted_content_markers(prompt)
-        ),
+        agent_message_candidate=_is_agent_notification_text(text),
     )
     return None, [item]
+
+
+def _queued_prompt_text_and_images(prompt: object) -> tuple[str, list[_JsonObject]]:
+    """Split a queued prompt into its text and images; pasted images make it a block list."""
+    if isinstance(prompt, str):
+        return prompt, []
+    if not isinstance(prompt, list):
+        return "", []
+    texts = [
+        block["text"]
+        for block in prompt
+        if isinstance(block, dict)
+        and block.get("type") == "text"
+        and isinstance(block.get("text"), str)
+    ]
+    images = [
+        image
+        for block in prompt
+        if isinstance(block, dict)
+        and block.get("type") == "image"
+        and (image := _transcript_image(block)) is not None
+    ]
+    return "\n".join(texts), images
+
+
+def _transcript_image(block: _JsonObject) -> _JsonObject | None:
+    """The ``input_image`` for a transcript image block with a base64 source, or ``None``."""
+    source = block.get("source")
+    if isinstance(source, dict) and source.get("type") == "base64":
+        return input_image_from_base64(source.get("media_type"), source.get("data"))
+    return None
 
 
 # Claude Code writes this frame line at column zero and indents the report.
@@ -12580,6 +12592,10 @@ def _user_transcript_items_from_entry(
     user_blocks: list[_JsonObject] = []
     saw_user_content = False
     item_index = 0
+    # Images beside a tool result are a rejected tool's pasted feedback, not a new prompt.
+    answers_a_tool = any(
+        isinstance(block, dict) and block.get("type") == "tool_result" for block in content
+    )
     for block in content:
         if not isinstance(block, dict):
             continue
@@ -12624,12 +12640,10 @@ def _user_transcript_items_from_entry(
             saw_user_content = True
             continue
         if block_type == "image":
-            source = block.get("source")
-            if isinstance(source, dict) and source.get("type") == "base64":
-                image = input_image_from_base64(source.get("media_type"), source.get("data"))
-                if image is not None:
-                    user_blocks.append(image)
-                    saw_user_content = True
+            image = None if answers_a_tool else _transcript_image(block)
+            if image is not None:
+                user_blocks.append(image)
+                saw_user_content = True
             continue
         if block_type != "tool_result":
             continue

@@ -1110,7 +1110,6 @@ def resolve_matching_text(
             else _collapse_whitespace(_content_text(entry.content))
             for _pid, entry in ordered
         ]
-        shapes = [_attachment_shape(entry.content) for _pid, entry in ordered]
         # Two passes: an exact match first, so two messages that differ only in
         # a marker-like phrase the person typed at the front stay distinct.
         interrupted = [entry.interrupted for _pid, entry in ordered]
@@ -1118,7 +1117,9 @@ def resolve_matching_text(
             [
                 index
                 for index, value in enumerate(texts)
-                if _exact_match(value, shapes[index], exact_needle, native_images)
+                # Comparing text first keeps a plain echo to one string comparison per entry.
+                if value == exact_needle
+                and _exact_match(value, ordered[index][1].content, exact_needle, native_images)
             ],
             interrupted,
         )
@@ -1130,8 +1131,10 @@ def resolve_matching_text(
                 if shell_command
                 else [
                     index
-                    for index, value in enumerate(texts)
-                    if _marker_match(value, shapes[index], text, native_images)
+                    for index, (value, (_pid, entry)) in enumerate(
+                        zip(texts, ordered, strict=True)
+                    )
+                    if _marker_match(value, _attachment_shape(entry.content), text, native_images)
                 ]
             )
             if native_images and any(not texts[index] for index in marker_matches):
@@ -1145,9 +1148,9 @@ def resolve_matching_text(
             for _pid, entry in candidates:
                 value = _collapse_whitespace(_content_text(entry.content))
                 shape = _attachment_shape(entry.content)
-                if _exact_match(value, shape, exact_needle, native_images) or _marker_match(
-                    value, shape, text, native_images
-                ):
+                if _exact_match(
+                    value, entry.content, exact_needle, native_images
+                ) or _marker_match(value, shape, text, native_images):
                     matches += 1
             if matches > 1:
                 match_method = f"ambiguous_{match_method}"
@@ -1334,7 +1337,9 @@ def _content_text(content: list[dict[str, Any]]) -> str:
     return "\n".join(parts)
 
 
-def _exact_match(value: str, shape: tuple[int, int], needle: str, native_images: int) -> bool:
+def _exact_match(
+    value: str, content: list[dict[str, Any]], needle: str, native_images: int
+) -> bool:
     """
     Whether a queued entry's text equals the mirrored text.
 
@@ -1345,7 +1350,8 @@ def _exact_match(value: str, shape: tuple[int, int], needle: str, native_images:
     that many attachments, all images: a file would have added a marker line.
 
     :param value: The entry's whitespace-collapsed text.
-    :param shape: The entry's attachment and image counts, from :func:`_attachment_shape`.
+    :param content: The entry's content, whose attachments are counted only for an equal
+        text with native images.
     :param needle: The whitespace-collapsed mirrored text.
     :param native_images: Images Claude Code attached natively to the mirrored message.
     :returns: Whether the entry matches.
@@ -1353,7 +1359,7 @@ def _exact_match(value: str, shape: tuple[int, int], needle: str, native_images:
     return (
         bool(needle)
         and value == needle
-        and (not native_images or shape == (native_images, native_images))
+        and (not native_images or _attachment_shape(content) == (native_images, native_images))
     )
 
 

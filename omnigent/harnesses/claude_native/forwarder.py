@@ -57,7 +57,6 @@ from omnigent.harnesses.claude_native.bridge import (
     read_transcript_items_since_with_position,
     read_transcript_path,
     stop_hook_feedback_cancels,
-    strip_image_labels,
     transcript_has_forked_from_marker,
     transcript_has_recent_local_command,
     url_component,
@@ -95,6 +94,7 @@ from omnigent.native.failure_telemetry import (
     native_failure_id,
     normalize_failure_context,
 )
+from omnigent.native.image_content import IMAGE_LABEL_PREFIX, strip_image_labels
 from omnigent.native.input_completion import armed, observe
 from omnigent.process_logging import harness_stderr_capture_enabled
 from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
@@ -1132,6 +1132,8 @@ class _ForwardDedupeState:
     # bridge dir once (see ``_resume_adjusted_status_cost``).
     resume_cost_baseline: ResumeCostBaseline | None = None
     resume_cost_baseline_read: bool = False
+    # Source ids of user messages whose image requests gave up; they retry without the images.
+    images_left_out: set[str] = field(default_factory=set)
 
 
 @dataclass(frozen=True)
@@ -2341,6 +2343,10 @@ def _external_conversation_item_event(item: ClaudeTranscriptItem) -> dict[str, o
     return {
         "type": "external_conversation_item",
         "data": {
+            # Server-side idempotency key: the forwarder retries a
+            # timed-out POST it cannot know the disposition of, so
+            # the server derives the item's id from this and treats
+            # a re-post as a no-op instead of a duplicate.
             "source_id": item.source_id,
             "item_type": item.item_type,
             "item_data": item.data,
@@ -2351,6 +2357,7 @@ def _external_conversation_item_event(item: ClaudeTranscriptItem) -> dict[str, o
                 else {}
             ),
             **({"agent_message_candidate": True} if item.agent_message_candidate else {}),
+            **({"native_image_count": item.native_image_count} if item.native_image_count else {}),
         },
     }
 
@@ -2424,8 +2431,6 @@ def _truncated_batch_field(
 
 def _fit_subagent_item(entry: _PendingSubagentItem) -> _PendingSubagentItem:
     """Truncate a pathological item, or mark it for local dead-lettering."""
-    if entry.drop_reason is not None:
-        return entry
     if len(_encoded_subagent_batch([entry])) <= MAX_SUBAGENT_EVENT_BATCH_BYTES:
         return entry
 
@@ -2685,6 +2690,7 @@ async def _forward_one_subagent(
         new_entry = replace(new_entry, byte_offset=safe_offset)
         await checkpoint.put(new_entry)
 
+    waiting: list[_PendingSubagentItem] = []
     for index, pending_item in enumerate(pending):
         retry_key = f"subagent_item:{entry.child_conversation_id}:{pending_item.item.source_id}"
         try:
@@ -2696,27 +2702,17 @@ async def _forward_one_subagent(
                 retry_key, exc, session_id=entry.child_conversation_id
             )
             if not decision.exhausted:
-                return
-            pending[index] = replace(pending_item, drop_reason="image reference request rejected")
-        else:
-            pending[index] = replace(pending_item, item=referenced)
-    # It held only images the server refused or the chat leaves out, as in single-item delivery.
-    left_out = [
-        pending_item.item.source_id
-        for pending_item in pending
-        if pending_item.drop_reason is None
-        and pending_item.item.item_type == "message"
-        and pending_item.item.data.get("content") == []
-    ]
-    if left_out:
-        skipped = set(left_out)
-        seen.update(skipped)
-        seen_source_ids.extend(left_out)
-        pending = [
-            pending_item for pending_item in pending if pending_item.item.source_id not in skipped
-        ]
-        new_entry = replace(new_entry, seen_source_ids=_bounded_seen_source_ids(seen_source_ids))
-        await checkpoint.put(new_entry)
+                # The items before it still go; it and the ones after it wait for its retry.
+                pending, waiting = pending[:index], pending[index:]
+                break
+            _log_images_left_out(entry.child_conversation_id, pending_item.item, exc)
+            referenced = await _reference_user_images(
+                client,
+                session_id=entry.child_conversation_id,
+                item=pending_item.item,
+                leave_images_out=True,
+            )
+        pending[index] = replace(pending_item, item=referenced)
 
     batches = await asyncio.to_thread(_partition_subagent_batches, pending)
     now = time.time()
@@ -2941,7 +2937,7 @@ async def _forward_one_subagent(
         new_entry = reported_entry
         await checkpoint.put(new_entry)
 
-    delivery_pending = any(item.item.source_id not in seen for item in pending)
+    delivery_pending = bool(waiting) or any(item.item.source_id not in seen for item in pending)
     idle_threshold_s = (
         _SUBAGENT_MID_TURN_IDLE_THRESHOLD_S if new_entry.mid_turn else _SUBAGENT_IDLE_THRESHOLD_S
     )
@@ -6216,11 +6212,22 @@ async def _forward_available_items(
                 session_id=session_id,
                 item=item,
                 input_boundaries=dedupe.input_boundaries,
+                leave_images_out=item.source_id in dedupe.images_left_out,
             )
         except httpx.HTTPError as exc:
             decision = retry_tracker.record_failure(retry_key, exc, session_id=session_id)
             retry_tracker.draining = True
+            if (
+                decision.exhausted
+                and _inline_image_count(item)
+                and item.source_id not in dedupe.images_left_out
+            ):
+                # Its text retries with a new budget, posted as with the flag off.
+                dedupe.images_left_out.add(item.source_id)
+                _log_images_left_out(session_id, item, exc)
+                return updated
             if decision.exhausted:
+                dedupe.images_left_out.discard(item.source_id)
                 _logger.error(
                     "Dropping Claude transcript item after %s; "
                     "session=%s source_id=%s item_type=%s "
@@ -6311,6 +6318,7 @@ async def _forward_available_items(
             )
             return updated
         retry_tracker.clear(retry_key)
+        dedupe.images_left_out.discard(item.source_id)
         posted_this_pass += 1
         await _maybe_sync_effort_from_slash_command(client, session_id=session_id, item=item)
         seen.add(item.source_id)
@@ -6779,14 +6787,38 @@ async def _server_attaches_claude_images(client: httpx.AsyncClient) -> bool:
     return enabled
 
 
+def _image_labels(count: int) -> str:
+    """Claude Code's composer labels for *count* images, e.g. ``[Image #1] [Image #2]``."""
+    return " ".join(f"{IMAGE_LABEL_PREFIX}{number}]" for number in range(1, count + 1))
+
+
+def _log_images_left_out(
+    session_id: str, item: ClaudeTranscriptItem, exc: httpx.HTTPError
+) -> None:
+    """Log a user message that is mirrored without its images once their requests gave up."""
+    _logger.warning(
+        "Mirroring a user message without its images after their requests kept failing: "
+        "session=%s source_id=%s status=%s",
+        session_id,
+        item.source_id,
+        _http_status_for_log(exc),
+        extra={"session_id": session_id},
+    )
+
+
 async def _reference_user_images(
-    client: httpx.AsyncClient, *, session_id: str, item: ClaudeTranscriptItem
+    client: httpx.AsyncClient,
+    *,
+    session_id: str,
+    item: ClaudeTranscriptItem,
+    leave_images_out: bool = False,
 ) -> ClaudeTranscriptItem:
     """
     Mirror a user message's images as session files while the server's flag is on.
 
     Off, the images are dropped and their labels stay in the text, as hosts without
-    this mirroring sent them.
+    this mirroring sent them. *leave_images_out* does the same for a message whose
+    image requests exhausted their retries.
     """
     content = item.data.get("content")
     if (
@@ -6796,15 +6828,26 @@ async def _reference_user_images(
         or not any(_is_inline_image(block) for block in content)
     ):
         return item
-    if await _server_attaches_claude_images(client):
-        content = await reference_inline_images(
+    # Labels stand in for left-out images; Claude Code records images pasted alone without them.
+    labelled = [block for block in content if not _is_inline_image(block)] or [
+        {"type": "input_text", "text": _image_labels(_inline_image_count(item))}
+    ]
+    if leave_images_out or not await _server_attaches_claude_images(client):
+        mirrored = labelled
+    else:
+        referenced = await reference_inline_images(
             client,
             session_id=session_id,
             content=strip_image_labels(content, _inline_image_count(item)),
         )
-    else:
-        content = [block for block in content if not _is_inline_image(block)]
-    return replace(item, data={**item.data, "content": content})
+        # With every image refused, its labels are all that is left of them.
+        stored = any(
+            isinstance(block, dict) and block.get("type") == "input_image" for block in referenced
+        )
+        mirrored = referenced if stored else labelled
+    return replace(
+        item, data={**item.data, "content": mirrored}, native_image_count=_inline_image_count(item)
+    )
 
 
 async def _post_external_conversation_item(
@@ -6813,6 +6856,7 @@ async def _post_external_conversation_item(
     session_id: str,
     item: ClaudeTranscriptItem,
     input_boundaries: ClaudeInputBoundaries | None = None,
+    leave_images_out: bool = False,
 ) -> None:
     """
     Post one mirrored transcript item to the Sessions API.
@@ -6820,17 +6864,16 @@ async def _post_external_conversation_item(
     :param client: Omnigent HTTP client.
     :param session_id: Omnigent session/conversation id.
     :param item: Transcript-derived conversation item.
+    :param leave_images_out: Post a user message without its images, as with the flag off.
     :returns: None.
     :raises httpx.HTTPError: If the Omnigent request fails or is rejected.
     """
     from omnigent.runtime import telemetry
 
     _log_transcript_failure(session_id, item)
-    native_images = _inline_image_count(item)
-    item = await _reference_user_images(client, session_id=session_id, item=item)
-    if item.item_type == "message" and item.data.get("content") == []:
-        # It held only images the server refused or the chat leaves out.
-        return
+    item = await _reference_user_images(
+        client, session_id=session_id, item=item, leave_images_out=leave_images_out
+    )
     item_data = item.data
     receipt = None
     if (
@@ -6866,27 +6909,7 @@ async def _post_external_conversation_item(
     ):
         resp = await client.post(
             f"/v1/sessions/{session_id}/events",
-            json={
-                "type": "external_conversation_item",
-                "data": {
-                    "item_type": item.item_type,
-                    "item_data": item_data,
-                    "response_id": item.response_id,
-                    # Server-side idempotency key: the forwarder retries a
-                    # timed-out POST it cannot know the disposition of, so
-                    # the server derives the item's id from this and treats
-                    # a re-post as a no-op instead of a duplicate.
-                    "source_id": item.source_id,
-                    **(
-                        {"subagent_return_id": item.subagent_return_id}
-                        if item.subagent_return_id is not None
-                        else {}
-                    ),
-                    **({"agent_message_candidate": True} if item.agent_message_candidate else {}),
-                    # Counted before the mirror leaves any image out.
-                    **({"native_image_count": native_images} if native_images else {}),
-                },
-            },
+            json=_external_conversation_item_event(replace(item, data=item_data)),
         )
         resp.raise_for_status()
 

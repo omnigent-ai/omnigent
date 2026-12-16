@@ -81,11 +81,11 @@ from omnigent.harnesses.claude_native.bridge import (
     record_hook_event,
     start_tool_relay,
     stop_hook_seen_since,
-    strip_image_labels,
     write_tmux_target,
 )
 from omnigent.inner.native_attachments import materialize_attachment
 from omnigent.native import native_cost_popup, policy_allow_cache
+from omnigent.native.image_content import strip_image_labels
 from omnigent.runtime.tool_call_deadline import cover_tool_call_deadline
 from omnigent.util.reasoning_effort import CLAUDE_EFFORTS
 from tests._helpers.live_server import terminate_process
@@ -1737,6 +1737,45 @@ def _read_native_user(
     return read_transcript_items_since(
         transcript, 0, agent_name="Claude", current_response_id="active"
     )
+
+
+# Claude Code queues a prompt with pasted images as a list of text and image blocks.
+@pytest.mark.parametrize("typed", ["[Image #1] look", ""])
+def test_a_queued_prompt_keeps_its_pasted_images(tmp_path: Path, typed: str) -> None:
+    image = {
+        "type": "image",
+        "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"},
+    }
+    blocks = [{"type": "text", "text": typed}, image] if typed else [image]
+
+    _, current_response_id, items = _read_native_user(tmp_path, blocks, queued="prompt")
+
+    text = [{"type": "input_text", "text": typed}] if typed else []
+    assert [item.data for item in items] == [
+        {
+            "role": "user",
+            "content": [*text, {"type": "input_image", "image_url": "data:image/png;base64,AAAA"}],
+        }
+    ]
+    assert current_response_id is None
+
+
+def test_a_tool_rejections_pasted_images_start_no_prompt(tmp_path: Path) -> None:
+    image = {
+        "type": "image",
+        "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"},
+    }
+    rejection = {
+        "type": "tool_result",
+        "tool_use_id": "toolu_1",
+        "is_error": True,
+        "content": "rejected",
+    }
+
+    _, current_response_id, items = _read_native_user(tmp_path, [rejection, image])
+
+    assert [item.item_type for item in items] == ["function_call_output"]
+    assert current_response_id == "active"
 
 
 @pytest.mark.parametrize("as_blocks", [False, True])

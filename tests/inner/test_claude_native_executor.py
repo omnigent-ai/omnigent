@@ -1174,7 +1174,10 @@ async def test_enqueue_session_message_materializes_image(
     Steering messages with multimodal content blocks also materialize
     attachments (same path as ``run_turn``).
     """
-    from omnigent.harnesses.claude_native.bridge import CLAUDE_FRAMEWORK_CONTEXT_FILE
+    from omnigent.harnesses.claude_native.bridge import (
+        CLAUDE_FRAMEWORK_CONTEXT_FILE,
+        CLAUDE_FRAMEWORK_CONTEXT_IMAGES_FILE,
+    )
     from omnigent.inner.native_attachments import framework_notice_block, resize_notice
 
     dimensions = {"width": 6000, "height": 4000}
@@ -1207,11 +1210,13 @@ async def test_enqueue_session_message_materializes_image(
     assert len(injected.image_paths) == 1
     assert Path(injected.image_paths[0]).name == "image.png"
     assert (tmp_path / CLAUDE_FRAMEWORK_CONTEXT_FILE).read_text() == resize_notice(dimensions)
+    assert (tmp_path / CLAUDE_FRAMEWORK_CONTEXT_IMAGES_FILE).read_text() == "1"
     written = list(Path(injected.image_paths[0]).parent.iterdir())
     assert len(written) == 1
     assert written[0].read_bytes() == _TINY_PNG_BYTES
     assert await executor.enqueue_session_message("session-key", "follow-up")
     assert not (tmp_path / CLAUDE_FRAMEWORK_CONTEXT_FILE).exists()
+    assert not (tmp_path / CLAUDE_FRAMEWORK_CONTEXT_IMAGES_FILE).exists()
 
 
 @pytest.mark.asyncio

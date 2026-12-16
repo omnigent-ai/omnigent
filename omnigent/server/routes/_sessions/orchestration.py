@@ -99,6 +99,7 @@ from omnigent.native.failure_telemetry import (
     normalize_failure_context,
     provider_error_context_from_text,
 )
+from omnigent.native.image_content import strip_image_labels
 from omnigent.native.input_diagnostics import (
     input_attributes,
     log_input_event,
@@ -3986,8 +3987,6 @@ async def _persist_external_conversation_item_unlocked(
         echo = pending_inputs.InputEcho(text)
         unlabelled_content: list[dict[str, Any]] | None = None
         if is_claude:
-            from omnigent.harnesses.claude_native.bridge import strip_image_labels
-
             attached = sum(
                 block.get("type") == "input_image"
                 for block in item.data.content

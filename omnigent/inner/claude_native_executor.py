@@ -16,6 +16,7 @@ from pathlib import Path
 from omnigent.harnesses.claude_native.bridge import (
     BRIDGE_DIR_ENV_VAR,
     CLAUDE_FRAMEWORK_CONTEXT_FILE,
+    CLAUDE_FRAMEWORK_CONTEXT_IMAGES_FILE,
     CLAUDE_FRAMEWORK_CONTEXT_PROMPT_FILE,
     MANAGED_SANDBOX_SIGN_IN_REMEDY,
     REQUEST_SESSION_ID_ENV_VAR,
@@ -360,11 +361,15 @@ class ClaudeNativeExecutor(Executor):
         self._require_active_session()
         context_path = self._bridge_dir / CLAUDE_FRAMEWORK_CONTEXT_FILE
         prompt_path = self._bridge_dir / CLAUDE_FRAMEWORK_CONTEXT_PROMPT_FILE
+        images_path = self._bridge_dir / CLAUDE_FRAMEWORK_CONTEXT_IMAGES_FILE
         context_path.unlink(missing_ok=True)
         prompt_path.unlink(missing_ok=True)
+        images_path.unlink(missing_ok=True)
         if notices:
             # Written first: the hook only starts once the context file exists.
             prompt_path.write_text(prompt.text, encoding="utf-8")
+            if prompt.image_paths:
+                images_path.write_text(str(len(prompt.image_paths)), encoding="utf-8")
             context_path.write_text("\n\n".join(notices), encoding="utf-8")
         # Text-only prompts keep the bridge's original string input.
         content = prompt if prompt.image_paths else prompt.text
@@ -373,6 +378,7 @@ class ClaudeNativeExecutor(Executor):
         except BaseException:
             context_path.unlink(missing_ok=True)
             prompt_path.unlink(missing_ok=True)
+            images_path.unlink(missing_ok=True)
             raise
 
     def _require_active_session(self) -> None:

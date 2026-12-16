@@ -497,14 +497,32 @@ async def test_undelivered_claude_native_message_stores_the_typed_text(
 
 # Claude Code may queue a prompt and run its hook after a later message rewrote the
 # context file; that prompt must get no context rather than another person's sender.
+@pytest.mark.parametrize(
+    ("typed", "image_count", "earlier", "own"),
+    [
+        ("from bob", 0, "from alice", "  from   bob "),
+        ("[Image #1] from bob", 0, "from bob", "[Image #1] from bob"),
+        ("from bob", 1, "from bob", "[Image #2] from bob"),
+    ],
+    ids=["other-text", "typed-label", "same-text-without-the-image"],
+)
 def test_queued_prompt_never_takes_another_prompts_context(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    typed: str,
+    image_count: int,
+    earlier: str,
+    own: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     from omnigent.harnesses.claude_native import hook
 
-    (tmp_path / "pending_framework_context.prompt").write_text("from bob", encoding="utf-8")
+    (tmp_path / "pending_framework_context.prompt").write_text(typed, encoding="utf-8")
+    if image_count:
+        images = tmp_path / "pending_framework_context.images"
+        images.write_text(str(image_count), encoding="utf-8")
     (tmp_path / "pending_framework_context.txt").write_text(sender_notice(BOB), encoding="utf-8")
-    for prompt, expected in [("from alice", None), ("  from   bob ", sender_notice(BOB))]:
+    for prompt, expected in [(earlier, None), (own, sender_notice(BOB))]:
         monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"prompt": prompt})))
         assert hook.main(["framework-context", "--bridge-dir", str(tmp_path)]) == 0
         out = capsys.readouterr().out
@@ -513,14 +531,21 @@ def test_queued_prompt_never_takes_another_prompts_context(
         ) == expected
     assert not (tmp_path / "pending_framework_context.txt").exists()
     assert not (tmp_path / "pending_framework_context.prompt").exists()
+    assert not (tmp_path / "pending_framework_context.images").exists()
 
 
 # Images pasted into Claude Code put their labels before the typed text.
 @pytest.mark.parametrize(
-    ("typed", "submitted"), [("from bob", "[Image #3] [Image #4] from bob"), ("", "[Image #1]")]
+    ("typed", "image_count", "submitted"),
+    [
+        ("from bob", 2, "[Image #3] [Image #4] from bob"),
+        ("", 1, "[Image #1]"),
+        ("[Image #9] from bob", 1, "[Image #1] [Image #9] from bob"),
+    ],
 )
 def test_a_prompt_with_pasted_images_takes_its_context(
     typed: str,
+    image_count: int,
     submitted: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -529,6 +554,8 @@ def test_a_prompt_with_pasted_images_takes_its_context(
     from omnigent.harnesses.claude_native import hook
 
     (tmp_path / "pending_framework_context.prompt").write_text(typed, encoding="utf-8")
+    images = tmp_path / "pending_framework_context.images"
+    images.write_text(str(image_count), encoding="utf-8")
     (tmp_path / "pending_framework_context.txt").write_text(sender_notice(BOB), encoding="utf-8")
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"prompt": submitted})))
     assert hook.main(["framework-context", "--bridge-dir", str(tmp_path)]) == 0
