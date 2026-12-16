@@ -771,6 +771,38 @@ async def test_listings_carry_working_metadata_that_changes_with_each_edit(tmp_p
     assert _file(before, "link").working == _file(after, "link").working
 
 
+@pytest.mark.parametrize("repetitions", [0, 1, 2_000])
+async def test_object_sizes_reads_each_distinct_object_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, repetitions: int
+) -> None:
+    root = _repository(tmp_path / "repo")
+    _write(root / "empty.txt", "")
+    populated = _git(root, "hash-object", "-w", "a.txt").strip()
+    empty = _git(root, "hash-object", "-w", "empty.txt").strip()
+    missing = "f" * len(populated)
+    repository = await runner.GitRepository.discover(root, runner.Deadline(20))
+    assert repository is not None
+    batches: list[bytes | None] = []
+    real_run = runner.GitRepository.run_unchecked
+
+    async def recorded(
+        self: runner.GitRepository, arguments: Sequence[str], **options: Any
+    ) -> runner.GitOutput:
+        if list(arguments[:2]) == ["cat-file", "--batch-check"]:
+            batches.append(options.get("stdin"))
+        return await real_run(self, arguments, **options)
+
+    monkeypatch.setattr(runner.GitRepository, "run_unchecked", recorded)
+    objects = [populated, empty, missing, populated, missing] * repetitions
+    sizes = await working_copy.object_sizes(repository, objects, runner.Deadline(20))
+
+    assert sizes == ({populated: 2, empty: 0, missing: None} if objects else {})
+    assert [len(batch.splitlines()) if batch else 0 for batch in batches] == (
+        [3] if objects else []
+    )
+    assert batches == ([f"{populated}\n{empty}\n{missing}\n".encode()] if objects else [])
+
+
 async def test_a_partial_clone_reports_missing_objects_instead_of_fetching(tmp_path: Path) -> None:
     origin = _repository(tmp_path / "origin")
     _git(origin, "config", "uploadpack.allowFilter", "true")

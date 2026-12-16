@@ -649,10 +649,11 @@ async def object_sizes(
     """Each object's size, or None where this clone lacks it."""
     if not objects:
         return {}
+    # Many changed paths can share a blob; Git only needs to size it once.
     output = await repository.run(
         ["cat-file", "--batch-check"],
         deadline=deadline,
-        stdin="".join(f"{name}\n" for name in objects).encode(),
+        stdin="".join(f"{name}\n" for name in dict.fromkeys(objects)).encode(),
         stdout_bytes=LISTING_OUTPUT_BYTES,
     )
     sizes: dict[str, int | None] = {}
