@@ -265,18 +265,21 @@ async def handle_ticket_writes(
     """Push *changes* and, without a ticket listener, record their triggers.
 
     With *background*, both run after the response, in that request's background tasks;
-    without it they run now, bounded, for a caller whose request is still open.
+    without it they run now, bounded, for a caller whose request is still open. A
+    push-only change is pushed and records no trigger.
     """
     if not changes:
         return
+    recordable = [change for change in changes if not change.push_only]
+    record = bool(recordable) and session_triggers.records_ticket_writes()
     if background is None:
-        if session_triggers.records_ticket_writes():
-            await _record_triggers(list(changes))
+        if record:
+            await _record_triggers(recordable)
         if push is not None:
             await push.after_write(list(changes))
         return
-    if session_triggers.records_ticket_writes():
-        background.add_task(_record_triggers, list(changes))
+    if record:
+        background.add_task(_record_triggers, recordable)
     if push is not None:
         background.add_task(push.after_write, list(changes))
 

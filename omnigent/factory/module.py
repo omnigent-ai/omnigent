@@ -324,6 +324,8 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
         """
         # Run the edit as a ticket write, so the moved tickets' ``updated`` events are
         # pushed after the response like any other ticket write's, not left for the outbox.
+        # They are push-only: an edit can move hundreds of tickets, and before this a stage
+        # move never reached ticket listeners or automation matching, so it still doesn't.
         # Imported here: ticket_routes imports this module's gate.
         from omnigent.factory.ticket_routes import run_write
 
@@ -341,7 +343,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
                 recorded=recorded,
             )
             for event in recorded:
-                factory.ticket_events_written(event, (event,))
+                factory.ticket_events_pushed(event, (event,))
             return stages
 
         stages = await run_write(background, request, caller, edit)
