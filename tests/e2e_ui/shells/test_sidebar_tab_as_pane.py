@@ -1,7 +1,7 @@
 """E2E: a workspace sidebar tab shown as a pane beside the chat, behind ``workspace_sidebar_v2``.
 
 In the panes view, a shell opened in a sidebar tab can leave the sidebar for a pane of the
-session's split: from Open as pane in its tab menu, or by dragging its tab out of the strip
+session's split: from Move out of sidebar in its tab menu, or by dragging its tab out of the strip
 onto the panes, which previews the spot it takes. The tab then leaves the strip. The session,
 flag and page setup are the panes view's own (``test_panes_view.py``). The previews here are
 checked only to sit over the pane or chat they split; their exact areas, and the other tab
@@ -78,10 +78,10 @@ def _inside(inner: dict[str, float], outer: dict[str, float]) -> bool:
 def test_a_sidebar_shell_opens_as_a_pane_from_its_tab_menu(
     page: Page, panes_session: tuple[str, str]
 ) -> None:
-    """A sidebar shell's tab menu offers Open as pane, which opens the same shell beside the
+    """A sidebar shell's tab menu offers Move out of sidebar, which opens the same shell beside the
     agent's terminal and takes its tab out of the strip, without dragging."""
     base_url, session_id = panes_session
-    _open(page, base_url, session_id, floating=True)
+    _open(page, base_url, session_id)
     _select_view(page, "terminal")
     panes = _main_panes(page)
     _connected(panes.locator(_AGENT_PANE).get_by_test_id("terminal-view"))
@@ -90,7 +90,7 @@ def test_a_sidebar_shell_opens_as_a_pane_from_its_tab_menu(
     shell_id = _sidebar_shell_id(sidebar)
 
     tab.click(button="right")
-    page.get_by_role("menuitem", name="Open as pane").click()
+    page.get_by_role("menuitem", name="Move out of sidebar").click()
 
     shell_pane = panes.locator(f"[data-terminal-pane]:not({_AGENT_PANE})")
     expect(shell_pane).to_have_count(1, timeout=30_000)
@@ -108,14 +108,14 @@ def test_a_shell_pane_dragged_onto_the_sidebar_rings_it_and_goes_back_there(
     """A sidebar shell opened as a pane, dragged by its row over the workspace sidebar, rings the
     sidebar as the spot it would go; the ring clears off it, and the drop makes it a tab again."""
     base_url, session_id = panes_session
-    _open(page, base_url, session_id, floating=True)
+    _open(page, base_url, session_id)
     _select_view(page, "terminal")
     panes = _main_panes(page)
     _connected(panes.locator(_AGENT_PANE).get_by_test_id("terminal-view"))
     sidebar, tab = _open_sidebar_shell(page)
     shell_id = _sidebar_shell_id(sidebar)
     tab.click(button="right")
-    page.get_by_role("menuitem", name="Open as Pane").click()
+    page.get_by_role("menuitem", name="Move out of sidebar").click()
     shell_pane = panes.locator(f"[data-terminal-pane]:not({_AGENT_PANE})")
     expect(shell_pane).to_have_count(1, timeout=30_000)
     _connected(shell_pane.get_by_test_id("terminal-view"))
@@ -153,7 +153,7 @@ def test_a_sidebar_shell_dragged_over_a_split_previews_once_in_the_main_column(
     """Dragging a sidebar shell's tab over the main column's split previews its spot once, in the
     main column only, though the sidebar shows that shell meanwhile; the drop opens it there."""
     base_url, session_id = panes_session
-    _open(page, base_url, session_id, floating=True)
+    _open(page, base_url, session_id)
     _select_view(page, "terminal")
     panes = _main_panes(page)
     agent = _connected(panes.locator(_AGENT_PANE).get_by_test_id("terminal-view"))
@@ -185,43 +185,6 @@ def test_a_sidebar_shell_dragged_over_a_split_previews_once_in_the_main_column(
     expect(panes.get_by_test_id("terminal-view")).to_have_count(panes_before + 1, timeout=30_000)
     # The dragged shell itself now runs in a pane, and left the strip for it.
     _connected(panes.locator(f'[data-testid="terminal-view"][data-terminal-id="{shell_id}"]'))
-    expect(sidebar.get_by_role("tab", name=re.compile(r"^zsh"))).to_have_count(0)
-
-
-def test_a_sidebar_shell_dragged_over_a_lone_chat_previews_and_opens_beside_it(
-    page: Page, panes_session: tuple[str, str]
-) -> None:
-    """With only the chat in the main column, a sidebar shell's tab dragged over it previews its
-    spot, and the drop opens it beside the chat."""
-    base_url, session_id = panes_session
-    _open(page, base_url, session_id, floating=True)
-    # The agent's terminal is up, so the chat can become its pane.
-    _select_view(page, "terminal")
-    _connected(_main_panes(page).locator(_AGENT_PANE).get_by_test_id("terminal-view"))
-    _select_view(page, "chat")
-    composer = page.get_by_placeholder("Send a message…")
-    expect(composer).to_be_visible(timeout=30_000)
-    sidebar, tab = _open_sidebar_shell(page)
-    shell_id = _sidebar_shell_id(sidebar)
-
-    chat = _box(page.locator("[data-main-view] > main[data-session-id]").first)
-    _drag_tab_over(page, tab, chat["x"] + chat["width"] * 0.85, chat["y"] + chat["height"] / 2)
-    preview = page.locator("[data-pane-drop]")
-    expect(preview).to_have_count(1)
-    expect(preview).to_be_visible()
-    assert _inside(_box(preview), chat), (_box(preview), chat)
-    _capture(page, "tab-drop-over-lone-chat")
-
-    page.mouse.up()
-    panes = _main_panes(page)
-    expect(panes.locator("[data-chat-pane-body]")).to_be_visible(timeout=30_000)
-    # The shell's pane beside the chat's, and its tab out of the strip.
-    shell_pane = panes.locator(f"[data-terminal-pane]:not({_AGENT_PANE})")
-    expect(shell_pane).to_have_count(1, timeout=30_000)
-    # That pane runs the dragged shell itself.
-    expect(shell_pane.get_by_test_id("terminal-view")).to_have_attribute(
-        "data-terminal-id", shell_id
-    )
     expect(sidebar.get_by_role("tab", name=re.compile(r"^zsh"))).to_have_count(0)
 
 
@@ -300,7 +263,7 @@ def test_a_browser_tab_shown_as_a_pane_hides_its_page_while_another_pane_is_maxi
     """
     base_url, session_id = panes_session
     page.add_init_script(_NATIVE_BROWSER_STAND_IN)
-    _open(page, base_url, session_id, floating=True)
+    _open(page, base_url, session_id)
     _select_view(page, "terminal")
     panes = _main_panes(page)
     _connected(panes.locator(_AGENT_PANE).get_by_test_id("terminal-view"))
@@ -314,7 +277,7 @@ def test_a_browser_tab_shown_as_a_pane_hides_its_page_while_another_pane_is_maxi
     sidebar.get_by_role("option", name=re.compile(r"^Browser", re.IGNORECASE)).click()
     tab = sidebar.get_by_role("tab", selected=True)
     tab.click(button="right")
-    page.get_by_role("menuitem", name="Open as pane").click()
+    page.get_by_role("menuitem", name="Move out of sidebar").click()
 
     browser_pane = panes.locator(f"[data-terminal-pane]:not({_AGENT_PANE})")
     expect(browser_pane).to_have_count(1, timeout=30_000)

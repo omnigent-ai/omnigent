@@ -42,7 +42,10 @@ from omnigent.api.workspace.v1alpha1.workspace_pb2 import (
     CHANGE_STATUS_MODIFIED,
     CONTENT_ENCODING_UTF8,
     ENTRY_TYPE_DIRECTORY,
+    ENTRY_TYPE_FILE,
     FILE_SEARCH_MODE_SUBSTRING,
+    FILE_SEARCH_SOURCE_GIT_INDEX,
+    FILE_SEARCH_SOURCE_WORKING_TREE,
     GetCapabilitiesRequest,
     ListBranchCommitsRequest,
     ListDirectoryRequest,
@@ -65,6 +68,7 @@ from omnigent.host.frames import (
     decode_host_frame,
     encode_host_frame,
 )
+from omnigent.host.workspace_binding import bind_workspace_socket
 from omnigent.host.workspace_git.ignored import DirectoryIgnores
 from omnigent.host.workspace_git.runner import Deadline, GitError, GitProblem, GitRepository
 from omnigent.host.workspace_methods import WORKSPACE_METHODS
@@ -803,7 +807,11 @@ async def test_search_files_matches_the_rest_file_search(
 
     response = await client.search_files(
         SearchFilesRequest(
-            query=query, mode=FILE_SEARCH_MODE_SUBSTRING, include_git_ignored=True, **fields
+            query=query,
+            mode=FILE_SEARCH_MODE_SUBSTRING,
+            source=FILE_SEARCH_SOURCE_WORKING_TREE,
+            include_git_ignored=True,
+            **fields,
         )
     )
 
@@ -821,6 +829,46 @@ async def test_search_files_matches_the_rest_file_search(
         for r in response.results
     ] == [(e["path"], e["type"], e["bytes"]) for e in cast("list[dict[str, Any]]", rest["data"])]
     assert response.truncated is bool(rest["has_more"])
+
+
+@pytest.mark.parametrize("include_git_ignored", [False, True])
+async def test_only_a_working_tree_search_finds_untracked_and_ignored_files(
+    tmp_path: Path, client_for: ClientFor, include_git_ignored: bool
+) -> None:
+    """A request that names no source searches Git's index alone, as one asking for it does."""
+    root = _workspace(tmp_path)
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    subprocess.run(["git", "-C", str(root), "add", "notes.md", "src"], check=True)
+    (root / ".gitignore").write_text("build.log\n")
+    (root / "build.log").write_text("x")
+    (root / "notes_draft.md").write_text("x")
+    client = client_for(root)
+
+    def search(**fields: Any) -> Any:
+        request = SearchFilesRequest(
+            query="o",
+            mode=FILE_SEARCH_MODE_SUBSTRING,
+            include_git_ignored=include_git_ignored,
+            **fields,
+        )
+        return client.search_files(request)
+
+    working_tree = await search(source=FILE_SEARCH_SOURCE_WORKING_TREE)
+    unnamed = await search()
+    indexed = await search(source=FILE_SEARCH_SOURCE_GIT_INDEX)
+
+    def paths(response: Any) -> set[str]:
+        return {r.entry.path for r in response.results if r.entry.type == ENTRY_TYPE_FILE}
+
+    assert {"notes.md", "notes_draft.md"} <= paths(working_tree)
+    assert ("build.log" in paths(working_tree)) is include_git_ignored
+    assert not working_tree.untracked_unavailable
+    assert working_tree.source == FILE_SEARCH_SOURCE_WORKING_TREE
+    for index_only in (unnamed, indexed):
+        assert "notes.md" in paths(index_only)
+        assert not paths(index_only) & {"notes_draft.md", "build.log", ".gitignore"}
+        assert index_only.untracked_unavailable
+        assert index_only.source == FILE_SEARCH_SOURCE_GIT_INDEX
 
 
 @pytest.mark.skipif(shutil.which("rg") is None, reason="needs ripgrep")
@@ -1018,6 +1066,8 @@ async def test_capabilities_list_the_served_methods(tmp_path: Path, client_for: 
         "ReadLinkText",
         "SearchFiles",
         "search_files.substring",
+        "search_files.git_index",
+        "search_files.working_tree",
         "search_files.fuzzy",
         "search_files.browse",
         "SearchText",
@@ -1027,6 +1077,7 @@ async def test_capabilities_list_the_served_methods(tmp_path: Path, client_for: 
         "comparison.repository",
         "ListWorkingCopyChanges",
         "ReadBaseFile",
+        "ReadComparisonPatch",
         "ListRepositoryRefs",
         "ListBranchCommits",
         "branch_commits",
@@ -1270,6 +1321,85 @@ async def test_socket_that_cannot_be_prepared_leaves_the_host_running(
     def no_space(*_args: object, **_kwargs: object) -> str:
         raise OSError(28, "No space left on device")
 
-    monkeypatch.setattr("omnigent.host.workspace_service.tempfile.mkdtemp", no_space)
+    monkeypatch.setattr("omnigent.host.workspace_binding.tempfile.mkdtemp", no_space)
 
     assert await start_workspace_socket(lambda ws: WorkspaceReader(Path(ws)), host_id="h") is None
+
+
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="needs Unix sockets")
+async def test_socket_bound_before_the_service_loads_answers_a_waiting_caller(
+    tmp_path: Path,
+) -> None:
+    """A call made before the service starts is answered once it does, on the announced socket."""
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    _workspace(workspace)
+    binding = bind_workspace_socket()
+    assert binding is not None
+    token, _ = mint_token(
+        binding.token_key, host_id="host_a", session_id="s1", workspace=str(workspace)
+    )
+
+    # Connect and send before anything serves the socket: the request waits in the backlog.
+    reader, writer = await asyncio.open_unix_connection(str(binding.path))
+    writer.write(
+        b"POST /omnigent.api.workspace.v1alpha1.WorkspaceService/ListDirectory HTTP/1.1\r\n"
+        b"Host: workspace\r\nContent-Type: application/json\r\nContent-Length: 2\r\n"
+        b"Connection: close\r\nAuthorization: Bearer " + token.encode() + b"\r\n\r\n{}"
+    )
+    await writer.drain()
+
+    listener = await start_workspace_socket(
+        lambda ws: WorkspaceReader(Path(ws)), host_id="host_a", binding=binding
+    )
+    assert listener is not None
+    try:
+        assert listener.path == binding.path
+        response = await asyncio.wait_for(reader.read(), timeout=5.0)
+        assert response.startswith(b"HTTP/1.1 200"), response[:200]
+        assert b"notes.md" in response
+    finally:
+        writer.close()
+        await listener.stop()
+
+    assert not binding.path.parent.exists()
+
+
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="needs Unix sockets")
+async def test_cancelling_socket_startup_stops_the_server_task(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A start cancelled before the server is up does not leave its serve task running."""
+    serving = asyncio.Event()
+    serve_cancelled = asyncio.Event()
+
+    class _NeverStartedServer:
+        started = False
+
+        def __init__(self, config: object) -> None:
+            self.config = config
+
+        async def serve(self, sockets: list[socket.socket]) -> None:
+            serving.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                serve_cancelled.set()
+                raise
+
+    monkeypatch.setattr("omnigent.host.workspace_service.NoSignalServer", _NeverStartedServer)
+    binding = bind_workspace_socket()
+    assert binding is not None
+    try:
+        start = asyncio.create_task(
+            start_workspace_socket(
+                lambda ws: WorkspaceReader(Path(ws)), host_id="host_a", binding=binding
+            )
+        )
+        await asyncio.wait_for(serving.wait(), timeout=5.0)
+        start.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await start
+        await asyncio.wait_for(serve_cancelled.wait(), timeout=5.0)
+    finally:
+        binding.discard()

@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import functools
 import hashlib
 import logging
 import math
 import os
 import secrets
+import ssl
 import time
 from builtins import ExceptionGroup
 from pathlib import Path
@@ -28,6 +30,19 @@ from omnigent.stores.credential_store.secret_cipher import SecretTooLargeError, 
 from omnigent.stores.credential_store.sqlalchemy_store import CredentialStore
 
 _logger = logging.getLogger(__name__)
+
+
+@functools.cache
+def _bundled_tls_context() -> ssl.SSLContext:
+    """The bundled CA store changes only with the package, so one context serves every client."""
+    return httpx.create_ssl_context()
+
+
+async def _tls_context() -> ssl.SSLContext:
+    """A verifying context; an operator CA override is reread per client, off the event loop."""
+    if os.environ.get("SSL_CERT_FILE") or os.environ.get("SSL_CERT_DIR"):
+        return await asyncio.to_thread(httpx.create_ssl_context)
+    return _bundled_tls_context()
 
 
 class McpUpstreamError(ConnectionError):
@@ -125,6 +140,13 @@ class McpService(BaseModel):
 
     def permits(self, user_id: str) -> bool:
         return self.allowed_users is None or user_id in self.allowed_users
+
+    def allowed_tool_names(self, selected: list[str] | None = None) -> set[str]:
+        """Index the current allowlist, optionally narrowed by the session's selection."""
+        allowed = set(self.tools)
+        if selected is not None:
+            allowed.intersection_update(selected)
+        return allowed
 
 
 class McpRegistryConfig(BaseModel):
@@ -337,9 +359,13 @@ class McpRegistry:
         headers = {"Authorization": f"Bearer {token}"} if token else {}
         try:
             async with asyncio.timeout(service.timeout):
+                tls = await _tls_context()
                 async with (
                     httpx.AsyncClient(
-                        headers=headers, follow_redirects=False, timeout=service.timeout
+                        headers=headers,
+                        follow_redirects=False,
+                        timeout=service.timeout,
+                        verify=tls,
                     ) as client,
                     streamable_http_client(service.url, http_client=client) as (
                         read,
@@ -351,11 +377,12 @@ class McpRegistry:
                     await session.initialize()
                     if tool is not None:
                         return await session.call_tool(tool, arguments or {})
+                    allowed = service.allowed_tool_names()
                     tools = []
                     cursor = None
                     for _ in range(100):
                         result = await session.list_tools(cursor=cursor)
-                        tools.extend(t for t in result.tools if t.name in service.tools)
+                        tools.extend(t for t in result.tools if t.name in allowed)
                         cursor = result.nextCursor
                         if not cursor:
                             return tools

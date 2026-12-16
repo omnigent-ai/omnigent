@@ -221,6 +221,29 @@ describe("the opt-in filter commands", () => {
     expect(setShown).toHaveBeenCalledWith(false);
   });
 
+  it("offers Viewed files only where files can be marked, and hides or shows them", () => {
+    expect(diffReviewCommands(state()).map((command) => command.id)).not.toContain(
+      "toggle-viewed-files",
+    );
+    const setShown = vi.fn();
+    const shown = byId(
+      diffReviewCommands(state({ viewedFiles: { shown: true, count: 0, setShown } })),
+      "toggle-viewed-files",
+    );
+    // Offered before anything is marked, so files leave the list as they're marked.
+    expect(shown).toMatchObject({ label: "Hide viewed files", pressed: false });
+    expect(shown.unavailableReason).toBeUndefined();
+    shown.run();
+    expect(setShown).toHaveBeenLastCalledWith(false);
+    const hidden = byId(
+      diffReviewCommands(state({ viewedFiles: { shown: false, count: 2, setShown } })),
+      "toggle-viewed-files",
+    );
+    expect(hidden).toMatchObject({ label: "Show viewed files", pressed: true });
+    hidden.setting?.choose("shown");
+    expect(setShown).toHaveBeenLastCalledWith(true);
+  });
+
   it("offers Languages only with more than one, and shows one or all", () => {
     expect(
       diffReviewCommands(

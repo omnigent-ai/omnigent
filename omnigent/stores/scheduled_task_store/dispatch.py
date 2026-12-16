@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Protocol, runtime_checkable
 
 from omnigent.entities import ScheduledTask, ScheduledTaskRun
@@ -22,7 +22,10 @@ class ScheduledTaskDispatchStore(Protocol):
         """Select persisted cursor maintenance before serving requests."""
         ...
 
-    def configure_trigger_polling(self, seconds: int | None) -> None:
+    def configure_trigger_polling(
+        self,
+        seconds: int | Callable[[ScheduledTask], int] | None,
+    ) -> None:
         """Set how soon a saved trigger automation first polls; ``None`` keeps its schedule."""
         ...
 
@@ -49,7 +52,12 @@ class ScheduledTaskDispatchStore(Protocol):
         ...
 
     def pause_invalid_schedule(self, task: ScheduledTask) -> bool:
-        """Pause only if the active task still matches the rejected snapshot."""
+        """Pause only if the active task still matches the rejected snapshot.
+
+        Skips the task's waiting retry, queued occurrence and Run now requests, as
+        ``update`` does when it pauses a task, including its ``CONFLICT`` when more
+        Run now requests are waiting, or keep arriving, than one pause can cancel.
+        """
         ...
 
     def complete_schedule(self, task: ScheduledTask) -> bool:
@@ -202,6 +210,29 @@ class ScheduledTaskDispatchStore(Protocol):
         """
         ...
 
+    def claim_pending_event_runs(
+        self,
+        run: ScheduledTaskRun,
+        *,
+        now: int,
+        lease_seconds: int,
+        limit: int,
+    ) -> tuple[ScheduledTask, ScheduledTaskRun, list[ScheduledTaskRun]] | None:
+        """Claim the event run *run* as :meth:`claim_pending_run` does, with its task's
+        other pending events, so one prompt delivers them all.
+
+        Up to ``limit - 1`` more of the task's pending first tries of events recorded for
+        the same host join it, oldest first, under its lease: they are ``starting`` with
+        its ``lease_expires_at``. The caller passes their ids as ``followers`` to
+        :meth:`renew_starting_run` and :meth:`transition_starting_run`, which give them
+        the claimed run's lease and outcome. An event's first try stays pending, and this
+        returns None, while a retry of another of the task's events waits for that host:
+        the retry delivers it.
+
+        :returns: The task snapshot, the claimed run and the runs claimed with it.
+        """
+        ...
+
     def renew_starting_run(
         self,
         run_id: str,
@@ -209,6 +240,7 @@ class ScheduledTaskDispatchStore(Protocol):
         now: Callable[[], float],
         lease_seconds: int,
         dispatching: bool = False,
+        followers: Sequence[str] = (),
     ) -> ScheduledTaskRun | None:
         """Renew only an unexpired startup, reading now after locking.
 
@@ -218,7 +250,9 @@ class ScheduledTaskDispatchStore(Protocol):
         With *dispatching*, a renewed run's ``prompt_dispatch`` becomes ``"started"``:
         its prompt is about to leave the executor. Every claim records
         ``"not_started"``, which is the only proof recovery accepts that a run
-        without a session never sent its prompt.
+        without a session never sent its prompt. A renewal gives the same lease and
+        dispatch state to *followers*, the runs claimed with this one that still
+        share its lease.
         """
         ...
 
@@ -237,6 +271,7 @@ class ScheduledTaskDispatchStore(Protocol):
         error: str | None = None,
         error_code: str | None = None,
         retryable: bool = False,
+        followers: Sequence[str] = (),
     ) -> ScheduledTaskRun | None:
         """Finish startup conditionally on its lease still matching this snapshot.
 
@@ -253,6 +288,14 @@ class ScheduledTaskDispatchStore(Protocol):
 
         Deleting a task prevents future claims; it does not cancel an existing
         claim. Startup and recovery may still record progress for that run.
+
+        *followers*, the runs claimed with this one that still share its lease, get its
+        outcome in the same write when it finishes: its status, error and session, except
+        that a prompt that started a session leaves them ``succeeded``. While it stays
+        ``starting`` they get nothing, not even its session, so recovery takes each of them
+        as undelivered on any release. After a *retryable* failure, if a retry now waits,
+        they are pending again instead, for that retry to deliver; without one they fail
+        with it.
         """
         ...
 

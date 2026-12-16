@@ -109,6 +109,27 @@ describe("findMatches", () => {
     expect(editor.state.doc.textBetween(from, to)).toBe("Hello");
   });
 
+  it("keeps repeated matches in order at inline and paragraph boundaries", () => {
+    editor = makeEditor(makeStateRef(null), "red**red**red\n\nred");
+    expect(findMatches(editor.state.doc, "red")).toEqual([
+      { from: 1, to: 4 },
+      { from: 4, to: 7 },
+      { from: 7, to: 10 },
+      { from: 12, to: 15 },
+    ]);
+    expect(findMatches(editor.state.doc, "redred")).toEqual([{ from: 1, to: 7 }]);
+  });
+
+  it("skips block separators but still matches a later newline inside a code block", () => {
+    editor = makeEditor(makeStateRef(null), "a\n\nb\n\n```\na\nb\n```");
+    const matches = findMatches(editor.state.doc, "a\nb");
+    expect(matches).toHaveLength(1);
+    expect(editor.state.doc.textBetween(matches[0].from, matches[0].to)).toBe("a\nb");
+    expect(findMatches(editor.state.doc, "\n")).toEqual([
+      { from: matches[0].from + 1, to: matches[0].from + 2 },
+    ]);
+  });
+
   it("does not match across a block boundary", () => {
     const stateRef = makeStateRef(null);
     // "foobar" split across two paragraphs — a block separator sits between
@@ -203,5 +224,26 @@ describe("createSearchDecorationExtension decorations", () => {
     stateRef.current = { query: "", currentIndex: 0 };
     rebuild(editor);
     expect(editor.view.dom.querySelectorAll(".md-search-match")).toHaveLength(0);
+  });
+
+  it("recomputes exact decoration ranges when the document changes with a query active", () => {
+    const stateRef = makeStateRef({ query: "the", currentIndex: 0 });
+    editor = makeEditor(stateRef);
+    const originalDoc = editor.state.doc;
+    const originalMatches = findMatches(originalDoc, "the");
+    editor.commands.insertContentAt(1, "the ");
+
+    const matches = findMatches(editor.state.doc, "the");
+    expect(matches).toHaveLength(3);
+    expect(
+      searchDecorationKey
+        .getState(editor.state)!
+        .find()
+        .map(({ from, to }) => ({ from, to })),
+    ).toEqual(matches);
+    expect(findMatches(originalDoc, "the")).toEqual(originalMatches);
+
+    editor.commands.setContent("nothing matches");
+    expect(searchDecorationKey.getState(editor.state)!.find()).toEqual([]);
   });
 });

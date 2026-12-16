@@ -2,13 +2,13 @@
 
 ## Admission rule
 
-A test earns its place only if a careful AI reviewer would miss the bug it guards
-at least 10% of the time when reading the breaking diff. A test that repeats the
-implementation adds little to the review every change already receives.
+Every test, existing or new, must pass blind calibration or be obviously useful,
+with a one-line reason. A test passes calibration when a careful AI reviewer
+would miss the bug it guards at least 10% of the time when reading the breaking
+diff. Critical security, privacy, flag-off and data-safety checks follow the same rule.
 
-Keep critical security, privacy, flag-off and data-safety properties as grids,
-even when reviewers catch a sampled bug. Include allowed and refused cells so
-the grid guards the boundary rather than repeating a particular condition.
+These passes aim to remove most test code and replace it with higher-level smoke
+tests, component integration journeys, and grid or contract tests.
 
 ## What usually qualifies
 
@@ -42,8 +42,8 @@ Start with the nearest journey or grid and the shared primitives described in
 Extend a compatible scenario before creating another test or setup layer.
 
 Use a table, grid, property or real run. Begin each test with one docstring line
-saying what it guards and why review alone is insufficient. State explicitly when
-it is a critical security, privacy, flag-off or data-safety grid.
+saying what it guards. Record the calibration result or the one-line reason it is
+obviously useful when explaining why it stays.
 
 For races, force the relevant reads, writes and commits into the intended order
 with events or barriers. Sleeps and a simultaneous start alone do not prove the
@@ -61,7 +61,7 @@ PostgreSQL and MySQL when changing their database behavior.
    contains a planted bug.
 3. Let calibration decide unclear cases: if both find the bug, it needs no test.
    If either misses it, keep the property as a grid, journey or invariant where
-   possible. Critical security, privacy, flag-off and data-safety grids stay.
+   possible. The same calibration rule applies to critical properties.
 
 Calibrate unclear cases rather than every obvious decision. Isolated bug-only
 changes make review easier than realistic mixed changes; record that limitation.
@@ -69,7 +69,7 @@ changes make review easier than realistic mixed changes; record that limitation.
 For existing tests, list the properties, remove checks that clearly fail the
 rule, calibrate uncertainty, and report the retained behavior and line cost.
 
-Cutting a test because of its shape does not cut its property. Before deleting
-tests in an area, remove each security or flag-off condition in turn and confirm
-that some remaining test fails. Check the other tests in the repository before
-adding another grid cell.
+Before adding or retaining a check, inspect the other tests in the repository.
+Plant unclear security or flag-off bugs and calibrate any that remaining tests
+miss. A critical label does not exempt a check from calibration or the requirement
+to be obviously useful.

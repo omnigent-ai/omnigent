@@ -2,7 +2,7 @@
 // rows: their menus and ⌘K rows, from the same definitions, holds and capture the PR page uses.
 // Each runs at once, as the user asked for it, but Enable, which asks first in a dialog that reads
 // the PR's merge options; a toast says what it came to, with Undo once a draft change is made, Try
-// Again for a refusal and Check Again where GitHub may have made it.
+// Again for a refusal and Check again where GitHub may have made it.
 
 import { readOnlyHostWriteReason } from "@/lib/readOnlyCodeHosts";
 import { useQueryClient } from "@tanstack/react-query";
@@ -116,25 +116,25 @@ const ROW_COPY: Record<
 > = {
   ready_for_review: {
     label: "Ready for review",
-    paletteLabel: (name) => `Mark ${name} Ready for Review`,
+    paletteLabel: (name) => `Mark ${name} ready for review`,
     done: (name) => `Marked ${name} ready for review`,
     pending: (name) => `Marking ${name} ready…`,
   },
   convert_to_draft: {
     label: "Convert to draft",
-    paletteLabel: (name) => `Convert ${name} to Draft`,
+    paletteLabel: (name) => `Convert ${name} to draft`,
     done: (name) => `Converted ${name} to a draft`,
     pending: (name) => `Converting ${name} to a draft…`,
   },
   enable_auto_merge: {
     label: "Enable auto-merge…",
-    paletteLabel: (name) => `Enable Auto-merge for ${name}…`,
+    paletteLabel: (name) => `Enable auto-merge for ${name}…`,
     done: (name) => `Turned on auto-merge for ${name}`,
     pending: (name) => `Turning on auto-merge for ${name}…`,
   },
   disable_auto_merge: {
     label: "Disable auto-merge",
-    paletteLabel: (name) => `Disable Auto-merge for ${name}`,
+    paletteLabel: (name) => `Disable auto-merge for ${name}`,
     done: (name) => `Turned off auto-merge for ${name}`,
     pending: (name) => `Turning off auto-merge for ${name}…`,
   },
@@ -157,7 +157,7 @@ const settleHeld = (key: string) =>
 
 type LifecycleCapture = StateChangeCapture<LifecycleActionDefinition["operation"]>;
 
-/** What a toast's Undo and Try Again do through the list mounted now. */
+/** What a toast's Undo and Try again do through the list mounted now. */
 interface RowLifecycleRecovery {
   /** The list shows this PR now, so its recovery goes through this list. */
   lists: (url: string) => boolean;
@@ -195,7 +195,7 @@ function throughLiveList(
   else listClosed(toastKey, notMade);
 }
 
-/** What a refused Ready or Convert is tried again as, wherever its page offers Try Again. */
+/** What a refused Ready or Convert is tried again as, wherever its page offers Try again. */
 export interface LifecycleRefusal {
   url: string;
   number: number;
@@ -271,7 +271,7 @@ interface ReportContext {
   heldKey?: string;
 }
 
-/** What a Try Again finds when the PR no longer takes the change. */
+/** What a Try again finds when the PR no longer takes the change. */
 const NO_LONGER_APPLIES: Record<RowLifecycleActionId, string> = {
   ready_for_review: "it isn’t an open draft any more",
   convert_to_draft: "it isn’t open and ready for review any more",
@@ -500,13 +500,13 @@ export function useRowLifecycleActions(
     }
     const message = `${pullRequestToastName(target)}: ${lifecycleNoticeMessage(notice)}`;
     if (notice.outcome.kind === "refused") {
-      // It stays until Try Again succeeds or the user closes it, so a refusal can't go unseen.
+      // It stays until Try again succeeds or the user closes it, so a refusal can't go unseen.
       toast.error(message, {
         id: toastId,
         duration: Number.POSITIVE_INFINITY,
         closeButton: true,
         action: {
-          label: "Try Again",
+          label: "Try again",
           onClick: (event) => {
             holdToast(
               event,
@@ -529,7 +529,7 @@ export function useRowLifecycleActions(
         id: toastId,
         duration: Number.POSITIVE_INFINITY,
         action: {
-          label: "Check Again",
+          label: "Check again",
           onClick: (event) => {
             holdToast(event, toastIdOf(target.key), `Checking ${pullRequestToastName(target)}…`);
             latest.current.checkAgain(target);
@@ -717,7 +717,7 @@ export function useRowLifecycleActions(
       whyNot(target, "enable_auto_merge", evenUnlisted) ??
       (listedRow(target.prUrl)?.pr?.head_sha === headSha
         ? null
-        : "its branch moved since. Choose Enable Auto-merge again to turn it on at the new head.");
+        : "its branch moved since. Choose Enable auto-merge again to turn it on at the new head.");
     if (reason) {
       toast(`${pullRequestToastName(target)} wasn’t changed: ${reason}`, {
         id: toastIdOf(target.key),
@@ -759,13 +759,13 @@ export function useRowLifecycleActions(
             },
           );
         // Confirmed, nothing to check, or the account changed while it read (stale): the
-        // hold stays where it wasn't confirmed, and the row offers Check Again.
+        // hold stays where it wasn't confirmed, and the row offers Check again.
         else toast.dismiss(toastId);
       },
     );
   }
 
-  // Outcomes report, and Check Again reads, as this render offers them; whatever writes runs
+  // Outcomes report, and Check again reads, as this render offers them; whatever writes runs
   // through the list mounted now.
   const latest = useRef({ report, start, checkAgain });
   latest.current = { report, start, checkAgain };
@@ -837,8 +837,8 @@ export function useRowLifecycleActions(
         actions.push({
           id: "lifecycle:check-again",
           section: "lifecycle",
-          label: "Check Again",
-          paletteLabel: `Check ${row.paletteName} Again`,
+          label: "Check again",
+          paletteLabel: `Check ${row.paletteName} again`,
           icon: RefreshCwIcon,
           keywords: [...ROW_LIFECYCLE_KEYWORDS, "check", "unknown"],
           availability: lifecycleActionState(key).checking

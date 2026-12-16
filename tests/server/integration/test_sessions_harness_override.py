@@ -17,6 +17,9 @@ import pytest
 
 from omnigent.stores.conversation_store import SIDE_CHAT_LABEL_KEY
 from tests.server.helpers import create_test_agent
+from tests.server.routes.test_factory_identity_sessions import (
+    client_for as factory_client_for,  # noqa: F401
+)
 
 pytestmark = pytest.mark.asyncio
 
@@ -36,12 +39,7 @@ class _CaptureClient:
         self._captured["body"] = json
         self._captured.setdefault("posts", []).append((path, json))
 
-        class _Resp:
-            status_code = 202
-            headers: dict[str, str] = {}
-            text = ""
-
-        return _Resp()
+        return httpx.Response(202, json={}, request=httpx.Request("POST", f"http://runner{path}"))
 
     async def get(self, *_: Any, **__: Any) -> Any:
         raise NotImplementedError
@@ -326,9 +324,11 @@ async def test_runner_first_event_forwards_harness_override(
     )
 
 
-@pytest.mark.parametrize("override", ["pi", "acp:goose"])
+@pytest.mark.parametrize("override", ["pi", "acp:goose", "claude-native"])
 async def test_create_session_init_carries_harness_override(
     client: httpx.AsyncClient,
+    factory_client_for,  # noqa: F811
+    db_uri: str,
     override: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -338,9 +338,48 @@ async def test_create_session_init_carries_harness_override(
     notification lands. A notification that omits the session-init envelope
     leaves the runner resolving the harness from the spec, so init evicts the
     override harness the kickoff turn is already streaming through.
+    A native Factory kickoff must record its trusted creator before forwarding.
     """
     from omnigent.server.routes import sessions as sessions_mod
 
+    fields: dict[str, Any] = {}
+    forwarded: list[str] = []
+    if override.endswith("-native"):
+        from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+        from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+        from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+        from tests.server.routes.test_factory_identity_sessions import (
+            ALICE,
+            HEADERS,
+            PROJECT_AGENT_ID,
+            _agent_in,
+            _project_with_identity,
+        )
+
+        client = factory_client_for("factory")
+        client.headers.update(HEADERS)
+        project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+        parent_headers = _agent_in(db_uri, project_id, agent_id=PROJECT_AGENT_ID)
+        parent_id = parent_headers[ORCHESTRATION_SOURCE_HEADER]
+        conversations = SqlAlchemyConversationStore(db_uri)
+        parent = conversations.get_conversation(parent_id)
+        assert parent is not None and parent.runner_id is not None
+        fields = {"project_id": project_id, "parent_session_id": parent_id}
+        agent = {"id": PROJECT_AGENT_ID}
+        original_post = _CaptureClient.post
+
+        async def observe_initial_forward(runner, path, *, json, **kwargs):
+            if path.endswith("/events"):
+                session = conversations.get_conversation(path.split("/")[-2])
+                assert session is not None
+                assert session.runner_id == parent.runner_id
+                assert session.labels.get(_TURN_ACTOR_LABEL) == ALICE
+                forwarded.append(session.id)
+            return await original_post(runner, path, json=json, **kwargs)
+
+        monkeypatch.setattr(_CaptureClient, "post", observe_initial_forward)
+    else:
+        agent = await create_test_agent(client)
     captured = _stub_runner_client(monkeypatch)
 
     async def _skip_relay_readiness(*_: Any, **__: Any) -> None:
@@ -348,10 +387,10 @@ async def test_create_session_init_carries_harness_override(
 
     monkeypatch.setattr(sessions_mod, "_ensure_runner_relay_ready", _skip_relay_readiness)
 
-    agent = await create_test_agent(client)
     resp = await client.post(
         "/v1/sessions",
         json={
+            **fields,
             "agent_id": agent["id"],
             "harness_override": override,
             "initial_items": [
@@ -366,6 +405,8 @@ async def test_create_session_init_carries_harness_override(
         },
     )
     assert resp.status_code == 201, resp.text
+    if override.endswith("-native"):
+        assert forwarded == [resp.json()["id"]]
 
     init_posts = [body for path, body in captured.get("posts", []) if path == "/v1/sessions"]
     assert init_posts, (

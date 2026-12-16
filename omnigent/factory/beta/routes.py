@@ -32,7 +32,9 @@ from omnigent.factory.beta.memory import (
 )
 from omnigent.factory.beta.store import (
     BetaCapError,
+    BetaNotCalculatedError,
     BetaRateLimitError,
+    BetaRefreshBusyError,
     BetaRevisionConflictError,
     BetaStoreError,
     BetaUnreadableCounterError,
@@ -125,8 +127,15 @@ class BetaGate:
         return caller
 
 
-def _refusal(status: int, code: str, message: str, **headers: str) -> JSONResponse:
-    body = {"error": {"code": code, "message": message}}
+def _refusal(
+    status: int,
+    code: str,
+    message: str,
+    *,
+    fields: dict[str, Any] | None = None,
+    **headers: str,
+) -> JSONResponse:
+    body = {"error": {"code": code, "message": message, **(fields or {})}}
     return JSONResponse(status_code=status, content=body, headers=headers or None)
 
 
@@ -139,6 +148,12 @@ class BetaRoute(APIRoute):
         async def handle(request: Request) -> Response:
             try:
                 return await handler(request)
+            except BetaNotCalculatedError as exc:
+                return _refusal(
+                    409, ErrorCode.CONFLICT, str(exc), fields={"building": exc.building}
+                )
+            except BetaRefreshBusyError as exc:
+                return _refusal(409, "refresh_busy", str(exc))
             except BetaRevisionConflictError as exc:
                 return _refusal(409, ErrorCode.CONFLICT, str(exc))
             except BetaCapError as exc:
@@ -249,6 +264,7 @@ ROUTES: list[Callable[[APIRouter, BetaGate], None]] = [memory_routes, telemetry_
 def mount(app: FastAPI, auth_provider: AuthProvider | None) -> None:
     """Mount every beta feature's routes on *app*. Runs no query."""
     from omnigent.factory.beta.cost import add_routes as add_cost_routes
+    from omnigent.factory.beta.kpi_values import add_routes as add_kpi_value_routes
     from omnigent.factory.beta.kpis import add_routes as add_kpi_routes
     from omnigent.factory.beta.mandates import add_routes as add_mandate_routes
     from omnigent.factory.beta.pr_metrics import add_routes as add_pr_metrics_routes
@@ -261,6 +277,7 @@ def mount(app: FastAPI, auth_provider: AuthProvider | None) -> None:
     add_cost_routes(router, gate)
     add_pr_metrics_routes(router, gate)
     add_kpi_routes(router, gate)
+    add_kpi_value_routes(router, gate)
     for add_routes in ROUTES:
         add_routes(router, gate)
     app.include_router(router)

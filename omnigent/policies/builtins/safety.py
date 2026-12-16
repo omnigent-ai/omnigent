@@ -13,6 +13,10 @@ import json as _json
 import re as _re
 from typing import Literal
 
+from omnigent.entities.scheduled_task import (
+    DEFAULT_AUTOMATION_PROJECT_NAME,
+    create_uses_default_automation_project,
+)
 from omnigent.native.permission_modes import (
     AGENT_DEFAULT_PERMISSION_MODE_HINT,
     APPROVAL_SKIPPING_PERMISSION_MODES,
@@ -46,11 +50,121 @@ _SYS_TERMINAL_TOOLS = frozenset(
 # ``omnigent.server.routes._sessions.common`` (asserted in the tests).
 NATIVE_WRITE_TOOLS: frozenset[str] = frozenset({"Write", "Edit", "MultiEdit", "NotebookEdit"})
 
+# Codex's file-edit tool, surfaced to the PreToolUse hook (codex-native) and as an
+# observed ``fileChange`` (in-process codex) under the name ``apply_patch``. Kept
+# apart from ``NATIVE_WRITE_TOOLS``, which mirrors the claude-native edit tools.
+CODEX_NATIVE_WRITE_TOOLS: frozenset[str] = frozenset({"apply_patch"})
+
+# The file write goose and qwen delegate to Omnigent over ACP (``fs/write_text_file``),
+# carrying a ``path`` argument.
+ACP_FS_WRITE_TOOLS: frozenset[str] = frozenset({"write_text_file"})
+
 # Claude Code and Codex native tool names surfaced via the PreToolUse /
 # PostToolUse hook contract (see ``omnigent.native.native_policy_hook``).
 # These bypass Omnigent' ``sys_os_*`` MCP tools and execute directly
 # inside the CLI subprocess.
-_NATIVE_OS_TOOLS = NATIVE_WRITE_TOOLS | {"Bash", "Read", "Glob", "Grep"}
+_NATIVE_OS_TOOLS = NATIVE_WRITE_TOOLS | CODEX_NATIVE_WRITE_TOOLS | {"Bash", "Read", "Glob", "Grep"}
+
+_APPLY_PATCH_ADD = "*** Add File: "
+_APPLY_PATCH_UPDATE = "*** Update File: "
+_APPLY_PATCH_TARGET_PREFIXES = (
+    _APPLY_PATCH_ADD,
+    _APPLY_PATCH_UPDATE,
+    "*** Delete File: ",
+    "*** Move to: ",
+)
+
+
+def _patch_text_targets(text: str) -> list[str]:
+    """
+    Read the file headers out of ``apply_patch`` text the way Codex's parser does.
+
+    A header line is matched after stripping, so an indented header still counts.
+    Inside a hunk body it is not a header: an Update hunk's lines starting with a
+    space, ``+`` or ``-`` and an Add hunk's ``+`` lines are file content, so a
+    context line such as `` *** Update File: /etc/hosts`` names no target.
+
+    :param text: The patch text, e.g. ``"*** Begin Patch\n*** Add File: a.py\n+x\n"``.
+    :returns: The target paths in order of appearance.
+    """
+    targets: list[str] = []
+    body_markers = ""
+    after_update_header = False
+    # Split on "\n" only, as Codex does: str.splitlines() also breaks on Unicode
+    # separators, which would surface a header Codex reads as content, or hide one.
+    for line in text.split("\n"):
+        # The line right after an Update header may name its move destination;
+        # read it even when indented, so no reading of the line misses one.
+        move_line = after_update_header and line.strip().startswith("*** Move to: ")
+        after_update_header = False
+        if body_markers and line[:1] and line[:1] in body_markers and not move_line:
+            continue
+        stripped = line.strip()
+        for prefix in _APPLY_PATCH_TARGET_PREFIXES:
+            if stripped.startswith(prefix) and stripped[len(prefix) :].strip():
+                targets.append(stripped[len(prefix) :].strip())
+                if prefix == _APPLY_PATCH_ADD:
+                    body_markers = "+"
+                elif prefix == _APPLY_PATCH_UPDATE:
+                    body_markers = " +-"
+                    after_update_header = True
+                elif prefix != "*** Move to: ":
+                    body_markers = ""
+                break
+    return targets
+
+
+def apply_patch_targets(args: object) -> list[str]:
+    """
+    Return every file an ``apply_patch`` call writes, creates, deletes or moves to.
+
+    Codex passes the patch text itself (its freeform tool input), the text under
+    ``command`` / ``patch`` / ``input``, or a structured ``changes`` list (or
+    ``{path: change}`` map) whose entries carry ``path`` and, for a move,
+    ``move_path`` / ``movePath`` on the entry, its ``kind``, or an externally
+    tagged variant such as ``{"update": {"move_path": ...}}``.
+
+    :param args: The tool call's ``arguments``.
+    :returns: The target paths in order of appearance; empty when none can be read.
+    """
+    if isinstance(args, str):
+        return _patch_text_targets(args)
+    if not isinstance(args, dict):
+        return []
+    targets: list[str] = []
+    for key in ("command", "patch", "input"):
+        text = args.get(key)
+        if isinstance(text, list):
+            text = "\n".join(part for part in text if isinstance(part, str))
+        if isinstance(text, str):
+            targets.extend(_patch_text_targets(text))
+    changes = args.get("changes")
+    if isinstance(changes, dict):
+        targets.extend(path for path in changes if isinstance(path, str) and path)
+        changes = list(changes.values())
+    if isinstance(changes, list):
+        for change in changes:
+            if not isinstance(change, dict):
+                continue
+            path = change.get("path")
+            if isinstance(path, str) and path:
+                targets.append(path)
+            # The move destination sits on the entry, its ``kind``, or a tagged
+            # variant of either.
+            holders = [change, *(value for value in change.values() if isinstance(value, dict))]
+            holders += [
+                nested
+                for holder in holders[1:]
+                for nested in holder.values()
+                if isinstance(nested, dict)
+            ]
+            for holder in holders:
+                for key in ("move_path", "movePath"):
+                    value = holder.get(key)
+                    if isinstance(value, str) and value:
+                        targets.append(value)
+    return targets
+
 
 # Cursor SDK native tool names surfaced via the preToolUse hook
 # (see ``omnigent.inner.cursor_policy_hook``). Cursor uses ``Shell``
@@ -108,9 +222,9 @@ _OPENCODE_NATIVE_OS_TOOLS = frozenset(
 # Codex in-process harness tool names surfaced as observational
 # ``ToolCallRequest`` events. The codex app-server executor translates
 # ``commandExecution`` items to a ``ToolCallRequest(name="shell")`` and
-# ``fileChange`` items to ``ToolCallRequest(name="apply_patch")``. Only
-# the shell tool needs to be in the OS gate here; apply_patch carries no
-# ``command`` argument, so the shell-preview branch below is not reached.
+# ``fileChange`` items to ``ToolCallRequest(name="apply_patch")``. The shell
+# tool is gated here; apply_patch is in ``_NATIVE_OS_TOOLS`` through
+# ``CODEX_NATIVE_WRITE_TOOLS`` and previews its target files.
 _CODEX_IN_PROCESS_OS_TOOLS = frozenset({"shell"})
 
 
@@ -269,7 +383,8 @@ def ask_on_os_tools(event: PolicyEvent) -> PolicyResponse:
       ``Edit``, ``MultiEdit``, ``NotebookEdit``, ``Glob``, ``Grep``) —
       surfaced via the ``PreToolUse`` hook contract.
     - **Codex native tools** — uses the same ``PreToolUse`` hook
-      contract with the same tool names (e.g. ``Bash``).
+      contract with the same tool names (e.g. ``Bash``), plus
+      ``apply_patch`` for file edits; its card lists every target file.
     - **Cursor SDK native tools** (``Shell``) — surfaced via the
       ``preToolUse`` hook (see ``cursor_policy_hook.py``). Cursor
       uses ``Shell`` instead of ``Bash`` for its terminal tool.
@@ -286,6 +401,8 @@ def ask_on_os_tools(event: PolicyEvent) -> PolicyResponse:
       ``grep``, ``glob``) — opencode's permission actions, surfaced
       via the SSE forwarder's ``permission.asked`` → policy-evaluate
       path. opencode collapses write/edit/patch into ``edit``.
+    - **ACP file writes** (``write_text_file``) — the file writes goose
+      and qwen delegate to Omnigent. Their delegated reads are not asked.
 
     Returns ASK so the user sees an approval prompt before the tool
     executes.
@@ -310,6 +427,7 @@ def ask_on_os_tools(event: PolicyEvent) -> PolicyResponse:
         | _GOOSE_NATIVE_OS_TOOLS
         | _OPENCODE_NATIVE_OS_TOOLS
         | _CODEX_IN_PROCESS_OS_TOOLS
+        | ACP_FS_WRITE_TOOLS
     )
     if tool in _all_os_tools:
         args = data.get("arguments", {})
@@ -326,6 +444,8 @@ def ask_on_os_tools(event: PolicyEvent) -> PolicyResponse:
             preview = args.get("command", "") if isinstance(args, dict) else ""
         elif tool in ("Grep", "Glob", "search_files", "grep", "glob"):
             preview = args.get("pattern", "") if isinstance(args, dict) else ""
+        elif tool in CODEX_NATIVE_WRITE_TOOLS:
+            preview = ", ".join(apply_patch_targets(args))
         elif tool == "execute_code":
             code = args.get("code") if isinstance(args, dict) else None
             preview = code[:80] if isinstance(code, str) else ""
@@ -394,6 +514,8 @@ def ask_on_add_policy(event: PolicyEvent) -> PolicyResponse:
 # Agent tools that create or reshape unattended work. The builder injects
 # ``ask_on_scheduled_task_change`` into every engine and exempts these names
 # from its no-policy fast path; both read this set so they cannot drift.
+# ``sys_trigger_subscription_update`` is excluded: the server lets it only mute and narrow
+# the calling session's own trigger.
 SCHEDULED_TASK_APPROVAL_TOOLS: frozenset[str] = frozenset(
     {"sys_scheduled_task_create", "sys_scheduled_task_update", "sys_reminder_set"}
 )
@@ -405,6 +527,7 @@ _SCHEDULED_TASK_SETTINGS = (
     "name",
     "agent_id",
     "rrule",
+    "trigger_config",
     "timezone",
     "state",
     "host_id",
@@ -480,7 +603,10 @@ def scheduled_task_review_error(
     missing = sorted(required.difference(args))
     if require_complete and missing:
         if action == "update":
-            hint = "List the task and retry with its full prompt and permission_mode."
+            hint = (
+                "Get the task with sys_scheduled_task_list and its scheduled_task_id, then "
+                "retry with its full prompt and permission_mode."
+            )
         elif runs_workflow:
             hint = f"Retry with permission_mode: {_PERMISSION_MODE_VALUES}."
         else:
@@ -585,10 +711,17 @@ def _scheduled_task_review(args: dict[str, object], *, action: str, subject: str
     if args.get("session_mode") == "continue":
         permission_mode += "; a continued session keeps its own permission mode"
     settings = _scheduled_task_settings(args, skip=_SCHEDULED_TASK_FULL_TEXT_FIELDS)
+    project_notice = ""
+    if action == "create" and create_uses_default_automation_project(args):
+        project_notice = (
+            f"Project: {DEFAULT_AUTOMATION_PROJECT_NAME} (default if the server supports "
+            "automation projects; ask the agent for another project or none)\n"
+        )
     return (
         f"Agent wants to {action} {subject}.\n"
         f"{legacy_notice}"
         f"Task permission setting: {permission_mode}\n"
+        f"{project_notice}"
         f"Settings: {settings or '(none)'}\n"
         "Full automation instructions:\n"
         f"{prompt}\n"
@@ -610,7 +743,7 @@ def _reminder_review(args: dict[str, object], *, ask: bool) -> PolicyResponse:
         }
     from datetime import UTC, datetime
 
-    from omnigent.tools.builtins.scheduled_tasks import resolve_reminder_time
+    from omnigent.tools.builtins.scheduled_tasks import reminder_title, resolve_reminder_time
 
     # Resolve the time exactly as the tool will, so padding or a long fraction in
     # the raw argument can't hide the moment being approved.
@@ -623,12 +756,17 @@ def _reminder_review(args: dict[str, object], *, ask: bool) -> PolicyResponse:
         when = f"at {resolved:%Y-%m-%d %H:%M} UTC"
     else:
         when = f"{args['delay_seconds']} seconds after approval, rounded up to the next minute"
+    # The title is normalized exactly as the tool will, so the approver sees the
+    # eventual headline rather than a raw argument that could read differently.
+    title = reminder_title(args.get("title"))
+    title_line = f"Title: {title}\n" if title else ""
     # Quote every line, so a multiline message can't pass for the prompt's own text.
     quoted = "\n".join(f"> {line}" for line in message.splitlines())
     return {
         "result": "ASK",
         "reason": (
             f"Agent wants to set a reminder for this session {when}.\n"
+            f"{title_line}"
             "When it fires, this message is sent into the session as a new turn, "
             "even if nobody is watching (each line quoted with '> '):\n"
             f"{quoted}\n"
@@ -669,6 +807,19 @@ def check_scheduled_task_change(event: PolicyEvent) -> PolicyResponse:
     return _scheduled_task_change_verdict(event, ask=False)
 
 
+def ask_on_scheduled_task_change_except_reminders(event: PolicyEvent) -> PolicyResponse:
+    """:func:`ask_on_scheduled_task_change`, except that a valid reminder runs without the review.
+
+    The policy builder uses it for native Claude Code and Codex sessions, which run their
+    reminders like their timers. A malformed reminder is still refused.
+
+    :param event: Policy event dict.
+    :returns: DENY for a malformed change or reminder, ALLOW for a valid reminder, and
+        ASK for a valid scheduled-task create or update.
+    """
+    return _scheduled_task_change_verdict(event, ask=True, ask_reminders=False)
+
+
 def _create_may_skip_review(args: dict[str, object], event: PolicyEvent) -> bool:
     """Whether a create's runs can skip approval only in a mode a person picked.
 
@@ -697,13 +848,16 @@ def _create_may_skip_review(args: dict[str, object], event: PolicyEvent) -> bool
     return target is not None and target == caller
 
 
-def _scheduled_task_change_verdict(event: PolicyEvent, *, ask: bool) -> PolicyResponse:
+def _scheduled_task_change_verdict(
+    event: PolicyEvent, *, ask: bool, ask_reminders: bool = True
+) -> PolicyResponse:
     """The verdict on a scheduled-task change or reminder.
 
     :param event: Policy event dict.
     :param ask: Whether every valid change asks (``True``), or only one whose unattended
         runs could skip approval in a mode no person picked (``False``): every update,
         and a create that :func:`_create_may_skip_review` doesn't clear.
+    :param ask_reminders: ``False`` allows a valid reminder even when *ask* is ``True``.
     :returns: DENY for a malformed change, ASK or ALLOW for a valid one, ALLOW otherwise.
     """
     if event.get("type") != "tool_call":
@@ -716,7 +870,7 @@ def _scheduled_task_change_verdict(event: PolicyEvent, *, ask: bool) -> PolicyRe
     if not isinstance(args, dict):
         args = {}
     if tool == "sys_reminder_set":
-        return _reminder_review(args, ask=ask)
+        return _reminder_review(args, ask=ask and ask_reminders)
     action = "create" if tool == "sys_scheduled_task_create" else "update"
     # Older runners expose optional review fields. Current runners enforce the
     # complete contract before dispatch, including when paired with an old server.

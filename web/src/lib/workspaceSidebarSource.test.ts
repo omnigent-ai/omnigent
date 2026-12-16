@@ -37,7 +37,9 @@ const NOTHING_SERVED: WorkspaceSidebarApi = {
   searchText: unserved,
   resolveWorkingCopyBase: unserved,
   listWorkingCopyChanges: unserved,
+  servesWorkingCopySnapshots: () => Promise.resolve(false),
   readBaseFile: unserved,
+  readComparisonPatch: unserved,
   readLinkText: unserved,
   listRepositoryRefs: unserved,
   listBranchCommits: unserved,
@@ -315,6 +317,37 @@ describe("servesGitComparisons", () => {
     const offline = new TypeError("Failed to fetch");
     serving({ resolveWorkingCopyBase: () => Promise.reject(offline) });
     await expect(source.servesGitComparisons(SESSION)).rejects.toBe(offline);
+  });
+});
+
+describe("servesWorkingCopySnapshots", () => {
+  it("answers whether the host keeps snapshots, and no when the probe fails", async () => {
+    serving({ servesWorkingCopySnapshots: async () => true });
+    await expect(workspaceSidebarSource().servesWorkingCopySnapshots(SESSION)).resolves.toBe(true);
+    serving({ servesWorkingCopySnapshots: async () => false });
+    await expect(workspaceSidebarSource().servesWorkingCopySnapshots(SESSION)).resolves.toBe(false);
+    serving({
+      servesWorkingCopySnapshots: async () => {
+        throw new Error("the host went away");
+      },
+    });
+    // Without an answer the runner keeps listing the working copy, as before.
+    await expect(workspaceSidebarSource().servesWorkingCopySnapshots(SESSION)).resolves.toBe(false);
+  });
+
+  it("stops when the caller aborts, instead of answering", async () => {
+    const controller = new AbortController();
+    const reason = new DOMException("The panel closed.", "AbortError");
+    serving({
+      servesWorkingCopySnapshots: async () => {
+        controller.abort(reason);
+        throw reason;
+      },
+    });
+
+    await expect(
+      workspaceSidebarSource().servesWorkingCopySnapshots(SESSION, controller.signal),
+    ).rejects.toBe(reason);
   });
 });
 

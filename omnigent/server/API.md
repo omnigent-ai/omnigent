@@ -684,7 +684,12 @@ already uploaded or registered an agent. The response is the full
     on `GET /v1/sessions/{id}` once the sandbox host registers. A
     message POSTed before the launch settles waits for it (and
     reports the launch failure as 503 if it failed) instead of
-    failing with "no runner bound". 400 when the server has no
+    failing with "no runner bound". A message that waits out a launch
+    still running (at create, or when a stopped sandbox is woken) gets
+    503 `sandbox_starting` if it sent
+    `x-omnigent-hold-when-host-offline: on`, otherwise 503
+    `runner_unavailable`. Neither case records the message, so it can
+    be sent again. 400 when the server has no
     `sandbox:` config or the configured provider lacks managed
     support. Deleting a managed session terminates its sandbox
     (best-effort), including a session deleted mid-provision.
@@ -1131,9 +1136,18 @@ Request body matches `SessionEventInput`:
                                   published `session.usage` event additionally
                                   carries `total_cost_usd` (cumulative session
                                   spend, USD) when the session is priced; it is
-                                  omitted when unpriced. The same value is seeded
-                                  on the session snapshot as `total_cost_usd`
-                                  (`null` when unpriced). With
+                                  omitted when unpriced. A context-only report
+                                  publishes the event without cost fields. A
+                                  cost report that lands while its spawn tree's
+                                  roll-up runs, or within about a second (longer
+                                  for large trees) after one, publishes only its
+                                  context fields at once, or nothing if it has
+                                  none; the tree's next roll-up publishes the
+                                  cost, and a failed deferred roll-up is logged
+                                  and dropped. Clients keep their cached cost
+                                  while the fields are absent. The priced total is
+                                  also seeded on the session snapshot as
+                                  `total_cost_usd` (`null` when unpriced). With
                                   `OMNIGENT_HIDE_COST=1` both omit the cost and
                                   carry `cost_hidden: true`, so clients clear a
                                   cached cost.

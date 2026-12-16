@@ -91,6 +91,8 @@ function loadRuntime(
     globals?: Record<string, unknown>;
     /** The frame's timer, for a test that needs to see what the runtime throws from one. */
     setTimeout?: typeof setTimeout;
+    /** The frame's random source for jitter; 0.5 leaves every delay at its base. */
+    random?: () => number;
   } = {},
 ) {
   // Listeners by event type: messages reach the host's handler, errors reach the report listeners.
@@ -126,6 +128,7 @@ function loadRuntime(
     TextEncoder,
     setTimeout: dom.setTimeout ?? setTimeout,
     clearTimeout,
+    Math: Object.create(Math, { random: { value: dom.random ?? (() => 0.5) } }),
   });
   const sdk = frameWindow.omnigent;
   if (!sdk) {
@@ -196,6 +199,20 @@ function requestIdOf(port: FakePort, method: string): string {
     }
   }
   throw new Error(`The frame has not sent ${method}`);
+}
+
+/** The newest request of a method that is still open: neither answered by the host nor cancelled by the frame. */
+function outstandingRequestId(port: FakePort, method: string): string | undefined {
+  const settled = new Set<unknown>([
+    ...port.posted.map((message) => (message as { id?: unknown }).id),
+    ...(port.peer?.posted ?? [])
+      .filter((message) => (message as { kind?: string }).kind === "cancel")
+      .map((message) => (message as { id?: unknown }).id),
+  ]);
+  const open = (port.peer?.posted ?? []).filter(
+    (message) => methodOf(message) === method && !settled.has((message as { id?: unknown }).id),
+  );
+  return (open.at(-1) as { id?: string } | undefined)?.id;
 }
 
 function lastFrameMessage(hostPort: FakePort): unknown {
@@ -272,7 +289,7 @@ async function answerChangeCheck(
 async function answerPeriodicChecks(
   hostPort: FakePort,
   count: number,
-  stepMs = 3_000,
+  stepMs = 30_000,
 ): Promise<void> {
   if (count === 0) {
     return;
@@ -280,6 +297,25 @@ async function answerPeriodicChecks(
   await vi.advanceTimersByTimeAsync(stepMs);
   await answerChangeCheck(hostPort, { ...RESYNC_ANSWER, resync: false, changed: [] });
   return answerPeriodicChecks(hostPort, count - 1, stepMs);
+}
+
+/** Advances `stepMs` at a time until `done` holds, for at most `maxSteps` steps. */
+async function advanceUntil(done: () => boolean, stepMs: number, maxSteps: number): Promise<void> {
+  if (done() || maxSteps === 0) {
+    return;
+  }
+  await vi.advanceTimersByTimeAsync(stepMs);
+  return advanceUntil(done, stepMs, maxSteps - 1);
+}
+
+/** Runs `step` once per tick, `stepMs` apart, for `count` ticks, letting each tick's work settle first. */
+async function tick(count: number, stepMs: number, step: () => void): Promise<void> {
+  if (count === 0) {
+    return;
+  }
+  await vi.advanceTimersByTimeAsync(stepMs);
+  step();
+  return tick(count - 1, stepMs, step);
 }
 
 /** Answers the newest request of a method; a request already answered is left alone. */
@@ -455,6 +491,12 @@ describe("omnigent SDK runtime", () => {
         .catch(() => undefined);
       expect(accepted()).toMatchObject({ ok: true });
       expect(lastFrameMessage(hostPort)).not.toHaveProperty("params.display");
+      void client.navigation.openUrl("https://example.com/docs").catch(() => undefined);
+      expect(accepted()).toMatchObject({ ok: true });
+      expect(lastFrameMessage(hostPort)).toMatchObject({
+        method: "navigation.v1.openUrl",
+        params: { url: "https://example.com/docs" },
+      });
     });
 
     it("sends navigation calls without any granted capability and resolves with the host result", async () => {
@@ -775,6 +817,48 @@ describe("omnigent SDK runtime", () => {
       await expect(replaced).rejects.toMatchObject({ code: "CANCELLED" });
     });
 
+    it.each([
+      { label: "no page", page: undefined },
+      { label: "an empty page", page: {} },
+      { label: "an undefined cursor", page: { cursor: undefined } },
+      { label: "a null cursor", page: { cursor: null } },
+    ])("loads the first page when list gets $label", async ({ page }) => {
+      const runtime = loadRuntime();
+      const { hostPort, client } = await connected(runtime);
+      const cards = client.data.collection("cards");
+
+      // The call is cancelled and awaited, so it does not outlive the test.
+      const controller = new AbortController();
+      const listed = cards.list(page, { signal: controller.signal });
+      const sent = lastFrameMessage(hostPort) as {
+        method?: unknown;
+        params?: Record<string, unknown>;
+      };
+      expect(sent.method).toBe("data.v1.list");
+      expect(sent.params).toMatchObject({ collection: "cards" });
+      expect(Object.hasOwn(sent.params ?? {}, "cursor")).toBe(false);
+      controller.abort();
+      await expect(listed).rejects.toMatchObject({ code: "CANCELLED" });
+    });
+
+    it.each([
+      { label: "an empty string", cursor: "" },
+      { label: "a number", cursor: 7 },
+      { label: "a cursor longer than 4096 characters", cursor: "c".repeat(4097) },
+    ])("rejects $label as the cursor before sending", async ({ cursor }) => {
+      const runtime = loadRuntime();
+      const { hostPort, client } = await connected(runtime);
+      const cards = client.data.collection("cards");
+      const sentBefore = hostPort.peer?.posted.length ?? 0;
+
+      // The invalid value does not typecheck; uploaded apps call the SDK untyped anyway.
+      await expect(callUntyped(cards.list, cards, [{ cursor }])).rejects.toMatchObject({
+        code: "INVALID_ARGUMENT",
+        message: "cursor must be a non-empty string of at most 4096 characters",
+      });
+      expect(requestsOn(hostPort, sentBefore)).toEqual([]);
+    });
+
     describe("with fake timers", () => {
       beforeEach(() => {
         vi.useFakeTimers();
@@ -812,6 +896,308 @@ describe("omnigent SDK runtime", () => {
           params: { id: "c2" },
         });
       });
+    });
+  });
+
+  describe("host push", () => {
+    let client: OmnigentClient;
+    let hostPort: FakePort;
+    const snapshots: OmnigentWatchSnapshot[] = [];
+    // The frame reads host messages asynchronously, so each one settles before the test goes on.
+    const pushEvent = async (event: Record<string, unknown>) => {
+      hostPort.postMessage({ v: 1, kind: "event", ...event });
+      await vi.advanceTimersByTimeAsync(0);
+    };
+    const listsOf = (collection: string) =>
+      requestsWithMethod(hostPort, "data.v1.list").filter(
+        (request) => (request.params as { collection: string }).collection === collection,
+      );
+    const answerLatestList = (items: unknown[]) => {
+      const request = listsOf("cards").at(-1);
+      if (!request) throw new Error("no list request");
+      respond(hostPort, { id: request.id, ok: true, result: { items, nextCursor: null } });
+    };
+
+    beforeEach(async () => {
+      snapshots.length = 0;
+      answeredLists.clear();
+      vi.useFakeTimers();
+      const runtime = loadRuntime();
+      ({ client, hostPort } = await connected(runtime));
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("stops periodic change checks while push is live, and reads a watch once when it starts", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
+
+      expect(requestsWithMethod(hostPort, "data.v1.changes")).toHaveLength(0);
+      expect(listsOf("cards")).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(requestsWithMethod(hostPort, "data.v1.changes")).toHaveLength(0);
+    });
+
+    const answerEveryList = (items: unknown[]) => {
+      for (const request of requestsWithMethod(hostPort, "data.v1.list")) {
+        if (answeredLists.has(request.id)) continue;
+        answeredLists.add(request.id);
+        respond(hostPort, { id: request.id, ok: true, result: { items, nextCursor: null } });
+      }
+    };
+    const answeredLists = new Set<unknown>();
+    const snapshotOf = (collections: Record<string, { id: string; version: string }[]>) =>
+      pushEvent({ event: "space.snapshot", collections });
+
+    it("sends no change checks and no reads for a five-watch page whose snapshot matches, under live push", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      const names = ["cards", "notes", "tasks", "people", "events"];
+      for (const name of names) {
+        client.data.collection(name).watch(() => undefined);
+      }
+      answerEveryList([{ id: "a", value: {}, version: "1" }]);
+      await vi.advanceTimersByTimeAsync(0);
+      await snapshotOf(
+        Object.fromEntries(names.map((name) => [name, [{ id: "a", version: "1" }]])),
+      );
+      const readsBefore = requestsWithMethod(hostPort, "data.v1.list").length;
+
+      // Thirty-one minutes is past the fallback's five-minute safety read, so a read here would show.
+      for (let minute = 0; minute < 31; minute += 1) {
+        // oxlint-disable-next-line no-await-in-loop -- each minute passes on the fake clock in turn
+        await vi.advanceTimersByTimeAsync(60_000);
+      }
+      expect(requestsWithMethod(hostPort, "data.v1.changes")).toHaveLength(0);
+      expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(readsBefore);
+    });
+
+    it("re-reads only the watch whose snapshot differs, and keeps showing its records while it waits", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      const cardsSeen: OmnigentWatchSnapshot[] = [];
+      client.data.collection("cards").watch((snapshot) => cardsSeen.push(snapshot));
+      client.data.collection("notes").watch(() => undefined);
+      answerEveryList([{ id: "a", value: {}, version: "1" }]);
+      await vi.advanceTimersByTimeAsync(0);
+      const cardsReads = listsOf("cards").length;
+      const notesReads = listsOf("notes").length;
+
+      await snapshotOf({
+        cards: [{ id: "a", version: "2" }],
+        notes: [{ id: "a", version: "1" }],
+      });
+
+      expect(listsOf("cards")).toHaveLength(cardsReads + 1);
+      expect(listsOf("notes")).toHaveLength(notesReads);
+      expect(cardsSeen.at(-1)?.items.map((item) => item.version)).toEqual(["1"]);
+    });
+
+    it("recovers a change whose notice was lost during a disconnect through the reconnect snapshot", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      const seen: OmnigentWatchSnapshot[] = [];
+      client.data.collection("cards").watch((snapshot) => seen.push(snapshot));
+      answerEveryList([{ id: "a", value: { title: "old" }, version: "1" }]);
+      await vi.advanceTimersByTimeAsync(0);
+      // The socket drops; the server changes a record meanwhile and the change notice never arrives.
+      await pushEvent({ event: "space.push", live: false });
+      await pushEvent({ event: "space.push", live: true });
+      const readsBefore = listsOf("cards").length;
+
+      await snapshotOf({ cards: [{ id: "a", version: "2" }] });
+      expect(listsOf("cards")).toHaveLength(readsBefore + 1);
+      answerLatestList([{ id: "a", value: { title: "new" }, version: "2" }]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(seen.at(-1)?.items).toEqual([expect.objectContaining({ id: "a", version: "2" })]);
+    });
+
+    it("restores the five-minute safety read once push goes down", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      client.data.collection("cards").watch(() => undefined);
+      answerEveryList([{ id: "a", value: {}, version: "1" }]);
+      await vi.advanceTimersByTimeAsync(0);
+      const reads = listsOf("cards").length;
+
+      await pushEvent({ event: "space.push", live: false });
+      // Five minutes plus the jitter the safety interval allows.
+      await vi.advanceTimersByTimeAsync(331_000);
+      expect(listsOf("cards").length).toBeGreaterThan(reads);
+    });
+
+    it("reads a watch created after push takes over from a page that started hidden", async () => {
+      await pushEvent({ event: "ui.visibility", hidden: true });
+      client.data.collection("cards").watch(() => undefined);
+      // Push goes live without a snapshot, as when the frame joins a channel that is already live.
+      await pushEvent({ event: "space.push", live: true });
+      await pushEvent({ event: "ui.visibility", hidden: false });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(listsOf("cards")).toHaveLength(1);
+
+      const cards: OmnigentWatchSnapshot[] = [];
+      client.data.collection("notes").watch((snapshot) => cards.push(snapshot));
+      answerEveryList([{ id: "n1", value: {}, version: "1" }]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(cards.at(-1)?.status).toBe("live");
+      expect(cards.at(-1)?.items.map((item) => item.id)).toEqual(["n1"]);
+    });
+
+    it("suppresses an unsupported feed's interval reads while push is live, and restores them when push ends", async () => {
+      client.data.collection("cards").watch(() => undefined);
+      await answerChangeCheck(hostPort, "unsupported");
+      // The first read is still in flight when push goes live; its answer must not arm another read.
+      await pushEvent({ event: "space.push", live: true });
+      answerEveryList([{ id: "a", value: {}, version: "1" }]);
+      await snapshotOf({ cards: [{ id: "a", version: "1" }] });
+      // The snapshot marks the first read dirty, so the read it leads to is answered too.
+      answerEveryList([{ id: "a", value: {}, version: "1" }]);
+      await vi.advanceTimersByTimeAsync(0);
+      answerEveryList([{ id: "a", value: {}, version: "1" }]);
+      await vi.advanceTimersByTimeAsync(0);
+      const readsWhileLive = listsOf("cards").length;
+
+      // Hiding and showing the page under live push reads nothing the stream already covers.
+      await pushEvent({ event: "ui.visibility", hidden: true });
+      await pushEvent({ event: "ui.visibility", hidden: false });
+      expect(listsOf("cards")).toHaveLength(readsWhileLive);
+
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(listsOf("cards")).toHaveLength(readsWhileLive);
+
+      await pushEvent({ event: "space.push", live: false });
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(listsOf("cards").length).toBeGreaterThan(readsWhileLive);
+    });
+
+    it("re-reads after a deletion notice that arrives while a read is in flight", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
+      answerEveryList([]);
+      await vi.advanceTimersByTimeAsync(0);
+
+      // A create notice starts a read, which is still in flight when the record is deleted.
+      await pushEvent({
+        event: "space.changes",
+        changed: ["cards"],
+        resync: false,
+        entries: { cards: [{ id: "a", version: "1", deleted: false }] },
+      });
+      const inFlight = listsOf("cards").length;
+      await pushEvent({
+        event: "space.changes",
+        changed: ["cards"],
+        resync: false,
+        entries: { cards: [{ id: "a", version: "1", deleted: true }] },
+      });
+      expect(listsOf("cards")).toHaveLength(inFlight);
+
+      // The stale read lands with the record; the deletion must still be read back.
+      answerEveryList([{ id: "a", value: {}, version: "1" }]);
+      await vi.advanceTimersByTimeAsync(0);
+      answerEveryList([]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(snapshots.at(-1)?.items).toEqual([]);
+    });
+
+    it("keeps a failed read's retry backoff when push goes down before it runs", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      client.data.collection("cards").watch(() => undefined);
+      answerEveryList([{ id: "a", value: {}, version: "1" }]);
+      await vi.advanceTimersByTimeAsync(0);
+      await snapshotOf({ cards: [{ id: "a", version: "1" }] });
+      // The last successful read is now older than the five-minute safety interval.
+      await vi.advanceTimersByTimeAsync(6 * 60_000);
+
+      // A pushed change makes the watch read, and that read fails: its retry waits out the backoff.
+      await pushEvent({
+        event: "space.changes",
+        changed: ["cards"],
+        resync: false,
+        entries: { cards: [{ id: "a", version: "2", deleted: false }] },
+      });
+      const failing = listsOf("cards").at(-1);
+      respond(hostPort, {
+        id: failing?.id,
+        ok: false,
+        error: { code: "UNAVAILABLE", message: "down" },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      const readsAfterFailure = listsOf("cards").length;
+
+      await pushEvent({ event: "space.push", live: false });
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(listsOf("cards")).toHaveLength(readsAfterFailure);
+
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(listsOf("cards")).toHaveLength(readsAfterFailure + 1);
+      answerEveryList([{ id: "a", value: { title: "back" }, version: "2" }]);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    it("returns to periodic checks when push goes down", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      client.data.collection("cards").watch(() => undefined);
+      await pushEvent({ event: "space.push", live: false });
+
+      expect(requestsWithMethod(hostPort, "data.v1.changes")).toHaveLength(1);
+    });
+
+    it("reads a watch only when a pushed entry differs from the record it holds", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
+      answerLatestList([{ id: "a", value: {}, version: "1" }]);
+      await vi.advanceTimersByTimeAsync(0);
+      const reads = listsOf("cards").length;
+
+      await pushEvent({
+        event: "space.changes",
+        changed: ["cards"],
+        resync: false,
+        entries: { cards: [{ id: "a", version: "1", deleted: false }] },
+      });
+      expect(listsOf("cards")).toHaveLength(reads);
+
+      await pushEvent({
+        event: "space.changes",
+        changed: ["cards"],
+        resync: false,
+        entries: { cards: [{ id: "a", version: "2", deleted: false }] },
+      });
+      expect(listsOf("cards")).toHaveLength(reads + 1);
+
+      await pushEvent({
+        event: "space.changes",
+        changed: ["cards"],
+        resync: false,
+        entries: { cards: [{ id: "never-held", version: "1", deleted: true }] },
+      });
+      expect(listsOf("cards")).toHaveLength(reads + 1);
+    });
+
+    it("compares a snapshot only over the prefix each watch's own limit covers", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      const small = [] as number[];
+      client.data.collection("cards").watch(() => undefined, { limit: 10 });
+      client.data.collection("cards").watch(() => undefined, { limit: 50 });
+      const records = Array.from({ length: 30 }, (_, index) => ({
+        id: `r${index}`,
+        value: {},
+        version: "1",
+      }));
+      for (const request of requestsWithMethod(hostPort, "data.v1.list")) {
+        const limit = (request.params as { limit: number }).limit;
+        small.push(limit);
+        respond(hostPort, {
+          id: request.id,
+          ok: true,
+          result: { items: records.slice(0, limit), nextCursor: null },
+        });
+      }
+      await vi.advanceTimersByTimeAsync(0);
+      const readsBefore = requestsWithMethod(hostPort, "data.v1.list").length;
+
+      await snapshotOf({
+        cards: records.map((record) => ({ id: record.id, version: record.version })),
+      });
+      expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(readsBefore);
     });
   });
 
@@ -979,7 +1365,13 @@ describe("omnigent SDK runtime", () => {
         }));
         client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
         expect(snapshots).toEqual([
-          { status: "loading", items: [], nextCursor: null, updatedAt: null, error: null },
+          {
+            status: "loading",
+            items: [],
+            nextCursor: null,
+            updatedAt: null,
+            error: null,
+          },
         ]);
       });
 
@@ -1067,7 +1459,7 @@ describe("omnigent SDK runtime", () => {
         await answerListReads(hostPort);
         const reads = requestsWithMethod(hostPort, "data.v1.list").length;
 
-        await vi.advanceTimersByTimeAsync(3_000);
+        await vi.advanceTimersByTimeAsync(30_000);
         await answerChangeCheck(hostPort, {
           ...RESYNC_ANSWER,
           resync: false,
@@ -1084,7 +1476,7 @@ describe("omnigent SDK runtime", () => {
         client.data.collection("cards").watch(() => undefined);
         await answerChangeCheck(hostPort, { ...RESYNC_ANSWER, cursor: "c1.app-1.4.0" });
 
-        await vi.advanceTimersByTimeAsync(3_000);
+        await vi.advanceTimersByTimeAsync(30_000);
 
         expect(lastFrameMessage(hostPort)).toMatchObject({
           method: "data.v1.changes",
@@ -1098,7 +1490,7 @@ describe("omnigent SDK runtime", () => {
         await answerChangeCheck(hostPort);
         await answerListReads(hostPort);
 
-        await vi.advanceTimersByTimeAsync(3_000);
+        await vi.advanceTimersByTimeAsync(30_000);
         await answerChangeCheck(hostPort, RESYNC_ANSWER);
 
         expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(4);
@@ -1116,32 +1508,13 @@ describe("omnigent SDK runtime", () => {
       it("reads each watch at the safety interval while the feed is live", async () => {
         client.data.collection("cards").watch(() => undefined, { intervalMs: 1_000 });
         await answerChangeCheck(hostPort);
-        await answerListReads(hostPort);
-
-        // Answer every periodic check with no change, so the feed stays live through the interval.
-        await answerPeriodicChecks(hostPort, 19);
-        await vi.advanceTimersByTimeAsync(2_000);
+        await answerListReads(hostPort); // read at 0; the safety read is due at 300 s
+        // Nine idle checks, each answered with no change, keep the feed live until 270 s.
+        await answerPeriodicChecks(hostPort, 9);
+        await vi.advanceTimersByTimeAsync(29_000);
         expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(1);
         await vi.advanceTimersByTimeAsync(1_000);
         expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(2);
-      });
-
-      it("re-reads within the safety interval even with a long watch interval in a hidden tab", async () => {
-        const hiddenClient = await connected(
-          loadRuntime({ document: { visibilityState: "hidden" } as Document }),
-        );
-        hiddenClient.client.data
-          .collection("cards")
-          .watch(() => undefined, { intervalMs: 120_000 });
-        await answerChangeCheck(hiddenClient.hostPort);
-        await answerListReads(hiddenClient.hostPort);
-
-        // Hidden checks run every 15 s; answer each with no change, so the feed stays live.
-        await answerPeriodicChecks(hiddenClient.hostPort, 3, 15_000);
-        await vi.advanceTimersByTimeAsync(14_000);
-        expect(requestsWithMethod(hiddenClient.hostPort, "data.v1.list")).toHaveLength(1);
-        await vi.advanceTimersByTimeAsync(1_000);
-        expect(requestsWithMethod(hiddenClient.hostPort, "data.v1.list")).toHaveLength(2);
       });
 
       it("returns a watch to its own interval when a working feed stops answering", async () => {
@@ -1149,7 +1522,7 @@ describe("omnigent SDK runtime", () => {
         await answerChangeCheck(hostPort);
         await answerListReads(hostPort);
         // Its next read was the 60 s safety read; the feed stops answering at 3 s.
-        await vi.advanceTimersByTimeAsync(3_000);
+        await vi.advanceTimersByTimeAsync(30_000);
         await answerChangeCheck(hostPort, "unsupported");
         // Its interval has long passed since the last read at 0, so it reads at once.
         expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(2);
@@ -1161,66 +1534,170 @@ describe("omnigent SDK runtime", () => {
       });
 
       it("keeps a watch's safety read on time while change checks keep failing", async () => {
-        client.data.collection("cards").watch(() => undefined, { intervalMs: 60_000 });
+        const cardSnapshots: { items: { id: string }[] }[] = [];
+        client.data.collection("cards").watch((snapshot) => cardSnapshots.push(snapshot));
         await answerChangeCheck(hostPort);
-        await answerListReads(hostPort);
-        // The last read was at 0, so the safety read is due at 60 s. A failing check must not move it.
-        await vi.advanceTimersByTimeAsync(3_000);
+        await answerListReads(hostPort); // read at 0; the safety read is due at 300 s
+        // The check at 30 s fails; a failing check must not move the safety read.
+        await vi.advanceTimersByTimeAsync(30_000);
         await answerChangeCheck(hostPort, "unavailable");
-
-        await vi.advanceTimersByTimeAsync(57_000);
-
+        await vi.advanceTimersByTimeAsync(269_000);
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(1);
+        await vi.advanceTimersByTimeAsync(1_000);
         expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(2);
+        // The safety read's records reach the page even though its checks kept failing.
+        respond(hostPort, {
+          id: outstandingRequestId(hostPort, "data.v1.list"),
+          ok: true,
+          result: { items: [{ id: "card-3", version: "1", value: {} }], nextCursor: null },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(cardSnapshots.at(-1)?.items.map((item) => item.id)).toEqual(["card-3"]);
       });
 
-      it("restores the 60 s safety read from the last read once the feed recovers", async () => {
+      it("restores the 300 s safety read from the last read once the feed recovers", async () => {
+        const startedAt = Date.now();
         client.data.collection("cards").watch(() => undefined, { intervalMs: 120_000 });
         await answerChangeCheck(hostPort);
-        await answerListReads(hostPort); // last read at 0; the safety read is due at 60 s
-        // The feed fails from 3 s, and the 60 s read completes while it is still failing.
-        await vi.advanceTimersByTimeAsync(3_000);
+        await answerListReads(hostPort); // read at 0; the safety read is due at 300 s
+        // The feed fails from 30 s, and the 300 s read completes while it is still failing.
+        await vi.advanceTimersByTimeAsync(30_000);
         await answerChangeCheck(hostPort, "unavailable");
-        await vi.advanceTimersByTimeAsync(57_000);
-        await answerListReads(hostPort);
-        // Recovery at 75 s with no change: the read must come back to 60 s after the last read.
-        await vi.advanceTimersByTimeAsync(15_000);
-        await answerChangeCheck(hostPort, { ...RESYNC_ANSWER, resync: false, changed: [] });
+        await vi.advanceTimersByTimeAsync(270_000);
+        await answerListReads(hostPort); // read at 300 s: the next safety read is due at 600 s
+        // Advance until a check is outstanding, then answer it: the feed recovers with a new cursor.
+        let outstandingCheckId: string | undefined;
+        await advanceUntil(
+          () => {
+            outstandingCheckId = outstandingRequestId(hostPort, "data.v1.changes");
+            return outstandingCheckId !== undefined;
+          },
+          1_000,
+          30,
+        );
+        expect(outstandingCheckId).toBeDefined();
+        respond(hostPort, {
+          id: outstandingCheckId,
+          ok: true,
+          result: { ...RESYNC_ANSWER, resync: false, cursor: "c1.app-1.9.0", changed: [] },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        // The answer was accepted: the next check, after the idle interval, asks from its cursor.
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(requestsWithMethod(hostPort, "data.v1.changes").at(-1)).toMatchObject({
+          params: { since: "c1.app-1.9.0" },
+        });
+        // The next read still comes 300 s after the last read.
         const reads = requestsWithMethod(hostPort, "data.v1.list").length;
 
-        await vi.advanceTimersByTimeAsync(44_000);
+        // The safety read is due 300 s after the read at 300 s, so 600 s after the start.
+        await vi.advanceTimersByTimeAsync(startedAt + 600_000 - 1 - Date.now());
         expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(reads);
-        await vi.advanceTimersByTimeAsync(1_000);
-
+        await vi.advanceTimersByTimeAsync(1);
         expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(reads + 1);
       });
+
       it("keeps a failing watch's retry backoff while changes and resyncs keep arriving", async () => {
         client.data.collection("cards").watch(() => undefined, { intervalMs: 1_000 });
         await answerChangeCheck(hostPort);
-        // Every list read fails. Each second a matching change or a resync arrives.
+        // One change at 30 s opens the fast window, so checks keep coming every 3 s for two minutes.
+        await vi.advanceTimersByTimeAsync(30_000);
+        await answerChangeCheck(hostPort, {
+          ...RESYNC_ANSWER,
+          resync: false,
+          cursor: "c1.app-1.1.0",
+          changed: ["cards"],
+        });
+        const changesBefore = requestsWithMethod(hostPort, "data.v1.changes").length;
+
+        // Every list read fails while a change or a resync keeps arriving.
         await failReadsWhileChangesArrive(hostPort, 15);
 
-        // Backed-off retries (2 s, 4 s, 8 s after each failure) make at most four reads in 15 s.
-        expect(requestsWithMethod(hostPort, "data.v1.list").length).toBeLessThanOrEqual(4);
+        // The changes kept coming, and the backed-off retries (2 s, 4 s, 8 s) made at most four reads in 15 s.
+        expect(
+          requestsWithMethod(hostPort, "data.v1.changes").length - changesBefore,
+        ).toBeGreaterThanOrEqual(4);
+        expect(requestsWithMethod(hostPort, "data.v1.list").length).toBeLessThanOrEqual(5);
       });
 
-      it("keeps the 60 s safety read while every change check fails and every list read succeeds", async () => {
+      it("keeps the 300 s safety read while every change check fails and every list read succeeds", async () => {
         client.data.collection("cards").watch(() => undefined, { intervalMs: 120_000 });
         await answerChangeCheck(hostPort);
-        await answerListReads(hostPort); // read at 0; the safety read is due at 60 s
+        await answerListReads(hostPort); // read at 0; the safety read is due at 300 s
 
-        // Each second: every change check fails, and every list read that was sent succeeds.
-        await succeedReadsWhileChecksFail(hostPort, 130);
+        await succeedReadsWhileChecksFail(hostPort, 310);
 
-        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(3); // at 0, 60 and 120 s
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(2); // at 0 and 300 s
       });
 
       it("coalesces changes that arrive during an outstanding read into one follow-up read", async () => {
-        client.data.collection("cards").watch(() => undefined);
+        const cardSnapshots: { items: { id: string }[] }[] = [];
+        client.data.collection("cards").watch((snapshot) => cardSnapshots.push(snapshot));
         await answerChangeCheck(hostPort);
+        await answerListReads(hostPort);
         const first = requestsWithMethod(hostPort, "data.v1.list").length;
 
-        // Two changes for cards arrive while the first read is still in flight.
+        // A change for cards arrives at 30 s; its read is still in flight when two more arrive.
+        await vi.advanceTimersByTimeAsync(30_000);
+        await answerChangeCheck(hostPort, {
+          ...RESYNC_ANSWER,
+          resync: false,
+          cursor: "c1.app-1.1.0",
+          changed: ["cards"],
+        });
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(first + 1);
+        // A change takes checks to the fast cadence, so the next arrives 3 s later.
         await vi.advanceTimersByTimeAsync(3_000);
+        await answerChangeCheck(hostPort, {
+          ...RESYNC_ANSWER,
+          resync: false,
+          cursor: "c1.app-1.2.0",
+          changed: ["cards"],
+        });
+        await vi.advanceTimersByTimeAsync(3_000);
+        await answerChangeCheck(hostPort, {
+          ...RESYNC_ANSWER,
+          resync: false,
+          cursor: "c1.app-1.3.0",
+          changed: ["cards"],
+        });
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(first + 1);
+
+        await answerListReads(hostPort);
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(first + 2);
+        const followUp = requestsWithMethod(hostPort, "data.v1.list").at(-1);
+        respond(hostPort, {
+          id: followUp?.id,
+          ok: true,
+          result: { items: [{ id: "card-9", version: "1", value: {} }], nextCursor: null },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(cardSnapshots.at(-1)?.items.map((item) => item.id)).toEqual(["card-9"]);
+        await answerListReads(hostPort);
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(first + 2);
+      });
+
+      it("keeps a failing watch's retry backoff while change checks answer healthily", async () => {
+        client.data.collection("cards").watch(() => undefined, { intervalMs: 1_000 });
+        await answerChangeCheck(hostPort);
+        await answerListReads(hostPort); // last read at 0; the safety read is due at 300 s
+
+        // 300 s: the safety read fails, then retries back off (2 s, 4 s, ...), though checks stay healthy.
+        await failReadsWhileFeedIsHealthy(hostPort, 310);
+
+        // Reads at 0 and 300, then backed-off retries at 302 and 306 s; an unchanged check adds none.
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(4);
+      });
+
+      it("stops a watch refused for good while a change for it is pending, even after a resync", async () => {
+        client.data.collection("cards").watch(() => undefined);
+        client.data.collection("notes").watch(() => undefined);
+        await answerChangeCheck(hostPort);
+        await answerListReads(hostPort);
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(2);
+
+        // A change for cards at 30 s starts a read; a second change arrives while it is in flight.
+        await vi.advanceTimersByTimeAsync(30_000);
         await answerChangeCheck(hostPort, {
           ...RESYNC_ANSWER,
           resync: false,
@@ -1234,62 +1711,31 @@ describe("omnigent SDK runtime", () => {
           cursor: "c1.app-1.2.0",
           changed: ["cards"],
         });
-        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(first);
-
-        await answerListReads(hostPort);
-        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(first + 1);
-        await answerListReads(hostPort);
-        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(first + 1);
-      });
-
-      it("keeps a failing watch's retry backoff while change checks answer healthily", async () => {
-        client.data.collection("cards").watch(() => undefined, { intervalMs: 1_000 });
-        await answerChangeCheck(hostPort);
-        await answerListReads(hostPort); // last read at 0; the safety read is due at 60 s
-
-        // 60 s: the safety read fails, then retries back off (2 s, 4 s, ...), though checks stay healthy.
-        await failReadsWhileFeedIsHealthy(hostPort, 70);
-
-        // Fixed: reads at 0, 60, then backed-off retries; an unchanged check must not add reads.
-        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(4);
-      });
-
-      it("stops a watch refused for good while a change for it is pending, even after a resync", async () => {
-        client.data.collection("cards").watch(() => undefined);
-        client.data.collection("notes").watch(() => undefined);
-        await answerChangeCheck(hostPort);
-        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(2);
-
-        // A change for cards arrives while its first read is still in flight.
-        await vi.advanceTimersByTimeAsync(3_000);
-        await answerChangeCheck(hostPort, {
-          ...RESYNC_ANSWER,
-          resync: false,
-          cursor: "c1.app-1.1.0",
-          changed: ["cards"],
-        });
-        // The read is refused for good: it must not be sent again.
+        const refused = requestsWithMethod(hostPort, "data.v1.list").find(
+          (request) =>
+            (request.params as { collection: string }).collection === "cards" &&
+            request.id !== undefined &&
+            requestsWithMethod(hostPort, "data.v1.list").indexOf(request) === 2,
+        );
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(3);
         respond(hostPort, {
-          id: requestsWithMethod(hostPort, "data.v1.list").find(
-            (request) => (request.params as { collection: string }).collection === "cards",
-          )?.id,
+          id: refused?.id,
           ok: false,
           error: { code: "PERMISSION_DENIED", message: "no" },
         });
         await vi.advanceTimersByTimeAsync(0);
-        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(2);
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(3);
 
-        // A later resync re-reads the watch that still runs, and not the one refused for good.
-        await answerListReads(hostPort);
+        // A later resync re-reads only the watch that still runs.
         await vi.advanceTimersByTimeAsync(3_000);
         await answerChangeCheck(hostPort, RESYNC_ANSWER);
         const lists = requestsWithMethod(hostPort, "data.v1.list");
-        expect(lists).toHaveLength(3);
+        expect(lists).toHaveLength(4);
         expect(
           lists.filter(
             (request) => (request.params as { collection: string }).collection === "cards",
           ),
-        ).toHaveLength(1);
+        ).toHaveLength(2);
       });
 
       it("stops checking, and reads deferred watches, when the first check is refused for good", async () => {
@@ -1349,17 +1795,595 @@ describe("omnigent SDK runtime", () => {
         expect(requestsWithMethod(hostPort, "data.v1.changes")).toHaveLength(checks);
       });
 
-      it("checks every 15 s, not 3 s, while the tab is hidden", async () => {
-        const hiddenClient = await connected(
-          loadRuntime({ document: { visibilityState: "hidden" } as Document }),
-        );
-        hiddenClient.client.data.collection("cards").watch(() => undefined);
-        await answerChangeCheck(hiddenClient.hostPort);
+      it("sends about two change checks and one list a minute for a page with five watches while idle", async () => {
+        const snapshotsOfA: { items: unknown[] }[] = [];
+        client.data.collection("a").watch((snapshot) => snapshotsOfA.push(snapshot));
+        ["b", "c", "d", "e"].forEach((name) => client.data.collection(name).watch(() => undefined));
+        await answerChangeCheck(hostPort);
+        await answerListReads(hostPort);
+        const sentBefore = requestsOn(hostPort, 0).length;
 
-        await vi.advanceTimersByTimeAsync(14_999);
-        expect(requestsWithMethod(hiddenClient.hostPort, "data.v1.changes")).toHaveLength(1);
+        // Five minutes idle, each check answered with no change.
+        await tick(10, 30_000, () => {
+          answerLatest(hostPort, "data.v1.changes", {
+            ok: true,
+            result: { ...RESYNC_ANSWER, resync: false, changed: [] },
+          });
+        });
+        const methods = requestsOn(hostPort, sentBefore).map(methodOf);
+        const perMinute = (method: string) => methods.filter((sent) => sent === method).length / 5;
+        expect(perMinute("data.v1.changes")).toBe(2);
+        expect(perMinute("data.v1.list")).toBe(1);
+
+        // The safety reads still deliver: the page of collection a arrives to its listener.
+        const readOfA = requestsWithMethod(hostPort, "data.v1.list")
+          .filter((request) => (request.params as { collection: string }).collection === "a")
+          .at(-1);
+        respond(hostPort, {
+          id: readOfA?.id,
+          ok: true,
+          result: { items: [{ id: "a-1", version: "1", value: {} }], nextCursor: null },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(snapshotsOfA.at(-1)?.items.map((item) => (item as { id: string }).id)).toEqual([
+          "a-1",
+        ]);
+      });
+
+      it("sends no change check while the tab is hidden, and checks at once when it shows", async () => {
+        const hiddenDocument = {
+          visibilityState: "hidden",
+          listeners: [] as (() => void)[],
+          addEventListener(type: string, listener: () => void) {
+            if (type === "visibilitychange") this.listeners.push(listener);
+          },
+        };
+        const hidden = await connected(
+          loadRuntime({ document: hiddenDocument as unknown as Document }),
+        );
+        hidden.client.data.collection("cards").watch(() => undefined);
+
+        await vi.advanceTimersByTimeAsync(10 * 60_000);
+        expect(requestsWithMethod(hidden.hostPort, "data.v1.changes")).toHaveLength(0);
+        expect(requestsWithMethod(hidden.hostPort, "data.v1.list")).toHaveLength(0);
+
+        hiddenDocument.visibilityState = "visible";
+        hiddenDocument.listeners.forEach((listener) => listener());
+        await vi.advanceTimersByTimeAsync(0);
+        expect(requestsWithMethod(hidden.hostPort, "data.v1.changes")).toHaveLength(1);
+      });
+
+      it("reads only once both the host and the document show the page, and then delivers the overdue read", async () => {
+        const document = {
+          visibilityState: "visible",
+          listeners: [] as (() => void)[],
+          addEventListener(type: string, listener: () => void) {
+            if (type === "visibilitychange") this.listeners.push(listener);
+          },
+        };
+        const partial = await connected(loadRuntime({ document: document as unknown as Document }));
+        const partialSnapshots: { items: { id: string }[] }[] = [];
+        partial.client.data
+          .collection("cards")
+          .watch((snapshot) => partialSnapshots.push(snapshot));
+        await answerChangeCheck(partial.hostPort);
+        await answerListReads(partial.hostPort); // read at 0; the safety read is due at 300 s
+
+        const sentBeforeHiding = partial.hostPort.peer?.posted.length ?? 0;
+        document.visibilityState = "hidden";
+        document.listeners.forEach((listener) => listener());
+        partial.hostPort.postMessage({ v: 1, kind: "event", event: "ui.visibility", hidden: true });
+        // Six minutes hidden: the safety read is overdue, but nothing is read.
+        await vi.advanceTimersByTimeAsync(6 * 60_000);
+        const sentWhileHidden = partial.hostPort.peer?.posted.length ?? 0;
+        expect(requestsOn(partial.hostPort, sentBeforeHiding).map(methodOf)).toEqual([]);
+
+        // The host shows the page, but the document stays hidden: still nothing is read.
+        partial.hostPort.postMessage({
+          v: 1,
+          kind: "event",
+          event: "ui.visibility",
+          hidden: false,
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(partial.hostPort.peer?.posted.slice(sentWhileHidden)).toEqual([]);
+
+        // The document shows too: the change check and the overdue read go out at once.
+        document.visibilityState = "visible";
+        document.listeners.forEach((listener) => listener());
+        await vi.advanceTimersByTimeAsync(0);
+        expect(requestsOn(partial.hostPort, sentWhileHidden).map(methodOf)).toEqual([
+          "data.v1.changes",
+          "data.v1.list",
+        ]);
+        const readOfCards = requestsWithMethod(partial.hostPort, "data.v1.list").at(-1);
+        respond(partial.hostPort, {
+          id: readOfCards?.id,
+          ok: true,
+          result: { items: [{ id: "card-7", version: "1", value: {} }], nextCursor: null },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(partialSnapshots.at(-1)?.items.map((item) => item.id)).toEqual(["card-7"]);
+      });
+
+      it("reads a change that arrived while hidden as soon as the page shows, without another check", async () => {
+        const document = {
+          visibilityState: "visible",
+          listeners: [] as (() => void)[],
+          addEventListener(type: string, listener: () => void) {
+            if (type === "visibilitychange") this.listeners.push(listener);
+          },
+        };
+        const pending = await connected(loadRuntime({ document: document as unknown as Document }));
+        const cardSnapshots: { items: { id: string }[] }[] = [];
+        pending.client.data.collection("cards").watch((snapshot) => cardSnapshots.push(snapshot));
+        await answerChangeCheck(pending.hostPort);
+        await answerListReads(pending.hostPort); // read at 0; the safety read is due at 300 s
+
+        // A check is outstanding when the page is hidden; its answer reports a change to cards.
+        await vi.advanceTimersByTimeAsync(30_000);
+        const checkId = outstandingRequestId(pending.hostPort, "data.v1.changes");
+        document.visibilityState = "hidden";
+        document.listeners.forEach((listener) => listener());
+        respond(pending.hostPort, {
+          id: checkId,
+          ok: true,
+          result: { ...RESYNC_ANSWER, resync: false, cursor: "c1.app-1.1.0", changed: ["cards"] },
+        });
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(requestsWithMethod(pending.hostPort, "data.v1.list")).toHaveLength(1);
+
+        // Shown again, well before the safety deadline: the held read goes out at once.
+        const sentBeforeShowing = requestsWithMethod(pending.hostPort, "data.v1.list").length;
+        document.visibilityState = "visible";
+        document.listeners.forEach((listener) => listener());
+        await vi.advanceTimersByTimeAsync(0);
+        expect(requestsWithMethod(pending.hostPort, "data.v1.list")).toHaveLength(
+          sentBeforeShowing + 1,
+        );
+
+        respond(pending.hostPort, {
+          id: outstandingRequestId(pending.hostPort, "data.v1.list"),
+          ok: true,
+          result: { items: [{ id: "card-8", version: "1", value: {} }], nextCursor: null },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(cardSnapshots.at(-1)?.items.map((item) => item.id)).toEqual(["card-8"]);
+      });
+
+      it.each([
+        [0, 27_000],
+        [0.999, 32_994],
+      ])(
+        "spreads the idle check with random %s to %s ms, within 10 % of 30 s",
+        async (random, dueMs) => {
+          const early = await connected(loadRuntime({ random: () => random }));
+          early.client.data.collection("cards").watch(() => undefined);
+          await answerChangeCheck(early.hostPort);
+          await answerListReads(early.hostPort);
+
+          await vi.advanceTimersByTimeAsync(dueMs - 1);
+          expect(requestsWithMethod(early.hostPort, "data.v1.changes")).toHaveLength(1);
+          await vi.advanceTimersByTimeAsync(1);
+          expect(requestsWithMethod(early.hostPort, "data.v1.changes")).toHaveLength(2);
+        },
+      );
+
+      it("checks every 30 s while idle, and every 3 s for two minutes after a change", async () => {
+        client.data.collection("cards").watch(() => undefined);
+        await answerChangeCheck(hostPort);
+        await answerListReads(hostPort);
+        await vi.advanceTimersByTimeAsync(29_999);
+        expect(requestsWithMethod(hostPort, "data.v1.changes")).toHaveLength(1);
         await vi.advanceTimersByTimeAsync(1);
-        expect(requestsWithMethod(hiddenClient.hostPort, "data.v1.changes")).toHaveLength(2);
+        expect(requestsWithMethod(hostPort, "data.v1.changes")).toHaveLength(2);
+
+        // The change at 30 s starts the fast window, which ends at 150 s.
+        await answerChangeCheck(hostPort, {
+          ...RESYNC_ANSWER,
+          resync: false,
+          cursor: "c1.app-1.1.0",
+          changed: ["cards"],
+        });
+        await answerListReads(hostPort);
+        const beforeFast = requestsWithMethod(hostPort, "data.v1.changes").length;
+        await answerPeriodicChecks(hostPort, 40, 3_000);
+        expect(requestsWithMethod(hostPort, "data.v1.changes")).toHaveLength(beforeFast + 40);
+
+        await vi.advanceTimersByTimeAsync(29_999);
+        expect(requestsWithMethod(hostPort, "data.v1.changes")).toHaveLength(beforeFast + 40);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(requestsWithMethod(hostPort, "data.v1.changes")).toHaveLength(beforeFast + 41);
+      });
+
+      it("keeps checking every 3 s while an open action's progress answers come every second", async () => {
+        const cardSnapshots: { items: { id: string }[] }[] = [];
+        client.data.collection("cards").watch((snapshot) => cardSnapshots.push(snapshot));
+        await answerChangeCheck(hostPort);
+        await answerListReads(hostPort);
+        const progress = client.agent.watch(() => undefined, { intervalMs: 1_000 });
+        const item = { id: "a1", status: "running", reason: null, action: "run", params: {} };
+        const beforeFast = requestsWithMethod(hostPort, "data.v1.changes").length;
+
+        // Progress answers every second; checks still run every 3 s (at 4, 7 and 10 s).
+        // The check at 7 s reports an outside change to cards, which must still reach its listener.
+        let ticks = 0;
+        await tick(10, 1_000, () => {
+          ticks += 1;
+          answerLatest(hostPort, "agent.v1.progress", { ok: true, result: { items: [item] } });
+          const check = outstandingRequestId(hostPort, "data.v1.changes");
+          if (check !== undefined) {
+            respond(hostPort, {
+              id: check,
+              ok: true,
+              result: {
+                ...RESYNC_ANSWER,
+                resync: false,
+                cursor: `c1.app-1.${ticks}.0`,
+                changed: ticks === 7 ? ["cards"] : [],
+              },
+            });
+          }
+        });
+        expect(requestsWithMethod(hostPort, "data.v1.changes")).toHaveLength(beforeFast + 3);
+        respond(hostPort, {
+          id: outstandingRequestId(hostPort, "data.v1.list"),
+          ok: true,
+          result: { items: [{ id: "card-7", version: "1", value: {} }], nextCursor: null },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(cardSnapshots.at(-1)?.items.map((entry) => entry.id)).toEqual(["card-7"]);
+        progress.dispose();
+      });
+
+      it("keeps the idle cadence while an action watch's first progress reads keep failing", async () => {
+        client.data.collection("cards").watch(() => undefined);
+        await answerChangeCheck(hostPort);
+        await answerListReads(hostPort);
+        const progress = client.agent.watch(() => undefined, { actionIds: ["a1"] });
+        respond(hostPort, {
+          id: requestIdOf(hostPort, "agent.v1.progress"),
+          ok: false,
+          error: { code: "UNAVAILABLE", message: "down" },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        // The progress watch keeps its own retry: the next read comes 6 s after the failure (2 x 3 s).
+        const progressReads = requestsWithMethod(hostPort, "agent.v1.progress").length;
+        await vi.advanceTimersByTimeAsync(5_999);
+        expect(requestsWithMethod(hostPort, "agent.v1.progress")).toHaveLength(progressReads);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(requestsWithMethod(hostPort, "agent.v1.progress")).toHaveLength(progressReads + 1);
+        const before = requestsWithMethod(hostPort, "data.v1.changes").length;
+
+        // A minute of 3 s ticks: the feed is idle, so its checks come at 30 s and 60 s only.
+        await tick(20, 3_000, () => {
+          answerLatest(hostPort, "data.v1.changes", {
+            ok: true,
+            result: { ...RESYNC_ANSWER, resync: false, changed: [] },
+          });
+        });
+        expect(requestsWithMethod(hostPort, "data.v1.changes")).toHaveLength(before + 2);
+        progress.dispose();
+      });
+
+      it("returns checks to the idle cadence once an open action watch is refused for good", async () => {
+        client.data.collection("cards").watch(() => undefined);
+        await answerChangeCheck(hostPort);
+        await answerListReads(hostPort);
+        const progress = client.agent.watch(() => undefined, { actionIds: ["a1"] });
+        const pending = { id: "a1", status: "running", reason: null, action: "run", params: {} };
+        const answerOpen = () => {
+          answerLatest(hostPort, "agent.v1.progress", { ok: true, result: { items: [pending] } });
+          answerLatest(hostPort, "data.v1.changes", {
+            ok: true,
+            result: { ...RESYNC_ANSWER, resync: false, changed: [] },
+          });
+        };
+        const beforeFast = requestsWithMethod(hostPort, "data.v1.changes").length;
+        await tick(5, 3_000, answerOpen);
+        // While the action is open, checks come every 3 s.
+        expect(
+          requestsWithMethod(hostPort, "data.v1.changes").length - beforeFast,
+        ).toBeGreaterThanOrEqual(3);
+
+        // The host refuses the next progress read for good.
+        // The watch's next progress read may not be sent yet: wait until one is outstanding.
+        let progressId = outstandingRequestId(hostPort, "agent.v1.progress");
+        await advanceUntil(
+          () => {
+            progressId = outstandingRequestId(hostPort, "agent.v1.progress");
+            return progressId !== undefined;
+          },
+          1_000,
+          10,
+        );
+        expect(progressId).toBeDefined();
+        respond(hostPort, {
+          id: progressId,
+          ok: false,
+          error: { code: "PERMISSION_DENIED", message: "no" },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        // A check already scheduled at the fast cadence may still run once; after that, idle.
+        await tick(20, 3_000, () =>
+          answerLatest(hostPort, "data.v1.changes", {
+            ok: true,
+            result: { ...RESYNC_ANSWER, resync: false, changed: [] },
+          }),
+        );
+        const idleFrom = requestsWithMethod(hostPort, "data.v1.changes").length;
+        // Two minutes of 3 s ticks: idle checks 30 s apart make four.
+        await tick(40, 3_000, () =>
+          answerLatest(hostPort, "data.v1.changes", {
+            ok: true,
+            result: { ...RESYNC_ANSWER, resync: false, changed: [] },
+          }),
+        );
+        expect(requestsWithMethod(hostPort, "data.v1.changes")).toHaveLength(idleFrom + 4);
+        progress.dispose();
+      });
+
+      it("keeps change checks running while this page keeps writing", async () => {
+        client.data.collection("cards").watch(() => undefined);
+        const noteSnapshots: { items: { id: string }[] }[] = [];
+        client.data.collection("notes").watch((snapshot) => noteSnapshots.push(snapshot));
+        await answerChangeCheck(hostPort);
+        await answerListReads(hostPort);
+        const notesReads = () =>
+          requestsWithMethod(hostPort, "data.v1.list").filter(
+            (request) => (request.params as { collection: string }).collection === "notes",
+          ).length;
+        const notesBefore = notesReads();
+        let writes = 0;
+        let notified = false;
+        let answeredCheckId: unknown = undefined;
+
+        // A write every second for nine seconds; an outside change to notes arrives mid-stream.
+        await tick(9, 1_000, () => {
+          writes += 1;
+          void client.data.collection("cards").create({ title: `write ${writes}` });
+          respond(hostPort, {
+            id: lastRequestId(hostPort),
+            ok: true,
+            result: { id: `card-${writes}`, version: "1" },
+          });
+          // Answer only a check sent since the last answer, so a change is never given to a settled check.
+          const latestCheck = requestsWithMethod(hostPort, "data.v1.changes").at(-1);
+          if (latestCheck === undefined || latestCheck.id === answeredCheckId) {
+            return;
+          }
+          answeredCheckId = latestCheck.id;
+          const changed = !notified && writes >= 5;
+          notified = notified || changed;
+          respond(hostPort, {
+            id: latestCheck.id,
+            ok: true,
+            result: {
+              ...RESYNC_ANSWER,
+              resync: false,
+              cursor: `c1.app-1.${writes}.0`,
+              changed: changed ? ["notes"] : [],
+            },
+          });
+        });
+
+        expect(notified).toBe(true);
+        expect(notesReads()).toBe(notesBefore + 1);
+        const noteRead = requestsWithMethod(hostPort, "data.v1.list")
+          .filter((request) => (request.params as { collection: string }).collection === "notes")
+          .at(-1);
+        respond(hostPort, {
+          id: noteRead?.id,
+          ok: true,
+          result: { items: [{ id: "note-1", version: "1", value: {} }], nextCursor: null },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(noteSnapshots.at(-1)?.items.map((item) => item.id)).toEqual(["note-1"]);
+      });
+
+      it("waits on an initially hidden context until the host shows the page", async () => {
+        const runtime = loadRuntime();
+        const { client: hiddenAtConnect, hostPort: port } = await connected(runtime, {
+          ...CONTEXT,
+          hidden: true,
+        });
+        hiddenAtConnect.data.collection("cards").watch(() => undefined);
+
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(requestsWithMethod(port, "data.v1.changes")).toHaveLength(0);
+
+        port.postMessage({ v: 1, kind: "event", event: "ui.visibility", hidden: false });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(requestsWithMethod(port, "data.v1.changes")).toHaveLength(1);
+      });
+
+      it("reads an own write at once for a watch that is backing off a failed read", async () => {
+        const cardSnapshots: { items: { id: string }[] }[] = [];
+        client.data
+          .collection("cards")
+          .watch((snapshot) => cardSnapshots.push(snapshot), { intervalMs: 1_000 });
+        await answerChangeCheck(hostPort);
+        // The first read fails transiently, so the watch backs off for two seconds.
+        respond(hostPort, {
+          id: requestIdOf(hostPort, "data.v1.list"),
+          ok: false,
+          error: { code: "UNAVAILABLE", message: "down" },
+        });
+        await vi.advanceTimersByTimeAsync(500);
+        const readsBefore = requestsWithMethod(hostPort, "data.v1.list").length;
+
+        const write = client.data.collection("cards").create({ title: "Written during backoff" });
+        respond(hostPort, {
+          id: lastRequestId(hostPort),
+          ok: true,
+          result: { id: "card-5", version: "1" },
+        });
+        await write;
+        await vi.advanceTimersByTimeAsync(0);
+
+        // The read goes out at once, not at the backoff deadline 1.5 s later.
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(readsBefore + 1);
+        respond(hostPort, {
+          id: requestIdOf(hostPort, "data.v1.list"),
+          ok: true,
+          result: { items: [{ id: "card-5", version: "1", value: {} }], nextCursor: null },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(cardSnapshots.at(-1)?.items.map((item) => item.id)).toEqual(["card-5"]);
+      });
+
+      it("sends one change check the moment a write from this page lands, and re-reads only its collection", async () => {
+        const cardSnapshots: { items: { id: string }[] }[] = [];
+        client.data.collection("cards").watch((snapshot) => cardSnapshots.push(snapshot));
+        client.data.collection("notes").watch(() => undefined);
+        await answerChangeCheck(hostPort);
+        await answerListReads(hostPort);
+        const cardsReads = () =>
+          requestsWithMethod(hostPort, "data.v1.list").filter(
+            (request) => (request.params as { collection: string }).collection === "cards",
+          ).length;
+        const notesReads = () =>
+          requestsWithMethod(hostPort, "data.v1.list").filter(
+            (request) => (request.params as { collection: string }).collection === "notes",
+          ).length;
+        const cardsBefore = cardsReads();
+        const notesBefore = notesReads();
+
+        const write = client.data.collection("cards").create({ title: "New card" });
+        respond(hostPort, {
+          id: lastRequestId(hostPort),
+          ok: true,
+          result: { id: "card-1", version: "1" },
+        });
+        await write;
+        await vi.advanceTimersByTimeAsync(0);
+        const latestCardsRead = requestsWithMethod(hostPort, "data.v1.list")
+          .filter((request) => (request.params as { collection: string }).collection === "cards")
+          .at(-1);
+        respond(hostPort, {
+          id: latestCardsRead?.id,
+          ok: true,
+          result: { items: [{ id: "card-1", version: "1", value: {} }], nextCursor: null },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(cardSnapshots.at(-1)?.items.map((item) => item.id)).toEqual(["card-1"]);
+
+        expect(cardsReads()).toBe(cardsBefore + 1);
+        expect(notesReads()).toBe(notesBefore);
+        // The write also starts the fast cadence, so the next check comes 3 s later.
+        const checks = requestsWithMethod(hostPort, "data.v1.changes").length;
+        await vi.advanceTimersByTimeAsync(3_000);
+        expect(requestsWithMethod(hostPort, "data.v1.changes")).toHaveLength(checks + 1);
+      });
+
+      it("sends no poll while Omnigent keeps the page off screen, and polls at once when it shows", async () => {
+        const seen: { status: string }[] = [];
+        client.data.collection("cards").watch((snapshot) => seen.push(snapshot));
+        await answerChangeCheck(hostPort);
+        await answerListReads(hostPort);
+        const sentBefore = requestsOn(hostPort, 0).length;
+
+        hostPort.postMessage({ v: 1, kind: "event", event: "ui.visibility", hidden: true });
+        // Long past the change check, the safety read and every backoff.
+        await vi.advanceTimersByTimeAsync(10 * 60_000);
+        expect(requestsOn(hostPort, sentBefore)).toEqual([]);
+        // Waiting is not failing: the watch still shows what it last read.
+        expect(seen.at(-1)?.status).toBe("live");
+
+        hostPort.postMessage({ v: 1, kind: "event", event: "ui.visibility", hidden: false });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(requestsOn(hostPort, sentBefore).map(methodOf)).toContain("data.v1.changes");
+        // The feed carries on from there at its usual pace.
+        const checks = requestsWithMethod(hostPort, "data.v1.changes").length;
+        answerLatest(hostPort, "data.v1.changes", {
+          ok: true,
+          result: { ...RESYNC_ANSWER, resync: false, changed: [] },
+        });
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(requestsWithMethod(hostPort, "data.v1.changes")).toHaveLength(checks + 1);
+      });
+
+      it("checks at once when the page shows again after a short time off screen", async () => {
+        client.data.collection("cards").watch(() => undefined);
+        await answerChangeCheck(hostPort);
+        await answerListReads(hostPort);
+        const item = { id: "a1", status: "pending", reason: null, action: "run", params: {} };
+        const progress = client.agent.watch(() => undefined, { intervalMs: 30_000 });
+        respond(hostPort, { id: lastRequestId(hostPort), ok: true, result: { items: [item] } });
+        await vi.advanceTimersByTimeAsync(0);
+        const sentBefore = requestsOn(hostPort, 0).length;
+
+        // Off screen for a second: the next change check and progress read are still to come.
+        hostPort.postMessage({ v: 1, kind: "event", event: "ui.visibility", hidden: true });
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(requestsOn(hostPort, sentBefore)).toEqual([]);
+        hostPort.postMessage({ v: 1, kind: "event", event: "ui.visibility", hidden: false });
+        await vi.advanceTimersByTimeAsync(0);
+
+        // Both ask now, rather than waiting out the times they were set before the page left.
+        expect(requestsOn(hostPort, sentBefore).map(methodOf).sort()).toEqual([
+          "agent.v1.progress",
+          "data.v1.changes",
+        ]);
+        progress.dispose();
+      });
+
+      it("asks again, without failing, for a poll Omnigent turned away as the page left the screen", async () => {
+        const seen: { status: string }[] = [];
+        client.data.collection("cards").watch((snapshot) => seen.push(snapshot));
+        await answerChangeCheck(hostPort);
+        await answerListReads(hostPort);
+        // The next change check is on its way when the page is taken off screen.
+        await vi.advanceTimersByTimeAsync(30_000);
+        const checks = requestsWithMethod(hostPort, "data.v1.changes").length;
+        hostPort.postMessage({ v: 1, kind: "event", event: "ui.visibility", hidden: true });
+        answerLatest(hostPort, "data.v1.changes", {
+          ok: false,
+          error: { code: "UNAVAILABLE", message: "This space is not on screen." },
+        });
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(requestsWithMethod(hostPort, "data.v1.changes")).toHaveLength(checks);
+        expect(seen.at(-1)?.status).toBe("live");
+
+        hostPort.postMessage({ v: 1, kind: "event", event: "ui.visibility", hidden: false });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(requestsWithMethod(hostPort, "data.v1.changes")).toHaveLength(checks + 1);
+        expect(seen.at(-1)?.status).toBe("live");
+      });
+
+      it("reads once, not twice, when the page shows again where a read was already waiting", async () => {
+        // A host from before the change feed: the watch reads at its own interval.
+        client.data.collection("cards").watch(() => undefined, { intervalMs: 1_000 });
+        await answerChangeCheck(hostPort, "unsupported");
+        await answerListReads(hostPort);
+        hostPort.postMessage({ v: 1, kind: "event", event: "ui.visibility", hidden: true });
+        // Its next read comes due off screen, and waits there.
+        await vi.advanceTimersByTimeAsync(5_000);
+        const readsBefore = requestsWithMethod(hostPort, "data.v1.list").length;
+
+        hostPort.postMessage({ v: 1, kind: "event", event: "ui.visibility", hidden: false });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(readsBefore + 1);
+        await answerListReads(hostPort);
+        await vi.advanceTimersByTimeAsync(0);
+
+        // The read that waited is the one for the return: its answer starts no second one.
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(readsBefore + 1);
+      });
+
+      it("drops a waiting poll whose watch was disposed while the page was off screen", async () => {
+        const watch = client.data.collection("cards").watch(() => undefined);
+        await answerChangeCheck(hostPort);
+        await answerListReads(hostPort);
+        hostPort.postMessage({ v: 1, kind: "event", event: "ui.visibility", hidden: true });
+        await vi.advanceTimersByTimeAsync(60_000);
+        const sentBefore = requestsOn(hostPort, 0).length;
+        watch.dispose();
+
+        hostPort.postMessage({ v: 1, kind: "event", event: "ui.visibility", hidden: false });
+        await vi.advanceTimersByTimeAsync(60_000);
+
+        expect(requestsOn(hostPort, sentBefore).map(methodOf).filter(Boolean)).toEqual([]);
       });
     });
 
@@ -1396,6 +2420,354 @@ describe("omnigent SDK runtime", () => {
       watch.dispose();
       await vi.advanceTimersByTimeAsync(60_000);
       expect(progressRequests()).toHaveLength(2);
+    });
+
+    it.each(["sent", "merged"] as const)(
+      "reconciles pending progress after a %s receipt across APIs",
+      async (delivery) => {
+        const pending = { ...RUNNING_ITEM, status: "pending" };
+        const viewer: { status: string; items: { id: string; status: string }[] }[] = [];
+        const single: { action: { id: string; status: string } | null }[] = [];
+        const viewerWatch = client.agent.watch((snapshot) => viewer.push(snapshot));
+        respond(hostPort, {
+          id: requestIdOf(hostPort, "agent.v1.progress"),
+          ok: true,
+          result: { items: [pending] },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        const singleWatch = client.agent.watch("a1", (snapshot) => single.push(snapshot));
+        respond(hostPort, {
+          id: requestIdOf(hostPort, "agent.v1.progress"),
+          ok: true,
+          result: { items: [pending] },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        const request = client.agent.request("run_card", {});
+        const staleRead = requestIdOf(hostPort, "agent.v1.progress");
+        const progressBeforeReceipt = requestsWithMethod(hostPort, "agent.v1.progress").length;
+        respond(hostPort, {
+          id: requestIdOf(hostPort, "agent.v1.request"),
+          ok: true,
+          result: { actionId: "a1", delivery },
+        });
+        const receipt = await request;
+        expect(viewer[viewer.length - 1].items[0].status).toBe("queued");
+        expect(single[single.length - 1].action?.status).toBe("queued");
+        const viewerRead = requestsWithMethod(hostPort, "agent.v1.progress")
+          .slice(progressBeforeReceipt)
+          .filter((message) => (message.params as { actionIds: string[] }).actionIds.length === 0)
+          .at(-1);
+        expect(viewerRead).toBeDefined();
+        expect(viewerRead?.id).not.toBe(staleRead);
+        const viewerUpdates = viewer.length;
+        respond(hostPort, { id: viewerRead?.id, ok: true, result: { items: [pending] } });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(viewer).toHaveLength(viewerUpdates + 1);
+        expect(viewer[viewer.length - 1].items[0].status).toBe("queued");
+        const progress = client.agent.progress(["a1"]);
+        respond(hostPort, {
+          id: requestIdOf(hostPort, "agent.v1.progress"),
+          ok: true,
+          result: { items: [pending] },
+        });
+        expect((await progress).items[0].status).toBe("queued");
+        const receiptUpdates: { action: { status: string } | null }[] = [];
+        const receiptWatch = receipt.watch((snapshot) => receiptUpdates.push(snapshot));
+        respond(hostPort, {
+          id: requestIdOf(hostPort, "agent.v1.progress"),
+          ok: true,
+          result: { items: [pending] },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(receiptUpdates[receiptUpdates.length - 1].action?.status).toBe("queued");
+        receiptWatch.refresh();
+        respond(hostPort, {
+          id: requestIdOf(hostPort, "agent.v1.progress"),
+          ok: true,
+          result: { items: [RUNNING_ITEM] },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        const afterConfirmation = client.agent.progress(["a1"]);
+        respond(hostPort, {
+          id: requestIdOf(hostPort, "agent.v1.progress"),
+          ok: true,
+          result: { items: [pending] },
+        });
+        expect((await afterConfirmation).items[0].status).toBe("queued");
+        viewerWatch.dispose();
+        singleWatch.dispose();
+        receiptWatch.dispose();
+      },
+    );
+
+    it("keeps a delivered correction when overlapping watches observe different progress", async () => {
+      const pending = { ...RUNNING_ITEM, status: "pending" };
+      const firstUpdates: { action: { status: string } | null }[] = [];
+      const secondUpdates: { status: string; action: { status: string } | null }[] = [];
+      const first = client.agent.watch("a1", (snapshot) => firstUpdates.push(snapshot));
+      const firstRead = requestIdOf(hostPort, "agent.v1.progress");
+      const second = client.agent.watch("a1", (snapshot) => secondUpdates.push(snapshot));
+      const secondRead = requestIdOf(hostPort, "agent.v1.progress");
+      respond(hostPort, { id: firstRead, ok: true, result: { items: [pending] } });
+      respond(hostPort, { id: secondRead, ok: true, result: { items: [pending] } });
+      await vi.advanceTimersByTimeAsync(0);
+
+      const progressBeforeReceipt = requestsWithMethod(hostPort, "agent.v1.progress").length;
+      const request = client.agent.request("run_card", {});
+      respond(hostPort, {
+        id: requestIdOf(hostPort, "agent.v1.request"),
+        ok: true,
+        result: { actionId: "a1", delivery: "sent" },
+      });
+      await request;
+      expect(secondUpdates.at(-1)?.action?.status).toBe("queued");
+      const refreshes = requestsWithMethod(hostPort, "agent.v1.progress").slice(
+        progressBeforeReceipt,
+      );
+      expect(refreshes).toHaveLength(2);
+      respond(hostPort, { id: refreshes[0].id, ok: true, result: { items: [RUNNING_ITEM] } });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(firstUpdates.at(-1)?.action?.status).toBe("running");
+
+      const beforeReemit = secondUpdates.length;
+      hostPort.postMessage({ v: 1, kind: "event", event: "agent.starting", starting: true });
+      hostPort.postMessage({ v: 1, kind: "event", event: "agent.starting", starting: false });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(secondUpdates).toHaveLength(beforeReemit + 1);
+      expect(secondUpdates.at(-1)).toMatchObject({
+        status: "loading",
+        action: { status: "queued" },
+      });
+      first.dispose();
+      second.dispose();
+    });
+
+    it("keeps pending progress for a starting receipt", async () => {
+      const updates: { items: { status: string }[] }[] = [];
+      const watch = client.agent.watch((snapshot) => updates.push(snapshot));
+      const request = client.agent.request("run_card", {});
+      respond(hostPort, {
+        id: requestIdOf(hostPort, "agent.v1.request"),
+        ok: true,
+        result: { actionId: "a1", delivery: "starting" },
+      });
+      await request;
+      respond(hostPort, {
+        id: requestIdOf(hostPort, "agent.v1.progress"),
+        ok: true,
+        result: { items: [{ ...RUNNING_ITEM, status: "pending" }] },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(updates[updates.length - 1].items[0].status).toBe("pending");
+      watch.dispose();
+    });
+
+    it("keeps the correction when an action finishes unreported", async () => {
+      const status = "finished_unreported";
+      const request = client.agent.request("run_card", {});
+      respond(hostPort, {
+        id: requestIdOf(hostPort, "agent.v1.request"),
+        ok: true,
+        result: { actionId: "a1", delivery: "sent" },
+      });
+      await request;
+      const confirmed = client.agent.progress(["a1"]);
+      respond(hostPort, {
+        id: requestIdOf(hostPort, "agent.v1.progress"),
+        ok: true,
+        result: { items: [{ ...RUNNING_ITEM, status }] },
+      });
+      expect((await confirmed).items[0].status).toBe(status);
+      const later = client.agent.progress(["a1"]);
+      respond(hostPort, {
+        id: requestIdOf(hostPort, "agent.v1.progress"),
+        ok: true,
+        result: { items: [{ ...RUNNING_ITEM, status: "pending" }] },
+      });
+      expect((await later).items[0].status).toBe("queued");
+    });
+
+    it("expires the sent-receipt correction", async () => {
+      const request = client.agent.request("run_card", {});
+      respond(hostPort, {
+        id: requestIdOf(hostPort, "agent.v1.request"),
+        ok: true,
+        result: { actionId: "a1", delivery: "sent" },
+      });
+      await request;
+      vi.setSystemTime(Date.now() + 60_001);
+      const progress = client.agent.progress(["a1"]);
+      respond(hostPort, {
+        id: requestIdOf(hostPort, "agent.v1.progress"),
+        ok: true,
+        result: { items: [{ ...RUNNING_ITEM, status: "pending" }] },
+      });
+      expect((await progress).items[0].status).toBe("pending");
+    });
+
+    it("bounds remembered sent receipts", async () => {
+      await Array.from({ length: 101 }, (_, index) => index).reduce(async (previous, index) => {
+        await previous;
+        const request = client.agent.request("run_card", {});
+        respond(hostPort, {
+          id: requestIdOf(hostPort, "agent.v1.request"),
+          ok: true,
+          result: { actionId: `a${index}`, delivery: "sent" },
+        });
+        await request;
+      }, Promise.resolve());
+      const progress = client.agent.progress(["a0", "a100"]);
+      respond(hostPort, {
+        id: requestIdOf(hostPort, "agent.v1.progress"),
+        ok: true,
+        result: {
+          items: [
+            { ...RUNNING_ITEM, id: "a0", status: "pending" },
+            { ...RUNNING_ITEM, id: "a100", status: "pending" },
+          ],
+        },
+      });
+      expect((await progress).items.map((item) => item.status)).toEqual(["pending", "queued"]);
+    });
+
+    it("refreshes all action watches before clearing session starting", async () => {
+      const actionSnapshots: { status: string; items: { status: string }[] }[] = [];
+      const watch = client.agent.watch((snapshot) => actionSnapshots.push(snapshot));
+      const pending = { ...RUNNING_ITEM, status: "pending" };
+      respond(hostPort, {
+        id: requestIdOf(hostPort, "agent.v1.progress"),
+        ok: true,
+        result: { items: [pending] },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      const single = client.agent.watch("a1", () => undefined);
+      respond(hostPort, {
+        id: requestIdOf(hostPort, "agent.v1.progress"),
+        ok: true,
+        result: { items: [pending] },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      hostPort.postMessage({ v: 1, kind: "event", event: "agent.starting", starting: true });
+      await vi.advanceTimersByTimeAsync(0);
+      hostPort.postMessage({ v: 1, kind: "event", event: "agent.starting", starting: false });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(client.agent.starting()).toBe(true);
+      await expect(client.agent.request("run_card", {})).rejects.toMatchObject({
+        code: "UNAVAILABLE",
+      });
+      expect(requestsWithMethod(hostPort, "agent.v1.request")).toHaveLength(0);
+      expect(actionSnapshots.map((snapshot) => snapshot.status)).toEqual([
+        "loading",
+        "live",
+        "loading",
+      ]);
+      expect(actionSnapshots[actionSnapshots.length - 1].items[0].status).toBe("pending");
+      const requests = progressRequestsOn(hostPort).slice(-2) as { id: string }[];
+      expect(requests).toHaveLength(2);
+      respond(hostPort, { id: requests[0].id, ok: true, result: { items: [pending] } });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(client.agent.starting()).toBe(true);
+      expect(actionSnapshots[actionSnapshots.length - 1].items[0].status).toBe("pending");
+      respond(hostPort, { id: requests[1].id, ok: true, result: { items: [pending] } });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(client.agent.starting()).toBe(false);
+      expect(actionSnapshots.filter((snapshot) => snapshot.status === "live")).toHaveLength(2);
+      watch.dispose();
+      single.dispose();
+    });
+
+    it("waits for a watch added while session-start refresh is in flight", async () => {
+      const first = client.agent.watch(() => undefined);
+      hostPort.postMessage({ v: 1, kind: "event", event: "agent.starting", starting: true });
+      hostPort.postMessage({ v: 1, kind: "event", event: "agent.starting", starting: false });
+      await vi.advanceTimersByTimeAsync(0);
+      const firstRead = requestIdOf(hostPort, "agent.v1.progress");
+      const beforeAdded = progressRequestsOn(hostPort).length;
+      const addedSnapshots: string[] = [];
+      const added = client.agent.watch("a1", (snapshot) => addedSnapshots.push(snapshot.status));
+      expect(progressRequestsOn(hostPort).slice(beforeAdded)).toHaveLength(1);
+      expect(addedSnapshots).toEqual(["loading"]);
+      const addedRead = requestIdOf(hostPort, "agent.v1.progress");
+      respond(hostPort, { id: firstRead, ok: true, result: { items: [] } });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(client.agent.starting()).toBe(true);
+      respond(hostPort, { id: addedRead, ok: true, result: { items: [RUNNING_ITEM] } });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(client.agent.starting()).toBe(false);
+      expect(addedSnapshots).toEqual(["loading", "live"]);
+      first.dispose();
+      added.dispose();
+    });
+
+    it("releases the starting guard when a refreshed watch errors or is disposed", async () => {
+      const watch = client.agent.watch(() => undefined);
+      hostPort.postMessage({ v: 1, kind: "event", event: "agent.starting", starting: true });
+      hostPort.postMessage({ v: 1, kind: "event", event: "agent.starting", starting: false });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(client.agent.starting()).toBe(true);
+      respond(hostPort, {
+        id: requestIdOf(hostPort, "agent.v1.progress"),
+        ok: false,
+        error: { code: "UNAVAILABLE", message: "down" },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(client.agent.starting()).toBe(false);
+      hostPort.postMessage({ v: 1, kind: "event", event: "agent.starting", starting: true });
+      hostPort.postMessage({ v: 1, kind: "event", event: "agent.starting", starting: false });
+      await vi.advanceTimersByTimeAsync(0);
+      watch.dispose();
+      expect(client.agent.starting()).toBe(false);
+    });
+
+    it("preserves cancellation for an action while the session is starting", async () => {
+      hostPort.postMessage({ v: 1, kind: "event", event: "agent.starting", starting: true });
+      await vi.advanceTimersByTimeAsync(0);
+      const controller = new AbortController();
+      controller.abort();
+      await expect(
+        client.agent.request("run_card", {}, { signal: controller.signal }),
+      ).rejects.toMatchObject({ code: "CANCELLED" });
+      expect(requestsWithMethod(hostPort, "agent.v1.request")).toHaveLength(0);
+      client.dispose();
+      await expect(client.agent.request("run_card", {})).rejects.toMatchObject({
+        code: "DISPOSED",
+      });
+    });
+
+    it("bounds the starting guard even when a new watch arrives near the deadline", async () => {
+      const first = client.agent.watch(() => undefined);
+      hostPort.postMessage({ v: 1, kind: "event", event: "agent.starting", starting: true });
+      hostPort.postMessage({ v: 1, kind: "event", event: "agent.starting", starting: false });
+      await vi.advanceTimersByTimeAsync(14_000);
+      const added = client.agent.watch("a1", () => undefined);
+      expect(client.agent.starting()).toBe(true);
+      await vi.advanceTimersByTimeAsync(SPACE_LIMITS.defaultDeadlineMs - 14_000);
+      expect(client.agent.starting()).toBe(false);
+      first.dispose();
+      added.dispose();
+    });
+
+    it("does not clear a newer session start when an older refresh finishes", async () => {
+      const watch = client.agent.watch(() => undefined);
+      hostPort.postMessage({ v: 1, kind: "event", event: "agent.starting", starting: true });
+      hostPort.postMessage({ v: 1, kind: "event", event: "agent.starting", starting: false });
+      await vi.advanceTimersByTimeAsync(0);
+      const old = requestIdOf(hostPort, "agent.v1.progress");
+      hostPort.postMessage({ v: 1, kind: "event", event: "agent.starting", starting: true });
+      await vi.advanceTimersByTimeAsync(0);
+      respond(hostPort, { id: old, ok: true, result: { items: [] } });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(client.agent.starting()).toBe(true);
+      hostPort.postMessage({ v: 1, kind: "event", event: "agent.starting", starting: false });
+      await vi.advanceTimersByTimeAsync(0);
+      respond(hostPort, {
+        id: requestIdOf(hostPort, "agent.v1.progress"),
+        ok: true,
+        result: { items: [] },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(client.agent.starting()).toBe(false);
+      watch.dispose();
     });
 
     it("keeps one poll running when its listener refreshes the watch", async () => {
@@ -1484,10 +2856,11 @@ describe("omnigent SDK runtime", () => {
           result: { actionId: "a1", delivery: "sent" },
         });
         await request;
-
+        // The receipt refreshes the watch again to reconcile a preceding snapshot.
+        expect(progressRequests()).toHaveLength(3);
         await answer([RUNNING_ITEM]);
         await vi.advanceTimersByTimeAsync(3_000);
-        expect(progressRequests()).toHaveLength(3);
+        expect(progressRequests()).toHaveLength(4);
         watch.dispose();
       });
 
@@ -1520,10 +2893,10 @@ describe("omnigent SDK runtime", () => {
           result: { actionId: "a1", delivery: "sent" },
         });
         await request;
-        // The action is not visible yet: the requested cadence still holds.
+        // The receipt refreshes once; an empty answer still keeps the requested cadence.
         await answer([]);
         await vi.advanceTimersByTimeAsync(3_000);
-        expect(progressRequests()).toHaveLength(3);
+        expect(progressRequests()).toHaveLength(4);
 
         // Answers at 3 s to 57 s each schedule the next poll 3 s later, all inside the 60 s window.
         const withinWindow = Array.from({ length: 19 }, () => 0);
@@ -1554,10 +2927,10 @@ describe("omnigent SDK runtime", () => {
           result: { actionId: "a1", delivery: "sent" },
         });
         await request;
-        // The watch's first answer shows nothing yet; it still polls at the requested cadence.
+        // The receipt refreshes the first read; an empty answer keeps the requested cadence.
         await answer([]);
         await vi.advanceTimersByTimeAsync(3_000);
-        expect(progressRequests()).toHaveLength(2);
+        expect(progressRequests()).toHaveLength(3);
         watch.dispose();
       });
 
@@ -1620,20 +2993,117 @@ describe("omnigent SDK runtime", () => {
         watch.dispose();
       });
 
-      it("keeps the hidden-tab backoff on the idle cadence", async () => {
-        const hidden = loadRuntime({
-          document: { visibilityState: "hidden" } as unknown as Document,
+      it("delivers an action read that was outstanding across a hide and show, without sending another", async () => {
+        const visibleDocument = {
+          visibilityState: "visible",
+          listeners: [] as (() => void)[],
+          addEventListener(type: string, listener: () => void) {
+            if (type === "visibilitychange") this.listeners.push(listener);
+          },
+        };
+        const runtime = await connected(
+          loadRuntime({ document: visibleDocument as unknown as Document }),
+        );
+        const readSnapshots: { status: string; items: unknown[] }[] = [];
+        const watch = runtime.client.agent.watch((snapshot) => readSnapshots.push(snapshot), {
+          actionIds: ["a1"],
         });
+        const readId = requestIdOf(runtime.hostPort, "agent.v1.progress");
+        const sentBefore = requestsWithMethod(runtime.hostPort, "agent.v1.progress").length;
+
+        visibleDocument.visibilityState = "hidden";
+        visibleDocument.listeners.forEach((listener) => listener());
+        visibleDocument.visibilityState = "visible";
+        visibleDocument.listeners.forEach((listener) => listener());
+        await vi.advanceTimersByTimeAsync(0);
+        expect(requestsWithMethod(runtime.hostPort, "agent.v1.progress")).toHaveLength(sentBefore);
+
+        respond(runtime.hostPort, { id: readId, ok: true, result: { items: [ITEM] } });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(readSnapshots.at(-1)).toMatchObject({ status: "live" });
+        expect(readSnapshots.at(-1)?.items).toEqual([ITEM]);
+        watch.dispose();
+      });
+
+      it("delivers a collection read that answers while the page is hidden", async () => {
+        const hiddenLater = {
+          visibilityState: "visible",
+          listeners: [] as (() => void)[],
+          addEventListener(type: string, listener: () => void) {
+            if (type === "visibilitychange") this.listeners.push(listener);
+          },
+        };
+        const runtime = await connected(
+          loadRuntime({ document: hiddenLater as unknown as Document }),
+        );
+        const cardSnapshots: { items: { id: string }[] }[] = [];
+        runtime.client.data
+          .collection("cards")
+          .watch((snapshot) => cardSnapshots.push(snapshot), { intervalMs: 1_000 });
+        await answerChangeCheck(runtime.hostPort);
+        const readId = outstandingRequestId(runtime.hostPort, "data.v1.list");
+        const readsBefore = requestsWithMethod(runtime.hostPort, "data.v1.list").length;
+
+        hiddenLater.visibilityState = "hidden";
+        hiddenLater.listeners.forEach((listener) => listener());
+        respond(runtime.hostPort, {
+          id: readId,
+          ok: true,
+          result: { items: [{ id: "card-2", version: "1", value: {} }], nextCursor: null },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(cardSnapshots.at(-1)?.items.map((item) => item.id)).toEqual(["card-2"]);
+        expect(requestsWithMethod(runtime.hostPort, "data.v1.list")).toHaveLength(readsBefore);
+      });
+
+      it("delivers a successful action read that answers while the page is hidden", async () => {
+        const hiddenLater = {
+          visibilityState: "visible",
+          listeners: [] as (() => void)[],
+          addEventListener(type: string, listener: () => void) {
+            if (type === "visibilitychange") this.listeners.push(listener);
+          },
+        };
+        const runtime = await connected(
+          loadRuntime({ document: hiddenLater as unknown as Document }),
+        );
+        const readSnapshots: { status: string; items: unknown[] }[] = [];
+        const watch = runtime.client.agent.watch((snapshot) => readSnapshots.push(snapshot), {
+          actionIds: ["a1"],
+        });
+        const readId = requestIdOf(runtime.hostPort, "agent.v1.progress");
+        const sentBefore = requestsWithMethod(runtime.hostPort, "agent.v1.progress").length;
+
+        hiddenLater.visibilityState = "hidden";
+        hiddenLater.listeners.forEach((listener) => listener());
+        respond(runtime.hostPort, { id: readId, ok: true, result: { items: [ITEM] } });
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(readSnapshots.at(-1)?.items).toEqual([ITEM]);
+        expect(requestsWithMethod(runtime.hostPort, "agent.v1.progress")).toHaveLength(sentBefore);
+        watch.dispose();
+      });
+
+      it("sends no action read while the tab is hidden, and reads at once when it shows", async () => {
+        const hiddenDocument = {
+          visibilityState: "hidden",
+          listeners: [] as (() => void)[],
+          addEventListener(type: string, listener: () => void) {
+            if (type === "visibilitychange") this.listeners.push(listener);
+          },
+        };
+        const hidden = loadRuntime({ document: hiddenDocument as unknown as Document });
         const { client: hiddenClient, hostPort: hiddenPort } = await connected(hidden);
         const watch = hiddenClient.agent.watch(() => undefined, { intervalMs: 3_000 });
-        const hiddenProgress = () => progressRequestsOn(hiddenPort);
-        respond(hiddenPort, { id: lastRequestId(hiddenPort), ok: true, result: { items: [] } });
+
+        await vi.advanceTimersByTimeAsync(10 * 60_000);
+        expect(progressRequestsOn(hiddenPort)).toHaveLength(0);
+
+        hiddenDocument.visibilityState = "visible";
+        hiddenDocument.listeners.forEach((listener) => listener());
         await vi.advanceTimersByTimeAsync(0);
-        // Idle 30 s, multiplied by the hidden-tab factor of 5.
-        await vi.advanceTimersByTimeAsync(149_000);
-        expect(hiddenProgress()).toHaveLength(1);
-        await vi.advanceTimersByTimeAsync(1_000);
-        expect(hiddenProgress()).toHaveLength(2);
+        expect(progressRequestsOn(hiddenPort)).toHaveLength(1);
         watch.dispose();
       });
     });
@@ -1742,6 +3212,29 @@ describe("omnigent SDK runtime", () => {
 describe("omnigent SDK pending input", () => {
   const SESSIONS_CONTEXT: SpaceInitContext = { ...CONTEXT, capabilities: ["sessions.read"] };
   const waiting = { sessionId: "s1", kind: "permission", count: 2, since: 1700000000 };
+  const NO_CHANGE = { answeredSessionIds: [] };
+
+  it("tells each listener which sessions the viewer answered", async () => {
+    const runtime = loadRuntime();
+    const { hostPort, client } = await connected(runtime, SESSIONS_CONTEXT);
+    const listener = vi.fn();
+    client.sessions.onPendingInputChange(listener);
+    await vi.waitFor(() =>
+      expect(lastFrameMessage(hostPort)).toMatchObject({ method: "sessions.v1.pendingInput" }),
+    );
+    respond(hostPort, { id: lastRequestId(hostPort), ok: true, result: { items: [waiting] } });
+    await vi.waitFor(() => expect(listener).toHaveBeenCalledWith([waiting], NO_CHANGE));
+    hostPort.postMessage({
+      v: 1,
+      kind: "event",
+      event: "sessions.pendingInput",
+      items: [],
+      answered: ["s1"],
+    });
+    await vi.waitFor(() =>
+      expect(listener).toHaveBeenLastCalledWith([], { answeredSessionIds: ["s1"] }),
+    );
+  });
 
   it("subscribes once, hands every listener the host's reports, and stops calling after unsubscribe", async () => {
     const runtime = loadRuntime();
@@ -1761,13 +3254,128 @@ describe("omnigent SDK pending input", () => {
       requestsOn(hostPort, 0).filter((sent) => JSON.stringify(sent).includes("pendingInput")),
     ).toHaveLength(1);
     respond(hostPort, { id: lastRequestId(hostPort), ok: true, result: { items: [waiting] } });
-    await vi.waitFor(() => expect(second).toHaveBeenCalledWith([waiting]));
-    expect(first).toHaveBeenCalledWith([waiting]);
+    await vi.waitFor(() => expect(second).toHaveBeenCalledWith([waiting], NO_CHANGE));
+    expect(first).toHaveBeenCalledWith([waiting], NO_CHANGE);
 
     stopFirst();
     hostPort.postMessage({ v: 1, kind: "event", event: "sessions.pendingInput", items: [] });
-    await vi.waitFor(() => expect(second).toHaveBeenLastCalledWith([]));
+    await vi.waitFor(() => expect(second).toHaveBeenLastCalledWith([], NO_CHANGE));
     expect(first).toHaveBeenCalledTimes(1);
+  });
+
+  describe("while the viewer decides whether to let the space see their sessions", () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("holds a session call's deadline until the decision, then runs it from a full deadline", async () => {
+      const runtime = loadRuntime();
+      const { hostPort, client } = await connected(runtime, SESSIONS_CONTEXT);
+      let outcome = "pending";
+      client.sessions.list({ limit: 5 }, { timeoutMs: 1_000 }).then(
+        () => {
+          outcome = "listed";
+        },
+        (error: { code: string }) => {
+          outcome = error.code;
+        },
+      );
+      await vi.advanceTimersByTimeAsync(0);
+
+      hostPort.postMessage({ v: 1, kind: "event", event: "sessions.consent", pending: true });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(outcome).toBe("pending");
+
+      hostPort.postMessage({ v: 1, kind: "event", event: "sessions.consent", pending: false });
+      await vi.advanceTimersByTimeAsync(999);
+      expect(outcome).toBe("pending");
+      await vi.advanceTimersByTimeAsync(1);
+      expect(outcome).toBe("DEADLINE_EXCEEDED");
+    });
+
+    it("keeps a session call that starts meanwhile without a deadline until the decision", async () => {
+      const runtime = loadRuntime();
+      const { hostPort, client } = await connected(runtime, SESSIONS_CONTEXT);
+      hostPort.postMessage({ v: 1, kind: "event", event: "sessions.consent", pending: true });
+      let outcome = "pending";
+      client.sessions.list({ limit: 5 }, { timeoutMs: 1_000 }).then(
+        () => {
+          outcome = "listed";
+        },
+        (error: { code: string }) => {
+          outcome = error.code;
+        },
+      );
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(outcome).toBe("pending");
+
+      hostPort.postMessage({ v: 1, kind: "event", event: "sessions.consent", pending: false });
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(outcome).toBe("DEADLINE_EXCEEDED");
+    });
+
+    it.each(["summary", "list", "forProject"] as const)(
+      "holds a tickets.%s call's deadline, started before or during the decision",
+      async (method) => {
+        const runtime = loadRuntime();
+        const { hostPort, client } = await connected(runtime, {
+          ...CONTEXT,
+          capabilities: ["tickets.read"],
+          ticketsAvailable: true,
+        });
+        const outcomes = { before: "pending", during: "pending" };
+        const start = (key: "before" | "during") =>
+          (method === "summary"
+            ? client.tickets.summary({ timeoutMs: 1_000 })
+            : method === "list"
+              ? client.tickets.list({}, { timeoutMs: 1_000 })
+              : client.tickets.forProject("project-2").list({}, { timeoutMs: 1_000 })
+          ).then(
+            () => {
+              outcomes[key] = "read";
+            },
+            (error: { code: string }) => {
+              outcomes[key] = error.code;
+            },
+          );
+
+        start("before");
+        await vi.advanceTimersByTimeAsync(0);
+        hostPort.postMessage({ v: 1, kind: "event", event: "sessions.consent", pending: true });
+        await vi.advanceTimersByTimeAsync(0);
+        start("during");
+        // Well past the ordinary deadline, both still wait for the viewer.
+        await vi.advanceTimersByTimeAsync(20_000);
+        expect(outcomes).toEqual({ before: "pending", during: "pending" });
+
+        hostPort.postMessage({ v: 1, kind: "event", event: "sessions.consent", pending: false });
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(outcomes).toEqual({ before: "DEADLINE_EXCEEDED", during: "DEADLINE_EXCEEDED" });
+      },
+    );
+
+    it("does not hold a data call's deadline", async () => {
+      const runtime = loadRuntime();
+      const { hostPort, client } = await connected(runtime);
+      hostPort.postMessage({ v: 1, kind: "event", event: "sessions.consent", pending: true });
+      let outcome = "pending";
+      client.data
+        .collection("cards")
+        .get("c1", { timeoutMs: 1_000 })
+        .then(
+          () => {
+            outcome = "read";
+          },
+          (error: { code: string }) => {
+            outcome = error.code;
+          },
+        );
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(outcome).toBe("DEADLINE_EXCEEDED");
+    });
   });
 
   it("never hands a listener an older report after a newer one", async () => {
@@ -1786,12 +3394,12 @@ describe("omnigent SDK pending input", () => {
     const late = vi.fn();
     client.sessions.onPendingInputChange(late);
     hostPort.postMessage({ v: 1, kind: "event", event: "sessions.pendingInput", items: [] });
-    await vi.waitFor(() => expect(late).toHaveBeenCalledWith([]));
+    await vi.waitFor(() => expect(late).toHaveBeenCalledWith([], NO_CHANGE));
     await new Promise((resolve) => {
       setTimeout(resolve, 5);
     });
 
-    expect(late.mock.calls).toEqual([[[]]]);
+    expect(late.mock.calls).toEqual([[[], NO_CHANGE]]);
   });
 
   it("tells onError when the viewer did not allow it", async () => {
@@ -1878,6 +3486,247 @@ describe("omnigent SDK pending input", () => {
     await expect(shown).resolves.toEqual({ answered: true });
   });
 
+  describe("focus after the answer UI closes", () => {
+    // Focus waits for the space to settle its re-render, so a negative check waits past that.
+    const FOCUS_SETTLE_MS = 150;
+    /** A stand-in element the viewer clicked, whose focus the runtime can return to. */
+    function focusableTrigger() {
+      return { isConnected: true, focus: vi.fn() };
+    }
+    const anchor = {
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 1, height: 1 }),
+    } as unknown as Element;
+
+    async function showFrom(trigger: ReturnType<typeof focusableTrigger> | null) {
+      const document = { visibilityState: "visible", activeElement: trigger as unknown };
+      const runtime = loadRuntime({ document: document as unknown as Document });
+      const { hostPort, client } = await connected(runtime, SESSIONS_CONTEXT);
+      const shown = client.sessions.showPendingInput("s1", { anchor });
+      await vi.waitFor(() =>
+        expect(lastFrameMessage(hostPort)).toMatchObject({
+          method: "sessions.v1.showPendingInput",
+        }),
+      );
+      respond(hostPort, { id: lastRequestId(hostPort), ok: true, result: { token: "t1" } });
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0);
+      });
+      return { hostPort, client, shown, document };
+    }
+
+    it("focuses the element that opened it when the host asks for focus back", async () => {
+      const trigger = focusableTrigger();
+      const { hostPort, shown } = await showFrom(trigger);
+
+      hostPort.postMessage({
+        v: 1,
+        kind: "event",
+        event: "sessions.pendingInputClosed",
+        token: "t1",
+        answered: true,
+      });
+      await expect(shown).resolves.toEqual({ answered: true });
+      hostPort.postMessage({
+        v: 1,
+        kind: "event",
+        event: "sessions.pendingInputFocus",
+        token: "t1",
+      });
+      await vi.waitFor(() => expect(trigger.focus).toHaveBeenCalledTimes(1));
+    });
+
+    it("focuses the supplied anchor when document.body remained active on open", async () => {
+      const body = { isConnected: true, focus: vi.fn() };
+      const anchorButton = {
+        isConnected: true,
+        focus: vi.fn(),
+        getBoundingClientRect: () => ({ left: 10, top: 20, width: 40, height: 20 }),
+      };
+      const document = {
+        visibilityState: "visible",
+        body,
+        activeElement: body as unknown,
+      };
+      const runtime = loadRuntime({ document: document as unknown as Document });
+      const { hostPort, client } = await connected(runtime, SESSIONS_CONTEXT);
+      const shown = client.sessions.showPendingInput("s1", {
+        anchor: anchorButton as unknown as Element,
+      });
+      await vi.waitFor(() =>
+        expect(lastFrameMessage(hostPort)).toMatchObject({
+          method: "sessions.v1.showPendingInput",
+        }),
+      );
+      respond(hostPort, { id: lastRequestId(hostPort), ok: true, result: { token: "t1" } });
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0);
+      });
+
+      hostPort.postMessage({
+        v: 1,
+        kind: "event",
+        event: "sessions.pendingInputClosed",
+        token: "t1",
+        answered: false,
+      });
+      await expect(shown).resolves.toEqual({ answered: false });
+      hostPort.postMessage({
+        v: 1,
+        kind: "event",
+        event: "sessions.pendingInputFocus",
+        token: "t1",
+      });
+      await vi.waitFor(() => expect(anchorButton.focus).toHaveBeenCalledTimes(1));
+      expect(body.focus).not.toHaveBeenCalled();
+    });
+
+    it("leaves focus alone when the close did not come from the viewer's focus", async () => {
+      const trigger = focusableTrigger();
+      const { hostPort, shown } = await showFrom(trigger);
+
+      hostPort.postMessage({
+        v: 1,
+        kind: "event",
+        event: "sessions.pendingInputClosed",
+        token: "t1",
+        answered: false,
+      });
+
+      await expect(shown).resolves.toEqual({ answered: false });
+      await new Promise((resolve) => {
+        setTimeout(resolve, FOCUS_SETTLE_MS);
+      });
+      expect(trigger.focus).not.toHaveBeenCalled();
+    });
+
+    it("focuses the control now at the anchor's spot when the one that opened it was re-rendered on close", async () => {
+      const replacement = { isConnected: true, focus: vi.fn(), closest: () => replacement };
+      const opener = { isConnected: true, focus: vi.fn() };
+      const document = {
+        visibilityState: "visible",
+        activeElement: opener as unknown,
+        elementFromPoint: vi.fn(() => replacement),
+      };
+      const runtime = loadRuntime({ document: document as unknown as Document });
+      const { hostPort, client } = await connected(runtime, SESSIONS_CONTEXT);
+      const shown = client.sessions.showPendingInput("s1", {
+        anchor: {
+          getBoundingClientRect: () => ({ left: 10, top: 20, width: 40, height: 20 }),
+        } as unknown as Element,
+      });
+      // Replace the opener in the close continuation, as templates do when redrawing after close.
+      const redrawn = shown.then(() => {
+        opener.isConnected = false;
+      });
+      await vi.waitFor(() =>
+        expect(lastFrameMessage(hostPort)).toMatchObject({
+          method: "sessions.v1.showPendingInput",
+        }),
+      );
+      respond(hostPort, { id: lastRequestId(hostPort), ok: true, result: { token: "t1" } });
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0);
+      });
+
+      hostPort.postMessage({
+        v: 1,
+        kind: "event",
+        event: "sessions.pendingInputClosed",
+        token: "t1",
+        answered: false,
+      });
+      await expect(shown).resolves.toEqual({ answered: false });
+      await redrawn;
+
+      // Once the redraw has replaced the opener, the host asks the frame to restore focus.
+      hostPort.postMessage({
+        v: 1,
+        kind: "event",
+        event: "sessions.pendingInputFocus",
+        token: "t1",
+      });
+      await vi.waitFor(() => expect(replacement.focus).toHaveBeenCalledTimes(1));
+      expect(opener.focus).not.toHaveBeenCalled();
+      expect(document.elementFromPoint).toHaveBeenCalledWith(30, 30);
+    });
+
+    it("does not focus an element that has left the document", async () => {
+      const trigger = { isConnected: false, focus: vi.fn() };
+      const { hostPort, shown } = await showFrom(trigger);
+
+      hostPort.postMessage({
+        v: 1,
+        kind: "event",
+        event: "sessions.pendingInputClosed",
+        token: "t1",
+        answered: true,
+      });
+      await expect(shown).resolves.toEqual({ answered: true });
+      hostPort.postMessage({
+        v: 1,
+        kind: "event",
+        event: "sessions.pendingInputFocus",
+        token: "t1",
+      });
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0);
+      });
+      expect(trigger.focus).not.toHaveBeenCalled();
+    });
+
+    it("leaves focus where the viewer moved it before the restore runs", async () => {
+      const trigger = focusableTrigger();
+      const other = focusableTrigger();
+      const { hostPort, document, shown } = await showFrom(trigger);
+
+      hostPort.postMessage({
+        v: 1,
+        kind: "event",
+        event: "sessions.pendingInputClosed",
+        token: "t1",
+        answered: false,
+      });
+      await expect(shown).resolves.toEqual({ answered: false });
+      document.activeElement = other;
+      hostPort.postMessage({
+        v: 1,
+        kind: "event",
+        event: "sessions.pendingInputFocus",
+        token: "t1",
+      });
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0);
+      });
+      expect(trigger.focus).not.toHaveBeenCalled();
+      expect(other.focus).not.toHaveBeenCalled();
+    });
+
+    it("ignores a stale focus restoration event delivered after the client is disposed", async () => {
+      const trigger = focusableTrigger();
+      const { hostPort, client, shown } = await showFrom(trigger);
+
+      hostPort.postMessage({
+        v: 1,
+        kind: "event",
+        event: "sessions.pendingInputClosed",
+        token: "t1",
+        answered: false,
+      });
+      await expect(shown).resolves.toEqual({ answered: false });
+      client.dispose();
+      hostPort.postMessage({
+        v: 1,
+        kind: "event",
+        event: "sessions.pendingInputFocus",
+        token: "t1",
+      });
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0);
+      });
+      expect(trigger.focus).not.toHaveBeenCalled();
+    });
+  });
+
   it("settles an open answer UI as not answered when the client is disposed", async () => {
     const runtime = loadRuntime();
     const { hostPort, client } = await connected(runtime, SESSIONS_CONTEXT);
@@ -1918,8 +3767,172 @@ describe("omnigent SDK pending input", () => {
       "list",
       "onPendingInputChange",
       "pendingInput",
+      "pendingInputChip",
       "showPendingInput",
     ]);
+  });
+
+  it("pendingInputChip tracks live pending state, updates its label, and opens showPendingInput on click", async () => {
+    const doc = document.implementation.createHTMLDocument("space");
+    const runtime = loadRuntime({ document: doc });
+    const { hostPort, client } = await connected(runtime, SESSIONS_CONTEXT);
+    const onClose = vi.fn();
+    const chip = client.sessions.pendingInputChip("s1", { onClose });
+    doc.body.appendChild(chip);
+
+    expect(chip.tagName).toBe("BUTTON");
+    expect(chip.hidden).toBe(true);
+    await vi.waitFor(() =>
+      expect(lastFrameMessage(hostPort)).toMatchObject({ method: "sessions.v1.pendingInput" }),
+    );
+    respond(hostPort, {
+      id: lastRequestId(hostPort),
+      ok: true,
+      result: { items: [{ sessionId: "s1", kind: "permission", count: 1, since: 10 }] },
+    });
+    await vi.waitFor(() => expect(chip.hidden).toBe(false));
+    expect(chip.textContent).toBe("Needs approval");
+
+    // Clicking the chip requests showPendingInput anchored to the chip itself.
+    chip.click();
+    await vi.waitFor(() =>
+      expect(lastFrameMessage(hostPort)).toMatchObject({
+        method: "sessions.v1.showPendingInput",
+        params: expect.objectContaining({ sessionId: "s1" }),
+      }),
+    );
+    respond(hostPort, { id: lastRequestId(hostPort), ok: true, result: { token: "chip-t1" } });
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 0);
+    });
+    hostPort.postMessage({
+      v: 1,
+      kind: "event",
+      event: "sessions.pendingInputClosed",
+      token: "chip-t1",
+      answered: true,
+    });
+    await vi.waitFor(() => expect(onClose).toHaveBeenCalledWith({ answered: true }));
+
+    // A later update flips to a question, then hides the chip once cleared.
+    hostPort.postMessage({
+      v: 1,
+      kind: "event",
+      event: "sessions.pendingInput",
+      items: [{ sessionId: "s1", kind: "question", count: 1, since: 20 }],
+    });
+    await vi.waitFor(() => expect(chip.textContent).toBe("Needs answer"));
+    expect(chip.hidden).toBe(false);
+
+    hostPort.postMessage({ v: 1, kind: "event", event: "sessions.pendingInput", items: [] });
+    await vi.waitFor(() => expect(chip.hidden).toBe(true));
+    chip.remove();
+  });
+
+  it("pendingInputChip with alwaysShow stays visible without subscribing and forwards errors on click", async () => {
+    const doc = document.implementation.createHTMLDocument("space");
+    const runtime = loadRuntime({ document: doc });
+    const { hostPort, client } = await connected(runtime, SESSIONS_CONTEXT);
+    const sentBefore = hostPort.peer?.posted.length ?? 0;
+    const onError = vi.fn();
+    const chip = client.sessions.pendingInputChip("s2", {
+      label: "Needs approval",
+      alwaysShow: true,
+      onError,
+    });
+    doc.body.appendChild(chip);
+
+    expect(chip.hidden).toBe(false);
+    expect(chip.textContent).toBe("Needs approval");
+    // alwaysShow does not subscribe (and therefore does not ask for consent) until clicked.
+    expect(requestsOn(hostPort, sentBefore)).toEqual([]);
+
+    chip.click();
+    await vi.waitFor(() =>
+      expect(lastFrameMessage(hostPort)).toMatchObject({
+        method: "sessions.v1.showPendingInput",
+        params: expect.objectContaining({ sessionId: "s2" }),
+      }),
+    );
+    respond(hostPort, {
+      id: lastRequestId(hostPort),
+      ok: false,
+      error: { code: "PERMISSION_DENIED", message: "Viewer declined", retryable: false },
+    });
+    await vi.waitFor(() =>
+      expect(onError).toHaveBeenCalledWith(expect.objectContaining({ code: "PERMISSION_DENIED" })),
+    );
+    chip.remove();
+  });
+
+  it("pendingInputChip prunes chips removed after mounting while keeping chips mounted asynchronously", async () => {
+    const doc = document.implementation.createHTMLDocument("space");
+    const runtime = loadRuntime({ document: doc, MutationObserver });
+    const { hostPort, client } = await connected(runtime, SESSIONS_CONTEXT);
+
+    // 1. Mount and remove an alwaysShow chip in the same tick, before any scan.
+    const detached = client.sessions.pendingInputChip("s1", {
+      label: "Needs response",
+      alwaysShow: true,
+    });
+    doc.body.appendChild(detached);
+    detached.remove();
+
+    // 2. Create a default chip, wait across microtasks/timers before mounting it.
+    const delayed = client.sessions.pendingInputChip("s1");
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 0);
+    });
+    doc.body.appendChild(delayed);
+    await vi.waitFor(() =>
+      expect(lastFrameMessage(hostPort)).toMatchObject({ method: "sessions.v1.pendingInput" }),
+    );
+    respond(hostPort, {
+      id: lastRequestId(hostPort),
+      ok: true,
+      result: { items: [{ sessionId: "s1", kind: "question", count: 1, since: 30 }] },
+    });
+
+    // The delayed-mount chip still receives live updates; the removed chip was pruned.
+    await vi.waitFor(() => expect(delayed.hidden).toBe(false));
+    expect(delayed.textContent).toBe("Needs answer");
+    expect(detached.textContent).toBe("Needs response");
+    delayed.remove();
+  });
+
+  it("pendingInputChip disables itself in preview or without sessions.read capability", async () => {
+    const doc = document.implementation.createHTMLDocument("space");
+    const runtime = loadRuntime({ document: doc });
+    const { hostPort, client } = await connected(runtime, {
+      ...SESSIONS_CONTEXT,
+      capabilities: ["data.read", "data.write"],
+    });
+    const sentBefore = hostPort.peer?.posted.length ?? 0;
+    const chip = client.sessions.pendingInputChip("s1", {
+      label: "Needs approval",
+      alwaysShow: true,
+    });
+    expect(chip.disabled).toBe(true);
+    expect(chip.hidden).toBe(false);
+    chip.click();
+    expect(requestsOn(hostPort, sentBefore)).toEqual([]);
+
+    // Preview mode also disables the chip even when sessions.read is granted.
+    const previewDoc = document.implementation.createHTMLDocument("preview");
+    const previewRuntime = loadRuntime({ document: previewDoc });
+    const { hostPort: previewPort, client: previewClient } = await connected(previewRuntime, {
+      ...SESSIONS_CONTEXT,
+      preview: true,
+    });
+    const previewSentBefore = previewPort.peer?.posted.length ?? 0;
+    const previewChip = previewClient.sessions.pendingInputChip("s1", {
+      label: "Needs approval",
+      alwaysShow: true,
+    });
+    expect(previewChip.disabled).toBe(true);
+    expect(previewChip.hidden).toBe(false);
+    previewChip.click();
+    expect(requestsOn(previewPort, previewSentBefore)).toEqual([]);
   });
 });
 
@@ -2679,5 +4692,140 @@ describe("omnigent SDK error reports", () => {
     }
 
     expect(reportsOf(runtime)).toHaveLength(5);
+  });
+});
+
+// The injected SDK's ticket reads: granted only in a bound Home space with `tickets.read`.
+describe("omnigent SDK tickets", () => {
+  const BOUND_CONTEXT: SpaceInitContext = {
+    ...CONTEXT,
+    capabilities: ["tickets.read"],
+    ticketsAvailable: true,
+  };
+  const page = {
+    items: [
+      { id: "t1", number: 7, title: "Synthetic", stageId: "open", needsInput: false, updatedAt: 1 },
+    ],
+    nextCursor: null,
+  };
+
+  it("reads the bound project's ticket page through the host", async () => {
+    const runtime = loadRuntime();
+    const { hostPort, client } = await connected(runtime, BOUND_CONTEXT);
+    expect(client.tickets.canRead).toBe(true);
+
+    const pending = client.tickets.list({ stageId: "open", limit: 5 });
+    await vi.waitFor(() =>
+      expect(lastFrameMessage(hostPort)).toMatchObject({
+        method: "tickets.v1.list",
+        params: { stageId: "open", limit: 5 },
+      }),
+    );
+    respond(hostPort, { id: lastRequestId(hostPort), ok: true, result: page });
+
+    await expect(pending).resolves.toEqual(page);
+  });
+
+  it("is not readable without a project, and the host answers the call UNSUPPORTED", async () => {
+    const runtime = loadRuntime();
+    const { hostPort, client } = await connected(runtime, {
+      ...CONTEXT,
+      capabilities: ["tickets.read"],
+    });
+    expect(client.tickets.canRead).toBe(false);
+
+    const pending = client.tickets.summary();
+    await vi.waitFor(() =>
+      expect(lastFrameMessage(hostPort)).toMatchObject({ method: "tickets.v1.summary" }),
+    );
+    respond(hostPort, {
+      id: lastRequestId(hostPort),
+      ok: false,
+      error: { code: "UNSUPPORTED", message: "Tickets are available only in a Home space." },
+    });
+
+    await expect(pending).rejects.toMatchObject({ code: "UNSUPPORTED" });
+  });
+
+  it("reads a named project's tickets with its ID, and says when the host can read named projects", async () => {
+    const runtime = loadRuntime();
+    const { hostPort, client } = await connected(runtime, {
+      ...CONTEXT,
+      capabilities: ["tickets.read"],
+      ticketProjectsAvailable: true,
+    });
+    expect(client.tickets.canRead).toBe(false);
+    expect(client.tickets.canReadProjects).toBe(true);
+
+    const project = client.tickets.forProject("project-2");
+    expect(Object.isFrozen(project)).toBe(true);
+    const pending = project.list({ stageId: "open", limit: 5 });
+    await vi.waitFor(() =>
+      expect(lastFrameMessage(hostPort)).toMatchObject({
+        method: "tickets.v1.list",
+        params: { stageId: "open", limit: 5, projectId: "project-2" },
+      }),
+    );
+    respond(hostPort, { id: lastRequestId(hostPort), ok: true, result: page });
+    await expect(pending).resolves.toEqual(page);
+
+    const summary = project.summary();
+    await vi.waitFor(() =>
+      expect(lastFrameMessage(hostPort)).toMatchObject({
+        method: "tickets.v1.summary",
+        params: { projectId: "project-2" },
+      }),
+    );
+    respond(hostPort, { id: lastRequestId(hostPort), ok: true, result: { stages: [] } });
+    await expect(summary).resolves.toEqual({ stages: [] });
+  });
+
+  it("does not offer named projects without both the capability and the host's flag", async () => {
+    const runtime = loadRuntime();
+    const withoutFlag = await connected(runtime, { ...CONTEXT, capabilities: ["tickets.read"] });
+    expect(withoutFlag.client.tickets.canReadProjects).toBe(false);
+
+    const withoutCapability = await connected(loadRuntime(), {
+      ...CONTEXT,
+      capabilities: ["data.read"],
+      ticketProjectsAvailable: true,
+    });
+    expect(withoutCapability.client.tickets.canReadProjects).toBe(false);
+  });
+
+  it.each(["", "project 2", "project/2", ".", "..", "x".repeat(129), 7, null])(
+    "refuses the project ID %j locally, without sending a call",
+    async (projectId) => {
+      const runtime = loadRuntime();
+      const { hostPort, client } = await connected(runtime, {
+        ...CONTEXT,
+        capabilities: ["tickets.read"],
+        ticketProjectsAvailable: true,
+      });
+      const sentBefore = hostPort.peer?.posted.length ?? 0;
+
+      let thrown: unknown;
+      try {
+        client.tickets.forProject(projectId as unknown as string);
+      } catch (error) {
+        thrown = error;
+      }
+
+      expect(thrown).toMatchObject({ code: "INVALID_ARGUMENT" });
+      expect(requestsOn(hostPort, sentBefore)).toEqual([]);
+    },
+  );
+
+  it("refuses ticket calls locally without the tickets.read capability", async () => {
+    const runtime = loadRuntime();
+    const { hostPort, client } = await connected(runtime, {
+      ...BOUND_CONTEXT,
+      capabilities: ["data.read"],
+    });
+    expect(client.tickets.canRead).toBe(false);
+    const sentBefore = hostPort.peer?.posted.length ?? 0;
+
+    await expect(client.tickets.list()).rejects.toMatchObject({ code: "UNSUPPORTED" });
+    expect(requestsOn(hostPort, sentBefore)).toEqual([]);
   });
 });

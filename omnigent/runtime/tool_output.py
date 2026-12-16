@@ -15,16 +15,18 @@ def cap_tool_output(output: str, *, max_bytes: int | None = None) -> str:
     """Cap *output* to *max_bytes* UTF-8 on a char boundary (AP's mirror cap by default)."""
     if max_bytes is None:
         max_bytes = MAX_TOOL_OUTPUT_BYTES
-    encoded = output.encode("utf-8")
+    # ASCII character counts and slices are byte-accurate without an encoded copy.
+    encoded = output if output.isascii() else output.encode("utf-8")
     if len(encoded) <= max_bytes:
         return output
     output = _cap_image_envelope(output, max_bytes)
-    encoded = output.encode("utf-8")
+    encoded = output if output.isascii() else output.encode("utf-8")
     if len(encoded) <= max_bytes:
         return output
     omitted = len(encoded) - max_bytes
     # Drop a partial trailing multibyte char left by slicing on a byte boundary.
-    kept = encoded[:max_bytes].decode("utf-8", errors="ignore")
+    prefix = encoded[:max_bytes]
+    kept = prefix if isinstance(prefix, str) else prefix.decode("utf-8", errors="ignore")
     return f"{kept}\n\n[output truncated by omnigent: {omitted} of {len(encoded)} bytes omitted]"
 
 
@@ -37,11 +39,26 @@ def _cap_image_envelope(output: str, max_bytes: int) -> str:
     if result is None:
         return output
     content: list[JsonObject] = list(result.content)
-    image_indices = sorted(
-        (index for index, block in enumerate(content) if block["type"] == "image"),
-        key=lambda index: len(json.dumps(content[index]).encode("utf-8")),
-        reverse=True,
-    )
+    image_bytes = {
+        index: len(json.dumps(block).encode("utf-8"))
+        for index, block in enumerate(content)
+        if block["type"] == "image"
+    }
+    image_indices = sorted(image_bytes, key=image_bytes.__getitem__, reverse=True)
+    envelope_bytes = 0
+    if len(image_indices) > 1:
+        # Only multiple images can retain an envelope. Default JSON separators
+        # add ", " between blocks; replacing one changes only its encoded size.
+        envelope_bytes = (
+            len(encode_mcp_image_result([], is_error=result.is_error).encode("utf-8"))
+            + sum(image_bytes.values())
+            + sum(
+                len(json.dumps(block).encode("utf-8"))
+                for block in content
+                if block["type"] != "image"
+            )
+            + 2 * (len(content) - 1)
+        )
     for remaining, index in enumerate(image_indices):
         block = content[index]
         content[index] = {
@@ -49,11 +66,11 @@ def _cap_image_envelope(output: str, max_bytes: int) -> str:
             "text": image_omitted_placeholder(str(block["mimeType"])),
         }
         if remaining + 1 < len(image_indices):
-            output = encode_mcp_image_result(content, is_error=result.is_error)
+            envelope_bytes += len(json.dumps(content[index]).encode("utf-8")) - image_bytes[index]
+            if envelope_bytes <= max_bytes:
+                return encode_mcp_image_result(content, is_error=result.is_error)
         else:
             if result.is_error:
                 content = [{"type": "text", "text": "Error:"}, *content]
-            output = json.dumps(content)
-        if len(output.encode("utf-8")) <= max_bytes:
-            return output
+            return json.dumps(content)
     return output

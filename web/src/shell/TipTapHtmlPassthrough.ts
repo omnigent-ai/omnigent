@@ -5,14 +5,9 @@
 // and `<div align="center">` wrappers all silently vanish from the file on
 // the first save after an edit. GitHub keeps raw HTML blocks verbatim.
 //
-// This node claims block-level `html` tokens at parse time, stores the raw
-// source in an attr, and serialises it back byte-for-byte. Rendering is
-// deliberately conservative — the raw HTML is never injected into the DOM
-// (a shared session could otherwise smuggle active content through a
-// workspace file). Instead:
-//   - `<summary>` blocks render their text as a dim disclosure line
-//   - everything else (comments, bare open/close wrapper tags) renders as a
-//     zero-height placeholder
+// This node claims block-level `html` tokens, stores the raw source in an attr,
+// and serialises it back byte-for-byte. It renders only the block's visible text:
+// injecting the raw HTML would let a shared session smuggle in active content.
 //
 // One deliberate exception: blocks containing `<img` are NOT claimed — they
 // fall through to the default HTML parsing so images keep rendering through
@@ -24,8 +19,61 @@ import { Node, type MarkdownParseResult } from "@tiptap/core";
 /** Matches a block whose raw HTML includes an <img …> tag (any case). */
 const CONTAINS_IMG = /<img[\s>]/i;
 
-/** Extracts the inner text of the first <summary> element, if present. */
-const SUMMARY_TEXT = /<summary[^>]*>([^<]*)<\/summary>/i;
+/** Elements whose content a browser does not show as page text. */
+const NON_TEXT_ELEMENTS = new Set(["NOSCRIPT", "SCRIPT", "STYLE", "TITLE"]);
+
+/** Elements a browser lays out on their own line. */
+const LINE_ELEMENTS = new Set([
+  ...["ADDRESS", "ARTICLE", "ASIDE", "BLOCKQUOTE", "CENTER", "DD", "DETAILS", "DIV", "DL", "DT"],
+  ...["FIGCAPTION", "FIGURE", "FOOTER", "H1", "H2", "H3", "H4", "H5", "H6", "HEADER", "HR"],
+  ...["LI", "OL", "P", "PRE", "SECTION", "SUMMARY", "TABLE", "TR", "UL"],
+]);
+
+interface VisibleLine {
+  text: string;
+  summary: boolean;
+}
+
+/** The text a browser would show for raw HTML, parsed in an inert document. */
+function visibleHtmlLines(raw: string): VisibleLine[] {
+  const lines: VisibleLine[] = [];
+  let pending = "";
+  let pendingIsSummary = false;
+  let pendingIsPre = false;
+  const endLine = (keepBlank = false) => {
+    // Preformatted lines keep their indentation; other text collapses like HTML.
+    const text = pendingIsPre ? pending.trimEnd() : pending.replace(/\s+/g, " ").trim();
+    if (text.trim() || keepBlank) lines.push({ text, summary: pendingIsSummary });
+    pending = "";
+    pendingIsSummary = false;
+    pendingIsPre = false;
+  };
+  const visit = (node: ChildNode, inSummary: boolean, inPre: boolean) => {
+    if (node instanceof Text) {
+      (inPre ? node.data.split("\n") : [node.data]).forEach((part, index) => {
+        if (index > 0) endLine(true);
+        pending += part;
+        pendingIsSummary ||= inSummary;
+        pendingIsPre ||= inPre;
+      });
+      return;
+    }
+    if (!(node instanceof Element) || NON_TEXT_ELEMENTS.has(node.tagName)) return;
+    if (node.hasAttribute("hidden")) return;
+    const ownLine = LINE_ELEMENTS.has(node.tagName);
+    if (ownLine || node.tagName === "BR") endLine();
+    if (node.tagName === "TD" || node.tagName === "TH") pending += " ";
+    const childrenInSummary = inSummary || node.tagName === "SUMMARY";
+    const childrenInPre = inPre || node.tagName === "PRE";
+    node.childNodes.forEach((child) => visit(child, childrenInSummary, childrenInPre));
+    if (ownLine) endLine();
+  };
+  new DOMParser()
+    .parseFromString(raw, "text/html")
+    .body.childNodes.forEach((child) => visit(child, false, false));
+  endLine();
+  return lines;
+}
 
 export const HtmlPassthrough = Node.create({
   name: "htmlPassthrough",
@@ -49,17 +97,20 @@ export const HtmlPassthrough = Node.create({
   },
 
   renderHTML({ node }) {
-    const raw: string = node.attrs.raw ?? "";
-    const summary = SUMMARY_TEXT.exec(raw);
-    if (summary) {
-      return [
-        "div",
-        { "data-html-passthrough": "summary", class: "md-html-passthrough-summary" },
-        // Text only — the raw HTML itself is never injected.
-        `▸ ${summary[1].trim()}`,
-      ];
+    const lines = visibleHtmlLines(node.attrs.raw ?? "");
+    if (lines.length === 0) {
+      return ["div", { "data-html-passthrough": "hidden", class: "md-html-passthrough-hidden" }];
     }
-    return ["div", { "data-html-passthrough": "hidden", class: "md-html-passthrough-hidden" }];
+    return [
+      "div",
+      { "data-html-passthrough": "text", class: "md-html-passthrough-text" },
+      // Text only — the raw HTML itself is never injected.
+      ...lines.map((line) =>
+        line.summary
+          ? ["div", { class: "md-html-passthrough-summary" }, `▸ ${line.text}`]
+          : ["div", {}, line.text || ["br"]],
+      ),
+    ];
   },
 
   parseMarkdown: (token, helpers) => {

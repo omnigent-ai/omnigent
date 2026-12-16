@@ -62,6 +62,7 @@ from omnigent.server.schemas import (
     PermissionObject,
     PolicySummary,
     SkillSummary,
+    mcp_server_summary,
 )
 from omnigent.server.session_sharing import (
     require_public_grant_allowed,
@@ -164,7 +165,10 @@ def register_permissions_routes(
                     "Public access requires the exact public grantee ID",
                     code=ErrorCode.INVALID_INPUT,
                 )
-            require_public_grant_allowed(request.app.state, level=body.level)
+            # Reads the admin's public-sharing override files, so it runs off the event loop.
+            await asyncio.to_thread(
+                require_public_grant_allowed, request.app.state, level=body.level
+            )
         target = await asyncio.to_thread(permission_store.get_user, grantee)
         with target_account_scope(grantee, target.account_generation if target else None):
             existing = await asyncio.to_thread(permission_store.get, grantee, session_id)
@@ -464,16 +468,15 @@ def _to_agent_object(
             loads_user_settings = loaded.spec.loads_user_settings
             from omnigent.mcp_selection import selected_mcp_spec
 
+            # Only a caller who may edit this session's own agent sees full
+            # endpoints; READ viewers and operator agents get origins.
+            reveal_endpoint = (
+                mcp_servers_editable
+                and agent.session_id is not None
+                and not agent.operator_authored
+            )
             mcp_servers = [
-                MCPServerSummary(
-                    name=srv.name,
-                    transport=srv.transport,
-                    description=srv.description,
-                    url=srv.url,
-                    headers=dict.fromkeys(srv.headers, "[REDACTED]") if srv.headers else {},
-                    command=srv.command,
-                    args=srv.args,
-                )
+                mcp_server_summary(srv, reveal_endpoint=reveal_endpoint)
                 for srv in selected_mcp_spec(loaded.spec, mcp_selection or {}).mcp_servers
             ]
             if loaded.spec.guardrails and loaded.spec.guardrails.policies:

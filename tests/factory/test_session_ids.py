@@ -26,15 +26,32 @@ OWNER = "owner@example.com"
 
 
 class DecimalSessionIds:
-    """Session ids that are decimal numbers, stored as their 16 bytes."""
+    """Decimal session ids with public padding or a prefix, stored as 16 bytes."""
+
+    def __init__(
+        self,
+        public_width: int = 0,
+        public_prefix: str = "",
+        public_aliases: dict[int, str] | None = None,
+    ) -> None:
+        self.public_width = public_width
+        self.public_prefix = public_prefix
+        self.public_aliases = public_aliases or {}
 
     def to_stored(self, session_id: str | None) -> str | None:
+        for number, alias in self.public_aliases.items():
+            if session_id == alias:
+                return f"{number:032x}"
+        session_id = session_id.removeprefix(self.public_prefix) if session_id else None
         if not session_id or not session_id.isdigit() or int(session_id) >= 1 << 128:
             return None
         return f"{int(session_id):032x}"
 
     def to_public(self, stored: str) -> str:
-        return str(int(stored, 16))
+        number = int(stored, 16)
+        return self.public_aliases.get(
+            number, self.public_prefix + str(number).zfill(self.public_width)
+        )
 
 
 DECIMAL = DecimalSessionIds()
@@ -50,7 +67,9 @@ def _project(db_uri: str, *, enabled: bool = True) -> str:
     return project_id
 
 
-def test_a_deployments_session_ids_round_trip_through_every_factory_store(db_uri: str) -> None:
+def test_a_deployments_session_ids_round_trip_through_every_factory_store(
+    db_uri: str,
+) -> None:
     project_id = _project(db_uri)
     tickets = SqlAlchemyProjectTicketStore(db_uri, session_ids=DECIMAL)
     settings = SqlAlchemyFactorySettingsStore(db_uri, session_ids=DECIMAL)

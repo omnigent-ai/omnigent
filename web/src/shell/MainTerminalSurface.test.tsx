@@ -19,7 +19,12 @@ import { useMainOwnedTerminalKeys } from "./terminalPlacement";
 
 // What the panes view's gate reads: the tabs sidebar on a desktop window.
 const gate = vi.hoisted(() => ({ panesView: false }));
-vi.mock("./useTabsSidebar", () => ({ useTabsSidebar: () => gate.panesView }));
+// `wide` is the tabs sidebar in a window 48rem or wider.
+const wide = vi.hoisted(() => ({ tabsSidebar: false }));
+vi.mock("./useTabsSidebar", () => ({
+  useTabsSidebar: () => gate.panesView,
+  useWideTabsSidebar: () => wide.tabsSidebar,
+}));
 vi.mock("@/hooks/useIsMobileViewport", () => ({ useIsMobileViewport: () => false }));
 // The session's agent terminal and declared shells, for the header's split controls.
 const AGENT = { id: "terminal_claude_main", name: "claude", session: "main", running: true };
@@ -34,8 +39,6 @@ vi.mock("@/hooks/useTerminals", async (importOriginal) => ({
   useCreateTerminal: () => ({ launch: shells.createTerminal, isPending: false }),
   useDeleteTerminal: () => ({ mutate: vi.fn(), isPending: false }),
 }));
-const floating = vi.hoisted(() => ({ shown: false }));
-vi.mock("./useFloatingPanes", () => ({ useFloatingPanesShown: () => floating.shown }));
 // Each view reports the props it was given; the Terminal view also reports showing a shell.
 vi.mock("./MainTerminalView", () => ({
   MainTerminalView: (props: { onShownTerminalKeys?: (keys: readonly string[]) => void }) => {
@@ -74,7 +77,7 @@ function Surface() {
 afterEach(() => {
   gate.panesView = false;
   shells.createTerminal.mockReset();
-  floating.shown = false;
+  wide.tabsSidebar = false;
   loaded.fails = false;
   vi.restoreAllMocks();
 });
@@ -106,16 +109,16 @@ describe("MainTerminalSurface", () => {
       visible: true,
       readOnly: false,
       chatShown: true,
-      cards: false,
+      removesEndedPanes: false,
     });
   });
 
-  it("draws the panes as cards where the panes float", async () => {
+  it("tells the panes view to remove ended panes with the tabs sidebar in a wide window", async () => {
     gate.panesView = true;
-    floating.shown = true;
+    wide.tabsSidebar = true;
     render(<Surface />);
     await screen.findByTestId("panes-view");
-    expect(propsOf("panes-view")).toMatchObject({ cards: true });
+    expect(propsOf("panes-view")).toMatchObject({ removesEndedPanes: true });
   });
 
   it("falls back to the Terminal view when the panes view fails, leaving the page as it is", async () => {

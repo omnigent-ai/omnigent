@@ -10,7 +10,7 @@ import {
   waitFor,
   within as inside,
 } from "@testing-library/react";
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, version, type RefCallback } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -19,6 +19,7 @@ import { PANE_ZOOM_LABELS } from "@/shell/paneCommandTable";
 import { SplitPanesLayout, WINDOW_TOP_ROW_HEIGHT } from "@/shell/SplitPanesLayout";
 
 import { PANE_ROW_PX } from "./paneGeometry";
+import { PANE_STRIP_MIN_WIDTH } from "./paneStripLayout";
 import { HOVER_GRACE_MS } from "./paneHover";
 import { focusPaneToolbar } from "./paneToolbarFocus";
 import type { PaneStripCommands } from "./PaneTitleStrip";
@@ -56,7 +57,7 @@ function setup({
   withStrip = true,
   paneOf = null as PaneStripSource["paneOf"] | null,
   bodyPaneKey = null as string | null,
-  cards = false,
+  bodyRef = undefined as RefCallback<HTMLElement> | undefined,
 } = {}) {
   const commands = new Map<string, PaneStripCommands>();
   const focus = new Map<string, () => void>();
@@ -98,8 +99,9 @@ function setup({
         refocusPane={refocusPane}
         onFocusPane={onFocusPane}
         strip={withStrip ? strip : undefined}
-        bodySlot={bodyPaneKey === null ? undefined : { paneKey: bodyPaneKey, ref: () => {} }}
-        cards={cards}
+        bodySlot={
+          bodyPaneKey === null ? undefined : { paneKey: bodyPaneKey, ref: bodyRef ?? (() => {}) }
+        }
       />
     </TooltipProvider>
   );
@@ -111,6 +113,7 @@ function setup({
     refocusPane,
     onFocusPane,
     rerender: (next: Next) => rendered.rerender(view(next)),
+    unmount: rendered.unmount,
   };
 }
 
@@ -163,6 +166,26 @@ afterEach(() => {
 });
 
 describe("SplitPanesLayout: every pane's strip row", () => {
+  it("detaches a forwarded body-slot cleanup ref", () => {
+    const seen: (HTMLElement | null)[] = [];
+    const onDetach = vi.fn();
+    const { unmount } = setup({
+      bodyPaneKey: "a",
+      bodyRef: (element) => {
+        seen.push(element);
+        return element ? onDetach : undefined;
+      },
+    });
+    const host = document.querySelector("[data-chat-pane-body-host]");
+    expect(host).not.toBeNull();
+    expect(seen).toEqual([host]);
+    unmount();
+    // React 18 calls the ref with null; React 19 calls its cleanup.
+    const onReact18 = version.startsWith("18.");
+    expect(seen).toEqual(onReact18 ? [host, null] : [host]);
+    expect(onDetach).toHaveBeenCalledTimes(onReact18 ? 0 : 1);
+  });
+
   it("names every pane always, and shows actions on the active and the hovered pane only", () => {
     setup();
     expect(row("a").textContent).toContain("shell a");
@@ -643,6 +666,33 @@ describe("SplitPanesLayout: every pane's strip row", () => {
     );
   });
 
+  it("keeps room for a chat pane's task preview, folding actions first, down to the floor", () => {
+    const chatPane = (tasksShown: boolean) => (key: string) => ({
+      name: key === "a" ? "Chat" : `shell ${key}`,
+      commands: { splitRight: vi.fn(), splitDown: vi.fn(), toggleZoom: vi.fn() },
+      ...(key === "a" ? { viewToggleHostRef: () => {}, tasksHostRef: () => {}, tasksShown } : {}),
+    });
+    const tasksSlot = () => row("a").querySelector<HTMLElement>("[data-pane-strip-tasks-host]")!;
+    // Two 260 px panes: without tasks all three actions fit beside the name and the switch.
+    viewWidth(520);
+    setup({ paneOf: chatPane(false) });
+    expect(buttonsOf("a")).toHaveLength(3);
+    expect(tasksSlot().style.minWidth).toBe("");
+    cleanup();
+    // With tasks, the preview's icon and count keep their room, and two actions give way.
+    viewWidth(520);
+    setup({ paneOf: chatPane(true) });
+    expect(buttonsOf("a")).toEqual(["pane-strip-split-right"]);
+    expect(tasksSlot().style.minWidth).toBe("64px");
+    cleanup();
+    // A pane at a split's floor drops its name for screen readers; the preview keeps its room.
+    viewWidth(2 * PANE_STRIP_MIN_WIDTH);
+    setup({ paneOf: chatPane(true) });
+    expect(row("a").hasAttribute("data-pane-strip-compact")).toBe(true);
+    expect(buttonsOf("a")).toEqual([]);
+    expect(tasksSlot().style.minWidth).toBe("64px");
+  });
+
   it("lays out a split's panes as square tiles side by side, each row at its tile's width", () => {
     // Two 202 px tiles fit all four actions, as a lone 202 px pane does.
     viewWidth(404);
@@ -914,21 +964,9 @@ describe("SplitPanesLayout: every pane's strip row", () => {
     expect(card.style.getPropertyValue("--border")).not.toBe("");
   });
 
-  it("draws the floating card showing the chat in the app's colors, and the shell beside it in the terminal's", () => {
-    setup({ bodyPaneKey: "a", cards: true });
-    const chatCard = row("a").parentElement!;
-    expect(chatCard).toHaveAttribute("data-chat-pane-surface");
-    expect(chatCard.style.getPropertyValue("--background")).toBe("");
-    expect(chatCard.style.getPropertyValue("--foreground")).toBe("");
-    const shellCard = row("b").parentElement!;
-    expect(shellCard).not.toHaveAttribute("data-chat-pane-surface");
-    expect(shellCard.style.getPropertyValue("--background")).not.toBe("");
-  });
-
-  it("keeps the terminal's colors on the chat's pane without floating cards", () => {
+  it("keeps the terminal's colors on the chat's pane", () => {
     setup({ bodyPaneKey: "a" });
     const chatCard = row("a").parentElement!;
-    expect(chatCard).not.toHaveAttribute("data-chat-pane-surface");
     expect(chatCard.style.getPropertyValue("--background")).not.toBe("");
   });
 });
