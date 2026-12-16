@@ -22,7 +22,7 @@ from omnigent.host.frames import (
     encode_host_frame,
 )
 from omnigent.server import desktop_viewer, server_config
-from omnigent.server.auth import AuthProvider, local_single_user_enabled
+from omnigent.server.auth import AuthProvider, local_single_user_enabled, reauthenticate_user_id
 from omnigent.server.desktop_viewer import (
     WS_CLOSE_DESKTOP_BUSY,
     WS_CLOSE_DESKTOP_FORBIDDEN,
@@ -123,7 +123,7 @@ def create_desktop_viewer_router(
         if viewer is None or auth_provider is None:
             return None
         host = await asyncio.to_thread(host_store.get_host, host_id)
-        signed_in = await asyncio.to_thread(auth_provider.get_user_id, ws)
+        signed_in = await asyncio.to_thread(reauthenticate_user_id, auth_provider, ws)
         if host is None or host.user_id != viewer or signed_in != viewer:
             return WS_CLOSE_DESKTOP_FORBIDDEN, "no longer allowed to see this desktop"
         return None

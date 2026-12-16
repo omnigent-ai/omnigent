@@ -524,6 +524,16 @@ def connection_identity_matches(
     )
 
 
+def reauthenticate_user_id(provider: AuthProvider, connection: HTTPConnection) -> str | None:
+    """Authenticate *connection* from its credentials again, ignoring its handshake's cache.
+
+    Long-lived sockets use this to notice a sign-in revoked after they opened.
+    """
+    scope = dict(connection.scope)
+    scope.pop(_CONNECTION_IDENTITY_KEY, None)
+    return provider.get_user_id(HTTPConnection(scope))
+
+
 class UnifiedAuthProvider(AuthProvider):
     """Unified authentication provider that supports header-based,
     OIDC, and accounts cookie-based identity extraction.
