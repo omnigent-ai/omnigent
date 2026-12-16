@@ -754,7 +754,9 @@ _GLOBAL_CONFIG_KEYS: frozenset[str] = frozenset(
         _AUTO_OPEN_CONVERSATION_CONFIG_KEY,
     }
 )
-_USER_LEVEL_ONLY_CONFIG_KEYS: frozenset[str] = frozenset({"server", "session_title_instructions"})
+_USER_LEVEL_ONLY_CONFIG_KEYS: frozenset[str] = frozenset(
+    {"server", "default_agent", "session_title_instructions"}
+)
 _BOOLEAN_CONFIG_KEYS: frozenset[str] = frozenset({_AUTO_OPEN_CONVERSATION_CONFIG_KEY})
 _CONFIG_TRUE_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 _CONFIG_FALSE_VALUES: frozenset[str] = frozenset({"0", "false", "no", "off"})
@@ -1656,37 +1658,13 @@ def _create_memory_store(
     :returns: A :class:`omnigent.stores.memory_store.MemoryStore`.
     :raises click.ClickException: On an unknown backend or an incomplete Hindsight config.
     """
-    config = memory_config if isinstance(memory_config, dict) else {}
-    chosen = backend or config.get("backend") or "sqlalchemy"
-    if chosen == "sqlalchemy":
-        from omnigent.db.utils import schema_options
-        from omnigent.stores.memory_store.sqlalchemy_store import SqlAlchemyMemoryStore
-
-        return SqlAlchemyMemoryStore(db_uri, **schema_options(schema_policy))
-    if chosen != "hindsight":
-        raise click.ClickException(
-            f"Unknown memory backend {chosen!r}; expected 'sqlalchemy' or 'hindsight'."
-        )
-    hindsight_config = config.get("hindsight")
-    hindsight_config = hindsight_config if isinstance(hindsight_config, dict) else {}
-    key_ref = hindsight_config.get("api_key")
-    if not isinstance(key_ref, str) or not key_ref:
-        raise click.ClickException(
-            "The hindsight memory backend needs memory.hindsight.api_key in the config "
-            "file, as a secret reference such as 'env:HINDSIGHT_API_KEY'."
-        )
     from omnigent.errors import OmnigentError
-    from omnigent.onboarding.provider_config import resolve_secret
-    from omnigent.stores.memory_store.hindsight_store import (
-        HindsightMemoryStore,
-        create_hindsight_client,
-    )
+    from omnigent.stores.memory_store import create_memory_store
 
     try:
-        client = create_hindsight_client(hindsight_config.get("api_url"), resolve_secret(key_ref))
-    except OmnigentError as exc:
+        return create_memory_store(backend, db_uri, memory_config, schema_policy=schema_policy)
+    except (ValueError, OmnigentError) as exc:
         raise click.ClickException(str(exc)) from exc
-    return HindsightMemoryStore(client)
 
 
 def _create_artifact_store(location: str) -> Any:  # type: ignore[explicit-any]  # returns ArtifactStore protocol (optional deps)
@@ -2256,7 +2234,7 @@ def cli() -> None:
 
     \b
     Exit codes, besides 0 for success and 1 for an error:
-      75  Rate limited for longer than the command waits; retry later.
+      75  Rate limited for longer than the command waits, or unavailable; retry later.
       77  An administrator has disabled execution for this account; don't retry.
     """
 
@@ -2578,11 +2556,12 @@ def main() -> None:
         click.echo("Aborted!", err=True)
         raise SystemExit(1) from exc
     except Exception as exc:
-        from omnigent.server_rejection import rejection_of
+        from omnigent.server_rejection import rejection_of, transport_failure_of
 
-        rejection = rejection_of(exc)
+        rejection = rejection_of(exc) or transport_failure_of(exc)
         if rejection is not None:
-            # The server rate-limited or banned this caller: report it, not a crash.
+            # The server rate-limited or banned this caller, or couldn't answer for a
+            # moment: report it, not a crash.
             log_cli_exception(exc, prefix="Server rejected the CLI request")
             click.echo(f"Error: {rejection.message}", err=True)
             raise SystemExit(rejection.exit_code) from exc
@@ -7457,9 +7436,18 @@ class _SessionImportResult:
     link: str | None = None
     message: str | None = None
     raw_exc: BaseException | None = None
+    # Latest items left out because the history was over the import cap.
+    trimmed_item_count: int = 0
     # Only the history from the last compaction onward was sent, because the
     # whole session was rejected as too large.
     trimmed: bool = False
+
+
+def _trimmed_note(result: _SessionImportResult) -> str:
+    """`` (later N left out: too long to import in full)`` for a trimmed import."""
+    if result.trimmed_item_count <= 0:
+        return ""
+    return f" (later {result.trimmed_item_count:,} left out: too long to import in full)"
 
 
 _IMPORT_TRIMMED_NOTE = (
@@ -7574,6 +7562,13 @@ def import_session_command(
     from omnigent.chat import _remote_headers
     from omnigent.conversation_browser import conversation_url
     from omnigent.entities import NewConversationItem
+    from omnigent.server_rejection import (
+        ServerRejectionError,
+        send_waiting_out_rate_limits,
+        server_rejection,
+        transient_server_error,
+        transport_failure_of,
+    )
     from omnigent.session_import import (
         ImportSource,
         SessionImportNotFoundError,
@@ -7607,9 +7602,14 @@ def import_session_command(
             # Merge every harness into one global recency order, keep the top N
             # (so "last N" is N total, not N per harness). Oldest first so the
             # newest import lands atop the sidebar.
-            import_targets = list(
-                reversed(list_recent_sessions_across_harnesses(limit=recent_session_count))
-            )
+            recent = list_recent_sessions_across_harnesses(limit=recent_session_count)
+            import_targets = list(reversed(recent))
+            for skipped_source, error_type in getattr(recent, "skipped_harnesses", ()):
+                click.echo(
+                    f"Warning: couldn't list local {skipped_source} sessions ({error_type}); "
+                    "they were skipped.",
+                    err=True,
+                )
         else:
             src = cast(ImportSource, harness)
             try:
@@ -7640,6 +7640,8 @@ def import_session_command(
     host_identity = (
         None if no_host else load_host_identity_if_present(_effective_global_config_path())
     )
+    # Set when the user interrupts a batch, so no import keeps waiting out a rate limit.
+    stop = threading.Event()
 
     def _import_one(target: tuple[ImportSource, str]) -> _SessionImportResult:
         # Each target carries its own harness so an "all" batch can span them.
@@ -7665,11 +7667,21 @@ def import_session_command(
             payload["project_id"] = project_id
 
         def _post(items: Sequence[NewConversationItem]) -> httpx.Response:
-            return httpx.post(
-                f"{base_url}/v1/imports",
-                json={**payload, "items": [import_item_payload(item) for item in items]},
-                headers=_remote_headers(server_url=base_url, host_id=None),
-                timeout=120.0,
+            request_body = {**payload, "items": [import_item_payload(item) for item in items]}
+            # A 429 means the server didn't take the import, so re-sending it is safe.
+            return send_waiting_out_rate_limits(
+                lambda: httpx.post(
+                    f"{base_url}/v1/imports",
+                    json=request_body,
+                    # Keyed by the host the import names, so this machine's imports reach
+                    # the replica its host-mediated imports use and are serialized there.
+                    headers=_remote_headers(
+                        server_url=base_url,
+                        host_id=host_identity.host_id if host_identity is not None else None,
+                    ),
+                    timeout=120.0,
+                ),
+                stop=stop,
             )
 
         trimmed = imported.trimmed
@@ -7685,14 +7697,25 @@ def import_session_command(
                 response = _post(suffix)
                 trimmed = True
         except httpx.RequestError as exc:
+            # A dropped or failed connection is transient: report it as such, not as a
+            # stale host.
+            raw_exc: BaseException = exc
+            if (transient := transport_failure_of(exc)) is not None:
+                raw_exc = ServerRejectionError(transient)
+                raw_exc.__cause__ = exc  # keeps the httpx error in the diagnostics log
             return _SessionImportResult(
                 sid,
                 "unreachable",
                 message=f"Could not reach the Omnigent server: {exc}",
-                raw_exc=exc,
+                raw_exc=raw_exc,
             )
 
         if response.is_error:
+            rejection = server_rejection(response) or transient_server_error(response)
+            if rejection is not None:
+                # A limit the import couldn't wait out, the ban, or a 502/503/504.
+                error = ServerRejectionError(rejection)
+                return _SessionImportResult(sid, "failed", message=error.message, raw_exc=error)
             try:
                 body = response.json()
                 detail = body.get("error", {}).get("message") or body.get("detail")
@@ -7721,13 +7744,16 @@ def import_session_command(
             "imported",
             item_count=item_count,
             link=conversation_url(base_url, session_id),
+            trimmed_item_count=imported.trimmed_item_count,
             trimmed=trimmed,
         )
 
     if not is_batch:
         result = _import_one(import_targets[0])
         if result.status == "imported":
-            click.echo(f"Imported {result.item_count} item(s) into {result.link}")
+            click.echo(
+                f"Imported {result.item_count} item(s){_trimmed_note(result)} into {result.link}"
+            )
             if result.trimmed:
                 click.echo(_IMPORT_TRIMMED_NOTE)
             return
@@ -7737,6 +7763,8 @@ def import_session_command(
             if isinstance(result.raw_exc, SessionImportNotFoundError):
                 raise click.ClickException(str(result.raw_exc)) from result.raw_exc
             assert result.raw_exc is not None
+            raise result.raw_exc
+        if isinstance(result.raw_exc, ServerRejectionError):
             raise result.raw_exc
         raise click.ClickException(result.message or "Import failed")
 
@@ -7750,9 +7778,15 @@ def import_session_command(
     max_workers = min(len(import_targets), _IMPORT_BATCH_MAX_WORKERS)
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
         futures = {executor.submit(_import_one, target): target for target in import_targets}
-        for future in concurrent.futures.as_completed(futures):
-            target = futures[future]
-            results[target] = future.result()
+        try:
+            for future in concurrent.futures.as_completed(futures):
+                target = futures[future]
+                results[target] = future.result()
+        except BaseException:
+            # Ctrl-C: start no queued import, and end the running ones' rate-limit waits.
+            stop.set()
+            executor.shutdown(wait=False, cancel_futures=True)
+            raise
 
     # A per-session network failure (e.g. one large session's read timeout) is
     # reported and counted like any other failure so the rest of the batch still
@@ -7766,7 +7800,10 @@ def import_session_command(
         outcome = results[target]
         if outcome.status == "imported":
             imported_count += 1
-            click.echo(f"Imported {outcome.item_count} item(s) from {sid} into {outcome.link}")
+            click.echo(
+                f"Imported {outcome.item_count} item(s){_trimmed_note(outcome)} from {sid} "
+                f"into {outcome.link}"
+            )
             if outcome.trimmed:
                 click.echo(f"  {_IMPORT_TRIMMED_NOTE}")
         elif outcome.status == "already":
@@ -7780,6 +7817,15 @@ def import_session_command(
     click.echo(f"Already imported: {already_imported_count}")
     click.echo(f"Failed: {failed_count}")
     if failed_count:
+        rejections = [
+            outcome.raw_exc
+            for outcome in results.values()
+            if isinstance(outcome.raw_exc, ServerRejectionError)
+        ]
+        if len(rejections) == failed_count:
+            raise ServerRejectionError(
+                rejections[-1].rejection, context=f"{failed_count} session(s) failed to import: "
+            )
         raise click.ClickException(f"{failed_count} session(s) failed to import")
 
 
@@ -8357,16 +8403,32 @@ def session_import(input_path: str, title: str | None, server: str | None) -> No
 @click.option(
     "--workspace",
     default=None,
-    metavar="DIR",
+    metavar="DIR|REPO",
     help="Directory the session works in. Defaults to the project's saved "
-    "workspace, else the current directory.",
+    "workspace, else the current directory. With --host-type managed: a git "
+    "repository URL to clone, optionally with #<branch>; without it the sandbox "
+    "starts empty.",
 )
 @click.option(
     "--host-id",
     default=None,
     metavar="HOST_ID",
     help="Run on another connected host you own instead of this machine. Needs "
-    "--workspace, an absolute path on that host.",
+    "--workspace, an absolute path on that host. With --host-type managed: an "
+    "unused id (32 lowercase hex characters) for the new sandbox host.",
+)
+@click.option(
+    "--host-type",
+    type=click.Choice(["external", "managed"]),
+    default="external",
+    show_default=True,
+    help="external runs on a connected host; managed runs in a sandbox the server provisions.",
+)
+@click.option(
+    "--sandbox-provider",
+    default=None,
+    metavar="NAME",
+    help="Sandbox provider for --host-type managed, e.g. modal. Defaults to the server's first.",
 )
 @click.option("-m", "--message", default=None, help="First message to queue.")
 @click.option(
@@ -8391,6 +8453,8 @@ def session_create(
     permission_mode: str | None,
     workspace: str | None,
     host_id: str | None,
+    host_type: Literal["external", "managed"],
+    sandbox_provider: str | None,
     message: str | None,
     message_file: TextIO | None,
     server: str | None,
@@ -8399,7 +8463,8 @@ def session_create(
     """Create a session without a terminal, queue its first message, and print its id.
 
     The session runs on this machine's host, which is started if needed, unless
-    --host-id names another connected host you own. It is created as you, the
+    --host-id names another connected host you own or --host-type managed asks
+    the server to provision a sandbox for it. It is created as you, the
     same as starting a session in the web UI, so the server's host, workspace
     and permission-mode checks apply. The command exits once the message is
     queued; open the session in the web UI or with `omnigent claude --resume`
@@ -8410,6 +8475,7 @@ def session_create(
       omnigent session create --agent claude --title "Fix flaky test" -m "Fix tests/test_x.py"
       omnigent session create --agent codex --project-id proj_123 --message-file task.md
       id=$(omnigent session create --agent claude --permission-mode auto --message-file -)
+      omnigent session create --agent-id ag_123 --host-type managed --workspace https://github.com/org/repo#main
     """
 
     from omnigent.chat import _remote_headers
@@ -8417,8 +8483,10 @@ def session_create(
     from omnigent.session_create_cli import (
         ScriptedSession,
         create_session,
+        managed_sandbox_host_id,
         project_has_saved_workspace,
         queue_message,
+        read_server_info,
         resolve_agent_id,
         wait_for_local_host,
     )
@@ -8429,15 +8497,34 @@ def session_create(
     if text is not None and not text.strip():
         raise click.UsageError("The first message is empty.")
     resolved_agent_id = resolve_agent_id(agent=agent, agent_id=agent_id, project_id=project_id)
-    if host_id is not None and workspace is None:
-        raise click.UsageError("--host-id needs --workspace, an absolute path on that host.")
-    if host_id is not None and workspace is not None and not workspace.startswith("/"):
-        raise click.UsageError("--workspace must be an absolute path on the --host-id host.")
-    if host_id is None and workspace is not None:
-        workspace = str(Path(workspace).expanduser().resolve())
+    managed = host_type == "managed"
+    if managed:
+        if host_id is not None and not re.fullmatch(r"[0-9a-f]{32}", host_id):
+            raise click.UsageError(
+                "--host-id for --host-type managed must be 32 lowercase hex characters."
+            )
+        if workspace is not None:
+            from omnigent.server.managed_hosts import parse_repo_workspace
+
+            try:
+                parse_repo_workspace(workspace)
+            except ValueError as exc:
+                raise click.UsageError(
+                    "--host-type managed takes a git repository URL as --workspace, "
+                    f"optionally with #<branch>: {exc}"
+                ) from exc
+    else:
+        if sandbox_provider is not None:
+            raise click.UsageError("--sandbox-provider needs --host-type managed.")
+        if host_id is not None and workspace is None:
+            raise click.UsageError("--host-id needs --workspace, an absolute path on that host.")
+        if host_id is not None and workspace is not None and not workspace.startswith("/"):
+            raise click.UsageError("--workspace must be an absolute path on the --host-id host.")
+        if host_id is None and workspace is not None:
+            workspace = str(Path(workspace).expanduser().resolve())
 
     cfg = _load_effective_config()
-    if host_id is None:
+    if host_id is None and not managed:
         from omnigent.host.identity import load_or_create_host_identity
 
         # Running here needs this machine's host daemon connected to the server.
@@ -8450,6 +8537,8 @@ def session_create(
         )
     else:
         attach_url = _resolve_attach_server(server, cfg.get("server"))
+        if attach_url is None and managed:
+            attach_url = ensure_local_omnigent_server().url
         if attach_url is None:
             raise click.ClickException(
                 "No Omnigent server to create the session on: pass --server, or set "
@@ -8464,7 +8553,14 @@ def session_create(
         headers=_remote_headers(server_url=base_url, host_id=host_id),
         trust_env=_trust_env_for(base_url),
     ) as client:
-        if workspace is None and (
+        initial_message: str | None = None
+        if managed:
+            info = read_server_info(client)
+            host_id = managed_sandbox_host_id(info, host_id)
+            client.headers.update(_remote_headers(server_url=base_url, host_id=host_id))
+            if info.get("durable_initial_input") is True:
+                initial_message = text
+        elif workspace is None and (
             project_id is None or not project_has_saved_workspace(client, project_id)
         ):
             workspace = str(Path.cwd().resolve())
@@ -8477,6 +8573,9 @@ def session_create(
             model=model,
             reasoning_effort=reasoning_effort,
             permission_mode=permission_mode,
+            host_type=host_type,
+            sandbox_provider=sandbox_provider,
+            initial_message=initial_message,
         )
         session_id = create_session(client, spec)
 
@@ -8494,7 +8593,7 @@ def session_create(
             click.echo(json.dumps(result))
 
         try:
-            if text is not None:
+            if text is not None and initial_message is None:
                 queue_message(client, session_id, text)
         except click.ClickException:
             # Name the half-created session on stdout so a script can clean it up.
@@ -9555,16 +9654,28 @@ def _require_live_conversation(
     from omnigent.util.server_url import display_server_url
 
     if result.status_code == 0:
-        raise click.ClickException(
+        from omnigent.cli_diagnostics import SUPPRESS_RECOVERY_HINT_ATTR
+
+        unreachable = click.ClickException(
             f"Couldn't reach a server at {display_server_url(base_url)}: "
             f"{_host_error_text(result.body)}. "
             "`attach` never starts a server — check the URL, or start one with "
             f"`{cli_invocation()} run`."
         )
-    if result.rejection is not None:
-        from omnigent.server_rejection import ServerRejectionError
+        # No server answered, so this is no runner tunnel rejection: stale hosts aren't the cause.
+        setattr(unreachable, SUPPRESS_RECOVERY_HINT_ATTR, True)
+        raise unreachable
+    from omnigent.server_rejection import (
+        TRANSIENT_STATUS_CODES,
+        ServerRejectionError,
+        server_unavailable,
+    )
 
+    if result.rejection is not None:
         raise ServerRejectionError(result.rejection)
+    if result.status_code in TRANSIENT_STATUS_CODES:
+        # The server or its gateway can't answer right now; that says nothing about the session.
+        raise ServerRejectionError(server_unavailable(result.status_code))
     if result.status_code != 200:
         raise click.ClickException(
             f"No live session '{conversation_id}' on {display_server_url(base_url)} "
@@ -12528,7 +12639,7 @@ def _validate_config_set_scope(settings: Mapping[str, object], *, is_global: boo
         names = ", ".join(repr(key) for key in user_only)
         raise click.ClickException(
             f"Config key(s) {names} can only be set with --global because they "
-            "configure user-level server behavior."
+            "are user-level settings."
         )
 
 
@@ -13002,12 +13113,12 @@ def config_set(is_global: bool, settings: tuple[str, ...]) -> None:
     Without ``--global``, pairs are written to ``.omnigent/config.yaml``
     in the current directory (project-level, like ``.git/config``); with
     ``--global`` to ``~/.omnigent/config.yaml`` (user-level, like
-    ``~/.gitconfig``). Project defaults take precedence except for harness
-    executables and arguments, which are user-owned.
+    ``~/.gitconfig``). Project defaults take precedence except for the default
+    agent and harness executables and arguments, which are user-owned.
 
     Supported keys: auto_open_conversation, default_agent, harness,
-    model, server, session_title_instructions. Server selection and session
-    title instructions require ``--global``. A project-local ``server`` is
+    model, server, session_title_instructions. Server selection, the default
+    agent and session title instructions require ``--global``. A project-local ``server`` is
     ignored; use ``--server`` for a per-invocation destination.
 
     :param is_global: When ``True``, write to ``~/.omnigent/config.yaml``;
@@ -13017,7 +13128,7 @@ def config_set(is_global: bool, settings: tuple[str, ...]) -> None:
 
     \b
     Examples:
-      omnigent config set default_agent=examples/hello_world.yaml
+      omnigent config set --global default_agent=examples/hello_world.yaml
       omnigent config set --global server=https://<app>.databricksapps.com
     """
     parsed = _parse_config_settings(settings, resolve_paths=is_global)
@@ -15342,11 +15453,10 @@ def pane_split(direction: str | None, parent_pane: str) -> None:
         parent_pane,
     ]
     picker_cmd = " ".join(shlex.quote(p) for p in picker_argv)
-    # Resolve the parent pane's working directory and pass it via
-    # ``-c`` so the new pane inherits the same cwd. Without this,
-    # tmux's ``split-window`` / ``new-window`` defaults to the
-    # tmux server's cwd (often the user's HOME), which means
-    # relative agent paths in the parent's launch argv (e.g.
+    # Resolve the parent pane's working directory so the new pane inherits
+    # the same cwd. Without this, tmux's ``split-window`` / ``new-window``
+    # defaults to the tmux server's cwd (often the user's HOME), which
+    # means relative agent paths in the parent's launch argv (e.g.
     # ``examples/databricks_coding_agent.yaml``) don't resolve in
     # the new pane and the spawned REPL exits with "agent path
     # not found" within seconds.
@@ -15356,13 +15466,17 @@ def pane_split(direction: str | None, parent_pane: str) -> None:
         text=True,
         check=False,
     ).stdout.strip()
-    cwd_args = ["-c", parent_cwd] if parent_cwd else []
+    # Not passed as ``-c``: tmux expands formats in it, so a directory name such as ``#(cmd)``
+    # would run as a tmux job. A command client with no session gives new panes its own cwd.
+    if parent_cwd:
+        with contextlib.suppress(OSError):
+            os.chdir(parent_cwd)
     if direction == "v":
-        argv = ["tmux", "split-window", "-v", "-t", parent_pane, *cwd_args, picker_cmd]
+        argv = ["tmux", "split-window", "-v", "-t", parent_pane, picker_cmd]
     elif direction == "h":
-        argv = ["tmux", "split-window", "-h", "-t", parent_pane, *cwd_args, picker_cmd]
+        argv = ["tmux", "split-window", "-h", "-t", parent_pane, picker_cmd]
     else:  # "w"
-        argv = ["tmux", "new-window", *cwd_args, picker_cmd]
+        argv = ["tmux", "new-window", picker_cmd]
     os.execvp("tmux", argv)
 
 

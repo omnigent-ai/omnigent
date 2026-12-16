@@ -39,6 +39,7 @@ from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStor
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import HostStore
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests.server.helpers import (
     FakeSandboxLauncher,
     HostStartInvocation,
@@ -285,6 +286,7 @@ async def env(
         agent_cache=AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "cache"),
         comment_store=SqlAlchemyCommentStore(db_uri),
         host_store=hosts,
+        project_store=SqlAlchemyProjectStore(db_uri),
         sandbox_config=config,
         auth_provider=(UnifiedAuthProvider(source="header", local_single_user=False)),
     )

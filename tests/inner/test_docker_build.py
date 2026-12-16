@@ -220,25 +220,34 @@ def test_docker_build_configuration(
 
 
 # Disabled builds must not read account-home prerequisites at startup.
-@pytest.mark.skipif(
-    not sys.platform.startswith("linux") or shutil.which("bwrap") is None,
-    reason="Requires Linux and bwrap",
-)
+@pytest.mark.parametrize("boundary", ["portable", "process"])
 def test_docker_build_off_keeps_startup_reads(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    boundary: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    import pwd
+    if boundary == "process":
+        if not sys.platform.startswith("linux") or shutil.which("bwrap") is None:
+            pytest.skip("Requires Linux and bwrap")
+        import pwd
 
+        account = pwd.getpwuid(os.getuid())
+        monkeypatch.setattr(
+            pwd,
+            "getpwuid",
+            lambda uid: pwd.struct_passwd((*account[:5], str(home), account.pw_shell)),
+        )
+    else:
+        monkeypatch.setattr(bwrap_sandbox, "os", SimpleNamespace(**{**vars(os), "name": "posix"}))
+        monkeypatch.setattr(bwrap_sandbox, "sys", SimpleNamespace(platform="linux"))
+        monkeypatch.setattr(
+            bwrap_sandbox, "shutil", SimpleNamespace(which=lambda _: "/usr/bin/bwrap")
+        )
     home = tmp_path / "unsafe-home"
     home.mkdir(mode=0o777)
     home.chmod(0o555)
     monkeypatch.setenv("HOME", str(home))
-    account = pwd.getpwuid(os.getuid())
-    monkeypatch.setattr(
-        pwd,
-        "getpwuid",
-        lambda uid: pwd.struct_passwd((*account[:5], str(home), account.pw_shell)),
-    )
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     reads: list[str] = []
@@ -259,7 +268,10 @@ def test_docker_build_off_keeps_startup_reads(
         (os, "lstat"),
         (os, "access"),
     ):
-        monkeypatch.setattr(module, name, recorder(getattr(module, name)))
+        operation = recorder(getattr(module, name))
+        monkeypatch.setattr(module, name, operation)
+        if boundary == "portable" and module is os:
+            monkeypatch.setattr(bwrap_sandbox.os, name, operation)
     policies = []
     launches = []
     for parse in (_parse_os_env_sandbox_spec, _parse_os_env_sandbox):
@@ -283,5 +295,49 @@ def test_docker_build_off_keeps_startup_reads(
         for name in reads
     )
     assert "Docker builds are unavailable" not in caplog.text
-    started = subprocess.run(launches[0], capture_output=True, text=True, timeout=30)
-    assert started.returncode == 0, started.stderr
+    if boundary == "process":
+        started = subprocess.run(launches[0], capture_output=True, text=True, timeout=30)
+        assert started.returncode == 0, started.stderr
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["safe", "owner", "world-write", "fifo", "unknown-privs"],
+)
+def test_mapping_helper_metadata(
+    case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if not sys.platform.startswith("linux"):
+        pytest.skip("Mapping-helper filesystem metadata targets Linux")
+    helper = tmp_path / "usr/bin/newuidmap"
+    helper.parent.mkdir(parents=True)
+    if case == "fifo":
+        os.mkfifo(helper)
+    else:
+        helper.touch()
+    helper.chmod(0o4757 if case == "world-write" else 0o4755)
+    status = tmp_path / "proc/self/status"
+    status.parent.mkdir(parents=True)
+    if case != "unknown-privs":
+        status.write_text("NoNewPrivs:\t0\n")
+    observe = Path.stat
+
+    def metadata(path, *args, **kwargs):
+        info = observe(path, *args, **kwargs)
+        if path == helper:
+            fields = list(info)
+            fields[4] = 1000 if case == "owner" else 0
+            return os.stat_result(fields)
+        return info
+
+    monkeypatch.setattr(Path, "stat", metadata)
+    host = inspect_build_host(
+        "linux_bwrap",
+        root=tmp_path,
+        platform="linux",
+        uid=1000,
+        account="runner",
+        search_path="/usr/bin",
+    )
+    assert host.newuidmap is (case == "safe")
+    assert not host.newgidmap

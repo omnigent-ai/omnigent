@@ -11,6 +11,9 @@
 // only assert it opened. useParams/useNavigate come from `@/lib/routing`.
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { factoryKeys } from "@/lib/factoryApi";
+import factorySlackManager from "@/components/scheduled/__fixtures__/factorySlackManager.json";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, useLocation, useNavigationType } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
@@ -107,7 +110,9 @@ vi.mock("@/components/ui/toast", () => ({ showToast: (...args: unknown[]) => sho
 const defaultSessionSnapshot = (sessionId: string | null | undefined) =>
   sessionId ? { title: "Weekly rubric copy" } : null;
 const sessionSnapshot = vi.fn(defaultSessionSnapshot);
-vi.mock("@/hooks/useSession", () => ({
+vi.mock("@/hooks/useSession", async (importOriginal) => ({
+  sessionQueryOptions: (await importOriginal<{ sessionQueryOptions: unknown }>())
+    .sessionQueryOptions,
   useSession: (sessionId: string | null | undefined) => ({
     session: sessionSnapshot(sessionId),
     isLoading: false,
@@ -330,11 +335,20 @@ function LocationProbe() {
   );
 }
 
-function pageTree(initialEntries?: string[]) {
+function pageTree(initialEntries?: string[], factory = false) {
   // QueryClient required by other hooks in the tree (useScheduledTask, etc.).
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false, gcTime: 0 } },
   });
+  if (factory) {
+    queryClient.setQueryDefaults([...factoryKeys.slackLinks("1".repeat(32)), "watchers"], {
+      staleTime: Infinity,
+    });
+    queryClient.setQueryData(
+      [...factoryKeys.slackLinks("1".repeat(32)), "watchers"],
+      [{ id: "2".repeat(32), manager_task_id: "st_1", desired_state: "active" }],
+    );
+  }
   return (
     <QueryClientProvider client={queryClient}>
       <TooltipProvider>
@@ -2611,4 +2625,131 @@ describe("run history chart", () => {
     expect(screen.queryByTestId("run-history-chart")).not.toBeInTheDocument();
     expect(hooks.useScheduledTaskRunStats).toHaveBeenLastCalledWith("st_1", 28, [], false);
   });
+});
+
+describe("Factory watcher detail controls", () => {
+  it.each([
+    ["task-detail-edit", 2],
+    ["task-detail-delete", 3],
+    ["task-detail-pause-toggle", 4],
+  ] as const)(
+    "hands focus to %s when the binding resolves as unbound",
+    async (control, tabSteps) => {
+      const user = userEvent.setup();
+      let resolveBinding!: (response: Response) => void;
+      const bindingResponse = new Promise<Response>((resolve) => {
+        resolveBinding = resolve;
+      });
+      const fetchBinding = vi.spyOn(globalThis, "fetch").mockReturnValue(bindingResponse);
+      onTestFinished(() => fetchBinding.mockRestore());
+      setTask(task({ prompt: factorySlackManager.prompt }));
+      render(
+        <CapabilitiesProvider
+          info={{
+            ...SERVER_INFO_OFFLINE_FALLBACK,
+            features: { factory: true, automations_v2: true },
+          }}
+        >
+          {pageTree()}
+        </CapabilitiesProvider>,
+      );
+      const restricted = screen.getByTestId(control);
+      expect(restricted).toBeDisabled();
+      await user.keyboard("{Tab}".repeat(tabSteps));
+      expect(restricted.parentElement).toHaveFocus();
+      await act(async () => {
+        resolveBinding(new Response(JSON.stringify({ data: [], next_cursor: null })));
+      });
+      await waitFor(() => expect(screen.getByTestId(control)).toBeEnabled());
+      expect(screen.getByTestId(control)).toHaveFocus();
+      await user.keyboard("{Enter}");
+      if (control === "task-detail-edit")
+        expect(screen.getByTestId("edit-dialog-open")).toBeInTheDocument();
+      else if (control === "task-detail-delete")
+        expect(deleteMutate).toHaveBeenCalledWith("st_1", expect.anything());
+      else
+        expect(updateMutate).toHaveBeenCalledWith(
+          { id: "st_1", input: { state: "paused" } },
+          expect.anything(),
+        );
+    },
+  );
+
+  it.each(
+    (
+      [
+        ["active", "task-detail-edit", 2, ["hover", "focus", "click"]],
+        ["active", "task-detail-delete", 3, ["focus"]],
+        ["active", "task-detail-pause-toggle", 5, ["focus"]],
+        ["paused", "task-detail-pause-toggle", 5, ["hover", "focus", "click"]],
+      ] as const
+    ).flatMap(([state, control, tabSteps, interactions]) =>
+      interactions.map((interaction) => ({
+        state,
+        control,
+        interaction,
+        tabSteps,
+      })),
+    ),
+  )(
+    "explains $control by $interaction when $state without mutating",
+    async ({ state, control, interaction, tabSteps }) => {
+      const user = userEvent.setup({ skipHover: true });
+      setTask(task({ prompt: factorySlackManager.prompt, state }));
+      render(
+        <CapabilitiesProvider
+          info={{
+            ...SERVER_INFO_OFFLINE_FALLBACK,
+            features: { factory: true, automations_v2: true },
+          }}
+        >
+          {pageTree(undefined, true)}
+        </CapabilitiesProvider>,
+      );
+      const item = screen.getByTestId(control);
+      if (state === "paused") expect(item).toHaveAccessibleName("Resume automation");
+      const wrapper = item.parentElement!;
+      if (interaction === "hover") await user.hover(wrapper);
+      else if (interaction === "click") await user.click(wrapper);
+      else {
+        await user.keyboard("{Tab}".repeat(tabSteps));
+        expect(wrapper).toHaveFocus();
+        expect(screen.getByRole("tooltip")).toBeVisible();
+        await user.keyboard("{Enter} ");
+      }
+      expect(await screen.findByRole("tooltip", {}, { timeout: 2000 })).toHaveTextContent(
+        "This automation is managed by the project's Slack link. Go to the project's Connections → Manage channel links to Pause, Resume, Repair or Unlink it. Unlink removes the watcher.",
+      );
+      expect(item).toBeDisabled();
+      fireEvent.click(item);
+      expect(updateMutate).not.toHaveBeenCalled();
+      expect(deleteMutate).not.toHaveBeenCalled();
+      expect(screen.queryByTestId("edit-dialog-open")).toBeNull();
+      if (interaction === "focus") {
+        cleanup();
+        setTask(task({ state }));
+        render(
+          <CapabilitiesProvider
+            info={{
+              ...SERVER_INFO_OFFLINE_FALLBACK,
+              features: { factory: true, automations_v2: true },
+            }}
+          >
+            {pageTree()}
+          </CapabilitiesProvider>,
+        );
+        const enabled = screen.getByTestId(control);
+        await user.keyboard("{Tab}".repeat(tabSteps));
+        expect(enabled).toHaveFocus();
+        expect(enabled).toBeEnabled();
+        await user.hover(enabled);
+        expect(screen.queryByRole("tooltip")).toBeNull();
+        fireEvent.click(enabled);
+        if (control === "task-detail-edit")
+          expect(screen.getByTestId("edit-dialog-open")).toBeInTheDocument();
+        else
+          expect(control === "task-detail-delete" ? deleteMutate : updateMutate).toHaveBeenCalled();
+      }
+    },
+  );
 });

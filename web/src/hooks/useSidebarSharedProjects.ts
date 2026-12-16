@@ -3,12 +3,16 @@ import { useInfiniteQuery } from "@tanstack/react-query";
 import { useMemo } from "react";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { listSharedFactoryProjects } from "@/lib/factoryApi";
+import type { SidebarOwnerFilter } from "@/lib/sessionFilterPreferences";
 import { ApiError } from "@/lib/sessionsApi";
 import { PROJECTS_REFETCH_INTERVAL_MS } from "./useConversations";
 
-export function useSidebarSharedProjects(enabled: boolean) {
+export function useSidebarSharedProjects(owner: SidebarOwnerFilter | null) {
   const info = useServerInfo();
-  const available = enabled && info !== "loading" && info.factory_available === true;
+  const available =
+    (owner === "all" || owner === "shared") &&
+    info !== "loading" &&
+    info.factory_available === true;
   const query = useInfiniteQuery({
     queryKey: ["projects", "shared"],
     queryFn: async ({ pageParam }) => {
@@ -20,7 +24,7 @@ export function useSidebarSharedProjects(enabled: boolean) {
     initialPageParam: null as string | null,
     getNextPageParam: (page) => page.next_cursor ?? undefined,
     enabled: available,
-    refetchInterval: PROJECTS_REFETCH_INTERVAL_MS,
+    refetchInterval: owner === "shared" ? PROJECTS_REFETCH_INTERVAL_MS : false,
     staleTime: 0,
     retry: false,
   });

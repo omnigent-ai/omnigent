@@ -14,8 +14,8 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-/** Answers each proposals read with `status(read)`, one proposal when it's 200. */
-function serve(status: (read: number) => number) {
+/** Answers each proposals read with `status(read)`, and *items* when it's 200. */
+function serve(status: (read: number) => number, items: object[] = [{ id: "proposal-1" }]) {
   let reads = 0;
   vi.stubGlobal(
     "fetch",
@@ -24,7 +24,7 @@ function serve(status: (read: number) => number) {
       const code = status(reads);
       const body =
         code === 200
-          ? { items: [{ id: "proposal-1" }], next_cursor: null }
+          ? { items, next_cursor: null }
           : { error: { code: "unavailable", message: "Unavailable" } };
       return new Response(JSON.stringify(body), {
         status: code,
@@ -66,6 +66,32 @@ it("re-reads the count every minute", async () => {
   expect(reads()).toBe(1);
   await advance(60_000);
   expect(reads()).toBe(2);
+});
+
+// A numeric session id, as some deployments write them, not 32 hex.
+const SESSION = "9007199254740993";
+
+it.each([
+  [
+    // Only its mark says so: no newer one from its session waits.
+    "says so",
+    [
+      { id: "proposal-1", text: "a", source_session_id: SESSION, updated_at: 1, replaced: true },
+      { id: "proposal-2", text: "b", source_session_id: "another-session", updated_at: 2 },
+    ],
+  ],
+  [
+    "only lists a newer one from its session",
+    [
+      { id: "proposal-1", text: "a", source_session_id: SESSION, updated_at: 1 },
+      { id: "proposal-2", text: "b", source_session_id: SESSION, updated_at: 2 },
+    ],
+  ],
+])("leaves out a proposal an older server lists replaced, when it %s", async (_case, items) => {
+  serve(() => 200, items);
+  const count = renderCount();
+  await advance(1_000);
+  expect(count.result.current).toBe(1);
 });
 
 it.each([401, 403, 404])(

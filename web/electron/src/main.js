@@ -169,11 +169,11 @@ const {
   createFloatingComposerPreloader,
   fadeInFloatingComposer,
   floatingComposerAppPagePath,
-  floatingComposerLaunchMessage,
+  floatingComposerLaunchNote,
   floatingComposerSessionPath,
   floatingComposerWindowOptions,
 } = require("./floating_composer_window");
-const { createFloatingLaunchOffers } = require("./floating_launch_offers");
+const { createFloatingLaunchNotes } = require("./floating_launch_notes");
 const {
   createFloatingComposerSupport,
   floatingComposerTarget,
@@ -433,7 +433,26 @@ const sshHosts = createSshHostStore(() => path.join(app.getPath("userData"), "ss
   onChange: onSshDestinationChanged,
 });
 const workspaceSshForwards = createWorkspaceSshForwards();
-const sshTargetChecks = createSshTargetChecks({ record: sshHosts.record });
+// Servers the user let read session files over SSH, saved in settings.json.
+const sshFileAccessServers = (settings) =>
+  Array.isArray(settings.ssh_file_access_servers) ? settings.ssh_file_access_servers : [];
+const sshTargetChecks = createSshTargetChecks({
+  record: sshHosts.record,
+  isServerAllowed: (serverUrl) => {
+    try {
+      return sshFileAccessServers(loadSettings({ strict: true })).includes(serverUrl);
+    } catch {
+      return false;
+    }
+  },
+  allowServer: (serverUrl) => {
+    const settings = loadSettings({ strict: true });
+    const servers = sshFileAccessServers(settings);
+    if (servers.includes(serverUrl)) return;
+    settings.ssh_file_access_servers = [...servers, serverUrl];
+    saveSettings(settings);
+  },
+});
 // Preview identity proofs must not approve workspace file access.
 const sshPreviewDestinations = createSshHostStore(
   () => path.join(app.getPath("userData"), "ssh-preview-hosts.json"),
@@ -517,18 +536,21 @@ async function approveTrustedRemoteHost(win, serverUrl, hostId) {
  */
 async function approveSshTarget(win, serverUrl, alias) {
   if (!win || win.isDestroyed()) return null;
+  const { host } = new URL(serverUrl);
   const { response } = await dialog.showMessageBox(win, {
     type: "question",
     buttons: ["Not now", "Allow"],
     defaultId: 0,
     cancelId: 0,
-    message: `Read this session's files over SSH from "${alias}"?`,
+    message: `Read session files over SSH for ${host}?`,
     detail:
-      `${new URL(serverUrl).host} says this session's host runs on the SSH destination "${alias}". ` +
+      `Server: ${serverUrl}\n\n` +
+      `${host} says this session's host runs on the SSH destination "${alias}". ` +
       "Omnigent would connect with your SSH config and keys, check that the host is there, and read files from it directly instead of through the server.\n\n" +
-      `Allow only if you recognize "${alias}".`,
+      "Allow covers every SSH destination this server suggests from now on, so Omnigent won't ask again for it. To be asked again for its new hosts, remove it from ssh_file_access_servers in the app's settings.json.\n\n" +
+      "Allow only if you trust this server.",
   });
-  return response === 1;
+  return win.isDestroyed() || windows.get(win)?.serverUrl !== serverUrl ? null : response === 1;
 }
 
 function startArcaHostConnect(serverUrl, deps) {
@@ -2010,7 +2032,7 @@ const rightSidebarWindow = createRightSidebarWindow({
 // Main-window documents that can render the floating New Agent panel (see registerIpc).
 const floatingComposerSupport = createFloatingComposerSupport();
 // Launch messages a routed main window may send itself (see the open-in-main-window handler).
-const floatingLaunchOffers = createFloatingLaunchOffers();
+const floatingLaunchNotes = createFloatingLaunchNotes();
 
 // "Show Omnigent from anywhere" (opt-in). macOS needs app-level activation to
 // come forward from another app. The floating panel's ⇧⌘Space is held only while a
@@ -4101,17 +4123,14 @@ async function confirmHostEnrollment(win) {
 }
 
 /**
- * OS-level attention cue for a notification fired while the app is frontmost,
- * where the banner is suppressed by the OS. On macOS we bounce the dock icon
- * (`informational` = a single gentle bounce); on Windows/Linux we flash the
- * window frame. No-op when the window is the foreground, actively-focused
- * surface AND nothing is queued — but we always cue here because the web layer
- * only calls notify for sessions the user is NOT actively viewing, so a cue is
- * always warranted. Wrapped in try/catch: a cue must never break notifying.
+ * Background attention cue: macOS only bounces the dock icon while the app is
+ * unfocused; Windows/Linux only flash an unfocused window. Foreground banners
+ * are requested separately by Electron and remain subject to OS settings.
  */
 function signalForeground() {
   try {
     if (process.platform === "darwin" && app.dock) {
+      if (activeWindow()?.isFocused()) return;
       // "informational" bounces once; "critical" bounces until focused. We use
       // the gentler one — this is an FYI, not an alert.
       app.dock.bounce("informational");
@@ -4125,12 +4144,9 @@ function signalForeground() {
 }
 
 // ---------------------------------------------------------------------------
-// Notification sound (macOS). The frontmost app's own OS-notification sound is
-// suppressed by macOS, so to make the alert audible in BOTH the foreground and
-// the background we play a system sound ourselves with `afplay` and mute the
-// toast's built-in sound (see the notify handler). The chosen sound and the
-// on/off switch live in the native Notifications menu, persisted in settings
-// (`notification_sound_enabled`, `notification_sound_name`).
+// Play the selected macOS sound via `afplay` in foreground and background.
+// We explicitly silence the native toast to avoid duplicate sound. Preferences
+// live in Settings → Notifications and persist in settings.json.
 // ---------------------------------------------------------------------------
 
 const SYSTEM_SOUNDS_DIR = "/System/Library/Sounds";
@@ -4176,11 +4192,27 @@ function systemSoundNames() {
 
 /**
  * Whether the notification sound is enabled. Opt-in: OFF unless the user has
- * explicitly turned it on via the Notifications menu, so a fresh install stays
+ * explicitly turned it on in Settings → Notifications, so a fresh install stays
  * silent until the user asks for sound.
  */
 function notificationSoundEnabled() {
   return loadSettings().notification_sound_enabled === true;
+}
+
+function currentNotificationMode() {
+  return loadSettings().notification_mode === "always" ? "always" : "when-away";
+}
+
+function broadcastNotificationMode(mode) {
+  for (const [win, state] of windows) {
+    if (state.origin && !win.isDestroyed()) {
+      try {
+        win.webContents.send("omnigent:notification-mode-changed", mode);
+      } catch {
+        // Window torn down between the check and the send.
+      }
+    }
+  }
 }
 
 /**
@@ -4201,7 +4233,7 @@ function currentNotificationSoundName() {
 /**
  * Play a macOS system sound by name via `afplay`, fire-and-forget. No-op off
  * macOS (afplay is macOS-only). Used both for live notifications and for the
- * menu's pick-to-preview.
+ * explicit sound preview.
  *
  * @param {string} name A name from `systemSoundNames()`, e.g. `"Glass"`.
  */
@@ -4636,43 +4668,6 @@ function buildMenu() {
         click: () => customRequestHeadersWindow.open(activeWindow()),
       },
     ];
-
-    // macOS notification-sound settings: an on/off switch plus a picker of
-    // system sounds. Selections persist in settings.json and are read live by
-    // the notify handler, so a change applies to the next notification without
-    // a relaunch. macOS-only because playback uses `afplay`.
-    if (isMac) {
-      /** @type {Electron.MenuItemConstructorOptions[]} */
-      const soundChoices = systemSoundNames().map((name) => ({
-        id: `notification_sound_${name}`,
-        label: name,
-        type: "radio",
-        checked: currentNotificationSoundName() === name,
-        click: () => {
-          const settings = loadSettings();
-          settings.notification_sound_name = name;
-          saveSettings(settings);
-          // Pick-to-preview: play the choice immediately so the user hears it,
-          // even when the sound is currently toggled off.
-          playSystemSound(name);
-        },
-      }));
-      debugSubmenu.push(
-        { type: "separator" },
-        {
-          id: "notification_sound_enabled",
-          label: "Play Notification Sound",
-          type: "checkbox",
-          checked: notificationSoundEnabled(),
-          click: (item) => {
-            const settings = loadSettings();
-            settings.notification_sound_enabled = item.checked;
-            saveSettings(settings);
-          },
-        },
-        { label: "Sound", submenu: soundChoices },
-      );
-    }
 
     debugSubmenu.push({ type: "separator" }, { role: "toggleDevTools" });
 
@@ -5137,6 +5132,60 @@ function registerIpc() {
     setWindowServerUrl(win, null);
     win.webContents.stop();
     return true;
+  });
+  ipcMain.handle("omnigent:get-notification-mode", (event) => {
+    if (!isPinnedOriginSender(event)) return "when-away";
+    return currentNotificationMode();
+  });
+  const notificationSettings = () => ({
+    mode: currentNotificationMode(),
+    soundEnabled: notificationSoundEnabled(),
+    soundName: currentNotificationSoundName(),
+    sounds: systemSoundNames(),
+  });
+  const requireNotificationSettingsSender = (event) => {
+    if (!isPinnedOriginSender(event) || process.platform !== "darwin") {
+      throw new Error("Notification settings require a connected macOS window");
+    }
+  };
+  ipcMain.handle("omnigent:get-notification-settings", (event) => {
+    if (!isPinnedOriginSender(event) || process.platform !== "darwin") return null;
+    return notificationSettings();
+  });
+  ipcMain.handle("omnigent:set-notification-settings", (event, patch) => {
+    requireNotificationSettingsSender(event);
+    const allowedKeys = new Set(["mode", "soundEnabled", "soundName"]);
+    if (
+      !patch ||
+      typeof patch !== "object" ||
+      Array.isArray(patch) ||
+      Object.keys(patch).some((key) => !allowedKeys.has(key)) ||
+      (patch.mode !== undefined && !["always", "when-away"].includes(patch.mode)) ||
+      (patch.soundEnabled !== undefined && typeof patch.soundEnabled !== "boolean") ||
+      (patch.soundName !== undefined && !systemSoundNames().includes(patch.soundName))
+    ) {
+      throw new Error("Invalid notification settings");
+    }
+    const settings = loadSettings({ strict: true });
+    if (patch.mode !== undefined) settings.notification_mode = patch.mode;
+    if (patch.soundEnabled !== undefined) settings.notification_sound_enabled = patch.soundEnabled;
+    if (patch.soundName !== undefined) settings.notification_sound_name = patch.soundName;
+    saveSettings(settings);
+    // Broadcast only after the complete patch is durably saved.
+    broadcastNotificationMode(settings.notification_mode === "always" ? "always" : "when-away");
+    return notificationSettings();
+  });
+  ipcMain.handle("omnigent:preview-notification-sound", (event, name) => {
+    requireNotificationSettingsSender(event);
+    if (!systemSoundNames().includes(name)) throw new Error("Unknown notification sound");
+    // An explicit preview works even when notification sounds are disabled.
+    playSystemSound(name);
+  });
+  ipcMain.handle("omnigent:open-notification-settings", (event) => {
+    requireNotificationSettingsSender(event);
+    return shell.openExternal(
+      "x-apple.systempreferences:com.apple.Notifications-Settings.extension",
+    );
   });
   // Setup page → persist URL and navigate the SENDING window to it. We target
   // the window that owns the setup page (via its webContents) rather than a
@@ -5766,8 +5815,8 @@ function registerIpc() {
       contents.removeListener("render-process-gone", revoke);
       contents.removeListener("destroyed", revoke);
       floatingComposerSupport.revoke(contents.id);
-      // Offers to this document end now, so the panel delivers without waiting out the timeout.
-      floatingLaunchOffers.forgetTaker(contents);
+      // The document is replaced or gone: its shown notes leave with it, and queued ones wait.
+      floatingLaunchNotes.forgetDocument(contents);
       // A panel built ahead goes once its server has had no supporting page for a while; a
       // reload announces again within moments, which calls the release off.
       if (!floatingComposerSupport.serves(serverUrl)) {
@@ -5812,11 +5861,11 @@ function registerIpc() {
     else floatingComposerController.filePickerClosed(panel);
   });
 
-  // From the panel: a session it launched, or an app page it links to, in a main window of
-  // its server. The panel then hides.
+  // From the panel: a session it launched, or an app page it links to, in a main window of its
+  // server. A launch's note shows its message there; the panel posts the message itself.
   ipcMain.handle(
     "omnigent:floating-composer:open-in-main-window",
-    (event, routePath, launchMessage) => {
+    (event, routePath, _retiredMessage, launchNote) => {
       const panel = BrowserWindow.fromWebContents(event.sender);
       if (!isPinnedOriginSender(event) || !floatingComposerController?.isPanel(panel)) {
         return { ok: false, error: "not-composer" };
@@ -5832,71 +5881,60 @@ function registerIpc() {
       if (target && connectionAttempts.get(target)?.pending === true) {
         return { ok: false, error: "window-loading" };
       }
+      const note =
+        sessionPath === null
+          ? null
+          : floatingComposerLaunchNote(launchNote, sessionPath.slice("/c/".length));
       // A launched session or a linked page comes forward, over the app the user was in.
-      let offer = null;
       if (target) {
+        // Sent to the same webContents before the route, so the note is in place when it opens.
+        if (note !== null)
+          floatingLaunchNotes.deliver(target.webContents, note, serverUrl, event.sender);
         sendOpenPath(target, openPath);
         focusAndRestore(target);
-        const message = sessionPath === null ? null : floatingComposerLaunchMessage(launchMessage);
-        if (message !== null && floatingLaunchOffers.isTaker(target.webContents)) {
-          offer = floatingLaunchOffers.offer(target.webContents, {
-            sessionId: sessionPath.slice("/c/".length),
-            message,
-          });
-        }
       } else {
-        createWindow(undefined, { serverUrl, path: openPath });
+        const win = createWindow(undefined, { serverUrl, path: openPath });
+        if (note !== null)
+          floatingLaunchNotes.deliver(win.webContents, note, serverUrl, event.sender);
       }
       // focusAndRestore already brought the app forward on macOS.
       if (!target || process.platform !== "darwin") app.focus({ steal: true });
       // After a launch the next open starts at the default placement again.
       floatingComposerController.hide(panel, { resetFrame: sessionPath !== null });
-      if (offer === null) return { ok: true };
-      // Only the offer's outcome is awaited, and no window is focused after it, so a reopened panel keeps focus.
-      return offer.then((confirmed) => (confirmed ? { ok: true, delivery: "page" } : { ok: true }));
+      return { ok: true };
     },
   );
 
-  // From the panel: whether a launch's first message would go to a window that can send it.
-  ipcMain.handle("omnigent:floating-composer:can-hand-off", (event) => {
-    const panel = BrowserWindow.fromWebContents(event.sender);
-    if (!isPinnedOriginSender(event) || !floatingComposerController?.isPanel(panel)) return false;
-    const target = appWindowOfServer(floatingComposerController.serverUrlFor(panel));
-    return (
-      target !== undefined &&
-      connectionAttempts.get(target)?.pending !== true &&
-      floatingLaunchOffers.isTaker(target.webContents)
-    );
-  });
-
-  // From a main window's top document: whether it sends the first messages of launches offered
-  // to it, for its server. Its unsubscribe sends false.
-  ipcMain.on("omnigent:floating-composer:launch-takers", (event, subscribed) => {
+  // From a main window's top document: whether it shows the launch notes sent to its server.
+  // Its unsubscribe sends false.
+  ipcMain.on("omnigent:floating-composer:launch-notes", (event, subscribed) => {
     const win = BrowserWindow.fromWebContents(event.sender);
     if (!isPinnedOriginSender(event) || !isMainWindow(win)) return;
     if (event.senderFrame !== event.sender.mainFrame) return;
-    if (subscribed !== true) floatingLaunchOffers.forgetTaker(event.sender);
+    if (subscribed !== true) floatingLaunchNotes.forgetTaker(event.sender);
     else if (floatingComposerSupport.supports(event.sender.id, windows.get(win).serverUrl)) {
-      floatingLaunchOffers.addTaker(event.sender);
+      floatingLaunchNotes.addTaker(event.sender, windows.get(win).serverUrl);
     }
   });
 
-  // From a main window's top document: the message of a launch offered to it, once.
-  ipcMain.handle("omnigent:floating-composer:launch-take", (event, offerId) => {
-    if (!isPinnedOriginSender(event) || event.senderFrame !== event.sender.mainFrame) return null;
-    return floatingLaunchOffers.take(event.sender, offerId);
+  // From the panel: its launch gave up on the message, so the note leaves the window holding it.
+  ipcMain.on("omnigent:floating-composer:launch-note-withdraw", (event, withdrawal) => {
+    const panel = BrowserWindow.fromWebContents(event.sender);
+    if (!isPinnedOriginSender(event) || !floatingComposerController?.isPanel(panel)) return;
+    const { sessionId, stableId } = withdrawal ?? {};
+    if (typeof sessionId === "string" && typeof stableId === "string") {
+      floatingLaunchNotes.withdraw(sessionId, stableId, event.sender);
+    }
   });
 
-  // From a main window's top document: it has rebuilt the offered message and will send it.
-  ipcMain.handle("omnigent:floating-composer:launch-confirm", (event, offerId) => {
-    if (!isPinnedOriginSender(event) || event.senderFrame !== event.sender.mainFrame) return false;
-    return floatingLaunchOffers.confirm(event.sender, offerId);
-  });
-
-  // From a main window's top document: it won't send the offered message, so the panel delivers.
-  ipcMain.handle("omnigent:floating-composer:launch-decline", (event, offerId) => {
-    if (!isPinnedOriginSender(event) || event.senderFrame !== event.sender.mainFrame) return false;
-    return floatingLaunchOffers.decline(event.sender, offerId);
+  // From the panel: its message was posted, so the copy takes the note's place.
+  ipcMain.on("omnigent:floating-composer:launch-note-settle", (event, settlement) => {
+    const panel = BrowserWindow.fromWebContents(event.sender);
+    if (!isPinnedOriginSender(event) || !floatingComposerController?.isPanel(panel)) return;
+    const { sessionId, stableId } = settlement ?? {};
+    if (typeof sessionId === "string" && typeof stableId === "string") {
+      floatingLaunchNotes.settle(sessionId, stableId, event.sender);
+    }
   });
 
   // Dock/taskbar badge. Each window's SPA reports ITS unread count; the
@@ -5916,14 +5954,9 @@ function registerIpc() {
   // OS notification via the main-process Notification API. Clicking focuses
   // the app window (the useful default). Resolves true when shown.
   //
-  // Foreground caveat (esp. macOS): the OS suppresses the BANNER for a
-  // notification posted by the frontmost app — it still lands in Notification
-  // Center, but no toast appears, which reads as "notifications only work when
-  // backgrounded." The web layer already decides WHETHER to notify (it fires
-  // for any session except the one you're actively viewing), so when the
-  // window is focused we add an OS-level attention cue the frontmost app CAN
-  // show: bounce the macOS dock icon / flash the taskbar frame. That makes a
-  // non-open session's turn-end noticeable even with the app in front.
+  // Electron requests foreground presentation on macOS, so native banners can
+  // appear while the app is frontmost (including the active conversation in
+  // Always mode). Dock bounce/taskbar flash only provide attention while unfocused.
   ipcMain.handle("omnigent:notify", (event, params) => {
     if (!isPinnedOriginSender(event)) {
       // The contract is "resolves false when not shown" — a foreign page
@@ -5940,12 +5973,9 @@ function registerIpc() {
       // isPinnedOriginSender above guarantees a pinned, parseable origin.
       title = `[${serverDisplayName(origin)}] ${title}`;
     }
-    // On macOS we play the notification sound ourselves (afplay, after show())
-    // so the alert is audible in the foreground too — macOS suppresses the
-    // frontmost app's OWN notification sound, so we mute the toast there and
-    // play it explicitly, which also keeps the cue consistent when backgrounded
-    // (no double sound). Off macOS, let the OS play its default sound, gated on
-    // the same enable switch.
+    // On macOS, silence the toast and play the selected sound via afplay after
+    // show(), avoiding duplicate audio. Elsewhere, use the OS default sound
+    // gated on the same enable switch.
     const isMac = process.platform === "darwin";
     const soundOn = notificationSoundEnabled();
     const notification = new Notification({
@@ -5985,7 +6015,7 @@ function registerIpc() {
     notification.show();
     signalForeground();
     // Foreground + background audible cue on macOS: play the user's chosen
-    // system sound. macOS muted the toast's own sound above, so this is the one
+    // system sound. We muted the toast's own sound above, so this is the one
     // and only sound. Throttled per session so a chunked/flapping response
     // sounds once, not once per intermediate notification.
     if (isMac && soundOn && shouldPlayNotificationSound(navigatePath || title)) {

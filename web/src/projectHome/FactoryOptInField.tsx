@@ -1,12 +1,15 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
+import { FactoryIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { useProjectConfig, useProjects } from "@/hooks/useConversations";
 import {
   factoryKeys,
   getFactoryOptInSettings,
+  LEAD_IDENTITY_ID,
   setFactoryEnabled,
+  startIdentitySession,
   writeErrorMessage,
 } from "@/lib/factoryApi";
 import { isFeatureEnabled } from "@/lib/capabilities";
@@ -15,8 +18,6 @@ import {
   factoryRuntimeConfigIssue,
   type FactoryRuntimeConfigIssue,
 } from "@/lib/factoryRuntimeConfig";
-import { FactoryReviewerStatus } from "./FactoryReviewerStatus";
-import { hasReviewWorkflow } from "./useFactoryProject";
 
 const ENABLE_RUNTIME_GUIDANCE: Record<FactoryRuntimeConfigIssue["code"], string> = {
   host: "Choose and save a host in project settings before turning on Factory.",
@@ -44,7 +45,10 @@ export function FactoryOptInControl({
   return (
     <div className="flex flex-col gap-1 text-sm">
       <div className="flex items-center justify-between gap-3">
-        <span>Factory</span>
+        <span className="flex items-center gap-2 font-medium">
+          <FactoryIcon className="size-4 text-primary" aria-hidden="true" />
+          Factory
+        </span>
         <Switch
           aria-label="Factory"
           checked={checked}
@@ -53,13 +57,9 @@ export function FactoryOptInControl({
         />
       </div>
       <p className="text-muted-foreground">
-        A ticket board and a team of roles whose sessions run as you. Turning it off hides them and
-        keeps their data.{" "}
-        {saveImmediately
-          ? "Changes save immediately, independently of the project settings form."
-          : checked
-            ? "Factory will be turned on after the project is created."
-            : "Factory will stay off after the project is created."}
+        A ticket board where a team of agents collaborate on your tickets.
+        {saveImmediately &&
+          " Changes save immediately, independently of the project settings form."}
       </p>
     </div>
   );
@@ -112,6 +112,14 @@ function OwnerFactorySwitch({
   const toggle = useMutation({
     mutationFn: (enabled: boolean) => setFactoryEnabled(projectId, enabled),
     onSuccess: async (confirmed) => {
+      // Best effort: Factory stays on even when the Lead can't start yet, such as with no host.
+      if (confirmed.enabled) {
+        void startIdentitySession(projectId, LEAD_IDENTITY_ID)
+          .then(() =>
+            queryClient.invalidateQueries({ queryKey: factoryKeys.identities(projectId) }),
+          )
+          .catch(() => undefined);
+      }
       queryClient.setQueryData(factoryKeys.optIn(projectId), confirmed);
       await queryClient.invalidateQueries({ queryKey: ["factory", projectId] });
     },
@@ -155,15 +163,6 @@ function OwnerFactorySwitch({
         disabled={disabled || settings.isPending || settings.isError || toggle.isPending}
         onCheckedChange={changeEnabled}
       />
-      {settings.data?.enabled === true && (
-        <FactoryReviewerStatus
-          projectId={projectId}
-          owner
-          repair
-          reviewWorkflow={hasReviewWorkflow(settings.data.review_stage)}
-          label="Reviewer setup"
-        />
-      )}
       {settings.isError && (
         <Button type="button" size="sm" variant="outline" onClick={() => void settings.refetch()}>
           Try again

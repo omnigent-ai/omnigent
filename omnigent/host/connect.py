@@ -28,6 +28,7 @@ import time
 import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from pathlib import Path
@@ -605,6 +606,17 @@ _RATE_LIMIT_BACKOFF_CAP_S = 60.0
 _RATE_LIMIT_HINT_JITTER = 0.2
 # Longest server hint honored, so a bad header can't park a host for hours.
 _RATE_LIMIT_MAX_HINT_S = 120.0
+# A skills request is answered within this long of reaching the host, inside the
+# server's 15 s relay wait; waiting for the discovery lock and a rate-limited bundle
+# read both count against it.
+_SKILLS_ANSWER_BUDGET_S = 12.0
+_SKILL_BUNDLE_READ_TIMEOUT_S = 10.0
+# Each bundle read keeps at least this long, so a request that waited still reads once.
+_SKILL_BUNDLE_MIN_READ_S = 1.0
+# When the skills request being answered must be done; set as the host takes it up.
+_skills_answer_deadline: ContextVar[float | None] = ContextVar(
+    "skills_answer_deadline", default=None
+)
 # A refused connection means nothing is listening yet (a restarting server) and
 # costs neither side anything, so it is retried on a short cadence instead of
 # the backoff ladder. The window covers a restart; past it the ladder applies.
@@ -715,6 +727,7 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # Discovery and invocation must read the same harness config directories.
         "CLAUDE_CONFIG_DIR",
         "CODEX_HOME",
+        "GENIE_HOME",
         # Forge CLI config selectors must agree across CLI, daemon, and runner.
         # Forward paths and hosts; bearer-token environment variables remain excluded.
         "GLAB_CONFIG_DIR",
@@ -801,6 +814,9 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # ``OMNIGENT_RUNNER_ENV_PASSTHROUGH=OMNIGENT_CLAUDE_SDK_NO_SANDBOX``).
         # Safe to propagate: not a secret.
         "OMNIGENT_CLAUDE_SDK_NO_SANDBOX",
+        # Opt-in routing of policy-gated claude-sdk shell through sys_os_shell, read in
+        # the runner. A plain boolean switch, not a secret.
+        "OMNIGENT_CLAUDE_SDK_GATED_SHELL_VIA_OS_TOOL_ENABLED",
         # Native-Claude launcher plugin selector: the entry-point NAME of a
         # launcher registered in the ``omnigent.claude_launcher`` group (e.g.
         # ``isaac``). Read by omnigent.claude_launcher.resolve_claude_launch in
@@ -896,6 +912,9 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         "OMNIGENT_HARNESS_IDLE_TIMEOUT_S",
         "OMNIGENT_NATIVE_PANE_IDLE_TIMEOUT_S",
         "OMNIGENT_RUNNER_HUMAN_WAIT_HOLD_S",
+        # Preserve the Claude config-edit guard switch in spawned runners.
+        "OMNIGENT_CLAUDE_CONFIG_EDIT_GUARD_ENABLED",
+        "OMNIGENT_GOOSE_APPROVAL_GUARD",
         # Policy-server outage fallback the native policy hook reads in the
         # runner (``deny`` fails closed). Governance knob, not a secret.
         "OMNIGENT_POLICY_UNAVAILABLE_ACTION",
@@ -925,10 +944,22 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         "OMNIGENT_PROXY_BEARER_SERVER_URL",
         # The outer sandbox hint must survive both daemon and runner filtering.
         "OMNIGENT_HOST_SANDBOX_BACKEND",
+        # linux_bwrap's relative-grant kill switch; the runner that resolves the
+        # sandbox policy must see a host-set value.
+        "OMNIGENT_BWRAP_SINGLE_GRANT_RESOLUTION_ENABLED",
+        # The workspace git reads' no-fetch opt-out, read by spawned runners.
+        "OMNIGENT_GIT_READS_ALLOW_FETCH",
+        # Opt-in that puts Git's own message back into workspace git failure
+        # details; the runner-side reads honor it too.
+        "OMNIGENT_GIT_READS_VERBOSE_ERRORS",
+        # Antigravity's hidepid refusal switch; the runner runs the agy
+        # launch check, so a host-set value must reach it.
+        "OMNIGENT_ANTIGRAVITY_REQUIRE_HIDEPID",
         # Executable selection must survive CLI -> daemon -> runner. The
         # passthrough list is only applied at the second boundary.
         "OMNIGENT_CLAUDE_PATH",
         "OMNIGENT_CODEX_PATH",
+        "OMNIGENT_GENIE_PATH",
         "OMNIGENT_PI_PATH",
         # Credential-env denylists must survive both daemon and runner hops.
         # This carries variable names only; their values still follow normal forwarding.
@@ -4699,8 +4730,13 @@ class HostProcess:
                 )
             else:
                 reader = self._workspace_reader(expanded)
-                with pr_resource.server_tracking(
-                    params.get("server_tracked"), params.get("default_pr_url")
+                with (
+                    pr_resource.server_tracking(
+                        params.get("server_tracked"), params.get("default_pr_url")
+                    ),
+                    pr_resource.github_read_budget_scope(
+                        params.get("github_read_budget"), params.get("github_etag_reads")
+                    ),
                 ):
                     payload = self._dispatch_fs_op(reader, frame.op, frame.session_id, params)
         except WorkspaceReaderError as exc:
@@ -4738,6 +4774,7 @@ class HostProcess:
         """Discover directory or session skills in a worker thread."""
         from pathlib import Path
 
+        started = time.monotonic()
         try:
             if not frame.path or "\x00" in frame.path:
                 raise ValueError("path must be an absolute or tilde-prefixed directory")
@@ -4767,6 +4804,7 @@ class HostProcess:
                 error=str(exc),
             )
 
+        deadline_token = _skills_answer_deadline.set(started + _SKILLS_ANSWER_BUDGET_S)
         try:
             warnings: list[str] = []
             skills = self._skill_discovery.discover(frame, root, warnings=warnings)
@@ -4798,12 +4836,21 @@ class HostProcess:
                     errno=exc.errno if isinstance(exc, OSError) else None,
                 ),
             )
+            if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429:
+                return HostSkillsResultFrame(
+                    request_id=frame.request_id,
+                    status="failed",
+                    error_code="rate_limited",
+                    error="the server is rate limiting this host; try again shortly",
+                )
             return HostSkillsResultFrame(
                 request_id=frame.request_id,
                 status="failed",
                 error_code="discovery_failed",
                 error="skill discovery failed; see the host log",
             )
+        finally:
+            _skills_answer_deadline.reset(deadline_token)
 
     def _handle_harness_startup(
         self, frame: HostHarnessStartupFrame
@@ -4928,20 +4975,43 @@ class HostProcess:
             ACCEPTED_TOOL_GROUPS_HEADER,
             NEGOTIATED_TOOL_GROUPS,
         )
+        from omnigent.util.http_retry import parse_retry_after, retry_wait_seconds
 
         path = quote(frame.session_id or "", safe="")
-        return httpx.get(
-            f"{self._server_url}/v1/sessions/{path}/agent/contents",
-            # This host parses every tool group, so it reads the bundle as written.
-            headers={
-                **self._build_connect_headers(),
-                ACCEPTED_TOOL_GROUPS_HEADER: ",".join(sorted(NEGOTIATED_TOOL_GROUPS)),
-            },
-            timeout=10.0,
-            # httpx's default context reads SSL_CERT_FILE eagerly and fails on a
-            # deleted bundle; verify like the host tunnel does instead.
-            verify=client_ssl_context(),
-        )
+
+        def read(timeout: float) -> httpx.Response:
+            return httpx.get(
+                f"{self._server_url}/v1/sessions/{path}/agent/contents",
+                # This host parses every tool group, so it reads the bundle as written.
+                headers={
+                    **self._build_connect_headers(),
+                    ACCEPTED_TOOL_GROUPS_HEADER: ",".join(sorted(NEGOTIATED_TOOL_GROUPS)),
+                },
+                timeout=timeout,
+                # httpx's default context reads SSL_CERT_FILE eagerly and fails on a
+                # deleted bundle; verify like the host tunnel does instead.
+                verify=client_ssl_context(),
+            )
+
+        # A rate limiter refuses before the server reads anything, so wait a short limit
+        # out, Retry-After first. Waits and reads all end by the request's deadline.
+        deadline = _skills_answer_deadline.get()
+        if deadline is None:
+            deadline = time.monotonic() + _SKILLS_ANSWER_BUDGET_S
+        backoff = _RATE_LIMIT_BACKOFF_BASE_S
+        while True:
+            left = deadline - time.monotonic()
+            timeout = min(_SKILL_BUNDLE_READ_TIMEOUT_S, max(left, _SKILL_BUNDLE_MIN_READ_S))
+            response = read(timeout)
+            if response.status_code != 429:
+                return response
+            # Wait only if a read still fits after the wait.
+            room = deadline - time.monotonic() - _SKILL_BUNDLE_MIN_READ_S
+            hint = parse_retry_after(response.headers.get("retry-after")) or 0.0
+            if room <= 0 or hint > room:
+                return response
+            time.sleep(min(retry_wait_seconds(response, backoff=backoff, max_hint=room), room))
+            backoff *= 2
 
     async def _prewarm_model_options(self) -> bool:
         """
@@ -5342,11 +5412,18 @@ class HostProcess:
                 error="workspace directory does not exist on host",
             )
         params = {**(frame.params or {}), "session_id": frame.session_id}
-        from omnigent.runner import pr_resource
+        from omnigent.runner import github_etag_reads, pr_resource
 
         try:
-            with pr_resource.server_tracking(
-                params.get("server_tracked"), params.get("default_pr_url")
+            with (
+                pr_resource.server_tracking(
+                    params.get("server_tracked"), params.get("default_pr_url")
+                ),
+                pr_resource.github_read_budget_scope(
+                    params.get("github_read_budget"), params.get("github_etag_reads")
+                ),
+                # A write may change a pull request in ways no ETag probe sees.
+                github_etag_reads.forgetting_after(),
             ):
                 payload = self._dispatch_fs_write_op(expanded, frame.op, params)
         except ValueError as exc:

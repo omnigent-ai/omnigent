@@ -29,6 +29,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useId,
   useSyncExternalStore,
 } from "react";
 import { createPortal } from "react-dom";
@@ -120,12 +121,17 @@ import {
   returnPendingInitialPrompt,
   isTempConvId,
   retryConversationLoad,
-  sendHandedOffPrompt,
   type ChatState,
   type PendingInitialPrompt,
   type PendingUserMessage,
   useChatStore,
 } from "@/store/chatStore";
+import {
+  forgetLaunchNote,
+  hasCommittedUserMessage,
+  shownLaunchNote,
+  useLaunchNoteFor,
+} from "@/store/launchNotes";
 import { trackPlanStop } from "@/store/planStops";
 import {
   registerContinuePlan,
@@ -180,13 +186,15 @@ import { useChildSessions } from "@/hooks/useChildSessions";
 import { useMentionListings } from "@/hooks/useMentionListings";
 import { useMentionBrowser } from "@/hooks/useMentionBrowser";
 import { getSessionDraft, promoteSessionDraft, setSessionDraft } from "@/lib/sessionDrafts";
-import { quoteTextStart, settleQuoteLines } from "@/lib/replyDraftDocument";
+import { quoteTextStart, settleQuoteLines, unweaveReplyDraft } from "@/lib/replyDraftDocument";
 import {
   appendReplyDraft,
   appendReplyQuote,
+  authoredReplyText,
   restoreReplyDraft,
   serializeReplyDraft,
   snapshotReplyDraft,
+  withReplyText,
   type ComposerDraft,
   type StoredReplyDraft,
 } from "@/lib/replyDraft";
@@ -300,6 +308,15 @@ import {
   skillMenuDescription,
   SlashCommandMenu,
 } from "@/components/SlashCommandMenu";
+import { SlashModelMenu, slashModelOptionId } from "@/components/SlashModelMenu";
+import { useSlashModelArgument } from "@/hooks/useSlashModelArgument";
+import {
+  MODEL_RESET_KEYWORDS,
+  hasCatalogRow,
+  modelArgumentRows,
+  type ModelArgumentRow,
+} from "@/lib/modelArgument";
+import { pickListInputProps } from "@/lib/listNavigationKeys";
 import { FileMentionMenu } from "@/components/FileMentionMenu";
 import { FileDropOverlay } from "@/components/FileDropOverlay";
 import { FilePathAwareMessageResponse } from "@/components/blocks/ChatMarkdown";
@@ -313,6 +330,7 @@ import { useSandboxLaunchSelectionCheck } from "@/hooks/useSandboxLaunchSelectio
 import { useRememberSandboxSessionCatalog } from "@/hooks/useSandboxSessionCatalog";
 import { ComposerWorkspaceStatus } from "@/components/composer/ComposerWorkspaceStatus";
 import { ComposerPrLink } from "@/components/composer/ComposerPrLink";
+import { ComposerSessionLinksMenu } from "@/components/composer/ComposerSessionLinks";
 import { ComposerContextRing } from "@/components/composer/ComposerContextRing";
 import {
   ComposerContextTray,
@@ -327,14 +345,16 @@ import { RewindPicker } from "@/components/RewindPicker";
 import { isFeatureEnabled, type ServerInfo } from "@/lib/capabilities";
 import { ChatPaneBody } from "@/shell/ChatPaneBody";
 import { MainTerminalSurface } from "@/shell/MainTerminalSurface";
-import { LoneChatPaneDropPreview } from "@/shell/PaneDropPreview";
-import { useFloatingPanesShown } from "@/shell/useFloatingPanes";
 import { useChatInPanes } from "@/shell/panesViewGate";
 import { UNTITLED_CONVERSATION_LABEL } from "@/shell/sidebarNav";
 import { NewChatLandingScreen } from "@/shell/NewChatDialog";
 import { ResumeWithDirectoryDialog } from "@/shell/ResumeWithDirectoryDialog";
 import { useSessionReconnect, wakeSandboxSession } from "@/hooks/useSessionReconnect";
-import { canAutoWakeSandbox, useSandboxAutoWake } from "@/hooks/useSandboxAutoWake";
+import {
+  canAutoWakeSandbox,
+  useSandboxAutoWake,
+  useSandboxPrewarmOnTyping,
+} from "@/hooks/useSandboxAutoWake";
 import { isSandboxLaunchStopped } from "@/lib/sandboxStatus";
 import { ReconnectSessionDialog } from "@/shell/ReconnectSessionDialog";
 import { useTerminalFirst } from "@/shell/TerminalFirstContext";
@@ -344,7 +364,11 @@ import {
   useSpaceComposerQuotes,
 } from "@/lib/spaceComposerQuotes";
 import { readOnlyReasonForSessionLabels } from "@/lib/sessionCapabilities";
-import { modelPickerKindForConv, type NativeModelPickerKind } from "@/lib/composerCapabilities";
+import {
+  modelPickerKindForConv,
+  selectedModelForPicker,
+  type NativeModelPickerKind,
+} from "@/lib/composerCapabilities";
 
 import { isClaudeNativeSession } from "@/lib/claudePermissionMode";
 import { isCodexNativeSession } from "@/lib/codexPlanMode";
@@ -593,6 +617,22 @@ export function ChatPage() {
   const hasPendingInitialMessage = useChatStore((s) =>
     s.pendingUserMessages.some((message) => message.initialDraft !== undefined),
   );
+  // A floating launch's note shows Working, and no Stop, until its message is in the transcript.
+  const launchNote = useLaunchNoteFor(activeConversationId);
+  // Scanned only while a note is held, so the streaming store updates don't pay for it.
+  const sessionHasCommitted = useChatStore(
+    (s) => launchNote !== undefined && hasCommittedUserMessage(s.blocks),
+  );
+  const sessionPendingCount = useChatStore((s) => s.pendingUserMessages.length);
+  const launchNoteShown =
+    shownLaunchNote(launchNote, {
+      hasCommitted: sessionHasCommitted,
+      pendingCount: sessionPendingCount,
+    }) !== null;
+  useEffect(() => {
+    if (launchNote !== undefined && sessionHasCommitted && activeConversationId)
+      forgetLaunchNote(activeConversationId);
+  }, [launchNote, sessionHasCommitted, activeConversationId]);
   const nativeInputPending = useChatStore((s) =>
     hasSentNativeInputPending(s.isNativeTerminalSession, s.pendingUserMessages),
   );
@@ -651,10 +691,6 @@ export function ChatPage() {
   const dispatchFirstMessage = useCallback(
     (prompt: PendingInitialPrompt, agent: string) => {
       if (!effectiveConvId) return;
-      if (prompt.pendingTempId !== undefined) {
-        sendHandedOffPrompt(effectiveConvId, prompt, agent);
-        return;
-      }
       const { send, sendSlashCommand } = useChatStore.getState();
       dispatchInitialPrompt(
         prompt,
@@ -771,6 +807,7 @@ export function ChatPage() {
     status,
     sessionStatus,
     hasPendingInitialMessage,
+    launchNoteShown,
     nativeInputPending,
     conversationId: sessionConvId,
   });
@@ -1126,8 +1163,11 @@ export function ChatPage() {
   // but gate submission until the temp id is promoted below.
   const sendDisabledReason = isTempConvId(effectiveConvId) ? "Starting the session…" : null;
   const readOnlyReason = readOnlyReasonForSessionLabels(activeSession, activeConv);
-  // Explicit host-requiring view actions (Files, Changes, Pull Requests) wake
-  // an asleep sandbox through Reconnect host; merely opening a session does not.
+  // A sub-agent has no sidebar row, so until its snapshot loads nothing says it takes input.
+  const approvalsReadOnly =
+    readOnlyReason !== null || (activeSession == null && activeConv == null);
+  // Explicit host-requiring view actions (Files, Changes, Pull Requests) and typing
+  // a prompt wake an asleep sandbox through Reconnect host; merely opening a session does not.
   // The snapshot's launch stage counts too: the chat store may not have loaded it yet.
   const autoWakeLaunch = sandboxStatus ?? activeSession?.sandboxStatus ?? null;
   const sandboxAutoWakeAllowed: boolean | null =
@@ -1243,9 +1283,9 @@ export function ChatPage() {
       isTempConvId(effectiveConvId) &&
       activeConversationId !== null &&
       !isTempConvId(activeConversationId);
-    // A first message held on screen, such as a handed-off launch's, stays up through the load.
+    // A first message held on screen, such as a floating launch's note, stays up through the load.
     if (
-      (loadingConversation && !hasPendingInitialMessage) ||
+      (loadingConversation && !hasPendingInitialMessage && !launchNoteShown) ||
       (activeConversationId !== effectiveConvId && !promotingTempConversation)
     )
       return <HydratingPlaceholder />;
@@ -1282,6 +1322,7 @@ export function ChatPage() {
       permissionLevel={permissionLevel}
       permissionPending={permissionPending}
       readOnlyReason={readOnlyReason}
+      approvalsReadOnly={approvalsReadOnly}
       sendDisabledReason={sendDisabledReason}
       effortLevels={effortLevels}
       showEffort={showEffort}
@@ -1452,6 +1493,8 @@ interface MainAgentSurfaceProps {
   permissionPending?: boolean;
   /** Forces composer read-only with the given placeholder when non-null. See ``ComposerProps.readOnlyReason``. */
   readOnlyReason: string | null;
+  /** Hides approval verdicts: the session is structurally read-only or its labels aren't known yet. */
+  approvalsReadOnly: boolean;
   /** Keeps drafting enabled while temporarily blocking submission. */
   sendDisabledReason: string | null;
   effortLevels: readonly string[];
@@ -1627,6 +1670,7 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
   permissionLevel,
   permissionPending,
   readOnlyReason,
+  approvalsReadOnly,
   sendDisabledReason,
   effortLevels,
   showEffort,
@@ -1850,8 +1894,6 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
   // Hidden overlays retain layout so FitAddon geometry stays stable; the chat
   // surface unmounts while Terminal is shown.
   const mountTerminal = shouldMountTerminalSurface(conversationId, terminalFirst);
-  // As MainTerminalSurface reads it: floating panes leave a hidden split's tab drop preview here.
-  const floatingPanesShown = useFloatingPanesShown();
   // Non-owners attach read-only: a shared PTY can't attribute input
   // per-user, so only the owner may type. They drive the agent via the
   // composer instead. Server enforces this too.
@@ -1951,10 +1993,6 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
   return (
     <ChatPullRequestReferenceScope sessionId={isTempConvId(conversationId) ? null : conversationId}>
       {terminalSurfaces}
-      {/* A tab dragged over a chat shown alone: its panes wait hidden, so it previews here. */}
-      {floatingPanesShown && !showTerminal && !chatInPanes && conversationId && mountTerminal && (
-        <LoneChatPaneDropPreview conversationId={conversationId} />
-      )}
       {!showTerminal && (
         <ChatPaneBody sessionId={conversationId ?? ""} host={chatPaneHost} marked={chatMarked}>
           {/* The scrolling transcript column owns every streaming-hot store
@@ -1975,6 +2013,7 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
                 agentsError={agentsError}
                 sandboxLaunching={sandboxLaunching}
                 spacerMeasureRef={spacerMeasureRef}
+                readOnly={approvalsReadOnly}
               />
             </ApprovalAnswerableContext.Provider>
           </EditSentMessageContext.Provider>
@@ -2530,6 +2569,9 @@ interface LoopCommandFeedback {
 }
 const useLoopCommandFeedback = create<ReadonlyMap<string, LoopCommandFeedback>>(() => new Map());
 
+/** Empty model rows, for sessions that don't offer /model. */
+const NO_MODEL_ROWS: readonly ModelArgumentRow[] = [];
+
 function setLoopCommandFeedback(sessionId: string, feedback?: LoopCommandFeedback): void {
   useLoopCommandFeedback.setState((previous) => {
     const next = new Map(previous);
@@ -2817,6 +2859,7 @@ function ComposerImpl(
   // No server session behind a temp id — gate goal/workspace fetches on it so
   // the create window issues no `/v1/sessions/temp:*` requests.
   const composerSessionId = isTempConvId(conversationId) ? null : conversationId;
+  const prewarmSandboxForTyping = useSandboxPrewarmOnTyping(composerSessionId, fullText);
   // Over a full screen space the pickers show only in its Open session menu: a shortcut or
   // command opens that menu first, then the picker once the menu offers its slot.
   const [pendingPicker, setPendingPicker] = useState<"harness" | "permission" | null>(null);
@@ -3893,7 +3936,7 @@ function ComposerImpl(
           );
           return true;
         }
-        const reset = ["default", "off", "reset"].includes(target.toLowerCase());
+        const reset = MODEL_RESET_KEYWORDS.includes(target.toLowerCase());
         if (reset && !supportsModelReset) {
           setCommandError(
             "This session does not support resetting the model. Choose a model with /model <name>.",
@@ -4280,6 +4323,82 @@ function ComposerImpl(
   const composerFormRef = useRef<HTMLFormElement>(null);
   // Whether an input method is composing in the composer, for its popover's Escape.
   const formComposingRef = useRef(false);
+
+  // /model's inline argument list: the session's models as choices for "/model <id>".
+  const sessionModelOverride = useChatStore((s) => s.sessionModelOverride);
+  const sessionLlmModel = useChatStore((s) => s.llmModel);
+  const costControlModeOverride = useChatStore((s) => s.costControlModeOverride);
+  const modelRows = useMemo(() => {
+    if (!showModel) return NO_MODEL_ROWS;
+    const rows = modelArgumentRows(codexModelOptions, {
+      current: selectedModelForPicker(
+        modelPickerKind,
+        codexModelOptions,
+        sessionModelOverride,
+        sessionLlmModel,
+      ),
+      offersDefault: supportsModelReset,
+      routingOn: costRoutingEligible && costControlModeOverride === "on",
+    });
+    // A row whose choice would invoke a longer skill is left to command completion.
+    if (!onSendSlashCommand) return rows;
+    return rows.filter((row) => {
+      const skill = matchSlashCommandInvocation(`/model ${row.value}`, slashCommandNames);
+      return skill === null || skill.command.toLowerCase() === "/model";
+    });
+  }, [
+    showModel,
+    codexModelOptions,
+    modelPickerKind,
+    sessionModelOverride,
+    sessionLlmModel,
+    supportsModelReset,
+    costRoutingEligible,
+    costControlModeOverride,
+    onSendSlashCommand,
+    slashCommandNames,
+  ]);
+  // The one gate for both opening the list and intercepting a bare "/model". It mirrors
+  // submit's early returns, so a pick can only submit where a typed command would run.
+  const modelListAvailable =
+    replyDocument !== null &&
+    showModel &&
+    !isReadOnly &&
+    !inputDisabled &&
+    !disabled &&
+    sendDisabledReason === null &&
+    !hasPendingElicitation &&
+    hasCatalogRow(modelRows) &&
+    !carriesMessageContext(draft, files, sendContext);
+  // A multi-word skill that matches the draft outranks the built-in, as in submit.
+  const modelSkill = onSendSlashCommand
+    ? matchSlashCommandInvocation(value, slashCommandNames)
+    : null;
+  const modelStage = useSlashModelArgument({
+    text: value,
+    draftKey: conversationId ?? null,
+    rows: modelRows,
+    allowOpen:
+      modelListAvailable &&
+      inputFocused &&
+      !mentionOpen &&
+      !mentionListingPending &&
+      (modelSkill === null || modelSkill.command.toLowerCase() === "/model"),
+    // Through submit, so the choice runs exactly as typing it and pressing Enter would.
+    onChoose: (choice) => {
+      // A held or offline-blocked command keeps its text in the draft, ready to resend;
+      // the handler's own clear runs when the command goes through.
+      const command = `/model ${choice}`;
+      dirtyRef.current = true;
+      setValue(command);
+      submit({ command });
+    },
+    setText: (completed) => {
+      dirtyRef.current = true;
+      setValue(completed);
+    },
+  });
+  const modelListId = useId();
   const measureComposerOverlayRef = useRef<(() => boolean) | null>(null);
   // Auto-grow the textarea from 1 row up to 10 rows, then let it scroll.
   // The onGrowth pin re-locks the transcript bottom in the same task as the
@@ -4476,10 +4595,18 @@ function ComposerImpl(
   const submit = ({
     resetNativeInputSession = false,
     queue = false,
-  }: { resetNativeInputSession?: boolean } & ComposerSendOptions = {}) => {
+    command,
+  }: {
+    resetNativeInputSession?: boolean;
+    /**
+     * Run this slash command instead of the draft, such as one chosen from a
+     * menu; only the command path reads it, never the plain-message send.
+     */
+    command?: string;
+  } & ComposerSendOptions = {}) => {
     // The /btw overlay locks the composer — never send while it's open.
     if (composerLockedByBtw) return;
-    const trimmed = fullText.trim();
+    const trimmed = (command ?? fullText).trim();
     // Allow send if there's text, attached files, OR "@"-tagged paths.
     if (
       (!trimmed && files.length === 0 && !hasMentions && localReviewComments.length === 0) ||
@@ -4514,6 +4641,18 @@ function ComposerImpl(
       pendingSideChatSessionsRef.current.has(useChatStore.getState().conversationId ?? "")
     )
       return;
+
+    // Bare "/model" opens the inline list; a draft already expanded to "/model " (any
+    // case — list open, Esc'd, caret moved or selected) falls through to the existing
+    // bare-command handling.
+    if (cmd === "/model" && parts.length === 1 && modelListAvailable && !/\s$/.test(value)) {
+      dirtyRef.current = true;
+      setValue("/model ");
+      setCommandError(null);
+      // A Send click moved focus to the button; the list opens only in a focused input.
+      textareaRef.current?.focus({ preventScroll: true });
+      return;
+    }
 
     // A send is actually happening: report it for both pointer clicks (which
     // reach here via the form submit) and Enter-key sends. Placed after the
@@ -4646,6 +4785,9 @@ function ComposerImpl(
       }
     }
 
+    // A menu-chosen command only runs as a command; an unhandled one must not
+    // reach the agent as an ordinary message.
+    if (command !== undefined) return;
     setCommandError(null);
     // Each "@" token becomes its marker where it sits in the sentence: files as
     // the harness's "[Attached: <path>]" wording (the vendor reads the on-disk
@@ -4821,6 +4963,8 @@ function ComposerImpl(
     if (!shouldPreferSendOverCompletion && handleMentionKeyDown(e)) return;
     if (handleTokenBackspace(e)) return;
 
+    // /model's argument list — takes priority over history recall and submission.
+    if (modelStage.handleKey(e, { shouldPreferSendOverCompletion })) return;
     // Slash-completion menu keys (shared useSlashCompletion) — dismiss,
     // navigate, or complete; takes priority over history recall and
     // submission.
@@ -4878,8 +5022,9 @@ function ComposerImpl(
       return;
     }
     // Recall starts from empty text; boundary checks preserve caret movement
-    // through wrapped recalled entries. Modified arrows belong to global hotkeys.
+    // through wrapped entries. Modified arrows are hotkeys; an open /model list owns arrows.
     if (
+      !modelStage.open &&
       (draft.quotes.length === 0 || recallingRef.current) &&
       (e.key === "ArrowUp" || e.key === "ArrowDown") &&
       !e.metaKey &&
@@ -4921,11 +5066,19 @@ function ComposerImpl(
     const input = e.currentTarget;
     noteMentionTextChange(e);
     slashCompletion.onSelectionChange(input);
+    modelStage.onSelectionChange(input);
     // Any edit but dictation's own keeps the take from being discarded, even one undone by hand.
     if (voiceTakeRef.current && !writingDictationRef.current) voiceTakeRef.current.clean = false;
     if (replyDocument !== null) setReplyDocument(input.value);
     else editText(id, input.value);
     dirtyRef.current = true;
+    prewarmSandboxForTyping(
+      authoredReplyText(
+        replyDocument !== null
+          ? unweaveReplyDraft(input.value)
+          : withReplyText(draft, id, input.value),
+      ),
+    );
     if (commandError !== null) setCommandError(null);
     if (attachmentError !== null) clearError();
     // Sessions are taggable in every harness; files only in native ones.
@@ -5171,6 +5324,7 @@ function ComposerImpl(
                   conversationId={composerSessionId ?? undefined}
                 />
                 <div className="ml-auto flex min-w-0 shrink-0 items-center gap-1">
+                  <ComposerSessionLinksMenu conversationId={composerSessionId} />
                   <div
                     data-testid="composer-task-indicators"
                     className="flex items-center gap-0 empty:hidden"
@@ -5209,7 +5363,10 @@ function ComposerImpl(
           isDragActive && "ring-2 ring-ring ring-inset",
           highlight.cardClassName,
         )}
-        data-suggestions-open={slashCompletion.open || mentionOpen ? "true" : undefined}
+        data-suggestions-open={
+          slashCompletion.open || mentionOpen || modelStage.open ? "true" : undefined
+        }
+        {...pickListInputProps(modelStage.open)}
         engine={composerEngine}
         dictating={dictation.hasInterim}
         draftKey={conversationId ?? null}
@@ -5225,7 +5382,10 @@ function ComposerImpl(
           commandToken: highlight.input.commandToken,
           mentionTokens: draft.quotes.length === 0 || replyDocument !== null ? mentionTokens : [],
           onChange: (e) => handleTextChange(null, e),
-          onSelect: (e) => slashCompletion.onSelectionChange(e.currentTarget),
+          onSelect: (e) => {
+            slashCompletion.onSelectionChange(e.currentTarget);
+            modelStage.onSelectionChange(e.currentTarget);
+          },
           onFocus: (e) => {
             setInputFocused(true);
             handleTextFocus(null, e.currentTarget);
@@ -5241,6 +5401,19 @@ function ComposerImpl(
           "aria-label": "Message the agent",
           "aria-describedby": highlight.input["aria-describedby"],
           "aria-keyshortcuts": nextFromSelected === null ? undefined : "Shift+Tab",
+          // While /model's list shows, the input is a combobox driving it.
+          ...(modelStage.open
+            ? {
+                role: "combobox" as const,
+                "aria-autocomplete": "list" as const,
+                "aria-controls": modelListId,
+                "aria-expanded": true,
+                "aria-activedescendant":
+                  modelStage.index >= 0
+                    ? slashModelOptionId(modelListId, modelStage.index)
+                    : undefined,
+              }
+            : {}),
           placeholder: composerLockedByBtw
             ? "Side chat open — press Esc to close"
             : readOnlyReason !== null
@@ -5310,6 +5483,15 @@ function ComposerImpl(
                         setCommandError(err instanceof Error ? err.message : "Rewind failed");
                       });
                   }}
+                />
+              )}
+              {/* /model's argument list — the models "/model <id>" accepts */}
+              {modelStage.open && (
+                <SlashModelMenu
+                  listId={modelListId}
+                  rows={modelStage.rows}
+                  activeIndex={modelStage.index}
+                  onChoose={modelStage.choose}
                 />
               )}
               {/* Slash-command suggestions — floats above the composer box */}
@@ -5664,12 +5846,15 @@ export function useWorkingSignals({
   status,
   sessionStatus,
   hasPendingInitialMessage,
+  launchNoteShown = false,
   nativeInputPending,
   conversationId,
 }: {
   status: ChatState["status"];
   sessionStatus: SessionStatus;
   hasPendingInitialMessage: boolean;
+  /** A floating launch's note is showing: Working lights, but Stop doesn't. */
+  launchNoteShown?: boolean;
   nativeInputPending: boolean;
   conversationId: string | undefined;
 }): { isWorking: boolean; indicatorSendInFlight: boolean } {
@@ -5684,7 +5869,7 @@ export function useWorkingSignals({
   return {
     isWorking,
     indicatorSendInFlight:
-      status === "streaming" || awaitingNativePickup || hasPendingInitialMessage,
+      status === "streaming" || awaitingNativePickup || hasPendingInitialMessage || launchNoteShown,
   };
 }
 

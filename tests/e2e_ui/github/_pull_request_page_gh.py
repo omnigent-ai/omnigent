@@ -130,9 +130,9 @@ if repo_lookup and not subprocess.run(["git", "remote"], capture_output=True, te
     finish(1, err="no git remotes found")
 if branch_view and not on_branch():
     finish(1, err="no pull requests found for branch")
-# GitHub's own rate limit, as `gh pr view` reports it once the account's budget is spent.
-if args[:2] == ["pr", "view"] and state.get("rate_limited"):
-    finish(1, err="GraphQL: API rate limit exceeded for user ID 1.")
+# A failing `gh pr view`, with the exit code and stderr a test chose.
+if args[:2] == ["pr", "view"] and state.get("pr_view_failure"):
+    finish(state["pr_view_failure"]["rc"], err=state["pr_view_failure"]["err"])
 if args[:2] == ["pr", "view"]:
     fields = args[args.index("--json") + 1].split(",") if "--json" in args else []
     named = [pr for pr in config.get("others", []) if {pr["url"], str(pr["number"])} & set(args)]
@@ -148,6 +148,11 @@ if args[:1] == ["api"] and commit_lookup and not on_branch():
     answer([])
 if args == ["repo", "view", "--json", "nameWithOwner,url"] and not on_branch():
     answer({"nameWithOwner": repo, "url": f"https://github.com/{repo}"})
+# The merge methods the classic page's Merge offers, read once a PR's overview shows.
+merge_fields = "viewerDefaultMergeMethod,mergeCommitAllowed,squashMergeAllowed,rebaseMergeAllowed"
+if args[:2] == ["repo", "view"] and args[-2:] == ["--json", merge_fields]:
+    answer({"viewerDefaultMergeMethod": "MERGE", "mergeCommitAllowed": True,
+            "squashMergeAllowed": True, "rebaseMergeAllowed": True})
 # A slow GitHub keeps the PR's files and patch back, though its overview answers at once.
 slow_changes = state.get("slow_changes", False)
 if args[:2] == ["pr", "diff"] and number in args:
@@ -269,10 +274,24 @@ def take_pull_request_off_branch(binary: Path) -> None:
     (binary / "pending.json").write_text(json.dumps({**state, "on_branch": False}))
 
 
+def fail_pull_request_reads(binary: Path, rc: int, err: str) -> None:
+    """From now on, every ``gh pr view`` exits ``rc`` with ``err`` on stderr."""
+    state = fake_state(binary)
+    failure = {"rc": rc, "err": err}
+    (binary / "pending.json").write_text(json.dumps({**state, "pr_view_failure": failure}))
+
+
+def answer_pull_request_reads(binary: Path) -> None:
+    """From now on, ``gh pr view`` answers again."""
+    state = fake_state(binary)
+    state.pop("pr_view_failure", None)
+    (binary / "pending.json").write_text(json.dumps(state))
+
+
 def rate_limit_pull_request_reads(binary: Path) -> None:
     """From now on, every ``gh pr view`` fails as GitHub's rate limit makes it fail."""
-    state = fake_state(binary)
-    (binary / "pending.json").write_text(json.dumps({**state, "rate_limited": True}))
+    # GitHub's own rate limit, as `gh pr view` reports it once the account's budget is spent.
+    fail_pull_request_reads(binary, 1, "GraphQL: API rate limit exceeded for user ID 1.")
 
 
 def slow_label_list(binary: Path) -> None:

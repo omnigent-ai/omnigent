@@ -5,7 +5,9 @@ import { ConversationScopeContext } from "@/components/chat/conversationScope";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ELICITATION_RESPONSE_PREFIX,
+  type AnyBlock,
   type ElicitationBlock,
+  isPendingBlockingElicitation,
   orderedTranscriptItemIds,
 } from "@/lib/blocks";
 import { buildBubbles, type Bubble } from "@/lib/renderItems";
@@ -231,26 +233,46 @@ async function ticketUpdateJourney(
     });
   }
   const missingTime = { ...userBubble("live-updates", raw), createdAtS: undefined };
-  const view = render(
-    renderMessages(raw, 110, true, undefined, mode === "history" ? missingTime : undefined),
-  );
+  const initialBubble =
+    mode === "history"
+      ? { ...missingTime, pending: true }
+      : mode === "loading"
+        ? { ...userBubble("updates", raw), pending: true, stillSending: true }
+        : undefined;
+  const view = render(renderMessages(raw, 110, true, undefined, initialBubble));
   if (mode === "loading") {
     // A delayed read must not expose the raw protocol while deciding whether to render cards.
     expect(screen.getByText(/<<<TICKET_EVENT/)).not.toBeVisible();
-    expect(screen.getByRole("status", { name: "Loading ticket activity" })).toBeInTheDocument();
+    const loadingPreview = screen
+      .getByRole("status", { name: "Loading ticket activity" })
+      .closest<HTMLElement>("[data-message-id]");
+    expect(loadingPreview).not.toBeNull();
+    expect(within(loadingPreview!).getByTestId("message-still-sending")).toHaveTextContent(
+      "Still sending",
+    );
+    expect(within(loadingPreview!).getByRole("button", { name: "Copy" })).toBeInTheDocument();
     await act(async () => {
       finishSettings?.();
     });
   }
   expect(await screen.findByText("4 background updates · 3 tickets")).toBeInTheDocument();
-  if (mode === "history") {
-    // Old messages must not scan an unbounded transcript just to decide whether an ask is current.
-    await waitFor(() =>
-      expect(
-        client.getQueryState(["session", "conv_retry", "ticket-update-time", "live-updates"])
-          ?.status,
-      ).toBe("success"),
+  if (mode === "loading") {
+    const resolvedPreview = screen
+      .getByText("4 background updates · 3 tickets")
+      .closest<HTMLElement>("[data-message-id]");
+    expect(resolvedPreview).not.toBeNull();
+    expect(within(resolvedPreview!).getByTestId("message-still-sending")).toHaveTextContent(
+      "Still sending",
     );
+    expect(within(resolvedPreview!).getByRole("button", { name: "Copy" })).toBeInTheDocument();
+  }
+  if (mode === "history") {
+    const receiptQueryKey = ["session", "conv_retry", "ticket-update-time", "live-updates"];
+    expect(client.getQueryState(receiptQueryKey)?.fetchStatus).toBe("idle");
+    expect(historyPages).toBe(0);
+    view.rerender(renderMessages(raw, 110, true, undefined, missingTime));
+    // Old messages must not scan an unbounded transcript just to decide whether an ask is current.
+    await waitFor(() => expect(client.getQueryState(receiptQueryKey)?.status).toBe("success"));
     expect(historyPages).toBe(5);
     expect(screen.queryByText(/Needs your answer/)).toBeNull();
     view.unmount();
@@ -553,6 +575,107 @@ afterEach(() => {
   vi.unstubAllGlobals();
   useChatStore.setState(initialStoreState);
   usePlanStops.setState({ requests: {}, settledStops: {} });
+});
+
+describe("AssistantBubble approval scans", () => {
+  function freezeSnapshot(blocks: AnyBlock[]): AnyBlock[] {
+    for (const block of blocks) Object.freeze(block);
+    Object.freeze(blocks);
+    return blocks;
+  }
+
+  it("shares one scan per transcript snapshot across bubbles and unrelated store updates", () => {
+    const blocks = freezeSnapshot(
+      Array.from({ length: 1_000 }, (_, index) => ({
+        type: "compaction",
+        ctx: {
+          agent: null,
+          depth: 0,
+          turn: 0,
+          timestamp: 0,
+          responseId: `response-${index}`,
+          itemId: `item-${index}`,
+        },
+      })),
+    );
+    const scan = vi.spyOn(Array.prototype, "some");
+    const approvalScans = (snapshot: AnyBlock[]) =>
+      scan.mock.results.filter(
+        (_, index) =>
+          scan.mock.contexts[index] === snapshot &&
+          scan.mock.calls[index]?.[0] === isPendingBlockingElicitation,
+      );
+    useChatStore.setState({ blocks });
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        {Array.from({ length: 12 }, (_, index) => (
+          <BubbleView
+            key={`bubble-${index}`}
+            bubble={{
+              kind: "assistant",
+              responseId: `response-${index}`,
+              stableId: `item-${index}`,
+              lifecycle: "completed",
+              error: null,
+              items: [],
+            }}
+          />
+        ))}
+      </QueryClientProvider>,
+    );
+    expect(approvalScans(blocks)).toHaveLength(1);
+
+    act(() => useChatStore.setState({ flashItemId: "response-0" }));
+    expect(approvalScans(blocks)).toHaveLength(1);
+
+    const pending = freezeSnapshot([...blocks, questionCard()]);
+    act(() => useChatStore.setState({ blocks: pending }));
+    expect(approvalScans(pending)).toHaveLength(1);
+    expect(approvalScans(pending)[0]?.value).toBe(true);
+
+    const answered = freezeSnapshot([
+      ...blocks,
+      questionCard({ status: "responded", response: { action: "accept" } }),
+    ]);
+    act(() => useChatStore.setState({ blocks: answered }));
+    expect(approvalScans(answered)).toHaveLength(1);
+    expect(approvalScans(answered)[0]?.value).toBe(false);
+
+    act(() => useChatStore.setState({ blocks: pending }));
+    expect(approvalScans(pending)).toHaveLength(1);
+  });
+
+  it.each([true, false])("preserves fold eligibility for isBlocking=%s", async (isBlocking) => {
+    const pending = questionCard({ isBlocking: isBlocking ? undefined : false });
+    useChatStore.setState({ blocks: freezeSnapshot([pending]), sessionStatus: "idle" });
+    const bubble: Extract<Bubble, { kind: "assistant" }> = {
+      kind: "assistant",
+      responseId: "response-approval",
+      stableId: "approval-work",
+      lifecycle: "completed",
+      error: null,
+      items: [
+        { kind: "reasoning", itemId: "thought", text: "Checking the result", duration: 1 },
+        { kind: "text", itemId: "answer", text: "Ready", final: true },
+      ],
+    };
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <BubbleView bubble={bubble} isLastAssistant />
+      </QueryClientProvider>,
+    );
+    if (isBlocking) {
+      expect(screen.queryByTestId("turn-worked-fold")).toBeNull();
+      act(() =>
+        useChatStore.setState({
+          blocks: freezeSnapshot([
+            { ...pending, status: "responded", response: { action: "accept" } },
+          ]),
+        }),
+      );
+    }
+    await waitFor(() => expect(screen.getByTestId("turn-worked-fold")).toBeInTheDocument());
+  });
 });
 
 describe("Mermaid diagram width", () => {
@@ -2247,7 +2370,15 @@ it.each([
         stage_id: "review",
         ask: null,
       });
-    const withProviders = (text: string) => (
+    const withProviders = (
+      text: string,
+      delivery: {
+        pending?: boolean;
+        awaitingAgent?: boolean;
+        accepted?: boolean;
+        undelivered?: boolean;
+      } = {},
+    ) => (
       <QueryClientProvider client={client}>
         <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, factory_available: true }}>
           <MemoryRouter>
@@ -2257,6 +2388,7 @@ it.each([
                 itemId: "comment",
                 content: [{ type: "input_text", text }],
                 createdAtS: 110,
+                ...delivery,
               }}
               isLastAssistant={false}
             />
@@ -2264,7 +2396,12 @@ it.each([
         </CapabilitiesProvider>
       </QueryClientProvider>
     );
-    const view = render(withProviders(raw));
+    const view = render(
+      withProviders(
+        raw,
+        readable ? { pending: true, awaitingAgent: true, accepted: true } : undefined,
+      ),
+    );
     const card = await screen.findByRole("region", { name: "Ticket comment" });
     expect(card).toHaveTextContent(`${author} commented`);
     // The card names the ticket as the message did, even after a rename.
@@ -2295,6 +2432,22 @@ it.each([
       client.clear();
       return;
     }
+    // The ticket card is the stable surface while its delivery state settles.
+    expect(screen.queryByTestId("message-bubble")).toBeNull();
+    expect(screen.getByTestId("message-awaiting-agent")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Copy" })).toBeInTheDocument();
+    view.rerender(withProviders(raw));
+    expect(await screen.findByRole("region", { name: "Ticket comment" })).toBe(card);
+    expect(screen.queryByTestId("message-awaiting-agent")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Copy" })).toBeNull();
+    expect(screen.queryAllByRole("region", { name: "Ticket comment" })).toHaveLength(1);
+
+    view.rerender(withProviders(raw, { pending: true, undelivered: true }));
+    expect(await screen.findByRole("region", { name: "Ticket comment" })).toBe(card);
+    expect(screen.getByTestId("message-undelivered")).toHaveTextContent("Not delivered");
+    expect(screen.getByRole("button", { name: "Copy message to new session" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Copy" })).toBeInTheDocument();
+
     // A long comment folds as it does in the ticket panel's activity.
     const findings = Array.from({ length: 20 }, (_, index) => `Finding ${index + 1}.`);
     view.rerender(

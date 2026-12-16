@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import threading
 import time
@@ -52,9 +53,9 @@ from omnigent.server.routes._host_worktree import (
     worktree_root_fingerprint,
 )
 from omnigent.server.scheduled import fire as fire_mod
+from omnigent.server.scheduled.dispatch_scheduler import TRIGGER_POLL_SECONDS
 from omnigent.server.scheduled.fire import (
     BUSY_QUIET_SECONDS,
-    BUSY_RECHECK_SECONDS,
     BUSY_SKIP_MAX_SECONDS,
     CONTEXT_FULL_ERROR_CODE,
     FireDeps,
@@ -111,7 +112,9 @@ class _FakeConversation:
     parent_conversation_id: str | None = None
     root_conversation_id: str = ""
     terminal_launch_args: list[str] | None = None
+    harness_override: str | None = None
     title: str | None = None
+    project_id: str | None = None
 
     def __post_init__(self) -> None:
         self.root_conversation_id = self.root_conversation_id or self.id
@@ -4434,8 +4437,9 @@ async def test_a_continue_waits_for_the_first_sandbox_still_provisioning(
     monkeypatch.setattr(sessions, "ensure_runner_connected", _connected)
     monkeypatch.setattr(fire_mod, "_send_prompt", AsyncMock())
     store = FakeScheduledTaskStore(rows={"task_1": task})
+    hosts = FakeHostStore()
     dispatch = fire_mod._make_reuse_dispatch(
-        _deps(store, conversation_store=conv_store, managed_launches=tracker)
+        _deps(store, conversation_store=conv_store, managed_launches=tracker, host_store=hosts)
     )
 
     sending = asyncio.create_task(dispatch(conv_store.existing["conv_prev"], task))
@@ -4445,6 +4449,7 @@ async def test_a_continue_waits_for_the_first_sandbox_still_provisioning(
         await asyncio.sleep(0.05)
     assert not sending.done() and reached == []
     conv_store.existing["conv_prev"] = _continued_session(host_id=own, workspace="/ws")
+    hosts.hosts[own] = _FakeHost(own, RESERVED_USER_LOCAL, sandbox_provider="agent_sandbox")
     tracker.finish("conv_prev")
     await sending
 
@@ -4482,21 +4487,45 @@ async def test_a_sandbox_continue_never_reaches_a_runner_outside_its_sandbox(
 
 
 @pytest.mark.asyncio
-async def test_continue_dispatch_failure_records_a_failed_run() -> None:
+@pytest.mark.parametrize(
+    "failure", ["unreachable", "runner-unavailable", "unexpected", "ownership"]
+)
+async def test_continue_dispatch_failure_records_a_failed_run(
+    failure: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    from omnigent.errors import ErrorCode, OmnigentError
+
     conv_store = _ExistingConversationStore(_continued_session())
     store = FakeScheduledTaskStore(rows={"task_1": _continuing_task()})
 
-    async def _launch(conv: Any, task: Any) -> None:
-        raise RuntimeError("runner never came up")
+    error = {
+        "unreachable": fire_mod._SessionUnreachableError("no runner can be reached or woken"),
+        "runner-unavailable": OmnigentError(
+            "runner unavailable", code=ErrorCode.RUNNER_UNAVAILABLE
+        ),
+        "unexpected": RuntimeError("runner never came up"),
+        "ownership": fire_mod._CannotLaunchScheduledFire(
+            "host not owned", error_code="host_not_owned"
+        ),
+    }[failure]
 
-    await build_on_fire(_deps(store, conversation_store=conv_store), launch_dispatch=_launch)(
-        0, "task_1"
-    )
-    await _drain()
+    async def _launch(conv: Any, task: Any) -> None:
+        raise error
+
+    with caplog.at_level(logging.WARNING, logger=fire_mod._logger.name):
+        await build_on_fire(_deps(store, conversation_store=conv_store), launch_dispatch=_launch)(
+            0, "task_1"
+        )
+        await _drain()
 
     assert [(run["status"], run["error_code"], run["conversation_id"]) for run in store.runs] == [
-        ("failed", "launch_failed", "conv_prev")
+        ("failed", "host_not_owned" if failure == "ownership" else "launch_failed", "conv_prev")
     ]
+    records = [record for record in caplog.records if record.name == fire_mod._logger.name]
+    logged_exception = failure in ("unexpected", "ownership")
+    expected_level = logging.ERROR if logged_exception else logging.WARNING
+    assert [record.levelno for record in records] == [expected_level]
+    assert (records[0].exc_info is not None) == logged_exception
 
 
 # Whether a runner that never connected makes its startup ``rate_limited``, by the
@@ -5068,7 +5097,9 @@ _SESSION_APPROVAL_SKIPPING_MODE_CASES: list[
 def test_session_approval_skipping_mode(
     labels: dict[str, str], launch_args: list[str] | None, expected: str | None
 ) -> None:
-    conv = SimpleNamespace(labels=labels, terminal_launch_args=launch_args)
+    conv = SimpleNamespace(
+        labels=labels, terminal_launch_args=launch_args, harness_override=None, agent_id=None
+    )
 
     assert fire_mod.session_approval_skipping_mode(conv) == expected
 
@@ -5079,7 +5110,16 @@ def test_session_approval_skipping_mode(
         (["--permission-mode=bypassPermissions"], True),
         (["--permission-mode=dontAsk"], True),
         (["--ask-for-approval=never"], True),
-        (["-a", "never"], False),
+        (["-a", "never"], True),
+        # Codex's own reading: legacy Full Access, typed flags winning, and TOML comments.
+        (["-c", 'default_permissions=":danger-full-access"'], True),
+        (["-a", "never", "-c", 'approval_policy="on-request"'], True),
+        (["-c", 'approval_policy="never" # note'], True),
+        (["-a", "on-request"], False),
+        # Config too deeply nested for the parser counts as skipping, instead of raising.
+        (["-c", "network.example=" + "[" * 500 + "0" + "]" * 500], True),
+        # A file profile's policy is only known at launch, so it counts as skipping.
+        (["--profile", "open"], True),
         (["--ask-for-approval", "never", "--ask-for-approval", "on-request", "-a", "never"], True),
         (["--permission-mode=auto"], False),
         (["--append-system-prompt=--dangerously-skip-permissions"], False),
@@ -5100,7 +5140,9 @@ def test_session_approval_skipping_mode_never_misses_main() -> None:
             for needle in fire_mod._APPROVAL_SKIPPING_LAUNCH_ARGS
         )
         if main_refuses:
-            conv = SimpleNamespace(labels={}, terminal_launch_args=launch_args)
+            conv = SimpleNamespace(
+                labels={}, terminal_launch_args=launch_args, harness_override=None, agent_id=None
+            )
             assert fire_mod.session_approval_skipping_mode(conv) is not None, launch_args
 
 
@@ -5139,6 +5181,18 @@ def test_new_session_run_titles_carry_the_fire_time_in_the_task_timezone(
 
 
 # ── Runs that start from a copy of a session ───────────────────────────────
+
+
+def test_a_factory_slack_manager_run_sends_the_sender_note_with_its_saved_prompt() -> None:
+    """Sender facts reach a Slack manager at run time, so its saved prompt never changes."""
+    from omnigent.factory.beta.slack_manager import manager_configuration
+    from omnigent.factory.slack_trigger import MANAGER_SENDER_FACTS_NOTE
+
+    saved = manager_configuration("1" * 32, "2" * 32, "C0FORWARD")["prompt"]
+    text = fire_mod._task_event(_task(prompt=saved)).data["content"][0]["text"]
+    assert "omnigent-trigger" not in text
+    assert text.startswith("This automation watches Slack")
+    assert text.index(MANAGER_SENDER_FACTS_NOTE) < text.index("<omnigent-automation-context>")
 
 
 def test_a_run_from_a_session_sends_its_instructions_or_the_opener_when_empty() -> None:
@@ -6173,13 +6227,15 @@ def _busy_until_check(
     )
     sched_store = Mock(list_runs=Mock(return_value=(runs, None)))
     conversation_store = Mock(get_session_activity=Mock(return_value=activity))
-    return build_busy_until(_deps(sched_store, conversation_store=conversation_store))
+    check = build_busy_until(_deps(sched_store, conversation_store=conversation_store))
+    # The scheduler passes the trigger's poll delay; these cases use its default.
+    return lambda task, now: check(task, now, TRIGGER_POLL_SECONDS)
 
 
 @pytest.mark.parametrize(
     ("session_mode", "live_status", "minutes_since_last_run", "wait_seconds"),
     [
-        pytest.param("continue", "running", 2, BUSY_RECHECK_SECONDS, id="turn-in-progress"),
+        pytest.param("continue", "running", 2, TRIGGER_POLL_SECONDS, id="turn-in-progress"),
         # Never later than ten minutes after the latest poll.
         pytest.param("continue", "waiting", 9, 60, id="waiting-on-approval-until-backstop"),
         pytest.param(
@@ -6254,7 +6310,7 @@ async def test_a_late_poll_counts_the_ten_minutes_from_the_current_time() -> Non
     # A Run now went out five minutes before this poll was due.
     check = _busy_until_check("running", due - 5 * 60)
     task = _task(session_mode="continue", session_id="sess_busy_check", next_run_at=due)
-    assert await check(task, due) == due + BUSY_RECHECK_SECONDS
+    assert await check(task, due) == due + TRIGGER_POLL_SECONDS
     # Dispatched half an hour late, the poll is sent even though the session looks busy.
     assert await check(task, due + 30 * 60) is None
 
@@ -6264,7 +6320,7 @@ async def test_the_ten_minutes_count_from_when_the_latest_poll_went_out() -> Non
     # The latest poll was due half an hour ago but only went out two minutes ago.
     check = _busy_until_check("running", due - 30 * 60, fired_at=due - 2 * 60)
     task = _task(session_mode="continue", session_id="sess_busy_check", next_run_at=due)
-    assert await check(task, due) == due + BUSY_RECHECK_SECONDS
+    assert await check(task, due) == due + TRIGGER_POLL_SECONDS
 
 
 async def test_the_ten_minutes_count_from_the_tasks_latest_firing() -> None:
@@ -6278,7 +6334,7 @@ async def test_the_ten_minutes_count_from_the_tasks_latest_firing() -> None:
         next_run_at=due,
         last_run_at=due - 2 * 60,
     )
-    assert await check(task, due) == due + BUSY_RECHECK_SECONDS
+    assert await check(task, due) == due + TRIGGER_POLL_SECONDS
 
 
 @pytest.mark.parametrize("status", ["scheduled", "starting"])
@@ -6287,13 +6343,13 @@ async def test_a_poll_still_being_delivered_counts_as_busy(status) -> None:
     # The session looks quiet, but the previous poll is still on its way, e.g. in a sandbox.
     check = _busy_until_check("idle", due - 60, fired_at=due - 60, status=status)
     task = _task(session_mode="continue", session_id="sess_busy_check", next_run_at=due)
-    assert await check(task, due) == due + BUSY_RECHECK_SECONDS
+    assert await check(task, due) == due + TRIGGER_POLL_SECONDS
 
 
 @pytest.mark.parametrize(
     ("pending", "wait_seconds"),
     [
-        pytest.param(1, BUSY_RECHECK_SECONDS, id="approval-pending"),
+        pytest.param(1, TRIGGER_POLL_SECONDS, id="approval-pending"),
         pytest.param(0, None, id="nothing-pending"),
     ],
 )
@@ -6350,3 +6406,261 @@ def test_a_loop_timer_fires_its_prompt_as_a_tagged_message() -> None:
         "is_meta": True,
         "content": [{"type": "input_text", "text": wake}],
     }
+
+
+async def test_continuation_interprets_profile_arguments_for_the_sessions_harness(
+    db_uri: str,
+) -> None:
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    conversations = SqlAlchemyConversationStore(db_uri)
+    task = _task(agent_id="a" * 32, permission_mode="auto", host_id=None, workspace=None)
+    for harness, expected_code in (
+        ("claude-native", None),
+        ("codex-native", fire_mod.UNATTENDED_PERMISSION_ERROR_CODE),
+    ):
+        session = conversations.create_conversation(
+            agent_id=task.agent_id,
+            harness_override=harness,
+            terminal_launch_args=["-p", "hi"],
+        )
+        saved = conversations.get_conversation(session.id)
+        problem = fire_mod.check_continued_session(
+            task, saved, host_store=None, permission_store=None
+        )
+        assert (problem[1] if problem else None) == expected_code
+
+
+@pytest.mark.parametrize(
+    ("task_owner", "host_owner", "host_generation", "expected"),
+    [
+        ("owner", "owner", "generation", True),
+        ("owner", "other", "generation", False),
+        ("owner", "owner", "old-generation", False),
+        (None, "other", None, True),
+    ],
+)
+def test_sandbox_host_ownership_uses_the_current_account(
+    task_owner: str | None, host_owner: str, host_generation: str | None, expected: bool
+) -> None:
+    task = _sandbox_continue_task(user_id=task_owner, account_generation="generation")
+    host = _FakeHost("host", host_owner, account_generation=host_generation)
+    assert fire_mod._task_owns_host(task, host) is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("host_case", ["owner", "other", "old-generation", "missing", "error"])
+async def test_sandbox_continue_validates_the_registered_host(host_case: str) -> None:
+    task = _sandbox_continue_task(user_id="owner", account_generation="generation")
+    host_id = continued_sandbox_host_id(task.id, task.workspace_id)
+    host = _FakeHost(
+        host_id,
+        "other" if host_case == "other" else "owner",
+        account_generation="old-generation" if host_case == "old-generation" else "generation",
+        sandbox_provider="box",
+    )
+    hosts = FakeHostStore({} if host_case == "missing" else {host_id: host})
+    if host_case == "error":
+        hosts.get_host = Mock(side_effect=RuntimeError("store unavailable"))
+    deps = _deps(FakeScheduledTaskStore(), host_store=hosts, sandbox_config=_FakeSandboxConfig())
+    if host_case in ("owner", "missing"):
+        assert (await fire_mod._resolve_effective_task(deps, task)).host_id is None
+    else:
+        with pytest.raises(fire_mod._CannotLaunchScheduledFire) as raised:
+            await fire_mod._resolve_effective_task(deps, task)
+        assert raised.value.error_code == (
+            "host_store_failed" if host_case == "error" else "host_not_owned"
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner_matches", [True, False])
+async def test_sandbox_continuation_binding_checks_the_host_owner(owner_matches: bool) -> None:
+    task = _sandbox_continue_task(
+        user_id="owner", account_generation="generation", last_run_conversation_id="conv_prev"
+    )
+    host_id = continued_sandbox_host_id(task.id, task.workspace_id)
+    host = _FakeHost(
+        host_id,
+        "owner" if owner_matches else "other",
+        account_generation="generation",
+        sandbox_provider="box",
+    )
+    conv = _continued_session(host_id=host_id, workspace="/ws")
+    hosts = FakeHostStore({host_id: host})
+    deps = _deps(
+        FakeScheduledTaskStore(),
+        host_store=hosts,
+        conversation_store=_ExistingConversationStore(conv),
+    )
+    assert await fire_mod._continued_host_binding(deps, task) == (
+        (host_id, "/ws") if owner_matches else None
+    )
+    problem = fire_mod.continued_session_placement_problem(task, conv, host_store=hosts)
+    assert (problem[1] if problem else None) == (None if owner_matches else "host_not_owned")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("host_case", ["owner", "other", "old-generation", "missing", "error"])
+async def test_sandbox_reuse_checks_ownership_before_waking(
+    monkeypatch: pytest.MonkeyPatch, host_case: str
+) -> None:
+    from omnigent.server.routes import sessions
+
+    task = _sandbox_continue_task(user_id="owner", account_generation="generation")
+    host_id = continued_sandbox_host_id(task.id, task.workspace_id)
+    conv = _continued_session(host_id=host_id)
+    host = _FakeHost(
+        host_id,
+        "other" if host_case == "other" else "owner",
+        account_generation="old-generation" if host_case == "old-generation" else "generation",
+        sandbox_provider="box",
+    )
+    hosts = FakeHostStore({} if host_case == "missing" else {host_id: host})
+    if host_case == "error":
+        hosts.get_host = Mock(side_effect=RuntimeError("store unavailable"))
+    wake = AsyncMock(return_value=(object(), conv))
+    send = AsyncMock()
+    monkeypatch.setattr(sessions, "ensure_runner_connected", wake)
+    monkeypatch.setattr(fire_mod, "_send_prompt", send)
+    dispatch = fire_mod._make_reuse_dispatch(_deps(FakeScheduledTaskStore(), host_store=hosts))
+    if host_case == "owner":
+        await dispatch(conv, task)
+        wake.assert_awaited_once()
+        send.assert_awaited_once()
+    else:
+        with pytest.raises(fire_mod._CannotLaunchScheduledFire) as raised:
+            await dispatch(conv, task)
+        expected = {"missing": "host_not_found", "error": "host_store_failed"}.get(
+            host_case, "host_not_owned"
+        )
+        assert raised.value.error_code == expected
+        assert fire_mod._launch_failure(raised.value)["error_code"] == expected
+        wake.assert_not_awaited()
+        send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("host_case", ["owner", "other", "old-generation"])
+async def test_sandbox_start_checks_ownership_before_launching(
+    monkeypatch: pytest.MonkeyPatch, host_case: str
+) -> None:
+    from omnigent.server.managed_hosts import ManagedLaunchTracker
+    from omnigent.server.routes import sessions
+
+    task = _sandbox_continue_task(user_id="owner", account_generation="generation")
+    host_id = continued_sandbox_host_id(task.id, task.workspace_id)
+    host = _FakeHost(
+        host_id,
+        "other" if host_case == "other" else "owner",
+        account_generation="old-generation" if host_case == "old-generation" else "generation",
+        sandbox_provider="box",
+    )
+    tracker = ManagedLaunchTracker()
+
+    async def launch(**kwargs: Any) -> None:
+        kwargs["tracker"].finish(kwargs["session_id"])
+
+    run_launch = AsyncMock(side_effect=launch)
+    fail_run = AsyncMock()
+    monkeypatch.setattr(sessions, "_run_managed_launch", run_launch)
+    monkeypatch.setattr(sessions, "_publish_sandbox_status", Mock())
+    monkeypatch.setattr(
+        sessions,
+        "_start_managed_launch_task",
+        lambda _session_id, coro, **_kwargs: asyncio.create_task(coro),
+    )
+    monkeypatch.setattr(fire_mod, "_end_failed_first_start", fail_run)
+    monkeypatch.setattr(fire_mod, "clear_manager_initializing", AsyncMock())
+    deps = _deps(
+        FakeScheduledTaskStore(),
+        host_store=FakeHostStore({host_id: host}),
+        sandbox_config=_FakeSandboxConfig(),
+        managed_launches=tracker,
+    )
+    start = fire_mod._make_managed_sandbox_start(deps)
+    launch_task = start(
+        _continued_session(),
+        task,
+        host_id,
+        fire_mod._LaunchErrorCodes(before_binding="before", after_binding="after"),
+    )
+    if host_case == "owner":
+        await launch_task
+        run_launch.assert_awaited_once()
+        assert run_launch.await_args.kwargs["relaunch_host"] is host
+        fail_run.assert_not_awaited()
+    else:
+        with pytest.raises(fire_mod._CannotLaunchScheduledFire):
+            await launch_task
+        run_launch.assert_not_awaited()
+        assert fail_run.await_args.args[4] == "host_not_owned"
+        assert tracker.get("conv_prev").settled.is_set()
+
+
+@pytest.mark.asyncio
+async def test_sandbox_host_store_failure_records_a_failed_fire() -> None:
+    task = _sandbox_continue_task()
+    hosts = FakeHostStore()
+    hosts.get_host = Mock(side_effect=RuntimeError("store unavailable"))
+    store = FakeScheduledTaskStore(rows={task.id: task})
+    conversations = FakeConversationStore()
+    deps = _deps(
+        store,
+        host_store=hosts,
+        conversation_store=conversations,
+        sandbox_config=_FakeSandboxConfig(),
+    )
+    await build_on_fire(deps)(0, task.id)
+    await _drain()
+    assert [run["error_code"] for run in store.runs] == ["host_store_failed"]
+    assert conversations.created == []
+
+
+@pytest.mark.asyncio
+async def test_sandbox_join_refusal_records_its_code() -> None:
+    task = _sandbox_continue_task(last_run_conversation_id="conv_prev")
+    host_id = continued_sandbox_host_id(task.id, task.workspace_id)
+    host = _FakeHost(host_id, "local", sandbox_provider="box")
+    conv = _continued_session(host_id=host_id, workspace="/ws")
+    store = FakeScheduledTaskStore(rows={task.id: task})
+    deps = _deps(
+        store,
+        host_store=FakeHostStore({host_id: host}),
+        conversation_store=_ExistingConversationStore(conv),
+        sandbox_config=_FakeSandboxConfig(),
+    )
+
+    async def refuse(_conv: Any, _task: Any) -> None:
+        raise fire_mod._CannotLaunchScheduledFire("host not owned", error_code="host_not_owned")
+
+    await build_on_fire(deps, launch_dispatch=refuse)(0, task.id)
+    await _drain()
+    assert [run["error_code"] for run in store.runs] == ["host_not_owned"]
+
+
+@pytest.mark.asyncio
+async def test_missing_sandbox_host_keeps_the_existing_session_binding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.server.routes import sessions
+
+    task = _sandbox_continue_task(session_id="conv_prev")
+    host_id = continued_sandbox_host_id(task.id, task.workspace_id)
+    store = FakeScheduledTaskStore(rows={task.id: task})
+    conversations = _ExistingConversationStore(
+        _continued_session(host_id=host_id, workspace="/ws")
+    )
+    wake = AsyncMock()
+    monkeypatch.setattr(sessions, "ensure_runner_connected", wake)
+    deps = _deps(
+        store,
+        conversation_store=conversations,
+        host_store=FakeHostStore(),
+        sandbox_config=_FakeSandboxConfig(),
+    )
+    await build_on_fire(deps)(0, task.id)
+    await _drain()
+    assert [run["error_code"] for run in store.runs] == ["host_not_found"]
+    assert store.released == []
+    wake.assert_not_awaited()

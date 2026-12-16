@@ -43,6 +43,7 @@
 //     deduping by item id.
 
 import { startVisibleInterval } from "@/lib/visibleInterval";
+import { isSupersededWrite } from "@/lib/supersededWrite";
 import { getCachedServerInfo, reducedUiPollingEnabled } from "@/lib/capabilities";
 import type { InfiniteData, QueryClient } from "@tanstack/react-query";
 import { create } from "zustand";
@@ -93,6 +94,7 @@ import {
   fetchSessionItemsPage,
   HOST_OFFLINE_CODE,
   INITIAL_WINDOW_ITEMS,
+  SANDBOX_STARTING_CODE,
   interrupt as interruptSession,
   OLDER_HISTORY_PAGE_ITEMS,
   openSessionStream,
@@ -118,6 +120,7 @@ import { provesNotDelivered } from "@/lib/sendRefusal";
 import { awaitReconnectDelay } from "@/lib/reconnectBackoff";
 import { rateLimitWaitMs } from "@/lib/throttleWindow";
 import { describeSendFailure } from "@/lib/sendFailure";
+import { HOST_HOLD_RECHECK_MS, hostHoldRelease } from "@/lib/hostHeldSends";
 import {
   RATE_LIMITED_WAIT_MAX_MS,
   rateLimitedRetryAt,
@@ -125,6 +128,7 @@ import {
 } from "@/lib/rateLimitedRetry";
 import { isRetryableRequestError, queryRetryDelay } from "@/lib/queryRetry";
 import { conversationRegistry, type ConversationEntry } from "./conversationRegistry";
+import type { LaunchNote } from "./launchNotes";
 import {
   createInitialConversationState,
   hasUnsentWorkToCarry,
@@ -141,7 +145,11 @@ import {
   type SseStreamResult,
 } from "@/lib/sse";
 import { clearSseLog, pushSseEvent } from "@/lib/sseEventLog";
-import { childSessionsQueryKey, type ChildSessionInfo } from "@/hooks/useChildSessions";
+import {
+  childSessionsQueryKey,
+  refreshChildSessions,
+  type ChildSessionInfo,
+} from "@/hooks/useChildSessions";
 import { applyJournalEntry } from "@/hooks/useSessionJournal";
 import { isFirstPlan } from "@/lib/sessionJournal";
 import { showTasksTabBesideChat } from "@/store/sessionTasksActions";
@@ -324,6 +332,8 @@ export interface SendOptions {
    * the send for an automatic resend only when this is given.
    */
   rateLimitRetries?: RateLimitedRetries & { order?: number };
+  /** Epoch ms when a resend of a sandbox-held message stops waiting and fails. */
+  sandboxStartDeadline?: number;
   /** Asked once uploads are done, just before posting: a reason given fails the send unposted. */
   beforePost?: () => Promise<string | null>;
   /**
@@ -745,6 +755,8 @@ export interface PendingUserMessage {
   stillSending?: boolean;
   /** Replayed from the snapshot's `pending_inputs`: the session accepted it, though this page didn't post it. */
   replayed?: boolean;
+  /** Still pending after a turn-end edge, so the agent has not taken it yet. */
+  outlivedTurn?: boolean;
   /**
    * The server's pending-input id from the accepted POST. The bubble keeps
    * `tempId` as its React key, so this is its only link to the entry a
@@ -800,8 +812,16 @@ export interface QueuedMessage {
   stableId?: string;
   /** A failed send stays queued until the user explicitly retries or edits it. */
   requiresRetry?: boolean;
-  /** The session's host was offline; held until it reconnects, then sent. */
+  /**
+   * Held for the session's host: sent once it reconnects (or, with `sandboxStartDeadline`,
+   * resent on a timer).
+   */
   waitingForHost?: boolean;
+  /**
+   * Held while the sandbox starts: resent on a timer even if the host reads offline; fails
+   * once `Date.now()` passes this (epoch ms).
+   */
+  sandboxStartDeadline?: number;
   /**
    * The server rate limited this message's send (429). Held until `resendAt`
    * (epoch ms; `null` once released), then sent again like any queued message.
@@ -1559,12 +1579,15 @@ export interface ChatActions {
    * ``expectConfirmation`` marks the pick pending until the harness's own
    * report (or a not-applied error) settles it — pass it for sessions
    * whose chip renders the reported model (claude-/codex-native).
-   * ``sessionId`` targets that session instead of the active one.
+   * ``sessionId`` targets that session instead of the active one. Resolves
+   * ``false`` when the pick didn't stick (a newer pick replaced it while it waited
+   * out a rate limit, or the session isn't loaded), so a caller's follow-up steps
+   * for it don't run.
    */
   setModel: (
     model: string | null,
     opts?: { expectConfirmation?: boolean; sessionId?: string },
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   /**
    * Set the active session's cost-control switch — optimistic local
    * flip, then PATCH; the server's canonical value (or a rollback on
@@ -2192,6 +2215,18 @@ const workspaceInvalidationTimers = new Map<string, ReturnType<typeof setTimeout
 const BACKGROUND_FLUSH_COOLDOWN_MS = 5_000;
 const backgroundFlushInFlight = new Set<string>();
 const backgroundFlushCooldownUntil = new Map<string, number>();
+// Background host-hold state; the timer runs the recheck when no flush would.
+const backgroundHostSeenOffline = new Set<string>();
+const backgroundHostRecheckAt = new Map<string, number>();
+const backgroundHostRecheckTimers = new Map<
+  string,
+  { at: number; timer: ReturnType<typeof setTimeout> }
+>();
+// One resend timer per conversation with a send held for its starting sandbox.
+const sandboxHoldRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+// `failed` stages a later `sandbox_starting` refusal outdated: a snapshot never replaces a
+// `failed` stage, so without this an old launch's failure would end a new launch's hold.
+const outdatedSandboxFailures = new WeakSet<SandboxStatus>();
 
 // Remembers each File's successful upload so a retry reuses the server-assigned
 // file_id instead of re-uploading the blob (which would orphan the prior one).
@@ -2452,6 +2487,12 @@ export function initChatStore(client: QueryClient): void {
   workspaceInvalidationTimers.clear();
   backgroundFlushInFlight.clear();
   backgroundFlushCooldownUntil.clear();
+  backgroundHostSeenOffline.clear();
+  backgroundHostRecheckAt.clear();
+  for (const { timer } of backgroundHostRecheckTimers.values()) clearTimeout(timer);
+  backgroundHostRecheckTimers.clear();
+  for (const timer of sandboxHoldRetryTimers.values()) clearTimeout(timer);
+  sandboxHoldRetryTimers.clear();
   // Drop every live conversation: their streams must not outlive the app (or,
   // in tests, leak into the next case).
   conversationRegistry.clear();
@@ -2540,8 +2581,6 @@ export interface PendingInitialPrompt {
    *  first message. Skill invocations don't carry files (same as the
    *  in-session composer's slash-command path). */
   files?: File[];
-  /** The bubble `showHandedOffPrompt` already shows for this prompt, which its send takes over. */
-  pendingTempId?: string;
 }
 
 // First-message handoff from NewChatDialog to ChatPage, keyed by the
@@ -2634,53 +2673,9 @@ export function returnPendingInitialPrompt(
   ]);
 }
 
-/**
- * Show a first message handed to this page (a floating-panel launch) on its session at once, as
- * New Chat's optimistic bubble, with Working, and queue it for ChatPage to send under that bubble.
- * Only while the page's URL names the session.
- */
-export function showHandedOffPrompt(conversationId: string, prompt: PendingInitialPrompt): void {
-  // Switch before the route commits so the page's first paint is this session.
-  void useChatStore.getState().switchTo(conversationId);
-  pendingSeq += 1;
-  const pendingTempId = `pend_${pendingSeq}`;
-  setterFor(conversationId)((s) => ({
-    pendingUserMessages: [
-      ...s.pendingUserMessages,
-      initialDraftBubble(pendingTempId, prompt.text, prompt.files),
-    ],
-  }));
-  setPendingInitialPrompt(conversationId, { ...prompt, pendingTempId });
-}
-
-/**
- * Send a prompt `showHandedOffPrompt` showed under its bubble, as New Chat's hydrate does; nothing
- * once Stop has taken it back. A skill's bubble gives way to the one `sendSlashCommand` shows.
- */
-export function sendHandedOffPrompt(
-  conversationId: string,
-  prompt: PendingInitialPrompt,
-  agentId: string,
-): void {
-  const tempId = prompt.pendingTempId;
-  const shown = setterForState(conversationId)?.pendingUserMessages.some(
-    (p) => p.tempId === tempId && p.initialDraft,
-  );
-  if (!shown) return;
-  const store = useChatStore.getState();
-  if (prompt.skill) {
-    setterFor(conversationId)((s) => ({
-      pendingUserMessages: s.pendingUserMessages.filter((p) => p.tempId !== tempId),
-    }));
-    void store.sendSlashCommand(prompt.skill.name, prompt.skill.args, agentId, {
-      pinnedConversationId: conversationId,
-    });
-    return;
-  }
-  void store.send(prompt.text, agentId, prompt.files ?? [], {
-    pinnedConversationId: conversationId,
-    reusePendingTempId: tempId,
-  });
+/** A launch note's bubble, built from the note each time it renders; the store never holds it. */
+export function launchNoteBubble(note: LaunchNote): PendingUserMessage {
+  return initialDraftBubble(`note_${note.stableId}`, note.text, note.files);
 }
 
 const HARNESS_CATALOG_QUERY = {
@@ -3046,6 +3041,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
 
   flushBackgroundQueues: () => {
     const s = get();
+    forgetStaleBackgroundHostHolds(s.queuedMessages, s.conversationId);
     if (queryClient === null || s.queuedMessages.length === 0) return;
 
     // Conversations (other than the active one) that have a queued message.
@@ -3063,6 +3059,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     // scrolled past the loaded pages has no row here → treated as not-idle and
     // left for the foreground flush when the user navigates back to it.
     const statusById = new Map<string, string | undefined>();
+    const hostOnlineById = new Map<string, boolean | null | undefined>();
     for (const [, data] of queryClient.getQueriesData<ConversationsInfiniteData>({
       queryKey: ["conversations"],
     })) {
@@ -3070,6 +3067,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         for (const row of page.data) {
           if (candidateIds.has(row.id) && !statusById.has(row.id)) {
             statusById.set(row.id, row.status);
+            hostOnlineById.set(row.id, row.host_online);
           }
         }
       }
@@ -3080,6 +3078,9 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     const now = Date.now();
     for (const conversationId of candidateIds) {
       if (sideChatSettingsPending(conversationId)) continue;
+      if (!releaseBackgroundHostHold(conversationId, hostOnlineById.get(conversationId), now)) {
+        continue;
+      }
       if (statusById.get(conversationId) !== "idle") continue;
       // The sidebar can still say idle while a compact control starts.
       const local = setterForState(conversationId);
@@ -3144,6 +3145,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       // re-hydrates from the snapshot on return. On failure re-queue at the
       // head (preserving this conversation's FIFO order) and set a cooldown so
       // the next trigger backs off instead of hammering a failing runner.
+      let sandboxStatusAtPost: SandboxStatus | null | undefined;
       void (async () => {
         await waitForPrior();
         // A send refused for a rate limit while this one waited: wait behind it.
@@ -3163,18 +3165,46 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           ...fileBlocks,
           ...(head.text.trim() ? [{ type: "input_text" as const, text: head.text }] : []),
         ];
+        sandboxStatusAtPost = conversationRegistry.peek(conversationId)?.getState().sandboxStatus;
         await postEvent(
           conversationId,
           {
             type: "message",
             data: { role: "user", content, stable_id: head.stableId },
           },
-          { retryRateLimited: false },
+          { holdWhenHostOffline: true, retryRateLimited: false },
         );
       })()
         .catch((err: unknown) => {
           if (err instanceof QueueHeldError) {
             queueBehindHold(head);
+            return;
+          }
+          // Host still offline: hold again and retry after HOST_HOLD_RECHECK_MS, not on the
+          // flush cooldown.
+          if (err instanceof ApiError && err.code === HOST_OFFLINE_CODE) {
+            if (
+              head.sandboxStartDeadline !== undefined &&
+              head.sandboxStartDeadline <= Date.now()
+            ) {
+              failSandboxHeldSend(conversationId, head, SANDBOX_HOLD_EXPIRED_MESSAGE);
+              return;
+            }
+            scheduleBackgroundHostRecheck(conversationId, Date.now() + HOST_HOLD_RECHECK_MS);
+            holdSendForHost(conversationId, describeSendFailure(err).message, head);
+            return;
+          }
+          if (err instanceof ApiError && err.code === SANDBOX_STARTING_CODE) {
+            const deadline = head.sandboxStartDeadline ?? Date.now() + SANDBOX_LAUNCH_MAX_WAIT_MS;
+            if (deadline > Date.now()) {
+              outdateSandboxFailure(sandboxStatusAtPost);
+              holdSendForHost(conversationId, err.message, {
+                ...head,
+                sandboxStartDeadline: deadline,
+              });
+            } else {
+              failSandboxHeldSend(conversationId, head, SANDBOX_HOLD_EXPIRED_MESSAGE);
+            }
             return;
           }
           if (err instanceof RateLimitBudgetSpentError) {
@@ -3184,6 +3214,12 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           // Rate limited: wait and retry on the same terms as a foreground send.
           if (err instanceof ApiError && err.status === 429) {
             requeueRateLimited(head, err, head.rateLimit);
+            return;
+          }
+          // A sandbox-held resend that failed otherwise (the launch failed, say): resending
+          // would only start another launch, so it waits for Retry and says why.
+          if (head.sandboxStartDeadline !== undefined) {
+            failSandboxHeldSend(conversationId, head, describeSendFailure(err).message);
             return;
           }
           // A rate-limit resend that failed otherwise may have arrived: it waits for Retry,
@@ -3508,6 +3544,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       for (const file of files ?? []) endUploadProgress(uploadKeyOf(file));
     };
 
+    let sandboxStatusAtPost: SandboxStatus | null | undefined;
     inFlightSends.set(stableId, false);
     try {
       await waitForPrior();
@@ -3659,6 +3696,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       publishUploads(sessionId, uploads.owned);
       posting = true;
       const postResult = await withStillSendingMark(sessionId, tempId, () => {
+        sandboxStatusAtPost = conversationRegistry.peek(sessionId)?.getState().sandboxStatus;
         const post = postEvent(
           sessionId,
           {
@@ -3745,7 +3783,19 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       queryClient?.invalidateQueries({ queryKey: ["conversations"] });
     } catch (err) {
       if (initialDraft && !initialDispatched && !initialSendPending()) return;
-      const { message, code, throttled } = describeSendFailure(err);
+      const sandboxStarting = err instanceof ApiError && err.code === SANDBOX_STARTING_CODE;
+      const sandboxStartDeadline =
+        opts?.sandboxStartDeadline ??
+        (sandboxStarting ? Date.now() + SANDBOX_LAUNCH_MAX_WAIT_MS : undefined);
+      const sandboxHoldExpired =
+        sandboxStartDeadline !== undefined && sandboxStartDeadline <= Date.now();
+      const failure = describeSendFailure(err);
+      const { code, throttled } = failure;
+      const message =
+        sandboxHoldExpired &&
+        (sandboxStarting || (err instanceof ApiError && err.code === HOST_OFFLINE_CODE))
+          ? SANDBOX_HOLD_EXPIRED_MESSAGE
+          : failure.message;
       endProgress();
       // A stop counts only when the upload itself was aborted: a press during the cleanup of a
       // real failure must not replace that failure's reason.
@@ -3786,17 +3836,38 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       const heldForHost =
         !opts?.external &&
         err instanceof ApiError &&
-        err.code === HOST_OFFLINE_CODE &&
+        (err.code === HOST_OFFLINE_CODE || sandboxStarting) &&
+        !sandboxHoldExpired &&
         holdTarget !== null;
+      // Switching refusal reasons must not reset the sandbox's overall wait budget.
+      const priorSandboxHold =
+        opts?.sandboxStartDeadline === undefined
+          ? {}
+          : { sandboxStartDeadline: opts.sandboxStartDeadline };
       // A send refused before keeps its retries so far and its place among the refused.
       const prior = opts?.rateLimitRetries;
       const priorRateLimit =
         prior?.order !== undefined
           ? { rateLimit: { ...prior, order: prior.order, resendAt: null } }
           : {};
+      // A sandbox-held resend that failed otherwise fails like any queued send (its onError);
+      // the timer must not resend it.
+      if (
+        opts?.sandboxStartDeadline !== undefined &&
+        !heldForHost &&
+        !(err instanceof QueueHeldError) &&
+        !(err instanceof RateLimitBudgetSpentError) &&
+        throttled !== true &&
+        holdTarget !== null
+      ) {
+        clearSandboxHoldRetry(holdTarget);
+      }
       if (heldForHost) {
+        if (sandboxStarting) outdateSandboxFailure(sandboxStatusAtPost);
         holdSendForHost(holdTarget, message, {
+          ...priorSandboxHold,
           ...priorRateLimit,
+          ...(sandboxStartDeadline !== undefined ? { sandboxStartDeadline } : {}),
           text,
           stableId,
           ...(agentId ? { agentId } : {}),
@@ -3820,6 +3891,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         queueSeq += 1;
         requeueRateLimited(
           {
+            ...priorSandboxHold,
             queueId: `q_${queueSeq}`,
             conversationId: holdTarget,
             text,
@@ -3838,6 +3910,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       if (waitsBehindHold) {
         queueSeq += 1;
         queueBehindHold({
+          ...priorSandboxHold,
           ...priorRateLimit,
           queueId: `q_${queueSeq}`,
           conversationId: holdTarget,
@@ -3856,6 +3929,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         queueSeq += 1;
         requeueRateLimited(
           {
+            ...priorSandboxHold,
             queueId: `q_${queueSeq}`,
             conversationId: holdTarget,
             text,
@@ -4766,10 +4840,13 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         pick.confirm(effort);
       } catch (err) {
         // Adopt the server's settled effort, not an earlier unconfirmed pick; keep a newer pick.
+        // A newer write that replaced this one while it waited out a rate limit may have come
+        // from outside the store, so this runs then too.
         const settled = await settledSessionSetting(conversationId, "reasoningEffort", pick);
         setterFor(conversationId)((s) =>
           s.sessionReasoningEffort === effort ? { sessionReasoningEffort: settled } : {},
         );
+        if (isSupersededWrite(err)) return;
         throw err;
       } finally {
         pick.done();
@@ -4780,7 +4857,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
   setModel: async (model, opts) => {
     const sessionId = opts?.sessionId;
     const target = sessionId === undefined ? get() : setterForState(sessionId);
-    if (target === null) return;
+    if (target === null) return false;
     const conversationId = sessionId ?? target.conversationId;
     const previous = target.sessionModelOverride;
     (sessionId === undefined ? setActive : setterFor(sessionId))({ sessionModelOverride: model });
@@ -4810,8 +4887,10 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         session = await updateSession(conversationId, { modelOverride: model });
         pick.confirm(session.modelOverride ?? null);
       } catch (err) {
-        // Nothing will confirm a refused ask; adopt the server's settled model unless
-        // a newer pick replaced it.
+        // Nothing will confirm a refused ask; adopt the server's settled model unless a newer
+        // pick replaced it. A newer write that replaced this one while it waited out a rate
+        // limit may have come from outside the store (a host switch clears the model), so
+        // this runs then too.
         const settled = await settledSessionSetting(conversationId, "modelOverride", pick);
         setterFor(conversationId)((s) => ({
           ...(expectConfirmation && s.pendingModelChange === model
@@ -4819,6 +4898,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
             : {}),
           ...(s.sessionModelOverride === model ? { sessionModelOverride: settled } : {}),
         }));
+        if (isSupersededWrite(err)) return false;
         throw err;
       } finally {
         pick.done();
@@ -4830,6 +4910,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       // even if the user has since switched away.
       setterFor(conversationId)({ sessionModelOverride: canonical });
     }
+    return true;
   },
 
   setCostControlMode: async (mode, sessionId) => {
@@ -4867,13 +4948,24 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         ...(clearModel ? { sessionModelOverride: session.modelOverride ?? null } : {}),
       });
     } catch (err) {
-      // Roll back so neither control claims a state the server never persisted.
-      // A disposed entry makes this a no-op, which is the only case worth
-      // skipping — there is no state left to correct.
-      patchSet({
-        costControlModeOverride: previous,
-        ...(clearModel ? { sessionModelOverride: previousModel } : {}),
-      });
+      // The server holds whatever landed: this change (a retry in flight can land after a
+      // newer write replaced it), a newer write, or neither. Show its routing, and the model
+      // this one cleared, wherever this one's pick is still on screen; a newer pick keeps its
+      // own. Without the server's values, assume this one didn't land.
+      const settled = await serverSettingAfter(conversationId, (session) => session, null);
+      patchSet((s) => ({
+        ...(s.costControlModeOverride === mode
+          ? {
+              costControlModeOverride: settled
+                ? (settled.costControlModeOverride ?? null)
+                : previous,
+            }
+          : {}),
+        ...(clearModel && s.sessionModelOverride === null
+          ? { sessionModelOverride: settled ? (settled.modelOverride ?? null) : previousModel }
+          : {}),
+      }));
+      if (isSupersededWrite(err)) return;
       throw err;
     }
   },
@@ -4893,7 +4985,18 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       const session = await updateSession(conversationId, { subagentRoutingOverride: mode });
       patchSet({ subagentRoutingOverride: session.subagentRoutingOverride ?? null });
     } catch (err) {
-      patchSet({ subagentRoutingOverride: previous });
+      // Show what the server holds, not an earlier pick that may never have landed, unless a
+      // newer pick is on screen. A newer write that replaced this one may also have come from
+      // elsewhere.
+      const settled = await serverSettingAfter(
+        conversationId,
+        (session) => session.subagentRoutingOverride ?? null,
+        previous,
+      );
+      patchSet((s) =>
+        s.subagentRoutingOverride === mode ? { subagentRoutingOverride: settled } : {},
+      );
+      if (isSupersededWrite(err)) return;
       throw err;
     }
   },
@@ -4932,7 +5035,16 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       const session = await updateSession(conversationId, { codexPlanMode: enabled });
       patchSet({ codexPlanMode: codexPlanModeFromSession(session) });
     } catch (err) {
-      patchSet({ codexPlanMode: previous });
+      // Show what the server holds, not an earlier pick that may never have landed, unless a
+      // newer pick is on screen. A newer write that replaced this one may also have come from
+      // elsewhere.
+      const settled = await serverSettingAfter(
+        conversationId,
+        (session) => codexPlanModeFromSession(session),
+        previous,
+      );
+      patchSet((s) => (s.codexPlanMode === enabled ? { codexPlanMode: settled } : {}));
+      if (isSupersededWrite(err)) return;
       throw err;
     }
   },
@@ -4950,7 +5062,16 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       const session = await updateSession(conversationId, { claudePermissionMode: mode });
       patchSet({ claudePermissionMode: claudePermissionModeFromSession(session) ?? "" });
     } catch (err) {
-      patchSet({ claudePermissionMode: previous });
+      // Show what the server holds, not an earlier pick that may never have landed, unless a
+      // newer pick is on screen. A newer write that replaced this one may also have come from
+      // elsewhere.
+      const settled = await serverSettingAfter(
+        conversationId,
+        (session) => claudePermissionModeFromSession(session) ?? "",
+        previous,
+      );
+      patchSet((s) => (s.claudePermissionMode === mode ? { claudePermissionMode: settled } : {}));
+      if (isSupersededWrite(err)) return;
       throw err;
     }
   },
@@ -4968,7 +5089,16 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       const session = await updateSession(conversationId, { codexApprovalMode: mode });
       patchSet({ codexApprovalMode: codexApprovalModeFromSession(session) ?? "" });
     } catch (err) {
-      patchSet({ codexApprovalMode: previous });
+      // Show what the server holds, not an earlier pick that may never have landed, unless a
+      // newer pick is on screen. A newer write that replaced this one may also have come from
+      // elsewhere.
+      const settled = await serverSettingAfter(
+        conversationId,
+        (session) => codexApprovalModeFromSession(session) ?? "",
+        previous,
+      );
+      patchSet((s) => (s.codexApprovalMode === mode ? { codexApprovalMode: settled } : {}));
+      if (isSupersededWrite(err)) return;
       throw err;
     }
   },
@@ -5220,16 +5350,120 @@ async function withStillSendingMark<T>(
   }
 }
 
+const HOST_HOLD_NOTICE_TITLE = "Waiting for host";
+const SANDBOX_HOLD_NOTICE_TITLE = "Waiting for sandbox";
+const SANDBOX_HOLD_NOTICE =
+  "The session's sandbox is still starting. Your message will be sent when it is ready.";
+// Resend interval: the server already waited minutes on the launch, so a resend should find
+// it still in flight or settled.
+export const SANDBOX_HOLD_RETRY_MS = 30_000;
+const SANDBOX_HOLD_EXPIRED_MESSAGE =
+  "The sandbox did not finish starting. Your message was not sent.";
+
+/** Released sandbox sends keep their deadline while a busy session delays dispatch. */
+function isSandboxHeldSend(
+  message: QueuedMessage,
+  conversationId: string,
+): message is QueuedMessage & { sandboxStartDeadline: number } {
+  return (
+    message.conversationId === conversationId &&
+    message.sandboxStartDeadline !== undefined &&
+    !message.requiresRetry
+  );
+}
+
+/** A refusal can obsolete a preexisting failure, never one that overtook its response. */
+function outdateSandboxFailure(sandboxStatusAtPost: SandboxStatus | null | undefined): void {
+  if (sandboxStatusAtPost?.stage === "failed") outdatedSandboxFailures.add(sandboxStatusAtPost);
+}
+
+function clearSandboxHoldRetry(conversationId: string): void {
+  clearTimeout(sandboxHoldRetryTimers.get(conversationId));
+  sandboxHoldRetryTimers.delete(conversationId);
+}
+
 /**
- * Queue a send the server refused because the session's host is offline. It
- * waits ahead of the conversation's other queued messages until
- * `releaseHostHeldMessages` runs, then flushes like any queued message.
+ * Resend a conversation's held sends after SANDBOX_HOLD_RETRY_MS even if its host still reads
+ * offline: a wake that fails leaves the host offline, so waiting for it alone could hold forever.
+ */
+function scheduleSandboxHoldRetry(conversationId: string): void {
+  clearTimeout(sandboxHoldRetryTimers.get(conversationId));
+  const timer = setTimeout(() => {
+    sandboxHoldRetryTimers.delete(conversationId);
+    const store = useChatStore.getState();
+    const waiting = store.queuedMessages.filter((m) => isSandboxHeldSend(m, conversationId));
+    if (waiting.length === 0) return;
+    store.releaseHostHeldMessages(conversationId);
+    if (conversationId === store.conversationId) store.maybeFlushQueuedHead();
+    else store.flushBackgroundQueues();
+    const now = Date.now();
+    // Past the wait, one the flush could not send (the session was busy, say) fails too.
+    const unsent = useChatStore
+      .getState()
+      .queuedMessages.some(
+        (m) => isSandboxHeldSend(m, conversationId) && m.sandboxStartDeadline <= now,
+      );
+    if (unsent) {
+      failSandboxHeldSend(conversationId, null, SANDBOX_HOLD_EXPIRED_MESSAGE);
+      return;
+    }
+    // A session not ready to send yet keeps the message queued: try again until it gives up.
+    if (waiting.some((m) => m.sandboxStartDeadline > now)) {
+      scheduleSandboxHoldRetry(conversationId);
+    }
+  }, SANDBOX_HOLD_RETRY_MS);
+  sandboxHoldRetryTimers.set(conversationId, timer);
+}
+
+/**
+ * Give up on sandbox-held sends: mark them for the user's Retry (a failed head also holds the
+ * messages behind it), stop the resend timer, and show the reason in the transcript. A null
+ * message fails all of the conversation's held sends.
+ */
+function failSandboxHeldSend(
+  conversationId: string,
+  message: QueuedMessage | null,
+  reason: string,
+): void {
+  clearSandboxHoldRetry(conversationId);
+  setActive((s) => {
+    const failed = (m: QueuedMessage): QueuedMessage => {
+      const { sandboxStartDeadline: _deadline, waitingForHost: _held, ...rest } = m;
+      return { ...rest, requiresRetry: true };
+    };
+    if (message !== null) {
+      const at = s.queuedMessages.findIndex((m) => m.conversationId === conversationId);
+      const index = at === -1 ? s.queuedMessages.length : at;
+      return {
+        queuedMessages: [
+          ...s.queuedMessages.slice(0, index),
+          failed(message),
+          ...s.queuedMessages.slice(index),
+        ],
+      };
+    }
+    return {
+      queuedMessages: s.queuedMessages.map((m) =>
+        isSandboxHeldSend(m, conversationId) ? failed(m) : m,
+      ),
+    };
+  });
+  setterFor(conversationId)((s) => ({
+    blocks: [...s.blocks, makeClientErrorBlock(reason, "")],
+  }));
+}
+
+/**
+ * Queue a send refused for an offline host or a starting sandbox; it waits ahead of the
+ * conversation's queue until released. `notice` is the server's text; a sandbox hold shows its own.
  */
 function holdSendForHost(
   conversationId: string,
   notice: string,
   message: Omit<QueuedMessage, "queueId" | "conversationId">,
 ): void {
+  const code =
+    message.sandboxStartDeadline !== undefined ? SANDBOX_STARTING_CODE : HOST_OFFLINE_CODE;
   queueSeq += 1;
   const held: QueuedMessage = {
     ...message,
@@ -5248,9 +5482,109 @@ function holdSendForHost(
   });
   setterFor(conversationId)((s) => {
     const last = s.blocks[s.blocks.length - 1];
-    if (last?.type === "error" && last.code === HOST_OFFLINE_CODE) return {};
-    return { blocks: [...s.blocks, makeClientErrorBlock(notice, HOST_OFFLINE_CODE)] };
+    if (last?.type === "error" && last.code === code) return {};
+    // A held send is waiting, not failed.
+    return {
+      blocks: [
+        ...s.blocks,
+        {
+          // The server's refusal promises no resend (not every client resends); this queue does.
+          ...makeClientErrorBlock(
+            code === SANDBOX_STARTING_CODE ? SANDBOX_HOLD_NOTICE : notice,
+            code,
+          ),
+          level: "info",
+          title:
+            code === SANDBOX_STARTING_CODE ? SANDBOX_HOLD_NOTICE_TITLE : HOST_HOLD_NOTICE_TITLE,
+        },
+      ],
+    };
   });
+  if (code === SANDBOX_STARTING_CODE) scheduleSandboxHoldRetry(conversationId);
+}
+
+/**
+ * Release a background conversation's host-held sends once the sidebar row shows the host
+ * back (same rules as `useReleaseHostHeldSends` for the open session). Returns false while
+ * the queue must keep waiting.
+ */
+function releaseBackgroundHostHold(
+  conversationId: string,
+  hostOnline: boolean | null | undefined,
+  now: number,
+): boolean {
+  const { queuedMessages, releaseHostHeldMessages } = useChatStore.getState();
+  // A send in flight may be refused back into a hold, which should not wait out a recheck.
+  const posting = backgroundFlushInFlight.has(conversationId);
+  const held = waitsForHost(queuedMessages, conversationId);
+  if (hostOnline === false && (held || posting)) backgroundHostSeenOffline.add(conversationId);
+  if (!held) {
+    if (!posting) forgetBackgroundHostHold(conversationId);
+    return true;
+  }
+  const release = hostHoldRelease(hostOnline, backgroundHostSeenOffline.has(conversationId));
+  if (release === "hold") return false;
+  if (release === "recheck") {
+    const recheckAt = backgroundHostRecheckAt.get(conversationId) ?? now + HOST_HOLD_RECHECK_MS;
+    if (recheckAt > now) {
+      scheduleBackgroundHostRecheck(conversationId, recheckAt);
+      return false;
+    }
+  }
+  forgetBackgroundHostHold(conversationId);
+  releaseHostHeldMessages(conversationId);
+  return true;
+}
+
+/**
+ * Drop hold state for conversations that no longer have background held sends: opened, held
+ * sends removed, or now drained by their entry. A later hold there must start fresh.
+ */
+function forgetStaleBackgroundHostHolds(
+  queuedMessages: QueuedMessage[],
+  activeConversationId: string | null,
+): void {
+  const tracked = new Set([
+    ...backgroundHostSeenOffline,
+    ...backgroundHostRecheckAt.keys(),
+    ...backgroundHostRecheckTimers.keys(),
+  ]);
+  for (const id of tracked) {
+    if (
+      id === activeConversationId ||
+      entryDrainedQueues.has(id) ||
+      (!waitsForHost(queuedMessages, id) && !backgroundFlushInFlight.has(id))
+    ) {
+      forgetBackgroundHostHold(id);
+    }
+  }
+}
+
+/**
+ * Re-run the whole background flush at `recheckAt`. One timer per conversation; any
+ * conversation it finds ready may send.
+ */
+function scheduleBackgroundHostRecheck(conversationId: string, recheckAt: number): void {
+  backgroundHostRecheckAt.set(conversationId, recheckAt);
+  const armed = backgroundHostRecheckTimers.get(conversationId);
+  if (armed?.at === recheckAt) return;
+  if (armed !== undefined) clearTimeout(armed.timer);
+  const timer = setTimeout(
+    () => {
+      backgroundHostRecheckTimers.delete(conversationId);
+      useChatStore.getState().flushBackgroundQueues();
+    },
+    Math.max(0, recheckAt - Date.now()),
+  );
+  backgroundHostRecheckTimers.set(conversationId, { at: recheckAt, timer });
+}
+
+function forgetBackgroundHostHold(conversationId: string): void {
+  backgroundHostSeenOffline.delete(conversationId);
+  backgroundHostRecheckAt.delete(conversationId);
+  const armed = backgroundHostRecheckTimers.get(conversationId);
+  if (armed !== undefined) clearTimeout(armed.timer);
+  backgroundHostRecheckTimers.delete(conversationId);
 }
 
 /** Queue a refused message ahead of the conversation's others, behind those refused before it. */
@@ -5359,6 +5693,10 @@ function queuedSendOptions(
     replyDraft: message.replyDraft,
     stableId,
     pinnedConversationId: message.conversationId,
+    // A manual Retry starts a fresh sandbox wait.
+    ...(message.sandboxStartDeadline !== undefined && !message.requiresRetry
+      ? { sandboxStartDeadline: message.sandboxStartDeadline }
+      : {}),
     // A manual Retry, after the budget ran out, starts a fresh one in the same place.
     rateLimitRetries: message.requiresRetry
       ? { retries: 0, order: message.rateLimit?.order }
@@ -5633,6 +5971,26 @@ async function settledSessionSetting(
 }
 
 /**
+ * What a live setting holds on the server after a change of it failed or a newer write
+ * replaced it. The server may hold that change, a newer one, or neither, so a value the
+ * store remembered from before the change could be a pick that never landed.
+ *
+ * @param read - The setting, from the session.
+ * @param fallback - What to show when the session can't be read.
+ */
+async function serverSettingAfter<T>(
+  conversationId: string,
+  read: (session: Session) => T,
+  fallback: T,
+): Promise<T> {
+  try {
+    return read(await getSessionSlim(conversationId));
+  } catch {
+    return fallback;
+  }
+}
+
+/**
  * A setter for a specific conversation, or a no-op when it is no longer live.
  *
  * Late-settling send work (a denied POST, a failure) must land on the
@@ -5840,6 +6198,18 @@ function scheduleEntryFlush(id: string): void {
   });
 }
 conversationRegistry.subscribe(scheduleEntryFlush);
+// A sandbox that failed to start will not take a send held for it.
+conversationRegistry.subscribe((id) => {
+  const sandboxStatus = conversationRegistry.peek(id)?.getState().sandboxStatus;
+  if (sandboxStatus?.stage !== "failed" || outdatedSandboxFailures.has(sandboxStatus)) return;
+  if (!useChatStore.getState().queuedMessages.some((m) => isSandboxHeldSend(m, id))) return;
+  const reason = sandboxStatus.error;
+  failSandboxHeldSend(
+    id,
+    null,
+    `The session's managed sandbox failed to launch${reason ? `: ${reason}` : "."}`,
+  );
+});
 // A moved total (live event, usage read or reconnect) means some agent's cost moved.
 useChatStore.subscribe((state, previous) => {
   if (
@@ -5880,7 +6250,23 @@ useChatStore.subscribe((state, previous) => {
   }
 });
 // Without a live entry there's no status to watch; the queue waits until the side chat reopens.
-conversationRegistry.subscribeDisposed((id) => entryDrainedQueues.delete(id));
+conversationRegistry.subscribeDisposed((id) => {
+  entryDrainedQueues.delete(id);
+  // Eviction can drop the entry of a background conversation whose held sends still wait
+  // in the root queue; their recheck must outlive it.
+  if (!waitsForHost(useChatStore.getState().queuedMessages, id)) forgetBackgroundHostHold(id);
+});
+// The open session's held sends belong to `useReleaseHostHeldSends`; a background hold
+// starting later must not inherit this one's offline sighting or retry time.
+useChatStore.subscribe((state, previous) => {
+  if (state.conversationId === previous.conversationId) return;
+  if (state.conversationId !== null) forgetBackgroundHostHold(state.conversationId);
+  // Arm the left session's recheck; deferred past this change's other subscribers.
+  const left = previous.conversationId;
+  if (left !== null && waitsForHost(state.queuedMessages, left)) {
+    queueMicrotask(() => useChatStore.getState().flushBackgroundQueues());
+  }
+});
 
 type NativeModelFamily = "claude" | "codex";
 
@@ -10278,6 +10664,27 @@ function contentKeyOf(content: MessageContentBlock[]): string {
  *
  * No-op for events outside the `session.*` family.
  */
+/** A send the server saved: sent with a pending id, or replayed from the snapshot. */
+function isSavedSend(p: PendingUserMessage): boolean {
+  return p.pendingId !== undefined || p.replayed === true;
+}
+
+/**
+ * Drops the saved copy of an origin-bearing message whose consumed event names no entry.
+ * Matches the oldest saved entry with the same origin and content; human input is never touched.
+ */
+function withoutSavedEcho(
+  pending: PendingUserMessage[],
+  origin: string,
+  content: MessageContentBlock[],
+): PendingUserMessage[] {
+  const key = contentKeyOf(content);
+  const index = pending.findIndex(
+    (p) => isSavedSend(p) && p.origin === origin && contentKeyOf(p.content) === key,
+  );
+  return index === -1 ? pending : pending.filter((_, i) => i !== index);
+}
+
 export function handleSessionEvent(event: StreamEvent, streamConversationId?: string): void {
   // Routing is by DELIVERING STREAM, not by event payload: several events
   // (`session.input.consumed`, `session.interrupted`, `session.resource.created`)
@@ -10832,9 +11239,19 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
           //
           // A held first message (`initialDraft`) is not sent yet, so no turn
           // edge settles it; only Stop takes it back.
-          if (!s.isNativeTerminalSession && s.pendingUserMessages.some((p) => !p.initialDraft)) {
-            patch.pendingUserMessages = s.pendingUserMessages.filter((p) => p.initialDraft);
-          }
+          // A send the server saved (sent with a pending id, or replayed from a reload) stays
+          // until its consumed event or a failed-input receipt settles it, past a turn end.
+          const keepsBubble = (p: PendingUserMessage) =>
+            p.initialDraft ||
+            (isSavedSend(p) &&
+              !s.failedInputs.some((input) => input.pendingId === (p.pendingId ?? p.tempId)));
+          const survivors = s.isNativeTerminalSession
+            ? s.pendingUserMessages
+            : s.pendingUserMessages.filter(keepsBubble);
+          if (survivors.length !== s.pendingUserMessages.length || survivors.some((p) => p.posted))
+            patch.pendingUserMessages = survivors.map((p) =>
+              p.posted === true ? { ...p, outlivedTurn: true } : p,
+            );
         }
         // Surface terminal-native failures carried only by session status.
         // Deduplicate repeated status edges for one response, but preserve the
@@ -11082,6 +11499,10 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
             };
           }
           if (settledShell) return {};
+          if (origin !== undefined && eventContent !== null) {
+            const pending = withoutSavedEcho(s.pendingUserMessages, origin, eventContent);
+            return pending === s.pendingUserMessages ? {} : { pendingUserMessages: pending };
+          }
           // FIFO-head fallback — same marker guard as the promote path below. A
           // mirrored system marker (the vendor CLI's own `[Request interrupted
           // by user]` record) is synthesized by the CLI, owns no pending entry,
@@ -11171,6 +11592,10 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         //    event payload fresh.
         if (eventContent === null) return {};
         return {
+          pendingUserMessages:
+            origin !== undefined
+              ? withoutSavedEcho(s.pendingUserMessages, origin, eventContent)
+              : s.pendingUserMessages,
           blocks: [
             ...s.blocks,
             committedUserBlock(
@@ -11235,6 +11660,16 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       // the responses-API path emits. Sets the active response's
       // state to `cancelled`; the response_end branch of the pump
       // becomes a no-op when it sees the existing terminal state.
+      // Stop deletes the saved sends the agent has not taken, with no
+      // receipt, so drop their bubbles here (as the Stop tab does).
+      applyToConversation((s) => {
+        if (s.isNativeTerminalSession || !s.pendingUserMessages.some(isSavedSend)) return {};
+        return {
+          pendingUserMessages: s.pendingUserMessages.filter(
+            (p) => p.initialDraft || !isSavedSend(p),
+          ),
+        };
+      });
       if (event.responseId !== undefined) {
         const interruptedResponseId = event.responseId;
         applyToConversation((s) => {
@@ -11273,10 +11708,8 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       // Sub-agent spawn signal. Invalidate the parent's child-sessions
       // query so the execution-log panel re-fetches and renders the
       // new child without waiting for the next poll or manual refresh.
-      if (event.conversationId) {
-        queryClient?.invalidateQueries({
-          queryKey: childSessionsQueryKey(event.conversationId),
-        });
+      if (event.conversationId && queryClient) {
+        refreshChildSessions(queryClient, event.conversationId);
       }
       return;
     case "session_superseded":
