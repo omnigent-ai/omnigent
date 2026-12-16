@@ -167,8 +167,8 @@ went through, it has the `factory-mandate-proposal` block too.
    - that they can open any role's chat, or edit it, from the team card or the
      Team panel;
    - if a role meant to review isn't the project's reviewer yet, one sentence
-     naming it and saying to mark it as the reviewer under **Routing** in the
-     Team panel;
+     naming it and saying to choose it under **Reviews changes**, in the Team
+     panel's **Edit team** → **Routing**;
    - which roles' sessions didn't start, if any, each with the reason the tool
      gave and what fixes it, for example "Connect a host to start the
      Engineer". Their rows say "No session yet"; once it's fixed, the owner can
