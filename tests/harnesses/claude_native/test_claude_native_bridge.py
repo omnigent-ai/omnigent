@@ -13794,6 +13794,11 @@ _DETAILED_TRANSCRIPT_PANE = """\
 _WRAPPED_DETAILED_TRANSCRIPT_PANE = _DETAILED_TRANSCRIPT_PANE.replace(
     "ctrl+o to toggle", "ctrl+o to\n  toggle"
 )
+# Claude Code 2.1.325 lists scroll and open-in-editor keys in the same footer.
+_SCROLL_DETAILED_TRANSCRIPT_PANE = _DETAILED_TRANSCRIPT_PANE.replace(
+    "ctrl+o to toggle · ? for shortcuts",
+    "ctrl+o to toggle · ↑↓ scroll · v to open in code · ? for shortcuts",
+)
 
 # A sliver-height pane holding a multi-line draft: Claude Code renders the
 # box's opening rule and the draft's first row, then runs out of screen —
@@ -15237,6 +15242,8 @@ _WRAPPED_BTW_PANE = "\n".join(
         (_DETAILED_TRANSCRIPT_PANE, False),
         (_DETAILED_TRANSCRIPT_PANE, True),
         (_WRAPPED_DETAILED_TRANSCRIPT_PANE, False),
+        (_SCROLL_DETAILED_TRANSCRIPT_PANE, False),
+        (_SCROLL_DETAILED_TRANSCRIPT_PANE, True),
     ],
     ids=[
         "reverse-search",
@@ -15255,6 +15262,8 @@ _WRAPPED_BTW_PANE = "\n".join(
         "detailed-transcript",
         "detailed-transcript-after-preflight",
         "wrapped-detailed-transcript",
+        "scroll-detailed-transcript",
+        "scroll-detailed-transcript-after-preflight",
     ],
 )
 def test_inject_user_message_restores_an_occupied_input_box_first(
@@ -15375,8 +15384,33 @@ def test_a_single_transcript_view_frame_does_not_draw_a_toggle(
         (_DETAILED_TRANSCRIPT_PANE + _IDLE_PANE, False),
         (_composer_pane(_DETAILED_TRANSCRIPT_PANE), False),
         (_DETAILED_TRANSCRIPT_PANE.split("\n", 2)[2], False),
+        (_SCROLL_DETAILED_TRANSCRIPT_PANE, True),
+        (_SCROLL_DETAILED_TRANSCRIPT_PANE.replace("ctrl+o to", "ctrl+o to\n "), True),
+        (_SCROLL_DETAILED_TRANSCRIPT_PANE.removesuffix("          verbose\n"), True),
+        (_SCROLL_DETAILED_TRANSCRIPT_PANE + _IDLE_PANE, False),
+        (_composer_pane(_SCROLL_DETAILED_TRANSCRIPT_PANE), False),
+        (
+            _SCROLL_DETAILED_TRANSCRIPT_PANE.replace("? for shortcuts", "? for shortcuts, please"),
+            False,
+        ),
+        (_SCROLL_DETAILED_TRANSCRIPT_PANE.replace(" · v to open in code", ""), False),
     ],
-    ids=["view", "wrapped", "no-verbose", "old-composer", "quoted", "draft", "no-rule"],
+    ids=[
+        "view",
+        "wrapped",
+        "no-verbose",
+        "old-composer",
+        "quoted",
+        "draft",
+        "no-rule",
+        "scroll-view",
+        "scroll-wrapped",
+        "scroll-no-verbose",
+        "scroll-quoted",
+        "scroll-draft",
+        "scroll-trailing-text",
+        "scroll-partial-keys",
+    ],
 )
 def test_detailed_transcript_view_requires_its_live_footer(pane: str, expected: bool) -> None:
     assert claude_native_bridge._detailed_transcript_view_shown(pane) is expected

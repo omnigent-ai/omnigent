@@ -1,6 +1,10 @@
 import { createComment, type Comment } from "./useComments";
 import { githubReadBudgetEnabled } from "@/lib/capabilities";
-import { SELECTED_PULL_REQUEST_BUDGET_POLL_MS, pacedPollInterval } from "@/lib/pullRequestPolling";
+import { pacedPollInterval } from "@/lib/pullRequestPolling";
+import {
+  pullRequestRefreshPreference,
+  selectedPullRequestPollMs,
+} from "@/lib/pullRequestRefreshPreference";
 import { requestLocalReviewContext } from "@/lib/localReviewContext";
 import { createStoredChoicePreference } from "@/lib/storedChoicePreference";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -757,12 +761,10 @@ function pullRequestInfoQueryOptions(
             options.poll === "list"
               ? computePullRequestPollInterval(info, true)
               : tracking
-                ? budget
-                  ? SELECTED_PULL_REQUEST_BUDGET_POLL_MS
-                  : 10_000
+                ? selectedPullRequestPollMs()
                 : computePullRequestPollInterval(info);
           // With the read budget on, the panel's polls pause in an unfocused window, and the
-          // open PR's 30 s tracking read slows in an idle one, as on the new page. A stopped
+          // open PR's tracking read slows in an idle one, as on the new page. A stopped
           // poll stays stopped: the pacer's retry of an unanswered read isn't pacing.
           return budget && interval !== false
             ? pacedPollInterval(query, interval, null, { idlePaced: tracking })
@@ -803,6 +805,8 @@ export function usePullRequestInfo(
     useSessionActive(context.conversationId),
     "github-info",
   );
+  // A change of the refresh choice re-renders, so the next poll takes its interval at once.
+  pullRequestRefreshPreference.use();
   return useQuery(pullRequestInfoQueryOptions(context, options));
 }
 
