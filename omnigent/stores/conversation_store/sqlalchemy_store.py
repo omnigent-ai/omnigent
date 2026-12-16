@@ -73,6 +73,7 @@ from omnigent.db.enum_codecs import (
     encode_policy_scope,
     encode_session_live_status,
 )
+from omnigent.db.keyset import keyset_after
 from omnigent.db.query_context import query_name_scope
 from omnigent.db.utils import (
     SchemaPolicy,
@@ -2312,7 +2313,14 @@ class SqlAlchemyConversationStore(ConversationStore):
             SqlConversation.parent_conversation_id == parent_conversation_id,
         )
         if after is not None:
-            stmt = stmt.where(tuple_(SqlConversation.created_at, SqlConversation.id) < after)
+            stmt = stmt.where(
+                keyset_after(
+                    self._conv_engine.dialect.name,
+                    (SqlConversation.created_at, SqlConversation.id),
+                    after,
+                    descending=True,
+                )
+            )
         with self._conv_session("list_child_conversation_ids_page") as ap_sess:
             return [
                 (child_id, created_at)

@@ -4233,33 +4233,42 @@ def test_project_conversation_id_pages_keep_scope_and_resume_removed_members(
 
 
 def test_child_conversation_page_uses_parent_index_for_first_and_next_page(
-    conversation_store: SqlAlchemyConversationStore,
+    conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    if conversation_store._engine.dialect.name != "sqlite":
-        pytest.skip("SQLite query-plan assertion")
+    dialect = conversation_store._conv_engine.dialect.name
+    if dialect not in ("sqlite", "mysql"):
+        pytest.skip("SQLite and MySQL query-plan assertions")
     parent = conversation_store.create_conversation()
-    children = [
-        conversation_store.create_conversation(kind="sub_agent", parent_conversation_id=parent.id)
-        for _ in range(3)
-    ]
-    queries = []
-
-    def capture(_conn, _cursor, statement, parameters, _context, _executemany):
-        if statement.lstrip().upper().startswith("SELECT"):
-            queries.append((statement, parameters))
-
-    event.listen(conversation_store._engine, "before_cursor_execute", capture)
-    try:
-        first = conversation_store.list_child_conversation_ids_page(parent.id, limit=1)
-        following = conversation_store.list_child_conversation_ids_page(
-            parent.id, after=(first[0][1], first[0][0]), limit=1
+    # The next page finishes a timestamp tie, then crosses into an older group.
+    children: list[tuple[str, int]] = []
+    monkeypatch.setattr(
+        "omnigent.stores.conversation_store.sqlalchemy_store.now_epoch",
+        lambda: 1_000 + len(children) // 4,
+    )
+    for _ in range(32):
+        child = conversation_store.create_conversation(
+            kind="sub_agent", parent_conversation_id=parent.id
         )
-    finally:
-        event.remove(conversation_store._engine, "before_cursor_execute", capture)
-    assert len(first) == len(following) == 1
-    assert {first[0][0], following[0][0]} <= {child.id for child in children}
+        children.append((child.id, child.created_at))
+
+    with _capture_driver_sql(conversation_store) as queries:
+        first = conversation_store.list_child_conversation_ids_page(parent.id, limit=26)
+        following = conversation_store.list_child_conversation_ids_page(
+            parent.id, after=(first[-1][1], first[-1][0]), limit=6
+        )
+    assert len(first) == 26
+    assert first + following == sorted(children, key=lambda row: (row[1], row[0]), reverse=True)
     assert len(queries) == 2
-    with conversation_store._engine.connect() as conn:
+    with conversation_store._conv_engine.connect() as conn:
+        if dialect == "mysql":
+            statement, parameters = queries[1]
+            plan = conn.exec_driver_sql("EXPLAIN ANALYZE " + statement, parameters).scalar_one()
+            assert "idx_conversations_parent" in plan, plan
+            examined = [
+                float(value) for value in re.findall(r"actual time=[^)]*? rows=([\d.]+)", plan)
+            ]
+            assert examined and max(examined) <= len(following) + 1, plan
+            return
         plans = [
             str(conn.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters).all())
             for statement, parameters in queries
