@@ -26,7 +26,15 @@ from omnigent.stores.space_store import (
 )
 from omnigent.stores.space_store.local import LocalSpaceFiles
 from tests._helpers.file_access import posix_path
-from tests.spaces.conftest import DATA_EDIT, EDIT, READ, Fixture, HookedFiles, person
+from tests.spaces.conftest import (
+    DATA_EDIT,
+    EDIT,
+    ON_PRODUCTION_HANDLES,
+    READ,
+    Fixture,
+    HookedFiles,
+    person,
+)
 
 CARDS = {
     "cards": {"type": "object", "required": ["title"], "properties": {"title": {"type": "string"}}}
@@ -1553,6 +1561,7 @@ def test_a_reference_to_a_record_whose_value_is_null_follows_its_delete_rule(
         assert left["value"] == {"n": 1}
 
 
+@ON_PRODUCTION_HANDLES
 def test_a_cascade_whose_deadline_passes_between_its_commits_is_finished_by_its_retry(
     spaces: Fixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
