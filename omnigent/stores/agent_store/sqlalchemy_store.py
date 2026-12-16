@@ -5,7 +5,7 @@ from __future__ import annotations
 import builtins
 from typing import cast
 
-from sqlalchemy import CursorResult, and_, asc, case, desc, select, update
+from sqlalchemy import CursorResult, and_, asc, bindparam, case, desc, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -15,7 +15,7 @@ from omnigent.db.db_models import (
     SqlConversation,
     current_workspace_id,
 )
-from omnigent.db.enum_codecs import encode_agent_kind
+from omnigent.db.enum_codecs import decode_agent_kind, encode_agent_kind
 from omnigent.db.keyset import keyset_after
 from omnigent.db.utils import (
     SchemaPolicy,
@@ -34,6 +34,24 @@ from omnigent.stores.agent_store import _UNSET, AgentStore, is_original_agent
 # copies than this newer than an original sees that original only on a later
 # page; upgrade path is a column marking copies.
 _USER_AGENT_READ_CAP = 50
+
+# Session pages and every watched-session refresh need metadata, not tracked
+# ORM instances. Keep the Factory-only project_id out of ordinary reads.
+_AGENTS = SqlAgent.__table__
+_SELECT_AGENT_ROWS = select(
+    _AGENTS.c.id,
+    _AGENTS.c.created_at,
+    _AGENTS.c.name,
+    _AGENTS.c.bundle_location,
+    _AGENTS.c.version,
+    _AGENTS.c.kind,
+    _AGENTS.c.description,
+    _AGENTS.c.updated_at,
+    _AGENTS.c.created_by,
+).where(
+    _AGENTS.c.workspace_id == bindparam("workspace_id"),
+    _AGENTS.c.id.in_(bindparam("agent_ids", expanding=True)),
+)
 
 
 def _is_original(row: SqlAgent) -> bool:
@@ -311,12 +329,23 @@ class SqlAlchemyAgentStore(AgentStore):
             return {}
         with self._session("load_agents") as session:
             rows = session.execute(
-                select(SqlAgent).where(
-                    SqlAgent.workspace_id == current_workspace_id(),
-                    SqlAgent.id.in_(agent_ids),
+                _SELECT_AGENT_ROWS,
+                {"workspace_id": current_workspace_id(), "agent_ids": agent_ids},
+            ).mappings()
+            return {
+                row["id"]: Agent(
+                    id=row["id"],
+                    created_at=row["created_at"],
+                    name=row["name"],
+                    bundle_location=row["bundle_location"],
+                    version=row["version"],
+                    kind=decode_agent_kind(row["kind"]),
+                    description=row["description"],
+                    updated_at=row["updated_at"],
+                    created_by=row["created_by"],
                 )
-            ).scalars()
-            return {row.id: sql_agent_to_entity(row) for row in rows}
+                for row in rows
+            }
 
     def get_names(self, agent_ids: builtins.list[str]) -> dict[str, str]:
         """

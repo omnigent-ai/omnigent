@@ -13,7 +13,7 @@ import pytest
 import sqlalchemy as sa
 from sqlalchemy.exc import IntegrityError
 
-from omnigent.db.db_models import workspace_scope
+from omnigent.db.db_models import SqlAgent, workspace_scope
 from omnigent.db.utils import get_or_create_engine
 from omnigent.entities import Agent, PagedList
 from omnigent.errors import StaleCursorError
@@ -40,9 +40,21 @@ def test_create_and_get(agent_store: SqlAlchemyAgentStore) -> None:
     assert fetched is not None
     assert fetched.id == agent.id
     assert fetched.name == "gpt-4"
-    assert agent_store.get_many([agent.id, "5ff5b2e31fe10beb80134394037b17b0", agent.id]) == {
-        agent.id: agent
-    }
+    personal = _user_agent(agent_store, "personal")
+    edited = agent_store.update(personal.id, "new/bundle", description="Updated")
+    assert edited is not None
+    loaded: list[str] = []
+
+    def record_load(row: SqlAgent, _context: object) -> None:
+        loaded.append(row.id)
+
+    sa.event.listen(SqlAgent, "load", record_load)
+    try:
+        batch = agent_store.get_many([agent.id, uuid.uuid4().hex, agent.id, edited.id])
+    finally:
+        sa.event.remove(SqlAgent, "load", record_load)
+    assert batch == {agent.id: agent, edited.id: edited}
+    assert loaded == []
     assert agent_store.get_many([]) == {}
     assert AgentStore.get_many(agent_store, [agent.id]) == {agent.id: agent}
     with workspace_scope(42):
