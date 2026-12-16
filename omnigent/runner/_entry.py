@@ -119,11 +119,23 @@ def _apply_host_interactive_shells(spec: AgentSpec) -> None:
     """Replace a native wrapper's portable terminals with its host inventory."""
     from omnigent.native.native_coding_agents import (
         native_coding_agent_for_agent_name,
+        native_coding_agent_for_harness,
         native_shell_terminal_specs,
     )
 
     shells = _host_interactive_shells_from_env()
-    if shells is None or native_coding_agent_for_agent_name(getattr(spec, "name", None)) is None:
+    if shells is None:
+        return
+    # Resolve by agent name first, then by harness. A user-installed native
+    # agent (e.g. ``my-omp`` on the ``omp-native`` harness) is not named
+    # after the built-in ``*-native-ui`` row, so the name lookup misses; the
+    # harness lookup still identifies it as a native wrapper and grants it the
+    # host's shell inventory.
+    is_native = (
+        native_coding_agent_for_agent_name(getattr(spec, "name", None)) is not None
+        or native_coding_agent_for_harness(getattr(spec, "harness", None)) is not None
+    )
+    if not is_native:
         return
     spec.terminals = native_shell_terminal_specs(shells)
 

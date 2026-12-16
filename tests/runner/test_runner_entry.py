@@ -145,6 +145,23 @@ def test_apply_host_interactive_shells_only_replaces_native_wrappers(
     assert custom.terminals == {"project": custom_terminal}
 
 
+def test_apply_host_interactive_shells_resolves_user_native_agent_by_harness(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A user-installed native agent (my-omp) gets shells via its harness, not its name."""
+    from types import SimpleNamespace
+
+    monkeypatch.setenv(RUNNER_INTERACTIVE_SHELLS_ENV_VAR, '["zsh", "bash"]')
+    # my-omp is not the built-in omp-native-ui row, so the name lookup misses;
+    # the omp-native harness must still identify it as a native wrapper.
+    my_omp = SimpleNamespace(name="my-omp", harness="omp-native", terminals={})
+
+    _apply_host_interactive_shells(my_omp)
+
+    assert list(my_omp.terminals) == ["zsh", "bash"]
+    assert my_omp.terminals["zsh"].command.endswith("zsh")
+
+
 def test_apply_host_sandbox_grants_extends_every_declared_sandbox(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

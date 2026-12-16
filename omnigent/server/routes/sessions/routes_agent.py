@@ -35,7 +35,10 @@ from omnigent.mcp_selection import (
     selected_mcp_spec,
 )
 from omnigent.memory_availability import MEMORY_HEADER, MEMORY_SEARCH_HEADER
-from omnigent.native.native_coding_agents import native_coding_agent_for_agent_name
+from omnigent.native.native_coding_agents import (
+    native_coding_agent_for_agent_name,
+    native_coding_agent_for_harness,
+)
 from omnigent.policies.registry import LOCAL_SINGLE_USER_HEADER, POLICY_MODULES_HEADER
 from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.runner.routing import RunnerRouter
@@ -96,6 +99,7 @@ from omnigent.server.routes._sessions.helpers import (
     _handle_mcp_tools_list,
     _mcp_error_response,
     _mcp_ok_response,
+    _resolve_harness,
 )
 from omnigent.server.routes._sessions.orchestration import (
     _handle_mcp_tools_call,
@@ -196,10 +200,22 @@ def register_agent_routes(
             conversation=conv,
         )
         terminals_override = None
+        # Resolve the session's canonical harness (spec executor.config.harness,
+        # else the per-session override) so a user-installed native agent (e.g.
+        # ``my-omp`` on the ``omp-native`` harness) is recognized even though
+        # its name is not the built-in ``*-native-ui`` row. The name lookup alone
+        # misses it; the harness lookup still identifies it and lets the host's
+        # shell inventory drive the session's terminals.
+        session_harness = await asyncio.to_thread(
+            _resolve_harness, conv, agent_store=agent_store, agent_cache=agent_cache, agent=agent
+        )
         if (
             conv.host_id is not None
             and host_registry is not None
-            and native_coding_agent_for_agent_name(agent.name) is not None
+            and (
+                native_coding_agent_for_agent_name(agent.name) is not None
+                or native_coding_agent_for_harness(session_harness) is not None
+            )
         ):
             # A host on another replica is detected from the host store, a DB read.
             normalized = await asyncio.to_thread(
