@@ -63,6 +63,8 @@ export function useMcpRegistrySelection(draft: string[] | undefined, enabled: bo
       return updated;
     });
   };
+  // A project default replaces the selection; only a person's own toggle is remembered.
+  const seed = useCallback((ids: readonly string[]) => setSelected([...ids]), []);
   const selectionError =
     enabled && selected.length > 0
       ? catalog.loading
@@ -74,6 +76,7 @@ export function useMcpRegistrySelection(draft: string[] | undefined, enabled: bo
   return {
     selected,
     toggle,
+    seed,
     catalog,
     selectionError,
     servicesForLaunch: enabled
