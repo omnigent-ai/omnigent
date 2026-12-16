@@ -1423,7 +1423,14 @@ async def test_a_label_only_clear_of_an_ask_wakes_the_asker_and_other_edits_dige
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "scenario",
-    ["closed", "replaced_open", "role_not_live", "role_deleted", "role_not_live_asker_latest"],
+    [
+        "closed",
+        "replaced_open",
+        "role_not_live",
+        "role_deleted",
+        "role_retired",
+        "role_not_live_asker_latest",
+    ],
 )
 async def test_an_answer_to_a_closed_or_replaced_asker_reaches_its_roles_live_session(
     board: _Board, scenario: str
@@ -1451,6 +1458,13 @@ async def test_an_answer_to_a_closed_or_replaced_asker_reaches_its_roles_live_se
         board.conversations.set_labels(live, closed)
     elif scenario == "role_deleted":
         board.factory.identities.delete_identity(project.id, role.id, actor_user_id=OWNER)
+    elif scenario == "role_retired":
+        board.factory.settings.set_retired(
+            project.id,
+            role.id,
+            actor_user_id=OWNER,
+            retirement={"retired_at": 1, "reason": "Done"},
+        )
     if scenario == "role_not_live_asker_latest":
         board.comment(project, ticket, "Checking the regions.", by=asker)
     board.comment(project, ticket, "Europe.")

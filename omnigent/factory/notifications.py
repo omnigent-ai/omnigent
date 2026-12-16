@@ -1539,7 +1539,7 @@ class FactoryNotifications:
         reviewer_id = reviewer.id if reviewer is not None else None
         router_id = router.id if router is not None else None
         asker_id = self._asker(project, ticket, event)
-        asker = self._asker_session(project, asker_id, roles)
+        asker = self._asker_session(project, asker_id, roles, retired_identities(settings))
         # Outside review, the Reviewer's approval is rarely what a person answers.
         skipped = {asker_id, None if in_review else reviewer_id}
         order = responder_order(
@@ -1575,11 +1575,15 @@ class FactoryNotifications:
         return asks[0].actor.session_id if asks else None
 
     def _asker_session(
-        self, project: Project, asker_id: str | None, roles: dict[str, ProjectIdentity]
+        self,
+        project: Project,
+        asker_id: str | None,
+        roles: dict[str, ProjectIdentity],
+        retired: Mapping[str, Any],
     ) -> Conversation | None:
         """The asker's identity's live session, or None when it has none, since the asker
-        session may be closed, replaced or its role deleted. Only an asker with no identity
-        is answered while it's open."""
+        session may be closed, replaced, retired or its role deleted. Only an asker with no
+        identity is answered while it's open."""
         store = self._runtime.conversation_store
         if asker_id is None or store is None:
             return None
@@ -1589,6 +1593,8 @@ class FactoryNotifications:
         identity_id = (asked.labels or {}).get(PROJECT_IDENTITY_LABEL_KEY)
         if not identity_id:
             return self._runtime.deliverable_session(project, asked)
+        if identity_id in retired:
+            return None
         identity = roles.get(identity_id) or self._runtime.identities.get_identity(
             project.id, identity_id
         )
