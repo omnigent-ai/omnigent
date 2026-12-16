@@ -9677,7 +9677,8 @@ async def _dispatch_skill_slash_command_to_runner(
         ),
         created_by=created_by,
     )
-    persisted_items = await asyncio.to_thread(
+    # Joined: a cancelled send must not release its dispatch turn mid-write.
+    persisted_items = await to_thread_joined(
         conversation_store.append,
         session_id,
         [visible_item, meta_item],

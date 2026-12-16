@@ -85,3 +85,51 @@ async def test_a_cancelled_send_finishes_its_actor_write_before_releasing_its_tu
     with pytest.raises(asyncio.CancelledError):
         await task
     assert len(written) == 1
+
+
+async def test_a_cancelled_skill_command_finishes_its_append_before_releasing_its_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Same contract as the actor write, for the skill slash command's append.
+    import threading
+    from types import SimpleNamespace
+
+    from omnigent.server.routes._sessions import helpers
+
+    async def _resolve(*_args: object, **_kwargs: object) -> str:
+        return "<skill>meta</skill>"
+
+    monkeypatch.setattr(helpers, "_resolve_skill_meta_text_via_runner", _resolve)
+    monkeypatch.setattr(helpers, "_parse_skill_slash_command", lambda _body: ("review", ""))
+
+    started, release = threading.Event(), threading.Event()
+    appended: list[int] = []
+
+    class _Store:
+        def append(self, session_id: str, items: list[object]) -> list[object]:
+            started.set()
+            release.wait(5)
+            appended.append(len(items))
+            return []
+
+    task = asyncio.create_task(
+        helpers._dispatch_skill_slash_command_to_runner(
+            "conv_a",
+            SimpleNamespace(),  # type: ignore[arg-type]
+            SimpleNamespace(),  # type: ignore[arg-type]
+            _Store(),  # type: ignore[arg-type]
+            SimpleNamespace(),  # type: ignore[arg-type]
+            agent=SimpleNamespace(name="agent"),  # type: ignore[arg-type]
+            has_mcp_servers=False,
+            created_by="user_a",
+        )
+    )
+    await asyncio.to_thread(started.wait, 5)
+    task.cancel()
+    await asyncio.sleep(0.05)
+    assert not task.done()
+
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert appended == [2]
