@@ -58,10 +58,19 @@ from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN
+from tests._helpers.compat import (
+    COMPAT_SERVER_VERSION_ENV,
+    compat_server_python,
+    meets_min_server_version,
+)
 from tests._helpers.server_runner import server_runner
 from tests._helpers.session import bind_session_runner, bundle_files, post_session_bundle
 
+# The reset and the backlog bound ship in 0.27.0; older pinned servers can't pass these.
+_MIN_SERVER_VERSION = "0.27.0"
+
 pytestmark = [
+    pytest.mark.min_server_version(_MIN_SERVER_VERSION),
     pytest.mark.skipif(shutil.which("tmux") is None, reason="terminal resources need tmux"),
     pytest.mark.skipif(
         not sys.platform.startswith("linux"), reason="reads /proc for server memory"
@@ -339,6 +348,12 @@ async def _measure(base_url: str, session_id: str, terminal_id: str, server_pid:
 
 @pytest.fixture(scope="module")
 def measured(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Measured]:
+    # The module fixture is set up before the marker's autouse skip runs.
+    compat_version = os.environ.get(COMPAT_SERVER_VERSION_ENV) or "0"
+    if compat_server_python() is not None and not meets_min_server_version(
+        compat_version, _MIN_SERVER_VERSION
+    ):
+        pytest.skip(f"pinned server {compat_version} predates the terminal viewer backlog bound")
     root = tmp_path_factory.mktemp("terminal-frozen")
     # tmux and clipboard sockets live under the runner's TMPDIR; keep it short for AF_UNIX.
     runner_tmp = tempfile.mkdtemp(prefix="tfrz-")
