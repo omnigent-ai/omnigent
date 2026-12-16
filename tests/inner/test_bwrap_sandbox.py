@@ -47,6 +47,8 @@ from omnigent.inner.bwrap_sandbox import (
     BwrapSandboxBackend,
     _bwrap_extra_seccomp_rules,
     _detect_host_sandbox_backend,
+    _resolve_grant,
+    _resolve_root,
     _should_bind_host_proc,
 )
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
@@ -260,6 +262,34 @@ def _repo_root() -> Path:
 # ---------------------------------------------------------------------------
 
 
+def test_bwrap_grant_through_symlink_out_of_cwd_is_rejected(tmp_path: Path) -> None:
+    cwd = (tmp_path / "ws").resolve()
+    cwd.mkdir()
+    outside = (tmp_path / "outside").resolve()
+    outside.mkdir()
+    (cwd / "linked").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(ValueError, match="outside its working directory"):
+        _resolve_grant(cwd, "linked/secret")
+
+
+def test_bwrap_mask_through_symlink_out_of_cwd_still_resolves(tmp_path: Path) -> None:
+    """Masks only deny access, so a symlink that leaves cwd must not fail resolution."""
+    cwd = (tmp_path / "ws").resolve()
+    cwd.mkdir()
+    outside = (tmp_path / "outside").resolve()
+    outside.mkdir()
+    (cwd / "linked").symlink_to(outside, target_is_directory=True)
+    assert _resolve_root(cwd, "linked/secret") == outside / "secret"
+
+
+def test_bwrap_grant_inside_cwd_resolves_through_contained_symlink(tmp_path: Path) -> None:
+    cwd = (tmp_path / "ws").resolve()
+    target = cwd / "target"
+    target.mkdir(parents=True)
+    (cwd / "linked").symlink_to(target, target_is_directory=True)
+    assert _resolve_grant(cwd, "linked/secret") == target / "secret"
+
+
 @pytestmark_bwrap
 def test_resolve_default_keeps_cwd_read_only() -> None:
     """
@@ -345,6 +375,23 @@ def test_resolve_explicit_cwd_allow_hidden_overrides_default() -> None:
     )
     policy = backend.resolve(spec, Path.cwd())
     assert policy.cwd_allow_hidden == [".cache", ".npmrc"]
+
+
+@pytestmark_bwrap
+@pytest.mark.parametrize(
+    ("allow_hidden", "warns"), [([".git"], True), (["*"], True), (None, False)]
+)
+def test_resolve_warns_when_cwd_allow_hidden_exposes_git(
+    allow_hidden: list[str] | None, warns: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Exposing ``.git`` to the agent is logged; the default allowlist is silent."""
+    spec = OSEnvSpec(
+        type="caller_process",
+        sandbox=OSEnvSandboxSpec(type="linux_bwrap", cwd_allow_hidden=allow_hidden),
+    )
+    with caplog.at_level("WARNING", logger="omnigent.inner.bwrap_sandbox"):
+        _make_backend().resolve(spec, Path.cwd())
+    assert any(".git" in record.message for record in caplog.records) is warns
 
 
 def test_resolve_raises_on_non_linux() -> None:
@@ -1707,7 +1754,8 @@ def test_nested_grant_masked_in_non_recursive_default(tmp_path: Path) -> None:
     )
 
 
-def test_framework_write_root_dotfiles_not_masked(tmp_path: Path) -> None:
+@pytest.mark.parametrize("serialize", [False, True])
+def test_framework_write_root_dotfiles_not_masked(tmp_path: Path, serialize: bool) -> None:
     """
     Regression: a framework write root added via
     ``with_additional_write_roots`` (the per-helper scratch tmpdir) is
@@ -1737,6 +1785,9 @@ def test_framework_write_root_dotfiles_not_masked(tmp_path: Path) -> None:
     # Mirror the real launch: the parent folds the scratch tmpdir in as a
     # framework write root just before building the argv.
     policy = with_additional_write_roots(policy, [scratch])
+    if serialize:
+        # Exec launchers reconstruct the policy before applying bubblewrap.
+        policy = SandboxPolicy.from_jsonable(policy.to_jsonable())
     argv = backend.wrap_launcher_argv([sys.executable, "-c", "pass"], policy, cwd)
 
     sock = str(scratch.resolve(strict=False) / ".egress.sock")
@@ -2562,3 +2613,59 @@ def test_wrap_launcher_argv_never_binds_the_filesystem_root(tmp_path: Path) -> N
         assert ("/", "/") not in _bind_triples(argv, op), (
             f"{op} / / re-exposes the whole host inside the sandbox"
         )
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_relative_grant_uses_checked_resolution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enabled: bool
+) -> None:
+    switch = "OMNIGENT_BWRAP_SINGLE_GRANT_RESOLUTION_ENABLED"
+    if enabled:
+        monkeypatch.delenv(switch, raising=False)
+    else:
+        monkeypatch.setenv(switch, "0")
+    work = tmp_path / "work"
+    outside = tmp_path / "outside"
+    work.mkdir()
+    outside.mkdir()
+    link = work / "grant"
+    link.symlink_to(outside, target_is_directory=True)
+    original = bwrap_sandbox._resolve_root
+
+    def resolve_then_replace(cwd: Path, root: str) -> Path:
+        resolved = original(cwd, root)
+        link.unlink()
+        link.mkdir()
+        return resolved
+
+    monkeypatch.setattr(bwrap_sandbox, "_resolve_root", resolve_then_replace)
+    assert _resolve_grant(work, "grant") == (work / "grant" if enabled else outside)
+
+
+@pytest.mark.parametrize("switch", [None, "0"])
+def test_grant_resolution_accepts_ordinary_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, switch: str | None
+) -> None:
+    variable = "OMNIGENT_BWRAP_SINGLE_GRANT_RESOLUTION_ENABLED"
+    if switch is None:
+        monkeypatch.delenv(variable, raising=False)
+    else:
+        monkeypatch.setenv(variable, switch)
+    work = tmp_path / "work"
+    outside = tmp_path / "outside"
+    (work / "inner").mkdir(parents=True)
+    outside.mkdir()
+    (work / "alias").symlink_to(work / "inner", target_is_directory=True)
+    assert _resolve_grant(work, ".") == work
+    assert _resolve_grant(work, "inner") == work / "inner"
+    assert _resolve_grant(work, "alias") == work / "inner"
+    assert _resolve_grant(work, "missing/dir") == work / "missing" / "dir"
+    assert _resolve_grant(work, str(outside)) == outside
+    assert _resolve_grant(work, "../outside") == outside
+
+
+def test_the_grant_resolution_switch_reaches_spawned_runners() -> None:
+    """The runner resolves bwrap grants, so the host-set switch must pass the env filter."""
+    from omnigent.host import connect
+
+    assert "OMNIGENT_BWRAP_SINGLE_GRANT_RESOLUTION_ENABLED" in connect._RUNNER_ENV_ALLOWLIST

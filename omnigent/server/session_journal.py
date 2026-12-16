@@ -26,12 +26,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Request
 
+from omnigent.db.utils import shared_read_scope
 from omnigent.entities import Conversation
 from omnigent.entities.session_journal import (
     JOURNAL_PAGE_MAX,
@@ -40,11 +41,13 @@ from omnigent.entities.session_journal import (
     JournalEntry,
     JournalEntryTooLargeError,
     JournalFullError,
+    JournalPage,
     StepNotReadyError,
+    normalize_description,
     normalize_status,
     normalize_step_id,
 )
-from omnigent.entities.workflow import Workflow
+from omnigent.entities.workflow import InvalidWorkflowError, Workflow
 from omnigent.entities.workflow_questions import (
     normalize_questions,
     question_form,
@@ -64,8 +67,9 @@ from omnigent.server.journal_markers import (
     record_plan_marker,
     record_status_marker,
 )
-from omnigent.server.routes._auth_helpers import get_user_id, require_access_and_level
+from omnigent.server.routes._auth_helpers import get_user_id, require_access_and_level_sync
 from omnigent.server.routes._errors import session_not_found
+from omnigent.server.routes.workflow_permissions import readable_workflow
 from omnigent.server.schemas import (
     ElicitationRequestEvent,
     ElicitationRequestParams,
@@ -97,6 +101,36 @@ _stores: dict[str, SessionJournalStore] = {}
 _stores_lock = threading.Lock()
 
 
+def cached_database_urls() -> set[str]:
+    """Return a snapshot of cached database URLs for test cleanup."""
+    with _stores_lock:
+        return set(_stores)
+
+
+def clear_store_cache(
+    database_uri: str, *, predicate: Callable[[object], bool] | None = None
+) -> None:
+    """Forget the matching store, optionally checking it before removing it."""
+    with _stores_lock:
+        store = _stores.get(database_uri)
+        if predicate is None or (store is not None and predicate(store)):
+            _stores.pop(database_uri, None)
+
+
+class WorkflowNotFoundError(OmnigentError):
+    """No saved workflow with this ID that the caller owns or that is shared with them.
+
+    :param workflow_id: The ID asked for, e.g. ``"0123456789abcdef0123456789abcdef"``.
+    """
+
+    def __init__(self, workflow_id: str) -> None:
+        super().__init__(
+            f"workflow_not_found: no saved workflow {workflow_id!r}",
+            code=ErrorCode.INVALID_INPUT,
+        )
+        self.workflow_id = workflow_id
+
+
 def open_store(conversation_store: object) -> SessionJournalStore | None:
     """Return the journal store beside the session metadata, or ``None`` without SQL.
 
@@ -116,6 +150,20 @@ def open_store(conversation_store: object) -> SessionJournalStore | None:
                 return None
             _stores[location] = store
         return store
+
+
+def titled_for_workflow_run(
+    conversation_store: ConversationStore, conversation_id: str, title: str | None
+) -> bool:
+    """Whether *title* is the name of the saved workflow the session's first run follows.
+
+    :param title: The session's title, e.g. ``"Release"``.
+    """
+    store = open_store(conversation_store)
+    if store is None or title is None:
+        return False
+    run = store.first_workflow_runs([conversation_id]).get(conversation_id)
+    return run is not None and run.content.get("name") == title
 
 
 def _require_store(conversation_store: ConversationStore) -> SessionJournalStore:
@@ -216,10 +264,22 @@ def entry_to_response(entry: JournalEntry) -> SessionJournalEntry:
 
 
 async def load_workflow_for_run(
-    conversation_store: ConversationStore, workflow_id: str, *, user_id: str | None
+    conversation_store: ConversationStore,
+    workflow_id: str,
+    *,
+    user_id: str | None,
+    permission_store: PermissionStore | None,
 ) -> Workflow:
-    """Load and validate the caller's saved plan before creating its session."""
-    workflow = await _load_workflow(conversation_store, workflow_id, user_id=user_id)
+    """Load and validate a saved plan the caller can run before creating its session.
+
+    :param permission_store: Lets someone a workflow is shared with run it; ``None``
+        allows only the owner's.
+    :raises WorkflowNotFoundError: If the caller can't read such a workflow.
+    :raises OmnigentError: If it is a draft or its steps can't start a plan.
+    """
+    workflow = await _load_workflow(
+        conversation_store, workflow_id, user_id=user_id, permission_store=permission_store
+    )
     store = _require_store(conversation_store)
     with _journal_errors():
         await asyncio.to_thread(
@@ -229,26 +289,50 @@ async def load_workflow_for_run(
     return workflow
 
 
-async def _load_workflow(
-    conversation_store: ConversationStore, workflow_id: str, *, user_id: str | None
-) -> Workflow:
-    """Look up the caller's owned workflow with saved steps."""
+def _check_proposed_description(conversation_store: ConversationStore, description: str) -> None:
+    """Refuse a proposed description its workflow couldn't store, so Save plan can save it.
+
+    Text the journal itself refuses, such as a lone surrogate, is left for it to report.
+    """
+    try:
+        text = normalize_description(description)
+    except InvalidJournalEntryError:
+        return
     workflows = open_workflow_store(conversation_store)
+    if workflows is None:
+        return
+    try:
+        workflows.check_description(text)
+    except InvalidWorkflowError as exc:
+        raise OmnigentError(f"invalid_entry: {exc}", code=ErrorCode.INVALID_INPUT) from exc
+
+
+async def _load_workflow(
+    conversation_store: ConversationStore,
+    workflow_id: str,
+    *,
+    user_id: str | None,
+    permission_store: PermissionStore | None,
+) -> Workflow:
+    """Look up a workflow with saved steps that the caller owns or that is shared with them."""
+    workflows = open_workflow_store(conversation_store)
+    workflow = None
     try:
         uuid_to_bytes(workflow_id)
     except InvalidUuidError:
-        workflow = None
+        pass
     else:
-        workflow = (
-            await asyncio.to_thread(workflows.get, workflow_id, user_id=user_id)
-            if workflows is not None
-            else None
-        )
+        if workflows is not None:
+            found = await asyncio.to_thread(
+                readable_workflow,
+                workflows,
+                workflow_id,
+                user_id,
+                permission_store=permission_store,
+            )
+            workflow = found[0] if found is not None else None
     if workflow is None:
-        raise OmnigentError(
-            f"workflow_not_found: no saved workflow {workflow_id!r}",
-            code=ErrorCode.INVALID_INPUT,
-        )
+        raise WorkflowNotFoundError(workflow_id)
     if not workflow.steps:
         raise OmnigentError(
             "workflow_is_draft: save a plan before running this workflow",
@@ -363,17 +447,21 @@ def create_session_journal_router(
     def _store() -> SessionJournalStore:
         return _require_store(conversation_store)
 
-    async def _session(request: Request, session_id: str, level: int) -> Conversation:
-        user_id = get_user_id(request, auth_provider)
-        access = await require_access_and_level(
-            user_id, session_id, level, permission_store, conversation_store
-        )
-        conversation = access.conversation or await asyncio.to_thread(
-            conversation_store.get_conversation, session_id
-        )
+    def _read_session(user_id: str | None, session_id: str, level: int) -> Conversation:
+        """Authorize the caller and read the session over one pool checkout."""
+        with shared_read_scope():
+            access = require_access_and_level_sync(
+                user_id, session_id, level, permission_store, conversation_store
+            )
+            conversation = access.conversation or conversation_store.get_conversation(session_id)
         if conversation is None:
             raise session_not_found()
         return conversation
+
+    async def _session(request: Request, session_id: str, level: int) -> Conversation:
+        return await asyncio.to_thread(
+            _read_session, get_user_id(request, auth_provider), session_id, level
+        )
 
     @router.get("/sessions/{session_id}/journal", response_model=SessionJournalPage)
     async def list_session_journal(
@@ -391,22 +479,29 @@ def create_session_journal_router(
         ``after`` continues in the sort order and ``before`` goes against it,
         both taking entry IDs, as for conversation items.
         """
-        session = await _session(request, session_id, LEVEL_READ)
-        store = _store()
-        try:
-            page = await asyncio.to_thread(
-                store.list_entries,
-                session.id,
-                limit=limit,
-                order=order,
-                after=after,
-                before=before,
-                kind=kind,
-                step=step,
-            )
-        except ValueError as exc:
-            raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
-        data = await asyncio.to_thread(_entries_to_responses, store, page.entries)
+        user_id = get_user_id(request, auth_provider)
+
+        def _read_page() -> tuple[JournalPage, list[SessionJournalEntry]]:
+            # One worker hop: the access check, the session row and the page share
+            # a pool checkout. A plan's revision is read after that closes.
+            with shared_read_scope():
+                session = _read_session(user_id, session_id, LEVEL_READ)
+                store = _store()
+                try:
+                    page = store.list_entries(
+                        session.id,
+                        limit=limit,
+                        order=order,
+                        after=after,
+                        before=before,
+                        kind=kind,
+                        step=step,
+                    )
+                except ValueError as exc:
+                    raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
+            return page, _entries_to_responses(store, page.entries)
+
+        page, data = await asyncio.to_thread(_read_page)
         return SessionJournalPage(
             data=data,
             first_id=data[0].id if data else None,
@@ -472,12 +567,15 @@ def create_session_journal_router(
     ) -> SessionJournalEntry:
         """Append an entry written by the session's agent; only its runner calls this."""
         session = await _agent_session(request, session_id)
-        if body.kind == "plan" and set(body.content) != {"name", "steps"}:
+        if body.kind == "plan" and set(body.content) - {"description"} != {"name", "steps"}:
             # Only the server can attribute a plan to a saved workflow snapshot.
             raise OmnigentError(
-                "invalid_entry: a plan's content has exactly two fields, name and steps",
+                "invalid_entry: a plan's content has name and steps, and optionally description",
                 code=ErrorCode.INVALID_INPUT,
             )
+        description = body.content.get("description") if body.kind == "plan" else None
+        if isinstance(description, str) and description.strip():
+            await asyncio.to_thread(_check_proposed_description, conversation_store, description)
         if body.workflow_id is not None:
             await _require_workflow(request, body.kind, body.workflow_id)
         entry = await _append(
@@ -493,13 +591,16 @@ def create_session_journal_router(
         return (await asyncio.to_thread(_entries_to_responses, _store(), [entry]))[0]
 
     async def _require_workflow(request: Request, kind: str, workflow_id: str) -> None:
-        """Refuse a workflow on anything but a plan, or one that isn't the caller's."""
+        """Refuse a workflow on anything but a plan, or one the caller can't run."""
         if kind != "plan":
             raise OmnigentError(
                 "invalid_entry: only a plan names a workflow", code=ErrorCode.INVALID_INPUT
             )
         await _load_workflow(
-            conversation_store, workflow_id, user_id=get_user_id(request, auth_provider)
+            conversation_store,
+            workflow_id,
+            user_id=get_user_id(request, auth_provider),
+            permission_store=permission_store,
         )
 
     @router.post(

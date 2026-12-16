@@ -12,19 +12,20 @@ import sys
 import threading
 import time
 import traceback
+from collections.abc import Callable
 from pathlib import Path as _Path
 
 from web_ui_archive import extract_web_ui_archive as _extract_web_ui_archive
+from web_ui_archive import find_web_ui_archive_parts as _find_web_ui_archive_parts
 
 logging.basicConfig(level=logging.INFO, stream=sys.stderr, force=True)
 logger = logging.getLogger("omnigent-app")
 
 # ── Web UI location ────────────────────────────────────────
 #
-# The deploy ships the SPA outside the wheel as one archive beside this entry
-# point. Extract it before importing omnigent.server.app, which binds the
-# static-file directory at module import time. A loose directory is supported
-# for compatibility with deployments made by the earlier packaging scheme.
+# The deploy ships the SPA as numbered archive parts beside this entry point.
+# Extract them before importing omnigent.server.app, which binds the static-file
+# directory at import time. A legacy loose web-ui/ directory is still served.
 
 
 def _prepare_web_ui() -> None:
@@ -33,22 +34,26 @@ def _prepare_web_ui() -> None:
     import tempfile as _tempfile
 
     here = _Path(__file__).resolve().parent
-    archive = here / "web-ui.tar.gz"
+    archive_parts = _find_web_ui_archive_parts(here)
     loose = here / "web-ui"
-    if loose.is_dir() and not archive.is_file():
+    if loose.is_dir() and not archive_parts:
         os.environ.setdefault("OMNIGENT_WEB_UI_DIST", str(loose))
         logger.info("Web UI: serving legacy loose assets from %s", loose)
         return
-    if not archive.is_file():
-        logger.info("Web UI: no archive at %s; using packaged assets", archive)
+    if not archive_parts:
+        logger.info("Web UI: no archive in %s; using packaged assets", here)
         return
 
     extracted = _Path(_tempfile.mkdtemp(prefix="omnigent-web-ui-"))
     try:
-        _extract_web_ui_archive(archive, extracted)
+        _extract_web_ui_archive(archive_parts, extracted)
     except (OSError, ValueError, _tarfile.TarError) as exc:
         _shutil.rmtree(extracted, ignore_errors=True)
-        logger.warning("Web UI: failed to extract %s: %s; using packaged assets", archive, exc)
+        logger.warning(
+            "Web UI: failed to extract %s: %s; using packaged assets",
+            [part.name for part in archive_parts],
+            exc,
+        )
         return
 
     os.environ.setdefault("OMNIGENT_WEB_UI_DIST", str(extracted))
@@ -193,6 +198,7 @@ try:
     )
     from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
     from omnigent.stores.host_store import HostStore
+    from omnigent.stores.memory_store import create_memory_store
     from omnigent.stores.permission_store.sqlalchemy_store import (
         SqlAlchemyPermissionStore,
     )
@@ -203,9 +209,11 @@ try:
     from omnigent.stores.scheduled_task_store.sqlalchemy_store import (
         SqlAlchemyScheduledTaskStore,
     )
+    from omnigent.stores.space_store.databricks_volume import DatabricksVolumeSpaceStore
 
     DB_URI = f"postgresql+psycopg://{PGUSER}@{PGHOST}:{PGPORT}/{PGDATABASE}"
     ARTIFACT_URI = f"dbfs:{VOLUME_PATH}"
+    SPACES_URI = f"dbfs:{VOLUME_PATH}/spaces"
     CACHE_DIR = _Path(tempfile.mkdtemp(prefix="ap_cache_"))
 
     logger.info("DB_URI: %s", DB_URI[:80])
@@ -243,6 +251,15 @@ try:
     host_store = HostStore(DB_URI)
     scheduled_task_store = SqlAlchemyScheduledTaskStore(DB_URI)
 
+    # Keep Spaces in the artifact volume; defer cleanup through the app's live gate.
+    spaces_serving: list[Callable[[], bool]] = []
+    space_store = DatabricksVolumeSpaceStore(
+        SPACES_URI,
+        DB_URI,
+        workspace_client=_workspace_client,
+        maintain=lambda: bool(spaces_serving) and spaces_serving[0](),
+    )
+
     agent_cache = AgentCache(artifact_store=artifact_store, cache_dir=CACHE_DIR)
 
     from omnigent.cli import (
@@ -253,6 +270,7 @@ try:
     from omnigent.spec import parse_default_policies, parse_server_llm
 
     cfg = load_server_config()
+    memory_store = create_memory_store(None, DB_URI, cfg.get("memory"))
     server_llm = parse_server_llm(cfg.get("llm"))
     routing_settings = parse_routing_settings(cfg.get("routing"))
     routing_backends = _build_routing_backends(cfg, server_llm, routing_settings)
@@ -327,6 +345,7 @@ try:
             databricks_store = DatabricksConnectionStore(DB_URI, dbx_cipher)
 
     app = create_app(
+        host_session_recovery=True,
         agent_store=agent_store,
         file_store=file_store,
         conversation_store=conversation_store,
@@ -336,6 +355,7 @@ try:
         permission_store=permission_store,
         policy_store=policy_store,
         project_store=project_store,
+        memory_store=memory_store,
         host_store=host_store,
         scheduled_task_store=scheduled_task_store,
         auth_provider=auth_provider,
@@ -346,7 +366,9 @@ try:
         databricks_config=databricks_config,
         databricks_store=databricks_store,
         mcp_registry=build_mcp_registry_from_env(DB_URI),
+        space_store=space_store,
     )
+    spaces_serving.append(app.state.spaces_available)
 
     if __name__ == "__main__":
         from omnigent.server.graceful_shutdown import SERVER_GRACEFUL_SHUTDOWN_TIMEOUT_S, serve

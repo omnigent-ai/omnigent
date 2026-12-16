@@ -203,10 +203,130 @@ def test_configuration_changes_keep_full_coverage(scope_module, path, before, af
     )
     assert selection["dependency"] == "false"
     assert selection["ui"] == "full"
-    assert selection["database"] == "true"
+    assert (
+        selection["database"]
+        == str(path in {"pyproject.toml", ".github/workflows/ci.yml"}).lower()
+    )
     assert json.loads(selection["python_matrix"])["include"] == json.loads(
         (CI / "python-matrix.json").read_text()
     )
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "omnigent/stores/host_store.py",
+        "omnigent/connections/github/__init__.py",
+        "omnigent/server/accounts_store.py",
+        "omnigent/server/device_grant_store.py",
+        "omnigent/factory/file_folders.py",
+        "omnigent/factory/file_lifecycle.py",
+        "tests/_helpers/factory_files.py",
+        "omnigent/server/host_session_recovery.py",
+        "omnigent/server/journal_markers.py",
+        "omnigent/server/routes/_sessions/helpers.py",
+        "omnigent/server/session_families.py",
+        "omnigent/server/session_live_state.py",
+        "omnigent/util/uuid.py",
+        "omnigent/entities/comment.py",
+        "omnigent/db/db_models.py",
+        "omnigent/db/migrations/versions/new_migration.py",
+        "omnigent/db/alembic.ini",
+        "omnigent/db/utils.py",
+        "tests/stores/test_host_store.py",
+        "tests/db/test_utils.py",
+        "tests/factory/test_ticket_journeys.py",
+        "tests/conftest.py",
+        "deploy/cockroachdb/docker-compose.yml",
+        ".github/workflows/ci.yml",
+        ".github/scripts/ci/dependency_scope.py",
+        ".github/scripts/ci/require_results.py",
+        ".github/actions/dependency-ci-scope/action.yml",
+        ".github/actions/setup-uv/action.yml",
+        ".python-version",
+        "uv.lock",
+        "pyproject.toml",
+    ],
+)
+def test_database_paths_run_dialect_lanes(scope_module, path):
+    selection = scope_module.select_scope([{"filename": path, "status": "modified"}])
+    assert selection["database"] == "true"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "omnigent/factory/beta/store.py",
+        "tests/factory/test_beta_store.py",
+        "tests/factory/test_beta_kpis.py",
+        "tests/factory/conftest.py",
+        "tests/factory/_beta_helpers.py",
+        "tests/factory/test_mysql_index_hints.py",
+    ],
+)
+def test_beta_paths_run_only_postgres_and_mysql(scope_module, path):
+    selection = scope_module.select_scope([{"filename": path, "status": "modified"}])
+    assert selection["database"] == "false"
+    assert selection["beta_database"] == "true"
+
+
+@pytest.mark.parametrize(
+    "files,reason",
+    [
+        ([], ""),
+        ([], "Full run"),
+        ([{"filename": "README.md", "status": "modified"}], "Unknown checkout"),
+    ],
+)
+def test_full_runs_include_beta_database(scope_module, files, reason):
+    selection = scope_module.select_scope(files, reason=reason)
+    assert selection["database"] == selection["beta_database"] == "true"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "omnigent/server/app.py",
+        "tests/factory/test_ticket_store.py",
+        "omnigent/server/auth.py",
+        "omnigent/server/scheduled/schedule.py",
+        "omnigent/entities/agent.py",
+        "omnigent/runtime/policies/engine.py",
+        "omnigent/repl/app.py",
+        "web/src/App.tsx",
+        "README.md",
+        "deploy/docker/Dockerfile",
+    ],
+)
+def test_unrelated_changes_skip_dialect_lanes(scope_module, path):
+    selection = scope_module.select_scope([{"filename": path, "status": "modified"}])
+    assert selection["database"] == selection["beta_database"] == "false"
+    assert selection["backend"] == "true"
+
+
+def test_added_store_file_runs_dialect_lanes(scope_module):
+    selection = scope_module.select_scope(
+        [{"filename": "omnigent/stores/new_store.py", "status": "A"}]
+    )
+    assert selection["database"] == "true"
+
+
+def test_added_unrelated_file_skips_dialect_lanes(scope_module):
+    selection = scope_module.select_scope(
+        [{"filename": "omnigent/server/new_route.py", "status": "A"}]
+    )
+    assert selection["database"] == selection["beta_database"] == "false"
+    assert selection["backend"] == "true"
+
+
+def test_database_path_among_unrelated_changes_runs_dialect_lanes(scope_module):
+    selection = scope_module.select_scope(
+        [
+            {"filename": "omnigent/server/app.py", "status": "modified"},
+            {"filename": "omnigent/stores/host_store.py", "status": "modified"},
+        ]
+    )
+    assert selection["database"] == "true"
 
 
 @pytest.mark.parametrize(
@@ -250,6 +370,110 @@ def test_ci_tooling_tests_leave_the_catch_all_shard():
     }
     assert groups["ci-tooling"] == ["tests/scripts"]
     assert "--ignore=tests/scripts" in groups["misc"]
+
+
+def _pytest_matrix() -> list[dict[str, Any]]:
+    return json.loads((CI / "python-matrix.json").read_text())
+
+
+def _matrix_tokens(paths: str) -> tuple[list[str], list[str]]:
+    roots: list[str] = []
+    ignored: list[str] = []
+    for token in paths.split():
+        if token.startswith("--ignore="):
+            ignored.append(token.removeprefix("--ignore="))
+        else:
+            assert not token.startswith("-"), token
+            roots.append(token)
+    return roots, ignored
+
+
+def _is_test_file(path: Path) -> bool:
+    return path.is_file() and (path.name.startswith("test_") or path.name.endswith("_test.py"))
+
+
+def _covers(root: str, rel: str) -> bool:
+    return rel == root or rel.startswith(root.rstrip("/") + "/")
+
+
+def _collected_matrix_files(paths: str) -> set[str]:
+    """Test files pytest collects from a matrix `paths` string."""
+    roots, ignored = _matrix_tokens(paths)
+    collected: set[str] = set()
+    for root in roots:
+        path = ROOT / root
+        assert path.exists(), root
+        candidates = [path] if path.is_file() else list(path.rglob("*.py"))
+        for candidate in candidates:
+            if not _is_test_file(candidate):
+                continue
+            rel = candidate.relative_to(ROOT).as_posix()
+            if any(_covers(item, rel) for item in ignored):
+                continue
+            collected.add(rel)
+    return collected
+
+
+def test_each_test_path_belongs_to_one_pytest_group(scope_module):
+    """Default shards partition test files; the databricks mark is a second pass."""
+    matrix = _pytest_matrix()
+    assert len({row["group"] for row in matrix}) == len(matrix)
+    rows = [row for row in matrix if row.get("markexpr") != "databricks"]
+    owner: dict[str, str] = {}
+    for row in rows:
+        for rel in _collected_matrix_files(row["paths"]):
+            assert rel not in owner, f"{rel} is in {owner[rel]} and {row['group']}"
+            owner[rel] = row["group"]
+
+    for directory in ("tests/server/integration", "tests/stores"):
+        files = {
+            path.relative_to(ROOT).as_posix()
+            for path in (ROOT / directory).rglob("*.py")
+            if _is_test_file(path)
+        }
+        missing = sorted(files - owner.keys())
+        assert not missing, f"{directory} files missing from the matrix: {missing}"
+        assert files == {rel for rel in owner if _covers(directory, rel)}
+
+    for row in rows:
+        _roots, ignored = _matrix_tokens(row["paths"])
+        for item in ignored:
+            if not (ROOT / item).is_file():
+                continue
+            assert owner.get(item) not in {None, row["group"]}, item
+
+    databricks = next(row for row in matrix if row.get("markexpr") == "databricks")
+    assert _collected_matrix_files(databricks["paths"]) <= owner.keys()
+
+    by_name = {row["group"]: row for row in matrix}
+    core = by_name["server-integration-core"]
+    integration = by_name["server-integration"]
+    assert core["workers"] == integration["workers"]
+    assert core["dist"] == integration["dist"]
+    assert "workers" not in by_name["stores"] and "workers" not in by_name["stores-core"]
+    assert by_name["stores-core"]["dist"] == by_name["stores"]["dist"]
+
+    selection = scope_module.select_scope(
+        [{"filename": "omnigent/stores/host_store.py", "status": "modified"}]
+    )
+    selected = {row["group"] for row in json.loads(selection["python_matrix"])["include"]}
+    assert {
+        "server-integration",
+        "server-integration-core",
+        "stores",
+        "stores-core",
+    } <= selected
+
+    workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
+    assert (
+        workflow["jobs"]["pytest"]["strategy"]["matrix"]
+        == "${{ fromJSON(needs.scope.outputs.python_matrix) }}"
+    )
+    assert "pytest" in workflow["jobs"]["result"]["needs"]
+    required = (ROOT / ".github/scripts/merge-ready/required.sh").read_text()
+    for name in ("stores", "server-rest"):
+        assert f'"Pytest ({name})"' in required
+        assert name in by_name
 
 
 def test_gradle_wrapper_bundle_keeps_the_android_profile(scope_module):
@@ -335,6 +559,15 @@ def test_configured_container_manifests_have_consumer_coverage(scope_module):
                 name in (ROOT / ".github/workflows/docker-build.yml").read_text()
                 or "cloudflare" in name
             )
+
+
+def test_bug_burndown_fixture_runs_web_contract_on_pr_and_push(scope_module):
+    path = "tests/spaces/bug_burndown_guard_rules.json"
+    workflow = yaml.safe_load((ROOT / ".github/workflows/web-tests.yml").read_text())
+    for event in ("pull_request", "push"):
+        assert path in workflow[True][event]["paths"]
+    selection = scope_module.select_scope([{"filename": path, "status": "modified"}])
+    assert selection["web"] == "true"
 
 
 def test_cross_ecosystem_bundle_retains_each_consumer(scope_module):
@@ -596,6 +829,13 @@ def test_unknown_or_non_pr_input_keeps_full_coverage(tmp_path, merged_repo, faul
     )
     assert scope["backend"] == scope["e2e"] == scope["omnidev"] == scope["sidecar"] == "true"
     assert scope["ui"] == "full"
+    assert (
+        scope["database"]
+        == scope["beta_database"]
+        == str(fault not in {"deleted", "renamed"}).lower()
+    )
+    if fault in {"push", "schedule", "workflow_dispatch"}:
+        assert scope["reason"] == "Push, scheduled and manual runs use full CI"
 
 
 def test_workflows_connect_selection_to_jobs():
@@ -616,6 +856,15 @@ def test_workflows_connect_selection_to_jobs():
         # Job conditions run before GitHub expands (and rejects) an empty matrix.
         assert job.get("if") == "needs.setup.outputs.matrix != '{\"include\":[]}'"
         assert job["strategy"]["matrix"] == "${{ fromJSON(needs.setup.outputs.matrix) }}"
+    for name in ("stores-postgres", "stores-mysql"):
+        commands = [
+            step["run"]
+            for step in workflows["ci"]["jobs"][name]["steps"]
+            if "pytest" in step.get("run", "")
+        ]
+        assert len(commands) == 1
+        for path in ("tests/factory/test_beta_*.py", "tests/factory/test_mysql_index_hints.py"):
+            assert path in commands[0].split(), (name, path)
     assert workflows["ci"]["jobs"]["scope"]["name"] == "CI coverage scope"
     assert workflows["e2e"]["jobs"]["setup"]["name"] == "E2E coverage scope"
     assert workflows["e2e-ui"]["jobs"]["setup"]["name"] == "UI coverage scope"
@@ -639,6 +888,67 @@ def test_workflows_connect_selection_to_jobs():
     for name in ("Install other workspace dependencies", "Test and build workspace consumers"):
         step = next(step for step in web_steps if step.get("name") == name)
         assert "if" not in step
+    assert workflows["web-tests"]["jobs"]["web-test"]["name"] == "web test"
+    vitest = workflows["web-tests"]["jobs"]["web-vitest"]
+    assert vitest["needs"] == "scope"
+    assert vitest["if"] == (
+        "${{ !github.event.pull_request.draft && needs.scope.outputs.web == 'true' }}"
+    )
+    coverage = next(
+        step for step in vitest["steps"] if step.get("name") == "Run tests with coverage"
+    )
+    assert coverage["if"] == "github.event_name == 'push'"
+    assert coverage["run"] == (
+        "pnpm --filter web exec vitest run "
+        "--shard=${{ matrix.shard }}/${{ strategy.job-total }} "
+        "--coverage --reporter=blob "
+        "--outputFile=vitest-reports/blob-${{ matrix.shard }}.json"
+    )
+    blob_upload = next(
+        step for step in vitest["steps"] if step.get("name") == "Upload coverage blob"
+    )
+    assert blob_upload["if"] == "always() && github.event_name == 'push'"
+    assert blob_upload["with"]["name"] == (
+        "ui-coverage-blob-${{ github.run_id }}-${{ matrix.shard }}"
+    )
+    assert blob_upload["with"]["path"] == "web/vitest-reports/"
+    merge = workflows["web-tests"]["jobs"]["web-coverage"]
+    assert merge["needs"] == ["scope", "web-vitest"]
+    assert merge["if"] == (
+        "${{ always() && github.event_name == 'push' && needs.scope.outputs.web == 'true' }}"
+    )
+    merge_steps = merge["steps"]
+    download = next(step for step in merge_steps if step.get("name") == "Download coverage blobs")
+    assert download["with"]["pattern"] == "ui-coverage-blob-${{ github.run_id }}-*"
+    assert download["with"]["path"] == blob_upload["with"]["path"]
+    assert download["with"]["merge-multiple"] is True
+    blob_guard = next(step for step in merge_steps if step.get("id") == "coverage-blobs")
+    assert "if" not in blob_guard
+    assert "-ne 4" in blob_guard["run"]
+    merge_run = next(step for step in merge_steps if step.get("name") == "Merge coverage reports")
+    assert "if" not in merge_run
+    assert merge_run["run"] == (
+        "pnpm --filter web exec vitest --merge-reports=vitest-reports --coverage"
+    )
+    assert (
+        merge_steps.index(download) < merge_steps.index(blob_guard) < merge_steps.index(merge_run)
+    )
+    for name in ("Summarize coverage", "Upload UI coverage summary"):
+        step = next(step for step in merge_steps if step.get("name") == name)
+        assert step["if"] == (
+            "always() && github.event_name == 'push' && steps.coverage-blobs.outcome == 'success'"
+        )
+        assert merge_steps.index(merge_run) < merge_steps.index(step)
+    assert "web-coverage" in workflows["web-tests"]["jobs"]["result"]["needs"]
+    assert vitest["strategy"]["fail-fast"] is False
+    assert vitest["strategy"]["matrix"]["shard"] == [1, 2, 3, 4]
+    vitest_step = next(step for step in vitest["steps"] if step.get("name") == "Run tests")
+    assert vitest_step["if"] == "github.event_name == 'pull_request'"
+    vitest_run = vitest_step["run"]
+    # pnpm's `--` is forwarded to Vitest and disables --shard. exec must pass it.
+    assert vitest_run == (
+        "pnpm --filter web exec vitest run --shard=${{ matrix.shard }}/${{ strategy.job-total }}"
+    )
     e2e_steps = workflows["e2e"]["jobs"]["e2e"]["steps"]
     e2e_run = next(step for step in e2e_steps if step.get("uses") == "./.github/actions/e2e-run")
     action = yaml.safe_load((ROOT / ".github/actions/e2e-run/action.yml").read_text())
@@ -676,10 +986,84 @@ def test_workflows_connect_selection_to_jobs():
     assert sdk_check["if"] == "matrix.group == 'server-rest'"
     assert "kubernetes._ensure_sdk()" in sdk_check["run"]
     assert "openshell._ensure_sdk()" in sdk_check["run"]
+    claude_job = jobs["claude-containment"]
+    assert claude_job["needs"] == "scope"
+    assert "needs.scope.outputs.backend == 'true'" in claude_job["if"]
+    cli_test = next(
+        step
+        for step in claude_job["steps"]
+        if step.get("name") == "Test real CLI skill and child execution paths"
+    )
+    assert cli_test["env"]["OMNIGENT_CLAUDE_CLI_E2E"] == "1"
+    assert "--reruns 0" in cli_test["run"]
+    assert "test_real_cli_bash_tool_round_trip_and_inline_skill_finish" in cli_test["run"]
+    assert "test_sdk_real_cli_bash_policy_runs_before_execution" in cli_test["run"]
+    assert "test_each_cli_execution_path_inherits_the_sandbox" in cli_test["run"]
+    assert "test_bound_host_proc_does_not_expose_synthetic_parent" in cli_test["run"]
+    assert "test_session_terminal_runs_real_cli_with_automatic_model_access" in cli_test["run"]
+    assert "test_omnigent_run_cli_with_contained_claude" in cli_test["run"]
+    assert "os-shell-roundtrip or terminal-roundtrip" in cli_test["run"]
+    bubblewrap_step = next(
+        step for step in claude_job["steps"] if step.get("name") == "Enable Bubblewrap"
+    )
+    assert "bubblewrap ripgrep tmux" in bubblewrap_step["run"]
+    assert "net.ipv4.ip_unprivileged_port_start=0" in bubblewrap_step["run"]
+    assert "len(cases) != 23 or skipped" in cli_test["run"]
+    seatbelt_job = jobs["seatbelt-containment"]
+    assert seatbelt_job["needs"] == "scope"
+    assert seatbelt_job["runs-on"] == "macos-15"
+    assert "needs.scope.outputs.backend == 'true'" in seatbelt_job["if"]
+    assert any(
+        step.get("uses", "").startswith("actions/setup-node@")
+        and step["with"]["node-version"] == "22"
+        for step in seatbelt_job["steps"]
+    )
+    seatbelt_test = next(
+        step
+        for step in seatbelt_job["steps"]
+        if step.get("name") == "Test Seatbelt containment and standalone shell ownership"
+    )
+    assert seatbelt_test["env"]["OMNIGENT_CLAUDE_CLI_E2E"] == "1"
+    assert "--reruns 0" in seatbelt_test["run"]
+    assert "test_sibling_cannot_read_process_arguments" in seatbelt_test["run"]
+    assert "test_seatbelt_denies_new_hardlink_from_readonly_source" in seatbelt_test["run"]
+    assert "test_real_callback_cannot_read_parent_keychain" in seatbelt_test["run"]
+    assert "test_real_cli_bash_tool_round_trip_and_inline_skill_finish" in seatbelt_test["run"]
+    assert "test_real_cli_hook_cannot_retrieve_login_keychain_canary" in seatbelt_test["run"]
+    assert any(step.get("with", {}).get("harness") == "claude" for step in seatbelt_job["steps"])
+    assert "test_standalone_shell_dispatch.py" in seatbelt_test["run"]
+    assert (
+        "test_real_claude_sdk_requests_have_private_relays_and_parent_owned_credentials[darwin-seatbelt]"
+        in seatbelt_test["run"]
+    )
+    assert (
+        "test_high_numbered_control_sockets_support_both_startup_directions"
+        in seatbelt_test["run"]
+    )
+    assert "len(cases) != 40 or skipped" in seatbelt_test["run"]
+    assert "-k 'not linux-bwrap'" in seatbelt_test["run"]
+    assert (
+        "test_real_runner_shell_bounds_output_and_preserves_invalid_byte_timeouts"
+        in seatbelt_test["run"]
+    )
     for name in ("pytest", "stores-postgres", "stores-cockroachdb", "stores-mysql"):
         assert jobs[name]["needs"] == "scope"
         output = "backend" if name == "pytest" else "database"
         assert f"needs.scope.outputs.{output} == 'true'" in jobs[name]["if"]
+    action = yaml.safe_load((ROOT / ".github/actions/dependency-ci-scope/action.yml").read_text())
+    assert (
+        action["outputs"]["beta_database"]["value"] == "${{ steps.scope.outputs.beta_database }}"
+    )
+    assert jobs["scope"]["outputs"]["beta_database"] == "${{ steps.scope.outputs.beta_database }}"
+    for name in ("stores-postgres", "stores-mysql"):
+        assert jobs[name]["if"] == (
+            "${{ !github.event.pull_request.draft && "
+            "(needs.scope.outputs.database == 'true' || "
+            "needs.scope.outputs.beta_database == 'true') }}"
+        )
+    assert jobs["stores-cockroachdb"]["if"] == (
+        "${{ !github.event.pull_request.draft && needs.scope.outputs.database == 'true' }}"
+    )
     for name, output in (("omnidev", "omnidev"), ("codex-parity", "sidecar")):
         assert f"needs.scope.outputs.{output} == 'true'" in jobs[name]["if"]
     for name, output in (("e2e", "e2e"), ("integration", "integration")):
@@ -718,9 +1102,39 @@ def test_workflows_connect_selection_to_jobs():
             )
             assert (process.returncode == 0) == (status == "success")
         assert "checkout@" in result["steps"][1]["uses"]
-        validate = result["steps"][-1]
+        validate = next(
+            step
+            for step in result["steps"]
+            if step.get("name") == "Require selected consumer results"
+        )
         assert validate["env"]["NEEDS"] == "${{ toJSON(needs) }}"
         assert validate["run"] == f"python3 .github/scripts/ci/require_results.py {suite}"
+        if suite == "web":
+            assert validate["env"]["EVENT_NAME"] == "${{ github.event_name }}"
+
+
+@pytest.mark.parametrize("blob_count", [0, 3, 4, 5])
+def test_web_coverage_requires_all_blobs(tmp_path: Path, blob_count: int):
+    workflow = yaml.safe_load((ROOT / ".github/workflows/web-tests.yml").read_text())
+    guard = next(
+        step
+        for step in workflow["jobs"]["web-coverage"]["steps"]
+        if step.get("id") == "coverage-blobs"
+    )
+    blobs = tmp_path / "web/vitest-reports"
+    blobs.mkdir(parents=True)
+    for shard in range(1, blob_count + 1):
+        (blobs / f"blob-{shard}.json").write_text("{}")
+    process = subprocess.run(
+        ["bash", "-e", "-o", "pipefail", "-c", guard["run"]],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert (process.returncode == 0) == (blob_count == 4)
+    if blob_count != 4:
+        assert f"Expected 4 coverage blobs, found {blob_count}" in process.stdout
 
 
 def _run_merge_gate(
