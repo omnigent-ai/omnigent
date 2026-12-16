@@ -110,15 +110,19 @@ class _Turn:
 
 
 class _Sessions:
-    """A fake delivery that records each turn and refuses the sessions in *refused*."""
+    """A fake delivery that records each turn, refuses the sessions in *refused* and never
+    answers the sessions in *stalled*."""
 
     def __init__(self) -> None:
         self.turns: list[_Turn] = []
         self.refused: set[str] = set()
+        self.stalled: set[str] = set()
 
     async def __call__(self, session: Any, text: str, **options: Any) -> bool:
         if session.id in self.refused:
             return False
+        if session.id in self.stalled:
+            await asyncio.Event().wait()
         self.turns.append(
             _Turn(
                 session.id,
@@ -1441,13 +1445,25 @@ async def test_a_label_only_clear_of_an_ask_wakes_the_asker_and_other_edits_dige
 
 
 @pytest.mark.asyncio
-async def test_a_clear_reads_the_asker_and_its_ticket_events_once(board: _Board) -> None:
-    """Planning a clear loads the asker's session and the ticket's ask once each, the
-    asker's live check reusing the session it loaded."""
+@pytest.mark.parametrize(
+    "asker_kind, conversation_count, event_count",
+    [("writer", 2, 11), ("router", 1, 11), ("writer_and_review", 3, 11)],
+)
+async def test_a_clear_reads_the_asker_and_its_ticket_events_once(
+    board: _Board, asker_kind: str, conversation_count: int, event_count: int
+) -> None:
+    """Planning a clear loads each live session it needs once, the asker reusing the router
+    or Reviewer session already loaded, and reads the ticket's ask once."""
     project = board.project()
-    board.lead(project)
-    role = board.role(project, "Writer")
-    asker = role.active_session_id
+    router = board.lead(project)
+    if asker_kind == "writer_and_review":
+        reviewer = board.role(project, "Reviewer")
+        board.factory.settings.update(
+            project.id, actor_user_id=OWNER, changes={REVIEWER_SETTING: reviewer.id}
+        )
+        project = board.factory.project(project.id)
+        assert project is not None
+    asker = router if asker_kind == "router" else board.role(project, "Writer").active_session_id
     assert asker is not None
     ticket = board.ticket(project)
     tickets.update_ticket(
@@ -1456,19 +1472,87 @@ async def test_a_clear_reads_the_asker_and_its_ticket_events_once(board: _Board)
         ticket,
         add_labels=[{"key": "needs-human", "value": "Which region?"}],
     )
-    tickets.update_ticket(
-        board.factory, board.person(project), ticket, remove_labels=["needs-human"]
-    )
+    if asker_kind == "writer_and_review":
+        tickets.update_ticket(
+            board.factory,
+            board.person(project),
+            ticket,
+            stage_id="review",
+            remove_labels=["needs-human"],
+        )
+    else:
+        tickets.update_ticket(
+            board.factory, board.person(project), ticket, remove_labels=["needs-human"]
+        )
     with recorded_statements(engines=[sa.Engine]) as statements:
         await board.worker.run_pass()
-    # The router's session and the asker's are each read once; the event count pins this
-    # path's ticket reads, so a repeated ask lookup fails it.
+    # Each live session is read once; the event count pins this path's ticket reads, so a
+    # repeated ask lookup fails it.
     conversation_reads = [sql for sql in statements if sql.startswith("SELECT conversations.")]
     event_reads = [sql for sql in statements if sql.startswith("SELECT project_ticket_events")]
-    assert len(conversation_reads) == 2
-    assert len(event_reads) == 11
+    assert len(conversation_reads) == conversation_count
+    assert len(event_reads) == event_count
     cleared = [turn for turn in board.sent.turns if "cleared the needs-human" in turn.text]
     assert [turn.session_id for turn in cleared] == [asker]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hold", ["reviewer_pending", "responders_refused"])
+async def test_a_clear_into_review_settles_only_once_a_responder_accepts(
+    board: _Board, monkeypatch: pytest.MonkeyPatch, hold: str
+) -> None:
+    """A clear that moves a ticket into review hands it to the Reviewer alongside the asker's
+    turn. A Reviewer still pending doesn't hold up the asker, and a Reviewer that accepted
+    alone doesn't settle the event, so the retry delivers the rest."""
+    project = board.project()
+    router = board.lead(project)
+    reviewer = board.role(project, "Reviewer")
+    board.factory.settings.update(
+        project.id, actor_user_id=OWNER, changes={REVIEWER_SETTING: reviewer.id}
+    )
+    project = board.factory.project(project.id)
+    assert project is not None
+    asker = board.session(project)
+    ticket = board.ticket(project)
+    tickets.update_ticket(
+        board.factory,
+        board.agent(project, asker),
+        ticket,
+        add_labels=[{"key": "needs-human", "value": "Which region?"}],
+    )
+    tickets.update_ticket(
+        board.factory,
+        board.person(project),
+        ticket,
+        stage_id="review",
+        remove_labels=["needs-human"],
+    )
+    monkeypatch.setattr(notifications, "DELIVERY_TIMEOUT_SECONDS", 0.01)
+    if hold == "reviewer_pending":
+        board.sent.stalled.add(reviewer.active_session_id)
+    else:
+        board.sent.refused.update({asker, router})
+
+    def cleared() -> list[str]:
+        turns = board.sent.turns
+        return [turn.session_id for turn in turns if "cleared the needs-human" in turn.text]
+
+    def handoff_ids() -> set[str]:
+        return {turn.stable_id for turn in board.sent.turns if turn.automatic == "ticket_update"}
+
+    await board.worker.run_pass()
+    assert board.states(project, ticket, "updated")[-1] != NOTIFICATION_QUEUED
+    if hold == "reviewer_pending":
+        assert cleared() == [asker]
+        board.sent.stalled.clear()
+    else:
+        assert cleared() == []
+        assert len(handoff_ids()) == 1
+        board.sent.refused.clear()
+    await board.worker.run_pass()
+    assert set(cleared()) == {asker}
+    assert len(handoff_ids()) == 1
+    assert board.states(project, ticket, "updated")[-1] == NOTIFICATION_QUEUED
 
 
 @pytest.mark.asyncio
