@@ -64,7 +64,7 @@ export type HarnessVersionState =
 /** The right-hand status of a footer. `pill` gives the attention treatment. */
 export interface HarnessVersionRight {
   text: string;
-  tone: "muted-success" | "success" | "warning" | "info" | "muted";
+  tone: "success" | "warning" | "info" | "muted";
   icon: "check" | "warning" | null;
   pill: boolean;
 }
@@ -117,7 +117,7 @@ export function harnessVersionStatus(row: HarnessReportRow): HarnessVersionStatu
       state: "not-checked",
       installed,
       tooltip: `${installed}${minimumPart} · not checked for newer versions`,
-      right: { text: "Supported", tone: "muted-success", icon: "check", pill: false },
+      right: { text: "Supported", tone: "success", icon: "check", pill: false },
     };
   }
   const checked = `latest ${row.latest_version} · checked ${formatCheckedTime(Date.parse(checkedAt))}`;

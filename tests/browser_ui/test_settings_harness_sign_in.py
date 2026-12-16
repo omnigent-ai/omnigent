@@ -71,6 +71,18 @@ def test_expired_codex_account_recovers_on_selected_machine(
             lambda _: {"harness_accounts": host["harness_accounts"]},
             method="POST",
         )
+        report_path = prefix + "/harnesses/report"
+        if supports_login:
+            contract.json(
+                report_path, {"object": "harness_report", "host_id": host_id, "harnesses": []}
+            )
+        else:
+            # A host that predates the report answers 409, which hides the version panel.
+            contract.json(
+                report_path,
+                {"code": "harness_report_unsupported", "detail": "update omnigent on this host"},
+                status=409,
+            )
         login_path = prefix + "/harnesses/codex/login"
         starts: list[str] = []
         cancelled: list[str] = []

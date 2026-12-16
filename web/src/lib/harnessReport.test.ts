@@ -37,7 +37,7 @@ describe("harnessVersionStatus, one case per footer state", () => {
       state: "not-checked",
       installed: "Installed 2.1.349",
       tooltip: "Installed 2.1.349 · minimum 2.1.161 · not checked for newer versions",
-      right: { text: "Supported", tone: "muted-success", icon: "check", pill: false },
+      right: { text: "Supported", tone: "success", icon: "check", pill: false },
     });
   });
 

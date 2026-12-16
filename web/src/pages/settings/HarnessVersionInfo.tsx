@@ -12,10 +12,9 @@ import {
   type HarnessVersionView,
 } from "@/lib/harnessReport";
 
-/** Colour per tone, from the theme's existing success, info, warning and muted tokens. */
+/** Colour per tone. Success is the same green the harness card's "Configured" uses. */
 const TONE_CLASS: Record<HarnessVersionRight["tone"], string> = {
-  "muted-success": "text-success/80",
-  success: "text-success",
+  success: "text-green-600 dark:text-green-400",
   warning: "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300",
   info: "border-info/30 bg-info/10 text-info",
   muted: "text-muted-foreground",
@@ -55,7 +54,10 @@ export function HarnessVersionCheck({ versions }: { versions: HarnessVersions })
         </TooltipTrigger>
         <TooltipContent>{label}</TooltipContent>
       </Tooltip>
-      <span className="whitespace-nowrap text-xs text-muted-foreground">{stateText}</span>
+      {/* Fixed width sized for the longest state, so the buttons beside it never move. */}
+      <span className="min-w-44 text-right text-xs whitespace-nowrap text-muted-foreground">
+        {stateText}
+      </span>
     </>
   );
 }
@@ -83,7 +85,8 @@ export function HarnessVersionFooter({ version }: { version: HarnessVersionView 
   const hasNotice = version.busy !== null || version.failure !== null;
   return (
     <div className="mt-auto flex min-w-0 flex-col gap-2 text-xs">
-      <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+      {/* At least the Update button's height, so a pill row and a text row are the same height. */}
+      <div className="flex min-h-6 min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
         <Tooltip>
           <TooltipTrigger asChild>
             <span tabIndex={0} className="min-w-0 truncate tabular-nums text-muted-foreground">

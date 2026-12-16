@@ -126,6 +126,38 @@ describe("HarnessVersionFooter, one case per footer state", () => {
     expect(screen.getByText("Couldn't check")).toBeTruthy();
   });
 
+  it("keeps Needs X+ for a below-minimum harness whose check failed, not Couldn't check", () => {
+    renderWithTooltips(
+      <HarnessVersionFooter
+        version={view({
+          row: row({
+            installed_version: "0.120.0",
+            minimum_version: "0.137.0",
+            status: "too-old",
+            latest_error: "URLError",
+            latest_checked_at: CHECKED_AT,
+          }),
+        })}
+      />,
+    );
+    expect(screen.getByText("Needs 0.137.0+")).toBeTruthy();
+    expect(screen.queryByText("Couldn't check")).toBeNull();
+  });
+
+  it("gives Supported and Latest the same green as the Configured label", () => {
+    const { unmount } = renderWithTooltips(<HarnessVersionFooter version={view()} />);
+    const supportedClass = screen.getByText("Supported").parentElement?.className ?? "";
+    expect(supportedClass).toContain("text-green-600 dark:text-green-400");
+    unmount();
+    renderWithTooltips(
+      <HarnessVersionFooter
+        version={view({ row: row({ latest_version: "2.1.349", latest_checked_at: CHECKED_AT }) })}
+      />,
+    );
+    const latestClass = screen.getByText("Latest").parentElement?.className ?? "";
+    expect(latestClass).toContain("text-green-600 dark:text-green-400");
+  });
+
   it("renders nothing for an uninstalled harness", () => {
     const { container } = renderWithTooltips(
       <HarnessVersionFooter
