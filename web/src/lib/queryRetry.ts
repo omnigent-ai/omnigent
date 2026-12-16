@@ -106,7 +106,8 @@ export function shouldRetryQuery(failureCount: number, error: unknown): boolean 
   return failureCount < QUERY_QUICK_RETRIES;
 }
 
-// The shared rule, and per-query rules that only narrow it (see `narrowSharedRetry`).
+// The shared rule, and per-query rules that defer to it (`narrowSharedRetry`,
+// `deferToSharedRetry`).
 const sharedRetryRules = new WeakSet<object>([shouldRetryQuery]);
 
 /**
@@ -125,7 +126,26 @@ export function narrowSharedRetry(
   return retry;
 }
 
-/** Whether a query's `retry` is the shared rule or one that narrows it. */
+/**
+ * A query's own `retry` that decides the failures `own` answers for, and leaves the
+ * rest (`own` returns `undefined`) to {@link shouldRetryQuery}. Its reads that gave
+ * up on a transient failure are re-read by the recovery pass too.
+ *
+ * The pass re-reads any transient failure that gave up, so `own` should decide only
+ * failures that aren't transient (`isTransientRequestError`).
+ *
+ * @param own - This query's decision for a failure, or `undefined` for the shared rule's.
+ */
+export function deferToSharedRetry(
+  own: (failureCount: number, error: unknown) => boolean | undefined,
+): (failureCount: number, error: unknown) => boolean {
+  const retry = (failureCount: number, error: unknown): boolean =>
+    own(failureCount, error) ?? shouldRetryQuery(failureCount, error);
+  sharedRetryRules.add(retry);
+  return retry;
+}
+
+/** Whether a query's `retry` is the shared rule or one that defers to it. */
 export function followsSharedRetry(retry: unknown): boolean {
   return typeof retry === "function" && sharedRetryRules.has(retry);
 }

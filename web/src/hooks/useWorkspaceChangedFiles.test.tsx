@@ -10,6 +10,11 @@ vi.mock(import("@/lib/workspaceApi"), async (original) => ({
   listDirectoryViaWorkspaceApi: vi.fn(async () => null),
   searchFilesViaWorkspaceApi: vi.fn(async () => null),
 }));
+const transientReads = vi.hoisted(() => ({ on: false }));
+vi.mock(import("@/lib/capabilities"), async (original) => ({
+  ...(await original()),
+  transientReadRetriesEnabled: () => transientReads.on,
+}));
 vi.mock("@/hooks/RunnerHealthProvider", () => ({
   useSessionRunnerOnline: vi.fn(),
   useSessionHostOnline: vi.fn(),
@@ -27,10 +32,12 @@ import { useSessionHostOnline, useSessionRunnerOnline } from "@/hooks/RunnerHeal
 import { useSession } from "@/hooks/useSession";
 import { useChatStore } from "@/store/chatStore";
 import type { Session } from "@/lib/types";
+import { followsSharedRetry, shouldRetryQuery } from "@/lib/queryRetry";
 import {
   type WorkspaceEnvironment,
   LISTING_ENTRY_LIMIT,
   MAX_RUNNER_OFFLINE_RETRIES,
+  PathUnreachableError,
   RunnerOfflineError,
   browseLocationBase,
   browseLocationSegment,
@@ -45,6 +52,7 @@ import {
   folderListingRetry,
   runnerOfflineRetryDelay,
   shouldRetryRunnerOffline,
+  useRunnerOfflineRetry,
   useSessionActive,
   useWorkspaceAllFiles,
   useWorkspaceChangedFiles,
@@ -954,6 +962,40 @@ describe("folderListingRetry", () => {
       [1, transient],
       [2, transient],
     ]);
+  });
+
+  it("over the shared rule, is one the transient-read recovery re-reads", () => {
+    const retry = folderListingRetry(shouldRetryQuery);
+    expect(followsSharedRetry(retry)).toBe(true);
+    expect(retry(0, new ApiError("Outside reach", 403, null))).toBe(false);
+    expect(retry(0, new ApiError("Bad Gateway", 502, null))).toBe(true);
+    // Another client rule isn't the shared one, so its listings keep their own schedule.
+    expect(followsSharedRetry(folderListingRetry(() => true))).toBe(false);
+  });
+});
+
+describe("useRunnerOfflineRetry", () => {
+  it("leaves other failures unretried, unless they're to follow the shared rule", () => {
+    const own = renderHook(() => useRunnerOfflineRetry(true)).result.current;
+    expect(own(0, new RunnerOfflineError())).toBe(true);
+    expect(own(0, new ApiError("Bad Gateway", 502, null))).toBe(false);
+    expect(followsSharedRetry(own)).toBe(false);
+
+    const shared = renderHook(() => useRunnerOfflineRetry(true, true)).result.current;
+    expect(followsSharedRetry(shared)).toBe(true);
+    expect(shared(0, new RunnerOfflineError())).toBe(true);
+    expect(shared(MAX_RUNNER_OFFLINE_RETRIES + 1, new RunnerOfflineError())).toBe(false);
+    // With transient_read_retries off, a 502 still isn't retried.
+    expect(shared(0, new ApiError("Bad Gateway", 502, null))).toBe(false);
+    transientReads.on = true;
+    try {
+      expect(shared(0, new ApiError("Bad Gateway", 502, null))).toBe(true);
+      expect(shared(0, new ApiError("Outside reach", 403, null))).toBe(false);
+      // A refusal shows at once, though it carries no status.
+      expect(shared(0, new PathUnreachableError("Outside reach", []))).toBe(false);
+    } finally {
+      transientReads.on = false;
+    }
   });
 });
 

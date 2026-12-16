@@ -58,7 +58,7 @@
   "web/src/hooks/useTerminals.ts": 3,
   "web/src/hooks/useUnseenConversations.ts": 1,
   "web/src/hooks/useWorkflow.ts": 1,
-  "web/src/hooks/useWorkspaceChangedFiles.ts": 8,
+  "web/src/hooks/useWorkspaceChangedFiles.ts": 7,
   "web/src/lib/agentsApi.ts": 1,
   "web/src/lib/codeHostContext.ts": 1,
   "web/src/lib/databricksIntegration.ts": 1,

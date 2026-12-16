@@ -6,6 +6,7 @@ import type * as CapabilitiesModule from "./capabilities";
 
 import { ApiError } from "./apiError";
 import {
+  deferToSharedRetry,
   narrowSharedRetry,
   QUERY_QUICK_RETRIES,
   readTransientReadRetriesFrom,
@@ -405,6 +406,23 @@ describe("startTransientReadRecovery", () => {
     await settle(3 * PASS_MS);
     expect(read).toHaveBeenCalledTimes(1);
     expect(client.getQueryState(["search"])?.status).toBe("error");
+  });
+
+  it("reads again a read whose own retry defers other failures to the shared rule", async () => {
+    let up = false;
+    const read = onScreen(
+      "tree",
+      async () => {
+        if (!up) throw new Error("502 Bad Gateway");
+        return "data";
+      },
+      deferToSharedRetry(() => undefined),
+    );
+    await settle(GIVE_UP_MS);
+    expect(read).toHaveBeenCalledTimes(GAVE_UP);
+    up = true;
+    await settle(PASS_MS);
+    expect(client.getQueryData(["tree"])).toBe("data");
   });
 
   it("reads again only the next page of a list whose next page gave up", async () => {
