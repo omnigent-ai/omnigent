@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
 import threading
 import tracemalloc
 from contextlib import ExitStack
@@ -66,6 +68,18 @@ def test_unfinished_stateful_output_discards_pending_bytes_at_the_bound() -> Non
 @pytest.mark.posix_only
 @pytest.mark.timeout(20)
 def test_both_pipes_are_fully_drained_with_bounded_heap_retention() -> None:
+    # tracemalloc also counts unrelated pytest worker and diagnostic-thread allocations.
+    completed = subprocess.run(
+        [sys.executable, "-m", __name__],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    print(completed.stdout, end="")
+
+
+def _bounded_capture_memory_probe() -> None:
     chunk = b"x" * 16_384
     rounds = 512
     failures: list[Exception] = []
@@ -158,3 +172,7 @@ def test_capture_does_not_complete_until_the_last_output_holder_closes() -> None
             )
         finally:
             capture.close()
+
+
+if __name__ == "__main__":
+    _bounded_capture_memory_probe()
