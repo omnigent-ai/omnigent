@@ -166,9 +166,7 @@ export function createWorkflowPrompt(name: string, description: string): string 
 
 /**
  * The planning chat proposes a graph and its description; Save plan in the editor applies them.
- *
- * @param firstRequest The user's first edit, e.g. a {@link stepCommentMessage}; without one
- *   the agent asks what to change.
+ * `firstRequest`, e.g. a {@link stepCommentMessage}, is the first edit; without one the agent asks.
  */
 export function editWorkflowPlanPrompt(
   workflow: {
@@ -197,14 +195,8 @@ export function editWorkflowPlanPrompt(
 }
 
 /**
- * The planning chat message for a comment on one step, which asks the agent to revise it.
- *
- * @param step The step commented on, e.g. `{ id: "fix", name: "Fix the test" }`.
- * @param number Its position in the plan, e.g. `2`.
- * @param comment What the user wants changed, e.g. `"Rerun the test three times first"`.
- * @param revises `"saved"` when the comment is on the saved plan, which may have been
- *   edited on the workflow page since the agent last read it; `"proposal"` when it is on
- *   the agent's unsaved proposal.
+ * The planning chat message asking the agent to revise step `number` for the user's comment.
+ * A comment on the saved plan has the agent reload it, since the page may have edited its steps.
  */
 export function stepCommentMessage({
   step,
