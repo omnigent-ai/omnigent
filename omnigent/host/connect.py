@@ -2469,8 +2469,10 @@ class HostProcess:
         # The runner is 1:1 with this host's owner (cross-owner co-location is
         # rejected server-side), so hand it our resolved owner for user_id
         # attribution of runner-level log records.
+        # Bound the wait: owner attribution is best-effort log metadata, so a
+        # slow /v1/me response must never stall or time out session creation.
         if (owner_lookup := self._owner_lookup_task) is not None and not owner_lookup.done():
-            await asyncio.wait({owner_lookup})
+            await asyncio.wait({owner_lookup}, timeout=2.0)
         if self._owner_user_id:
             env[USER_ID_ENV_VAR] = self._owner_user_id
         # The workspace id is resolved from the same server URL the runner dials,
