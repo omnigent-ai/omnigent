@@ -1,4 +1,5 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { NewWorkflowDialog, type NewWorkflowDialogProps } from "./NewWorkflowDialog";
@@ -12,6 +13,7 @@ function renderDialog(props: Partial<NewWorkflowDialogProps> = {}) {
 const name = () => screen.getByTestId("new-workflow-name");
 const description = () => screen.getByTestId("new-workflow-description");
 const next = () => screen.getByTestId("new-workflow-next");
+const descriptionCount = () => screen.getByTestId("new-workflow-description-count");
 
 describe("NewWorkflowDialog", () => {
   afterEach(cleanup);
@@ -73,6 +75,45 @@ describe("NewWorkflowDialog", () => {
 
     expect(name()).toHaveValue("");
     expect(description()).toHaveValue("");
+  });
+
+  it("keeps a long pasted prompt or says why it was cut", async () => {
+    const user = userEvent.setup();
+    renderDialog();
+    const masterPrompt = "Plan each agent's work, then report what changed.\n"
+      .repeat(60)
+      .slice(0, 2647);
+
+    await user.click(description());
+    await user.paste(masterPrompt);
+
+    const kept = (description() as HTMLTextAreaElement).value;
+    const dialogText = screen.getByRole("dialog").textContent ?? "";
+    expect(
+      kept === masterPrompt || /2,?000|limit|too long|cut off|truncat/i.test(dialogText),
+      `kept ${kept.length} of ${masterPrompt.length} pasted characters and showed no limit`,
+    ).toBe(true);
+  });
+
+  it("blocks Create until a long description fits the limit", () => {
+    const { onCreate } = renderDialog();
+    fireEvent.change(name(), { target: { value: "Release readiness" } });
+    fireEvent.change(description(), { target: { value: `${"x".repeat(2647)}  ` } });
+    expect(next()).toBeDisabled();
+    fireEvent.keyDown(description(), { key: "Enter", metaKey: true });
+    expect(onCreate).not.toHaveBeenCalled();
+    expect(description()).toHaveAttribute("aria-invalid", "true");
+    expect(descriptionCount()).toHaveTextContent(
+      "2,647 / 2,000 characters · Shorten it to create the draft.",
+    );
+
+    // 2,000 code points but 4,000 UTF-16 units: the server counts code points.
+    const fits = "😀".repeat(2000);
+    fireEvent.change(description(), { target: { value: fits } });
+    expect(descriptionCount()).toHaveTextContent("2,000 / 2,000 characters");
+    expect(description()).not.toHaveAttribute("aria-invalid");
+    fireEvent.click(next());
+    expect(onCreate).toHaveBeenCalledWith({ name: "Release readiness", description: fits });
   });
 
   it("keeps the user's text when saving the draft fails", async () => {
