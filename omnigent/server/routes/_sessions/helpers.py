@@ -571,6 +571,33 @@ def _allow_all_edits_eligible(tool_name: str, permission_mode: str | None) -> bo
     )
 
 
+def _allow_directory_edits_eligible(
+    tool_name: str, permission_mode: str | None, suggestions: Any
+) -> bool:
+    """Whether a directory prompt may also offer Claude's own switch to ``acceptEdits``.
+
+    A directory grant alone leaves a prompting mode asking for every later edit there.
+    Auto and plan modes never get the switch, so a directory prompt cannot downgrade them.
+
+    :param tool_name: The gated tool from Claude's PermissionRequest payload, e.g. ``"Edit"``.
+    :param permission_mode: Claude's current permission mode, or None when absent.
+    :param suggestions: Native ``permission_suggestions`` from the same payload.
+    :returns: True when Claude offered a session ``setMode`` to ``acceptEdits`` for an edit.
+    """
+    return (
+        tool_name in _CLAUDE_NATIVE_EDIT_TOOLS
+        and permission_mode in (None, "default")
+        and isinstance(suggestions, list)
+        and any(
+            isinstance(suggestion, dict)
+            and suggestion.get("type") == "setMode"
+            and suggestion.get("mode") == "acceptEdits"
+            and suggestion.get("destination") == "session"
+            for suggestion in suggestions
+        )
+    )
+
+
 def _allow_remember_eligible(tool_name: str, permission_mode: str | None) -> bool:
     """
     Whether a claude-native PermissionRequest may offer / honor the

@@ -567,7 +567,7 @@ describe("ApprovalCard — session directory access", () => {
     response: null,
   } as const;
 
-  it("shows the exact directories and requires a separate click to grant session access", () => {
+  it("shows the exact directories and offers only directory and edit grants", () => {
     const onSubmit = vi.fn();
     render(
       <ApprovalCard
@@ -583,7 +583,6 @@ describe("ApprovalCard — session directory access", () => {
       expect(screen.getByText(directory, { selector: "code" })).toBeDefined();
     }
     expect(screen.queryByRole("button", { name: /switch to auto mode/i })).toBeNull();
-    expect(screen.queryByRole("button", { name: /allow all edits/i })).toBeNull();
     expect(screen.queryByRole("button", { name: /don't ask again/i })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Approve" }));
     expect(onSubmit).toHaveBeenLastCalledWith(props.elicitationId, "accept");
@@ -595,6 +594,24 @@ describe("ApprovalCard — session directory access", () => {
     expect(onSubmit).toHaveBeenLastCalledWith(props.elicitationId, "accept", {
       allow_directories: true,
     });
+    fireEvent.click(screen.getByRole("button", { name: "Accept all edits & allow directories" }));
+    expect(onSubmit).toHaveBeenLastCalledWith(props.elicitationId, "accept", {
+      allow_all_edits: true,
+    });
+  });
+
+  it("lists directories after accepting all edits", () => {
+    render(
+      <ApprovalCard
+        {...props}
+        permissionDirectories={[...props.permissionDirectories]}
+        allowAllEdits
+        status="responded"
+        response={{ action: "accept", content: { allow_all_edits: true } }}
+      />,
+    );
+    expect(screen.getByText("Approved · auto-accepting edits")).toBeDefined();
+    expect(screen.getByText("Allowed directories:")).toBeDefined();
   });
 
   it.each([

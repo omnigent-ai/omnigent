@@ -312,7 +312,9 @@ def test_permission_card_grants_directories_without_changing_auto_mode(
             expect(card.get_by_text(directory, exact=True)).to_be_visible()
         expect(card.get_by_role("button", name="Approve", exact=True)).to_be_visible()
         expect(card.get_by_role("button", name=_AUTO_MODE_LABEL)).to_have_count(0)
-        expect(card.get_by_role("button", name="Accept & allow all edits")).to_have_count(0)
+        expect(
+            card.get_by_role("button", name="Accept all edits & allow directories")
+        ).to_have_count(0)
         directory_button = card.get_by_role("button", name=_DIRECTORY_LABEL, exact=True)
         expect(directory_button).to_be_visible()
         page.screenshot(path=str(tmp_path / f"{surface}-directory-permission.png"))
