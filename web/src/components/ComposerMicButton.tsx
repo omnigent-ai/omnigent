@@ -307,6 +307,10 @@ export const ComposerMicButton = memo(function ComposerMicButton({
         serverAvailableRef.current &&
         !disabledRef.current
       ) {
+        // The server take snapshots the draft next, so settle this take's partial first.
+        const pending = interimRef.current;
+        interimRef.current = "";
+        if (pending && !discardingRef.current) onTranscriptRef.current(pending);
         setIsListening(false);
         void toggleServerRef.current();
         return;

@@ -272,6 +272,31 @@ describe("ComposerMicButton", () => {
     expect(onTranscript).toHaveBeenCalledWith("almost done");
   });
 
+  it("keeps a partial when a network error hands the take to the server", async () => {
+    installDictationSession();
+    const onTranscript = vi.fn();
+    const onVoiceStart = vi.fn();
+    render(
+      <CapabilitiesContext.Provider value={DICTATION_INFO}>
+        <ComposerMicButton
+          onTranscript={onTranscript}
+          onInterim={vi.fn()}
+          onVoiceStart={onVoiceStart}
+        />
+      </CapabilitiesContext.Provider>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Voice dictation" }));
+    act(() => handlers.start?.({}));
+    act(() => handlers.result?.(resultEvent("half a sent", false)));
+
+    await act(async () => handlers.error?.({ error: "network" }));
+    expect(onTranscript).toHaveBeenCalledWith("half a sent");
+    expect(onTranscript.mock.invocationCallOrder[0]).toBeLessThan(
+      onVoiceStart.mock.invocationCallOrder[1],
+    );
+    expect(sessionStartMock).toHaveBeenCalledTimes(1);
+  });
+
   it("does not emit a transcript while the composer is disabled", () => {
     const onTranscript = vi.fn();
     render(<ComposerMicButton onTranscript={onTranscript} disabled />);
