@@ -1,3 +1,4 @@
+// A host that is still checking its models reads as loading in the automation settings, not as a failure.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { useState, type ReactNode } from "react";
