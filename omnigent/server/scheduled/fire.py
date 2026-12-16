@@ -1672,9 +1672,12 @@ async def _continue_session(
             )
         # A retry wakes the same session, which the server refuses while it backs off.
         progress.retry_would_repeat = _relaunch_backing_off(deps, session_id)
-        if _is_unreachable_session(exc) and await _ends_unreachable_streak(
-            deps, task, recorder.run_id, conv.host_id
-        ):
+        gone_host = (
+            await _ends_unreachable_streak(deps, task, recorder.run_id, conv)
+            if _is_unreachable_session(exc)
+            else None
+        )
+        if gone_host is not None:
 
             async def pause_and_record() -> bool:
                 # Paused before the run records it, so no run claims a pause that didn't happen.
@@ -1683,7 +1686,7 @@ async def _continue_session(
                 await recorder.finish(
                     "failed",
                     conversation_id=session_id,
-                    error=_unreachable_pause_reason(deps, task, conv),
+                    error=_unreachable_pause_reason(deps, task, gone_host),
                     error_code=UNREACHABLE_PAUSED_ERROR_CODE,
                 )
                 return True
@@ -1765,18 +1768,23 @@ def _auto_pause_enabled(deps: FireDeps) -> bool:
     )
 
 
-def _host_gone_long_enough(deps: FireDeps, host_id: str | None) -> bool:
-    """Whether the session's host has been gone at least ``unreachable_pause_after_s``.
+def _long_gone_host(deps: FireDeps, conv: Conversation) -> str | None:
+    """The session's host, if it has been gone at least ``unreachable_pause_after_s``.
 
-    A host that was deleted, or that last connected or reported in that long ago. A
-    short outage, such as a laptop asleep or a host restarting, never pauses.
+    The host is the one the session routes to, which a side chat or sub-agent's session
+    inherits from the session it came from. Gone means deleted, or last connected or
+    reported in that long ago, so a short outage, such as a laptop asleep or a host
+    restarting, never pauses. A session whose host can't be told never pauses either.
     """
-    if host_id is None:
-        return True
-    if deps.host_store is None:
-        return False
-    host = deps.host_store.get_host(host_id)
-    return host is None or time.time() - host.updated_at >= deps.unreachable_pause_after_s
+    from omnigent.runner.routing import ROUTING_LABEL_KEYS, routing_host_session
+
+    owner = routing_host_session(conv, deps.conversation_store, label_keys=ROUTING_LABEL_KEYS)
+    if owner is None or owner.host_id is None or deps.host_store is None:
+        return None
+    host = deps.host_store.get_host(owner.host_id)
+    if host is not None and time.time() - host.updated_at < deps.unreachable_pause_after_s:
+        return None
+    return owner.host_id
 
 
 def _earlier_runs_unreachable(deps: FireDeps, task: ScheduledTask, run_id: str) -> bool:
@@ -1812,27 +1820,27 @@ def _earlier_runs_unreachable(deps: FireDeps, task: ScheduledTask, run_id: str) 
 
 
 async def _ends_unreachable_streak(
-    deps: FireDeps, task: ScheduledTask, run_id: str, host_id: str | None
-) -> bool:
-    """Whether this unreachable run is the one that should pause *task*.
+    deps: FireDeps, task: ScheduledTask, run_id: str, conv: Conversation
+) -> str | None:
+    """The session's long-gone host when this unreachable run should pause *task*.
 
     The runs before it must have failed the same way, and the session's host must have
-    been gone long enough; see :func:`_host_gone_long_enough`.
+    been gone long enough; see :func:`_long_gone_host`. ``None`` when it shouldn't.
     """
     # A deployment's gate may read a remote flag service, so it's read off the event loop.
     if not await asyncio.to_thread(_auto_pause_enabled, deps):
-        return False
+        return None
     try:
-        return await asyncio.to_thread(
-            _earlier_runs_unreachable, deps, task, run_id
-        ) and await asyncio.to_thread(_host_gone_long_enough, deps, host_id)
+        if not await asyncio.to_thread(_earlier_runs_unreachable, deps, task, run_id):
+            return None
+        return await asyncio.to_thread(_long_gone_host, deps, conv)
     except Exception:
         _logger.warning(
             "scheduled fire: could not read task %s's runs to check its failures",
             task.id,
             exc_info=True,
         )
-        return False
+        return None
 
 
 # A run's startup lease must outlast the pause by this much, so it can still record why.
@@ -1905,17 +1913,16 @@ async def _pause_for_unreachable_session(deps: FireDeps, task: ScheduledTask, ru
     return paused is not None
 
 
-def _unreachable_pause_reason(deps: FireDeps, task: ScheduledTask, conv: Conversation) -> str:
-    """The paused run's error: why the session can't be reached and what the owner can do."""
+def _unreachable_pause_reason(deps: FireDeps, task: ScheduledTask, host_id: str) -> str:
+    """The paused run's error: why the session can't be reached and what the owner can do.
+
+    *host_id* is the session's host, gone at least ``unreachable_pause_after_s``.
+    """
+    hours = deps.unreachable_pause_after_s / 3600
     if task.execution_target == "managed_sandbox":
-        cause = "its sandbox couldn't be woken"
-    elif conv.host_id is None:
-        cause = "it has no host to run on"
-    elif deps.host_registry is None or deps.host_registry.get(conv.host_id) is None:
-        hours = deps.unreachable_pause_after_s / 3600
-        cause = f"its host {conv.host_id} has been offline for at least {hours:g} hours"
+        cause = f"its sandbox {host_id} couldn't be woken for at least {hours:g} hours"
     else:
-        cause = f"its host {conv.host_id} couldn't start its runner"
+        cause = f"its host {host_id} has been offline for at least {hours:g} hours"
     return (
         f"paused after {UNREACHABLE_PAUSE_AFTER} runs in a row couldn't reach the session: "
         f"{cause}. Resume the automation once the session can run again, or "

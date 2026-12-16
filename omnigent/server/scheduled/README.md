@@ -167,7 +167,9 @@ is saved.
   `session_unreachable_paused` with the cause (host offline, or the host
   couldn't start the runner) and pauses the task, but only once the session's
   host has been gone `unreachable_pause_after_seconds` (24 hours by default):
-  deleted, or not connected or reported in for that long. A laptop asleep or a
+  deleted, or not connected or reported in for that long. That's the host the
+  session routes to, which a side chat or sub-agent inherits from its source; a
+  session whose host can't be told never pauses. A laptop asleep or a
   host restarting never pauses a healthy automation. It also needs
   `automation_deferred_starts`, so a runner a rate limit kept from connecting
   is deferred as `rate_limited` and never counts. Any other outcome breaks the

@@ -115,6 +115,7 @@ class _FakeConversation:
     harness_override: str | None = None
     title: str | None = None
     project_id: str | None = None
+    kind: str = "default"
 
     def __post_init__(self) -> None:
         self.root_conversation_id = self.root_conversation_id or self.id
@@ -3084,7 +3085,7 @@ class _ExistingConversationStore(FakeConversationStore):
         super().__init__()
         self.existing = {conv.id: conv for conv in conversations}
 
-    def get_conversation(self, conversation_id: str) -> _FakeConversation | None:
+    def get_conversation(self, conversation_id: str, **_: Any) -> _FakeConversation | None:
         return self.existing.get(conversation_id)
 
     def list_conversations(self, *, root_conversation_id: str, **_: Any) -> SimpleNamespace:
@@ -5076,6 +5077,65 @@ async def test_auto_pause_waits_until_the_host_has_been_gone_long_enough(
     assert store.runs[-1]["error_code"] == (
         "session_unreachable_paused" if paused else "launch_failed"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("source_offline_for_s", "paused"),
+    [(5 * 60, False), (2 * 24 * 60 * 60, True), (None, False)],
+    ids=["source_host_back_minutes_ago", "source_host_gone_two_days", "source_missing"],
+)
+async def test_auto_pause_measures_a_side_chats_outage_on_its_source_sessions_host(
+    source_offline_for_s: int | None, paused: bool
+) -> None:
+    """A side chat has no host of its own; it waits on its source session's host."""
+    from omnigent.stores.conversation_store import (
+        SIDE_CHAT_LABEL_KEY,
+        SIDE_CHAT_SOURCE_LABEL_KEY,
+    )
+
+    side_chat = _continued_session(
+        host_id=None,
+        labels={SIDE_CHAT_LABEL_KEY: "1", SIDE_CHAT_SOURCE_LABEL_KEY: "conv_src"},
+    )
+    conversations = [side_chat]
+    if source_offline_for_s is not None:
+        conversations.append(_FakeConversation(id="conv_src", agent_id="ag_1", host_id="host_1"))
+    conv_store = _ExistingConversationStore(*conversations)
+    # A side chat has no host to pin, so the automation continuing it pins none.
+    store = FakeScheduledTaskStore(rows={"task_1": _continuing_task(host_id=None)})
+    _seed_runs(store, *_NINE_FAILED)
+    host_store = FakeHostStore(
+        {
+            "host_1": _FakeHost(
+                host_id="host_1",
+                user_id="alice@example.com",
+                updated_at=int(time.time()) - (source_offline_for_s or 0),
+            )
+        }
+    )
+
+    async def _launch(conv: Any, task: Any) -> None:
+        raise fire_mod._SessionUnreachableError("no runner can be reached or woken")
+
+    deps = _deps(
+        store,
+        conversation_store=conv_store,
+        host_store=host_store,
+        host_registry=FakeHostRegistry(online=set()),
+        app_state=_scheduler_state("serving_capacity", False),
+    )
+    await build_on_fire(deps, launch_dispatch=_launch)(0, "task_1")
+    await _drain()
+
+    pauses = [update for update in store.updates if update.get("state") == "paused"]
+    assert bool(pauses) is paused
+    last = store.runs[-1]
+    if paused:
+        assert last["error_code"] == "session_unreachable_paused"
+        assert "its host host_1 has been offline" in last["error"]
+    else:
+        assert last["error_code"] == "launch_failed"
 
 
 @pytest.mark.asyncio
