@@ -12,7 +12,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type { Conversation, ProjectSummary } from "@/hooks/useConversations";
 import * as conversationsHook from "@/hooks/useConversations";
+import * as pullRequestHooks from "@/hooks/usePullRequests";
 import * as canvasSessions from "@/canvas/canvasSessions";
+import { PULL_REQUEST_REFRESH_MS } from "@/canvas/legacyPullRequests";
+import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { PROJECT_LABEL_KEY } from "@/lib/sessionListCache";
 import {
   activeCanvasStorageKey,
@@ -207,6 +211,42 @@ afterEach(() => {
 });
 
 describe("CanvasPage", () => {
+  it("pauses board queries while covered and refreshes overdue host and legacy PR data", async () => {
+    vi.useFakeTimers();
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const hosts = vi.fn(async () => Response.json({ hosts: [] }));
+    vi.stubGlobal("fetch", hosts);
+    const lookup = vi
+      .spyOn(pullRequestHooks, "fetchPullRequestInfo")
+      .mockResolvedValue({ object: "session.github.info", available: true, pr: null });
+    vi.mocked(canvasSessions.useCanvasSessions).mockReturnValue(
+      sessionsStub([conversation("first", 1, { git_branch: "main" })]),
+    );
+    const { rerender } = render(<CanvasPage visible />, {
+      wrapper: ({ children }) => (
+        <QueryClientProvider client={client}>
+          <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, session_pull_requests: false }}>
+            <MemoryRouter>{children}</MemoryRouter>
+          </CapabilitiesProvider>
+        </QueryClientProvider>
+      ),
+    });
+    await act(async () => vi.advanceTimersByTimeAsync(0));
+    expect(hosts).toHaveBeenCalledWith("/v1/hosts", expect.anything());
+    expect(lookup).toHaveBeenCalledWith("first");
+    rerender(<CanvasPage visible={false} />);
+    expect(canvasSessions.useCanvasSessions).toHaveBeenLastCalledWith(false);
+    expect(conversationsHook.useProjects).toHaveBeenLastCalledWith({ enabled: false });
+    await act(async () => vi.advanceTimersByTimeAsync(PULL_REQUEST_REFRESH_MS));
+    expect(hosts).toHaveBeenCalledTimes(1);
+    expect(lookup).toHaveBeenCalledTimes(1);
+    await act(async () => rerender(<CanvasPage visible />));
+    expect(canvasSessions.useCanvasSessions).toHaveBeenLastCalledWith(true);
+    expect(conversationsHook.useProjects).toHaveBeenLastCalledWith({ enabled: true });
+    expect(hosts).toHaveBeenCalledTimes(2);
+    expect(lookup).toHaveBeenCalledTimes(2);
+  });
+
   it("renders loaded sessions as cards while later pages are still arriving", async () => {
     vi.mocked(canvasSessions.useCanvasSessions).mockReturnValue(
       sessionsStub([conversation("conv_1", 3), conversation("conv_2", 2)], {

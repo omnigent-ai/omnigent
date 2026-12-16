@@ -10,14 +10,20 @@ import { CanvasWorkspace, useCanvasWorkspace } from "./CanvasWorkspace";
 let boardReady: Promise<void> | null = null;
 
 vi.mock("@/pages/CanvasPage", () => ({
-  CanvasPage: ({ selectedSessionId }: { selectedSessionId: string | null }) => {
+  CanvasPage: ({
+    selectedSessionId,
+    visible,
+  }: {
+    selectedSessionId: string | null;
+    visible: boolean;
+  }) => {
     if (boardReady) {
       // eslint-disable-next-line no-throw-literal -- Suspense waits for this promise.
       throw boardReady;
     }
     return (
       <div>
-        <input aria-label="Board state" defaultValue="Unchanged board" />
+        <input aria-label="Board state" defaultValue="Unchanged board" data-visible={visible} />
         <span data-testid="selected-session">{selectedSessionId}</span>
       </div>
     );
@@ -148,8 +154,10 @@ describe("CanvasWorkspace", () => {
     expect(screen.getByTestId("selected-session")).toHaveTextContent("second");
     fireEvent.click(screen.getByText("Focus session"));
     expect(screen.getByLabelText("Canvas pane")).toHaveClass("hidden");
+    expect(board).toHaveAttribute("data-visible", "false");
     fireEvent.keyDown(window, { key: "Escape" });
     expect(screen.getByLabelText("Canvas pane")).not.toHaveClass("hidden");
+    expect(board).toHaveAttribute("data-visible", "true");
     fireEvent.click(screen.getByText("Close session"));
     expect(screen.getByTestId("location")).toHaveTextContent("/canvas?canvas=project");
     expect(screen.queryByRole("separator")).toBeNull();
@@ -220,9 +228,11 @@ describe("CanvasWorkspace", () => {
     containerWidth = 600;
     act(() => notifyResize());
     expect(screen.getByLabelText("Canvas pane")).toHaveClass("hidden");
+    expect(board).toHaveAttribute("data-visible", "false");
     expect(screen.queryByRole("separator")).toBeNull();
     fireEvent.click(screen.getByText("Back to canvas"));
     expect(screen.getByLabelText("Canvas pane")).not.toHaveClass("hidden");
+    expect(board).toHaveAttribute("data-visible", "true");
     expect(screen.getByLabelText("Board state")).toBe(board);
     expect(screen.getByTestId("location")).toHaveTextContent("/canvas?canvas=project");
   });

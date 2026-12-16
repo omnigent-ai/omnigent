@@ -7,8 +7,8 @@
  *
  * - Sessions load through `useCanvasSessions`: the sidebar's cached rows paint
  *   at once, then the canonical list arrives in 1,000-row pages behind the
- *   header's "Loading sessions" spinner, and refreshes every 30 seconds and on
- *   window focus.
+ *   header's "Loading sessions" spinner, and refreshes periodically and on
+ *   window focus while the board is visible.
  * - Projects come from `useProjects`; the **+** tab reuses the sidebar's
  *   `NewProjectButton`, so creating a project here is the same
  *   `POST /v1/projects` the sidebar performs.
@@ -149,16 +149,22 @@ function CanvasControls({
   );
 }
 
-function CanvasSurface({ selectedSessionId }: { selectedSessionId?: string | null }) {
+interface CanvasPageProps {
+  selectedSessionId?: string | null;
+  visible?: boolean;
+}
+
+function CanvasSurface({ selectedSessionId, visible = true }: CanvasPageProps) {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const { trackClick } = useOmnigentAnalytics();
   const { fitView, getViewport, setViewport } = useReactFlow();
   const viewerId = useViewerId();
-  const { sessions, loaded, loadingMore, networkConfirmed, error, refresh } = useCanvasSessions();
-  const projectsQuery = useProjects();
+  const { sessions, loaded, loadingMore, networkConfirmed, error, refresh } =
+    useCanvasSessions(visible);
+  const projectsQuery = useProjects({ enabled: visible });
   const projects = projectsQuery.data ?? EMPTY_PROJECTS;
-  const { data: hosts = [], isLoading: hostsLoading } = useHosts();
+  const { data: hosts = [], isLoading: hostsLoading } = useHosts({ enabled: visible });
   const defaultProjectHostId = hosts.find((host) => host.status === "online")?.host_id ?? null;
 
   const [nodes, setNodes] = useState<SessionCardNode[]>([]);
@@ -203,7 +209,7 @@ function CanvasSurface({ selectedSessionId }: { selectedSessionId?: string | nul
     () => sessionsOnCanvas(sessions, activeCanvas, projects, viewerId),
     [sessions, activeCanvas, projects, viewerId],
   );
-  const pullRequests = usePullRequests(visibleSessions);
+  const pullRequests = usePullRequests(visibleSessions, visible);
   const activeProject = useMemo(
     () => projects.find((project) => projectCanvasId(project) === activeCanvas) ?? null,
     [projects, activeCanvas],
@@ -708,10 +714,10 @@ function CanvasSurface({ selectedSessionId }: { selectedSessionId?: string | nul
   );
 }
 
-export function CanvasPage({ selectedSessionId }: { selectedSessionId?: string | null }) {
+export function CanvasPage(props: CanvasPageProps) {
   return (
     <ReactFlowProvider>
-      <CanvasSurface selectedSessionId={selectedSessionId} />
+      <CanvasSurface {...props} />
     </ReactFlowProvider>
   );
 }

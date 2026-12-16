@@ -38,10 +38,13 @@ export function canvasPullRequest(session: Conversation): CanvasPullRequest | nu
 }
 
 /** Each session's card PR, keyed by session id. Pass a memoized list. */
-export function usePullRequests(sessions: readonly Conversation[]): CanvasPullRequests {
+export function usePullRequests(
+  sessions: readonly Conversation[],
+  visible = true,
+): CanvasPullRequests {
   const info = useServerInfo();
   const stored = storesSessionPullRequests(info);
-  const live = useLivePullRequests(sessions, info !== "loading" && !stored);
+  const live = useLivePullRequests(sessions, visible && info !== "loading" && !stored);
   const fromList = useMemo(
     () => Object.fromEntries(sessions.map((session) => [session.id, canvasPullRequest(session)])),
     [sessions],

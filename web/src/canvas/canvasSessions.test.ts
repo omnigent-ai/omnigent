@@ -541,6 +541,127 @@ describe("useCanvasSessions", () => {
     expect(identity.authenticatedFetch).toHaveBeenCalledTimes(1);
   });
 
+  it("defers the first load while covered and stops a page walk when covered again", async () => {
+    vi.useFakeTimers();
+    resolveViewer();
+    let finishPage!: (response: Response) => void;
+    vi.mocked(identity.authenticatedFetch)
+      .mockReturnValueOnce(
+        new Promise<Response>((resolve) => {
+          finishPage = resolve;
+        }),
+      )
+      .mockResolvedValueOnce(jsonResponse(page([session("fresh", 2)], null, false)));
+    const { result, rerender } = renderHook((visible) => useCanvasSessions(visible), {
+      initialProps: false,
+      wrapper: wrapper(new QueryClient()),
+    });
+    await act(async () => vi.advanceTimersByTimeAsync(SESSION_POLL_INTERVAL_MS * 2));
+    expect(identity.resolveIdentity).not.toHaveBeenCalled();
+    expect(identity.authenticatedFetch).not.toHaveBeenCalled();
+
+    await act(async () => rerender(true));
+    expect(identity.authenticatedFetch).toHaveBeenCalledTimes(1);
+    rerender(false);
+    await act(async () => finishPage(jsonResponse(page([session("old", 1)], "old", true))));
+    expect(identity.authenticatedFetch).toHaveBeenCalledTimes(1);
+    expect(result.current.networkConfirmed).toBe(false);
+    expect(result.current.error).toBeNull();
+    await act(async () => rerender(true));
+    expect(result.current.sessions.map((row) => row.id)).toEqual(["fresh"]);
+    expect(result.current.networkConfirmed).toBe(true);
+    expect(requestedQueries().map((query) => query.get("after"))).toEqual([null, null]);
+  });
+
+  it("pauses polls, focus and sidebar scans, then catches up the cold tail once", async () => {
+    vi.useFakeTimers();
+    const client = new QueryClient();
+    vi.mocked(sessionUpdatesSocket.isConnected).mockReturnValue(true);
+    vi.mocked(identity.authenticatedFetch)
+      .mockResolvedValueOnce(jsonResponse(page([session("cold", 1)], null, false)))
+      .mockResolvedValueOnce(jsonResponse(page([session("cold", 2)], null, false)));
+    const { result, rerender } = renderHook((visible) => useCanvasSessions(visible), {
+      initialProps: true,
+      wrapper: wrapper(client),
+    });
+    await act(async () => vi.advanceTimersByTimeAsync(0));
+    rerender(false);
+    const scans = vi.spyOn(client, "getQueriesData");
+    client.setQueryData(["conversations"], { pages: [page([session("hot", 3)], null, false)] });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(CONNECTED_STREAM_REFETCH_INTERVAL_MS);
+      vi.mocked(sessionUpdatesSocket.isConnected).mockReturnValue(false);
+      await vi.advanceTimersByTimeAsync(SESSION_POLL_INTERVAL_MS);
+      window.dispatchEvent(new Event("focus"));
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(scans).not.toHaveBeenCalled();
+    expect(identity.authenticatedFetch).toHaveBeenCalledTimes(1);
+    await act(async () => rerender(true));
+    expect(result.current.sessions[0]).toMatchObject({ id: "cold", updated_at: 2 });
+    expect(identity.authenticatedFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("mirrors only changes missed while covered without postponing the next poll", async () => {
+    vi.useFakeTimers();
+    const client = new QueryClient();
+    const key = ["conversations", "", false];
+    const unchanged = session("a", 1, { title: "old sidebar title" });
+    const current = session("a", 1, { title: "current title" });
+    const other = session("b", 1);
+    client.setQueryData(key, { pages: [page([unchanged, other], null, false)] });
+    vi.mocked(identity.authenticatedFetch).mockImplementation(async () =>
+      jsonResponse(page([current, other], null, false)),
+    );
+    const { result, rerender } = renderHook((visible) => useCanvasSessions(visible), {
+      initialProps: true,
+      wrapper: wrapper(client),
+    });
+    await act(async () => vi.advanceTimersByTimeAsync(0));
+    rerender(false);
+    act(() => {
+      client.setQueryData(key, {
+        pages: [page([unchanged, { ...other, status: "running" }], null, false)],
+      });
+    });
+    await act(async () => vi.advanceTimersByTimeAsync(SESSION_POLL_INTERVAL_MS / 2));
+    rerender(true);
+    expect(result.current.sessions.map((row) => [row.title, row.status])).toEqual([
+      ["current title", "idle"],
+      ["b", "running"],
+    ]);
+    rerender(false);
+    rerender(true);
+    expect(identity.authenticatedFetch).toHaveBeenCalledTimes(1);
+    await act(async () => vi.advanceTimersByTimeAsync(SESSION_POLL_INTERVAL_MS / 2));
+    expect(identity.authenticatedFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps the connected poll deadline across short covers on both sides of a skipped tick", async () => {
+    vi.useFakeTimers();
+    vi.mocked(sessionUpdatesSocket.isConnected).mockReturnValue(true);
+    vi.mocked(identity.authenticatedFetch).mockImplementation(async () =>
+      jsonResponse(page([], null, false)),
+    );
+    const { rerender } = renderHook((visible) => useCanvasSessions(visible), {
+      initialProps: true,
+      wrapper: wrapper(new QueryClient()),
+    });
+    const advance = (ms: number) => act(async () => vi.advanceTimersByTimeAsync(ms));
+    await advance(SESSION_POLL_INTERVAL_MS - 1);
+    rerender(false);
+    await advance(2);
+    rerender(true);
+    await advance(CONNECTED_STREAM_REFETCH_INTERVAL_MS - SESSION_POLL_INTERVAL_MS - 3);
+    rerender(false);
+    await advance(1);
+    rerender(true);
+    await advance(0);
+    expect(identity.authenticatedFetch).toHaveBeenCalledTimes(1);
+    await advance(1);
+    expect(identity.authenticatedFetch).toHaveBeenCalledTimes(2);
+  });
+
   it("polls every base interval while disconnected", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     vi.mocked(identity.authenticatedFetch).mockImplementation(async () =>

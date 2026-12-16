@@ -179,7 +179,7 @@ export function CanvasWorkspace({
               </div>
             }
           >
-            <CanvasPage selectedSessionId={conversationId ?? null} />
+            <CanvasPage selectedSessionId={conversationId ?? null} visible={canvasVisible} />
           </Suspense>
         </section>
         {conversationId && canvasVisible && (
