@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -44,10 +45,10 @@ from tests._helpers.compat import (
 from tests._helpers.server_runner import server_runner
 from tests._helpers.session import bundle_files, post_session_bundle
 
-pytestmark = pytest.mark.min_server_version("0.26.0")
+pytestmark = pytest.mark.min_server_version("0.27.0")
 
 _REPO = Path(__file__).resolve().parents[2]
-_MIN_SERVER_VERSION = "0.26.0"
+_MIN_SERVER_VERSION = "0.27.0"
 _ROUTE = "/v1/sessions/{session_id}"
 # The snapshot carries the latest 100 items; tool output makes each one large.
 _ITEMS = 120
@@ -182,6 +183,22 @@ def _records(path: Path) -> list[dict[str, object]]:
     return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
 
 
+def _snapshot_records(path: Path, start: int) -> tuple[list[dict[str, object]], int]:
+    """Wait for a snapshot read's record past *start*; the server writes it after the body.
+
+    :returns: The snapshot-read records past *start*, and the record count to start from next.
+    """
+    deadline = time.monotonic() + 10.0
+    while True:
+        records = _records(path)
+        rows = [
+            row for row in records[start:] if row["method"] == "GET" and row["route"] == _ROUTE
+        ]
+        if rows or time.monotonic() > deadline:
+            return rows, len(records)
+        time.sleep(0.01)
+
+
 @pytest.fixture(scope="module")
 def reads(tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[list[Read], list[str]]]:
     """Read one large session's snapshot repeatedly; the tests judge the reads."""
@@ -214,17 +231,13 @@ def reads(tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[list[Read]
         item_ids = _seed_history(stack.database_uri, session_id)
         assert stack.server is not None
         client.get(f"/v1/sessions/{session_id}").raise_for_status()  # warm the agent cache
+        _, start = _snapshot_records(records_file, 0)
         measured = []
         for _ in range(_READS):
-            start = len(_records(records_file))
             before = _main_thread_cpu_s(stack.server.pid)
             response = client.get(f"/v1/sessions/{session_id}")
             after = _main_thread_cpu_s(stack.server.pid)
-            rows = [
-                row
-                for row in _records(records_file)[start:]
-                if row["method"] == "GET" and row["route"] == _ROUTE
-            ]
+            rows, start = _snapshot_records(records_file, start)
             assert len(rows) == 1, rows
             measured.append(
                 Read(
