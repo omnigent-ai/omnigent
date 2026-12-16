@@ -38,17 +38,26 @@ function wrapperFor(path: string) {
   };
 }
 
-function terminalWrapperFor(path: string) {
+function terminalWrapperFor(
+  path: string,
+  {
+    initialView = "terminal",
+    isTerminalFirst = true,
+  }: {
+    initialView?: TerminalFirstView;
+    isTerminalFirst?: boolean;
+  } = {},
+) {
   const Router = wrapperFor(path);
   return function Wrapper({ children }: { children: ReactNode }) {
-    const [view, setView] = useState<TerminalFirstView>("terminal");
+    const [view, setView] = useState<TerminalFirstView>(initialView);
     return (
       <Router>
         <TerminalFirstContextProvider
           value={{
             isClaudeNative: false,
             isNativeWrapper: false,
-            isTerminalFirst: true,
+            isTerminalFirst,
             isShellView: false,
             view,
             setView,
@@ -241,6 +250,24 @@ describe("useMessageDeepLink", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Terminal" }));
     expect(screen.getByText("Terminal view")).toBeInTheDocument();
+    expect(scrollSpy).toHaveBeenCalledOnce();
+  });
+
+  it("opens Chat from the Desktop view to show the linked message", () => {
+    renderHook(
+      () => {
+        useMessageDeepLinkChatView("conv_1");
+        useMessageDeepLink("conv_1");
+      },
+      {
+        wrapper: terminalWrapperFor("/c/conv_1?message=msg_1", {
+          initialView: "desktop",
+          isTerminalFirst: false,
+        }),
+      },
+    );
+
+    expect(screen.getByText("hello")).toBeInTheDocument();
     expect(scrollSpy).toHaveBeenCalledOnce();
   });
 
