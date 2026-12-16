@@ -32,10 +32,10 @@ if (
 }
 const { cleanup, configure, render } = await import("@testing-library/react");
 if (typeof document !== "undefined") {
-  function CheckReactDispatcher() {
+  const CheckReactDispatcher = () => {
     React.useState(null);
     return null;
-  }
+  };
   render(React.createElement(CheckReactDispatcher)).unmount();
   cleanup();
 }

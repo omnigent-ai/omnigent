@@ -1,9 +1,13 @@
 import { realpathSync, statSync } from "node:fs";
-import { createRequire, registerHooks } from "node:module";
+import * as nodeModule from "node:module";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-const require = createRequire(import.meta.url);
+// Named imports would fail at link time on older Node, before this message.
+if (typeof nodeModule.registerHooks !== "function") {
+  throw new Error(`The React 19 test redirect needs Node 22.15 or newer; found ${process.version}`);
+}
+const require = nodeModule.createRequire(import.meta.url);
 const packageRoots = ["react", "react-dom"].map((name) => ({
   installed: path.dirname(realpathSync(require.resolve(`${name}/package.json`))),
   alias: path.dirname(realpathSync(require.resolve(`${name}-19/package.json`))),
@@ -28,12 +32,13 @@ for (const cached of Object.keys(require.cache)) {
 
 function resolvedUrl(file, original) {
   const url = pathToFileURL(file);
-  url.search = new URL(original).search;
-  url.hash = new URL(original).hash;
+  const originalUrl = new URL(original);
+  url.search = originalUrl.search;
+  url.hash = originalUrl.hash;
   return url.href;
 }
 
-registerHooks({
+nodeModule.registerHooks({
   resolve(specifier, context, nextResolve) {
     const alias = specifier
       .replace(/^react(?=\/|$)/, "react-19")
