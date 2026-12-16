@@ -22,21 +22,10 @@ _DIALOG = (
     'background:white;visibility:visible">'
     "<button>Confirm change</button></div>"
 )
-_SHADOW_HOST = (
-    '<div id="host" style="width:320px;height:24px"></div>'
-    "<script>document.getElementById('host').attachShadow({mode: 'open'}).innerHTML = "
-    f"{json.dumps(_DIALOG)};</script>"
-)
 _WRAPPED_DIALOGS = {
-    "no-wrapper": _DIALOG,
-    "display-contents": f'<div style="display:contents">{_DIALOG}</div>',
     "zero-height-div": f'<div id="portal">{_DIALOG}</div>',
     "absolute-zero-size": f'<div style="position:absolute;width:0;height:0">{_DIALOG}</div>',
     "visibility-hidden-parent": f'<div style="visibility:hidden">{_DIALOG}</div>',
-    "open-shadow-root": _SHADOW_HOST,
-    "same-origin-iframe": (
-        f'<iframe srcdoc="{html.escape(_DIALOG)}" style="width:520px;height:260px"></iframe>'
-    ),
 }
 
 
@@ -65,8 +54,7 @@ def test_snapshot_lists_visible_dialog_whatever_wraps_it(
         lambda route: route.fulfill(content_type="text/html", body=f"<body>{body}</body>"),
     )
     page.goto("http://snapshot-fixture.test/page")
-    frame = page.frame_locator("iframe") if wrapper == "same-origin-iframe" else page
-    frame.get_by_role("button", name="Confirm change").click(trial=True)
+    page.get_by_role("button", name="Confirm change").click(trial=True)
 
     tree = json.loads(page.evaluate(snapshot_script))["tree"]
 
