@@ -18,7 +18,8 @@ from typing import Any, NamedTuple, TypeVar, cast, get_args
 
 import httpx
 
-from omnigent.entities import ErrorData, NewConversationItem, parse_item_data
+from omnigent.entities import ErrorData, MessageData, NewConversationItem, parse_item_data
+from omnigent.entities.conversation import synthesize_conversation_title
 from omnigent.harnesses.claude_native.bridge import (
     RESUME_COPY_MARKER_SUFFIX,
     ClaudeTranscriptItem,
@@ -31,7 +32,7 @@ from omnigent.harnesses.claude_native.compaction_snapshot import (
     preserved_compaction_snapshot,
     read_transcript_records,
 )
-from omnigent.harnesses.codex_native.bridge import bridge_root
+from omnigent.harnesses.codex_native.bridge import bridge_root, read_bridge_state
 from omnigent.harnesses.kimi_native.credentials import resolve_user_kimi_home
 from omnigent.harnesses.kimi_native.forwarder import (
     read_kimi_wire_items,
@@ -1152,6 +1153,98 @@ def _codex_thread_location(
     return selected
 
 
+def _codex_native_bridge_dirs() -> tuple[Path, ...]:
+    """Return real bridge directories under the producer's bridge root."""
+    root = bridge_root()
+    try:
+        entries = tuple(root.iterdir())
+    except OSError:
+        return ()
+    bridge_dirs: list[Path] = []
+    for entry in entries:
+        try:
+            if entry.is_dir() and not entry.is_symlink():
+                bridge_dirs.append(entry)
+        except OSError:
+            continue
+    return tuple(bridge_dirs)
+
+
+def _codex_native_thread_ids(omnigent_session_id: str) -> frozenset[str]:
+    """Return the Codex thread ids that native bridges record for an Omnigent session id.
+
+    The web UI shows Omnigent's session id, which "Session by ID" import also accepts.
+    """
+    thread_ids: set[str] = set()
+    for bridge_dir in _codex_native_bridge_dirs():
+        try:
+            state = read_bridge_state(bridge_dir)
+        except (ValueError, RecursionError):
+            # The JSON decoder rejects oversized integers and deep nesting this way.
+            continue
+        if state is not None and state.session_id == omnigent_session_id:
+            thread_ids.add(state.thread_id)
+    return frozenset(thread_ids)
+
+
+def _codex_located_thread(
+    homes: Sequence[Path],
+    session_id: str,
+    rollouts: Sequence[_CodexRolloutFile],
+    *,
+    explicit_home: bool,
+) -> tuple[str, Path, Path, dict[str, object] | None] | None:
+    """``(thread_id, rollout, home, thread_row)`` for a Codex thread id or a native Omnigent id.
+
+    The web UI shows Omnigent's session id, and a codex-native bridge records which
+    thread serves it, so an id that names no thread is looked up there. A caller
+    that names its Codex home asks for that home's threads only.
+    """
+    located = _codex_thread_location(homes, session_id, rollouts)
+    if located is not None:
+        return (session_id, *located)
+    if explicit_home:
+        return None
+    selected: tuple[str, Path, Path, dict[str, object] | None] | None = None
+    selected_mtime = 0.0
+    for thread_id in sorted(_codex_native_thread_ids(session_id)):
+        location = _codex_thread_location(homes, thread_id, rollouts)
+        if location is None:
+            continue
+        try:
+            modified_at = location[0].stat().st_mtime
+        except OSError:
+            continue
+        if selected is None or modified_at > selected_mtime:
+            selected = (thread_id, *location)
+            selected_mtime = modified_at
+    return selected
+
+
+def _codex_import_title(
+    home: Path,
+    thread_id: str,
+    thread_row: dict[str, object] | None,
+    items: Sequence[NewConversationItem],
+) -> str | None:
+    """The thread's custom title, or its thread-store title when no visible prompt was imported.
+
+    A thread trimmed to its last compaction can hold no user message to name it.
+    """
+    custom = _codex_native_title(home, thread_id, thread_row)
+    if custom or thread_row is None:
+        return custom
+    if any(
+        isinstance(item.data, MessageData) and item.data.role == "user" and not item.data.is_meta
+        for item in items
+    ):
+        return None
+    title = thread_row.get("title")
+    if not isinstance(title, str):
+        return None
+    return synthesize_conversation_title([{"type": "input_text", "text": title}])
+
+
 def _codex_thread_archived(
     home: Path, thread_row: dict[str, object] | None, rollout_path: Path
 ) -> bool:
@@ -1336,13 +1429,18 @@ def load_codex_session(
     *,
     codex_home: Path | None = None,
 ) -> LocalSessionImport:
-    """Load one Codex thread: thread-store rollout, inherited fork history, compaction items."""
+    """Load one Codex thread, by thread id or by the Omnigent id of a native session.
+
+    Reads the thread-store rollout, the fork history it inherits and its compaction items.
+    """
     homes = _codex_storage_homes(codex_home)
     rollouts = _codex_rollout_candidates(homes)
-    selected = _codex_thread_location(homes, session_id, rollouts)
-    if selected is None:
+    located = _codex_located_thread(
+        homes, session_id, rollouts, explicit_home=codex_home is not None
+    )
+    if located is None:
         raise SessionImportNotFoundError(f"Codex session {session_id!r} was not found")
-    rollout_path, home, thread_row = selected
+    thread_id, rollout_path, home, thread_row = located
 
     own_records = _codex_rollout_records(rollout_path)
     first = next(own_records, None)
@@ -1356,7 +1454,7 @@ def load_codex_session(
         _unique_paths((home, *homes)),
         rollouts,
         meta,
-        seen={own_ids[1] if own_ids is not None else session_id},
+        seen={own_ids[1] if own_ids is not None else thread_id},
     )
     items, workspace = _codex_items_from_records(
         chain(inherited, [] if first is None else [first], own_records)
@@ -1366,10 +1464,10 @@ def load_codex_session(
         raise SessionImportNotFoundError(f"Codex session {session_id!r} has no importable history")
     return LocalSessionImport(
         source="codex",
-        external_session_id=session_id,
+        external_session_id=thread_id,
         workspace=workspace,
         items=tuple(capped),
-        native_title=_codex_native_title(home, session_id, thread_row),
+        native_title=_codex_import_title(home, thread_id, thread_row, capped),
         archived=_codex_thread_archived(home, thread_row, rollout_path),
         trimmed=len(capped) < len(items),
     )
