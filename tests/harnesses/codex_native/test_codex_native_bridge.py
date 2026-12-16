@@ -1770,3 +1770,15 @@ def test_clear_bridge_state_removes_egress_certificate_failure(tmp_path: Path) -
     clear_bridge_state(bridge_dir)
 
     assert read_certificate_failure(bridge_dir) is None
+
+
+def test_clear_bridge_state_removes_compaction_model_failure(tmp_path: Path) -> None:
+    """A relaunched backend must not be replaced again for the old one's compaction failure."""
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    codex_native_bridge.record_compaction_model_failure(bridge_dir, "system.ai.gpt-6-astra")
+    assert codex_native_bridge.compaction_model_failure_recorded(bridge_dir)
+
+    clear_bridge_state(bridge_dir)
+
+    assert not codex_native_bridge.compaction_model_failure_recorded(bridge_dir)

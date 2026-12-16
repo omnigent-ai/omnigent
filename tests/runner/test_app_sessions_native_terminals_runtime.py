@@ -5063,38 +5063,50 @@ async def test_codex_discover_thread_and_forward_ends_a_still_starting_record_on
 
 
 @pytest.mark.parametrize(
-    ("role", "backend_alive", "startup_error", "expected"),
+    ("role", "backend_alive", "startup_error", "compaction_failed", "expected"),
     [
         # A healthy runner-owned pane is reused as before.
-        ("codex-native", True, False, True),
-        ("codex-native", False, False, True),
+        ("codex-native", True, False, False, True),
+        ("codex-native", False, False, False, True),
         # Backend alive but startup still pending (e.g. a sign-in prompt): reuse.
-        ("codex-native", True, True, True),
+        ("codex-native", True, True, False, True),
         # Backend gone after a recorded startup failure: replace on the next ensure.
-        ("codex-native", False, True, False),
+        ("codex-native", False, True, False, False),
+        # A backend that failed compacting on its previous model retries it every turn.
+        ("codex-native", True, False, True, False),
+        ("codex-native", False, False, True, False),
         # A generic terminal that merely shares the id is never the native TUI.
-        ("generic", True, False, False),
+        ("generic", True, False, False, False),
     ],
 )
-@pytest.mark.parametrize("rotated", [False, True], ids=["session-dir", "label-dir"])
+@pytest.mark.parametrize(
+    "launch", ["session-dir", "label-dir", "transferred", "transferred-after-relaunch"]
+)
 def test_codex_terminal_reuse_requires_a_live_backend_after_a_startup_failure(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     role: str,
     backend_alive: bool,
     startup_error: bool,
+    compaction_failed: bool,
     expected: bool,
-    rotated: bool,
+    launch: str,
 ) -> None:
     """
     After a recorded startup failure, a registered Codex pane with no live
     app-server is not reusable: every send would fail fast on the saved error,
     so the ensure must close it and launch again (which clears the record).
+    The same holds for a live app-server that failed compacting on its
+    previous model.
 
     A rotated session's record lives in the directory its launch used, its bridge
     id label's. A record under the session's own id (an earlier launch's) is stale
-    and must not count either way.
+    and must not count either way. A session that took over another session's
+    terminal is served by that session's backend and launch directory. After a relaunch
+    and another transfer, the earlier launch stays registered without a backend.
     """
+    from types import SimpleNamespace
+
     from omnigent.runner.app import _AUTO_CODEX_APP_SERVERS
     from omnigent.runner.native.orchestration import (
         _AUTO_CODEX_BRIDGE_DIRS,
@@ -5103,21 +5115,46 @@ def test_codex_terminal_reuse_requires_a_live_backend_after_a_startup_failure(
     from omnigent.runner.resource_registry import CODEX_NATIVE_TERMINAL_ROLE
 
     session_id = "6f2e1d0c9b8a47f6a5e4d3c2b1a09f8e"
+    transferred_from = "0c1d2e3f405162738495a6b7c8d9e0f1"
+    relaunched_by = "1d2e3f405162738495a6b7c8d9e0f1a2"
+    launch_session_id = {
+        "transferred": transferred_from,
+        "transferred-after-relaunch": relaunched_by,
+    }.get(launch, session_id)
+    socket_path = "ws://127.0.0.1:1"
     monkeypatch.setattr(codex_native_bridge, "_BRIDGE_ROOT", tmp_path / "codex-bridge")
-    bridge_id = _ROTATED_BRIDGE_ID if rotated else session_id
+    bridge_id = session_id if launch == "session-dir" else _ROTATED_BRIDGE_ID
     bridge_dir = codex_native_bridge.prepare_bridge_dir(bridge_id)
-    if rotated:
-        _AUTO_CODEX_BRIDGE_DIRS[session_id] = bridge_dir
-        if not startup_error:
+    if launch.startswith("transferred"):
+        codex_native_bridge.write_bridge_state(
+            bridge_dir,
+            codex_native_bridge.CodexNativeBridgeState(
+                session_id=session_id,
+                socket_path=socket_path,
+                thread_id="019e96aa-1111-7222-8333-444455556666",
+                codex_home=str(tmp_path / "codex-home"),
+            ),
+        )
+    if launch == "transferred-after-relaunch":
+        _AUTO_CODEX_BRIDGE_DIRS[transferred_from] = bridge_dir
+    if launch != "session-dir":
+        _AUTO_CODEX_BRIDGE_DIRS[launch_session_id] = bridge_dir
+        if not startup_error and not compaction_failed:
             codex_native_bridge.write_bridge_startup_error(
                 codex_native_bridge.prepare_bridge_dir(session_id),
                 "Stale record from an earlier launch.",
                 code="codex_thread_not_started",
             )
+        if not compaction_failed:
+            codex_native_bridge.record_compaction_model_failure(
+                codex_native_bridge.prepare_bridge_dir(session_id), "system.ai.gpt-6-astra"
+            )
     if startup_error:
         codex_native_bridge.write_bridge_startup_error(
             bridge_dir, "Codex stopped before it could start.", code="codex_thread_not_started"
         )
+    if compaction_failed:
+        codex_native_bridge.record_compaction_model_failure(bridge_dir, "system.ai.gpt-6-astra")
 
     class _Registry:
         def terminal_resource_role(self, _session_id: str, _terminal_id: str) -> str | None:
@@ -5127,12 +5164,14 @@ def test_codex_terminal_reuse_requires_a_live_backend_after_a_startup_failure(
         id="terminal_codex_main", type="terminal", session_id=session_id, name="Codex"
     )
     if backend_alive:
-        _AUTO_CODEX_APP_SERVERS[session_id] = object()  # type: ignore[assignment]
+        backend = SimpleNamespace(listen_url=socket_path)
+        _AUTO_CODEX_APP_SERVERS[launch_session_id] = backend  # type: ignore[assignment]
     try:
         assert _is_runner_owned_codex_terminal(_Registry(), view) is expected  # type: ignore[arg-type]
     finally:
-        _AUTO_CODEX_APP_SERVERS.pop(session_id, None)
-        _AUTO_CODEX_BRIDGE_DIRS.pop(session_id, None)
+        _AUTO_CODEX_APP_SERVERS.pop(launch_session_id, None)
+        _AUTO_CODEX_BRIDGE_DIRS.pop(launch_session_id, None)
+        _AUTO_CODEX_BRIDGE_DIRS.pop(transferred_from, None)
 
 
 @pytest.mark.asyncio

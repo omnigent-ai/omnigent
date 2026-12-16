@@ -996,55 +996,58 @@ _COMPACTION_PREFIX = (
 )
 
 
+_COMPACTION_RELAUNCH = (
+    "Your next message restarts Codex from this session's history and runs on gpt-6-1-sol."
+)
+
+
 @pytest.mark.parametrize(
-    ("code", "title", "cause_start", "remediation_start", "category"),
+    ("code", "title", "cause", "remediation", "category"),
     [
         (
             "budget_exhausted",
             "gpt-6-astra is over its AI gateway budget",
-            "The AI gateway refused a compaction request on gpt-6-astra: its budget is exhausted.",
-            "Fork this session",
+            "The AI gateway refused a compaction request on gpt-6-astra: its budget is exhausted. "
+            f"{_COMPACTION_RELAUNCH}",
+            "Send another message to continue on gpt-6-1-sol, or ask an admin to raise that "
+            "budget.",
             ErrorCategory.USER,
         ),
         (
             "codex_turn_error",
             "Codex can't compact on gpt-6-astra",
-            "gpt-6-astra rejected a compaction request. Codex retries it every turn",
-            "Fork this session",
+            f"gpt-6-astra rejected a compaction request. {_COMPACTION_RELAUNCH}",
+            "Send another message to continue on gpt-6-1-sol.",
             ErrorCategory.UPSTREAM,
         ),
         (
             "rate_limit_exceeded",
             "Codex can't compact on gpt-6-astra right now",
             f"{_COMPACTION_PREFIX}, and that model is temporarily unavailable.",
-            "Retry later",
+            "Retry to continue on gpt-6-1-sol. Omnigent restarts Codex from this session's "
+            "history, without the previous model.",
             ErrorCategory.UPSTREAM,
         ),
         (
             "transient_upstream_error",
             "Codex can't compact on gpt-6-astra right now",
             f"{_COMPACTION_PREFIX}, and that model is temporarily unavailable.",
-            "Retry later",
+            "Retry to continue on gpt-6-1-sol. Omnigent restarts Codex from this session's "
+            "history, without the previous model.",
             ErrorCategory.UPSTREAM,
         ),
     ],
 )
 def test_codex_compaction_model_failure_names_both_models_and_the_way_out(
-    code: str, title: str, cause_start: str, remediation_start: str, category: ErrorCategory
+    code: str, title: str, cause: str, remediation: str, category: ErrorCategory
 ) -> None:
     diagnosis = diagnose_codex_compaction_model_failure(
         code, compaction_model="system.ai.gpt-6-astra", selected_model="system.ai.gpt-6-1-sol"
     )
 
     assert diagnosis.title == title
-    assert diagnosis.cause.startswith(cause_start)
-    assert "gpt-6-1-sol" in diagnosis.cause
-    assert diagnosis.remediation is not None
-    assert diagnosis.remediation.startswith(remediation_start)
-    assert "fork" in diagnosis.remediation.lower()
-    assert "continue on gpt-6-1-sol" in diagnosis.remediation
-    # Only a budget can be raised; the other failures clear on their own or not at all.
-    assert ("raise that budget" in diagnosis.remediation) is (code == "budget_exhausted")
+    assert diagnosis.cause == cause
+    assert diagnosis.remediation == remediation
     assert diagnosis.category is category
 
 
