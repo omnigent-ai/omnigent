@@ -166,7 +166,7 @@ function sliceByCodePoint(str: string, limit: number): string {
 export const SessionSharedContext = createContext(false);
 
 /** A user message's raw text, minus runtime context and any sender prefix. */
-function userMessageBody(content: MessageContentBlock[]): string {
+function userMessageBody(content: readonly MessageContentBlock[]): string {
   const text = stripAutomationContext(joinTextBlocks(content));
   return codexAsyncQuestionReplyText(splitSessionMessageOrigin(text)?.body ?? text);
 }
@@ -176,9 +176,16 @@ export function userMessageOrigin(content: MessageContentBlock[]): SessionMessag
   return splitSessionMessageOrigin(stripAutomationContext(joinTextBlocks(content)));
 }
 
+// The turn rail revisits every prompt when only the assistant's preview changed.
+const userTextByContent = new WeakMap<readonly MessageContentBlock[], string>();
+
 /** A user message's text for reading and copying: mention markers become ``@name``. */
-export function extractUserText(content: MessageContentBlock[]): string {
-  return readableSentText(userMessageBody(content)).trimEnd();
+export function extractUserText(content: readonly MessageContentBlock[]): string {
+  const cached = userTextByContent.get(content);
+  if (cached !== undefined) return cached;
+  const text = readableSentText(userMessageBody(content)).trimEnd();
+  userTextByContent.set(content, text);
+  return text;
 }
 
 /** What Copy puts on the clipboard for a user message: a shell command keeps its `!`. */
@@ -257,7 +264,7 @@ function CollapsedSessionMessage({
   );
 }
 
-function joinTextBlocks(content: MessageContentBlock[]): string {
+function joinTextBlocks(content: readonly MessageContentBlock[]): string {
   return content
     .filter(isTextBlock)
     .map((c) => c.text)

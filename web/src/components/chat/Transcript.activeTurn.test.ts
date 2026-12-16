@@ -56,6 +56,33 @@ describe("buildTranscriptTurns", () => {
     expect(buildTranscriptTurns([...prefix, assistant("a1", `b${preview}`)], full)).not.toBe(full);
   });
 
+  it("does not reread unchanged prompts or markers as a reply streams", () => {
+    let reads = 0;
+    const trackedText = (value: string) => ({
+      type: "input_text" as const,
+      get text() {
+        reads++;
+        return value;
+      },
+    });
+    const prompt = { ...user("u0"), content: [trackedText("Review [Attached: src/app.ts]")] };
+    const marker = { ...user("m0"), content: [trackedText("[System: session resumed]")] };
+    const previous = buildTranscriptTurns([prompt, marker, assistant("a0", "start")]);
+
+    reads = 0;
+    const next = buildTranscriptTurns(
+      [{ ...prompt }, { ...marker }, assistant("a0", "started")],
+      previous,
+    );
+    expect(reads).toBe(0);
+    expect(next).toEqual([
+      { itemId: "u0", userText: "Review @src/app.ts", responsePreview: "started" },
+    ]);
+    expect(buildTranscriptTurns([systemUser("u0"), user("m0")], next)).toEqual([
+      { itemId: "m0", userText: "msg m0", responsePreview: "" },
+    ]);
+  });
+
   it("keeps the first nonblank assistant text as the preview and stops at the next turn", () => {
     const bubbles = [
       user("u0"),

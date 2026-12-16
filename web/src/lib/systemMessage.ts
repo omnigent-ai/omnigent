@@ -242,6 +242,9 @@ export function withoutAttachedMarkers(text: string): string {
   return text.replace(ATTACHED_RE, "").trim();
 }
 
+// Blocks and bubbles share immutable content arrays across streaming updates.
+const systemMarkerByContent = new WeakMap<readonly MessageContentBlock[], boolean>();
+
 /**
  * True when a user-role message is actually a runtime `[System: …]` marker
  * (task/timer/sub-agent notice, interrupt record) rather than a real user
@@ -252,16 +255,23 @@ export function withoutAttachedMarkers(text: string): string {
  * :param content: A user message block's content array.
  * :returns: ``true`` for a system marker, ``false`` for a real user message.
  */
-export function isSystemUserContent(content: MessageContentBlock[]): boolean {
+export function isSystemUserContent(content: readonly MessageContentBlock[]): boolean {
+  const cached = systemMarkerByContent.get(content);
+  if (cached !== undefined) return cached;
   const hasAttachments = content.some((c) => c.type === "input_image" || c.type === "input_file");
-  if (hasAttachments) return false;
+  if (hasAttachments) {
+    systemMarkerByContent.set(content, false);
+    return false;
+  }
   const text = withoutAttachedMarkers(
     content
       .filter(isTextBlock)
       .map((c) => c.text)
       .join(""),
   );
-  return parseSystemMessage(text) !== null;
+  const isSystem = parseSystemMessage(text) !== null;
+  systemMarkerByContent.set(content, isSystem);
+  return isSystem;
 }
 
 /**
