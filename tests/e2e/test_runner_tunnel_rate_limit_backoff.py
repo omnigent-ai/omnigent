@@ -339,7 +339,7 @@ def _wait_online(stack: ServerRunner, what: str) -> float:
 
 @pytest.mark.timeout(300)
 # Released runners before this fix redial a sustained 502 promptly forever.
-@pytest.mark.min_runner_version("0.26.0")
+@pytest.mark.min_runner_version("0.27.0")
 def test_runner_tunnel_backs_off_from_a_sustained_502_and_still_recycles_promptly(
     tmp_path: Path,
 ) -> None:
