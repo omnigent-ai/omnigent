@@ -194,8 +194,8 @@ def test_a_space_tab_left_for_another_tab_comes_back_as_it_was(
     first_load = loaded.inner_text()
     space_frame(page).get_by_label("Draft").fill("half written thought")
 
-    # Another tab takes the sidebar: the space's frame leaves the screen, still loaded.
-    page.keyboard.press("ControlOrMeta+Alt+Shift+KeyN")
+    # Send the workspace shortcut from the tab, outside the draft's iframe.
+    tab.press("ControlOrMeta+Alt+Shift+KeyN")
     expect(tab).to_have_attribute("aria-selected", "false", timeout=_UI_MS)
     expect(parked_space_frames(page)).to_have_count(1, timeout=_UI_MS)
 
