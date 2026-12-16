@@ -15,7 +15,7 @@
 // automatic dot for a turn finishing after load always works, and a
 // null server seed can no longer permanently disable a row's dot.
 
-import { useEffect, useRef, useSyncExternalStore } from "react";
+import { useEffect, useLayoutEffect, useRef, useSyncExternalStore } from "react";
 
 import {
   readHoldNotificationsForBackgroundWork,
@@ -125,6 +125,8 @@ const seeded = new Set<string>();
 // and an early "seen" PUT would clobber an explicit unread the server is
 // about to hand us. Explicit user actions still apply.
 let hydrated = false;
+// The persistent shell observes navigation even while the chat view is unmounted.
+let conversationOpenedByNavigation: string | undefined;
 
 export function nowSeconds(): number {
   return Math.floor(Date.now() / 1000);
@@ -312,9 +314,20 @@ export function seedReadState(conversations: readonly ReadStateSeed[]): void {
  * (possibly empty) list arrives we must NOT seed or flip `hydrated`, or the
  * transient empty list on a deep-link/reload would release the mark-seen
  * gate before the server's `viewer_*` read-state is known — clobbering a
- * cross-device unread (the very race the gate guards).
+ * cross-device unread (the very race the gate guards). The persistent shell
+ * passes its active conversation to distinguish navigation from a chat reload.
  */
-export function useSeedReadState(conversations: readonly ReadStateSeed[] | undefined): void {
+export function useSeedReadState(
+  conversations: readonly ReadStateSeed[] | undefined,
+  activeConversationId?: string,
+): void {
+  const previousConversationId = useRef(activeConversationId);
+  useLayoutEffect(() => {
+    if (previousConversationId.current !== activeConversationId) {
+      conversationOpenedByNavigation = activeConversationId;
+      previousConversationId.current = activeConversationId;
+    }
+  }, [activeConversationId]);
   useEffect(() => {
     if (conversations === undefined) return;
     seedReadState(conversations);
@@ -336,6 +349,7 @@ export function resetReadStateForTests(): void {
   deferredSeeds.clear();
   seeded.clear();
   hydrated = false;
+  conversationOpenedByNavigation = undefined;
   try {
     globalThis.localStorage?.removeItem(STORAGE_KEY);
   } catch {
@@ -579,18 +593,17 @@ export function useMarkConversationSeen(
   // the id alone: a poll bumping `updatedAt` while the thread stays
   // open must NOT re-clear an override the user just set on it.
   //
-  // The very first mount is skipped: an initial page load / reload while
-  // sitting on a thread must NOT clear the hydrated explicit-unread
-  // override (otherwise the dot you set silently vanishes on refresh).
-  // ChatPage stays mounted across in-app /c/:id navigations, so this ref
-  // only resets on a real reload — genuine reopens (the id changing while
-  // mounted) still clear, matching "reopen = read".
+  // Preserve unread on a real page load/reload, but not when navigating from
+  // another page mounts a fresh chat view. The shell distinguishes that open
+  // from a reload even when the previous page had no chat mounted.
   const isInitialMount = useRef(true);
   useEffect(() => {
     const wasInitial = isInitialMount.current;
     isInitialMount.current = false;
     if (!conversationId) return;
-    if (wasInitial) return;
+    if (wasInitial && conversationOpenedByNavigation !== conversationId) return;
+    if (conversationOpenedByNavigation === conversationId)
+      conversationOpenedByNavigation = undefined;
     clearUnreadOverride(conversationId);
   }, [conversationId]);
 

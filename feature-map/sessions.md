@@ -458,7 +458,9 @@ the header menu), and each place is a separate entry point.
   unread dot offers Mark as read instead. Bulk selection also offers these actions.
   Reading a session or marking it read or unread usually reaches the user's other
   open clients on their next session-list update, without a reload (best-effort
-  while read state lives in server memory).
+  while read state lives in server memory). Opening an explicitly-unread session
+  from Inbox or another page clears its unread state on both clients; reloading
+  that session without navigating away keeps it unread.
   Unread sessions are not listed in the Inbox and add nothing to its sidebar
   badge; their approvals and questions still are and do
   (`tests/e2e_ui/approvals/test_inbox_unread.py`).

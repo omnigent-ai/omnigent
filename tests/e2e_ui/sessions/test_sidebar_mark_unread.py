@@ -201,7 +201,7 @@ def test_marking_unread_on_one_client_lights_the_dot_on_another_open_client(
     seeded_session: tuple[str, str],
     reload_other_client: bool,
 ) -> None:
-    """Mark as unread on one client lights the dot on the user's other client, live or reloaded."""
+    """An unread mark reaches the other client, and reopening from Inbox clears it on both."""
     base_url, session_id = seeded_session
 
     with user_page(browser, headers={}, **browser_context_args) as other:
@@ -222,4 +222,11 @@ def test_marking_unread_on_one_client_lights_the_dot_on_another_open_client(
             other.reload()
         expect(unread_dot(sidebar_row(other, session_id))).to_be_visible(
             timeout=10_000 if reload_other_client else _OTHER_CLIENT_TIMEOUT_MS
+        )
+
+        page.bring_to_front()
+        row.locator(f'a[href="/c/{session_id}"]').click()
+        expect(unread_dot(row)).to_have_count(0)
+        expect(unread_dot(sidebar_row(other, session_id))).to_have_count(
+            0, timeout=_OTHER_CLIENT_TIMEOUT_MS
         )

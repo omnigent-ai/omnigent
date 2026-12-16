@@ -495,6 +495,43 @@ describe("useMarkConversationSeen", () => {
     expect(mod.isConversationUnseen("conv-1", 5_000, "idle")).toBe(true);
   });
 
+  it("clears an explicit unread when opening from Inbox mounts a new chat view", async () => {
+    const mod = await loadFresh();
+    const rows = [{ id: "conv-1", viewer_last_seen: 4_999, viewer_unread: true }];
+    setWindowFocused(true);
+    vi.useFakeTimers({ now: 9_000_000 });
+    const observer = renderHook(
+      ({ id }: { id: string | undefined }) => mod.useSeedReadState(rows, id),
+      { initialProps: { id: undefined as string | undefined } },
+    );
+
+    observer.rerender({ id: "conv-1" });
+    renderHook(() => mod.useMarkConversationSeen("conv-1", 5_000));
+
+    expect(mod.isExplicitlyUnread("conv-1")).toBe(false);
+    expect(mod.isConversationUnseen("conv-1", 5_000, "idle")).toBe(false);
+  });
+
+  it("keeps a reloaded thread explicitly unread until a later navigation reopens it", async () => {
+    const mod = await loadFresh();
+    const rows = [{ id: "conv-1", viewer_last_seen: 4_999, viewer_unread: true }];
+    setWindowFocused(true);
+    vi.useFakeTimers({ now: 9_000_000 });
+    const observer = renderHook(
+      ({ id }: { id: string | undefined }) => mod.useSeedReadState(rows, id),
+      { initialProps: { id: "conv-1" as string | undefined } },
+    );
+    const chat = renderHook(() => mod.useMarkConversationSeen("conv-1", 5_000));
+    expect(mod.isExplicitlyUnread("conv-1")).toBe(true);
+
+    chat.unmount();
+    observer.rerender({ id: undefined });
+    observer.rerender({ id: "conv-1" });
+    renderHook(() => mod.useMarkConversationSeen("conv-1", 5_000));
+    expect(mod.isExplicitlyUnread("conv-1")).toBe(false);
+    expect(mod.isConversationUnseen("conv-1", 5_000, "idle")).toBe(false);
+  });
+
   it("clears the override on a genuine in-app reopen (id changes while mounted)", async () => {
     const mod = await loadFresh();
     mod.seedReadState([{ id: "conv-1", viewer_last_seen: 4_999, viewer_unread: true }]);
