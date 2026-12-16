@@ -3,6 +3,7 @@ import { useInfiniteQuery } from "@tanstack/react-query";
 import { useMemo } from "react";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { listSharedFactoryProjects } from "@/lib/factoryApi";
+import { isLastingRefusal } from "@/lib/queryRetry";
 import { ApiError } from "@/lib/sessionsApi";
 import { PROJECTS_REFETCH_INTERVAL_MS } from "./useConversations";
 
@@ -20,7 +21,8 @@ export function useSidebarSharedProjects(enabled: boolean) {
     initialPageParam: null as string | null,
     getNextPageParam: (page) => page.next_cursor ?? undefined,
     enabled: available,
-    refetchInterval: PROJECTS_REFETCH_INTERVAL_MS,
+    refetchInterval: (current) =>
+      isLastingRefusal(current.state.error) ? false : PROJECTS_REFETCH_INTERVAL_MS,
     staleTime: 0,
     retry: false,
   });
