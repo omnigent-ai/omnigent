@@ -35,6 +35,9 @@ const MIN_PASS_GAP_MS = 1_000;
 export function startTransientReadRecovery(queryClient: QueryClient): () => void {
   const cache = queryClient.getQueryCache();
   let timer: ReturnType<typeof setTimeout> | undefined;
+  // When the pending pass comes, and whether it's a paced wait after a cut-short pass.
+  let timerAt = 0;
+  let timerPaced = false;
   let running = false;
   let stopped = false;
 
@@ -74,14 +77,23 @@ export function startTransientReadRecovery(queryClient: QueryClient): () => void
 
   // `paced`: the last pass was cut short (a read failed again, the flag is off, the
   // page is rate limited), so the next waits a whole backoff, keeping it to one
-  // request per pass; otherwise the next comes when the first read is due.
+  // request per pass; otherwise the next comes when the first read is due. A read
+  // that comes due before a pending unpaced pass (one waiting out a long
+  // Retry-After) moves that pass up; a paced wait is kept.
   const schedule = (paced: boolean): void => {
-    if (stopped || running || timer !== undefined || !transientReadRetriesEnabled()) return;
+    if (stopped || running || !transientReadRetriesEnabled()) return;
+    if (timer !== undefined && timerPaced) return;
     const reads = failedReads();
     if (reads.length === 0) return;
     const firstReady = Math.min(...reads.map((query) => readyAt.get(query) ?? 0));
     const floorMs = paced ? queryRetryDelay(QUERY_READ_BUDGET_RETRIES, null) : rateLimitWaitMs();
     const wait = Math.max(floorMs, firstReady - Date.now(), MIN_PASS_GAP_MS);
+    if (timer !== undefined) {
+      if (Date.now() + wait >= timerAt) return;
+      clearTimeout(timer);
+    }
+    timerAt = Date.now() + wait;
+    timerPaced = paced;
     timer = setTimeout(() => {
       timer = undefined;
       void pass();

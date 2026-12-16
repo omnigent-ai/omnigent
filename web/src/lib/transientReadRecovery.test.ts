@@ -113,6 +113,20 @@ describe("startTransientReadRecovery", () => {
     expect(client.getQueryState(["a"])?.status).toBe("error");
   });
 
+  it("keeps the paced wait after a pass that failed again, though new server info arrives", async () => {
+    const reads = ["a", "b"].map((key) => onScreen(key, badGateway));
+    await settle(GIVE_UP_MS);
+    const sent = () => reads.reduce((total, read) => total + read.mock.calls.length, 0);
+    await settle(PASS_MS);
+    expect(sent()).toBe(2 * GAVE_UP + 1);
+    // "b" is past due, but the pass that just failed set a whole backoff.
+    setFlag(true);
+    await settle(PASS_MS - 1_000);
+    expect(sent()).toBe(2 * GAVE_UP + 1);
+    await settle(1_000);
+    expect(sent()).toBe(2 * GAVE_UP + 2);
+  });
+
   it("doesn't let one route that stays down hold back the others", async () => {
     const down = onScreen("down", badGateway);
     await settle(GIVE_UP_MS);
@@ -214,6 +228,29 @@ describe("startTransientReadRecovery", () => {
     expect(read).toHaveBeenCalledTimes(GAVE_UP);
     await settle(10_000);
     expect(read).toHaveBeenCalledTimes(GAVE_UP + 1);
+  });
+
+  it("doesn't hold a read due sooner behind a pass waiting out another's Retry-After", async () => {
+    let up = false;
+    const hinted = onScreen("hinted", async () => {
+      if (!up) throw new ApiError("Service Unavailable", 503, null, 60_000);
+      return "data";
+    });
+    await settle(GIVE_UP_MS);
+    const plain = onScreen("plain", async () => {
+      if (!up) throw new Error("502 Bad Gateway");
+      return "data";
+    });
+    await settle(GIVE_UP_MS);
+    up = true;
+    // Its own 30 s, not the hinted read's 67.5 s.
+    await settle(PASS_MS);
+    expect(client.getQueryData(["plain"])).toBe("data");
+    expect(plain).toHaveBeenCalledTimes(GAVE_UP + 1);
+    expect(hinted).toHaveBeenCalledTimes(GAVE_UP);
+    // The hinted read still waits out its hint, then loads.
+    await settle(40_000);
+    expect(client.getQueryData(["hinted"])).toBe("data");
   });
 
   it("holds a read until its own Retry-After, even when an earlier pass is due", async () => {
