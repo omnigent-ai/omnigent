@@ -82,7 +82,7 @@ environment at provision time, so secrets never live in config files. The
 server's managed-host config (``sandbox.boxlite.env``) takes precedence when
 set."""
 
-# Resources for the box. Matches the Modal / Daytona launchers: 2 vCPU / 4 GiB
+# Resources for the box. Matches the Modal launcher: 2 vCPU / 4 GiB
 # is enough for a host running one interactive session.
 _SANDBOX_CPU: int = 2
 _SANDBOX_MEMORY_MIB: int = 4096
