@@ -121,6 +121,15 @@ class SpaceOwnership(ABC):
             except Exception:
                 _logger.exception("space ownership listener failed")
 
+    def writers_publish(self) -> bool:
+        """Whether every writer for each space publishes to its owner's local stream.
+
+        Opt in only after legacy writers have drained. Before rollback, withdraw this
+        guarantee and wait for live streams to close before admitting legacy writes.
+        A write fence alone does not establish publication coverage.
+        """
+        return False
+
     def writers_fenced(self) -> bool:
         """Whether every process that could write Spaces data runs the write fence, so this
         process may serve cached reads. ``False`` by default: a provider must attest, under the
@@ -204,6 +213,9 @@ class SingleProcessOwnership(SpaceOwnership):
 
     def owns(self, space_id: str) -> bool | None:  # noqa: ARG002
         return True
+
+    def writers_publish(self) -> bool:
+        return self._attested
 
     def writers_fenced(self) -> bool:
         return self._attested

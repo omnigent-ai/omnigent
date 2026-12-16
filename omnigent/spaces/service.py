@@ -108,6 +108,9 @@ MAX_HTML_BYTES = 1024 * 1024
 # Verified published revisions, kept per process: each data call would otherwise re-read and
 # re-hash its revision. Bounded by the canonical size of the entries.
 MAX_VERIFIED_REVISION_BYTES = 8 * 1024 * 1024
+# The same revisions without their frontend: what a data call or a socket's authorization
+# reads, so it never parses the HTML, which can be a megabyte. Bounded the same way.
+MAX_DESCRIBED_REVISION_BYTES = 2 * 1024 * 1024
 # The data calls that write; the router's admission classifies RPCs by the same set.
 DATA_WRITE_METHODS: frozenset[str] = frozenset(
     {"data.v1.create", "data.v1.replace", "data.v1.delete"}
@@ -280,41 +283,69 @@ def canonical_bytes(value: Any) -> bytes:
         raise InvalidInput("Expected a finite JSON value") from exc
 
 
-# Canonical JSON of each verified revision; a hit parses a fresh object, never a shared one.
-_verified_revisions: OrderedDict[tuple[str, str, str], bytes] = OrderedDict()
-_verified_revision_bytes = 0
-_verified_revisions_lock = threading.Lock()
+class _CanonicalCache:
+    """Canonical JSON by key, least recently used first out past a byte budget, read when used.
+    A hit parses a fresh object, never a shared one. Safe from any thread."""
+
+    def __init__(self, budget: Callable[[], int]) -> None:
+        self._budget = budget
+        self._entries: OrderedDict[tuple[str, str, str], bytes] = OrderedDict()
+        self._bytes = 0
+        self._lock = threading.Lock()
+
+    @property
+    def held_bytes(self) -> int:
+        return self._bytes
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._bytes = 0
+
+    def get(self, key: tuple[str, str, str]) -> dict | None:
+        with self._lock:
+            content = self._entries.get(key)
+            if content is None:
+                return None
+            self._entries.move_to_end(key)
+        return json.loads(content)
+
+    def put(self, key: tuple[str, str, str], content: bytes) -> None:
+        budget = self._budget()
+        if len(content) > budget:
+            return
+        with self._lock:
+            previous = self._entries.pop(key, None)
+            if previous is not None:
+                self._bytes -= len(previous)
+            self._entries[key] = content
+            self._bytes += len(content)
+            while self._bytes > budget:
+                _, evicted = self._entries.popitem(last=False)
+                self._bytes -= len(evicted)
+
+
+# Each key names the space, the revision and the digest the publication names, so a republish or
+# another space never matches it.
+_verified_revisions = _CanonicalCache(lambda: MAX_VERIFIED_REVISION_BYTES)
+_described_revisions = _CanonicalCache(lambda: MAX_DESCRIBED_REVISION_BYTES)
+
+
+def _check_approved_capabilities(publication: dict) -> None:
+    approved = publication["value"].get("approved_capabilities", [])
+    if not isinstance(approved, list) or any(not isinstance(item, str) for item in approved):
+        raise CorruptData("Published capabilities are invalid")
 
 
 def _verified_revision(space_id: str, revision_id: str, digest: str) -> dict | None:
-    """A revision already checked against this digest. The key names the space, the revision and
-    the digest the publication names, so a republish or another space never matches it."""
-    key = (space_id, revision_id, digest)
-    with _verified_revisions_lock:
-        content = _verified_revisions.get(key)
-        if content is None:
-            return None
-        _verified_revisions.move_to_end(key)
-    return json.loads(content)
+    """A revision already checked against this digest."""
+    return _verified_revisions.get((space_id, revision_id, digest))
 
 
 def _remember_verified_revision(
     space_id: str, revision_id: str, digest: str, content: bytes
 ) -> None:
-    global _verified_revision_bytes
-    size = len(content)
-    if size > MAX_VERIFIED_REVISION_BYTES:
-        return
-    key = (space_id, revision_id, digest)
-    with _verified_revisions_lock:
-        previous = _verified_revisions.pop(key, None)
-        if previous is not None:
-            _verified_revision_bytes -= len(previous)
-        _verified_revisions[key] = content
-        _verified_revision_bytes += size
-        while _verified_revision_bytes > MAX_VERIFIED_REVISION_BYTES:
-            _, evicted = _verified_revisions.popitem(last=False)
-            _verified_revision_bytes -= len(evicted)
+    _verified_revisions.put((space_id, revision_id, digest), content)
 
 
 def _requested_by(value: Any) -> str | None:
@@ -840,8 +871,13 @@ class SpaceService:
         sessions: SessionStateReader | None = None,
         display_names: Callable[[Sequence[str]], dict[str, str]] | None = None,
         cache: SpaceCache | None = None,
+        publish: Callable[[str, str, dict, str], None] | None = None,
+        denied: Callable[[str], None] | None = None,
+        memoize_access: bool = False,
         on_repair: Callable[[str], None] | None = None,
+        on_commit: Callable[[str], None] | None = None,
         on_gone: Callable[[str], None] | None = None,
+        on_access_lost: Callable[[str], None] | None = None,
         cached_space: str | None = None,
         on_created: Callable[[str], None] | None = None,
     ) -> None:
@@ -855,6 +891,9 @@ class SpaceService:
             ``None`` shows the IDs.
         :param cache: The owner's cache, when this process owns the space; ``None`` reads
             the store directly.
+        :param publish: Called as ``publish(space_id, scope, change, viewer_key)`` after each
+            committed data write, to push it to watching sockets; ``None`` pushes nothing. The
+            viewer key includes the registration, so a name registered again is someone else.
         :param cached_space: The one space *cache* serves, the one the request was admitted
             for; any other space this service reads is read from the store. ``None`` lets the
             cache serve every space, for a caller that owns them all.
@@ -868,13 +907,22 @@ class SpaceService:
         self.sessions = sessions
         self._display_names = display_names
         self._cache = cache
+        self._memoize_access = memoize_access
+        self._change_publisher = publish
+        self._denied = denied
         self._cached_space = cached_space
         self._on_created = on_created
         # Called with a space ID after this request repaired its settings, so any process
         # cache that holds the old settings drops them. Reads with no cache still repair.
         self._on_repair = on_repair
+        # Called before an uncached write publishes its change, so a process cache that still
+        # holds the replaced values drops them first.
+        self._on_commit = on_commit
         # Called with a space ID when this request deletes it, so its cached state is dropped.
         self._on_gone = on_gone
+        # Called with a space ID whose grants this request removed while the space stayed (a
+        # delete that did not finish), so the viewers watching it are checked again.
+        self._on_access_lost = on_access_lost
         self._salts: dict[str, str] = {}
 
     # -- resolving spaces and permissions ------------------------------------
@@ -882,6 +930,44 @@ class SpaceService:
     def _resolve(self, app_id: Any) -> tuple[Space, SpacePermissions]:
         if not is_space_id(app_id):
             raise NotFound("Space not found")
+        if self._cache is not None or self._memoize_access:
+            # One service may answer several calls of one request; the viewer's access is
+            # resolved once for the space rather than once per call.
+            memo: dict[str, tuple[Space, SpacePermissions]] = self.__dict__.setdefault(
+                "_resolved", {}
+            )
+            if app_id in memo:
+                return memo[app_id]
+            resolved = self._resolve_uncached(app_id)
+            memo[app_id] = resolved
+            return resolved
+        return self._resolve_uncached(app_id)
+
+    def can_read(self, app_id: str) -> bool:
+        """Whether the viewer may read the space now. Refuses without distinguishing a missing
+        space from one the viewer cannot read, as every other call does."""
+        try:
+            self._resolve(app_id)
+        except NotFound:
+            return False
+        return True
+
+    def require_data_read(self, app_id: str, revision_id: Any) -> None:
+        """Check, as a ``data.v1`` read call does, that the viewer may read records of *app_id*
+        through *revision_id*: the space is readable, *revision_id* is its published revision,
+        and that revision declares and has approved ``data.read``.
+
+        :raises InvalidInput: *revision_id* is not a revision ID.
+        :raises NotFound: The space is missing, unreadable, or not published.
+        :raises FrontendRevisionChanged: Another revision is published.
+        :raises SpaceError: ``PERMISSION_DENIED`` (403) without an approved ``data.read``.
+        """
+        _space, _permissions, revision, publication = self._active(
+            app_id, _revision_id(revision_id), frontend=False
+        )
+        _require_approved(revision, publication, "data.read")
+
+    def _resolve_uncached(self, app_id: str) -> tuple[Space, SpacePermissions]:
         space = self._record(app_id)
         if space is None:
             # Deleting a space can't reach the folders other users keep for it; each goes
@@ -890,6 +976,8 @@ class SpaceService:
             raise NotFound("Space not found")
         permissions = self.access.permissions(self.viewer.user_id, space)
         if not permissions.read:
+            if self._denied is not None:
+                self._denied(space.id)
             raise NotFound("Space not found")
         return space, permissions
 
@@ -906,17 +994,31 @@ class SpaceService:
         return self._cached(space, self.store.space_files(space.id), "shared")
 
     def _delete_store(self, space_id: str) -> None:
-        """Delete the space from the store. A delete can commit and then raise, so the owner
-        cache forgets the space either way."""
+        """Delete the space from the store, once its grants are removed. A delete can commit and
+        then raise, so the owner cache forgets the space either way, but it is reported gone only
+        once it is no longer found. A delete that left the space (refused by its write fence, or
+        failed before it moved) keeps its sockets; its grants are gone, so their holders'
+        access is checked again."""
         try:
             self.store.delete(space_id)
-        finally:
-            self._forget_deleted(space_id)
+        except BaseException:
+            try:
+                intact = self.store.get(space_id) is not None
+            except Exception:  # noqa: BLE001 - absence is not established: not reported gone
+                intact = True
+            self._forget_deleted(space_id, gone=not intact)
+            if intact and self._on_access_lost is not None:
+                self._on_access_lost(space_id)
+            raise
+        self._forget_deleted(space_id)
 
-    def _forget_deleted(self, space_id: str) -> None:
-        """Drop the owner cache's state for a space this request deleted: through the request's
-        *on_gone* hook (the routes wire it to the owner cache), else through its own cache."""
-        if self._on_gone is not None:
+    def _forget_deleted(self, space_id: str, *, gone: bool = True) -> None:
+        """Drop the owner cache's state for a space this request deleted, and what this service
+        resolved for it. With *gone*, through the request's *on_gone* hook (the routes wire it to
+        drop the owner cache and end the space's push sockets); else through its own cache."""
+        self.__dict__.get("_resolved", {}).pop(space_id, None)
+        self.__dict__.get("_publications", {}).pop(space_id, None)
+        if gone and self._on_gone is not None:
             self._on_gone(space_id)
         elif self._cache is not None:
             self._cache.drop_space(space_id)
@@ -999,6 +1101,15 @@ class SpaceService:
         return ImmutableDocumentStore(self._files(space), "code/state", limits=_STATE_STORE_LIMITS)
 
     def _publication(self, space: Space) -> dict | None:
+        if self._memoize_access:
+            # One subscribe's snapshot reads the publication once, for all its collections.
+            memo: dict[str, dict | None] = self.__dict__.setdefault("_publications", {})
+            if space.id not in memo:
+                memo[space.id] = self._publication_uncached(space)
+            return memo[space.id]
+        return self._publication_uncached(space)
+
+    def _publication_uncached(self, space: Space) -> dict | None:
         publication = self._state(space).get("publication", "current")
         return publication.to_dict() if publication is not None else None
 
@@ -2524,7 +2635,7 @@ class SpaceService:
         return self._app(space, permissions)
 
     def _active(
-        self, app_id: str, requested_revision: str | None = None
+        self, app_id: str, requested_revision: str | None = None, *, frontend: bool = True
     ) -> tuple[Space, SpacePermissions, dict, dict]:
         space, permissions = self._resolve(app_id)
         publication = self._publication(space)
@@ -2533,18 +2644,34 @@ class SpaceService:
         return (
             space,
             permissions,
-            self._published(space, publication, requested_revision),
+            self._published(space, publication, requested_revision, frontend=frontend),
             publication,
         )
 
     def _published(
-        self, space: Space, publication: dict, requested_revision: str | None = None
+        self,
+        space: Space,
+        publication: dict,
+        requested_revision: str | None = None,
+        *,
+        frontend: bool = True,
     ) -> dict:
-        """The published revision, checked against its publication."""
+        """The published revision, checked against its publication. Without *frontend*, the
+        revision without its HTML, which is all a data call needs: kept per process, so a warm
+        call never parses the HTML."""
         revision_id = publication["value"]["revision_id"]
         if requested_revision is not None and requested_revision != revision_id:
             raise FrontendRevisionChanged(revision_id)
         digest = publication["value"]["digest"]
+        if not frontend:
+            key = (space.id, revision_id, digest)
+            described = _described_revisions.get(key)
+            if described is None:
+                full = self._published(space, publication, requested_revision)
+                described = {name: value for name, value in full.items() if name != "html"}
+                _described_revisions.put(key, canonical_bytes(described))
+            _check_approved_capabilities(publication)
+            return described
         revision = _verified_revision(space.id, revision_id, digest)
         if revision is None:
             try:
@@ -2556,9 +2683,7 @@ class SpaceService:
             if hashlib.sha256(content).hexdigest() != digest:
                 raise CorruptData("Published frontend content changed outside the space service")
             _remember_verified_revision(space.id, revision_id, digest, content)
-        approved = publication["value"].get("approved_capabilities", [])
-        if not isinstance(approved, list) or any(not isinstance(item, str) for item in approved):
-            raise CorruptData("Published capabilities are invalid")
+        _check_approved_capabilities(publication)
         return revision
 
     def content(self, app_id: str) -> dict:
@@ -3093,7 +3218,9 @@ class SpaceService:
     def rpc(self, app_id: str, revision_id: Any, method: Any, params: Any) -> Any:
         """A data call from space code (or an agent's ``sys_space_records``); records'
         authors come back as the space-scoped IDs its code sees as the viewer's."""
-        space, permissions, revision, publication = self._active(app_id, _revision_id(revision_id))
+        space, permissions, revision, publication = self._active(
+            app_id, _revision_id(revision_id), frontend=False
+        )
         viewer_write = (
             method in DATA_WRITE_METHODS
             and isinstance(params, dict)
@@ -3104,6 +3231,39 @@ class SpaceService:
         with self._writing_own_files() if viewer_write else contextlib.nullcontext():
             result = self._rpc(space, permissions, revision, publication, method, params)
         return self._for_space_code(space, result)
+
+    def _committed_hook(
+        self, space: Space, revision: dict
+    ) -> Callable[[str, str, str, bool], None] | None:
+        """Pushes each committed record change of a data write to watching sockets.
+
+        Called from the document store at its commit point, so it covers cascades and guard writes,
+        and not replays. Off (no publisher) it is ``None``.
+        """
+        publisher = self._change_publisher
+        if publisher is None:
+            return None
+        scopes = revision.get("collection_scopes", {})
+
+        def committed(collection: str, record_id: str, version: str, deleted: bool) -> None:
+            if self._cache is None and self._on_commit is not None:
+                self._on_commit(space.id)
+            scope = "viewer" if collection in scopes else "shared"
+            change = {
+                "collection": collection,
+                "id": record_id,
+                "version": version,
+                "deleted": deleted,
+                # The revision the write was authorized under; a socket subscribed under another
+                # one is re-checked instead of being sent the change.
+                "revision": revision["id"],
+            }
+            try:
+                publisher(space.id, scope, change, self.viewer.key)
+            except Exception:  # noqa: BLE001 - the write is committed; the push is best effort
+                _log.warning("could not push a committed space change", exc_info=True)
+
+        return committed
 
     def _changes(self, space: Space, revision: dict, params: dict) -> dict:
         """Which collections of the published space moved since the cursor in ``since``.
@@ -3190,7 +3350,13 @@ class SpaceService:
             files, root = self._own(space, writing=method in writes), VIEWER_DATA_ROOT
         else:
             files, root = self._files(space), "data"
-        store = ImmutableDocumentStore(files, root, limits=_DATA_STORE_LIMITS, track_changes=True)
+        store = ImmutableDocumentStore(
+            files,
+            root,
+            limits=_DATA_STORE_LIMITS,
+            track_changes=True,
+            committed=self._committed_hook(space, revision),
+        )
         # Each scope's rules are enforced over that scope's records: a viewer's unique values
         # and limits count only their own.
         rules = [

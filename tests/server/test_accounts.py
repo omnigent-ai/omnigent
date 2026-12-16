@@ -24,7 +24,9 @@ not just structure, each test fails if its feature is deleted.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import secrets
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -33,6 +35,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
+from omnigent.db.db_models import workspace_scope
 from omnigent.server.accounts_bootstrap import (
     bootstrap_admin,
     resolve_admin_username,
@@ -54,6 +57,7 @@ from omnigent.server.passwords import (
 from omnigent.stores.permission_store.sqlalchemy_store import (
     SqlAlchemyPermissionStore,
 )
+from omnigent.stores.space_store.local import LocalSpaceStore
 
 
 @pytest.fixture(autouse=True)
@@ -959,6 +963,8 @@ def _build_accounts_app(
     *,
     init_admin_password: str | None,
     db_uri: str | None = None,
+    spaces_root: Path | None = None,
+    permission_store_class: type[SqlAlchemyPermissionStore] = SqlAlchemyPermissionStore,
 ) -> Iterator[TestClient]:
     """Build a production-shaped accounts-mode app + TestClient.
 
@@ -973,6 +979,10 @@ def _build_accounts_app(
         with it (admin exists, no setup pending). When ``None``, no
         admin is created and ``/v1/info`` reports ``needs_setup``.
     :param db_uri: An isolated database, or None to migrate a fresh SQLite file.
+    :param spaces_root: Serve spaces from a store there, and let a request name its workspace
+        in :data:`_WORKSPACE_HEADER`, as a multi-tenant deployment's middleware scopes it.
+    :param permission_store_class: The permission store, the SQL one unless a case shares
+        spaces (see ``tests/spaces/grant_store.py``).
     """
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / ".omnigent"))
@@ -1016,7 +1026,7 @@ def _build_accounts_app(
 
     get_or_create_engine(db_url)
     telemetry.init()
-    permission_store = SqlAlchemyPermissionStore(db_url)
+    permission_store = permission_store_class(db_url)
     agent_store = SqlAlchemyAgentStore(db_url)
     conversation_store = SqlAlchemyConversationStore(db_url)
     file_store = SqlAlchemyFileStore(db_url)
@@ -1039,7 +1049,14 @@ def _build_accounts_app(
     # internally so the internal hosted product can opt out by
     # passing None.
     account_store = SqlAlchemyAccountStore(db_url)
+    from omnigent.spaces.ownership import SingleProcessOwnership
+
+    class PublishingOwner(SingleProcessOwnership):
+        def writers_publish(self) -> bool:
+            return True
+
     app = create_app(
+        space_ownership=PublishingOwner() if spaces_root else None,
         agent_store=agent_store,
         file_store=file_store,
         conversation_store=conversation_store,
@@ -1050,9 +1067,31 @@ def _build_accounts_app(
         host_store=host_store,
         auth_provider=auth_provider,
         account_store=account_store,
+        **({"space_store": LocalSpaceStore(str(spaces_root))} if spaces_root else {}),
     )
+    if spaces_root is not None:
+        app.add_middleware(_WorkspaceFromHeader)
     with TestClient(app) as client:
         yield client
+
+
+_WORKSPACE_HEADER = "x-test-workspace"
+
+
+class _WorkspaceFromHeader:
+    """Scope each request to the workspace its :data:`_WORKSPACE_HEADER` names, as a
+    multi-tenant deployment's middleware does; requests without it keep the default."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
+        named = dict(scope.get("headers") or []).get(_WORKSPACE_HEADER.encode())
+        if named is None:
+            await self.app(scope, receive, send)
+            return
+        with workspace_scope(int(named)):
+            await self.app(scope, receive, send)
 
 
 @pytest.fixture
@@ -1073,6 +1112,263 @@ def accounts_app(
 def accounts_app_fresh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
     """Keep the setup lockout check on a newly migrated database."""
     yield from _build_accounts_app(tmp_path, monkeypatch, init_admin_password="admin-pw-12345")
+
+
+_CARDS = {"cards": {"type": "object", "properties": {"title": {"type": "string"}}}}
+
+
+def _published_space(client: TestClient, headers: dict) -> dict:
+    created = client.post("/v1/spaces", json={"name": "Board"}, headers=headers)
+    assert created.status_code == 201, created.text
+    space = created.json()
+    revision = client.post(
+        f"/v1/spaces/{space['id']}/revisions",
+        json={
+            "html": "<main>Board</main>",
+            "sdk_version": 1,
+            "capabilities": ["data.read", "data.write"],
+            "collections": _CARDS,
+            "actions": [],
+        },
+        headers=headers,
+    )
+    assert revision.status_code == 201, revision.text
+    published = client.post(
+        f"/v1/spaces/{space['id']}/publish",
+        json={"revision_id": revision.json()["id"], "if_version": None},
+        headers=headers,
+    )
+    assert published.status_code == 200, published.text
+    return published.json()
+
+
+def _signed_in(client: TestClient, username: str, password: str, workspace: int = 0) -> dict:
+    """Headers for one signed-in account, so several accounts share one client and its serving
+    loop: the session cookie the login set, and the account's workspace."""
+    headers = {_WORKSPACE_HEADER: str(workspace)}
+    response = client.post(
+        "/auth/login", json={"username": username, "password": password}, headers=headers
+    )
+    assert response.status_code == 200, response.text
+    cookie = "; ".join(f"{name}={value}" for name, value in response.cookies.items())
+    client.cookies.clear()  # each request carries only the account its headers name
+    return {**headers, "cookie": cookie}
+
+
+@pytest.mark.parametrize("ending", ["delete", "reset", "change"])
+def test_ending_a_user_s_account_or_sessions_closes_their_space_sockets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, db_uri: str, ending: str
+) -> None:
+    """A deleted account, an admin password reset or the user's own password change closes
+    that account's space push sockets on this process, with revocation semantics. Another
+    viewer's socket stays connected, and so does the socket of the account with the same
+    username in another workspace, which is someone else."""
+    import time
+
+    from starlette.websockets import WebSocketDisconnect
+
+    from tests._helpers.websocket import receive_json_before
+
+    def next_frame(socket: Any) -> dict:
+        return receive_json_before(socket, time.monotonic() + 10)
+
+    monkeypatch.setenv("OMNIGENT_FEATURES", "spaces,space_owner_cache")
+    built = _build_accounts_app(
+        tmp_path,
+        monkeypatch,
+        init_admin_password="admin-pw-12345",
+        db_uri=db_uri,
+        spaces_root=tmp_path / "spaces",
+    )
+    client = next(built)
+    try:
+        admin = _signed_in(client, "admin", "admin-pw-12345")
+        for name in ("alice", "bob"):
+            invite = client.post("/auth/invite", json={"is_admin": False}, headers=admin)
+            registered = client.post(
+                "/auth/register",
+                json={
+                    "invite": invite.json()["token"],
+                    "username": name,
+                    "password": f"{name}-pw-1234",
+                },
+                headers={_WORKSPACE_HEADER: "0"},
+            )
+            assert registered.status_code == 200, registered.text
+            client.cookies.clear()
+        with workspace_scope(7):  # another workspace's own account named bob
+            SqlAlchemyAccountStore(db_uri).create_user_with_password(
+                "bob", hash_password("other-bob-pw-1234")
+            )
+        alice = _signed_in(client, "alice", "alice-pw-1234")
+        bob = _signed_in(client, "bob", "bob-pw-1234")
+        other_bob = _signed_in(client, "bob", "other-bob-pw-1234", workspace=7)
+
+        # Each viewer watches a space they own themselves, so the ending is about their
+        # account and not about a grant on someone else's space.
+        spaces = {
+            "alice": _published_space(client, alice),
+            "bob": _published_space(client, bob),
+            "other_bob": _published_space(client, other_bob),
+        }
+        identities = {"alice": alice, "bob": bob, "other_bob": other_bob}
+
+        def subscribe(space: dict) -> dict:
+            return {
+                "type": "subscribe",
+                "revision_id": space["published_revision"],
+                "collections": [{"name": "cards", "limit": 10}],
+            }
+
+        def create(who: str, operation: str) -> None:
+            created = client.post(
+                f"/v1/spaces/{spaces[who]['id']}/rpc",
+                json={
+                    "protocol": 1,
+                    "request_id": operation,
+                    "revision_id": spaces[who]["published_revision"],
+                    "method": "data.v1.create",
+                    "params": {
+                        "collection": "cards",
+                        "value": {"title": "Still shared"},
+                        "operation_id": operation,
+                    },
+                },
+                headers=identities[who],
+            )
+            assert created.status_code == 200, created.text
+
+        with contextlib.ExitStack() as stack:
+            sockets = {}
+            for who in ("bob", "alice", "other_bob"):
+                socket = stack.enter_context(
+                    client.websocket_connect(
+                        f"/v1/spaces/{spaces[who]['id']}/updates", headers=identities[who]
+                    )
+                )
+                socket.send_json(subscribe(spaces[who]))
+                assert next_frame(socket)["type"] == "snapshot"
+                sockets[who] = socket
+
+            if ending == "delete":
+                ended = client.delete("/auth/users/bob", headers=admin)
+            elif ending == "reset":
+                ended = client.post("/auth/users/bob/reset", headers=admin)
+            else:
+                ended = client.post(
+                    "/auth/users/me/password",
+                    json={"old_password": "bob-pw-1234", "new_password": "bob-pw-5678"},
+                    headers=bob,
+                )
+            assert ended.status_code in (200, 204), ended.text
+
+            assert next_frame(sockets["bob"])["type"] == "revoked"
+            with pytest.raises(WebSocketDisconnect) as closed:
+                next_frame(sockets["bob"])
+            assert closed.value.code == 4403
+            # The other viewers' sockets are untouched and still push, the other workspace's
+            # bob included.
+            for who in ("alice", "other_bob"):
+                create(who, f"after-{who}")
+                assert next_frame(sockets[who])["type"] == "changed"
+    finally:
+        built.close()
+
+
+@pytest.mark.parametrize("ending", ["reset", "change"])
+def test_an_account_ended_while_its_socket_is_admitted_gets_no_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, db_uri: str, ending: str
+) -> None:
+    """A viewer a space is shared with opens a socket, and its admission is held after it read
+    the viewer's account, before the socket is registered: an admin reset or the viewer's own
+    password change, with its invalidation, finds no socket to close then. Once registered, the
+    socket is checked again and closed with 4403, and no snapshot reaches it; a shared viewer's
+    snapshot checks read the owner's account and the grant, not the viewer's."""
+    import io
+    import time
+
+    from starlette.websockets import WebSocketDisconnect
+
+    from omnigent.server.auth import LEVEL_READ
+    from tests._helpers.websocket import receive_json_before
+    from tests.spaces.grant_store import SpaceGrantStore
+
+    monkeypatch.setenv("OMNIGENT_FEATURES", "spaces,space_owner_cache")
+    built = _build_accounts_app(
+        tmp_path,
+        monkeypatch,
+        init_admin_password="admin-pw-12345",
+        db_uri=db_uri,
+        spaces_root=tmp_path / "spaces",
+        permission_store_class=SpaceGrantStore,
+    )
+    client = next(built)
+    held, release = threading.Event(), threading.Event()
+    watched: list[str] = []
+    real_open = io.open
+
+    def hold_the_admission(file: Any, *args: Any, **keywords: Any) -> Any:
+        # The admission's access check reads the space's record after the viewer's account.
+        if watched and str(file).endswith(f"/{watched[0]}/space.json") and not held.is_set():
+            held.set()
+            release.wait(10)
+        return real_open(file, *args, **keywords)
+
+    try:
+        admin = _signed_in(client, "admin", "admin-pw-12345")
+        for name in ("alice", "bob"):
+            invite = client.post("/auth/invite", json={"is_admin": False}, headers=admin)
+            registered = client.post(
+                "/auth/register",
+                json={
+                    "invite": invite.json()["token"],
+                    "username": name,
+                    "password": f"{name}-pw-1234",
+                },
+                headers={_WORKSPACE_HEADER: "0"},
+            )
+            assert registered.status_code == 200, registered.text
+            client.cookies.clear()
+        alice = _signed_in(client, "alice", "alice-pw-1234")
+        bob = _signed_in(client, "bob", "bob-pw-1234")
+        space = _published_space(client, alice)
+        granted = client.put(
+            f"/v1/spaces/{space['id']}/permissions",
+            json={"user_id": "bob", "level": LEVEL_READ},
+            headers=alice,
+        )
+        assert granted.status_code == 200, granted.text
+
+        monkeypatch.setattr(io, "open", hold_the_admission)
+        watched.append(space["id"])
+        with client.websocket_connect(f"/v1/spaces/{space['id']}/updates", headers=bob) as socket:
+            assert held.wait(10)
+            if ending == "reset":
+                ended = client.post("/auth/users/bob/reset", headers=admin)
+            else:
+                ended = client.post(
+                    "/auth/users/me/password",
+                    json={"old_password": "bob-pw-1234", "new_password": "bob-pw-5678"},
+                    headers=bob,
+                )
+            assert ended.status_code in (200, 204), ended.text
+            client.portal.call(lambda: None)  # the loop has applied the ending's invalidation
+            release.set()
+            socket.send_json(
+                {
+                    "type": "subscribe",
+                    "revision_id": space["published_revision"],
+                    "collections": [{"name": "cards", "limit": 10}],
+                }
+            )
+            with pytest.raises(WebSocketDisconnect) as closed:
+                while True:
+                    frame = receive_json_before(socket, time.monotonic() + 10)
+                    assert frame["type"] != "snapshot", frame
+        assert closed.value.code == 4403
+    finally:
+        release.set()
+        built.close()
 
 
 @pytest.fixture

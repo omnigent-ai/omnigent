@@ -3370,7 +3370,19 @@ describe("space push", () => {
       expect.objectContaining({
         event: "space.snapshot",
         collections: { cards: [{ id: "a", version: "2" }] },
+        partial: false,
       }),
+    );
+    // A reconciliation of one collection reaches the frame as partial, so its other watches stay.
+    act(() =>
+      listener.onFrame({
+        kind: "snapshot",
+        collections: { cards: [{ id: "a", version: "2" }] },
+        partial: true,
+      }),
+    );
+    expect(port.postMessage).toHaveBeenLastCalledWith(
+      expect.objectContaining({ event: "space.snapshot", partial: true }),
     );
 
     const entries = { cards: [{ id: "a", version: "3", deleted: false }] };

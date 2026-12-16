@@ -2595,7 +2595,8 @@ def create_app(
         ``wrong_replica`` refusals; ``None`` owns every space (one process).
     :param owner_cache_single_process: With ``space_ownership`` left ``None``, attests that this
         is the only process with access to the space storage. The owner cache serves reads only
-        under such an attestation, or under a provider's own.
+        under such an attestation, or under a provider's own. This also enables push when the flag is on.
+        Custom providers must explicitly attest publication with writers_publish().
     :param space_access: Who may do what with a space; ``None`` gives the owner
         everything and everyone else their space grants in ``permission_store``.
     :param project_access_provider: Project access beyond ownership (levels, shares and
@@ -5710,6 +5711,8 @@ def create_app(
             prefix="/v1",
             tags=["scheduled_tasks"],
         )
+    # Closed by the account routes when a user's sessions end; the spaces router adds to it.
+    app.state.space_socket_invalidations = []
     if space_store is not None:
         resolved_space_access = space_access or PermissionStoreSpaceAccess(
             space_store, permission_store
@@ -5729,6 +5732,7 @@ def create_app(
                 auth_provider=auth_provider,
                 permission_store=permission_store,
                 space_ownership=space_ownership,
+                user_invalidations=app.state.space_socket_invalidations,
                 owner_cache_single_process=owner_cache_single_process,
             ),
             prefix="/v1",

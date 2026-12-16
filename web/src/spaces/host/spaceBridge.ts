@@ -163,8 +163,14 @@ export interface SpaceBridge {
   pendingInputClosed: (token: string, answered: boolean) => void;
   /** Tells the frame whether push delivers its space's changes. */
   setPushLive: (live: boolean) => void;
-  /** Hands the frame the push snapshot: each subscribed collection's first records, by ID and version. */
-  deliverSnapshot: (collections: Record<string, { id: string; version: string }[]>) => void;
+  /**
+   * Hands the frame the push snapshot: each subscribed collection's first records, by ID and
+   * version. With `partial`, only the named collections are reconciled; the others are unchanged.
+   */
+  deliverSnapshot: (
+    collections: Record<string, { id: string; version: string }[]>,
+    partial?: boolean,
+  ) => void;
   /**
    * Hands the frame changes the push stream delivered. `entries` names each changed collection's
    * records and versions when the frame can compare them with what it holds.
@@ -1386,13 +1392,14 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
       if (closed) return;
       frameParked = parked;
     },
-    deliverSnapshot: (collections) => {
+    deliverSnapshot: (collections, partial = false) => {
       if (closed) return;
       port.postMessage({
         v: SPACE_PROTOCOL_VERSION,
         kind: "event",
         event: "space.snapshot",
         collections,
+        partial,
       });
     },
     setPushLive: (live) => {
