@@ -32,7 +32,6 @@ export function FactorySignOffEditor({
     initialPageParam: null as string | null,
     getNextPageParam: (page) => page.next_cursor ?? undefined,
     enabled: editing,
-    retry: false,
   });
   const save = useMutation({
     mutationFn: () =>
