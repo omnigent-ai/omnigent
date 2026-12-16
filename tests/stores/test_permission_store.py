@@ -18,7 +18,7 @@ from sqlalchemy import event, insert
 from sqlalchemy.orm import Session
 
 from omnigent.db.account_authority import account_checks_scope
-from omnigent.db.db_models import SqlWorkflowShare, workspace_scope
+from omnigent.db.db_models import SqlSessionPermission, SqlWorkflowShare, workspace_scope
 from omnigent.entities import (
     ResolvedAccess,
     ScheduledTaskPermission,
@@ -1370,6 +1370,42 @@ def test_list_for_sessions_returns_grouped_grants(
             conversation_id: [grant for grant in grants if grant.user_id == user_id]
             for conversation_id, grants in result.items()
         }
+
+
+@pytest.mark.parametrize("user_id", [None, "alice", RESERVED_USER_PUBLIC])
+def test_list_for_sessions_reads_grants_without_orm_loads(
+    store: SqlAlchemyPermissionStore, db_uri: str, user_id: str | None
+) -> None:
+    session_id = _create_conversation(db_uri)
+    unshared_id = _create_conversation(db_uri)
+    _ensure_user(store, "alice")
+    _ensure_user(store, RESERVED_USER_PUBLIC)
+    grants = [
+        store.grant("alice", session_id, LEVEL_OWNER),
+        store.grant(RESERVED_USER_PUBLIC, session_id, LEVEL_READ),
+    ]
+    loaded: list[str] = []
+
+    def record_load(grant: SqlSessionPermission, _context: object) -> None:
+        loaded.append(grant.user_id)
+
+    event.listen(SqlSessionPermission, "load", record_load)
+    try:
+        with recorded_statements(db_uri) as statements:
+            result = store.list_for_sessions(
+                [session_id, unshared_id, session_id], user_id=user_id
+            )
+    finally:
+        event.remove(SqlSessionPermission, "load", record_load)
+
+    expected = [grant for grant in grants if user_id is None or grant.user_id == user_id]
+    assert set(result) == {session_id, unshared_id}
+    assert result[unshared_id] == []
+    assert sorted(result[session_id], key=lambda grant: grant.level, reverse=True) == expected
+    with workspace_scope(42):
+        assert store.list_for_sessions([session_id], user_id=user_id) == {session_id: []}
+    assert len([sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]) == 1
+    assert loaded == []
 
 
 def test_list_for_sessions_empty_input(store: SqlAlchemyPermissionStore) -> None:

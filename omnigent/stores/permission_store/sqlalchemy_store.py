@@ -11,7 +11,18 @@ from dataclasses import dataclass
 from functools import partial
 from typing import TypeVar, cast
 
-from sqlalchemy import String, case, delete, exists, func, literal, select, union_all, update
+from sqlalchemy import (
+    String,
+    bindparam,
+    case,
+    delete,
+    exists,
+    func,
+    literal,
+    select,
+    union_all,
+    update,
+)
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -87,6 +98,17 @@ assert all(
 # Never automation or workflow grantees: neither is ever public, and ``local`` is the
 # single-user identity rather than someone to share with.
 _RESERVED_GRANTEES = frozenset({RESERVED_USER_PUBLIC, RESERVED_USER_LOCAL})
+
+_SESSION_GRANTS = SqlSessionPermission.__table__.c
+_SELECT_SESSION_GRANTS = select(
+    _SESSION_GRANTS.user_id, _SESSION_GRANTS.conversation_id, _SESSION_GRANTS.level
+).where(
+    _SESSION_GRANTS.workspace_id == bindparam("workspace_id"),
+    _SESSION_GRANTS.conversation_id.in_(bindparam("conversation_ids", expanding=True)),
+)
+_SELECT_USER_SESSION_GRANTS = _SELECT_SESSION_GRANTS.where(
+    _SESSION_GRANTS.user_id == bindparam("user_id")
+)
 
 # Short-lived cache of resolve_access() results. The per-event access-control
 # check on a busy session otherwise re-reads session_permissions + users on
@@ -994,28 +1016,22 @@ class SqlAlchemyPermissionStore(PermissionStore):
         """Return all grants for multiple sessions.  See base class for contract."""
         if not conversation_ids:
             return {}
+        params: dict[str, object] = {
+            "workspace_id": current_workspace_id(),
+            "conversation_ids": conversation_ids,
+        }
+        statement = _SELECT_SESSION_GRANTS
+        if user_id is not None:
+            statement = _SELECT_USER_SESSION_GRANTS
+            params["user_id"] = user_id
+        result: dict[str, list[SessionPermission]] = {cid: [] for cid in conversation_ids}
         with self._session("list_permissions_for_sessions") as session:
-            # Convert to entities inside the session so ORM attributes are
-            # accessed while the session is still open (avoids DetachedInstanceError).
-            entities = [
-                _to_entity(r)
-                for r in session.execute(
-                    select(SqlSessionPermission).where(
-                        SqlSessionPermission.workspace_id == current_workspace_id(),
-                        SqlSessionPermission.conversation_id.in_(conversation_ids),
-                        *(
-                            [SqlSessionPermission.user_id == user_id]
-                            if user_id is not None
-                            else []
-                        ),
+            for grantee, conversation_id, level in session.execute(statement, params):
+                result[conversation_id].append(
+                    SessionPermission(
+                        user_id=grantee, conversation_id=conversation_id, level=level
                     )
                 )
-                .scalars()
-                .all()
-            ]
-        result: dict[str, list[SessionPermission]] = {cid: [] for cid in conversation_ids}
-        for entity in entities:
-            result[entity.conversation_id].append(entity)
         return result
 
     def list_for_user(self, user_id: str, *, limit: int = 1000) -> list[SessionPermission]:
