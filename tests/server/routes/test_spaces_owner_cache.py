@@ -3758,6 +3758,82 @@ def test_a_snapshot_waits_out_the_flag_warm_up(
     assert time.monotonic() - started >= 0.9
 
 
+def test_a_snapshot_waits_out_a_whole_cache_reset_and_starts_once_it_reports(
+    stores: SimpleNamespace, tmp_path: Path
+) -> None:
+    # The feature comes back during a drain, so the next request, for another space, starts a
+    # whole-cache reset. Its job queues behind a busy worker; while it waits, a socket takes no
+    # snapshot, and once the reset reports back the snapshot follows at once, long before the
+    # next heartbeat.
+    from concurrent.futures import ThreadPoolExecutor
+
+    on = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces,space_owner_cache"})
+    off = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces"})
+    owner = _Ownership(True)
+    pool = ThreadPoolExecutor(max_workers=1)
+    release_blocker, blocker_running, queued = (
+        threading.Event(),
+        threading.Event(),
+        threading.Event(),
+    )
+    answers: list[Any] = []
+    with _one_loop_client(
+        stores, tmp_path, features="spaces,space_owner_cache", ownership=owner
+    ) as client:
+        space = _published_sync(client)
+        record = _create(client, space, "Ship", "c1")
+        rpc = f"/v1/spaces/{space['id']}/rpc"
+        client.post(rpc, json=_rpc(space, "list"), headers=_as(ALICE))  # cached
+        other = _published_sync(client)
+        other_rpc = f"/v1/spaces/{other['id']}/rpc"
+        client.app.state.feature_flags = off
+        client.post(rpc, json=_rpc(space, "list"), headers=_as(ALICE))  # the drain starts
+        client.app.state.feature_flags = on
+        pool.submit(lambda: (blocker_running.set(), release_blocker.wait(30)))
+        assert blocker_running.wait(10)
+        real_submit = pool.submit
+
+        def latching_submit(fn: Any, /, *args: Any, **keywords: Any) -> Any:
+            job = real_submit(fn, *args, **keywords)
+            queued.set()  # behind the blocker: the pool's one worker is busy
+            return job
+
+        pool.submit = latching_submit  # type: ignore[method-assign]
+        client.portal.call(lambda: asyncio.get_running_loop().set_default_executor(pool))
+        starter = threading.Thread(
+            target=lambda: answers.append(
+                client.post(other_rpc, json=_rpc(other, "list"), headers=_as(ALICE))
+            )
+        )
+        try:
+            starter.start()
+            assert queued.wait(10)  # the request's reset is the pool's first job
+            # The socket's own jobs run at once on another executor; the reset still waits.
+            fresh = ThreadPoolExecutor(max_workers=4)
+            client.portal.call(lambda: asyncio.get_running_loop().set_default_executor(fresh))
+            before = owner.asked.count(space["id"])
+            with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
+                socket.send_json(_subscribe(space))
+                # The handshake's check, then the wait's own and its decision's: it is deciding.
+                poll_until(
+                    lambda: owner.asked.count(space["id"]) >= before + 3,
+                    timeout_s=5,
+                    interval_s=0.01,
+                )
+                with pytest.raises(TimeoutError):
+                    receive_json_before(socket, time.monotonic() + 1.0)
+                release_blocker.set()
+                snapshot = receive_json_before(socket, time.monotonic() + 5)
+        finally:
+            release_blocker.set()
+            starter.join(10)
+            pool.shutdown(wait=True)
+
+    assert snapshot["type"] == "snapshot"
+    assert snapshot["collections"]["cards"] == [{"id": record["id"], "version": record["version"]}]
+    assert answers[0].status_code == 200, answers[0].text
+
+
 def test_a_direct_revoke_reaches_only_the_affected_principal(
     stores: SimpleNamespace, tmp_path: Path, before_each_statement: Callable[[Any], None]
 ) -> None:

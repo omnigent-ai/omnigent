@@ -821,6 +821,11 @@ class _SpaceSignals:
         if event is not None:
             event.set()
 
+    def signal_all(self) -> None:
+        events, self._events = self._events, {}
+        for event in events.values():
+            event.set()
+
     @contextlib.contextmanager
     def waiting(self, space_id: str) -> Iterator[asyncio.Event]:
         event = self._events.get(space_id)
@@ -1441,6 +1446,9 @@ def create_spaces_router(
                 del ownership_stamps[change[1]]
         elif kind == "reset":
             _reset_reported(change[1], change[2])
+            # Any socket may have waited out this whole-cache reset.
+            readiness.signal_all()
+            return
         else:  # "caught_up": the reservation and the acquisition marker retire in one step
             _, space_id, generation, done, error = change
             if catching_up.get(space_id) == generation:
@@ -2430,6 +2438,10 @@ def create_spaces_router(
                 await until_changed()
                 continue
             decision = _decide(True, app_id)
+            if decision.reset is not None:
+                # A whole-cache reset started with this decision: decide again once it has run.
+                await decision.reset
+                continue
             if decision.routing_key is not None:
                 # Another process owns the space now; this socket must reconnect there.
                 raise _Close(CLOSE_MOVED)
