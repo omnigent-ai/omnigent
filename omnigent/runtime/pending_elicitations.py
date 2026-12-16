@@ -39,10 +39,12 @@ Limitations:
 
 from __future__ import annotations
 
+import contextvars
 import copy
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any, Literal
 
 from cachetools import LRUCache
@@ -105,6 +107,19 @@ def set_elicitation_observer(
 # conversation row so replicas that don't hold this session's runner
 # tunnel still show parked approvals. Must be cheap + non-blocking.
 _count_persist_hook: Callable[[str, int], None] | None = None
+_count_notification_revision: contextvars.ContextVar[int] = contextvars.ContextVar(
+    "pending_count_notification_revision", default=0
+)
+
+
+@dataclass
+class _CountNotification:
+    latest_revision: int
+    in_flight: int
+
+
+# Retain the newest revision until every older callback has returned.
+_count_notifications: WorkspaceScopedCache[str, _CountNotification] = WorkspaceScopedCache()
 
 
 def set_count_persist_hook(hook: Callable[[str, int], None] | None) -> None:
@@ -112,18 +127,51 @@ def set_count_persist_hook(hook: Callable[[str, int], None] | None) -> None:
     Register (or clear) the pending-count persist hook.
 
     :param hook: Callback invoked as ``hook(conversation_id, count)``
-        after every index mutation (publish adds, resolve drops), with
-        the session's new outstanding count. Pass ``None`` to clear.
+        after an index mutation, with the session's outstanding count.
+        Concurrent mutations may suppress an older callback. Pass ``None`` to clear.
     """
     global _count_persist_hook
     _count_persist_hook = hook
 
 
-def _notify_count_hook(conversation_id: str, count: int) -> None:
-    """Fire the count persist hook, if any (read-once, like the observer)."""
-    hook = _count_persist_hook
-    if hook is not None:
-        hook(conversation_id, count)
+def _begin_count_notification_locked(conversation_id: str, revision: int) -> None:
+    notification = _count_notifications.get(conversation_id)
+    if notification is None:
+        _count_notifications[conversation_id] = _CountNotification(revision, 1)
+    else:
+        notification.latest_revision = revision
+        notification.in_flight += 1
+
+
+def count_notification_revision() -> int:
+    """Return the index revision of the current count callback, or 0 outside one."""
+    return _count_notification_revision.get()
+
+
+def count_notification_is_current(conversation_id: str, revision: int) -> bool:
+    """Check a revision against any in-flight notification for this conversation."""
+    with _lock:
+        notification = _count_notifications.get(conversation_id)
+        if revision == 0:
+            return notification is None
+        return notification is not None and notification.latest_revision == revision
+
+
+def _notify_count_hook(conversation_id: str, count: int, revision: int) -> None:
+    """Fire a current count callback without holding the index lock."""
+    token = _count_notification_revision.set(revision)
+    try:
+        hook = _count_persist_hook
+        if hook is not None and count_notification_is_current(conversation_id, revision):
+            hook(conversation_id, count)
+    finally:
+        _count_notification_revision.reset(token)
+        with _lock:
+            notification = _count_notifications.get(conversation_id)
+            if notification is not None:
+                notification.in_flight -= 1
+                if not notification.in_flight:
+                    _count_notifications.pop(conversation_id, None)
 
 
 def record_publish(conversation_id: str, event: dict[str, Any]) -> None:
@@ -171,9 +219,10 @@ def record_publish(conversation_id: str, event: dict[str, Any]) -> None:
             ids = _pending.setdefault(conversation_id, {})
             ids[elicitation_id] = event
             _native_resolutions.pop((conversation_id, elicitation_id), None)
-            _bump_revision_locked(conversation_id)
+            revision = _bump_revision_locked(conversation_id)
             count = len(ids)
-        _notify_count_hook(conversation_id, count)
+            _begin_count_notification_locked(conversation_id, revision)
+        _notify_count_hook(conversation_id, count, revision)
         _notify_observer(conversation_id, event)
         return
     if event_type == "response.elicitation_resolved":
@@ -236,6 +285,7 @@ def resolve(conversation_id: str, elicitation_id: str) -> None:
     :param elicitation_id: The elicitation correlation id from the
         approval payload, e.g. ``"elicit_abc123"``.
     """
+    revision = 0
     with _lock:
         ids = _pending.get(conversation_id)
         if ids is None:
@@ -246,9 +296,10 @@ def resolve(conversation_id: str, elicitation_id: str) -> None:
             _pending.pop(conversation_id, None)
             _roots.pop(conversation_id, None)
         if removed:
-            _bump_revision_locked(conversation_id)
+            revision = _bump_revision_locked(conversation_id)
+            _begin_count_notification_locked(conversation_id, revision)
     if removed:
-        _notify_count_hook(conversation_id, count)
+        _notify_count_hook(conversation_id, count, revision)
 
 
 def count_for(conversation_id: str) -> int:
@@ -265,15 +316,17 @@ def count_for(conversation_id: str) -> int:
         return len(ids) if ids is not None else 0
 
 
-def _bump_revision_locked(conversation_id: str) -> None:
+def _bump_revision_locked(conversation_id: str) -> int:
     """
     Give a session a new pending revision. Call with ``_lock`` held.
 
     :param conversation_id: Session whose outstanding prompts just changed.
+    :returns: The new revision.
     """
     global _last_revision
     _last_revision = max(_last_revision + 1, time.time_ns() // 1000)
     _revisions[conversation_id] = _last_revision
+    return _last_revision
 
 
 def revision_for(conversation_id: str) -> int:
@@ -527,4 +580,5 @@ def reset_for_tests() -> None:
         _roots.clear()
         _native_resolutions.clear()
         _revisions.clear()
+        _count_notifications.clear()
     _observer = None

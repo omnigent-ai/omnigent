@@ -14,10 +14,9 @@ This module is the single write chokepoint. The in-memory caches remain
 the synchronous source on the tunnel-holding replica; every cache write
 also enqueues a row write here. Writes are:
 
-- **best-effort** — a failed write logs and is dropped; live state is
-  display state, and the next transition rewrites it. A dropped write
-  also evicts its dedupe entry, so the next *identical* publish is not
-  swallowed and gets a fresh attempt (see :func:`_submit`).
+- **best-effort** — failed pending-count mirror writes get bounded retries; other
+  failures are dropped. A dropped write evicts its dedupe entry, so the next
+  identical publish can try again.
 - **ordered** — a single-worker executor serializes writes, so a
   ``running`` → ``idle`` pair can never apply out of order.
 - **off the event loop** — the store is synchronous SQLAlchemy; callers
@@ -47,7 +46,10 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
+
+from cachetools import LRUCache
 
 from omnigent.db.enum_codecs import SESSION_LIVE_STATUS
 from omnigent.db.workspace_cache import WorkspaceScopedCache
@@ -79,13 +81,27 @@ _host_session_recoverer: HostSessionRecoverer | None = None
 _scheduled_task_store: ScheduledTaskStore | None = None
 # Single worker => writes apply in submission order (see module docstring).
 _executor: ThreadPoolExecutor | None = None
+_executor_lock = threading.Lock()
 # Last status seen per session, for dedupe — the value whose write was
 # enqueued, or (for an unencodable status) the value whose warning was
 # already logged, so repeats of either are suppressed. Unbounded like the
 # in-memory caches these writes mirror; entries live for the process.
 _last_status: WorkspaceScopedCache[str, str] = WorkspaceScopedCache()
-# Last count persisted per session, for dedupe.
-_last_pending: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()
+
+
+@dataclass
+class _PendingCountWrite:
+    revision: int
+    cancelled: threading.Event
+
+
+# The dedupe cache may evict entries: a miss only causes an extra write.
+_last_pending: WorkspaceScopedCache[str, int] = WorkspaceScopedCache(
+    lambda: LRUCache(maxsize=4096)
+)
+_pending_count_writes: WorkspaceScopedCache[str, _PendingCountWrite] = WorkspaceScopedCache()
+_pending_count_lock = threading.Lock()
+_PENDING_COUNT_RETRY_DELAYS = (0.1, 0.5, 1.0)
 # Children read before lowering a stored pending count; a full page leaves it as is.
 _PENDING_COUNT_REPAIR_CHILD_LIMIT = 128
 # Sessions one repair may examine, counting the same-runner children it corrects.
@@ -127,7 +143,11 @@ def configure(
     _host_session_recoverer = host_session_recoverer
     _scheduled_task_store = scheduled_task_store
     _last_status.clear()
-    _last_pending.clear()
+    with _pending_count_lock:
+        for write in _pending_count_writes.all_values():
+            write.cancelled.set()
+        _pending_count_writes.clear()
+        _last_pending.clear()
     _last_blocked_on.clear()
     _handoffs.clear()
     _last_liveness_stamp.clear()
@@ -214,7 +234,22 @@ def conversation_store() -> ConversationStore | None:
     return _store
 
 
-def submit(description: str, fn, *args, on_failure=None) -> Future[Any]:  # type: ignore[no-untyped-def]
+def _schedule_retry(delay: float, callback: Callable[[], None]) -> None:
+    timer = threading.Timer(delay, callback)
+    timer.daemon = True
+    timer.start()
+
+
+def submit(
+    description: str,
+    fn: Callable[..., Any],
+    *args: Any,
+    on_failure: Callable[[], None] | None = None,
+    on_success: Callable[[], None] | None = None,
+    retry_delays: tuple[float, ...] = (),
+    retry_if: Callable[[], bool] | None = None,
+    enqueue_initial: Callable[[Callable[[], Future[Any]]], Future[Any] | None] | None = None,
+) -> Future[Any]:
     """
     Run one store-backed task on the ordered background worker.
 
@@ -231,33 +266,94 @@ def submit(description: str, fn, *args, on_failure=None) -> Future[Any]:  # type
     :param description: Log label on failure, e.g. ``"live_status"``.
     :param fn: The store method to call.
     :param args: Arguments for *fn*.
-    :param on_failure: Optional zero-arg callback run (on the worker
-        thread) when the write raises. Used to evict a dedupe entry so a
-        dropped write's value can be re-attempted by the next identical
-        publish instead of being swallowed.
-    :returns: Future containing the result, or ``None`` after a logged write failure.
+    :param on_failure: Optional zero-arg callback after the final failure.
+    :param on_success: Optional zero-arg callback after success or a skipped retry.
+    :param retry_delays: Backoff delays between attempts; empty disables retries.
+    :param retry_if: Optional check for whether a retry is still needed.
+    :param enqueue_initial: Optional callback to guard or skip the initial submission.
+    :returns: Future for the first attempt; retries, if any, run separately.
     """
     global _executor
     if _executor is None:
-        _executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="session-live-state")
+        with _executor_lock:
+            if _executor is None:
+                _executor = ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="session-live-state"
+                )
+    executor = _executor
+    assert executor is not None
 
     ctx = contextvars.copy_context()
 
-    def _run() -> Any:
+    def _run(attempt: int = 0) -> Any:
         try:
-            return fn(*args)
-        except Exception:  # best-effort display state
-            with contextlib.suppress(Exception):
-                _logger.warning(
-                    "session live-state write failed (%s): session=%s status=%s",
-                    description,
-                    *(args if description == "live_status" else (None, None)),
-                    exc_info=True,
-                )
+            if attempt and retry_if is not None and not retry_if():
+                if on_success is not None:
+                    on_success()
+                return None
+            result = fn(*args)
+            if on_success is not None:
+                on_success()
+            return result
+        except Exception:  # noqa: BLE001 - best-effort display state
+            if retry_if is not None and not retry_if():
+                if on_success is not None:
+                    on_success()
+                return None
+            if attempt < len(retry_delays):
+                with contextlib.suppress(Exception):
+                    _logger.warning(
+                        "session live-state write failed (%s); retrying",
+                        description,
+                        exc_info=True,
+                    )
+                # Retries outlive the request that supplied the store context.
+                try:
+                    _schedule_retry(retry_delays[attempt], lambda: _enqueue_retry(attempt + 1))
+                    return None
+                except Exception:  # noqa: BLE001 - failed scheduling falls through to eviction
+                    with contextlib.suppress(Exception):
+                        _logger.warning(
+                            "session live-state retry scheduling failed (%s)",
+                            description,
+                            exc_info=True,
+                        )
+            else:
+                with contextlib.suppress(Exception):
+                    _logger.warning(
+                        "session live-state write failed (%s): session=%s status=%s",
+                        description,
+                        *(args if description == "live_status" else (None, None)),
+                        exc_info=True,
+                    )
             if on_failure is not None:
                 on_failure()
+            return None
 
-    return _executor.submit(ctx.run, _run)
+    def _enqueue_retry(attempt: int) -> None:
+        if retry_if is not None and not ctx.copy().run(retry_if):
+            if on_success is not None:
+                ctx.copy().run(on_success)
+            return
+        try:
+            executor.submit(ctx.copy().run, _run, attempt)
+        except Exception:  # noqa: BLE001 - failed submission evicts the dedupe entry
+            with contextlib.suppress(Exception):
+                _logger.warning(
+                    "session live-state retry submission failed (%s)", description, exc_info=True
+                )
+            if on_failure is not None:
+                ctx.copy().run(on_failure)
+
+    def _enqueue_first() -> Future[Any]:
+        return executor.submit(ctx.run, _run)
+
+    future = enqueue_initial(_enqueue_first) if enqueue_initial is not None else _enqueue_first()
+    if future is None:
+        skipped: Future[Any] = Future()
+        skipped.set_result(None)
+        return skipped
+    return future
 
 
 def persist_live_status(session_id: str, status: str) -> None:
@@ -452,23 +548,71 @@ def persist_pending_count(conversation_id: str, count: int) -> None:
     :param conversation_id: Session/conversation identifier.
     :param count: Outstanding elicitations, ``>= 0``.
     """
-    if _store is None or _last_pending.get(conversation_id) == count:
+    store = _store
+    if store is None:
         return
-    _last_pending[conversation_id] = count
-
-    def _evict() -> None:
-        # See persist_live_status._evict: keep the dedupe cache honest so a
-        # dropped count write can be re-attempted by the next publish.
+    revision = pending_elicitations.count_notification_revision()
+    with _pending_count_lock:
+        # A callback can be overtaken after it leaves the index lock.
+        if not pending_elicitations.count_notification_is_current(conversation_id, revision):
+            return
+        current = _pending_count_writes.get(conversation_id)
+        if current is not None and revision < current.revision:
+            return
         if _last_pending.get(conversation_id) == count:
-            _last_pending.pop(conversation_id, None)
+            return
+        if current is not None:
+            current.cancelled.set()
+        write = _PendingCountWrite(revision, threading.Event())
+        _pending_count_writes[conversation_id] = write
+        _last_pending[conversation_id] = count
 
-    submit(
-        "pending_count",
-        _store.set_pending_elicitation_count,
-        conversation_id,
-        count,
-        on_failure=_evict,
-    )
+    def _finish(success: bool) -> None:
+        with _pending_count_lock:
+            if _pending_count_writes.get(conversation_id) is write:
+                _pending_count_writes.pop(conversation_id, None)
+                if not success:
+                    _last_pending.pop(conversation_id, None)
+
+    def _enqueue_initial(enqueue: Callable[[], Future[Any]]) -> Future[Any] | None:
+        with _pending_count_lock:
+            if write.cancelled.is_set():
+                return None
+            if not pending_elicitations.count_notification_is_current(conversation_id, revision):
+                # A newer notification with the same count can reuse this write.
+                if not revision or pending_elicitations.count_for(conversation_id) != count:
+                    if _pending_count_writes.get(conversation_id) is write:
+                        _pending_count_writes.pop(conversation_id, None)
+                        _last_pending.pop(conversation_id, None)
+                    return None
+            return enqueue()
+
+    def _should_retry() -> bool:
+        with _pending_count_lock:
+            if write.cancelled.is_set():
+                return False
+            if revision and pending_elicitations.count_for(conversation_id) != count:
+                if _pending_count_writes.get(conversation_id) is write:
+                    _pending_count_writes.pop(conversation_id, None)
+                    _last_pending.pop(conversation_id, None)
+                return False
+            return True
+
+    try:
+        submit(
+            "pending_count",
+            store.set_pending_elicitation_count,
+            conversation_id,
+            count,
+            on_failure=lambda: _finish(False),
+            on_success=lambda: _finish(True),
+            retry_delays=_PENDING_COUNT_RETRY_DELAYS,
+            retry_if=_should_retry,
+            enqueue_initial=_enqueue_initial,
+        )
+    except BaseException:
+        _finish(False)
+        raise
 
 
 def reconcile_pending_count(
@@ -533,6 +677,9 @@ class _PendingCountRepair:
             before every write.
         :returns: The count the row holds after the repair.
         """
+        # A count change during this repair must not dedupe against the old row.
+        with _pending_count_lock:
+            _last_pending.pop(conversation_id, None)
         self._budget -= 1
         live = pending_elicitations.count_for(conversation_id)
         if live == stored or (
@@ -550,7 +697,7 @@ class _PendingCountRepair:
         # count before its mirror into this row, so a second look finds it.
         try:
             restore = self._children_may_count_prompts(conversation_id, owned, correct=False)
-        except Exception:
+        except Exception:  # noqa: BLE001 - restore the conservative count on read failure
             _logger.warning(
                 "pending-count repair could not confirm children; restoring the count",
                 exc_info=True,
@@ -568,7 +715,8 @@ class _PendingCountRepair:
         self._store.set_pending_elicitation_count(conversation_id, count)
         # This replica's last write no longer describes the row, so the next
         # count change must reach the store even when it repeats that value.
-        _last_pending.pop(conversation_id, None)
+        with _pending_count_lock:
+            _last_pending.pop(conversation_id, None)
         return True
 
     def _child_owned(
@@ -775,7 +923,7 @@ async def stamp_runner_liveness(runner_id: str) -> None:
     _last_liveness_stamp[runner_id] = now
     try:
         await asyncio.to_thread(_store.touch_runner_liveness, [runner_id], now)
-    except Exception:  # best-effort, like the background stamp
+    except Exception:  # noqa: BLE001 - best-effort, like the background stamp
         _logger.warning("liveness stamp failed for %s", runner_id, exc_info=True)
 
 
