@@ -501,7 +501,7 @@ def _forget_runner_outage_tracebacks() -> Generator[None, None, None]:
     yield
     module = sys.modules.get("omnigent.server.routes._sessions.orchestration")
     if module is not None:
-        module._runner_outage_traceback_at.clear()
+        module._runner_outage_records.clear()
 
 
 @pytest.fixture(autouse=True)
