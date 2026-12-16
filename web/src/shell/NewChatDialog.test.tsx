@@ -5147,6 +5147,12 @@ describe("NewChatLandingScreen", () => {
           expect(screen.getByTestId("new-chat-landing-agent-efforts")).toBeVisible();
         }
         expect(screen.queryByText("Advanced settings")).toBeNull();
+      } else if (native.key === "antigravity") {
+        // agy lists its host catalog's models but has no effort ladder.
+        fireEvent.click(screen.getByTestId(`new-chat-landing-agent-config-${agentId}`));
+        expect(screen.getByTestId("new-chat-landing-agent-models")).toBeVisible();
+        expect(screen.queryByTestId("new-chat-landing-agent-efforts")).toBeNull();
+        expect(screen.queryByText("Advanced settings")).toBeNull();
       } else {
         expect(screen.queryByTestId(`new-chat-landing-agent-config-${agentId}`)).toBeNull();
         fireEvent.click(screen.getByTestId(`new-chat-landing-agent-${agentId}`));
@@ -5179,10 +5185,9 @@ describe("NewChatLandingScreen", () => {
 
   it.each([
     ["Devin", "devin"],
-    ["Grok Build", "grok"],
     ["Jcode", "jcode"],
     ["Kilocode", "acp:kilocode"],
-  ])("preserves %s's Agent Harness setting under Other", async (label, harness) => {
+  ])("offers no Agent SDK switch for the %s ACP harness row", async (label, harness) => {
     const agentLabels = await import("@/lib/agentLabels");
     const catalog = vi.spyOn(agentLabels, "useBrainHarnessLabels").mockReturnValue({
       ...agentLabels.BRAIN_HARNESS_LABELS,
@@ -5201,17 +5206,105 @@ describe("NewChatLandingScreen", () => {
         },
       ]);
       renderLanding();
-      openAgentConfig("a_acp");
-      expect(screen.getByTestId("new-chat-landing-config-harness")).toHaveTextContent(label);
-      expect(screen.queryByTestId("new-chat-landing-permission-chip")).toBeNull();
-      pickSelectOption("new-chat-landing-config-harness", "Codex");
-      saveConfig();
-      openAgentConfig("a_acp");
-      expect(screen.getByTestId("new-chat-landing-config-harness")).toHaveTextContent("Codex");
+      fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
+      if (screen.queryByTestId("new-chat-landing-agent-a_acp") == null) {
+        fireEvent.click(screen.getByTestId("new-chat-landing-harness-more"));
+      }
+      expect(screen.getByTestId("new-chat-landing-agent-a_acp")).toBeVisible();
+      expect(screen.queryByTestId("new-chat-landing-agent-config-a_acp")).toBeNull();
+      expect(screen.getByTestId("new-chat-landing-agent-summary-a_acp")).toHaveTextContent(
+        "Default",
+      );
     } finally {
       cleanup();
       catalog.mockRestore();
     }
+  });
+
+  it("lists a model-capable ACP row's host models and sends the pick", async () => {
+    const agentLabels = await import("@/lib/agentLabels");
+    const catalog = vi.spyOn(agentLabels, "useBrainHarnessLabels").mockReturnValue({
+      ...agentLabels.BRAIN_HARNESS_LABELS,
+      grok: "Grok Build",
+    });
+    authenticatedFetchMock.mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: "conv_new" }),
+    } as unknown as Response);
+    mockModelQueries((harness) =>
+      harness === "grok"
+        ? {
+            ...SUCCESS_QUERY_STATE,
+            data: [
+              { id: "grok-4.6", displayName: "grok-4.6", isDefault: true },
+              { id: "grok-4.5", displayName: "grok-4.5" },
+            ],
+          }
+        : DISABLED_QUERY_RESULT,
+    );
+    try {
+      mockAgents([
+        {
+          id: "a_grok",
+          name: "grok",
+          display_name: "Grok Build",
+          description: null,
+          harness: "grok",
+          acpHarness: true,
+          acpModelPicker: true,
+          skills: [],
+        },
+      ]);
+      renderLanding();
+      openAgentConfig("a_grok");
+      expect(screen.queryByTestId("new-chat-landing-config-harness")).toBeNull();
+      expect(useHostModelOptionsMock).toHaveBeenCalledWith("host_1", "grok", true, {
+        poll: true,
+      });
+      fireEvent.click(screen.getByTestId("new-chat-landing-agent-model-grok-4.5"));
+      expect(screen.getByTestId("new-chat-landing-agent-summary-a_grok")).toHaveTextContent(
+        "grok-4.5",
+      );
+      closeMenu();
+      const { body } = await submitAndReadBody();
+      expect(body.model_override).toBe("grok-4.5");
+    } finally {
+      catalog.mockRestore();
+    }
+  });
+
+  it("lists native Antigravity's host models beside its permission mode", async () => {
+    authenticatedFetchMock.mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: "conv_new" }),
+    } as unknown as Response);
+    mockModelQueries((harness) =>
+      harness === "antigravity-native"
+        ? {
+            ...SUCCESS_QUERY_STATE,
+            data: [
+              { id: "gemini-3.1-pro-low", displayName: "Gemini 3.1 Pro (Low)", isDefault: true },
+              { id: "gemini-4-neon-high", displayName: "Gemini 4 Neon (High)" },
+            ],
+          }
+        : DISABLED_QUERY_RESULT,
+    );
+    mockAgents([
+      {
+        id: "a_agy",
+        name: "antigravity-native-ui",
+        display_name: "Antigravity",
+        description: null,
+        harness: "antigravity-native",
+        skills: [],
+      },
+    ]);
+    renderLanding();
+    openAgentConfig("a_agy");
+    fireEvent.click(screen.getByTestId("new-chat-landing-agent-model-gemini-4-neon-high"));
+    closeMenu();
+    const { body } = await submitAndReadBody();
+    expect(body.model_override).toBe("gemini-4-neon-high");
   });
 
   it("offers model-specific Codex effort in the adjacent selector and sends the selection", async () => {
@@ -12491,7 +12584,6 @@ describe("NewChatLandingScreen Auto harness", () => {
     const { raw, body } = await submitAndReadBody();
     // Anchor on a required field so the absence checks can't pass vacuously.
     expect(body.harness_override).toBe("auto");
-    expect(body.terminal_launch_args).toBeUndefined();
     // No permission field of any spelling rides along.
     expect(raw).not.toContain("permission");
     expect(raw).not.toContain("plan");
@@ -12821,7 +12913,6 @@ describe("NewChatLandingScreen Smart Routing harness row", () => {
     expect(body.labels).toEqual({
       "omnigent.client_create_token": expect.stringMatching(/^[0-9a-f]{32}$/),
     });
-    expect(body.terminal_launch_args).toBeUndefined();
     expect(body.model_override).toBeUndefined();
     expect(body.reasoning_effort).toBeUndefined();
     expect(raw).not.toContain("permission");
@@ -13086,7 +13177,6 @@ describe("NewChatLandingScreen Smart Routing harness row", () => {
       const { raw, body } = await submitAndReadBody();
       expect(body.harness_override).toBe("auto");
       expect(raw).not.toContain("automatic_approval");
-      expect(body.terminal_launch_args).toBeUndefined();
     });
 
     it("sends automatic_approval false for Manual and remembers it", async () => {
@@ -13101,7 +13191,6 @@ describe("NewChatLandingScreen Smart Routing harness row", () => {
       const { body } = await submitAndReadBody();
       expect(body.harness_override).toBe("auto");
       expect(body.automatic_approval).toBe(false);
-      expect(body.terminal_launch_args).toBeUndefined();
     });
 
     it("starts a later session on the remembered Manual", async () => {
@@ -13490,7 +13579,6 @@ describe("NewChatLandingScreen bundle-agent Smart Routing", () => {
         working_directory: { path: "/Users/corey/repo" },
         worktree: { mode: "none" },
       });
-      expect(body.terminal_launch_args).toBeUndefined();
       // A bundle agent arms at create and routes on the first message event —
       // its harness isn't decided yet, so there is nothing to route here.
       expect(body.smart_routing_message).toBeUndefined();

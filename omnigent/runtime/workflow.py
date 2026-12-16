@@ -2041,10 +2041,9 @@ def _build_acp_cli_spawn_env(
     Rows in :data:`omnigent.acp_cli_harnesses.ACP_CLI_HARNESSES` all run the
     shared ``omnigent/inner/acp_harness.py`` wrap; this maps a row + spec to
     the ``HARNESS_ACP_*`` vars it reads. Like goose/acp, a vendor ACP CLI owns
-    its own auth and model, so no provider/gateway credential and no model var
-    is wired. The binary resolves via the ``OMNIGENT_<NAME>_PATH`` env
-    override, then the config ``harness.<name>.command`` path, then PATH plus
-    the common global install dirs.
+    its own auth, so no provider/gateway credential is wired; the spec model is
+    forwarded only for rows that set ``forwards_model``. The binary resolves as
+    :func:`~omnigent.acp_cli_models.resolve_acp_cli_executable` describes.
 
     :param spec: The agent spec.
     :param harness: The catalog row key, e.g. ``"grok"``.
@@ -2052,20 +2051,11 @@ def _build_acp_cli_spawn_env(
         ACP wrap consumes no bundle dir.
     :returns: A dict of ``HARNESS_ACP_*`` env-var overrides for the spawn.
     """
-    from omnigent._platform import resolve_cli_binary
     from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES
-    from omnigent.harness_startup_config import (
-        config_harness_path_override,
-        resolve_harness_path,
-    )
+    from omnigent.acp_cli_models import resolve_acp_cli_executable
 
     row = ACP_CLI_HARNESSES[harness]
-    executable = (
-        resolve_harness_path(harness)
-        or config_harness_path_override(harness, load_config())
-        or resolve_cli_binary(row.binary)
-        or row.binary
-    )
+    executable = resolve_acp_cli_executable(harness)
     env = {
         "HARNESS_ACP_COMMAND": shlex.join([executable, *row.args]),
         "HARNESS_ACP_NAME": row.label,
@@ -2092,6 +2082,9 @@ def _build_acp_cli_spawn_env(
     permission_mode = spec.executor.config.get("permission_mode")
     if permission_mode is not None:
         env["HARNESS_ACP_PERMISSION_MODE"] = str(permission_mode)
+    model = _resolve_spec_model(spec)
+    if row.forwards_model and model:
+        env["HARNESS_ACP_MODEL"] = model
 
     # Managed-connect support for jcode: point it at a session-private JCODE_HOME
     # (with a config.toml pinning the gateway provider) + a fresh broker bearer. A

@@ -242,7 +242,12 @@ describe("useAvailableAgents", () => {
       [MINE_URL]: EMPTY_MINE,
       [HARNESSES_URL]: mockResponse({
         data: [
-          { id: "grok", label: "Grok Build", capabilities: { integration_mode: "acp-subprocess" } },
+          {
+            id: "grok",
+            label: "Grok Build",
+            model_picker: true,
+            capabilities: { integration_mode: "acp-subprocess" },
+          },
           {
             id: "claude-sdk",
             label: "Claude SDK",
@@ -258,12 +263,14 @@ describe("useAvailableAgents", () => {
       expect(result.current.data?.find((a) => a.name === "grok")?.acpHarness).toBe(true),
     );
     expect(result.current.data?.find((a) => a.name === "grok")?.display_name).toBe("Grok Build");
+    expect(result.current.data?.find((a) => a.name === "grok")?.acpModelPicker).toBe(true);
 
     // A composed agent on a non-ACP harness keeps its own name: it must not
     // inherit the harness label ("Claude SDK") nor move into the Harnesses group.
     const polly = result.current.data?.find((a) => a.name === "polly");
     expect(polly?.display_name).toBe("Polly");
     expect(polly?.acpHarness).toBeUndefined();
+    expect(polly?.acpModelPicker).toBeUndefined();
   });
 
   it("paginates built-ins so defaults pushed past fork rows are still listed", async () => {

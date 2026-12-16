@@ -4,7 +4,12 @@ import { useOptionalMineSessions, useSidebarData } from "./useSidebarData";
 import { authenticatedFetch } from "@/lib/identity";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { agentRootName } from "@/lib/forkHarness";
-import { capitalizeAgentName, useAcpHarnessIds, useHarnessLabels } from "@/lib/agentLabels";
+import {
+  capitalizeAgentName,
+  useAcpHarnessIds,
+  useAcpModelPickerHarnessIds,
+  useHarnessLabels,
+} from "@/lib/agentLabels";
 import {
   NATIVE_CODING_AGENTS,
   nativeCodingAgentForAvailableAgent,
@@ -41,6 +46,10 @@ export interface AvailableAgent {
   // that don't report capabilities, where grouping falls back to the id
   // heuristic in ``agentGrouping``.
   acpHarness?: boolean;
+  // True when the harness catalog marks this ACP harness ``model_picker``: the
+  // host lists its models and the session forwards the pick. Stamped with
+  // ``acpHarness``.
+  acpModelPicker?: boolean;
   // Creation epoch of a catalog agent — recency signal for same-name
   // supersession. Deliberately NOT updated_at: `--agent` re-registration
   // rewrites a template's bundle on every server restart (non-reproducible
@@ -632,6 +641,7 @@ export function useAgentCatalog(
     staleTime: AVAILABLE_AGENTS_STALE_MS,
   });
   const acpHarnessIds = useAcpHarnessIds(enabled);
+  const acpModelPickerIds = useAcpModelPickerHarnessIds(enabled);
   const harnessLabels = useHarnessLabels(enabled);
   const catalog = catalogQuery.data;
   const userAgentList = userAgentsQuery.data;
@@ -644,8 +654,9 @@ export function useAgentCatalog(
             mergeAvailableAgents(catalog.agents, [], userAgents ?? [], catalog.suppressedNames),
             acpHarnessIds,
             harnessLabels,
+            acpModelPickerIds,
           ),
-    [catalog, userAgents, acpHarnessIds, harnessLabels],
+    [catalog, userAgents, acpHarnessIds, harnessLabels, acpModelPickerIds],
   );
   const mine = useOptionalMineSessions();
   const mineData = includeSessionAgents ? mine?.data : undefined;
@@ -737,6 +748,7 @@ function applyAcpHarnessCatalog(
   agents: AvailableAgent[],
   acpHarnessIds: ReadonlySet<string>,
   harnessLabels: Record<string, string>,
+  acpModelPickerIds: ReadonlySet<string>,
 ): AvailableAgent[] {
   if (acpHarnessIds.size === 0) return agents;
   return agents.map((agent) => {
@@ -745,6 +757,7 @@ function applyAcpHarnessCatalog(
     return {
       ...agent,
       acpHarness: true,
+      ...(acpModelPickerIds.has(harness) ? { acpModelPicker: true } : {}),
       // The user's own agent keeps its own name rather than the vendor's.
       display_name: agent.mine
         ? agent.display_name
@@ -773,6 +786,7 @@ export function useAvailableAgents(options: UseAvailableAgentsOptions = {}) {
   // request. Both values are cached references, so the memoized select keeps a
   // stable identity and TanStack doesn't hand consumers a fresh array per render.
   const acpHarnessIds = useAcpHarnessIds(enabled);
+  const acpModelPickerIds = useAcpModelPickerHarnessIds(enabled);
   const harnessLabels = useHarnessLabels(enabled);
   const queryClient = useQueryClient();
   // The harness/built-in rows come entirely from GET /v1/agents, so they must
@@ -847,8 +861,9 @@ export function useAvailableAgents(options: UseAvailableAgentsOptions = {}) {
         withLookedUpAgents(agents, pinnedLookupAgents),
         acpHarnessIds,
         harnessLabels,
+        acpModelPickerIds,
       ),
-    [pinnedLookupAgents, acpHarnessIds, harnessLabels],
+    [pinnedLookupAgents, acpHarnessIds, harnessLabels, acpModelPickerIds],
   );
   // Render catalog, owned, and resolved pinned agents while session discovery loads.
   // Consumers check `pinnedAgentsResolved` before judging stored ids.
