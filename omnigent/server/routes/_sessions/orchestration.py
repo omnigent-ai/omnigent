@@ -18,7 +18,7 @@ import time
 import uuid
 from collections import OrderedDict, deque
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import count
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -10823,9 +10823,9 @@ class _RunnerOutageRecord:
 
     # Unique to this runner's current connection era; a ready stream starts a new one.
     epoch: int
-    # The era and loop time of the traceback logged last for this runner.
-    logged_epoch: int | None = None
-    logged_at: float = 0.0
+    # Loop time each recent era's traceback was logged, so an outage's late sibling is
+    # still silent after a later outage has logged its own.
+    logged: dict[int, float] = field(default_factory=dict)
     # Loop time this record was last used, so pruning can drop idle runners.
     touched_at: float = 0.0
 
@@ -10834,6 +10834,7 @@ class _RunnerOutageRecord:
 _runner_outage_records: OrderedDict[str, _RunnerOutageRecord] = OrderedDict()
 _runner_outage_epochs = count(1)
 _RUNNER_OUTAGE_TRACEBACK_MAX = 1024
+_RUNNER_OUTAGE_ERAS_MAX = 8
 
 
 def _touch_runner_outage_record(runner_id: str, now: float) -> _RunnerOutageRecord:
@@ -10898,10 +10899,17 @@ def _outage_traceback_due(
     if runner_id is None or outage_started is None or outage_epoch is None:
         return True
     record = _touch_runner_outage_record(runner_id, now)
-    if record.logged_epoch == outage_epoch and record.logged_at >= outage_started:
+    logged_at = record.logged.get(outage_epoch)
+    if logged_at is not None and logged_at >= outage_started:
         return False
-    record.logged_epoch = outage_epoch
-    record.logged_at = now
+    # Forget eras logged well before any session's grace, and keep only the newest few.
+    stale_before = now - 2 * RUNNER_DISCONNECT_GRACE_S
+    for era in [era for era, at in record.logged.items() if at < stale_before]:
+        del record.logged[era]
+    record.logged.pop(outage_epoch, None)
+    record.logged[outage_epoch] = now
+    while len(record.logged) > _RUNNER_OUTAGE_ERAS_MAX:
+        del record.logged[next(iter(record.logged))]
     return True
 
 

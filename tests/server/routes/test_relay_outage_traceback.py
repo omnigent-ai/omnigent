@@ -277,6 +277,26 @@ def test_outage_traceback_record_logs_again_after_a_recovery(
     assert not due("runner_d", 4.5, second_era, 6.0)
 
 
+def test_outage_traceback_record_keeps_each_outages_log_for_its_late_siblings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.server.routes._sessions import orchestration
+
+    monkeypatch.setattr(orchestration, "RUNNER_DISCONNECT_GRACE_S", 90.0)
+    due = orchestration._outage_traceback_due
+    epoch = orchestration._runner_outage_epoch
+
+    first_era = epoch("runner_e", 0.0)
+    assert due("runner_e", 0.0, first_era, 1.0)
+    orchestration._runner_stream_recovered("runner_e", 2.0)
+    second_era = epoch("runner_e", 3.0)
+    assert due("runner_e", 3.0, second_era, 4.0)
+    # Delayed siblings of both outages alternate. Each outage's log still covers them.
+    assert not due("runner_e", 0.0, first_era, 5.0)
+    assert not due("runner_e", 3.5, second_era, 6.0)
+    assert not due("runner_e", 0.5, first_era, 7.0)
+
+
 def test_outage_traceback_record_is_capped_oldest_first(monkeypatch: pytest.MonkeyPatch) -> None:
     from omnigent.server.routes._sessions import orchestration
 
