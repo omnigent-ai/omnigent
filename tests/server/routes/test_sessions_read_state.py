@@ -22,6 +22,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from starlette.testclient import TestClient
 
+from omnigent.db.db_models import workspace_scope
 from omnigent.entities import Conversation
 from omnigent.errors import OmnigentError
 from omnigent.server.routes import sessions as sessions_mod
@@ -108,7 +109,7 @@ def _reset_read_state() -> Iterator[None]:
 
 
 def test_put_mark_unread_updates_cache_and_returns_revision() -> None:
-    """Marking unread persists the baseline + override and returns its revision."""
+    """Marking unread persists the baseline and override with the legacy empty response."""
     client = TestClient(_build_app())
 
     resp = client.put(
@@ -121,10 +122,6 @@ def test_put_mark_unread_updates_cache_and_returns_revision() -> None:
     key = sessions_mod._discovery_key(None)
     assert sessions_mod._read_last_seen[key]["conv_a"] == 4_999
     assert "conv_a" in sessions_mod._read_explicit_unread[key]
-    assert (
-        int(resp.headers["X-Omnigent-Read-State-Revision"])
-        == sessions_mod._read_state_revision[key]["conv_a"]
-    )
 
 
 def test_put_mark_seen_clears_unread_and_advances_baseline(
@@ -155,12 +152,11 @@ def test_put_mark_seen_clears_unread_and_advances_baseline(
 def test_list_item_embeds_viewer_read_state() -> None:
     """``_build_session_list_item`` reflects the caller's read-state."""
     client = TestClient(_build_app())
-    resp = client.put("/v1/sessions/conv_a/read-state", json={"last_seen": 4_999, "unread": True})
+    client.put("/v1/sessions/conv_a/read-state", json={"last_seen": 4_999, "unread": True})
 
     item = _build_item(None, _make_conversation("conv_a"))
     assert item.viewer_last_seen == 4_999  # type: ignore[attr-defined]
     assert item.viewer_unread is True  # type: ignore[attr-defined]
-    assert item.viewer_read_state_revision == int(resp.headers["X-Omnigent-Read-State-Revision"])  # type: ignore[attr-defined]
 
 
 def test_list_item_reports_a_booting_session_as_running() -> None:
@@ -213,7 +209,6 @@ def test_list_item_defaults_when_user_never_saw_session() -> None:
     item = _build_item(None, _make_conversation("conv_untouched"))
     assert item.viewer_last_seen is None  # type: ignore[attr-defined]
     assert item.viewer_unread is False  # type: ignore[attr-defined]
-    assert item.viewer_read_state_revision is None  # type: ignore[attr-defined]
 
 
 def test_read_state_is_scoped_per_user() -> None:
@@ -240,11 +235,22 @@ def test_prune_clears_read_state_across_all_users() -> None:
     sessions_mod._set_read_state("alice@example.com", "conv_a", 4_999, True)
     sessions_mod._set_read_state("bob@example.com", "conv_a", 100, False)
     revision_b = sessions_mod._set_read_state("alice@example.com", "conv_b", 200, True)
+    with workspace_scope(1):
+        other_workspace_revision = sessions_mod._set_read_state(
+            "alice@example.com", "conv_a", 300, True
+        )
 
     sessions_mod._prune_session_read_state("conv_a")
+    assert sessions_mod._read_state_revision.get("conv_a") is None
 
     # conv_a is gone for both users...
     assert sessions_mod._read_state_entry("alice@example.com", "conv_a") == (None, False, None)
     assert sessions_mod._read_state_entry("bob@example.com", "conv_a") == (None, False, None)
     # ...but other sessions are untouched.
     assert sessions_mod._read_state_entry("alice@example.com", "conv_b") == (200, True, revision_b)
+    with workspace_scope(1):
+        assert sessions_mod._read_state_entry("alice@example.com", "conv_a") == (
+            300,
+            True,
+            other_workspace_revision,
+        )

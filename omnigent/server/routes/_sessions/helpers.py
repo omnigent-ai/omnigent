@@ -679,7 +679,7 @@ def _read_state_entry(user_id: str | None, session_id: str) -> tuple[int | None,
     key = _discovery_key(user_id)
     last_seen = _read_last_seen.get(key, {}).get(session_id)
     unread = session_id in _read_explicit_unread.get(key, set())
-    revision = _read_state_revision.get(key, {}).get(session_id)
+    revision = _read_state_revision.get(session_id, {}).get(key)
     return last_seen, unread, revision
 
 
@@ -696,9 +696,9 @@ def _set_read_state(user_id: str | None, session_id: str, last_seen: int, unread
     """
     key = _discovery_key(user_id)
     _read_last_seen.setdefault(key, {})[session_id] = last_seen
-    revisions = _read_state_revision.setdefault(key, {})
-    revision = max(now_epoch_us(), revisions.get(session_id, 0) + 1)
-    revisions[session_id] = revision
+    revisions = _read_state_revision.setdefault(session_id, {})
+    revision = max(now_epoch_us(), revisions.get(key, 0) + 1)
+    revisions[key] = revision
     if unread:
         _read_explicit_unread.setdefault(key, set()).add(session_id)
     else:
@@ -726,8 +726,7 @@ def _prune_session_read_state(session_id: str) -> None:
         seen.pop(session_id, None)
     for unread in _read_explicit_unread.values():
         unread.discard(session_id)
-    for revisions in _read_state_revision.values():
-        revisions.pop(session_id, None)
+    _read_state_revision.pop(session_id, None)
 
 
 def _discovery_key(user_id: str | None) -> str:

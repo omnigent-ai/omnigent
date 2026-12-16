@@ -760,8 +760,8 @@ _read_last_seen: WorkspaceScopedCache[str, dict[str, int]] = WorkspaceScopedCach
 _read_explicit_unread: WorkspaceScopedCache[str, set[str]] = WorkspaceScopedCache()
 
 
-# Epoch-us revision of each read-state write, so clients can order updates
-# from the user's other devices and ignore an older value served later.
+# Session -> viewer -> epoch-us revision: removing a session must not scan viewers.
+# Revisions order updates from the user's other devices.
 _read_state_revision: WorkspaceScopedCache[str, dict[str, int]] = WorkspaceScopedCache()
 
 
