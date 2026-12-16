@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 from omnigent.inner.os_env import _DIR_TRAVERSE_FLAGS
+from omnigent.inner.sandbox import has_unresolved_symlink
 from omnigent.tools.base import Tool, ToolContext
 from omnigent.tools.builtins._arguments import parse_json_object_arguments
 
@@ -69,6 +70,8 @@ def safe_resolve(path: str, workspace: Path) -> Path:
     resolved = (workspace / path).resolve()
     if not resolved.is_relative_to(workspace.resolve()):
         raise ValueError(f"Path escapes workspace: {path}")
+    if has_unresolved_symlink(str(resolved)):
+        raise ValueError(f"Path resolves through a symlink loop: {path}")
     if resolved.is_symlink():
         target = resolved.resolve(strict=True)
         if not target.is_relative_to(workspace.resolve()):

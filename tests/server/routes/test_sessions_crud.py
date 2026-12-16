@@ -14,7 +14,8 @@ import logging
 import signal
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
@@ -54,6 +55,20 @@ async def session_id(db_uri: str) -> str:
     agent_store.create(agent_id, name="test-agent", bundle_location="test:///bundle")
     conv = conv_store.create_conversation(agent_id=agent_id)
     return conv.id
+
+
+@contextmanager
+def _read_state_for_removal(session_id: str) -> Iterator[tuple[str, int]]:
+    """Keep lifecycle tests independent while exercising multiple viewers and sessions."""
+    other_id = f"{session_id}_other"
+    for viewer in (None, "viewer@example.test"):
+        sessions_module._set_read_state(viewer, session_id, 100, True)
+    other_revision = sessions_module._set_read_state(None, other_id, 200, False)
+    try:
+        yield other_id, other_revision
+    finally:
+        sessions_module._prune_session_read_state(session_id)
+        sessions_module._prune_session_read_state(other_id)
 
 
 # ── GET /v1/sessions (list) ─────────────────────────────────────────
@@ -881,11 +896,16 @@ async def test_delete_session(
     client: httpx.AsyncClient,
     session_id: str,
 ) -> None:
-    """Deleting a session returns 200 with deleted: true."""
-    resp = await client.delete(f"/v1/sessions/{session_id}")
-    assert resp.status_code == 200
-    body = resp.json()
-    assert body["deleted"] is True
+    """Deleting a session removes its viewers' read state without touching other sessions."""
+    with _read_state_for_removal(session_id) as (other_id, other_revision):
+        resp = await client.delete(f"/v1/sessions/{session_id}")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["deleted"] is True
+        assert sessions_module._read_state_revision.get(session_id) is None
+        for viewer in (None, "viewer@example.test"):
+            assert sessions_module._read_state_entry(viewer, session_id) == (None, False, None)
+        assert sessions_module._read_state_entry(None, other_id) == (200, False, other_revision)
 
 
 async def test_delete_session_survives_blob_delete_failure(
@@ -1692,16 +1712,21 @@ async def test_archiving_clears_the_callers_pin(
     assert conv is not None
     assert conv.labels.get(user_key) == "1721760000000"
 
-    resp = await client.patch(
-        f"/v1/sessions/{session_id}",
-        json={"archived": True},
-        headers={"Content-Type": "application/json"},
-    )
-    assert resp.status_code == 200
-    conv = conv_store.get_conversation(session_id)
-    assert conv is not None
-    assert conv.archived is True
-    assert user_key not in conv.labels
+    with _read_state_for_removal(session_id) as (other_id, other_revision):
+        resp = await client.patch(
+            f"/v1/sessions/{session_id}",
+            json={"archived": True},
+            headers={"Content-Type": "application/json"},
+        )
+        assert resp.status_code == 200
+        conv = conv_store.get_conversation(session_id)
+        assert conv is not None
+        assert conv.archived is True
+        assert user_key not in conv.labels
+        assert sessions_module._read_state_revision.get(session_id) is None
+        for viewer in (None, "viewer@example.test"):
+            assert sessions_module._read_state_entry(viewer, session_id) == (None, False, None)
+        assert sessions_module._read_state_entry(None, other_id) == (200, False, other_revision)
 
 
 async def test_archiving_wins_over_a_same_request_pin(

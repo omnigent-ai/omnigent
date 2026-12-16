@@ -93,7 +93,7 @@ import {
 import { useReportLocalTimezone } from "@/hooks/useReportLocalTimezone";
 import { readFilesPanelPreferences, writeFilesPanelPreferences } from "@/lib/filesPanelPreferences";
 import { useOptimisticTitle } from "@/lib/optimisticTitles";
-import { derivePermissionLevel, isOwnerLevel } from "@/lib/permissionsApi";
+import { derivePermissionLevel, isEditorLevel, isOwnerLevel } from "@/lib/permissionsApi";
 import {
   closeDesktopWindow,
   confirmDesktopQuit,
@@ -169,6 +169,7 @@ import {
   nativeCodingAgentForSubagentWrapper,
   WRAPPER_LABEL_KEY,
 } from "@/lib/nativeCodingAgents";
+import { readOnlyReasonForSessionLabels } from "@/lib/sessionCapabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled, isSingleUserMode, SHARING_OFF_REASON } from "@/lib/capabilities";
 import { useProjectKanbanEnabled } from "@/lib/projectKanbanPreferences";
@@ -612,9 +613,6 @@ function GridSessionMain(props: ComponentProps<"main">) {
 
 function AppShellImpl() {
   const shellDrafts = useContext(ShellCommandDraftContext);
-  // Cmd/Ctrl+Enter accepts the pending harness approval prompt. Bound once
-  // here so it works on every chat route, regardless of where focus sits.
-  useApproveHotkey();
   // On macOS desktop with floating_composer on, ⇧⌘Space opens the New Agent panel.
   useFloatingComposerSupport();
 
@@ -1154,6 +1152,20 @@ function AppShellImpl() {
   const sessionLabels = useMemo(
     () => ({ ...activeConv?.labels, ...activeSession?.labels }),
     [activeConv?.labels, activeSession?.labels],
+  );
+  // A sub-agent has no sidebar row, so until its snapshot loads nothing says it takes input.
+  const approvalsReadOnly =
+    readOnlyReasonForSessionLabels(activeSession, activeConv) !== null ||
+    (activeSession == null && activeConv == null);
+  // The hotkey answers the chat store's session; off the chat that this route checks (Inbox,
+  // say), the store still holds the last chat's prompt.
+  const chatIsRouteSession = useChatStore((s) => s.conversationId === serverConversationId);
+  // Cmd/Ctrl+Enter accepts the pending harness approval prompt. Disable the
+  // global handler for sessions whose structure or permission level makes
+  // approval resolution unavailable.
+  useApproveHotkey(
+    undefined,
+    !chatIsRouteSession || approvalsReadOnly || !isEditorLevel(permissionLevel),
   );
   const terminalFirst = sessionLabels["omnigent.ui"] === "terminal";
   const {
@@ -4328,7 +4340,7 @@ function AppShellListObservers({ conversationId }: { conversationId: string | un
     () => conversationsData?.pages.flatMap((p) => p.data),
     [conversationsData],
   );
-  useSeedReadState(allConversations);
+  useSeedReadState(allConversations, conversationId);
   return null;
 }
 
