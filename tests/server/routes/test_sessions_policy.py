@@ -1076,3 +1076,43 @@ def test_build_evaluation_context_tool_result_drops_other_flags(flag: object) ->
         {"request_data": {"name": "exec"}},
     )
     assert ctx.content == {"result": "ok"}
+
+
+# Valid JSON under the decode size limit, nested deeper than the decoder's recursion limit.
+_DEEPLY_NESTED_ARGUMENTS = '{"path": ' + "[" * 10_000 + "]" * 10_000 + "}"
+
+
+@pytest.mark.parametrize(
+    ("arguments", "expected"),
+    [
+        ('{"command": "ls"}', {"command": "ls"}),
+        ("*** Begin Patch\n*** end", {"input": "*** Begin Patch\n*** end"}),
+        (_DEEPLY_NESTED_ARGUMENTS, {"input": _DEEPLY_NESTED_ARGUMENTS}),
+    ],
+    ids=[
+        "small-json-decodes",
+        "freeform-patch-text-rides-through",
+        "nesting-past-the-decoder-limit-rides-through",
+    ],
+)
+def test_build_evaluation_context_decodes_small_string_arguments(
+    arguments: str, expected: dict[str, object]
+) -> None:
+    """A small JSON-object argument string decodes; free-form text rides as input."""
+    ctx = _build_evaluation_context(
+        Phase.TOOL_CALL, {"name": "apply_patch", "arguments": arguments}, {}
+    )
+    assert ctx.content["arguments"] == expected
+
+
+def test_build_evaluation_context_leaves_an_oversized_argument_string_undecoded() -> None:
+    """A giant argument string is never parsed on the request path.
+
+    Decoding it would spend an unbounded C parse on the event loop; the
+    policies still see the whole text as ``{"input": ...}``.
+    """
+    oversized = '{"command": "' + "x" * 256 * 1024 + '"}'
+    ctx = _build_evaluation_context(
+        Phase.TOOL_CALL, {"name": "sys_os_shell", "arguments": oversized}, {}
+    )
+    assert ctx.content["arguments"] == {"input": oversized}

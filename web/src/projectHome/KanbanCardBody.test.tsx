@@ -95,6 +95,24 @@ describe("KanbanCardBody", () => {
     expect(note.querySelector("[title]")).toHaveAttribute("title", "Worker that failed to start");
   });
 
+  it("names the family on a nested session's own card, without a nested count", () => {
+    const head = session("head", "Review PRs", { status: "idle", updated_at: 100 });
+    const failed = session("nested", "Review PR 42", { status: "failed", updated_at: 200 });
+    const columns = kanbanColumns([head, failed], columnOf, { nestedCards: true });
+    const [nestedCard] = columns.get("Needs attention")!;
+    renderCardBody(nestedCard);
+    expect(screen.getByText("Review PR 42")).toBeVisible();
+    expect(screen.getByTestId("kanban-card-family-head")).toHaveTextContent("Nested in Review PRs");
+    expect(screen.queryByTestId("kanban-card-nested")).toBeNull();
+    expect(screen.queryByTestId("kanban-card-nested-attention")).toBeNull();
+    cleanup();
+
+    renderCardBody(columns.get("Done")![0]);
+    expect(screen.getByText("Review PRs")).toBeVisible();
+    expect(screen.queryByTestId("kanban-card-family-head")).toBeNull();
+    expect(screen.queryByTestId("kanban-card-nested")).toBeNull();
+  });
+
   it("shows no note once the failure is older than the family's latest activity", () => {
     const card = renderCard(
       session("head", "Draft the summary", { status: "idle", updated_at: 200 }),

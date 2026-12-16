@@ -100,6 +100,7 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
         "automation_run_history_chart": False,
         "splittable_terminal_view_ui": False,
         "sidebar_windowed_rows": False,
+        "sidebar_owner_filter_all_default": False,
         "chat_composer_codemirror": False,
         "workflows": True,
         "session_overview": False,
@@ -131,6 +132,7 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
         "comparison_patch_diffs": True,
         "github_read_budget": True,
         "pull_requests_page": False,
+        "inbox_subagent_read_only": False,
     }
     assert data["sibling_sessions"] is True
     # The Chrome browser's setup routes follow its flag.
