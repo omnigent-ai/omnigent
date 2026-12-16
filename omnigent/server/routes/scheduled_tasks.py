@@ -1474,6 +1474,8 @@ def create_scheduled_tasks_router(
         project: Project | None,
         *,
         continues_session: bool = False,
+        one_time_session: Conversation | None = None,
+        existing: ScheduledTask | None = None,
         source: Conversation | None = None,
         up_to_response_id: str | None = None,
     ) -> None:
@@ -1483,11 +1485,25 @@ def create_scheduled_tasks_router(
             agent=agent,
             agent_cache=agent_cache,
             continues_session=continues_session,
+            one_time_session=one_time_session,
             project=project,
             source=source,
         )
         if source is None:
             return
+        # Only a different replay target needs to inspect the snapshot again.
+        if existing is not None and existing.agent_id == agent.id:
+            project_id = project.id if project else None
+            if source.harness_override is not None or existing.project_id == project_id:
+                return
+            previous_project = await _launch_project(
+                existing.user_id or RESERVED_USER_LOCAL, existing.project_id, assigned=False
+            )
+            previous_harness, _ = await scheduled_launch_harness(
+                agent, agent_cache, project=previous_project, source=source, require_spec=False
+            )
+            if harness == previous_harness:
+                return
 
         from omnigent.server.routes.sessions.routes_core import (
             _require_attachment_compatible_history,
@@ -1696,7 +1712,9 @@ def create_scheduled_tasks_router(
                 raise cancelled from exc
             return saving.result(), cancelled
 
-    async def _require_mode_fits_session(request: Request, task: ScheduledTask) -> None:
+    async def _require_mode_fits_session(
+        request: Request, task: ScheduledTask
+    ) -> Conversation | None:
         """Reject a mode change that leaves *task*'s continued session unable to take prompts.
 
         Other session problems are left to the next firing, which records them.
@@ -1718,6 +1736,7 @@ def create_scheduled_tasks_router(
             raise OmnigentError(
                 f"cannot continue this session: {problem[0]}", code=ErrorCode.INVALID_INPUT
             )
+        return conv if problem is None or problem[1] != "continued_session_forbidden" else None
 
     async def _require_runnable_workflow(request: Request, prompt: str, owner: str) -> None:
         """Refuse a schedule's prompt that runs a saved workflow its owner can't run.
@@ -1987,10 +2006,8 @@ def create_scheduled_tasks_router(
             project=project,
             joins_session_sandbox=joined_sandbox is not None,
         )
-        if body.source_session_id is None:
-            await _validate_task_harness(
-                agent, permission_mode, project, continues_session=body.session_id is not None
-            )
+        if body.source_session_id is None and body.session_id is None:
+            await _validate_task_harness(agent, permission_mode, project)
         if workflow is not None:
             prompt = await _workflow_run_message(agent, workflow, body.workflow_details or "")
             workflow_id: str | None = workflow.id
@@ -2052,6 +2069,13 @@ def create_scheduled_tasks_router(
                             session_id=body.session_id,
                             kind=body.kind,
                         ),
+                    )
+                    await _validate_task_harness(
+                        agent,
+                        permission_mode,
+                        project,
+                        continues_session=True,
+                        one_time_session=picked if is_one_time_rule(body.rrule) else None,
                     )
                     _require_mcp_services_fit_session(request, picked, mcp_services)
                     # The session cannot move, so the task routes every run to its host.
@@ -2879,8 +2903,6 @@ def create_scheduled_tasks_router(
             if fields.get("session_id") is not None:
                 raise OmnigentError(_SESSION_ID_WITHOUT_CONTINUE_MSG, code=ErrorCode.INVALID_INPUT)
             fields["session_id"] = None
-        # A task continuing a session wakes it in the session's own mode.
-        continues_session = fields.get("session_id", existing.session_id) is not None
         target_agent_id = fields.get("agent_id") or existing.agent_id
         agent_changed = target_agent_id != existing.agent_id
         if existing.source_session_id is not None and target_session_mode != "new":
@@ -2998,11 +3020,24 @@ def create_scheduled_tasks_router(
             )
         )
         mode = fields.get("permission_mode", existing.permission_mode)
-        validate_harness = "permission_mode" in fields or (
-            "project_id" in fields and (mode is not None or existing.source_session_id is not None)
+        # A one-time continuation can gain or lose its fixed harness on an edit.
+        one_time = is_one_time_rule(fields.get("rrule") or existing.rrule)
+        fixed_session_id = fields.get("session_id", existing.session_id) if one_time else None
+        previous_session_id = existing.session_id if is_one_time_rule(existing.rrule) else None
+        fixed_session_changed = fixed_session_id != previous_session_id or (
+            previous_session_id is not None and bool(_SESSION_BOUND_FIELDS.intersection(fields))
+        )
+        validate_harness = (
+            validate_placement
+            or "permission_mode" in fields
+            or (
+                "project_id" in fields
+                and (mode is not None or existing.source_session_id is not None)
+            )
+            or (mode is not None and fixed_session_changed)
         )
         project = None
-        if "project_id" in fields or validate_placement or validate_harness:
+        if "project_id" in fields or validate_harness:
             project = await _launch_project(
                 owner,
                 fields.get("project_id", existing.project_id),
@@ -3010,7 +3045,8 @@ def create_scheduled_tasks_router(
             )
             if "project_id" in fields and project is not None:
                 fields["project_id"] = project.id
-        if validate_placement or validate_harness:
+        agent = None
+        if validate_harness:
             if validate_placement:
                 agent, workspace, _, _ = await _validate_launch_inputs(
                     request,
@@ -3035,19 +3071,6 @@ def create_scheduled_tasks_router(
                     fields["workspace"] = workspace
             else:
                 agent = await _target_agent(existing, fields, owner)
-            source = None
-            if existing.source_session_id is not None:
-                source = await asyncio.to_thread(
-                    conversation_store.get_conversation, existing.source_session_id
-                )
-            await _validate_task_harness(
-                agent, mode, project, source=source, continues_session=continues_session
-            )
-            # A picked session keeps the agent it runs, so the task takes no copy.
-            if agent_changed and fields.get("session_id") is None:
-                bound = await _bind_agent(agent, owner_id)
-                fields["agent_id"] = bound.id
-                new_copy = bound if bound.id != agent.id else None
         if legacy_workspace:
             fields.setdefault("workspace", None)
         if "session_id" not in fields and any(
@@ -3073,6 +3096,7 @@ def create_scheduled_tasks_router(
                 if name in fields
             },
         )
+        picked = None
         if fields.get("session_id") is not None:
             picked = await _require_continuable(request, continuing)
             _require_mcp_services_fit_session(
@@ -3084,8 +3108,30 @@ def create_scheduled_tasks_router(
                 and fields.get("execution_target", existing.execution_target) != "managed_sandbox"
             ):
                 fields["host_id"] = picked.host_id
-        elif "permission_mode" in fields and continuing.continues_session:
-            await _require_mode_fits_session(request, continuing)
+        elif continuing.continues_session and (
+            "permission_mode" in fields or (one_time and mode is not None and validate_harness)
+        ):
+            picked = await _require_mode_fits_session(request, continuing)
+        if agent is not None:
+            source = None
+            if existing.source_session_id is not None:
+                source = await asyncio.to_thread(
+                    conversation_store.get_conversation, existing.source_session_id
+                )
+            await _validate_task_harness(
+                agent,
+                mode,
+                project,
+                source=source,
+                continues_session=continuing.continues_session,
+                one_time_session=picked if one_time else None,
+                existing=existing,
+            )
+            # A picked session keeps the agent it runs, so the task takes no copy.
+            if agent_changed and fields.get("session_id") is None:
+                bound = await _bind_agent(agent, owner_id)
+                fields["agent_id"] = bound.id
+                new_copy = bound if bound.id != agent.id else None
         cancellation: asyncio.CancelledError | None = None
         # Rechecked under the task's lock, so a grant made meanwhile counts.
         shared_target_guard = agent_shared_target_guard(request, fields, permission_store)

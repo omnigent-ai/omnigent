@@ -533,6 +533,7 @@ async def validate_scheduled_permission_support(
     agent: Any,
     agent_cache: Any,
     continues_session: bool = False,
+    one_time_session: Conversation | None = None,
     project: Project | None = None,
     source: Conversation | None = None,
 ) -> str | None:
@@ -540,6 +541,7 @@ async def validate_scheduled_permission_support(
 
     :param continues_session: Whether the task continues a session. Without a mode of its
         own, the task wakes that session in the session's mode, so nothing is inherited.
+    :param one_time_session: A session that fire must wake and cannot replace.
     """
     if permission_mode is None:
         if continues_session:
@@ -549,13 +551,20 @@ async def validate_scheduled_permission_support(
             raise OmnigentError(problem, code=ErrorCode.INVALID_INPUT)
         if source is None:
             return None
-    harness, _ = await scheduled_launch_harness(
-        agent,
-        agent_cache,
-        project=project,
-        source=source,
-        require_spec=permission_mode is not None,
-    )
+    if one_time_session is not None:
+        from omnigent.server.routes._sessions.helpers import _resolve_harness
+
+        harness = await asyncio.to_thread(
+            _resolve_harness, one_time_session, agent=agent, agent_cache=agent_cache
+        )
+    else:
+        harness, _ = await scheduled_launch_harness(
+            agent,
+            agent_cache,
+            project=project,
+            source=source,
+            require_spec=permission_mode is not None,
+        )
     if source is not None:
         await role_source_launch_options(
             source, agent, permission_mode, agent_cache, harness_override=harness
