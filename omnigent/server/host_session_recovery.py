@@ -343,12 +343,7 @@ class HostSessionRecoverer:
 
     async def retire_disabled(self, connection: HostConnection) -> None:
         """Opting out closes existing episodes without storing a host preference."""
-        if not deployment_gate_enabled(self.deployment_gate, "host_session_recovery"):
-            # The gate is read live: a pass or connect that finds it off stops every unsent
-            # delivery; a claimed send finishes within its own bounds.
-            await asyncio.gather(
-                *self._cancel_deliveries(unclaimed_only=True), return_exceptions=True
-            )
+        # Gate-off is enforced per connection: its consumers and claims re-read the gate live.
         await self.stop_connection_deliveries(connection, unclaimed_only=True)
         host = await asyncio.to_thread(self.host_store.get_host, connection.host_id)
         if await asyncio.to_thread(self.enabled, connection.host_id):
@@ -767,7 +762,15 @@ class HostSessionRecoverer:
                     ):
                         self._drop_pending(state)
                         return
-                    await startup._deliver(self.app, session_id, item)
+                    # Also read just before each claim, since a held launch can outlive the gate.
+                    await startup._deliver(
+                        self.app,
+                        session_id,
+                        item,
+                        admitted=lambda: deployment_gate_enabled(
+                            self.deployment_gate, "host_session_recovery"
+                        ),
+                    )
                 except Exception:
                     _logger.exception("Queued input delivery failed for %s", session_id)
                 finally:

@@ -282,6 +282,8 @@ class StartupInputContext:
     factory_source_session_id: str | None = None
     #: Set when a native continuation had closed the session's queue at the claim.
     deferred: bool = False
+    #: Live in-memory check run just before the claim; when it returns False, nothing is claimed.
+    admitted: Callable[[], bool] | None = None
 
     async def is_disconnected(self) -> bool:
         return False
@@ -333,6 +335,10 @@ class StartupInputContext:
         start_fire_stage("input_claim", session_id=session_id)
         # Read before the transition, so a switch that can't be read leaves the input queued.
         capped = await self.factory_cap_enabled(store, session_id, conversation=conversation)
+        # Last read before the transition: a gate that turned off during a held launch leaves
+        # the input queued.
+        if self.admitted is not None and not self.admitted():
+            return False
         claimed: list[bool] = []
 
         def transition(**changes: Any) -> bool:
@@ -1516,6 +1522,7 @@ class ManagedStartupInputs:
         item: ConversationItem,
         *,
         label_keys: tuple[str, ...] | None = None,
+        admitted: Callable[[], bool] | None = None,
     ) -> None:
         options = (
             item.data.startup_options
@@ -1532,7 +1539,9 @@ class ManagedStartupInputs:
             scheduled_run_scope(options.scheduled_run if options else None, session_id=session_id),
         ):
             start_fire_stage("input_validation", session_id=session_id)
-            await self._deliver_scoped(app, session_id, item, label_keys=label_keys)
+            await self._deliver_scoped(
+                app, session_id, item, label_keys=label_keys, admitted=admitted
+            )
 
     async def _deliver_scoped(
         self,
@@ -1541,6 +1550,7 @@ class ManagedStartupInputs:
         item: ConversationItem,
         *,
         label_keys: tuple[str, ...] | None = None,
+        admitted: Callable[[], bool] | None = None,
     ) -> None:
         if self.dispatch is None:
             return
@@ -1587,6 +1597,7 @@ class ManagedStartupInputs:
                 factory_level_cap=options.factory_level_cap if options else None,
                 input_created_at=item.created_at,
                 factory_source_session_id=options.factory_source_session_id if options else None,
+                admitted=admitted,
             )
             self._delivery_contexts[task] = context
             event = SessionEventInput(

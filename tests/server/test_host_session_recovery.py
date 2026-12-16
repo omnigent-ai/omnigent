@@ -43,6 +43,7 @@ from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
+from tests._helpers.polling import poll_until_async
 
 OTHER_WORKSPACE = 7
 
@@ -1617,11 +1618,16 @@ async def test_input_waiting_for_a_slot_stays_queued_when_the_host_stops_taking_
             await restarted.service.wait_for_deliveries()
             assert restarted.submitted == [QUEUED_TEXT] * len(session_ids)
         elif stop == "flag_off":
+            # Another connection retires with the gate off; it must not cancel this one's held
+            # consumers. Their launches then release, and each claim finds the gate off.
             gate_on[0] = False
-            steps.step()
-            await asyncio.sleep(0.2)
-            # The released slot finds the gate off, so the fifth session never launches.
+            await restarted.service.retire_disabled(successor)
+            assert delivery_tasks_alive() == 4
+            steps.set()
+            await restarted.service.wait_for_deliveries()
+            assert restarted.submitted == []
             assert restarted.launches[4:] == []
+            assert all(recovery.store.list_pending_inputs(sid) for sid in session_ids)
         gate_on[0] = True
         recovery.connection.hello.recover_interrupted_sessions = True
         steps.set()
@@ -1631,8 +1637,12 @@ async def test_input_waiting_for_a_slot_stays_queued_when_the_host_stops_taking_
             else None
         )
         await recover_and_settle(restarted, current or recovery.connection)
+        # Sessions whose runner came online are drained off the wait set, so poll for the sends.
+        await poll_until_async(lambda: len(restarted.submitted) == len(session_ids))
         assert restarted.submitted == [QUEUED_TEXT] * len(session_ids)
-        assert all(recovery.store.list_pending_inputs(sid) == [] for sid in session_ids)
+        await poll_until_async(
+            lambda: all(recovery.store.list_pending_inputs(sid) == [] for sid in session_ids)
+        )
         if stop == "late":
             assert all(connection is successor for connection in started)
     finally:
@@ -1690,7 +1700,8 @@ async def test_opting_out_of_one_workspace_leaves_another_workspaces_delivery(
 
 @pytest.mark.asyncio
 async def test_gate_flipping_off_stops_every_workspaces_deliveries(recovery: Any) -> None:
-    # The gate is read live: a pass that finds it off stops deliveries in every workspace.
+    # The gate is read live: a pass that finds it off stops its own connection, and the other
+    # workspace's held send is refused at its claim once released.
     gate = asyncio.Event()
     gate_on = [True]
     restarted, other, _ = restart_with_second_workspace(recovery, gate)
