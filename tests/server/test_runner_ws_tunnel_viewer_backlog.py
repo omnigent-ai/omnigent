@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from types import SimpleNamespace
 
 import pytest
 from websockets.exceptions import ConnectionClosed
@@ -18,10 +19,15 @@ from omnigent.runner.transports.ws_tunnel.frames import (
 from omnigent.runner.transports.ws_tunnel.registry import (
     WS_BACKLOG_OVERFLOW_CODE,
     WS_BACKLOG_OVERFLOW_REASON,
+    WS_ITEM_MIN_ACCOUNTED_BYTES,
     RunnerSession,
     TunnelRegistry,
 )
-from omnigent.server._runner_ws_tunnel import _RUNNER_PATH_RE, _TunneledWSConn
+from omnigent.server._runner_ws_tunnel import (
+    TERMINAL_VIEWER_MAX_BACKLOG_BYTES,
+    _TunneledWSConn,
+    make_tunnel_ws_factory,
+)
 
 _TERMINAL_PATH = "/v1/sessions/conv1/resources/terminals/t1/attach?read_only=false"
 
@@ -125,9 +131,89 @@ async def test_an_unbounded_channel_keeps_every_frame() -> None:
         assert not conn._state.overflowed.is_set()
 
 
+@pytest.mark.asyncio
+async def test_a_frame_for_an_empty_channel_is_admitted_whatever_its_size() -> None:
+    """A fresh attach's seed (the pane's screen and history) can exceed the bound alone.
+
+    It's admitted to an empty channel, so the attach can start; the next frame the viewer
+    hasn't taken yet overflows as usual.
+    """
+    registry = TunnelRegistry()
+    session = registry.register("r1", _NoopWS(), _hello())
+    async with _TunneledWSConn(
+        registry=registry, session=session, runner_path=_TERMINAL_PATH, max_buffered_bytes=1000
+    ) as conn:
+        state = conn._state
+        assert state is not None
+        assert registry.route_ws_inbound("r1", _output(conn._ch_id, 5000), session=session)
+        assert not state.overflowed.is_set()
+        assert await conn.recv() == b"y" * 5000
+        # Admitted seed still unread: the next frame overflows.
+        assert registry.route_ws_inbound("r1", _output(conn._ch_id, 5000), session=session)
+        assert registry.route_ws_inbound("r1", _output(conn._ch_id, 5000), session=session)
+        assert state.overflowed.is_set()
+
+
+@pytest.mark.asyncio
+async def test_empty_frames_count_toward_the_bound_so_the_queue_stays_short() -> None:
+    """Each queued frame counts at least a fixed minimum, so many tiny frames can't pile up."""
+    registry = TunnelRegistry()
+    session = registry.register("r1", _NoopWS(), _hello())
+    limit = WS_ITEM_MIN_ACCOUNTED_BYTES * 100
+    async with _TunneledWSConn(
+        registry=registry, session=session, runner_path=_TERMINAL_PATH, max_buffered_bytes=limit
+    ) as conn:
+        state = conn._state
+        assert state is not None
+        for _ in range(100):
+            assert registry.route_ws_inbound("r1", _output(conn._ch_id, 0), session=session)
+        assert not state.overflowed.is_set()
+        assert state.inbound_queue.qsize() == 100
+        assert registry.route_ws_inbound("r1", _output(conn._ch_id, 0), session=session)
+        assert state.overflowed.is_set()
+        # The overflow drains the queue, so it holds only the close.
+        assert state.inbound_queue.qsize() == 1
+
+
+@pytest.mark.asyncio
+async def test_text_counts_its_utf8_bytes_not_its_characters() -> None:
+    """A four-byte character costs four bytes of the bound, not one."""
+    registry = TunnelRegistry()
+    session = registry.register("r1", _NoopWS(), _hello())
+    async with _TunneledWSConn(
+        registry=registry, session=session, runner_path=_TERMINAL_PATH, max_buffered_bytes=4000
+    ) as conn:
+        state = conn._state
+        assert state is not None
+        ch_id = conn._ch_id
+
+        def text(chars: int) -> WSFrame:
+            return WSFrame(ch_id=ch_id, data="\U0001f600" * chars, encoding="utf-8")
+
+        # 300 + 700 characters are 4000 bytes: exactly the bound, so both are admitted.
+        assert registry.route_ws_inbound("r1", text(300), session=session)
+        assert registry.route_ws_inbound("r1", text(700), session=session)
+        assert not state.overflowed.is_set()
+        assert registry.route_ws_inbound("r1", text(1), session=session)
+        assert state.overflowed.is_set()
+
+
 def test_only_terminal_attach_paths_are_bounded() -> None:
-    """The factory bounds terminal viewers, not the browser-automation attach."""
-    terminal = _RUNNER_PATH_RE.match(_TERMINAL_PATH)
-    browser = _RUNNER_PATH_RE.match("/v1/sessions/conv1/resources/chrome_browser/attach")
-    assert terminal is not None and terminal.group("terminal")
-    assert browser is not None and browser.group("terminal") is None
+    """The tunnel factory bounds a terminal viewer's channel and leaves other attaches alone."""
+
+    class _PinnedRouter:
+        def client_for_existing_conversation(self, conversation_id: str) -> SimpleNamespace:
+            return SimpleNamespace(runner_id="r1")
+
+    async def open_channel(path: str) -> int | None:
+        registry = TunnelRegistry()
+        registry.register("r1", _NoopWS(), _hello())
+        factory = make_tunnel_ws_factory(_PinnedRouter(), registry)  # type: ignore[arg-type]
+        async with factory(path) as conn:
+            assert conn._state is not None
+            return conn._state.max_buffered_bytes
+
+    terminal = asyncio.run(open_channel(_TERMINAL_PATH))
+    browser = asyncio.run(open_channel("/v1/sessions/conv1/resources/chrome_browser/attach"))
+    assert terminal == TERMINAL_VIEWER_MAX_BACKLOG_BYTES
+    assert browser is None

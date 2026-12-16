@@ -243,12 +243,25 @@ WS_BACKLOG_OVERFLOW_CODE = 1013
 WS_BACKLOG_OVERFLOW_REASON = "viewer fell too far behind the terminal output; reattach"
 
 
+# Each queued item counts at least this many bytes, so the bound also limits the queue's
+# length: an overflow drains at most ``max_buffered_bytes / 256`` items on the event loop.
+WS_ITEM_MIN_ACCOUNTED_BYTES = 256
+
+
 def ws_item_size(item: WSInboundItem) -> int:
-    """Payload bytes of one inbound item, as counted against ``max_buffered_bytes``."""
+    """Bytes one inbound item counts for against ``max_buffered_bytes``.
+
+    Payload bytes (text counted as UTF-8), at least :data:`WS_ITEM_MIN_ACCOUNTED_BYTES`.
+    Close items and the end-of-stream marker count nothing.
+    """
     if item is None or item[0] == "close":
         return 0
     payload = item[1]
-    return len(payload) if isinstance(payload, (bytes, bytearray, str)) else 0
+    if isinstance(payload, str):
+        return max(len(payload.encode("utf-8")), WS_ITEM_MIN_ACCOUNTED_BYTES)
+    if isinstance(payload, (bytes, bytearray)):
+        return max(len(payload), WS_ITEM_MIN_ACCOUNTED_BYTES)
+    return WS_ITEM_MIN_ACCOUNTED_BYTES
 
 
 def _deliver_ws_item(channel: WSChannelState, item: WSInboundItem) -> None:
@@ -257,7 +270,16 @@ def _deliver_ws_item(channel: WSChannelState, item: WSInboundItem) -> None:
         return
     size = ws_item_size(item)
     limit = channel.max_buffered_bytes
-    if limit is not None and size and channel.buffered_bytes + size > limit:
+    # A frame arriving at an empty queue is admitted whatever its size: a fresh attach's
+    # seed (the pane's screen and retained history) can be one large frame, and rejecting
+    # it would make every reattach fail the same way. It stays bounded by the tunnel's
+    # maximum message size, and the next frame overflows the bound unless it's consumed.
+    if (
+        limit is not None
+        and size
+        and channel.buffered_bytes
+        and channel.buffered_bytes + size > limit
+    ):
         # The consumer can't keep up (a frozen or slow viewer). Holding more only grows
         # this process; drop the backlog and end the channel so the viewer resyncs.
         while not channel.inbound_queue.empty():

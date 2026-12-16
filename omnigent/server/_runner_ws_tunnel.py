@@ -110,12 +110,8 @@ _RUNNER_PATH_RE = re.compile(
     r"(?:(?P<terminal>terminals/[^/?]+)|chrome_browser)/attach"
 )
 
-# Most pane output the server holds for one terminal viewer that isn't taking it (a
-# frozen tab, a stalled link). The server drains the runner tunnel at full speed for
-# every channel, so without a bound a fast pane grows the server by its output rate
-# for as long as the viewer stays away. A viewer this far behind loses its attach
-# (reset, or a 1013 close where the server can't reset it) and re-dials; the fresh
-# attach repaints the pane's current screen.
+# Most pane output held for a terminal viewer whose connection stops being read; past
+# it the viewer is cut off and re-dials, and the fresh attach repaints the current screen.
 TERMINAL_VIEWER_MAX_BACKLOG_BYTES = 8 * 1024 * 1024
 
 
