@@ -12,7 +12,7 @@ import pytest
 
 from omnigent.server.spaces import _collection_records
 from omnigent.spaces.service import SpaceService
-from tests.spaces.conftest import Fixture
+from tests.spaces.conftest import ON_PRODUCTION_HANDLES, Fixture
 from tests.spaces.test_space_service import publish_board, rpc
 
 
@@ -22,6 +22,7 @@ def _records(service: SpaceService, app: dict, name: str, limit: int) -> list[di
     )
 
 
+@ON_PRODUCTION_HANDLES
 def test_short_pages_are_followed_up_to_the_requested_limit(spaces: Fixture) -> None:
     service = spaces.service()
     app = publish_board(service)
@@ -70,6 +71,7 @@ def _board_after_deleted_history(
     return service, app, stays
 
 
+@ON_PRODUCTION_HANDLES
 def test_deleted_history_is_walked_to_the_live_records(
     spaces: Fixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -81,6 +83,7 @@ def test_deleted_history_is_walked_to_the_live_records(
     ]
 
 
+@ON_PRODUCTION_HANDLES
 def test_the_walk_stops_at_its_page_budget_and_reports_it(
     spaces: Fixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:

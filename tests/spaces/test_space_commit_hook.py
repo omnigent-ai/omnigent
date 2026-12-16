@@ -9,7 +9,7 @@ import pytest
 
 from omnigent.runtime.space_data_stream import SpaceUpdateHub
 from omnigent.spaces.service import SpaceService, SpaceViewer
-from tests.spaces.conftest import Fixture, delivered, person, watch
+from tests.spaces.conftest import ON_PRODUCTION_HANDLES, Fixture, delivered, person, watch
 from tests.spaces.test_space_service import publish_board, rpc
 
 
@@ -20,6 +20,7 @@ def _watched_board(spaces: Fixture) -> tuple[SpaceService, dict, SpaceUpdateHub,
     return service, publish_board(service), hub, viewer
 
 
+@ON_PRODUCTION_HANDLES
 async def test_each_committed_change_reaches_a_watching_socket_once_and_a_replay_never(
     spaces: Fixture,
 ) -> None:
@@ -45,6 +46,7 @@ async def test_each_committed_change_reaches_a_watching_socket_once_and_a_replay
     assert rpc(later, app, "get", id="c1") is None
 
 
+@ON_PRODUCTION_HANDLES
 async def test_a_committed_create_is_announced_even_when_its_index_write_fails(
     spaces: Fixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -8,7 +8,7 @@ from omnigent.runtime.space_data_stream import SpaceUpdateHub
 from omnigent.spaces.constraints import ConstraintViolation
 from omnigent.spaces.service import SpaceError, SpaceService, SpaceViewer
 from omnigent.stores.space_store import InvalidInput, NotFound
-from tests.spaces.conftest import READ, Fixture, delivered, person, watch
+from tests.spaces.conftest import ON_PRODUCTION_HANDLES, READ, Fixture, delivered, person, watch
 
 COLLECTIONS = {
     "catalog": {"type": "object", "properties": {"title": {"type": "string"}}},
@@ -307,6 +307,7 @@ def test_an_older_release_refuses_to_publish_a_revision_with_viewer_collections(
     assert owner.describe(published["id"])["collection_scopes"] == {"progress": "viewer"}
 
 
+@ON_PRODUCTION_HANDLES
 async def test_a_viewer_change_reaches_only_the_registration_that_wrote_it(
     spaces: Fixture,
 ) -> None:

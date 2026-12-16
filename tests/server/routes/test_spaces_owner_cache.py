@@ -32,7 +32,6 @@ from omnigent.runner.identity import (
     token_bound_runner_id,
 )
 from omnigent.runtime.agent_cache import AgentCache
-from omnigent.runtime.space_data_stream import SpaceUpdateHub
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, UnifiedAuthProvider
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.spaces import (
@@ -2916,15 +2915,10 @@ def test_losing_the_space_closes_its_socket_and_refuses_the_next_with_the_routin
 
         monkeypatch.setattr(io, "open", held_open)
     elif phase == "before-subscribe":
-        original_subscribe = SpaceUpdateHub.subscribe
+        from omnigent.server import spaces as spaces_routes
 
-        def observed(self: SpaceUpdateHub, *args: Any, **keywords: Any) -> Any:
-            subscriber = original_subscribe(self, *args, **keywords)
-            if subscriber is not None:
-                reached.set()  # authenticated and registered; the client holds its subscribe
-            return subscriber
-
-        monkeypatch.setattr(SpaceUpdateHub, "subscribe", observed)
+        # Only a registered socket sends heartbeats: the first shows it is past its handshake.
+        monkeypatch.setattr(spaces_routes, "SPACE_UPDATES_HEARTBEAT_SECONDS", 0.2)
     with _one_loop_client(
         stores, tmp_path, features="spaces,space_owner_cache", ownership=owner
     ) as client:
@@ -2937,11 +2931,15 @@ def test_losing_the_space_closes_its_socket_and_refuses_the_next_with_the_routin
                         socket.send_json(_subscribe(space))
                     if phase == "streaming":
                         assert socket.receive_json()["type"] == "snapshot"
+                    elif phase == "before-subscribe":
+                        assert socket.receive_json()["type"] == "heartbeat"
                     else:
                         assert reached.wait(10)
                     owner.answer = False
                     owner.notify_lost(space["id"])
-                    socket.receive_json()
+                    deadline = time.monotonic() + 10
+                    while True:  # heartbeats may come first; the close ends the loop
+                        receive_json_before(socket, deadline)
         finally:
             release.set()
         with pytest.raises(WebSocketDisconnect) as refused:
@@ -3476,6 +3474,8 @@ def test_a_commit_during_a_shared_load_reaches_its_joiner_after_it(
 def test_a_socket_from_unknown_ownership_is_rechecked_when_the_space_is_acquired(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from omnigent.server import spaces as spaces_routes
+
     _short_grace(monkeypatch)
     owner = _Ownership(True, epoch=None)
     with _one_loop_client(
@@ -3484,41 +3484,33 @@ def test_a_socket_from_unknown_ownership_is_rechecked_when_the_space_is_acquired
         space = _published_sync(client)
         record = _create(client, space, "Ship", "c1")
         owner.answer = None  # ownership can no longer be told
-        registered = threading.Event()
-        original_subscribe = SpaceUpdateHub.subscribe
-
-        def registering(
-            self: SpaceUpdateHub, space_id: str, user_id: str, *rest: Any, **keywords: Any
-        ) -> Any:
-            subscriber = original_subscribe(self, space_id, user_id, *rest, **keywords)
-            registered.set()
-            return subscriber
-
-        monkeypatch.setattr(SpaceUpdateHub, "subscribe", registering)
+        # Only a registered socket sends heartbeats: the first shows it is past its handshake.
+        monkeypatch.setattr(spaces_routes, "SPACE_UPDATES_HEARTBEAT_SECONDS", 0.2)
         with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
             socket.send_json(_subscribe(space))
             # The socket is a registered watcher only after its handshake authorization;
             # the acquisition that follows must reach it.
-            assert registered.wait(10)
+            assert socket.receive_json()["type"] == "heartbeat"
             owner.answer = True
             owner.notify_acquired(space["id"])
+            deadline = time.monotonic() + 10
             with pytest.raises(WebSocketDisconnect) as closed:
-                socket.receive_json()
+                while True:  # heartbeats may come first; the close ends the loop
+                    receive_json_before(socket, deadline)
         assert closed.value.code == 4409
         # The re-subscribing socket waits out the grace, then sees the current records.
         with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as again:
             again.send_json(_subscribe(space))
             snapshot = again.receive_json()
+            while snapshot["type"] == "heartbeat":
+                snapshot = receive_json_before(again, time.monotonic() + 10)
 
     assert snapshot["type"] == "snapshot"
     assert snapshot["collections"]["cards"] == [{"id": record["id"], "version": record["version"]}]
 
 
 def test_a_grant_backed_socket_handshake_authenticates_off_the_event_loop(
-    stores: SimpleNamespace,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    before_each_statement: Callable[[Any], None],
+    stores: SimpleNamespace, tmp_path: Path, before_each_statement: Callable[[Any], None]
 ) -> None:
     # An OIDC token carrying a grant_id reads its revocation list from the database on
     # every check; the socket handshake must not run that read on the event loop.
@@ -3576,17 +3568,9 @@ def test_a_grant_backed_socket_handshake_authenticates_off_the_event_loop(
             threading.get_ident()
         )
     )
-    loop_threads: list[int] = []
-    original_subscribe = SpaceUpdateHub.subscribe
-
-    def loop_subscribe(
-        self: SpaceUpdateHub, space_id: str, user_id: str, *rest: Any, **keywords: Any
-    ) -> Any:
-        loop_threads.append(threading.get_ident())
-        return original_subscribe(self, space_id, user_id, *rest, **keywords)
-
-    monkeypatch.setattr(SpaceUpdateHub, "subscribe", loop_subscribe)
     with TestClient(app) as client:
+        # The client serves every request and socket on its portal's loop.
+        loop_thread = client.portal.call(threading.get_ident)
         exchanged = client.post(
             "/oauth/token", data={"grant_type": "refresh_token", "refresh_token": refresh}
         )
@@ -3624,9 +3608,9 @@ def test_a_grant_backed_socket_handshake_authenticates_off_the_event_loop(
             socket.send_json(_subscribe(space))
             assert socket.receive_json()["type"] == "snapshot"
 
-    assert loop_threads and sql_threads
+    assert sql_threads
     # The grant's revocation read ran, and not on the loop the socket is served from.
-    assert all(thread != loop_threads[0] for thread in sql_threads)
+    assert all(thread != loop_thread for thread in sql_threads)
 
 
 def test_turning_the_feature_off_stops_a_snapshot_between_its_collections(
@@ -4685,23 +4669,19 @@ def test_a_socket_admission_reads_the_viewers_registration_once(
     # admitted this way gets its snapshot. Each check (admission, before the load and after it)
     # reads the space's record from storage at most once, and the two after admission read it
     # from the owner cache when the provider attests.
-    registered = threading.Event()
-    at_registration: list[int] = []
-    record_reads: list[str] = []
-    original_subscribe = SpaceUpdateHub.subscribe
-    real_open = io.open
+    from omnigent.server import spaces as spaces_routes
 
-    def registering(self: SpaceUpdateHub, *args: Any, **keywords: Any) -> Any:
-        at_registration.append(len(statements))
-        registered.set()
-        return original_subscribe(self, *args, **keywords)
+    # Only an admitted socket sends heartbeats, and a heartbeat runs no statement: the first
+    # one marks the end of admission.
+    monkeypatch.setattr(spaces_routes, "SPACE_UPDATES_HEARTBEAT_SECONDS", 0.2)
+    record_reads: list[str] = []
+    real_open = io.open
 
     def reading(file: Any, *args: Any, **keywords: Any) -> Any:
         if os.fspath(file).endswith(f"/{space['id']}/space.json"):
             record_reads.append(os.fspath(file))
         return real_open(file, *args, **keywords)
 
-    monkeypatch.setattr(SpaceUpdateHub, "subscribe", registering)
     with _one_loop_client(
         stores, tmp_path, features="spaces,space_owner_cache", single_process=single_process
     ) as client:
@@ -4712,13 +4692,16 @@ def test_a_socket_admission_reads_the_viewers_registration_once(
             recorded_statements(stores.db_uri) as statements,
             client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket,
         ):
-            assert registered.wait(10)  # admitted: nothing subscribed yet
+            assert socket.receive_json()["type"] == "heartbeat"  # admitted: nothing subscribed
+            admitted_after = len(statements)
             socket.send_json(_subscribe(space))
             snapshot = socket.receive_json()
+            while snapshot["type"] == "heartbeat":
+                snapshot = receive_json_before(socket, time.monotonic() + 10)
 
     assert snapshot["type"] == "snapshot"
     assert snapshot["collections"]["cards"] == [{"id": record["id"], "version": record["version"]}]
-    admission = statements[: at_registration[0]]
+    admission = statements[:admitted_after]
     registration_reads = [sql for sql in admission if "users.created_at" in sql]
     assert len(registration_reads) == 1, admission
     assert len(record_reads) == (1 if single_process else 3), record_reads

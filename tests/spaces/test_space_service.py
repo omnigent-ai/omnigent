@@ -464,6 +464,7 @@ def test_new_server_capabilities_do_not_automatically_expand_an_existing_publica
     assert "sessions.read" in service.content(app["id"])["capabilities"]
 
 
+@ON_PRODUCTION_HANDLES
 def test_a_data_read_check_needs_a_revision_id_its_publication_and_its_read_approval(
     spaces: Fixture,
 ) -> None:
@@ -1545,6 +1546,7 @@ def _put(service: SpaceService, app: dict, collection: str, record_id: str, valu
     )
 
 
+@ON_PRODUCTION_HANDLES
 async def test_a_cascaded_delete_reaches_a_watching_socket_and_removes_both_records(
     spaces: Fixture,
 ) -> None:
