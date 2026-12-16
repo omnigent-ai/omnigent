@@ -120,6 +120,69 @@ describe("useScheduledTasks", () => {
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
     expect(result.current.data).toEqual([TASK]);
   });
+
+  it("pauses off the owner's tab and refreshes a stale list as soon as it returns", async () => {
+    vi.useFakeTimers();
+    try {
+      const { wrapper } = makeWrapper();
+      const { result, rerender } = renderHook(useScheduledTasks, {
+        wrapper,
+        initialProps: { active: true },
+      });
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      expect(result.current.data).toEqual([TASK]);
+      rerender({ active: false });
+      vi.mocked(api.listScheduledTasks).mockResolvedValue([]);
+      await act(() => vi.advanceTimersByTimeAsync(5 * 60_000));
+      expect(api.listScheduledTasks).toHaveBeenCalledTimes(1);
+
+      rerender({ active: true });
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      expect(api.listScheduledTasks).toHaveBeenCalledTimes(2);
+      expect(result.current.data).toEqual([]);
+      await act(() => vi.advanceTimersByTimeAsync(60_000));
+      expect(api.listScheduledTasks).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("loads a missing list for the guide without keeping its poll alive", async () => {
+    vi.useFakeTimers();
+    try {
+      const { wrapper } = makeWrapper();
+      const { result, rerender } = renderHook(useScheduledTasks, {
+        wrapper,
+        initialProps: { active: false, loadIfMissing: false },
+      });
+      await act(() => vi.advanceTimersByTimeAsync(2 * 60_000));
+      expect(api.listScheduledTasks).not.toHaveBeenCalled();
+      rerender({ active: false, loadIfMissing: true });
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      expect(result.current.data).toEqual([TASK]);
+      await act(() => vi.advanceTimersByTimeAsync(2 * 60_000));
+      expect(api.listScheduledTasks).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reuses a fresh list on a quick return unless it was invalidated", async () => {
+    const { wrapper, queryClient } = makeWrapper();
+    queryClient.setQueryData(SCHEDULED_TASKS_KEY, []);
+    const { result, rerender } = renderHook(useScheduledTasks, {
+      wrapper,
+      initialProps: { active: false },
+    });
+    rerender({ active: true });
+    expect(api.listScheduledTasks).not.toHaveBeenCalled();
+    rerender({ active: false });
+    await queryClient.invalidateQueries({ queryKey: SCHEDULED_TASKS_KEY });
+    expect(api.listScheduledTasks).not.toHaveBeenCalled();
+    rerender({ active: true });
+    await waitFor(() => expect(result.current.data).toEqual([TASK]));
+    expect(api.listScheduledTasks).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("useSharedScheduledTasks", () => {
