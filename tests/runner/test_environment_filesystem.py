@@ -1542,6 +1542,46 @@ async def test_filesystem_missing_session_agent_returns_typed_410(
     )
 
 
+@pytest.mark.asyncio
+async def test_filesystem_missing_session_snapshot_returns_404(
+    registry: SessionResourceRegistry,
+) -> None:
+    """A 404 session snapshot propagates as typed 404 ``not_found``, not 500."""
+
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/sessions/conv_gone"
+        return httpx.Response(404, json={"error": {"code": "not_found", "message": "gone"}})
+
+    async def _resolver(agent_id: str, session_id: str | None = None) -> None:
+        raise AssertionError("spec resolver should not run for a 404 session snapshot")
+
+    server_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(_handler),
+        base_url="http://server",
+    )
+    app = create_runner_app(
+        resource_registry=registry,
+        server_client=server_client,
+        spec_resolver=_resolver,
+    )
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    async with (
+        server_client,
+        httpx.AsyncClient(
+            transport=transport,
+            base_url="http://runner",
+        ) as client,
+    ):
+        resp = await client.get(
+            f"/v1/sessions/conv_gone/resources/environments"
+            f"/{DEFAULT_ENVIRONMENT_ID}/filesystem/hello.txt"
+        )
+
+    assert resp.status_code == 404
+    body = resp.json()
+    assert body["error"]["code"] == "not_found"
+
+
 # ── Phase 5: shell endpoint ──────────────────────────────────────
 
 

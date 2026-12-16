@@ -141,6 +141,7 @@ _OMNIGENT_PACKAGE_DIR = Path(__file__).resolve().parent.parent.parent
 
 _NATIVE_TERMINAL_START_FAILED_CODE = "native_terminal_start_failed"
 _NATIVE_TERMINAL_LIFECYCLE_ERROR_CODES = {
+    ErrorCode.NOT_FOUND,
     ErrorCode.SESSION_AGENT_MISSING,
     ErrorCode.WORKSPACE_MISSING,
 }
@@ -9280,6 +9281,12 @@ def _native_terminal_start_error_payload(
             exc,
             extra=extra,
         )
+        if lifecycle_code == ErrorCode.NOT_FOUND:
+            return {
+                "code": ErrorCode.NOT_FOUND,
+                "error_id": error_id,
+                "message": (f"This session is no longer available. Error ID: {error_id}."),
+            }
         if lifecycle_code == ErrorCode.WORKSPACE_MISSING:
             return {
                 "code": ErrorCode.WORKSPACE_MISSING,

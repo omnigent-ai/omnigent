@@ -9613,10 +9613,15 @@ def create_runner_app(
                 return cached_entry
             snapshot = await _session_snapshot(session_id)
             if not snapshot.ok:
+                code = (
+                    ErrorCode.NOT_FOUND
+                    if snapshot.status_code == 404
+                    else ErrorCode.INTERNAL_ERROR
+                )
                 raise OmnigentError(
                     f"session spec resolver: GET /v1/sessions/{session_id} "
                     f"failed with HTTP {snapshot.status_code}",
-                    code=ErrorCode.INTERNAL_ERROR,
+                    code=code,
                 )
             agent_id = snapshot.agent_id
             if not agent_id:

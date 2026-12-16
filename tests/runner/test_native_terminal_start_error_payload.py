@@ -47,6 +47,23 @@ _LONG_MODELS = tuple(
 )
 
 
+def test_missing_session_not_found_classified_as_lifecycle_condition() -> None:
+    """A ``NOT_FOUND`` cause (e.g. a deleted session during boot) skips cleanly."""
+    exc = OmnigentError(
+        "session spec resolver: GET /v1/sessions/conv_1 failed with HTTP 404",
+        code=ErrorCode.NOT_FOUND,
+    )
+
+    payload = _native_terminal_start_error_payload(exc, "Claude", session_id="conv_1")
+    response = _native_terminal_start_error_response(exc, "Claude", session_id="conv_1")
+
+    assert payload["code"] == ErrorCode.NOT_FOUND
+    assert response.status_code == 404
+    assert "no longer available" in payload["message"]
+    assert "session spec resolver" not in payload["message"]
+    assert _ERROR_ID_RE.search(payload["message"]) is not None
+
+
 def test_missing_session_agent_classified_as_lifecycle_condition() -> None:
     """A ``SESSION_AGENT_MISSING`` cause yields the distinct lifecycle code.
 
