@@ -98,7 +98,7 @@ def test_a_space_is_a_tab_of_the_tabs_sidebar_and_fills_the_window(
     expect(story(page)).to_have_text(STORY, timeout=_UI_MS)
 
     # Open session gives the window back to the session, with the space's tab beside it.
-    page.get_by_role("button", name="Open session").click()
+    _strip(page).get_by_role("button", name="Open session").click()
     expect(page).to_have_url(f"{base}/c/{session_id}", timeout=_UI_MS)
     expect(_space_tab(page, name)).to_be_visible(timeout=_UI_MS)
 
