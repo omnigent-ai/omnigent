@@ -2687,9 +2687,37 @@ describe("WorkspacePanel side chat start", () => {
     ["cancel with unnamed child in drawer", true, null, "pending", true, "Escape"],
     ["existing destination editor", false, "Saved", "destination", false, "Enter"],
     ["existing destination editor in drawer", true, null, "destination", false, "Escape"],
+    ["untouched pending editor Enter", false, "Saved", "pending", false, "Enter", "untouched"],
+    ["untouched pending editor blur", false, "Saved", "pending", false, "blur", "untouched"],
+    [
+      "remote destination rename untouched",
+      false,
+      "Saved",
+      "destination",
+      false,
+      "Enter",
+      "remote",
+    ],
+    [
+      "remote destination rename edited",
+      false,
+      "Saved",
+      "destination",
+      false,
+      "Enter",
+      "remote edited",
+    ],
   ] as const)(
     "keeps a name being typed while the pending tab's child is created (%s)",
-    async (_scenario, mobile, destinationName, editor, selected, finish) => {
+    async (
+      _scenario,
+      mobile,
+      destinationName,
+      editor,
+      selected,
+      finish,
+      edit: "typed" | "untouched" | "remote" | "remote edited" = "typed",
+    ) => {
       vi.spyOn(identity, "getCurrentUserId").mockReturnValue("user_a");
       isMobileMock.mockReturnValue(mobile);
       const previousHarness = useChatStore.getState().sessionHarness;
@@ -2765,25 +2793,37 @@ describe("WorkspacePanel side chat start", () => {
         }
         const input = within(surface).getByRole("textbox", { name: "Side chat name" });
         await waitFor(() => expect(input).toHaveFocus());
-        fireEvent.change(input, { target: { value: "Half typed" } });
+        const edited = edit === "typed" || edit === "remote edited";
+        if (edited) fireEvent.change(input, { target: { value: "Half typed" } });
         if (!selected)
           expect(readSessionWorkspaceState("conv_ws").selectedSideChatId).toBe("conv_fork");
+        const savedName = edit.startsWith("remote") ? "Renamed elsewhere" : destinationName;
+        if (edit.startsWith("remote")) {
+          saveSideChatNames("user_a", "conv_ws", { conv_fork: "Renamed elsewhere" });
+        }
 
         await act(async () => finishCreate(new Response(JSON.stringify(child))));
         await waitFor(() =>
           expect(readSessionWorkspaceState("conv_ws").openSideChats).toEqual(["conv_fork"]),
         );
         expect(within(surface).getByRole("textbox", { name: "Side chat name" })).toBe(input);
-        expect(input).toHaveValue("Half typed");
+        expect(input).toHaveValue(edited ? "Half typed" : editingLabel);
         expect(input).toHaveFocus();
-        const savedNames = destinationName ? { conv_fork: destinationName } : {};
+        const savedNames = savedName ? { conv_fork: savedName } : {};
         expect(readSideChatNames("user_a", "conv_ws")).toEqual(savedNames);
-        fireEvent.keyDown(input, { key: finish });
-        const label = finish === "Enter" ? "Half typed" : (destinationName ?? "Side chat 1");
+        if (finish === "blur") {
+          const control = within(surface).getByRole("button", { name: "Full screen" });
+          await userEvent.setup().click(control);
+          await waitFor(() => expect(control).toHaveFocus());
+        } else {
+          fireEvent.keyDown(input, { key: finish });
+        }
+        const committed = finish !== "Escape" && edited;
+        const label = committed ? "Half typed" : (savedName ?? "Side chat 1");
         const tab = within(surface).getByRole("tab", { name: label });
-        await waitFor(() => expect(tab).toHaveFocus());
+        if (finish !== "blur") await waitFor(() => expect(tab).toHaveFocus());
         expect(readSideChatNames("user_a", "conv_ws")).toEqual(
-          finish === "Enter" ? { conv_fork: "Half typed" } : savedNames,
+          committed ? { conv_fork: "Half typed" } : savedNames,
         );
       } finally {
         requests.mockRestore();

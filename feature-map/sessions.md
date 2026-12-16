@@ -2065,8 +2065,10 @@ feature overrides cannot enable unavailable ticket routes.
   checks focus after Enter, Escape and blur, per-account names, and editor
   cancellation on account changes. Delayed HTTP fork responses cover editors
   surviving child creation and deduplication onto named or unnamed tabs, including
-  a background pending tab and cancellation after rekey. The drawer case dispatches
-  a synthetic `dblclick`; it does not prove real touch delivery, so check a
+  a background pending tab and cancellation after rekey. Untouched editors preserve
+  existing or concurrently updated names on Enter or blur; edited drafts save to
+  the real child. The drawer case dispatches a synthetic `dblclick`; it does not
+  prove real touch delivery, so check a
   double-tap on a phone. `web/src/hooks/useSideChats.test.tsx` checks blank
   names, same-mount identity changes, an older client's store rewrite,
   pending-tab creation (including onto an already-open tab, named or not),

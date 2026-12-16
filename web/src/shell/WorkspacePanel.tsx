@@ -249,13 +249,15 @@ function SideChatNameInput({
   onDone: (fromKeyboard: boolean) => void;
   className?: string;
 }) {
+  // Rekeying can change the live label without changing the user's draft.
+  const initialLabel = useRef(label).current;
   return (
     <InlineRenameInput
-      initialValue={label}
+      initialValue={initialLabel}
       ariaLabel="Side chat name"
       maxLength={USER_SESSION_TITLE_MAX_CHARS}
       onCommit={(name, via) => {
-        if (name.trim() !== label) onRename(name);
+        if (name.trim() !== initialLabel) onRename(name);
         onDone(via === "enter");
       }}
       onCancel={() => onDone(true)}

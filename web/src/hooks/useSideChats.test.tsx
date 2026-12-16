@@ -196,6 +196,7 @@ describe("side-chat soft tabs", () => {
     expect(result.current.names).toEqual({ [pendingId]: "Auth bug" });
     // An id that isn't an open side-chat tab takes no name.
     act(() => result.current.rename("conv_unknown", "Ignored"));
+    expect(result.current.names).toEqual({ [pendingId]: "Auth bug" });
     act(() => result.current.rekey(pendingId, "conv_real"));
     expect(result.current.names).toEqual({ conv_real: "Auth bug" });
 
