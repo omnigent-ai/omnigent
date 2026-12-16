@@ -322,7 +322,7 @@ def _like_contains_pattern(query: str) -> str:
 # single statement it always was.
 _LIST_ITEMS_MAX_ROWS_PER_STATEMENT = 200
 
-# Max stable ids bound per idempotency-probe statement; each can match a full row.
+# Max stable ids bound per idempotency-probe statement; each can match a full payload.
 _APPEND_STABLE_ID_PROBE_BATCH = _LIST_ITEMS_MAX_ROWS_PER_STATEMENT
 _SCHEDULED_RUN_ACTIVITY_LABEL_KEYS = (
     SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
@@ -918,6 +918,20 @@ _SELECT_PENDING_INPUTS_TO_SETTLE = (
     )
     .order_by(SqlConversationItem.id)
     .limit(MAX_PENDING_INPUTS + 1)
+)
+# Retries need the stored item, including pending inputs, but not its search-text copy.
+_SELECT_STABLE_ITEMS = select(
+    _CONVERSATION_ITEMS.c.id,
+    _CONVERSATION_ITEMS.c.response_id,
+    _CONVERSATION_ITEMS.c.created_at,
+    _CONVERSATION_ITEMS.c.status,
+    _CONVERSATION_ITEMS.c.type,
+    _CONVERSATION_ITEMS.c.data,
+    _CONVERSATION_ITEMS.c.created_by,
+).where(
+    _CONVERSATION_ITEMS.c.workspace_id == bindparam("workspace_id"),
+    _CONVERSATION_ITEMS.c.conversation_id == bindparam("conversation_id"),
+    _CONVERSATION_ITEMS.c.id.in_(bindparam("stable_ids", expanding=True)),
 )
 
 
@@ -4812,22 +4826,20 @@ class SqlAlchemyConversationStore(ConversationStore):
             stable_ids = list(
                 dict.fromkeys(item.stable_id for item in items if item.stable_id is not None)
             )
-            existing_by_id: dict[str, SqlConversationItem] = {}
-            deduped_by_id: dict[str, ConversationItem] = {}
+            existing_by_id: dict[str, ConversationItem] = {}
             if stable_ids:
-                existing_rows: list[SqlConversationItem] = []
+                existing_rows: list[Row[Any]] = []
                 for start in range(0, len(stable_ids), _APPEND_STABLE_ID_PROBE_BATCH):
                     batch = stable_ids[start : start + _APPEND_STABLE_ID_PROBE_BATCH]
                     existing_rows.extend(
                         session.execute(
-                            select(SqlConversationItem).where(
-                                SqlConversationItem.workspace_id == current_workspace_id(),
-                                SqlConversationItem.conversation_id == conversation_id,
-                                SqlConversationItem.id.in_(batch),
-                            )
+                            _SELECT_STABLE_ITEMS,
+                            {
+                                "workspace_id": workspace_id,
+                                "conversation_id": conversation_id,
+                                "stable_ids": batch,
+                            },
                         )
-                        .scalars()
-                        .all()
                     )
                 replaced_ids = {item.replaces_pending_id for item in items}
                 existing_rows = [
@@ -4837,14 +4849,11 @@ class SqlAlchemyConversationStore(ConversationStore):
                         row.id in replaced_ids and row.response_id == PENDING_INPUT_RESPONSE_ID
                     )
                 ]
-                existing_by_id = {row.id: row for row in existing_rows}
                 decoded = self._decode_item_data_batch([row.data for row in existing_rows])
-                deduped_by_id.update(
-                    {
-                        row.id: _to_item(row, data).model_copy(update={"deduplicated": True})
-                        for row, data in zip(existing_rows, decoded, strict=True)
-                    }
-                )
+                existing_by_id = {
+                    row.id: _to_item(row, data).model_copy(update={"deduplicated": True})
+                    for row, data in zip(existing_rows, decoded, strict=True)
+                }
                 if label_change is not None and items[0].stable_id not in existing_by_id:
                     self._apply_label_change(session, conversation_id, label_change)
                 if all(item.stable_id in existing_by_id for item in items):
@@ -4854,7 +4863,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     # Membership (not a length compare) so a batch repeating
                     # one persisted stable id still counts as pure.
                     return [
-                        deduped_by_id[item.stable_id]
+                        existing_by_id[item.stable_id]
                         for item in items
                         if item.stable_id is not None
                     ]
@@ -4998,7 +5007,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             for item, prepared, search in append_rows:
                 if item.stable_id is not None:
                     if item.stable_id in existing_by_id:
-                        persisted.append(deduped_by_id[item.stable_id])
+                        persisted.append(existing_by_id[item.stable_id])
                         continue
                     if item.stable_id in batch_stable:
                         # Same stable id twice in one batch: the first

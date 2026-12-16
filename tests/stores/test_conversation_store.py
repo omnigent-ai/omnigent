@@ -9755,6 +9755,8 @@ def test_item_data_seam_subclass_encodes_and_decodes(db_uri: str) -> None:
     # Reads reverse the transform and recover the entity.
     [item] = store.list_items(conv.id).data
     assert item.data.content[0]["text"] == "secret-payload"
+    retry = _message("different payload").model_copy(update={"stable_id": item.id})
+    assert store.append(conv.id, [retry]) == [item.model_copy(update={"deduplicated": True})]
 
 
 @pytest.mark.parametrize("operation", ["get_item", "list_items", "latest_messages"])
@@ -10765,24 +10767,33 @@ def test_append_probes_stable_ids_in_bounded_batches(
             response_id="resp_x",
             data=MessageData(role="user", content=[{"type": "input_text", "text": f"m{n}"}]),
             stable_id=f"{n:02x}" * 16,
+            created_by="author@example.test",
+            status="incomplete",
         )
 
-    conversation_store.append(conv.id, [item(n) for n in range(5)])
+    stored = conversation_store.append(conv.id, [item(n) for n in range(5)])
+    other = conversation_store.create_conversation()
+    conversation_store.append(other.id, [item(5)])
     probe_params: list[int] = []
+    probe_columns: list[set[str]] = []
 
     def capture(conn, cursor, statement, parameters, context, executemany):
         if "FROM conversation_items" in statement and " IN (" in statement:
             probe_params.append(len(parameters))
+            probe_columns.append({column[0] for column in cursor.description})
 
-    event.listen(conversation_store._conv_engine, "before_cursor_execute", capture)
+    event.listen(conversation_store._conv_engine, "after_cursor_execute", capture)
     try:
         appended = conversation_store.append(conv.id, [item(n) for n in range(7)])
     finally:
-        event.remove(conversation_store._conv_engine, "before_cursor_execute", capture)
+        event.remove(conversation_store._conv_engine, "after_cursor_execute", capture)
 
     assert [i.deduplicated for i in appended] == [True] * 5 + [False] * 2
+    assert appended[:5] == [i.model_copy(update={"deduplicated": True}) for i in stored]
     # Each probe binds the workspace and conversation ids plus at most two stable ids.
     assert sorted(probe_params) == [3, 4, 4, 4]
+    expected_columns = {"id", "response_id", "created_at", "status", "type", "data", "created_by"}
+    assert probe_columns == [expected_columns] * 4
     assert len(conversation_store.list_items(conv.id).data) == 7
 
 
