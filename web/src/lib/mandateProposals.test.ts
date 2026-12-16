@@ -2,7 +2,7 @@
 // the proposals list leaves out for the chat card, the Mandate dialog and the counts.
 import { describe, expect, it } from "vitest";
 import type { MandateProposal } from "./factoryApi";
-import { isReplacedProposal, waitingProposals } from "./mandateProposals";
+import { isReplacedProposal, partitionProposals } from "./mandateProposals";
 
 // A numeric session id, as some deployments write them, not 32 hex.
 const SESSION = "9007199254740993";
@@ -68,21 +68,27 @@ describe("isReplacedProposal", () => {
       { ...proposal("a", 1), source_session_id: null },
       [{ ...proposal("b", 2), source_session_id: null }],
     ],
-    [
-      "neither has a session id at all",
-      { ...proposal("a", 1), source_session_id: undefined } as unknown as MandateProposal,
-      [{ ...proposal("b", 2), source_session_id: undefined } as unknown as MandateProposal],
-    ],
   ])("reads current when %s", (_case, subject, others) => {
     expect(isReplacedProposal(subject, [subject, ...others])).toBe(false);
   });
 });
 
-describe("waitingProposals", () => {
-  it("keeps the newest of each session's proposals, and every one a person made", () => {
-    const person = { ...proposal("c", 1), source_session_id: null };
-    const other = { ...proposal("d", 1), source_session_id: "another-session" };
-    const listed = [proposal("a", 1, { replaced: true }), proposal("b", 2), person, other];
-    expect(waitingProposals(listed).map((item) => item.id)).toEqual(["b", "c", "d"]);
+describe("partitionProposals", () => {
+  it("sets apart each session's earlier proposals, and none a person or no session made", () => {
+    const noSession = (id: string, at: number) =>
+      ({ ...proposal(id, at), source_session_id: undefined }) as unknown as MandateProposal;
+    const listed = [
+      // Unmarked, so only the newer one from its session shows it was replaced.
+      proposal("a", 1),
+      proposal("b", 2),
+      { ...proposal("c", 1), source_session_id: null },
+      { ...proposal("d", 1), source_session_id: "another-session" },
+      // Without a session id at all, nothing groups them.
+      noSession("e", 1),
+      noSession("f", 2),
+    ];
+    const { waiting, replaced } = partitionProposals(listed);
+    expect(waiting.map((item) => item.id)).toEqual(["b", "c", "d", "e", "f"]);
+    expect(replaced.map((item) => item.id)).toEqual(["a"]);
   });
 });

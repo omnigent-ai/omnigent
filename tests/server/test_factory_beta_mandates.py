@@ -316,7 +316,12 @@ async def test_proposing_again_resolves_the_sessions_earlier_proposal_as_replace
         assert (await client.post(f"{path}/{first['id']}/{route}")).status_code == 404
     # Its session's newest proposal waits, and accepting it leaves the replaced outcome be.
     newer = items["Ship daily."]
-    assert (await client.get(f"{path}/{newer}")).json()["state"] == "pending"
+    assert (await client.get(f"{path}/{newer}")).json() == {
+        "id": newer,
+        "state": "pending",
+        "text": "Ship daily.",
+        "replaced": False,
+    }
     assert (await client.post(f"{path}/{newer}/accept")).json() == {"accepted": True}
     assert (await client.get(f"{path}/{first['id']}")).json()["state"] == "replaced"
 
@@ -446,6 +451,73 @@ async def test_an_accept_racing_a_new_proposal_leaves_one_outcome(
     assert stored is not None and stored.config["factory"]["mandate"] == "Ship weekly."
 
 
+@pytest.mark.asyncio
+async def test_a_new_proposal_accepted_before_its_cleanup_still_resolves_the_earlier_one(
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The owner accepts the new proposal between its save and its cleanup's read, so the
+    read no longer has it. The cleanup still resolves its session's earlier one, which would
+    otherwise wait, and leaves the accept's outcome as it was."""
+    app, client, project, session_id = await make("factory", opted_in=True)
+    beta = app.state.factory.beta
+    path = _path(project)
+    await _tool_propose(client, session_id, "Ship weekly.")
+    earlier = (await client.get(path)).json()["items"][0]["id"]
+    real_list = beta.list_docs
+    accepted: list[str] = []
+
+    def accepted_first(project_id: str, kind: str, *args: Any, **kwargs: Any) -> Any:
+        page = real_list(project_id, kind, *args, **kwargs)
+        newer = [doc for doc in page.items if doc.payload.get("text") == "Ship daily."]
+        if kind == "mandate_proposal" and newer and not accepted:
+            # The accept deletes it and records its outcome, as its route does.
+            accepted.append(newer[0].key)
+            assert beta.delete_doc(project_id, kind, newer[0].key)
+            record = {"v": 1, "outcome": "accepted", "text": "Ship daily."}
+            assert beta.put_doc(project_id, "mandate_outcome", newer[0].key, record)
+            return real_list(project_id, kind, *args, **kwargs)
+        return page
+
+    monkeypatch.setattr(beta, "list_docs", accepted_first)
+    await _tool_propose(client, session_id, "Ship daily.")
+    monkeypatch.setattr(beta, "list_docs", real_list)
+    assert (await client.get(path)).json()["items"] == []
+    assert (await client.get(f"{path}/{earlier}")).json()["state"] == "replaced"
+    assert (await client.get(f"{path}/{accepted[0]}")).json()["state"] == "accepted"
+
+
+@pytest.mark.asyncio
+async def test_replaced_proposals_holding_every_place_make_room_for_a_new_one(
+    make: Any, db_uri: str
+) -> None:
+    """Fifty proposals an older server marked replaced, whose newer ones are gone, fill the
+    cap, and no one can act on them. A new proposal resolves them and saves; fifty that
+    still wait keep refusing it (test_proposals_stop_at_fifty)."""
+    app, client, project, _ = await make("factory", opted_in=True)
+    beta, clock = _use_fake_clock(app, db_uri)
+    marked = []
+    for number in range(50):
+        clock.now += 1
+        key = uuid.uuid4().hex
+        payload = {
+            "v": 1,
+            "text": f"Ship plan {number}.",
+            "source_session_id": "9007199254740993",
+            "proposed_ns": 1_800_000_000_000_000_000 + number,
+            "replaced_by": uuid.uuid4().hex,
+        }
+        assert beta.put_doc(project, "mandate_proposal", key, payload)
+        marked.append(key)
+    path = _path(project)
+    assert (await client.get(path)).json()["items"] == []
+    clock.now += 1
+    response = await client.post(path, json={"text": "Ship weekly."})
+    assert response.status_code == 200, response.text
+    assert [item["text"] for item in (await client.get(path)).json()["items"]] == ["Ship weekly."]
+    assert all(beta.get_doc(project, "mandate_proposal", key) is None for key in marked)
+    assert (await client.get(f"{path}/{marked[0]}")).json()["state"] == "replaced"
+
+
 @pytest.mark.parametrize("marked", [True, False])
 @pytest.mark.asyncio
 async def test_a_replaced_proposal_still_stored_isnt_listed_or_accepted(
@@ -470,7 +542,8 @@ async def test_a_replaced_proposal_still_stored_isnt_listed_or_accepted(
             payload["replaced_by"] = newer
         assert beta.put_doc(project, "mandate_proposal", key, payload)
     assert [item["id"] for item in (await client.get(path)).json()["items"]] == [newer]
-    assert (await client.get(f"{path}/{earlier}")).json()["state"] == "replaced"
+    state = (await client.get(f"{path}/{earlier}")).json()
+    assert state["state"] == "pending" and state["replaced"] is True
 
     def mandate() -> object:
         stored_project = SqlAlchemyProjectStore(db_uri).get(project, user_id=None)
@@ -486,9 +559,8 @@ async def test_a_replaced_proposal_still_stored_isnt_listed_or_accepted(
     assert (await client.post(f"{path}/{newer}/accept")).json() == {"accepted": True}
     assert mandate() == "Ship daily."
     # Only the mark still says it was replaced; without one it waits again, as on main.
-    assert (await client.get(f"{path}/{earlier}")).json()["state"] == (
-        "replaced" if marked else "pending"
-    )
+    state = (await client.get(f"{path}/{earlier}")).json()
+    assert state["state"] == "pending" and state["replaced"] is marked
     await client.post(path, json={"text": "Ship hourly."})
     left = {item["text"] for item in (await client.get(path)).json()["items"]}
     assert left == ({"Ship hourly."} if marked else {"Ship hourly.", "Ship weekly."})
@@ -508,7 +580,7 @@ async def test_a_failed_resolve_still_saves_and_leaves_the_earlier_one_out(
 ) -> None:
     """When the earlier proposal can't be deleted, or the scan for it can't open its page,
     the newer proposal still saves and returns its card. The earlier one stays stored but
-    reads replaced, so it isn't listed."""
+    reads replaced while it waits, so it isn't listed."""
     from sqlalchemy.exc import OperationalError
 
     from omnigent.factory.beta import store as beta_store
@@ -537,7 +609,8 @@ async def test_a_failed_resolve_still_saves_and_leaves_the_earlier_one_out(
     assert [item["text"] for item in items] == ["Ship daily."]
     assert output.endswith(mandate_proposal_fence(items[0]["id"]))
     assert beta.get_doc(project, "mandate_proposal", earlier) is not None
-    assert (await client.get(f"{path}/{earlier}")).json()["state"] == "replaced"
+    state = (await client.get(f"{path}/{earlier}")).json()
+    assert state["state"] == "pending" and state["replaced"] is True
 
 
 @pytest.mark.asyncio
@@ -577,7 +650,7 @@ async def test_two_proposals_made_at_once_leave_exactly_one_current(
     runtime = app.state.factory
     real_resolve, real_readable = mandates._resolve_replaced, mandates._readable_proposals
     # Both inserts land before either resolves, as when two calls interleave.
-    monkeypatch.setattr(mandates, "_resolve_replaced", lambda _runtime, _project_id: None)
+    monkeypatch.setattr(mandates, "_resolve_replaced", lambda _runtime, _project_id, _newer: 0)
     if same_moment:
         monkeypatch.setattr(mandates.time, "time_ns", lambda: 1_800_000_000_000_000_000)
     first = mandates.propose(runtime, project, "Ship weekly.", session_id=session_id)
@@ -592,8 +665,8 @@ async def test_two_proposals_made_at_once_leave_exactly_one_current(
         "_record_outcome",
         lambda *args: (recorded.append(args[2]), real_record(*args))[1],
     )
-    real_resolve(runtime, project)
-    real_resolve(runtime, project)
+    real_resolve(runtime, project, second)
+    real_resolve(runtime, project, first)
     items = (await client.get(_path(project))).json()["items"]
     assert [item["id"] for item in items] == [later.key]
     assert recorded == [earlier.key]

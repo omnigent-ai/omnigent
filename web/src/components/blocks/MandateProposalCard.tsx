@@ -18,7 +18,7 @@ import {
   getMandateProposalState,
   listMandateProposals,
   writeErrorMessage,
-  type MandateProposal,
+  type MandateProposalsPage,
   type MandateProposalState,
   type MandateProposalStatus,
 } from "@/lib/factoryApi";
@@ -36,11 +36,6 @@ import { MANDATE_PREVIEW_CLASS, mandateTooLarge, sameMandate } from "@/projectHo
 import { FilePathAwareMessageResponse } from "./ChatMarkdown";
 import { TOOL_SURFACE_WIDTH_CLASS } from "./toolSurface";
 import { useFenceCardProject } from "./useFenceCardProject";
-
-interface ProposalsPage {
-  items: MandateProposal[];
-  next_cursor: string | null;
-}
 
 /**
  * Where the card's proposal stands. `gone` left the pending list while shown, with no record
@@ -86,20 +81,23 @@ export function MandateProposalCard({
     retry: (failures, error) => failures < 3 && isRetryableRequestError(error),
   });
   const listed = proposals.data?.items.find((item) => item.id === proposalId);
+  // An older server still lists one its session replaced; the list sets it apart.
+  const listedReplaced = proposals.data?.replaced?.find((item) => item.id === proposalId);
+  const unlisted = listed === undefined && listedReplaced === undefined;
   const status = useQuery({
     queryKey: factoryKeys.mandateProposalState(tracked ?? "", proposalId),
     queryFn: () => getMandateProposalState(tracked!, proposalId),
     // Only a proposal that has left the pending list needs its own read.
-    enabled: tracked !== null && proposals.isSuccess && listed === undefined,
+    enabled: tracked !== null && proposals.isSuccess && unlisted,
     // A resolution never changes; a stale list can still find it pending.
     staleTime: (query) => (query.state.data?.state === "pending" ? 0 : Infinity),
     retry: (failures, error) => failures < 3 && isRetryableRequestError(error),
   });
   const client = useQueryClient();
-  // Read before the list caught up with a new proposal: read the list again. An older server
-  // still lists one it says was replaced, which the list leaves out.
+  // Read before the list caught up with a new proposal: read the list again. One still stored
+  // after it was replaced reads pending, and says so.
   const pendingButUnlisted =
-    status.data?.state === "pending" && status.data.replaced !== true && listed === undefined;
+    status.data?.state === "pending" && status.data.replaced !== true && unlisted;
   useEffect(() => {
     if (pendingButUnlisted && tracked !== null)
       void client.invalidateQueries({ queryKey: factoryKeys.mandateProposals(tracked) });
@@ -119,11 +117,14 @@ export function MandateProposalCard({
     cardState = resolution.state;
     text = resolution.text;
   } else if (listed !== undefined) {
-    // The list holds only waiting proposals.
     cardState = "pending";
     text = listed.text;
+  } else if (listedReplaced !== undefined) {
+    cardState = "replaced";
+    text = listedReplaced.text;
   } else if (status.data !== undefined) {
-    // An older server keeps a replaced proposal pending, and says so.
+    // One still stored after it was replaced reads pending and says so; unmarked, it can wait
+    // again once the newer one is resolved, so it isn't cached as resolved.
     cardState = status.data.replaced === true ? "replaced" : status.data.state;
     text = status.data.text;
   } else if (missing && seenText !== null) {
@@ -153,7 +154,7 @@ export function MandateProposalCard({
       factoryKeys.mandateProposalState(tracked, proposalId),
       { id: proposalId, state: next, text: proposed },
     );
-    client.setQueryData<ProposalsPage>(
+    client.setQueryData<MandateProposalsPage>(
       factoryKeys.mandateProposals(tracked),
       (page) => page && { ...page, items: page.items.filter((item) => item.id !== proposalId) },
     );
@@ -199,8 +200,7 @@ export function MandateProposalCard({
   // A read counts only while a request is out (`isLoading`): a disabled one, one a failed
   // list never enables, or one paused while the browser is offline leaves the block as code.
   const loading =
-    projectLoading ||
-    (tracked !== null && (proposals.isLoading || (listed === undefined && status.isLoading)));
+    projectLoading || (tracked !== null && (proposals.isLoading || (unlisted && status.isLoading)));
   if (cardState === null && !loading) return fallback;
 
   // Once resolved, the proposed text folds away: an edited accept saved something else.

@@ -14,7 +14,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from omnigent.db.envelope import EnvelopeCipherUnavailableError
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.beta.routes import BetaCaller, BetaGate
-from omnigent.factory.beta.store import PAGE_MAX, BetaStoreError, Doc
+from omnigent.factory.beta.store import PAGE_MAX, BetaCapError, BetaStoreError, Doc
 from omnigent.factory.instructions import UNTRUSTED_INPUT_NOTICE, WRAPPER_TAGS, defuse_tags
 from omnigent.factory.project_settings import PROJECT_MANDATE_MAX_BYTES, validate_mandate
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE
@@ -105,7 +105,8 @@ def _readable_proposals(runtime: "FactoryRuntime", project_id: str) -> list[Doc]
 
 def _replaced(runtime: "FactoryRuntime", doc: Doc) -> bool:
     """Whether *doc* is a replaced proposal still stored, because resolving it failed or an
-    older server only marked it. It can't be accepted."""
+    older server only marked it. It can't be accepted, and reads pending with ``replaced``:
+    unmarked, it waits again once the newer one is resolved."""
     if isinstance(doc.payload.get("replaced_by"), str):
         return True
     if not isinstance(doc.payload.get("source_session_id"), str):
@@ -113,22 +114,29 @@ def _replaced(runtime: "FactoryRuntime", doc: Doc) -> bool:
     return doc.key in _replaced_among(_readable_proposals(runtime, doc.project_id))
 
 
-def _resolve_replaced(runtime: "FactoryRuntime", project_id: str) -> None:
-    """Resolve every waiting proposal that a newer one from its session replaced. As with an
-    accept or dismiss, only the request whose delete removes one records its outcome, so a
-    race leaves one. Two proposed at once leave the later one waiting. Best effort: readers
-    leave out one still stored, and the next proposal resolves it."""
+def _resolve_replaced(runtime: "FactoryRuntime", project_id: str, newer: Doc | None) -> int:
+    """Resolve every waiting proposal that a newer one from its session replaced, counting
+    *newer* among them even once someone accepted or dismissed it. As with an accept or
+    dismiss, only the request whose delete removes one records its outcome, so a race leaves
+    one. Two proposed at once leave the later one waiting. Best effort: readers leave out one
+    still stored, and the next proposal resolves it. Returns how many this removed."""
+    removed = 0
     try:
         docs = _readable_proposals(runtime, project_id)
-        replaced = _replaced_among(docs)
+        if newer is not None and all(doc.key != newer.key for doc in docs):
+            replaced = _replaced_among([*docs, newer])
+        else:
+            replaced = _replaced_among(docs)
         for doc in docs:
             text = _proposal_text(doc)
             if doc.key not in replaced or text is None:
                 continue
             if runtime.beta.delete_doc(project_id, "mandate_proposal", doc.key):
+                removed += 1
                 _record_outcome(runtime, project_id, doc.key, "replaced", text)
     except _BEST_EFFORT_ERRORS:
         _log.warning("Could not resolve replaced mandate proposals", exc_info=True)
+    return removed
 
 
 def _record_outcome(
@@ -155,8 +163,8 @@ def proposal_state(
     unknown here, from another project or past its outcome's TTL."""
     pending = runtime.beta.get_doc(project_id, "mandate_proposal", proposal_id)
     if pending is not None and (text := _proposal_text(pending)) is not None:
-        state = "replaced" if _replaced(runtime, pending) else "pending"
-        return {"id": proposal_id, "state": state, "text": text}
+        replaced = _replaced(runtime, pending)
+        return {"id": proposal_id, "state": "pending", "text": text, "replaced": replaced}
     resolved = runtime.beta.get_doc(project_id, "mandate_outcome", proposal_id)
     if resolved is None or resolved.payload.get("v") != 1:
         return None
@@ -184,12 +192,19 @@ def propose(
         "proposed_at": proposed_ns // 1_000_000_000,
         "proposed_ns": proposed_ns,
     }
-    if not runtime.beta.put_doc(project_id, "mandate_proposal", key, payload):
+    try:
+        saved = runtime.beta.put_doc(project_id, "mandate_proposal", key, payload)
+    except BetaCapError:
+        # Replaced proposals still stored, which no one can act on, may hold the places.
+        if not _resolve_replaced(runtime, project_id, None):
+            raise
+        saved = runtime.beta.put_doc(project_id, "mandate_proposal", key, payload)
+    if not saved:
         raise BetaStoreError("Factory is off for this project")
     doc = runtime.beta.get_doc(project_id, "mandate_proposal", key)
     if doc is None:
         raise BetaStoreError("The proposal is no longer available")
-    _resolve_replaced(runtime, project_id)
+    _resolve_replaced(runtime, project_id, doc)
     return doc
 
 

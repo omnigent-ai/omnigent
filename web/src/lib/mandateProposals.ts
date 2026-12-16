@@ -44,7 +44,14 @@ export function isReplacedProposal(
   );
 }
 
-/** The proposals in *listed* that still wait, leaving out any an older server lists replaced. */
-export function waitingProposals(listed: MandateProposal[]): MandateProposal[] {
-  return listed.filter((proposal) => !isReplacedProposal(proposal, listed));
+/** *listed* split into the proposals that still wait and those an older server lists replaced. */
+export function partitionProposals(listed: MandateProposal[]): {
+  waiting: MandateProposal[];
+  replaced: MandateProposal[];
+} {
+  const waiting: MandateProposal[] = [];
+  const replaced: MandateProposal[] = [];
+  for (const proposal of listed)
+    (isReplacedProposal(proposal, listed) ? replaced : waiting).push(proposal);
+  return { waiting, replaced };
 }

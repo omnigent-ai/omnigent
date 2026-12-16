@@ -55,9 +55,10 @@ function serve({
   sessions = [] as (string | null)[],
   listRefused = false,
   hiddenFromFirstList = false,
-  // Proposals an older server still lists, and reads pending, though their session replaced
-  // them; it says so. This server resolves them instead (see replaceWithNewer).
-  replacedIds = [] as string[],
+  // Proposals still listed, and read pending, though their session replaced them, as an older
+  // server keeps them or a failed cleanup leaves them; it says so. Unset, it says nothing, as
+  // the oldest servers don't. This server resolves them instead (see replaceWithNewer).
+  replacedIds = undefined as string[] | undefined,
 } = {}) {
   const state = {
     mandate,
@@ -76,6 +77,7 @@ function serve({
     // Holds state replies, each with the proposal's state as it was when asked.
     stateGate: null as Promise<void> | null,
     listReads: 0,
+    replacedIds,
   };
   const settings = () => ({
     project_id: PROJECT_ID,
@@ -103,10 +105,11 @@ function serve({
         state.listReads += 1;
         if (hiddenFromFirstList && state.listReads === 1)
           return json({ items: [], next_cursor: null });
-        const snapshot = state.proposals.map((item) => ({
-          ...item,
-          replaced: replacedIds.includes(item.id),
-        }));
+        const snapshot = state.proposals.map((item) =>
+          state.replacedIds === undefined
+            ? item
+            : { ...item, replaced: state.replacedIds.includes(item.id) },
+        );
         if (state.listGate) await state.listGate;
         return json({ items: snapshot, next_cursor: null });
       }
@@ -122,7 +125,9 @@ function serve({
               id,
               state: "pending",
               text: listed.text,
-              replaced: replacedIds.includes(id!),
+              ...(state.replacedIds === undefined
+                ? {}
+                : { replaced: state.replacedIds.includes(id!) }),
             };
             if (state.stateGate) await state.stateGate;
             return json(asked);
@@ -447,7 +452,7 @@ describe("the mandate proposal card", () => {
     expect(within(card()).queryByRole("region", { name: "Proposed mandate" })).toBeNull();
   });
 
-  it("reads an older server's replaced proposal the same way, still once the newer is accepted", async () => {
+  it("reads a replaced proposal still stored the same way, still once the newer is accepted", async () => {
     // Proposed in the same second, so no timestamp could tell them apart.
     const server = serve({ pending: [PROPOSAL, NEWER], replacedIds: [PROPOSAL] });
     server.proposals.forEach((item) => (item.updated_at = 1));
@@ -461,6 +466,27 @@ describe("the mandate proposal card", () => {
     );
     await statusOf("Replaced by a newer proposal");
     expect(within(card()).queryByRole("button", { name: /Dismiss|Edit|Accept/ })).toBeNull();
+  });
+
+  it("reads one the oldest servers list beside a newer one as replaced, though they don't say", async () => {
+    serve({ pending: [PROPOSAL, NEWER] });
+    renderTranscript([proposalReply()]);
+    await statusOf("Replaced by a newer proposal");
+    expect(within(card()).queryByRole("button", { name: /Dismiss|Edit|Accept/ })).toBeNull();
+  });
+
+  it("offers it again once a replaced one still stored waits again", async () => {
+    // A cleanup that failed leaves it stored and unmarked: replaced only while the newer waits.
+    const server = serve({ pending: [PROPOSAL, NEWER], replacedIds: [PROPOSAL] });
+    const { client } = renderTranscript([proposalReply()]);
+    await statusOf("Replaced by a newer proposal");
+    server.proposals = server.proposals.filter((item) => item.id !== NEWER);
+    server.replacedIds = [];
+    await act(() =>
+      client.invalidateQueries({ queryKey: factoryKeys.mandateProposals(PROJECT_ID) }),
+    );
+    await statusOf("Waiting for review");
+    expect(within(card()).getByRole("button", { name: "Accept" })).toBeEnabled();
   });
 
   it("closes an edit once a newer proposal replaces it, and keeps the draft to copy", async () => {

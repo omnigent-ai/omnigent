@@ -9,7 +9,7 @@ import { LEVEL_EDIT, LEVEL_MANAGE } from "./permissionsApi";
 import { ApiError, apiErrorFromResponse } from "./sessionsApi";
 import type { Comment } from "@/hooks/useComments";
 import { observeFactoryRoleResource } from "./factoryRoleAccess";
-import { waitingProposals } from "./mandateProposals";
+import { partitionProposals } from "./mandateProposals";
 
 /**
  * Whether the caller's `permission_level` may file, edit, comment on and move tickets:
@@ -1530,17 +1530,24 @@ export interface MandateProposal {
   replaced?: boolean;
 }
 
+/** A page of a project's waiting mandate proposals. */
+export interface MandateProposalsPage {
+  items: MandateProposal[];
+  next_cursor: string | null;
+  /** Those an older server listed though their session replaced them, left out of `items`. */
+  replaced?: MandateProposal[];
+}
+
 /**
  * A project's waiting mandate proposals; the server keeps at most 50 per project. The server
- * resolves one its session replaced, and those an older server still lists are left out.
+ * resolves one its session replaced, and those an older server still lists are set apart.
  */
-export async function listMandateProposals(
-  projectId: string,
-): Promise<{ items: MandateProposal[]; next_cursor: string | null }> {
-  const page = await request<{ items: MandateProposal[]; next_cursor: string | null }>(
+export async function listMandateProposals(projectId: string): Promise<MandateProposalsPage> {
+  const page = await request<MandateProposalsPage>(
     projectPath(projectId, "/factory/mandate-proposals"),
   );
-  return { ...page, items: waitingProposals(page.items) };
+  const { waiting, replaced } = partitionProposals(page.items);
+  return { items: waiting, next_cursor: page.next_cursor, replaced };
 }
 
 function mandateProposalPath(projectId: string, proposalId: string, action: string): string {
@@ -1571,7 +1578,7 @@ export function acceptEditedMandateProposal(
   return send(mandateProposalPath(projectId, proposalId, "accept-edited"), "POST", { text });
 }
 
-/** Where a proposal stands: waiting, how a person resolved it, or replaced by its session. */
+/** Where a proposal stands: waiting, how a person resolved it, or resolved as replaced. */
 export type MandateProposalState = "pending" | "accepted" | "edited" | "dismissed" | "replaced";
 
 /** A proposal's text and state, kept 30 days after it's resolved. */
@@ -1579,7 +1586,10 @@ export interface MandateProposalStatus {
   id: string;
   state: MandateProposalState;
   text: string;
-  /** From an older server, for a pending one: its session has proposed again since. */
+  /**
+   * For a pending one still stored: a newer proposal from its session replaced it, so it can't
+   * be accepted. An older server can't say.
+   */
   replaced?: boolean;
 }
 
