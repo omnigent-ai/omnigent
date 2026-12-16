@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import re
 import shutil
 import subprocess
+import time
 
 _logger = logging.getLogger(__name__)
 # Readiness re-checks tmux every minute, so a host without tmux logs each kind of failure once.
 _logged_reasons: set[str] = set()
+# Cache verified versions by binary identity so repeated launches avoid re-spawning ``tmux -V``.
+_version_cache: dict[tuple[str, int, int], tuple[int, int]] = {}
+_TRANSIENT_PROBE_ERRNOS = frozenset({errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR})
+_VERSION_RETRY_DELAY_S = 0.05
 
 
 def _log_once(reason: str, message: str, *args: object) -> None:
@@ -26,6 +32,53 @@ MIN_TMUX_VERSION_HINT = ".".join(str(part) for part in MIN_TMUX_VERSION)
 _TMUX_VERSION_RE = re.compile(r"(\d+)\.(\d+)")
 
 
+def _binary_cache_key(tmux_path: str) -> tuple[str, int, int] | None:
+    """Identify the on-disk binary so upgrades or replacements miss the cache."""
+    try:
+        real_path = os.path.realpath(tmux_path)
+        st = os.stat(real_path)
+    except OSError:
+        return None
+    return (real_path, st.st_size, st.st_mtime_ns)
+
+
+def _run_tmux_version(tmux_path: str) -> subprocess.CompletedProcess[str] | None:
+    """Run ``tmux -V`` with one retry for transient spawn/timeout hiccups."""
+    for attempt in range(2):
+        try:
+            return subprocess.run(
+                [tmux_path, "-V"],
+                capture_output=True,
+                text=True,
+                # Undecodable output must read as an unknown version, not raise.
+                errors="replace",
+                timeout=10,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            if attempt == 0:
+                time.sleep(_VERSION_RETRY_DELAY_S)
+                continue
+            _log_once(
+                "version-run-failed", "tmux -V could not run: %s: %s", type(exc).__name__, exc
+            )
+            return None
+        except OSError as exc:
+            if attempt == 0 and exc.errno in _TRANSIENT_PROBE_ERRNOS:
+                time.sleep(_VERSION_RETRY_DELAY_S)
+                continue
+            _log_once(
+                "version-run-failed", "tmux -V could not run: %s: %s", type(exc).__name__, exc
+            )
+            return None
+        except subprocess.SubprocessError as exc:
+            _log_once(
+                "version-run-failed", "tmux -V could not run: %s: %s", type(exc).__name__, exc
+            )
+            return None
+    return None
+
+
 def tmux_version(tmux_path: str) -> tuple[int, int] | None:
     """Return the installed tmux major/minor version, or ``None`` if unknown.
 
@@ -34,20 +87,15 @@ def tmux_version(tmux_path: str) -> tuple[int, int] | None:
     :returns: The ``(major, minor)`` pair reported by ``tmux -V``. Release
         suffixes such as ``3.3a`` are ignored.
     """
-    try:
-        result = subprocess.run(
-            [tmux_path, "-V"],
-            capture_output=True,
-            text=True,
-            # Undecodable output must read as an unknown version, not raise.
-            errors="replace",
-            timeout=10,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        _log_once("version-run-failed", "tmux -V could not run: %s: %s", type(exc).__name__, exc)
+    cache_key = _binary_cache_key(tmux_path)
+    if cache_key is not None and (cached := _version_cache.get(cache_key)) is not None:
+        return cached
+    result = _run_tmux_version(tmux_path)
+    if result is None:
         return None
-    match = _TMUX_VERSION_RE.search(result.stdout) if result.returncode == 0 else None
+    match = None
+    if result.returncode == 0:
+        match = _TMUX_VERSION_RE.search(result.stdout) or _TMUX_VERSION_RE.search(result.stderr)
     if match is None:
         _log_once(
             "version-unparsed",
@@ -57,7 +105,10 @@ def tmux_version(tmux_path: str) -> tuple[int, int] | None:
             result.stderr[:200],
         )
         return None
-    return int(match.group(1)), int(match.group(2))
+    parsed = (int(match.group(1)), int(match.group(2)))
+    if cache_key is not None:
+        _version_cache[cache_key] = parsed
+    return parsed
 
 
 def tmux_unavailable_reason() -> str | None:
