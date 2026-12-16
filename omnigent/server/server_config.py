@@ -958,3 +958,18 @@ def read_only_code_hosts(config: Mapping[str, Any]) -> tuple[str, ...]:
                 entry,
             )
     return parse_patterns(raw)
+
+
+def desktop_viewer_max_pending_attaches() -> int:
+    """Desktop viewer attaches per host still waiting for their host data socket."""
+    return _config_positive_int("desktop_viewer_max_pending_attaches", 4)
+
+
+def desktop_viewer_max_viewers() -> int:
+    """Live desktop viewer streams per host."""
+    return _config_positive_int("desktop_viewer_max_viewers", 4)
+
+
+def desktop_viewer_buffer_bytes() -> int:
+    """Bytes a desktop stream buffers per direction before closing a peer that can't drain."""
+    return _config_positive_int("desktop_viewer_buffer_bytes", 4 * 1024 * 1024)
