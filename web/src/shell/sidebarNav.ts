@@ -243,6 +243,50 @@ export function sessionInSidebarFolder(
   );
 }
 
+/** Keep folder and session order, including dual-read membership in multiple folders. */
+export function groupSidebarFolderConversations<Folder extends { id: string | null; name: string }>(
+  folders: readonly Folder[],
+  conversations: readonly Conversation[],
+  viewerId: string | null,
+  includeSharedRuns: boolean,
+): { folder: Folder; conversations: Conversation[] }[] {
+  const groups = folders.map((folder) => ({
+    folder,
+    conversations: [] as Conversation[],
+  }));
+  if (groups.length === 0) return groups;
+  const byId = new Map<string, typeof groups>();
+  const byName = new Map<string, typeof groups>();
+  for (const group of groups) {
+    const { id, name } = group.folder;
+    if (id !== null) {
+      const matches = byId.get(id) ?? [];
+      matches.push(group);
+      byId.set(id, matches);
+    }
+    const matches = byName.get(name) ?? [];
+    matches.push(group);
+    byName.set(name, matches);
+  }
+  for (const conversation of conversations) {
+    const projectId = conversation.project_id;
+    const projectName = conversation.labels?.[PROJECT_LABEL_KEY];
+    // An id and legacy label may name different folders, or the same folder twice.
+    const candidates = new Set([
+      ...(projectId == null ? [] : (byId.get(projectId) ?? [])),
+      ...(projectName === undefined ? [] : (byName.get(projectName) ?? [])),
+    ]);
+    if (includeSharedRuns && isSharedAutomationRun(conversation, viewerId)) {
+      for (const group of byName.get(DEFAULT_AUTOMATION_PROJECT) ?? []) candidates.add(group);
+    }
+    for (const group of candidates) {
+      if (sessionInSidebarFolder(conversation, group.folder, viewerId, includeSharedRuns))
+        group.conversations.push(conversation);
+    }
+  }
+  return groups;
+}
+
 /** A folder the sidebar shows for shared automation runs before the viewer has that project. */
 export interface PlaceholderProjectFolder {
   id: null;

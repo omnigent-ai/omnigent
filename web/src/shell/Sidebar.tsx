@@ -399,6 +399,7 @@ import {
   dedupeConversationsById,
   EXPANDED_PROJECT_SECTIONS_STORAGE_KEY,
   groupConversations,
+  groupSidebarFolderConversations,
   MAX_STORED_COLLAPSED_SESSION_FAMILIES,
   moveCustomOrder,
   placeForksBelowSources,
@@ -3238,16 +3239,13 @@ function ConversationList({
       /** Shown for shared automation runs; the viewer has no such project yet. */
       placeholder: boolean;
       conversations: Conversation[];
-    }[] = folders.map((folder) => {
+    }[] = groupSidebarFolderConversations(
+      folders,
+      folders.length === 0 ? [] : folderCandidates.filter((c) => !pinnedIdSet.has(c.id)),
+      viewerId,
+      includeSharedRuns,
+    ).map(({ folder, conversations: inProject }) => {
       const { id, name } = folder;
-      // Dual-read membership: a session belongs to this folder if it has
-      // the first-class id OR the legacy omni_project label of this name,
-      // and (filing being owner-only) the viewer owns it.
-      const inProject = folderCandidates.filter(
-        (c) =>
-          sessionInSidebarFolder(c, { id, name }, viewerId, includeSharedRuns) &&
-          !pinnedIdSet.has(c.id),
-      );
       inProject.forEach((c) => filedIds.add(c.id));
       return {
         id,
