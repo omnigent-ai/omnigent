@@ -1338,7 +1338,15 @@ class _HttpMetricsMiddleware:
             _bag = current_request_audit_attrs()
             if operation == "create_session":
                 creation_failed = failed or status_code is None or status_code >= 400
-                creation_log = _logger.error if creation_failed else _logger.info
+                # Client rejections are warnings; ERROR tracks server faults.
+                creation_server_fault = failed or status_code is None or status_code >= 500
+                creation_log = (
+                    _logger.error
+                    if creation_server_fault
+                    else _logger.warning
+                    if creation_failed
+                    else _logger.info
+                )
                 creation_log(
                     "Session creation request finished",
                     extra=debug_event(
@@ -1442,8 +1450,14 @@ def _resolve_audit_route(request: Request) -> tuple[str, str, str | None]:
     route (or ``/v1/sessions`` list) resolves to a null session id. Returns
     ``("unmatched", "<unmatched>", None)`` when nothing matches.
     """
+    route_path = get_route_path(request.scope)
+    standard_route_types = (Route, APIRoute)
     for route in request.app.router.routes:
         try:
+            # Standard misses need neither a child scope nor another routed-path read.
+            # Custom route types retain their own matching behavior.
+            if type(route) in standard_route_types and route.path_regex.match(route_path) is None:
+                continue
             match, child_scope = route.matches(request.scope)
         except Exception:  # noqa: BLE001 — route matching must never fail a request
             continue
@@ -2447,6 +2461,21 @@ def _ensure_default_genie_agent(
         bundle_bytes=bundle_bytes,
     )
     return owned
+
+
+def _runner_owner_from_bound_sessions(conversation_store: Any, runner_id: str) -> str | None:
+    """Return the owner of the session that launched the runner, if known."""
+    for conv in conversation_store.list_conversations_by_runner_id(runner_id):
+        is_child = conv.parent_conversation_id is not None
+        if is_child:
+            # A co-located child is not the runner's launch session.
+            parent = conversation_store.get_conversation(conv.parent_conversation_id)
+            if parent is not None and parent.runner_id == runner_id:
+                continue
+        owner = conversation_store.get_session_owner(conv.id, owner_only=is_child)
+        if owner is not None:
+            return owner
+    return None
 
 
 def create_app(
@@ -6838,11 +6867,7 @@ def create_app(
                 return runner_account_store.with_runner_authority(runner_id, lambda owner: owner)
             except OmnigentError:
                 return None
-        for conv in conversation_store.list_conversations_by_runner_id(runner_id):
-            owner = conversation_store.get_session_owner(conv.id)
-            if owner is not None:
-                return owner
-        return None
+        return _runner_owner_from_bound_sessions(conversation_store, runner_id)
 
     # WS tunnel endpoint for runners (RUNNER.md §2-3).
     app.include_router(

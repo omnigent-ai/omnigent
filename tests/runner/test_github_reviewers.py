@@ -11,6 +11,12 @@ from omnigent.runner import github_resource
 from omnigent.runner.session_prs import PullRequestRef
 
 
+@pytest.fixture(autouse=True)
+def _no_active_account(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These fakes answer only PR and API reads; gh names no active account, so nothing is kept."""
+    monkeypatch.setattr(github_resource, "_gh_active_token", lambda _root, _host: None)
+
+
 def _review(login: str | None, state: str) -> dict[str, object]:
     return {"author": {"login": login} if login is not None else None, "state": state}
 

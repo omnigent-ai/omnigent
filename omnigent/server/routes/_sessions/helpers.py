@@ -358,7 +358,10 @@ from omnigent.server.schemas import (
     SupersessionReason,
     ToolOutputDeltaEvent,
 )
-from omnigent.server.session_instructions import with_session_instructions
+from omnigent.server.session_instructions import (
+    current_session_skills,
+    session_init_payload_with_window,
+)
 from omnigent.server.session_metadata_logging import harness_attributes
 from omnigent.server.session_provenance import with_execution_source
 from omnigent.server.startup_inputs import ManagedStartupInputs, StartupInputContext
@@ -2043,6 +2046,26 @@ def _targeted_elicitation_event(
     else:
         mirrored["params"] = {"target_session_id": target_session_id}
     return mirrored
+
+
+def _untargeted_elicitation_event(event: dict[str, Any]) -> dict[str, Any]:
+    """
+    Return ``event`` without an externally supplied ``params.target_session_id``.
+
+    Runner streams are not trusted to name a resolve target; only
+    :func:`_targeted_elicitation_event` sets one.
+
+    :param event: ``response.elicitation_request`` event received from
+        outside the server, e.g. from a runner stream.
+    :returns: ``event`` itself when it names no target, else a shallow
+        copy whose ``params`` omit the target.
+    """
+    params = event.get("params")
+    if not isinstance(params, dict) or params.get("target_session_id") is None:
+        return event
+    untargeted = dict(event)
+    untargeted["params"] = {k: v for k, v in params.items() if k != "target_session_id"}
+    return untargeted
 
 
 def _ancestor_session_ids(
@@ -4241,7 +4264,10 @@ def _find_claude_native_subagent_child(
     after: str | None = None
     while True:
         page = conversation_store.find_sub_agent_children_by_label_page(
-            parent_id, {_CLAUDE_NATIVE_SUBAGENT_ID_LABEL_KEY: [subagent_id]}, after=after
+            parent_id,
+            {_CLAUDE_NATIVE_SUBAGENT_ID_LABEL_KEY: [subagent_id]},
+            after=after,
+            include_archived=True,
         )
         for child in page.data:
             if child.labels.get(_CLAUDE_NATIVE_SUBAGENT_ID_LABEL_KEY) == subagent_id:
@@ -4272,7 +4298,10 @@ def _find_acp_subagent_child(
     after: str | None = None
     while True:
         page = conversation_store.find_sub_agent_children_by_label_page(
-            parent_id, {_ACP_SUBAGENT_ID_LABEL_KEY: [subagent_id]}, after=after
+            parent_id,
+            {_ACP_SUBAGENT_ID_LABEL_KEY: [subagent_id]},
+            after=after,
+            include_archived=True,
         )
         for child in page.data:
             if child.labels.get(_ACP_SUBAGENT_ID_LABEL_KEY) == subagent_id:
@@ -4425,6 +4454,7 @@ def _find_subagent_child_by_title(
         page = conversation_store.list_conversations(
             kind="sub_agent",
             parent_conversation_id=parent_id,
+            title=title,
             limit=100,
             after=after,
             include_archived=include_archived,
@@ -4813,7 +4843,10 @@ def _find_codex_native_subagent_child(
     after: str | None = None
     while True:
         page = conversation_store.find_sub_agent_children_by_label_page(
-            parent_id, {_CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY: [thread_id]}, after=after
+            parent_id,
+            {_CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY: [thread_id]},
+            after=after,
+            include_archived=True,
         )
         for child in page.data:
             if child.labels.get(_CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY) == thread_id:
@@ -5113,7 +5146,10 @@ def _find_devin_native_subagent_child(
     after: str | None = None
     while True:
         page = conversation_store.find_sub_agent_children_by_label_page(
-            parent_id, {_DEVIN_NATIVE_SUBAGENT_AGENT_ID_LABEL_KEY: [agent_id]}, after=after
+            parent_id,
+            {_DEVIN_NATIVE_SUBAGENT_AGENT_ID_LABEL_KEY: [agent_id]},
+            after=after,
+            include_archived=True,
         )
         for child in page.data:
             if child.labels.get(_DEVIN_NATIVE_SUBAGENT_AGENT_ID_LABEL_KEY) == agent_id:
@@ -9473,6 +9509,7 @@ async def _resolve_skill_meta_text_via_runner(
     runner_client: httpx.AsyncClient,
     *,
     legacy_name: str | None = None,
+    session_skills: list[str] | None = None,
 ) -> str:
     """
     Resolve a skill's hidden ``<skill>`` meta text on the bound runner.
@@ -9494,6 +9531,9 @@ async def _resolve_skill_meta_text_via_runner(
         for directory ``review``. Retried once when the runner rejects
         ``skill_name`` but lists this name, as runners from before
         directory-name invocation do.
+    :param session_skills: The skills a feature offers this session alone right
+        now, e.g. ``["setup-project"]``, which the runner saves before resolving.
+        ``None`` leaves the runner's saved offer as it is.
     :returns: The hidden ``<skill>`` meta text for a single
         ``input_text`` block.
     :raises OmnigentError: If the skill is not exposed for the session
@@ -9503,7 +9543,8 @@ async def _resolve_skill_meta_text_via_runner(
     try:
         resp = await runner_client.post(
             f"/v1/sessions/{session_id}/skills/resolve",
-            json={"name": skill_name, "arguments": arguments},
+            json={"name": skill_name, "arguments": arguments}
+            | ({} if session_skills is None else {"session_skills": session_skills}),
             timeout=10.0,
         )
     except (httpx.HTTPError, ConnectionError) as exc:
@@ -9609,12 +9650,20 @@ async def _dispatch_skill_slash_command_to_runner(
     import uuid
 
     skill_name, arguments = _parse_skill_slash_command(body)
+    from omnigent.spec.skill_sources import SESSION_FRAMEWORK_SKILLS
+
     meta_text = await _resolve_skill_meta_text_via_runner(
         session_id,
         skill_name,
         arguments,
         runner_client,
         legacy_name=(legacy_skill_names or {}).get(skill_name),
+        # The menu offers these live, so their invocation carries the same live offer.
+        session_skills=(
+            sorted(await asyncio.to_thread(current_session_skills, conv))
+            if skill_name in SESSION_FRAMEWORK_SKILLS
+            else None
+        ),
     )
     if startup_input is not None and not await startup_input.claim(
         conversation_store, session_id, conversation=conv
@@ -11002,6 +11051,15 @@ def _build_actor(user_id: str | None) -> dict[str, str] | None:
     return {"run_as": user_id}
 
 
+# Tool calls whose forwarded session cwd reaches the policies, for worktree_guard.
+CWD_PLACED_TOOLS = frozenset({"apply_patch", "write_text_file"})
+
+# Tool-argument strings at or under this many characters are decoded on the request
+# path; larger ones ride through as ``{"input": ...}`` text so one C parse can't
+# hold the event loop. Free-form patch text fails decoding immediately regardless.
+_TOOL_ARGUMENT_DECODE_MAX_CHARS = 64 * 1024
+
+
 def _build_evaluation_context(
     phase: Phase,
     data: dict[str, Any] | str,
@@ -11052,10 +11110,26 @@ def _build_evaluation_context(
         raw_tool_name = structured_data.get("name")
         tool_name = raw_tool_name if isinstance(raw_tool_name, str) else ""
         raw_args = structured_data.get("arguments")
+        # String arguments are kept, so a freeform tool's input (Codex's apply_patch
+        # text) still reaches the policies, with the forwarded session cwd.
         args = raw_args if isinstance(raw_args, dict) else {}
+        if isinstance(raw_args, str) and len(raw_args) <= _TOOL_ARGUMENT_DECODE_MAX_CHARS:
+            try:
+                decoded = json.loads(raw_args)
+            except (ValueError, RecursionError):
+                decoded = None
+            args = decoded if isinstance(decoded, dict) else {"input": raw_args}
+        elif isinstance(raw_args, str):
+            args = {"input": raw_args}
+        tool_call_content: dict[str, Any] = {"name": tool_name, "arguments": args}
+        raw_cwd = structured_data.get("cwd")
+        # Only the write tools whose absolute paths worktree_guard places get it, so
+        # policies that read every event's data (the prompt classifier) see no new field.
+        if isinstance(raw_cwd, str) and raw_cwd and tool_name in CWD_PLACED_TOOLS:
+            tool_call_content["cwd"] = raw_cwd
         return EvaluationContext(
             phase=phase,
-            content={"name": tool_name, "arguments": args},
+            content=tool_call_content,
             tool_name=tool_name or None,
             actor=actor,
             model=hook_model,
@@ -12585,6 +12659,7 @@ def _reject_server_reserved_label_seed(
     if any(key.startswith(FAMILY_PIN_LABEL_PREFIX) for key in labels):
         raise OmnigentError("Family pins are server-owned", code=ErrorCode.INVALID_INPUT)
     from omnigent.stores.conversation_store import (
+        AUTO_COMPACT_WINDOW_LABEL_KEY,
         FACTORY_STARTED_BY_LABEL_KEY,
         FACTORY_STOPPED_BY_LABEL_KEY,
         PROJECT_IDENTITY_LABEL_KEY,
@@ -12611,6 +12686,13 @@ def _reject_server_reserved_label_seed(
         raise OmnigentError(
             "The project identity label is server-owned", code=ErrorCode.INVALID_INPUT
         )
+    if AUTO_COMPACT_WINDOW_LABEL_KEY in labels:
+        if not at_creation:
+            raise OmnigentError(
+                "The auto-compaction window is server-owned", code=ErrorCode.INVALID_INPUT
+            )
+        # Clients copy a snapshot's labels on /clear; the server sets the window itself.
+        del labels[AUTO_COMPACT_WINDOW_LABEL_KEY]
     for key in list(labels):
         if key.startswith(LOOP_TIMER_LABEL_PREFIX):
             if not at_creation:
@@ -12968,6 +13050,63 @@ def _delete_stored_session_bundle_after_failure(
         )
 
 
+_MAX_OWNER_LINEAGE_DEPTH = 32
+
+
+def _lineage_session_owner(
+    conversation_store: ConversationStore, conv: Conversation
+) -> str | None:
+    """Return the nearest owner grant in the session lineage, if known."""
+    current = conv
+    for _ in range(_MAX_OWNER_LINEAGE_DEPTH):
+        owner = conversation_store.get_session_owner(current.id, owner_only=True)
+        if owner is not None:
+            return owner
+        if current.parent_conversation_id is None:
+            return None
+        parent = conversation_store.get_conversation(current.parent_conversation_id)
+        if parent is None:
+            return None
+        current = parent
+    return None
+
+
+def _runner_launch_owner(
+    conversation_store: ConversationStore, conv: Conversation, runner_id: str
+) -> str | None:
+    """Return the owner of the topmost session bound to the runner."""
+    top = conv
+    for _ in range(_MAX_OWNER_LINEAGE_DEPTH):
+        parent_id = top.parent_conversation_id
+        parent = conversation_store.get_conversation(parent_id) if parent_id is not None else None
+        if parent is None or parent.runner_id != runner_id:
+            return conversation_store.get_session_owner(top.id, owner_only=True)
+        top = parent
+    return None
+
+
+async def _inheritable_parent_runner_id(
+    parent_conv: Conversation,
+    *,
+    user_id: str | None,
+    runner_router: RunnerRouter | None,
+    conversation_store: ConversationStore,
+) -> str | None:
+    """Return the parent's runner only when its owner permits inheritance."""
+    runner_id = parent_conv.runner_id
+    if runner_id is None or user_id is None or runner_router is None:
+        return runner_id
+    runner_owner = runner_router.runner_owner(runner_id)
+    if runner_owner is None:
+        # Offline runners take their owner from the launch session.
+        runner_owner = await asyncio.to_thread(
+            _runner_launch_owner, conversation_store, parent_conv, runner_id
+        )
+    if runner_owner is None or runner_owner != user_id:
+        return None
+    return runner_id
+
+
 async def _authorize_bundled_parent_and_inherit_runner(
     parent_session_id: str,
     *,
@@ -13013,11 +13152,12 @@ async def _authorize_bundled_parent_and_inherit_runner(
     )
     if parent_conv is None:
         return None, None
-    inherited_runner_id = parent_conv.runner_id
-    if inherited_runner_id is not None and user_id is not None and runner_router is not None:
-        runner_owner = runner_router.runner_owner(inherited_runner_id)
-        if runner_owner is not None and runner_owner != user_id:
-            return parent_conv, None
+    inherited_runner_id = await _inheritable_parent_runner_id(
+        parent_conv,
+        user_id=user_id,
+        runner_router=runner_router,
+        conversation_store=conversation_store,
+    )
     return parent_conv, inherited_runner_id
 
 
@@ -13074,7 +13214,7 @@ async def _notify_runner_of_bundled_child(
                 # The route forwards any initial input itself right after
                 # this notify, so a recovery turn would run it twice.
                 body = await with_execution_source(
-                    await with_session_instructions(
+                    await session_init_payload_with_window(
                         build_runner_session_init_payload(
                             conversation,
                             server_version=VERSION,
@@ -14451,6 +14591,7 @@ __all__ = [
     "_hold_model_options_after_failure",
     "_host_model_options_via_registry",
     "_if_none_match_matches",
+    "_inheritable_parent_runner_id",
     "_inherited_parent_permission_launch_args",
     "_invalidate_runner_backed_snapshot_state",
     "_is_acp_executor_harness",
@@ -14463,6 +14604,7 @@ __all__ = [
     "_latest_assistant_text_from_store",
     "_latest_message_preview",
     "_launch_runner_on_host",
+    "_lineage_session_owner",
     "_load_agent_spec_for_session",
     "_load_model_options",
     "_load_model_options_from_host",
@@ -14574,6 +14716,7 @@ __all__ = [
     "_resolve_subagent_spec",
     "_resource_event_item_from_sse",
     "_routing_decision_item_from_sse",
+    "_runner_launch_owner",
     "_same_provider_family",
     "_same_provider_family_impl",
     "_scope_muted_label_seed",

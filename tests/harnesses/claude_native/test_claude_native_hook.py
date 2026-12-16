@@ -42,6 +42,15 @@ from omnigent.server_rejection import BAN_DETAIL
 from omnigent.telemetry.request_headers import client_user_agent
 from tests.native_hook_helpers import make_failing_client, make_verdict_client
 
+# Hook commands run with a pinned PATH export whose directories may contain
+# "python" in their names; interpreter checks apply to the command body.
+_PATH_EXPORT_RE = re.compile(r"PATH=(?:'[^']*'|[^;])*; export PATH; ")
+
+
+def _command_without_pinned_path(command: str) -> str:
+    """The hook command with its ``PATH=...; export PATH;`` prefixes removed."""
+    return _PATH_EXPORT_RE.sub("", command)
+
 
 @pytest.fixture(autouse=True)
 def _trust_tmp_bridge_root(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -1900,7 +1909,7 @@ def test_build_hook_settings_registers_message_display_hook(
     assert "message_deltas.jsonl" in command
     assert str(bridge_dir) in command
     # ...with no interpreter or server dependency on the per-chunk path.
-    assert "python" not in command
+    assert "python" not in _command_without_pinned_path(command)
     assert "evaluate-policy" not in command
     assert "permission-request" not in command
 
@@ -2847,6 +2856,9 @@ def test_generated_policy_command_delivers_its_verdict_through_the_fast_exit(
     still buffered there would be lost and Claude Code would run the tool.
     """
     monkeypatch.delenv(native_policy_hook.POLICY_UNAVAILABLE_ACTION_ENV, raising=False)
+    # The late-failure mode injects a fake date through PATH; the guard
+    # prefixes hook commands with the runner PATH, hiding it.
+    monkeypatch.setenv("OMNIGENT_CLAUDE_CONFIG_EDIT_GUARD_ENABLED", "0")
 
     # A late curl failure must not buy the Python fallback a fresh hook timeout.
     requests: list[str] = []

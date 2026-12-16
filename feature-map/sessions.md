@@ -77,8 +77,7 @@ the header menu), and each place is a separate entry point.
   removes all choices for this server and reloads. In the old palette, search
   **Enable feature preview: new QuickPick command palette** to opt in.
   An amber header flag shows active overrides and opens the picker.
-  **Workspace sidebar v2** brings sharp pane corners; floating panes are their
-  own server flag, and **Pane corners** floats them on a device. On touch devices, and for
+  On touch devices, and for
   **Pull Requests v2** without sidebar v2, with Spaces on, or with the server's
   workspace API off, the picker says why the page won't show.
   **Terminal theme colors** (`terminal_theme_colors`) gives terminal panes, split
@@ -129,22 +128,14 @@ the header menu), and each place is a separate entry point.
   `web/src/canvas/useCanvasHeaderPaletteCommands.test.tsx`,
   `web/src/grid/useGridPaletteCommands.test.tsx`).
   On the Inbox, ⌘K lists under **Inbox** the **Inbox filter** setting (the tabs)
-  and, for each card, what the card itself offers: Open, Open to respond, Mark
-  as read, Reply…, which expands the card and focuses its reply field where the
-  viewer can reply, an automation's Open or Mark failed as read, and an
-  interrupted run's Open or Dismiss. Under
+  and, for each card, what the card itself offers: Open to respond for an
+  approval or question, Open for a file comment, an automation's Open or Mark
+  failed as read, and an interrupted run's Open or Dismiss. Under
   **Sessions**, Mark all as read clears every loaded unread session, and the
   open session's **Conversation** group adds Resume sandbox while its sandbox
   sleeps or failed to wake (`web/src/pages/InboxPage.test.tsx`,
   `web/src/shell/markAllReadPaletteCommand.test.tsx`,
   `web/src/shell/resumeSandboxCommand.test.tsx`).
-- `palette-pane-corners`: where floating panes can show (`workspace_sidebar_v2` or
-  `floating_panes` on, and not a touch device), the QuickPick palette lists the
-  **Pane corners** setting. **Automatic** follows the server's `floating_panes`
-  policy and names what it gives now; **Floating panes** and **Sharp corners**
-  override it on this device, and a reload keeps the choice. Settings →
-  Appearance offers the same choice (`web/src/shell/settingsCommands.test.ts`,
-  `tests/e2e_ui/sessions/test_floating_panes.py`).
 - `workspace-full-screen`: with the tabs sidebar (`workspace_sidebar_v2`), ⇧⌘F
   (Ctrl+Shift+F off the Mac) and the ⌘K row **Make the workspace full screen** /
   **Exit workspace full screen** toggle the workspace sidebar's full screen. From
@@ -297,10 +288,10 @@ the header menu), and each place is a separate entry point.
   default. The owner can also enable or disable the board in Project settings
   (`web/src/shell/NewProjectButton.test.tsx`,
   `web/src/projectHome/FactoryTeamDialog.test.tsx`).
-  For every automatic review project, Project settings shows **Reviewer setup**
-  with the configured reviewers or **No reviewer set**. When one is missing, it
-  offers **Choose an existing role**; selecting one writes immediately through
-  the existing reviewer setting.
+  For every automatic review project, **Rules → Agent teams → Routing** starts
+  with **Reviewer setup**: the configured reviewers or **No reviewer set**. When
+  one is missing, it offers the owner **Choose an existing role**; selecting one
+  writes immediately through the existing reviewer setting.
   While a review project has no reviewer, the owner, who alone sets reviewers,
   sees a dot on the rail's **Team** tab (on phones, on the header's ⋯ menu and
   its **Team** item). For that, Board opening reads the project's roles, for the
@@ -342,6 +333,11 @@ the header menu), and each place is a separate entry point.
   in-page chat panel and shows its pressed state, reusing the panel's URL state.
   It's hidden without an active Lead session.
   `web/src/projectHome/FactoryProjectToolsRail.test.tsx` covers it.
+  A board link with `lead=open`, which a new Factory project's page gets, opens the
+  same chat once a fresh roster read names the Lead's session. It waits while the
+  Lead's session starts, and a panel the viewer opens meanwhile cancels it. A Lead
+  with no session opens Team instead, with a toast giving the start's reason
+  (`web/src/projectHome/FactoryTicketBoard.test.tsx`, "Factory team session panel").
   **Files**, on the same rail (`?tool=files`), opens a closable panel beside the
   board, with a loaded-file count, Upload, a New menu (Folder… and Link…) and
   folder navigation. Old `?view=files` links open it in place, keeping their
@@ -418,10 +414,15 @@ the header menu), and each place is a separate entry point.
   uses it (another session on the host, or a side chat or sub-agent of the
   session, keeps it running); the next message after an unarchive resumes it,
   unless the managed sandbox reaper has terminated it by then.
-- `row-quick-actions`: sidebar rows show hover Pin and Archive buttons beside the
-  "…" menu. Settings → Appearance → Sidebar → Show Pin and Archive buttons on
-  session rows (on by default) turns them off, leaving both actions in the row
-  menu and right-click menu. Pin controls, including the session header menu,
+- `row-quick-actions`: on non-touch desktop clients with a sidebar narrower than
+  320px, hovering a row immediately opens Pin, Archive and the "…" menu in a
+  panel beside it. The same panel expands to session details after the usual
+  delay; skimming preserves whether details are expanded. Keyboard focus keeps
+  the actions inline and opens only the delayed details. Wider sidebars and
+  touch clients keep inline hover actions; mobile and editing show no panel.
+  Settings → Appearance → Sidebar → Show Pin and Archive buttons on session
+  rows (on by default) turns off those two buttons, leaving both actions in the
+  row and right-click menus. Pin controls, including the session header menu,
   are available only for standalone sessions and family representatives.
 - `stop`: Stop session on a hosted parent ends its runner, including side chats
   and sub-agents sharing that runner. Conversation histories are kept.
@@ -455,6 +456,9 @@ the header menu), and each place is a separate entry point.
   including for the session being viewed. Its dot appears once the turn is
   idle; approval and error indicators can take precedence. A row showing the
   unread dot offers Mark as read instead. Bulk selection also offers these actions.
+  Unread sessions are not listed in the Inbox and add nothing to its sidebar
+  badge; their approvals and questions still are and do
+  (`tests/e2e_ui/approvals/test_inbox_unread.py`).
   Behind `automations_v2`, an automation's detail page shows the same unread state
   on each run that started a session: a run that succeeds while the page is open
   is marked unread, and opening its session from the run row clears it there and
@@ -463,6 +467,9 @@ the header menu), and each place is a separate entry point.
   work before notifying** holds a finished turn's notification and unread dot
   while the session's background work outlives the turn, then delivers them
   once it ends. Approvals, questions, failures and Mark as unread are not held.
+  The separate macOS desktop delivery mode, sound, preview, test notification,
+  and system-settings controls are mapped under `desktop-notifications` in
+  [Preferences and config defaults](./preferences.md).
 - `project`: **Move session → Projects** in the sidebar (Add to project in the header) puts a session in a
   project folder from the row menu, the header menu, or the header's folder tag.
   Agents file sessions the same way with `sys_session_update` (see
@@ -485,7 +492,9 @@ the header menu), and each place is a separate entry point.
   creating the project. If setup cannot be confirmed, it keeps the created project
   for retry, including when the open dialog is reopened from ⌘K. Turning the switch
   off creates the project without a Factory request
-  (`web/src/shell/NewProjectButton.test.tsx`).
+  (`web/src/shell/NewProjectButton.test.tsx`). With project pages on, the sidebar
+  then opens a new Factory project's page with its Lead's chat beside the board;
+  other projects only expand (`web/src/shell/Sidebar.newProject.test.tsx`).
 - `project-rename`: the project menu opens a dialog with the name selected;
   typing replaces it without losing characters as the menu closes.
   Double-clicking the folder's name renames it inline instead, like a session
@@ -573,7 +582,7 @@ the header menu), and each place is a separate entry point.
   a server restart. Embedded deployments stay off until their deployment gate allows it.
 - `interrupted-run-inbox`: when a host or runner disconnect stops a top-level
   session's turn (or automatic recovery fails), the Inbox lists a red **Run
-  interrupted** card in place of its unread card, counted in the badge. It stays
+  interrupted** card, counted in the badge. It stays
   after the host reconnects, until the agent produces output, a new turn starts,
   the user stops it, or the viewer dismisses it. **Resume** (editors only) sends the
   same system-tagged continue prompt host recovery uses; an offline host keeps the
@@ -897,9 +906,35 @@ the header menu), and each place is a separate entry point.
   them. If the proposals fail to load, the alert's **Try again** reads them again
   and lists them. Proposals still listed after an Accept are marked as predating
   it and can't be accepted (`web/src/projectHome/FactoryMandateDialog.test.tsx`).
+  One a newer proposal from the same session replaced offers only **Dismiss**, as
+  in the chat card, and the server refuses to accept it.
   While proposals wait, the owner and Managers see their count on the menu's
   **Edit mandate** and on Rules → Mandate's **Edit mandate**, and a dot on ⋯; the
   count re-reads every minute and clears as each one is accepted or dismissed.
+  When the Lead proposes one, its reply carries a `factory-mandate-proposal` block
+  (`{"id": …}`, format in `web/src/lib/factoryFences.ts`) that its chat draws as a
+  **Mandate proposal** card. The card loads the text by id from the session's own
+  project, shows it rendered with **What changed** (not for a first mandate), and
+  lets the owner and Managers **Accept**, **Edit** then **Save as mandate**, or
+  **Dismiss**; others read it. It reads Waiting for review, Replaced by a newer
+  proposal (Dismiss only), Accepted, Accepted with edits (pointing to Edit mandate),
+  Dismissed, or No longer waiting; once resolved its text folds under **Proposed
+  text**. An edit closed because the proposal was replaced or resolved elsewhere
+  offers **Copy your edits**. Outcomes are kept 30 days. An invalid block, or an
+  id unknown to the project, stays a code block, and the `mandate_propose` call
+  stays a tool row
+  (`web/src/components/blocks/MandateProposalCard.test.tsx`). Resolving it in either
+  place updates both, and coming back to the chat re-reads it, at most every 30
+  seconds, so another viewer's outcome or a newer proposal shows.
+  When the Lead finishes setting up the project, its reply can carry a `factory-team`
+  block (`{"title"?, "roles": [{"id", "summary"}]}`, same module) that its chat draws as
+  a team card: a row per role with its current name, avatar, harness badge and the
+  block's one-line summary, which wraps in full. A row opens the role's chat in the
+  project's side panel, and the owner and Managers also get **Edit**, which opens the
+  role in Rules → Agent teams. A retired role or one without a session says so on its
+  name's line. An invalid block, a role not on the session's project's team, an
+  unreadable team or a project without beta stays a code block
+  (`web/src/components/blocks/FactoryTeamCard.test.tsx`).
   Lane headers show each stage's color, icon and, on hover, its instructions. Editors
   drag a card to another lane to move it (the ticket's Stage picker stays the
   keyboard way). **Collapse** shrinks a lane to a strip, remembered per project;
@@ -929,6 +964,12 @@ the header menu), and each place is a separate entry point.
   floating new-session composer with its toolbar **Close** control or Escape;
   dismissal returns to the board without starting a session. Phones use the
   existing full-screen composer.
+  Personal project boards show one card per session family by default, in its
+  most urgent member's lane with an "N nested" note. Turn on **Cards for nested
+  sessions** in Settings → General → Projects (per device, off by default) to
+  give each nested session its own card in its own lane, naming its family head;
+  open boards regroup at once (`web/src/projectHome/projectKanban.test.ts`,
+  `tests/e2e_ui/sessions/test_project_kanban_nested_cards.py`).
 
 - For an opted-in Factory project with automations on, choose **Automations** in the
   board's tool rail (`?tool=automations`), or on a phone open the project's ⋯ menu and
@@ -1063,8 +1104,10 @@ compaction onward and says so.
 Open the imported session and choose a host and working directory to resume it,
 then continue from Chat or Terminal.
 
-**Sidebar row:** hover a row and open its menu, or right-click the row. Both
-offer pin, copy link, fork, rename, mark as unread or read, create automation (when
+**Sidebar row:** hover a row and open its menu, or right-click the row. On a
+non-touch desktop with a sidebar narrower than 320px, hover opens actions in an
+adjacent panel. Keyboard users Tab through the inline actions as usual. Both
+menus offer pin, copy link, fork, rename, mark as unread or read, create automation (when
 automations are on), Move session, archive or unarchive,
 and delete. Copy link copies the session's full link and confirms with a "Link
 copied" toast; if the clipboard refuses, an error toast shows the link to copy by
@@ -1093,7 +1136,7 @@ an idle row shows a muted bell in its trailing status slot, while active status
 indicators and unsent drafts take priority. A muted
 session sends no browser or desktop notifications, shows no unread dot in the
 sidebar, Kanban board, or Canvas, counts toward no app badge, and stays out of
-the Unread status group, the Kanban Unread lane, and the Inbox's Unread list.
+the Unread status group and the Kanban Unread lane.
 It can still be marked read, but not unread: the menus hide Mark as unread,
 bulk Mark as unread skips it, the unread shortcut declines, and its Kanban card
 can't be dragged into Unread. Its approvals
@@ -1128,6 +1171,9 @@ Mark all as read skips a held session, as it skips a running one.
 Sub-agents and async waits already show the session as running, so their parent
 never notifies early. Approvals, questions, failed turns and Mark as unread
 notify or show as before. Turning the setting off releases held notifications.
+This browser-local hold applies before either browser or desktop delivery. It is
+independent of Settings → Notifications in the macOS desktop app, which decides
+whether the focused active conversation notifies and configures its native sound.
 
 **Project folder:** right-click its header or open its three-dot menu, then
 choose Rename project. Start typing as soon as the dialog opens. Or double-click
@@ -1255,8 +1301,8 @@ session?" (or, for bulk, how many of the selected sessions are running) offers
 Cancel and Archive; Archive continues to the worktree prompt when that applies.
 
 **Row quick actions setting:** Settings → Appearance → Sidebar → Show Pin and
-Archive buttons on session rows. Turning it off removes the hover buttons from
-every sidebar row; the session header never had them. On desktop the row menu's
+Archive buttons on session rows. Turning it off removes those buttons from the
+row and its narrow hover panel; the session header never had them. On desktop the row menu's
 Pin item is shown only while the setting is off (mobile always shows it), and
 only for standalone sessions and family representatives.
 
@@ -1671,11 +1717,16 @@ feature overrides cannot enable unavailable ticket routes.
   Session → Archive); `web/src/shell/AppShell.test.tsx` covers a session opened
   outside the loaded sidebar pages. Manually: send a message that keeps the agent busy, hover
   its row, click Archive, and expect the dialog; Cancel leaves the row.
-- **`row-quick-actions`:** component coverage in
-  `web/src/shell/Sidebar.archive.test.tsx` and `web/src/pages/SettingsPage.test.tsx`
-  (Reset to defaults); export and import in `web/src/lib/settingsPortability.test.ts`.
-  Manually: turn the switch off and hover a row; only the "…" button appears,
-  and its menu lists Pin and Archive.
+- **`row-quick-actions`:** `web/src/shell/Sidebar.rowActions.test.tsx` covers the
+  narrow panel, keyboard actions, width boundary, skim, menu and dialog holds,
+  and touch/mobile exclusions (an editing row renders the editor as before).
+  `web/src/shell/Sidebar.archive.test.tsx`
+  covers archive flows; `tests/e2e_ui/sessions/test_sidebar_row_layout.py`
+  checks the flush panel edge and expansion. `web/src/pages/SettingsPage.test.tsx`
+  covers Reset to defaults; export and import are in
+  `web/src/lib/settingsPortability.test.ts`. Manually: resize below and above
+  320px, hover a row and move onto its actions. Turn the setting off; only the
+  "…" action remains and its menu lists Pin and Archive.
 - **`archive`, worktree prompt:**
   `tests/server/integration/test_sessions_archive.py::test_archive_stop_removes_worktree_when_requested`
   and

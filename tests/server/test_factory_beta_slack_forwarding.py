@@ -1331,6 +1331,53 @@ async def test_a_forward_reaches_a_ready_lead_and_is_refused_otherwise(
         await runner.aclose()
 
 
+async def test_a_stalled_setup_expires_and_the_next_message_starts_fresh(
+    manager: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A setup the runner never answers expires at its deadline, and a person's message after
+    the runner recovers starts a fresh setup that is delivered."""
+    from omnigent.server import runner_session_init
+    from omnigent.server.routes._sessions import orchestration
+
+    env, sent = manager, []
+    ready = httpx.Response(201, json={"session_init_protocol_version": 2, "terminal_ready": True})
+    faults: dict[str, httpx.Response | None] = {"/v1/sessions": None}  # Stalls until changed.
+    runner = _fake_runner(monkeypatch, sent, faults)
+    env.conversations.update_conversation(env.router, harness_override="claude-native")
+    env.conversations.set_runner_id(env.router, "lead-runner")
+    monkeypatch.setattr(orchestration, "_RUNNER_RELAY_READY_TIMEOUT_S", 0.2)
+    monkeypatch.setattr(runner_session_init, "SESSION_HANDSHAKE_DEADLINE_S", 0.2)
+    env.permissions.ensure_user(ALICE)
+    env.permissions.grant(ALICE, env.router, LEVEL_OWNER)
+
+    def person_message(text: str) -> dict[str, Any]:
+        content = [{"type": "input_text", "text": text}]
+        return {"type": "message", "data": {"role": "user", "content": content}}
+
+    def setups() -> int:
+        return sum("session_init" in json.dumps(body) for body in sent)
+
+    async def post(text: str) -> httpx.Response:
+        async with asyncio.timeout(15):
+            return await env.client.post(
+                f"/v1/sessions/{env.router}/events",
+                headers={"X-Forwarded-Email": ALICE},
+                json=person_message(text),
+            )
+
+    try:
+        # The first setup stalls; the message during it gets through once the deadline passes.
+        await post("Stalled during setup.")
+        assert setups() == 1
+        faults["/v1/sessions"] = ready
+        delivered = await post("After recovery.")
+        assert delivered.is_success, delivered.text
+        assert setups() == 2, "the expired setup was not reused"
+        assert sum("After recovery." in json.dumps(body) for body in sent) == 1
+    finally:
+        await runner.aclose()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "lead",

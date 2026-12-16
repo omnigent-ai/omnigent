@@ -113,6 +113,9 @@ HANDOFF_PAYLOAD_KEY = "notification_handoff"
 #: Where an event's payload stores its actor's level cap (see :attr:`EventActor.level_cap`).
 #: Only the store reads and writes it, so no reader of an event's payload sees it.
 ACTOR_LEVEL_CAP_PAYLOAD_KEY = "actor_level_cap"
+#: Set by the store alone on a label edit that leaves needs-human and the assignee unchanged.
+#: An event written without it, such as by an older server, is not treated as routine.
+LABEL_ROUTINE_PAYLOAD_KEY = "label_routine"
 # Readers must hide this key before digest workers begin writing frozen manifests.
 BATCH_PAYLOAD_KEY = "notification_batch"
 BATCH_TEXT_MAX_BYTES = 8192
@@ -363,6 +366,9 @@ class TicketEvent:
     payload: dict[str, Any]
     created_at: int
     notification_state: int
+    #: Whether the write recorded this label edit as routine
+    #: (see :data:`LABEL_ROUTINE_PAYLOAD_KEY`).
+    label_routine: bool = False
 
 
 def public_event_payload(event: TicketEvent) -> dict[str, Any]:
@@ -694,6 +700,7 @@ def _event(row: SqlProjectTicketEvent, session_ids: SessionIdCodec) -> TicketEve
         raise EnvelopeDecodeError("ticket event payload is not an object")
     payload = dict(row.payload)
     written_cap = payload.pop(ACTOR_LEVEL_CAP_PAYLOAD_KEY, None)
+    label_routine = payload.pop(LABEL_ROUTINE_PAYLOAD_KEY, None) is True
     return TicketEvent(
         workspace_id=row.workspace_id,
         project_id=row.project_id,
@@ -713,6 +720,7 @@ def _event(row: SqlProjectTicketEvent, session_ids: SessionIdCodec) -> TicketEve
         payload=payload,
         created_at=row.created_at,
         notification_state=row.notification_state,
+        label_routine=label_routine,
     )
 
 
@@ -1805,6 +1813,7 @@ class SqlAlchemyProjectTicketStore:
             if row is None:
                 return None
             moves = set(changes) == {"stage_id"} and stage_id != row.stage_id
+            routine = "labels" in changes and _label_edit_routine(row.labels, changes["labels"])
             for name, value in changes.items():
                 setattr(row, name, value)
             _keep_filter_columns(session, row)
@@ -1816,6 +1825,7 @@ class SqlAlchemyProjectTicketStore:
                 actor,
                 stage_move=moves,
                 session_ids=self._session_ids,
+                label_routine=routine,
             )
             flush_envelope_rows(session)
             return _ticket(row)
@@ -1888,6 +1898,9 @@ class SqlAlchemyProjectTicketStore:
             events: list[SqlProjectTicketEvent] = []
             stage_move = set(changed) == {"stage_id"}
             if changed:
+                routine = "labels" in changed and _label_edit_routine(
+                    row.labels, changed["labels"]
+                )
                 for name, value in changed.items():
                     setattr(row, name, value)
                 events.append(
@@ -1899,6 +1912,7 @@ class SqlAlchemyProjectTicketStore:
                         actor,
                         stage_move=stage_move,
                         session_ids=self._session_ids,
+                        label_routine=routine,
                     )
                 )
             if change.comment is not None:
@@ -3311,6 +3325,22 @@ def _lock_project(session: Session, project_id: str) -> Project | None:
     return project_entity(row) if row is not None else None
 
 
+def _label_edit_routine(
+    before: Sequence[Mapping[str, Any]], after: Sequence[Mapping[str, Any]]
+) -> bool:
+    """Whether a label edit leaves needs-human and the assignee as they were."""
+    # Imported here: these modules import this store.
+    from omnigent.factory.asks import needs_human
+    from omnigent.factory.assignees import ASSIGNEE_LABEL
+
+    def assignee(labels: Sequence[Mapping[str, Any]]) -> object:
+        return next(
+            (label.get("value") for label in labels if label.get("key") == ASSIGNEE_LABEL), None
+        )
+
+    return needs_human(before) == needs_human(after) and assignee(before) == assignee(after)
+
+
 def _changed_fields(row: SqlProjectTicket, change: TicketChange) -> dict[str, Any]:
     """The columns *change* sets to a new value, in their stored form."""
     changed: dict[str, Any] = {}
@@ -3536,6 +3566,8 @@ def _event_row(
     now: int,
     session_ids: SessionIdCodec,
     notification_state: int = NOTIFICATION_PENDING,
+    *,
+    label_routine: bool = False,
 ) -> SqlProjectTicketEvent:
     stored_session = (
         _stored_session(session_ids, actor.session_id, "session")
@@ -3544,10 +3576,14 @@ def _event_row(
     )
     # The actor's cap is written by the store alone, so a payload can't add or drop it.
     stored_payload = {
-        key: value for key, value in payload.items() if key != ACTOR_LEVEL_CAP_PAYLOAD_KEY
+        key: value
+        for key, value in payload.items()
+        if key not in (ACTOR_LEVEL_CAP_PAYLOAD_KEY, LABEL_ROUTINE_PAYLOAD_KEY)
     }
     if actor.level_cap is not None:
         stored_payload[ACTOR_LEVEL_CAP_PAYLOAD_KEY] = actor.level_cap
+    if label_routine:
+        stored_payload[LABEL_ROUTINE_PAYLOAD_KEY] = True
     return SqlProjectTicketEvent(
         project_id=ticket.project_id,
         ticket_id=ticket.id,
@@ -3578,6 +3614,7 @@ def _append(
     *,
     stage_move: bool = False,
     session_ids: SessionIdCodec,
+    label_routine: bool = False,
 ) -> SqlProjectTicketEvent:
     """Add an event at the locked ticket's next position and advance its counters."""
     if not _has_room(ticket, stage_move=stage_move):
@@ -3597,6 +3634,7 @@ def _append(
         now,
         session_ids,
         notification_state,
+        label_routine=label_routine,
     )
     session.add(event)
     ticket.next_event_position += 1

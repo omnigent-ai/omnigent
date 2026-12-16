@@ -36,6 +36,7 @@ from fastapi import FastAPI
 from omnigent.entities import Conversation
 from omnigent.entities.conversation import MessageData, NewConversationItem
 from omnigent.host.frames import CAP_CODEX_SIDE_CHAT_RESUME, HostHelloFrame
+from omnigent.native._native_supersession import clear_replacement_create_body
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.runtime import session_stream
 from omnigent.server.routes import sessions as sessions_module
@@ -1951,6 +1952,8 @@ async def test_native_subagent_message_uses_native_terminal_forward(
     async def _fake_get_runner_client(
         session_id: str,
         runner_router: object,
+        *,
+        conversation: Conversation | None = None,
     ) -> httpx.AsyncClient:
         """
         Route the native child message to the fake runner.
@@ -1959,7 +1962,7 @@ async def test_native_subagent_message_uses_native_terminal_forward(
         :param runner_router: Real runner router, unused.
         :returns: The fake runner client.
         """
-        del session_id, runner_router
+        del session_id, runner_router, conversation
         return fake_runner
 
     monkeypatch.setattr(sessions_module, "_get_runner_client", _fake_get_runner_client)
@@ -2596,6 +2599,8 @@ async def test_subagent_message_heals_stale_runner_binding_via_parent(
     async def _runner_client_stub(
         _session_id: str,
         _runner_router: object,
+        *,
+        conversation: Conversation | None = None,
     ) -> httpx.AsyncClient | None:
         nonlocal call_count
         call_count += 1
@@ -3403,3 +3408,32 @@ async def test_child_sessions_empty_cursor_with_descendants_behaves_like_omitted
 
     assert with_empty.status_code == 200, with_empty.text
     assert with_empty.json()["data"] == omitted.json()["data"]
+
+
+async def test_clear_replacement_of_a_child_stays_under_its_parent(
+    client: httpx.AsyncClient,
+) -> None:
+    """A /clear replacement built from a child's snapshot is created under the same parent."""
+    parent = await _create_parent_session(client, "clear-replacement-parent")
+    child_resp = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": parent["agent_id"],
+            "parent_session_id": parent["id"],
+            "title": "Summarize logs",
+        },
+    )
+    assert child_resp.status_code == 201, child_resp.text
+    child = child_resp.json()
+    snapshot = await client.get(f"/v1/sessions/{child['id']}")
+    assert snapshot.status_code == 200, snapshot.text
+
+    body = clear_replacement_create_body(
+        snapshot.json(), agent_id=parent["agent_id"], labels={"bridge": "b1"}
+    )
+    response = await client.post("/v1/sessions", json=body)
+
+    assert response.status_code == 201, response.text
+    replacement = response.json()
+    assert replacement["id"] != child["id"]
+    assert replacement["parent_session_id"] == parent["id"]
