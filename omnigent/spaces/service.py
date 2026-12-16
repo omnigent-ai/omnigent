@@ -1451,19 +1451,14 @@ class SpaceService:
             # metadata changes, so a refused rename leaves the name where it was.
             if self._settings(space)["name"] != name:
                 self._save_settings(space, name=name)
-            # Compared with the name the store holds, not the one resolved before the lock: a
-            # cached record can predate a write made elsewhere.
-            stored = self.store.get(space.id)
-            if stored is None:
+            # The store compares with the name it holds, not the one resolved before the lock
+            # (a cached record can predate a write made elsewhere), and writes only a change.
+            renamed = self.store.rename(space.id, name)
+            if self._cache is not None:
+                self._cache.forget_record(space.id)
+            if renamed is None:
                 raise NotFound("Space not found")
-            space = stored
-            if name != stored.name:
-                renamed = self.store.rename(space.id, name)
-                if self._cache is not None:
-                    self._cache.forget_record(space.id)
-                if renamed is None:
-                    raise NotFound("Space not found")
-                space = renamed
+            space = renamed
         return self._app(space, permissions)
 
     def set_share_mode(self, app_id: str, body: dict) -> dict:

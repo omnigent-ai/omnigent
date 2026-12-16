@@ -619,7 +619,8 @@ class SpaceStore(ABC):
 
     @abstractmethod
     def rename(self, space_id: str, name: str) -> Space | None:
-        """Rename a space; ``None`` when it does not exist."""
+        """Rename a space; ``None`` when it does not exist. A rename to the name the store holds
+        changes nothing and answers the space as stored."""
 
     @abstractmethod
     def delete(self, space_id: str) -> bool:
