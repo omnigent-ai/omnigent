@@ -912,6 +912,17 @@ _SELECT_ITEM_ROWS = select(
     _CONVERSATION_ITEMS.c.conversation_id == bindparam("conversation_id"),
     _CONVERSATION_ITEMS.c.response_id != PENDING_INPUT_RESPONSE_ID,
 )
+_SELECT_PENDING_INPUTS_TO_SETTLE = (
+    select(SqlConversationItem)
+    .options(load_only(SqlConversationItem.id, SqlConversationItem.status))
+    .where(
+        SqlConversationItem.workspace_id == bindparam("workspace_id"),
+        SqlConversationItem.conversation_id == bindparam("conversation_id"),
+        SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
+    )
+    .order_by(SqlConversationItem.id)
+    .limit(MAX_PENDING_INPUTS + 1)
+)
 
 
 def _fetch_labels(
@@ -1008,7 +1019,8 @@ def _fetch_labels_bulk(
     Load labels for many conversations in a single query.
 
     Used by ``list_conversations`` to avoid an N+1 fan-out.
-    Empty ids or an empty key selection return an empty map without querying.
+    Empty ids or empty keys return an empty map without touching the
+    database.
 
     :param session: The active SQLAlchemy session.
     :param conversation_ids: Conversation IDs to fetch labels
@@ -4191,14 +4203,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             self._lock_conversation(session, conversation_id)
             rows = list(
                 session.scalars(
-                    select(SqlConversationItem)
-                    .where(
-                        SqlConversationItem.workspace_id == current_workspace_id(),
-                        SqlConversationItem.conversation_id == conversation_id,
-                        SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
-                    )
-                    .order_by(SqlConversationItem.id)
-                    .limit(MAX_PENDING_INPUTS + 1)
+                    _SELECT_PENDING_INPUTS_TO_SETTLE,
+                    {"workspace_id": current_workspace_id(), "conversation_id": conversation_id},
                 )
             )
             if len(rows) > MAX_PENDING_INPUTS:
@@ -4420,10 +4426,10 @@ class SqlAlchemyConversationStore(ConversationStore):
                     SqlConversationItem.id == item_id,
                 )
             ).scalar_one_or_none()
-            if row is None:
-                return None
-            [data] = self._decode_item_data_batch([row.data])
-            return _to_item(row, data)
+        if row is None:
+            return None
+        [data] = self._decode_item_data_batch([row.data])
+        return _to_item(row, data)
 
     def transcript_boundary_after_item(self, conversation_id: str, item_id: str) -> int | None:
         with self._conv_session("capture_transcript_boundary") as session:
@@ -4527,16 +4533,14 @@ class SqlAlchemyConversationStore(ConversationStore):
             has_more = len(rows) > limit
             if has_more:
                 rows = rows[:limit]
-            decoded = self._decode_item_data_batch([r.data for r in rows])
-            items = [
-                _to_item(row, data_json) for row, data_json in zip(rows, decoded, strict=True)
-            ]
-            return PagedList(
-                data=items,
-                first_id=items[0].id if items else None,
-                last_id=items[-1].id if items else None,
-                has_more=has_more,
-            )
+        decoded = self._decode_item_data_batch([r.data for r in rows])
+        items = [_to_item(row, data_json) for row, data_json in zip(rows, decoded, strict=True)]
+        return PagedList(
+            data=items,
+            first_id=items[0].id if items else None,
+            last_id=items[-1].id if items else None,
+            has_more=has_more,
+        )
 
     @staticmethod
     def _resolve_item_cursor_position(
@@ -4604,9 +4608,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             rows = session.execute(
                 _latest_message_items_query(unique_ids, per_conversation_limit)
             ).all()
-            decoded = self._decode_item_data_batch([row.data for row in rows])
-            for row, data_json in zip(rows, decoded, strict=True):
-                result[row.conversation_id].append(_to_item(row, data_json))  # type: ignore[arg-type]
+        decoded = self._decode_item_data_batch([row.data for row in rows])
+        for row, data_json in zip(rows, decoded, strict=True):
+            result[row.conversation_id].append(_to_item(row, data_json))  # type: ignore[arg-type]
         return result
 
     def _encode_item_data(self, data_json: str) -> str:
@@ -4909,8 +4913,12 @@ class SqlAlchemyConversationStore(ConversationStore):
             for item, prepared, _ in prepared_rows:
                 if item.replaces_pending_id is None or item.stable_id in existing_by_id:
                     continue
-                row = session.scalar(
-                    select(SqlConversationItem)
+                row = session.execute(
+                    select(
+                        SqlConversationItem.id,
+                        SqlConversationItem.position,
+                        SqlConversationItem.created_at,
+                    )
                     .where(
                         SqlConversationItem.workspace_id == workspace_id,
                         SqlConversationItem.conversation_id == conversation_id,
@@ -4918,7 +4926,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                         SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
                     )
                     .limit(1)
-                )
+                ).first()
                 if row is not None:
                     replacements[cast(str, prepared["id"])] = (row.position, row.created_at)
                     session.execute(
@@ -5741,31 +5749,37 @@ class SqlAlchemyConversationStore(ConversationStore):
                 # owned_by are intersected (both applied), matching the
                 # prefetch path.
                 if accessible_by is not None:
-                    stmt = stmt.where(
-                        select(SqlSessionPermission.conversation_id)
-                        .where(
-                            SqlSessionPermission.workspace_id == SqlConversation.workspace_id,
-                            SqlSessionPermission.conversation_id == SqlConversation.id,
-                            SqlSessionPermission.user_id == accessible_by,
-                        )
-                        .exists()
+                    access_query = select(SqlSessionPermission.conversation_id).where(
+                        SqlSessionPermission.workspace_id == SqlConversation.workspace_id,
+                        SqlSessionPermission.conversation_id == SqlConversation.id,
+                        SqlSessionPermission.user_id == accessible_by,
                     )
+                    # A user's grant is unique per session, so access and
+                    # ownership can use the same primary-key probe.
+                    if owned_by is None or owned_by == accessible_by:
+                        if shared_only:
+                            access_query = access_query.where(
+                                SqlSessionPermission.level < LEVEL_OWNER
+                            )
+                        elif owned_by is not None:
+                            access_query = access_query.where(
+                                SqlSessionPermission.level >= LEVEL_OWNER
+                            )
+                    stmt = stmt.where(access_query.exists())
                 if shared_only:
-                    # shared_only = accessible but NOT owned: an anti-semi-join
-                    # (NOT EXISTS on an owner-level grant) mirrors the prefetch
-                    # path's set difference row by row.
                     owner_user = owned_by if owned_by is not None else accessible_by
-                    stmt = stmt.where(
-                        ~select(SqlSessionPermission.conversation_id)
-                        .where(
-                            SqlSessionPermission.workspace_id == SqlConversation.workspace_id,
-                            SqlSessionPermission.conversation_id == SqlConversation.id,
-                            SqlSessionPermission.user_id == owner_user,
-                            SqlSessionPermission.level >= LEVEL_OWNER,
+                    if owner_user != accessible_by:
+                        stmt = stmt.where(
+                            ~select(SqlSessionPermission.conversation_id)
+                            .where(
+                                SqlSessionPermission.workspace_id == SqlConversation.workspace_id,
+                                SqlSessionPermission.conversation_id == SqlConversation.id,
+                                SqlSessionPermission.user_id == owner_user,
+                                SqlSessionPermission.level >= LEVEL_OWNER,
+                            )
+                            .exists()
                         )
-                        .exists()
-                    )
-                elif owned_by is not None:
+                elif owned_by is not None and owned_by != accessible_by:
                     stmt = stmt.where(
                         select(SqlSessionPermission.conversation_id)
                         .where(

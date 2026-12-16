@@ -290,12 +290,21 @@ def _routine_stage(settings: Mapping[str, Any], stage_id: object) -> bool:
     return order.index(stage.id) <= order.index(review.id)
 
 
+def _sender_names(roles: Mapping[str, ProjectIdentity]) -> dict[str, str]:
+    """Each role's active session, by id, so a digest names its senders."""
+    return {role.active_session_id: role.name for role in roles.values() if role.active_session_id}
+
+
 class _HopRoles:
     """The project's roles, read at most once in one planning hop."""
 
     def __init__(self, load: Callable[[], dict[str, ProjectIdentity]]) -> None:
         self._load = load
         self._loaded: dict[str, ProjectIdentity] | None = None
+
+    def read_so_far(self) -> dict[str, ProjectIdentity] | None:
+        """The roles if this pass already read them; never reads them itself."""
+        return self._loaded
 
     def __call__(self) -> dict[str, ProjectIdentity]:
         if self._loaded is None:
@@ -702,6 +711,7 @@ class FactoryNotifications:
     async def _digest_events(
         self, project: Project, events: list[TicketEvent], load_roles: _HopRoles | None = None
     ) -> bool:
+        load_roles = load_roles or self._pass_roles_for(project)
         groups: dict[tuple[str | None, int, int], list[TicketEvent]] = {}
         creation_comments: dict[str, str | None] = {}
         again = False
@@ -711,7 +721,9 @@ class FactoryNotifications:
                 and event.notification_state == NOTIFICATION_DIGEST_PENDING
                 and self._clock() - event.created_at < NO_ROUTER_MAX_AGE_SECONDS
             ):
-                coalesced, first_comment = await self._coalesce_creation(project, event)
+                coalesced, first_comment = await self._coalesce_creation(
+                    project, event, load_roles
+                )
                 if coalesced:
                     again = True
                     continue
@@ -724,7 +736,7 @@ class FactoryNotifications:
                     continue
                 again |= await self._deliver_batch(project, batch)
             elif event.notification_state == NOTIFICATION_SINGLETON_PENDING:
-                again |= await self._deliver_singleton(project, event)
+                again |= await self._deliver_singleton(project, event, load_roles)
             elif self._clock() - event.created_at >= NO_ROUTER_MAX_AGE_SECONDS:
                 await self._settle_all([event], NOTIFICATION_SKIPPED)
                 self._forget_batch(self._singleton_input_id(event))
@@ -755,7 +767,9 @@ class FactoryNotifications:
             group = [event for event in group if event.actor.session_id != router.id]
             if not group:
                 continue
-            again |= await self._reserve_digest(project, group, router.id, creation_comments)
+            again |= await self._reserve_digest(
+                project, group, router.id, load_roles, creation_comments
+            )
         return again
 
     async def _reserve_digest(
@@ -763,6 +777,7 @@ class FactoryNotifications:
         project: Project,
         events: list[TicketEvent],
         session_id: str,
+        load_roles: _HopRoles,
         creation_comments: dict[str, str | None] | None = None,
     ) -> bool:
         if not await asyncio.to_thread(self._batch_writes_enabled):
@@ -778,7 +793,7 @@ class FactoryNotifications:
                 self._runtime.tickets.reserve_notification_batch,
                 events,
                 session_id=session_id,
-                text=ticket_batch_turn(events),
+                text=ticket_batch_turn(events, _sender_names(await asyncio.to_thread(load_roles))),
                 creation_comments=creation_comments,
             )
         except TicketValueTooLargeError:
@@ -787,7 +802,7 @@ class FactoryNotifications:
                 middle = len(events) // 2
                 for part in (events[:middle], events[middle:]):
                     again |= await self._reserve_digest(
-                        project, part, session_id, creation_comments
+                        project, part, session_id, load_roles, creation_comments
                     )
                 return again
             event = events[0]
@@ -811,7 +826,7 @@ class FactoryNotifications:
                 return True
             if reserved is None:
                 return True
-            return await self._deliver_singleton(project, reserved)
+            return await self._deliver_singleton(project, reserved, load_roles)
         except EnvelopeWorkspaceError:
             raise
         except (
@@ -836,7 +851,9 @@ class FactoryNotifications:
     async def _deliver_batch(self, project: Project, batch: NotificationBatch) -> bool:
         return await self._deliver_digest(project, batch, batch.input_id)
 
-    async def _deliver_singleton(self, project: Project, event: TicketEvent) -> bool:
+    async def _deliver_singleton(
+        self, project: Project, event: TicketEvent, load_roles: _HopRoles
+    ) -> bool:
         input_id = self._singleton_input_id(event)
         expired = self._clock() - event.created_at >= NO_ROUTER_MAX_AGE_SECONDS
         if not expired and self._clock() < self._retry_at.get(input_id, (0, 0.0))[1]:
@@ -859,13 +876,30 @@ class FactoryNotifications:
                 return False
             self._defer_batch(input_id)
             return True
+        # Names come only from roles this pass already read; a cold pass names senders by session.
+        roles = load_roles.read_so_far()
+        try:
+            text = ticket_batch_turn([event], _sender_names(roles) if roles is not None else None)
+        except TicketValueTooLargeError:
+            # No digest can hold this event, so retrying would fail on every pass.
+            _logger.warning("Skipped digest activity %s: too large for a digest", event.id)
+            settled = await asyncio.to_thread(
+                self._runtime.tickets.set_notification_state,
+                event,
+                NOTIFICATION_SKIPPED,
+                expected=NOTIFICATION_SINGLETON_PENDING,
+            )
+            if settled:
+                _record_outcome("skipped")
+            self._forget_batch(input_id)
+            return False
         batch = NotificationBatch(
             event.workspace_id,
             event.project_id,
             event.actor.user_id,
             recipient,
             ((event.ticket_id, event.id),),
-            ticket_batch_turn([event]),
+            text,
             event.created_at,
         )
         return await self._deliver_digest(project, batch, input_id, singleton=event)
@@ -1004,7 +1038,9 @@ class FactoryNotifications:
         if self._clock() - event.created_at >= PENDING_MAX_AGE_SECONDS:
             return await self._expired_handoff(project, event)
         if event.kind in ("created", "comment"):
-            coalesced, _ = await self._coalesce_creation(project, event)
+            coalesced, _ = await self._coalesce_creation(
+                project, event, self._pass_roles_for(project)
+            )
             if coalesced:
                 # The reservation now owns both events, including their settlement.
                 return None
@@ -1126,7 +1162,7 @@ class FactoryNotifications:
         return None
 
     async def _coalesce_creation(
-        self, project: Project, event: TicketEvent
+        self, project: Project, event: TicketEvent, load_roles: _HopRoles
     ) -> tuple[bool, str | None]:
         """Reserve a first router mention, or return its identity for the creation freeze."""
         if event.actor.session_id or event.actor.agent_id:
@@ -1178,7 +1214,7 @@ class FactoryNotifications:
             comment_event, TicketEvent
         ):
             return True, first_comment
-        roles = await asyncio.to_thread(self._roles, project)
+        roles = await asyncio.to_thread(load_roles)
         settings = await asyncio.to_thread(factory_settings, project.config)
         router_id = effective_router(settings, list(roles))
         mentioned = mentioned_roles(
@@ -1197,12 +1233,13 @@ class FactoryNotifications:
             is None
         ):
             return False, first_comment
+        names = _sender_names(roles)
         try:
             batch = await asyncio.to_thread(
                 self._runtime.tickets.reserve_notification_batch,
                 [creation_event, comment_event],
                 session_id=router.id,
-                text=ticket_batch_turn([creation_event, comment_event]),
+                text=ticket_batch_turn([creation_event, comment_event], names),
                 creation_comment=True,
             )
         except EnvelopeWorkspaceError:

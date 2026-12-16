@@ -96,6 +96,19 @@ def _newer_waiting(docs: list[Doc]) -> set[str]:
     }
 
 
+def _replaced(runtime: "FactoryRuntime", doc: Doc) -> bool:
+    """Whether a newer proposal from *doc*'s session replaced it: marked so, or one waits.
+    A replaced proposal can be dismissed, not accepted."""
+    if isinstance(doc.payload.get("replaced_by"), str):
+        return True
+    if not isinstance(doc.payload.get("source_session_id"), str):
+        return False
+    # The cap is below a page, so this reads every waiting proposal.
+    page = runtime.beta.list_docs(doc.project_id, "mandate_proposal", limit=PAGE_MAX)
+    readable = [item for item in page.items if _proposal_text(item) is not None]
+    return doc.key in _newer_waiting(readable)
+
+
 def _mark_replaced(runtime: "FactoryRuntime", newer: Doc) -> None:
     """Mark the proposing session's pending proposals that come before *newer* replaced by
     it, in their own documents, so the mark lasts as long as they do. Only predecessors, so
@@ -159,12 +172,7 @@ def proposal_state(
     unknown here, from another project or past its outcome's TTL."""
     pending = runtime.beta.get_doc(project_id, "mandate_proposal", proposal_id)
     if pending is not None and (text := _proposal_text(pending)) is not None:
-        replaced = isinstance(pending.payload.get("replaced_by"), str)
-        if not replaced and isinstance(pending.payload.get("source_session_id"), str):
-            # The cap is below a page, so this reads every waiting proposal.
-            page = runtime.beta.list_docs(project_id, "mandate_proposal", limit=PAGE_MAX)
-            readable = [doc for doc in page.items if _proposal_text(doc) is not None]
-            replaced = proposal_id in _newer_waiting(readable)
+        replaced = _replaced(runtime, pending)
         return {"id": proposal_id, "state": "pending", "text": text, "replaced": replaced}
     resolved = runtime.beta.get_doc(project_id, "mandate_outcome", proposal_id)
     if resolved is None or resolved.payload.get("v") != 1:
@@ -291,7 +299,8 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
     def resolve_accept(
         request: Request, caller: BetaCaller, proposal_id: str, edited: str | None
     ) -> tuple[Outcome, Any]:
-        """Make the proposal, or *edited* text in its place, the mandate.
+        """Make the proposal, or *edited* text in its place, the mandate. One its session
+        has replaced is refused, so only the newest can be accepted.
 
         The mandate is saved first and the proposal deleted after, so a failed save leaves
         the proposal exactly as it was. Only the request whose delete removes it records
@@ -303,6 +312,11 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         doc = runtime.beta.get_doc(project_id, "mandate_proposal", proposal_id)
         if doc is None or (text := _proposal_text(doc)) is None:
             raise OmnigentError("Proposal not found", code=ErrorCode.NOT_FOUND)
+        if _replaced(runtime, doc):
+            raise OmnigentError(
+                "A newer proposal from the same session replaced this one",
+                code=ErrorCode.CONFLICT,
+            )
         mandate = text if edited is None else edited
         project = runtime.settings.update(
             project_id,

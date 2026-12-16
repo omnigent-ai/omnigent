@@ -24,6 +24,7 @@ import {
 } from "@/lib/factoryApi";
 import { copyText } from "@/lib/clipboard";
 import { countHiddenCharacters } from "@/lib/hiddenCharacters";
+import { isReplacedProposal } from "@/lib/mandateProposals";
 import { isRetryableRequestError } from "@/lib/queryRetry";
 import { ApiError } from "@/lib/sessionsApi";
 import { Link } from "@/lib/routing";
@@ -40,22 +41,6 @@ import { useFenceCardProject } from "./useFenceCardProject";
 interface ProposalsPage {
   items: MandateProposal[];
   next_cursor: string | null;
-}
-
-/**
- * What an older server adds to a listed proposal: it sends the stored document whole, with the
- * row's time, which a "replaced" mark moves. The document keeps the mark and when it was proposed.
- */
-interface StoredProposalFields {
-  proposed_ns?: unknown;
-  proposed_at?: unknown;
-  replaced_by?: unknown;
-}
-
-/** When *item* was proposed, in seconds, whatever marks it has had since. */
-function proposedAt(item: MandateProposal & StoredProposalFields): number {
-  if (typeof item.proposed_ns === "number") return item.proposed_ns / 1e9;
-  return typeof item.proposed_at === "number" ? item.proposed_at : item.updated_at;
 }
 
 /**
@@ -96,6 +81,9 @@ export function MandateProposalCard({
     queryFn: () => listMandateProposals(tracked!),
     enabled: tracked !== null,
     staleTime: 30_000,
+    // Away from the project page nothing else re-reads it, so coming back to the chat does:
+    // another viewer's outcome or a newer proposal shows without a reload.
+    refetchOnWindowFocus: true,
     retry: (failures, error) => failures < 3 && isRetryableRequestError(error),
   });
   const listed = proposals.data?.items.find((item) => item.id === proposalId);
@@ -130,19 +118,7 @@ export function MandateProposalCard({
     cardState = resolution.state;
     text = resolution.text;
   } else if (listed !== undefined) {
-    // The server says whether its session has proposed since; an older server can't, and a
-    // mark can fail to save, so compare with the same session's other waiting proposals too.
-    const newer =
-      listed.replaced === true ||
-      typeof (listed as StoredProposalFields).replaced_by === "string" ||
-      (listed.source_session_id !== null &&
-        proposals.data!.items.some(
-          (item) =>
-            item.id !== listed.id &&
-            item.source_session_id === listed.source_session_id &&
-            proposedAt(item) > proposedAt(listed),
-        ));
-    cardState = newer ? "replaced" : "pending";
+    cardState = isReplacedProposal(listed, proposals.data!.items) ? "replaced" : "pending";
     text = listed.text;
   } else if (status.data !== undefined) {
     cardState =
@@ -220,13 +196,11 @@ export function MandateProposalCard({
   }
 
   // Nothing to show here: another session, another project, Factory off or an unknown id.
-  // A disabled read stays pending, so the state read only counts while it fetches: a failed
-  // list never enables it, and the block falls back to code.
+  // A read counts only while a request is out (`isLoading`): a disabled one, one a failed
+  // list never enables, or one paused while the browser is offline leaves the block as code.
   const loading =
     projectLoading ||
-    (tracked !== null &&
-      (proposals.isPending ||
-        (listed === undefined && status.isPending && status.fetchStatus !== "idle")));
+    (tracked !== null && (proposals.isLoading || (listed === undefined && status.isLoading)));
   if (cardState === null && !loading) return fallback;
 
   // Once resolved, the proposed text folds away: an edited accept saved something else.

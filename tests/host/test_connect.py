@@ -13585,21 +13585,29 @@ async def test_dispatch_fs_write_op_routes_github_set_preference(
 
 @pytest.mark.parametrize(
     ("params", "on"),
-    [({}, True), ({"github_read_budget": True}, True), ({"github_read_budget": False}, False)],
-    ids=["older-server", "on", "off"],
+    [
+        ({}, (True, False)),
+        ({"github_read_budget": True}, (True, False)),
+        ({"github_read_budget": False, "github_etag_reads": True}, (False, False)),
+        ({"github_read_budget": True, "github_etag_reads": True}, (True, True)),
+    ],
+    ids=["older-server", "on", "off", "etag-reads-on"],
 )
 def test_host_reads_github_under_the_servers_read_budget_stamp(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, params: dict[str, object], on: bool
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    params: dict[str, object],
+    on: tuple[bool, bool],
 ) -> None:
     from omnigent.host.frames import HostFsWriteFrame
-    from omnigent.runner import github_resource, pr_resource
+    from omnigent.runner import github_etag_reads, github_resource, pr_resource
 
     monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
     monkeypatch.setattr(github_resource, "_pr_token", lambda *_a: None)
-    seen: list[bool] = []
+    seen: list[tuple[bool, bool]] = []
 
     def gh(*_args: object, **_kwargs: object) -> tuple[int, str, str]:
-        seen.append(pr_resource.github_read_budget_on())
+        seen.append((pr_resource.github_read_budget_on(), github_etag_reads.enabled()))
         return 0, "{}", ""
 
     monkeypatch.setattr(github_resource, "_gh", gh)
@@ -13609,6 +13617,16 @@ def test_host_reads_github_under_the_servers_read_budget_stamp(
         "server_tracked": True,
         **params,
     }
+    github_etag_reads.forget_all()
+    kept = github_etag_reads.Pass(
+        ("https://github.com/example/one/pull/42", ""),
+        github_etag_reads.generation(),
+        None,
+        {},
+        None,
+    )
+    github_etag_reads.keep(kept, {"number": 42}, "a" * 40)
+    assert github_etag_reads._kept
     try:
         # The write first, so it can't take the stamp the read leaves behind for later work.
         written = host._handle_fs_write(
@@ -13621,6 +13639,8 @@ def test_host_reads_github_under_the_servers_read_budget_stamp(
             )
         )
         write_seen, seen[:] = list(seen), []
+        # The write may change the PR in ways no ETag probe sees, so nothing kept outlives it.
+        assert not github_etag_reads._kept
         served = host._handle_fs_request(
             HostFsRequestFrame(
                 request_id="merge-options",
