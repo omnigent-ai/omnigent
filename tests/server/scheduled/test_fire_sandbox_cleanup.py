@@ -601,6 +601,50 @@ async def test_split_databases_retire_an_idle_run_and_keep_a_recent_one(
     assert _kept(env, recent_host)
 
 
+@pytest.mark.parametrize(
+    ("nested_kind", "grandchild_kind"),
+    [
+        ("child", "child"),
+        ("child", "side_chat"),
+        ("side_chat", "child"),
+    ],
+)
+async def test_an_idle_satellite_with_its_own_satellite_keeps_the_sandbox(
+    env, store, nested_kind: str, grandchild_kind: str
+) -> None:
+    """Fail closed on nesting: a grandchild shares the runner, so the walk is not bounded."""
+    task = _task(store)
+    host = _managed_host(env)
+    conversation = _session(env, host.host_id)
+    _run(store, task, conversation, scheduled_at=1000)
+    satellite = _satellite(env, conversation, nested_kind, "idle")
+    _satellite(env, satellite, grandchild_kind, "idle")
+
+    await fire_mod._free_earlier_run_sandboxes(_deps(env), task, _current_run(env, task).id)
+
+    assert _kept(env, host)
+    assert env.launcher.terminated == []
+
+
+async def test_split_databases_keep_the_sandbox_for_an_idle_child_with_a_grandchild(
+    db_uri, store, tmp_path
+) -> None:
+    """A grandchild is found through the conversation database, where its parent column is."""
+    conversation_db_uri = f"sqlite:///{tmp_path / 'conversations.db'}"
+    env = _make_env(db_uri, store, _ControlledLauncher(), conversation_db_uri=conversation_db_uri)
+    task = _task(store)
+    host = _managed_host(env)
+    conversation = _session(env, host.host_id)
+    _run(store, task, conversation, scheduled_at=1000)
+    child = _satellite(env, conversation, "child", "idle")
+    _satellite(env, child, "child", "idle")
+
+    await fire_mod._free_earlier_run_sandboxes(_deps(env), task, _current_run(env, task).id)
+
+    assert _kept(env, host)
+    assert env.launcher.terminated == []
+
+
 async def test_split_databases_keep_the_sandbox_for_a_recently_updated_child(
     db_uri, store, tmp_path
 ) -> None:

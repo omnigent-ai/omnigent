@@ -1444,7 +1444,7 @@ def _active_satellite(
     idle_before: int,
     live_codes: list[int],
 ) -> bool:
-    """Whether a side chat or child in *satellite_ids* is live, recent, or has pending input.
+    """Whether a side chat or child in *satellite_ids* is live, recent, nested, or pending.
 
     Stored live status is read from the main database, and ``updated_at`` and pending input
     from the conversation database, where those rows live in a split deployment. Each query
@@ -1453,6 +1453,33 @@ def _active_satellite(
     if not satellite_ids:
         return False
     workspace = current_workspace_id()
+    # Fail closed on any nesting, whatever its state: a grandchild runs on the same runner,
+    # and walking the tree would be unbounded. One IN-list query per relation, each in the
+    # database that holds its column.
+    if (
+        main.scalar(
+            select(SqlConversationMetadata.id)
+            .where(
+                SqlConversationMetadata.workspace_id == workspace,
+                SqlConversationMetadata.side_chat_parent_id.in_(satellite_ids),
+            )
+            .limit(1)
+        )
+        is not None
+    ):
+        return True
+    if (
+        conv_session.scalar(
+            select(SqlConversation.id)
+            .where(
+                SqlConversation.workspace_id == workspace,
+                SqlConversation.parent_conversation_id.in_(satellite_ids),
+            )
+            .limit(1)
+        )
+        is not None
+    ):
+        return True
     live = main.scalar(
         select(SqlConversationMetadata.id)
         .where(
