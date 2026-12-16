@@ -23,6 +23,7 @@ class ForwardingDestination:
     session_id: str
     context: str
     source_intake: bool = False
+    project_owner: str | None = None
 
 
 def forwarding_destination(
@@ -31,6 +32,7 @@ def forwarding_destination(
     source: Conversation,
     *,
     input_available: bool = True,
+    target_id: str | None = None,
 ) -> ForwardingDestination | None:
     """Run the beta hook only when the server has a Factory runtime."""
     from omnigent.factory.source_intake import INTAKE_TARGET_LABEL
@@ -41,7 +43,10 @@ def forwarding_destination(
         return None
     from omnigent.factory.beta.slack_forwarding import forwarding_destination as destination
 
-    return destination(factory, tasks, source, input_available=input_available)
+    resolved = destination(factory, tasks, source, input_available=input_available)
+    if resolved is not None and target_id is not None and resolved.session_id != target_id:
+        raise OmnigentError("Slack forwarding is not available", code=ErrorCode.FORBIDDEN)
+    return resolved
 
 
 def forwarding_context(
@@ -53,11 +58,11 @@ def forwarding_context(
     input_available: bool = True,
 ) -> str | None:
     """Validate a concrete destination after the messaging path resolves its alias."""
-    destination = forwarding_destination(factory, tasks, source, input_available=input_available)
+    destination = forwarding_destination(
+        factory, tasks, source, input_available=input_available, target_id=target_id
+    )
     if destination is None:
         return None
-    if destination.session_id != target_id:
-        raise OmnigentError("Slack forwarding is not available", code=ErrorCode.FORBIDDEN)
     return destination.context
 
 

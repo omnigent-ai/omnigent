@@ -1722,8 +1722,9 @@ async def test_private_source_fire_keeps_creator_privacy_and_live_authority(
     env.shares.grant(env.factory.project(env.project), BOB, LEVEL_EDIT, actor=ALICE)
     await poll()
     assert len(env.launched) == 1
-    assert env.tasks.get(task.id).state == "active"
+    assert env.tasks.get(task.id).state == "paused"
     env.shares.grant(env.factory.project(env.project), BOB, LEVEL_MANAGE, actor=ALICE)
+    env.tasks.update(task.id, state="active")
     flags = env.app.state.feature_flags
     env.app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "-factory"})
     with recorded_statements(engines=[get_or_create_engine(env.db_uri), env.beta._engine]) as sql:
@@ -1748,6 +1749,69 @@ async def test_private_source_fire_keeps_creator_privacy_and_live_authority(
     assert env.launched[-1] == (task.id, replacement)
     assert env.conversations.get_conversation(replacement).project_id is None
     assert env.permissions.get(RESERVED_USER_PUBLIC, replacement) is None
+
+
+@pytest.mark.parametrize("change", ["resume", "edit", "delete"])
+async def test_private_source_refusal_preserves_concurrent_task_changes(
+    source_intake: Any, change: str
+) -> None:
+    from omnigent.factory.source_intake import pause_unavailable_task
+
+    env = source_intake
+    if change == "resume":
+        env.tasks.update(env.intake_id, state="paused")
+    refused = env.tasks.get(env.intake_id)
+    if change == "resume":
+        env.tasks.update(refused.id, state="active")
+    elif change == "edit":
+        env.tasks.update(refused.id, name="Repaired source")
+    else:
+        env.tasks.delete(refused.id)
+    changed = env.tasks.get(refused.id)
+    await asyncio.to_thread(pause_unavailable_task, env.tasks, refused)
+    assert env.tasks.get(refused.id) == changed
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+@pytest.mark.parametrize("unavailable", ["owner-off", "project-off", "manage-revoked"])
+async def test_private_source_unavailable_pauses_after_one_skip(
+    source_intake: Any, monkeypatch: pytest.MonkeyPatch, persistent: bool, unavailable: str
+) -> None:
+    env = source_intake
+    project = env.factory.project(env.project)
+    if unavailable == "owner-off":
+        enabled_for = env.factory.enabled_for
+        monkeypatch.setattr(
+            env.factory, "enabled_for", lambda user: user != ALICE and enabled_for(user)
+        )
+    elif unavailable == "project-off":
+        env.factory.settings.update(env.project, actor_user_id=ALICE, changes={"enabled": False})
+    else:
+        env.shares.grant(project, BOB, LEVEL_EDIT, actor=ALICE)
+
+    now = int(time.time())
+    await _fire(env, env.intake_id, persistent=persistent, due_at=now)
+    task = env.tasks.get(env.intake_id)
+    assert task.state == "paused"
+    for offset in (120, 240, 3600):
+        if persistent:
+            assert (
+                env.tasks.claim_scheduled_run(
+                    task,
+                    now=now + offset,
+                    next_run_at=now + offset + 120,
+                    host_id=None,
+                    lease_seconds=120,
+                )
+                is None
+            )
+        else:
+            await _fire(env, task.id, due_at=now + offset)
+    runs, _ = env.tasks.list_runs(task.id, limit=10)
+    assert [(run.status, run.error_code) for run in runs] == [
+        ("skipped", "project_intake_unavailable")
+    ]
+    assert not env.launched
 
 
 @pytest.mark.parametrize(
@@ -1795,6 +1859,20 @@ async def test_private_source_forward_preserves_manager_author_and_cap(
         ORCHESTRATION_SOURCE_HEADER: source.id,
         "X-Forwarded-Email": BOB,
     }
+    project_reads: list[int] = []
+    if condition == "allowed":
+        from omnigent.server.routes.sessions import routes_events
+
+        authorize = routes_events.require_orchestration_source
+
+        def observed_authorize(*args: Any, **kwargs: Any) -> Any:
+            with recorded_statements(env.db_uri, own_work_only=True) as sql:
+                result = authorize(*args, **kwargs)
+            if kwargs.get("target_id") is not None:
+                project_reads.append(sum("FROM projects" in query for query in sql))
+            return result
+
+        monkeypatch.setattr(routes_events, "require_orchestration_source", observed_authorize)
     runner = _stub_runner(monkeypatch)
     try:
         target = env.router if condition == "concrete-id" else "lead"
@@ -1811,6 +1889,9 @@ async def test_private_source_forward_preserves_manager_author_and_cap(
             assert not env.conversations.list_pending_inputs(env.router)
             return
         assert response.is_success, response.text
+        if condition == "allowed":
+            # Intake authorization and destination EDIT access each resolve the project once.
+            assert project_reads and set(project_reads) == {2}
         [saved] = env.conversations.list_pending_inputs(env.router)
         assert saved.data.startup_options.factory_level_cap == LEVEL_EDIT
         assert saved.data.startup_options.factory_source_session_id is None

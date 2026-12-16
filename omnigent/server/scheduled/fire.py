@@ -1025,6 +1025,12 @@ async def _run_fire_for_task(
         deps.app_state, deps.scheduled_task_store, task, recorder.check
     )
     if manager_problem is not None:
+        if manager_problem[1] == "project_intake_unavailable":
+            from omnigent.factory.source_intake import pause_unavailable_task
+
+            # Stop automatic retries until the creator restores access and resumes.
+            await recorder.check()
+            await asyncio.to_thread(pause_unavailable_task, deps.scheduled_task_store, task)
         await recorder.finish("skipped", error=manager_problem[0], error_code=manager_problem[1])
         return
     if is_proactive_task(task):
