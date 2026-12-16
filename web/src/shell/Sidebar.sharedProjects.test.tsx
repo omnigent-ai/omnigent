@@ -9,6 +9,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
+import { PROJECTS_REFETCH_INTERVAL_MS } from "@/hooks/useConversations";
 import { sidebarConfig } from "@/lib/sidebarConfig";
 import { projectByIdKey } from "@/lib/projectsApi";
 import { writeSidebarOwnerFilter } from "@/lib/sessionFilterPreferences";
@@ -51,6 +52,7 @@ afterEach(() => {
   resetLandingDraft();
   localStorage.clear();
   vi.unstubAllGlobals();
+  vi.useRealTimers();
 });
 
 function renderSharedProjects(ownerFilter?: "mine" | "shared" | "all", factoryOn = false) {
@@ -59,7 +61,7 @@ function renderSharedProjects(ownerFilter?: "mine" | "shared" | "all", factoryOn
   const sharing = {
     shared: true,
     sharedListRequests: 0,
-    sharedListFails: false,
+    sharedListError: 0,
     sharedListFailures: 0,
     sharedTwin: false,
   };
@@ -130,9 +132,9 @@ function renderSharedProjects(ownerFilter?: "mine" | "shared" | "all", factoryOn
         body = sharing.shared ? other : { error: { message: "Project not found" } };
       } else if (url.pathname === "/v1/factory/shared-projects") {
         sharing.sharedListRequests += 1;
-        if (sharing.sharedListFails) {
+        if (sharing.sharedListError) {
           sharing.sharedListFailures += 1;
-          return new Response("{}", { status: 500 });
+          return new Response("{}", { status: sharing.sharedListError });
         }
         const twin = { ...other, id: "e".repeat(32) };
         body = {
@@ -192,10 +194,10 @@ function renderSharedProjects(ownerFilter?: "mine" | "shared" | "all", factoryOn
       </CapabilitiesProvider>
     </QueryClientProvider>
   );
-  const view = render(sidebar);
+  let view = render(sidebar);
   const remount = () => {
     view.unmount();
-    render(sidebar);
+    view = render(sidebar);
   };
   return { own, other, mine, theirs, namesake, sharing, remount };
 }
@@ -217,6 +219,44 @@ it("keeps shared rows and their owners after reloading a saved filter", async ()
   expect(screen.queryByRole("button", { name: own.name })).toBeNull();
   expect(shared).toHaveTextContent(`${other.name}Casey Morgan`);
   expect(within(shared).getByLabelText("Shared project")).toBeInTheDocument();
+});
+
+it("skips shared project reads in grouped views and refreshes when folders return", async () => {
+  const { other, theirs, sharing, remount } = renderSharedProjects("all", true);
+  await screen.findByTitle(`Shared project: ${other.name}`);
+  const requests = sharing.sharedListRequests;
+  localStorage.setItem("omnigent:sidebar-view", JSON.stringify({ grouping: "status" }));
+  remount();
+  await screen.findByText(theirs.title);
+  expect(screen.queryByText("Projects")).toBeNull();
+  await act(() => client.invalidateQueries({ queryKey: ["projects"] }));
+  expect(sharing.sharedListRequests).toBe(requests);
+  localStorage.removeItem("omnigent:sidebar-view");
+  remount();
+  await screen.findByTitle(`Shared project: ${other.name}`);
+  expect(sharing.sharedListRequests).toBeGreaterThan(requests);
+});
+
+it("keeps polling after transient failures but waits for Retry after a refusal", async () => {
+  vi.useFakeTimers();
+  const { sharing } = renderSharedProjects("shared", true);
+  const tick = () => act(() => vi.advanceTimersByTimeAsync(PROJECTS_REFETCH_INTERVAL_MS + 10));
+  await act(() => vi.advanceTimersByTimeAsync(100));
+  sharing.sharedListError = 503;
+  await tick();
+  expect(sharing.sharedListFailures).toBe(1);
+  sharing.sharedListError = 403;
+  await tick();
+  expect(sharing.sharedListFailures).toBe(2);
+  await tick();
+  expect(sharing.sharedListFailures).toBe(2);
+  sharing.sharedListError = 0;
+  const beforeRetry = sharing.sharedListRequests;
+  fireEvent.click(screen.getByRole("button", { name: "Retry shared projects" }));
+  await act(() => vi.advanceTimersByTimeAsync(100));
+  expect(sharing.sharedListRequests).toBe(beforeRetry + 1);
+  await tick();
+  expect(sharing.sharedListRequests).toBe(beforeRetry + 2);
 });
 
 it("keeps shared projects listed after New session from all", async () => {
@@ -398,7 +438,7 @@ it("opens shared boards by ID or name and removes revoked access", async () => {
     "page",
   );
   // A failed background refetch keeps the board on its last answer, and the row with it.
-  sharing.sharedListFails = true;
+  sharing.sharedListError = 500;
   await act(async () => {
     await client.refetchQueries({ queryKey: FACTORY_SHARED_PROJECT_KEY });
   });
@@ -407,7 +447,7 @@ it("opens shared boards by ID or name and removes revoked access", async () => {
   expect(screen.getByTestId("opened-project")).toHaveTextContent(`${other.id}:false:false`);
   expect(sharedLink).toHaveAttribute("aria-current", "page");
   expect(sharedLink).toHaveClass(...activeHighlight);
-  sharing.sharedListFails = false;
+  sharing.sharedListError = 0;
   fireEvent.click(sharedLink);
   expect(screen.getByTestId("opened-location")).toHaveTextContent(
     `/projects/Shared%20launch%20plan?projectId=${other.id}`,

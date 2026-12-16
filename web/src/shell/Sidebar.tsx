@@ -3043,7 +3043,7 @@ function ConversationList({
   // and/or the legacy omni_project label, unioned server-side.
   const { data: projects = EMPTY_PROJECTS } = useProjects();
   const sharedProjects = useSidebarSharedProjects(
-    multiUser && (ownerFilter === "shared" || ownerFilter === "all"),
+    !grouped && multiUser && (ownerFilter === "shared" || ownerFilter === "all"),
   );
   const projectOrder = useProjectOrder();
   const saveOrder = useSaveProjectOrder();
