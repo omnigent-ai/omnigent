@@ -931,7 +931,6 @@ function ScheduledTaskDialogContent({
     queryKey: projectByIdKey(savedProjectId),
     queryFn: ({ signal }) => getProject(savedProjectId!, signal),
     enabled: sharedProjectLookup,
-    retry: false,
     staleTime: 30_000,
   });
   const savedProjectName =
@@ -952,6 +951,8 @@ function ScheduledTaskDialogContent({
   const savedProjectDeleted =
     savedProjectUnresolved &&
     projectsLoaded &&
+    info !== "loading" &&
+    info.factory_manager_connections !== true &&
     (!sharedProjectLookup ||
       (sharedProject.error instanceof ApiError && sharedProject.error.status === 404));
   const unresolvedProjectLabel = unresolvedProjectText(

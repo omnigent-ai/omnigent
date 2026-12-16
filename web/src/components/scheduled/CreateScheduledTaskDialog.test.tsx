@@ -38,6 +38,7 @@ import type { AvailableAgent } from "@/hooks/useAvailableAgents";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { SERVER_INFO_OFFLINE_FALLBACK } from "@/lib/bootCapabilities";
 import type { ServerInfo } from "@/lib/capabilities";
+import { ApiError } from "@/lib/sessionsApi";
 import type { AutomationSourceSession } from "@/lib/automationFromSession";
 import { MemoryRouter } from "react-router-dom";
 import {
@@ -3514,6 +3515,46 @@ describe("CreateScheduledTaskDialog project", () => {
     await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
     expect(updateMutateAsync.mock.calls[0][0].input).not.toHaveProperty("projectId");
   });
+
+  it.each([404, 403, 500, "factory-off"] as const)(
+    "preserves a missing shared project when access is unavailable (%s)",
+    async (status) => {
+      vi.mocked(projectsApi.getProject).mockClear();
+      if (status !== "factory-off") {
+        vi.mocked(projectsApi.getProject).mockRejectedValueOnce(
+          new ApiError("Unavailable", status, null),
+        );
+      }
+      render(
+        <CreateScheduledTaskDialog
+          open
+          onOpenChange={vi.fn()}
+          editingTask={scheduledTask({ projectId: "shared-project" })}
+        />,
+        {
+          info: {
+            scheduled_task_projects: true,
+            factory_available: status !== "factory-off",
+            factory_manager_connections: true,
+          },
+        },
+      );
+      if (status === "factory-off") {
+        expect(projectsApi.getProject).not.toHaveBeenCalled();
+        expect(screen.getByTestId("task-project-trigger")).not.toHaveTextContent("No project");
+      } else {
+        await waitFor(() =>
+          expect(screen.getByTestId("task-project-trigger")).toHaveTextContent(
+            "Project unavailable",
+          ),
+        );
+      }
+      fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+      await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+      const input = updateMutateAsync.mock.calls[0][0].input;
+      expect(input).not.toHaveProperty("projectId");
+    },
+  );
 
   it("moves an edited task to another existing project", async () => {
     renderEditingFiledTask();

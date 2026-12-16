@@ -52,8 +52,10 @@ interface ConnectionsProps {
 
 /** Queries live inside the open panel, so a closed control never starts polling. */
 export function FactoryConnectionsMenu(props: ConnectionsProps) {
-  const canManage = props.owner || props.canManage === true;
   const info = useServerInfo();
+  const canManage =
+    props.owner ||
+    (props.canManage === true && info !== "loading" && info.factory_manager_connections === true);
   const automations = useAutomationsEnabled();
   const rebasePath = useRebasePath();
   const titleId = useId();

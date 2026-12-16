@@ -668,6 +668,7 @@ afterEach(() => {
 const CONNECTIONS_INFO = {
   ...INFO,
   features: { factory: true, session_orchestration: true, automations_v2: true },
+  factory_manager_connections: true,
   scheduled_task_trigger_headers: true,
   scheduled_task_projects: true,
   scheduled_task_session_modes: true,
@@ -690,6 +691,7 @@ it.each([
   "manager",
   "manager-factory-off",
   "manager-details-unavailable",
+  "manager-old-server",
   "shared",
   "factory-off",
   "automations-off",
@@ -746,6 +748,7 @@ it.each([
       factory: !["factory-off", "shared-factory-off", "manager-factory-off"].includes(mode),
       session_orchestration: !mode.endsWith("orchestration-off") && !sharedCapabilitiesOff,
     },
+    factory_manager_connections: mode === "manager-old-server" ? undefined : true,
     automations_enabled: !mode.endsWith("automations-off") && !sharedCapabilitiesOff,
     scheduled_task_projects: !mode.endsWith("projects-off") && !sharedCapabilitiesOff,
     scheduled_task_session_modes: !mode.endsWith("modes-off") && !sharedCapabilitiesOff,
@@ -792,7 +795,7 @@ it.each([
     expect(screen.getByRole("button", { name: "Retry" })).toBeVisible();
     return;
   }
-  if (mode.startsWith("shared")) {
+  if (mode.startsWith("shared") || mode === "manager-old-server") {
     expect(await screen.findByText("1 configured · active")).toBeVisible();
     expect(screen.getByRole("button", { name: "Connections" })).toBeVisible();
     expect(screen.getByText("1 linked")).toBeVisible();

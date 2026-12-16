@@ -685,7 +685,7 @@ async def test_manager_controls_project_links_without_private_watcher_access(
             "manager_removed",
         )
     )
-    # Retention must distinguish the Manager who linked it from its resource owner.
+    # Older cleanup readers use linked_by as the watcher owner.
     from omnigent.factory.beta.slack_manager import (
         pending_manager_retirement,
         stop_deleted_project_managers,
@@ -695,7 +695,11 @@ async def test_manager_controls_project_links_without_private_watcher_access(
         await client.post(_links(project), json={"channel_id": CHANNEL}, headers=BOB_HEADERS)
     ).json()
     owned = (await client.get(_links(project))).json()["data"][0]
+    assert owned["linked_by"] == ALICE
+    binding = app.state.factory.beta.get_doc(project, slack_link.BINDING_KIND, again["id"])
+    assert binding.payload["linked_by_actor"] == BOB
     task = app.state.scheduled_task_store.get(owned["manager_task_id"])
+    assert task.user_id == owned["linked_by"]
     displaced = app.state.scheduled_task_store.create(
         uuid.uuid4().hex,
         task.name,

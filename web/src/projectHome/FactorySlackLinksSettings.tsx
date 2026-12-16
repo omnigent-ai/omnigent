@@ -106,7 +106,13 @@ export function FactorySlackLinksSettings({
   const sharedFactoryOn = useFactoryFeature();
   const featureOn = owner ? isFeatureEnabled(info, "factory") : sharedFactoryOn;
   return featureOn ? (
-    <ProjectSlackLinksSettings projectId={projectId} canManage={canManage} owner={owner} />
+    <ProjectSlackLinksSettings
+      projectId={projectId}
+      canManage={
+        owner || (canManage && info !== "loading" && info.factory_manager_connections === true)
+      }
+      owner={owner}
+    />
   ) : null;
 }
 
