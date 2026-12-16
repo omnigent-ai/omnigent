@@ -94,6 +94,7 @@ class Feature(StrEnum):
     TERMINAL_FILE_UPLOAD = "terminal_file_upload"
     WORKING_COPY_SNAPSHOT = "working_copy_snapshot"
     COMPARISON_PATCH_DIFFS = "comparison_patch_diffs"
+    FILES_TREE_AUTO_REFRESH = "files_tree_auto_refresh"
     GITHUB_READ_BUDGET = "github_read_budget"
     GITHUB_ETAG_READS = "github_etag_reads"
     HOST_SAVED_INPUT_SCAN = "host_saved_input_scan"
@@ -702,6 +703,15 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="web",
         review_by_release="0.33.0",
         default_enabled=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.FILES_TREE_AUTO_REFRESH,
+        description=(
+            "Re-read the Files tree's root and expanded folder listings every 5 seconds "
+            "while the tree is on screen"
+        ),
+        owner="web",
+        review_by_release="0.33.0",
     ),
     FeatureDefinition(
         feature=Feature.GITHUB_READ_BUDGET,

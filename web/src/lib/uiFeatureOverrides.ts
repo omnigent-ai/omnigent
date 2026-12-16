@@ -86,6 +86,11 @@ export const OVERRIDABLE_UI_FEATURES: readonly OverridableUiFeature[] = [
     label: "Terminal theme colors",
     description: "Color terminal panes from the active theme, including custom themes.",
   },
+  {
+    feature: "files_tree_auto_refresh",
+    label: "Files tree auto-refresh",
+    description: "Refresh the Files tree every few seconds while it's on screen.",
+  },
 ];
 
 /**

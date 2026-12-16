@@ -2845,6 +2845,7 @@ function WorkspacePanelImpl({
                     onShowHiddenChange={onShowHiddenChange}
                     sort={filesPanelSort}
                     onSortChange={onSortChange}
+                    visible={open && !inert && !masked && filesPanelActive}
                   />
                 </RenderErrorBoundary>
               </div>

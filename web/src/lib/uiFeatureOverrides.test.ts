@@ -148,20 +148,22 @@ describe("UI feature overrides", () => {
   });
 
   it.each([
-    { served: false, override: true },
-    { served: true, override: false },
-  ])(
-    "overrides Terminal theme colors from $served to $override and back to the server's value",
-    ({ served, override }) => {
-      const reported = info({ quick_pick_palette: true, terminal_theme_colors: served });
-      expect(isFeatureEnabled(reported, "terminal_theme_colors")).toBe(served);
-      expect(writeUiFeatureOverride("terminal_theme_colors", override)).toBe(true);
-      expect(isFeatureEnabled(reported, "terminal_theme_colors")).toBe(override);
+    { feature: "terminal_theme_colors", served: false, override: true },
+    { feature: "terminal_theme_colors", served: true, override: false },
+    { feature: "files_tree_auto_refresh", served: false, override: true },
+    { feature: "files_tree_auto_refresh", served: true, override: false },
+  ] as const)(
+    "overrides $feature from $served to $override and back to the server's value",
+    ({ feature, served, override }) => {
+      const reported = info({ quick_pick_palette: true, [feature]: served });
+      expect(isFeatureEnabled(reported, feature)).toBe(served);
+      expect(writeUiFeatureOverride(feature, override)).toBe(true);
+      expect(isFeatureEnabled(reported, feature)).toBe(override);
       expect(
-        activeUiFeatureOverrides(reported).map(({ feature, value }) => [feature, value]),
-      ).toEqual([["terminal_theme_colors", override]]);
-      expect(writeUiFeatureOverride("terminal_theme_colors", null)).toBe(true);
-      expect(isFeatureEnabled(reported, "terminal_theme_colors")).toBe(served);
+        activeUiFeatureOverrides(reported).map((active) => [active.feature, active.value]),
+      ).toEqual([[feature, override]]);
+      expect(writeUiFeatureOverride(feature, null)).toBe(true);
+      expect(isFeatureEnabled(reported, feature)).toBe(served);
     },
   );
 

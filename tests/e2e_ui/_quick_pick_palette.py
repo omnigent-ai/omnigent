@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 
 from playwright.sync_api import Locator, Page, Route, expect
@@ -69,3 +70,15 @@ def run_palette_command(page: Page, query: str, name: str, *, closes: bool = Fal
     page.keyboard.press("Enter")
     if closes:
         expect(palette_input).to_have_count(0)
+
+
+def override_ui_flag(page: Page, label: str, choice: str) -> None:
+    """Choose ``choice`` for ``label`` in ⌘K's UI flag picker, and wait for the page to reload."""
+    run_palette_command(page, "Override UI feature flag", "Override UI feature flag")
+    flags = page.get_by_role("combobox", name="UI feature flags")
+    expect(flags).to_be_visible(timeout=10_000)
+    flags.fill(label)
+    page.get_by_role("option", name=re.compile(rf"^{re.escape(label)}")).click()
+    expect(page.get_by_role("combobox", name="Choose a value")).to_be_visible()
+    with page.expect_navigation(timeout=30_000):
+        page.get_by_role("option", name=re.compile(rf"^{re.escape(choice)}\b")).click()

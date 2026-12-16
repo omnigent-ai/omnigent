@@ -24,6 +24,8 @@ vi.mock("@/hooks/useHostSshTarget", () => ({ useHostSshTarget: () => null }));
 vi.mock("@/lib/clipboard", () => ({ copyText: copyTextMock }));
 
 import { useSession } from "@/hooks/useSession";
+import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
+import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { FilesPanel, fileListStatus, revealFolderInFilesPanel } from "./FilesPanel";
 import { FilesPanelDrawer } from "./FilesPanelDrawer";
 import { FolderTree } from "./FolderTree";
@@ -209,6 +211,8 @@ function renderPanel({
   onFileSelect = vi.fn(),
   listsLoaded = true,
   environment,
+  visible,
+  features,
 }: {
   conversationId: string;
   flatView?: boolean;
@@ -230,6 +234,9 @@ function renderPanel({
   listsLoaded?: boolean;
   /** The environment query's state; defaults to a loaded environment. */
   environment?: { data: unknown; isLoading: boolean; isError: boolean; error: Error | null };
+  visible?: boolean;
+  /** Server features to report; omitted, the panel sees no server info at all. */
+  features?: Record<string, boolean>;
 }) {
   useAllFilesMock.mockReturnValue(
     listsLoaded
@@ -250,7 +257,16 @@ function renderPanel({
     searchResult(treeSearchResults, isSearching, isSearchPlaceholder, isSearchTruncated),
   );
 
-  return render(panelAt(conversationId, { flatView, onFileSelect, showHidden, onClose }));
+  const panel = panelAt(conversationId, { flatView, onFileSelect, showHidden, onClose, visible });
+  return render(
+    features ? (
+      <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, features }}>
+        {panel}
+      </CapabilitiesProvider>
+    ) : (
+      panel
+    ),
+  );
 }
 
 /** A fresh routed FilesPanel element, so rerenders re-read the hook mocks. */
@@ -547,6 +563,52 @@ describe("FilesPanel while its sandbox launches", () => {
   });
 });
 
+describe("FilesPanel auto-refresh", () => {
+  function renderWithFlag(props: { visible?: boolean; flatView?: boolean }, flag = true) {
+    return renderPanel({
+      conversationId: "conv_auto",
+      files: [file("src/App.tsx")],
+      features: { files_tree_auto_refresh: flag },
+      ...props,
+    });
+  }
+
+  function lastAutoRefresh() {
+    const rootOptions = useAllFilesMock.mock.lastCall?.[1];
+    const folderAutoRefresh = useDirectoriesMock.mock.lastCall?.[5];
+    return { root: rootOptions?.autoRefresh, folders: folderAutoRefresh };
+  }
+
+  it("refreshes the tree while on screen with the flag on, pausing during a tree search", () => {
+    vi.useFakeTimers();
+    renderWithFlag({});
+    expect(lastAutoRefresh()).toEqual({ root: true, folders: true });
+
+    const search = screen.getByRole("searchbox", { name: "Search all files" });
+    fireEvent.change(search, { target: { value: "App" } });
+    act(() => {
+      vi.advanceTimersByTime(300);
+    });
+    expect(lastAutoRefresh()).toEqual({ root: false, folders: false });
+
+    fireEvent.change(search, { target: { value: "" } });
+    act(() => {
+      vi.advanceTimersByTime(300);
+    });
+    expect(lastAutoRefresh()).toEqual({ root: true, folders: true });
+  });
+
+  it.each([
+    { name: "with the flag off", props: {}, flag: false },
+    { name: "while hidden behind another view", props: { visible: false }, flag: true },
+    { name: "in the changed-files list", props: { flatView: true }, flag: true },
+  ])("does not refresh the tree $name", ({ props, flag }) => {
+    renderWithFlag(props, flag);
+    expect(useAllFilesMock.mock.lastCall?.[1]?.autoRefresh).toBe(false);
+    if (!props.flatView) expect(useDirectoriesMock.mock.lastCall?.[5]).toBe(false);
+  });
+});
+
 describe("FilesPanel scope (fixed by the caller's Files/Changes tab)", () => {
   it("does not enable the root filesystem listing while showing Changed files", () => {
     renderPanel({
@@ -559,7 +621,11 @@ describe("FilesPanel scope (fixed by the caller's Files/Changes tab)", () => {
     expect(useChangedFilesMock).toHaveBeenCalledWith("conv_changed_only", {
       enabled: true,
     });
-    expect(useAllFilesMock).toHaveBeenCalledWith("conv_changed_only", { enabled: false }, "");
+    expect(useAllFilesMock).toHaveBeenCalledWith(
+      "conv_changed_only",
+      { enabled: false, autoRefresh: false },
+      "",
+    );
     expect(useSearchMock).toHaveBeenCalledWith(
       "conv_changed_only",
       "",
@@ -578,7 +644,11 @@ describe("FilesPanel scope (fixed by the caller's Files/Changes tab)", () => {
       changedFiles: [changedFile("src/App.tsx")],
     });
 
-    expect(useAllFilesMock).toHaveBeenCalledWith("conv_all_files", { enabled: true }, "");
+    expect(useAllFilesMock).toHaveBeenCalledWith(
+      "conv_all_files",
+      { enabled: true, autoRefresh: false },
+      "",
+    );
     expect(useSearchMock).toHaveBeenCalledWith(
       "conv_all_files",
       "",
@@ -2067,6 +2137,8 @@ describe("FilesPanel header copy path", () => {
       expect.any(Array),
       "",
       1,
+      false,
+      false,
     );
   });
 
@@ -2106,7 +2178,11 @@ describe("FilesPanel double-click navigation", () => {
     useAllFilesMock.mockClear();
     fireEvent.doubleClick(screen.getByRole("button", { name: "src/" }));
 
-    expect(useAllFilesMock).toHaveBeenCalledWith("conv_dblclick", { enabled: true }, "src");
+    expect(useAllFilesMock).toHaveBeenCalledWith(
+      "conv_dblclick",
+      { enabled: true, autoRefresh: false },
+      "src",
+    );
     // The header still names the absolute directory the user is standing in.
     expect(screen.getByText("src")).toBeInTheDocument();
   });

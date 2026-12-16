@@ -43,7 +43,7 @@ from playwright.sync_api import Locator, Page, Route, expect
 from tests._helpers.github_attachments import attachment_url, github_attachments
 from tests._helpers.polling import poll_until
 from tests._helpers.server_runner import server_runner
-from tests.e2e_ui._quick_pick_palette import run_palette_command
+from tests.e2e_ui._quick_pick_palette import override_ui_flag
 from tests.e2e_ui.conftest import _BUILD_OUTPUT, open_right_rail
 from tests.e2e_ui.files._files_page import set_rail_width
 from tests.e2e_ui.github._gh_shim import gh_calls
@@ -1803,18 +1803,6 @@ def test_a_checkout_without_a_remote_says_so_instead_of_pointing_at_sign_in(
         assert not [call for call in calls if call["args"][:2] == ["auth", "status"]]
 
 
-def _override_ui_flag(page: Page, label: str, choice: str) -> None:
-    """Choose ``choice`` for ``label`` in ⌘K's UI flag picker, and wait for the page to reload."""
-    run_palette_command(page, "Override UI feature flag", "Override UI feature flag")
-    flags = page.get_by_role("combobox", name="UI feature flags")
-    expect(flags).to_be_visible(timeout=10_000)
-    flags.fill(label)
-    page.get_by_role("option", name=re.compile(rf"^{re.escape(label)}")).click()
-    expect(page.get_by_role("combobox", name="Choose a value")).to_be_visible()
-    with page.expect_navigation(timeout=30_000):
-        page.get_by_role("option", name=re.compile(rf"^{re.escape(choice)}\b")).click()
-
-
 def test_ui_flag_overrides_turn_on_the_tabs_sidebar_and_the_new_pull_request_page(
     page: Page, built_spa: None, tmp_path: Path
 ) -> None:
@@ -1831,7 +1819,7 @@ def test_ui_flag_overrides_turn_on_the_tabs_sidebar_and_the_new_pull_request_pag
         expect(tabs).to_have_count(0)
 
         # Pull Requests v2 is still off.
-        _override_ui_flag(page, "Workspace sidebar v2", "On")
+        override_ui_flag(page, "Workspace sidebar v2", "On")
         sidebar = _open_pull_requests_app(page)
         expect(tabs).to_be_visible()
         classic_list = sidebar.get_by_role("list", name="Pull requests")
@@ -1840,14 +1828,14 @@ def test_ui_flag_overrides_turn_on_the_tabs_sidebar_and_the_new_pull_request_pag
         )
 
         # The new page opens the session's only pull request, as the classic panel does.
-        _override_ui_flag(page, "Pull Requests v2", "On")
+        override_ui_flag(page, "Pull Requests v2", "On")
         sidebar = _open_pull_requests_app(page)
         header_link = sidebar.get_by_role("link", name=f"Open {_REPO} #{_NUMBER} on GitHub")
         expect(header_link.filter(visible=True)).to_have_count(1, timeout=60_000)
 
         # Automatic follows the server again, with both off.
-        _override_ui_flag(page, "Pull Requests v2", "Automatic")
-        _override_ui_flag(page, "Workspace sidebar v2", "Automatic")
+        override_ui_flag(page, "Pull Requests v2", "Automatic")
+        override_ui_flag(page, "Workspace sidebar v2", "Automatic")
         expect(page.get_by_test_id("composer-pr-link")).to_be_visible(timeout=60_000)
         open_right_rail(page)
         expect(tabs).to_have_count(0)

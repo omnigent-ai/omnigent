@@ -99,6 +99,7 @@ export type FeatureKey =
   | "terminal_theme_colors"
   | "terminal_file_upload"
   | "comparison_patch_diffs"
+  | "files_tree_auto_refresh"
   | "github_read_budget";
 
 /** Deployment-wide release-feature values advertised by the server. */
@@ -759,6 +760,9 @@ export function customAgentsSettingsEnabled(info: ServerInfo | "loading"): boole
   return info !== "loading" && info.agent_install === true;
 }
 
+/** How long a cached ``/v1/info`` answer stays fresh before a natural trigger re-reads it. */
+export const SERVER_INFO_LIFETIME_MS = 300_000;
+
 let cachedServerInfo: ServerInfo | null = null;
 let pendingServerInfo: Promise<ServerInfo> | null = null;
 let serverInfoUpdatedAt = 0;
@@ -861,7 +865,10 @@ function parseProviderAutomationNotices(value: unknown): Record<string, string> 
  * reaches {@link subscribeServerInfo} listeners.
  */
 export async function resolveServerInfo(refreshIfStale = false): Promise<ServerInfo> {
-  if (cachedServerInfo !== null && (!refreshIfStale || Date.now() - serverInfoUpdatedAt < 300_000))
+  if (
+    cachedServerInfo !== null &&
+    (!refreshIfStale || Date.now() - serverInfoUpdatedAt < SERVER_INFO_LIFETIME_MS)
+  )
     return cachedServerInfo;
   if (pendingServerInfo !== null) return pendingServerInfo;
   pendingServerInfo = readServerInfo(0).then((info) => {

@@ -109,13 +109,22 @@ vi.mock("./FileViewer", () => ({
 vi.mock("./FilesPanel", () => ({
   // Echo the fixed scope so tests can prove the Files tab renders the tree
   // (flatView=false) and the Changes tab the changed-only list (flatView=true).
-  FilesPanel: ({ flatView, conversationId }: { flatView: boolean; conversationId: string }) => {
+  FilesPanel: ({
+    flatView,
+    conversationId,
+    visible,
+  }: {
+    flatView: boolean;
+    conversationId: string;
+    visible?: boolean;
+  }) => {
     paneRenders("files");
     return (
       <div
         data-testid="files-panel-stub"
         data-session={conversationId}
         data-flat-view={String(flatView)}
+        data-visible={String(visible)}
       />
     );
   },
@@ -1352,6 +1361,7 @@ describe("WorkspacePanel content area", () => {
     });
     const panel = screen.getByTestId("files-panel-stub");
     expect(panel.parentElement).not.toHaveClass("invisible");
+    expect(panel).toHaveAttribute("data-visible", "true");
 
     rerender({ selectedFilePath: "src/App.tsx" });
     // The viewer owns the slot; the scope panel stays mounted (same node, so
@@ -1359,10 +1369,21 @@ describe("WorkspacePanel content area", () => {
     expect(screen.getByTestId("file-viewer-stub")).toHaveTextContent("src/App.tsx");
     expect(screen.getByTestId("files-panel-stub")).toBe(panel);
     expect(panel.parentElement).toHaveClass("invisible");
+    expect(panel).toHaveAttribute("data-visible", "false");
 
     rerender({ selectedFilePath: null });
     expect(screen.getByTestId("files-panel-stub")).toBe(panel);
     expect(panel.parentElement).not.toHaveClass("invisible");
+    expect(panel).toHaveAttribute("data-visible", "true");
+  });
+
+  it.each([
+    { name: "closed", state: { open: false } },
+    { name: "inert", state: { inert: true } },
+    { name: "masked", state: { masked: true } },
+  ])("tells the FilesPanel it is off screen while the panel is $name", ({ state }) => {
+    renderWorkspace({ rightRailTab: "files", selectedFilePath: null, ...state });
+    expect(screen.getByTestId("files-panel-stub")).toHaveAttribute("data-visible", "false");
   });
 
   it("renders the FilesPanel tree scope when no file is active on the Files tab", () => {
