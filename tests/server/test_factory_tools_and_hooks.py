@@ -544,8 +544,8 @@ async def test_a_turn_end_wakes_the_ticket_delivery_worker_only_in_factory_sessi
     startup_complete = asyncio.Event()
     original_run_pass = FactoryNotifications.run_pass
 
-    async def record_pass(worker: FactoryNotifications) -> bool:
-        result = await original_run_pass(worker)
+    async def record_pass(worker: FactoryNotifications, **options: bool) -> bool:
+        result = await original_run_pass(worker, **options)
         startup_complete.set()
         return result
 

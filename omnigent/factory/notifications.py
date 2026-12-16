@@ -20,6 +20,12 @@ events are ``SKIPPED``, so they never fill a page. Worker handoffs become answer
 before delivery and remain retryable until settled. Turns use stable event/session
 keys, so retries after a crash or on another server do not duplicate delivery.
 
+A pass remembers the events it found nobody to take. A pass woken by a write to another
+ticket leaves them pending without planning them again, so a write's cost doesn't grow
+with comments nobody can take yet. They are planned again once something that could
+give them a recipient changes: a write or a session link on their ticket, the project's
+settings or roles, a turn's end, or a timed pass.
+
 Scanner election is opt-in; otherwise every pod keeps the existing polling cadence.
 When election is enabled, only the holder polls; every pod still scans its own events.
 Every pass checks the deployment-wide gate before reading the outbox, so a disabled
@@ -45,7 +51,7 @@ from opentelemetry import metrics as otel_metrics
 from sqlalchemy.exc import SQLAlchemyError
 
 from omnigent.db.account_authority import account_authority_scope
-from omnigent.db.db_models import DEFAULT_WORKSPACE_ID, workspace_scope
+from omnigent.db.db_models import DEFAULT_WORKSPACE_ID, current_workspace_id, workspace_scope
 from omnigent.db.envelope import (
     EnvelopeCipherUnavailableError,
     EnvelopeDecodeError,
@@ -106,7 +112,7 @@ from omnigent.util.backoff import retry_delay
 if TYPE_CHECKING:
     from omnigent.entities import Conversation, Project
     from omnigent.factory.identity_store import ProjectIdentity
-    from omnigent.factory.runtime import FactoryRuntime
+    from omnigent.factory.runtime import FactoryRuntime, TicketActivityChange, TicketLinkChange
 
 _logger = logging.getLogger(__name__)
 
@@ -161,6 +167,8 @@ _RECENT_COMMENTS = 20
 # Linked candidates examined for one event per pass; cursors are bounded per worker.
 CANDIDATES_PER_PASS = 100
 CANDIDATE_CURSORS_MAX = 1000
+#: Most events remembered as having no recipient; the oldest are planned again.
+WAITING_EVENTS_MAX = 20_000
 
 
 #: The levels a session or a turn can be capped to. There is no Manager cap: some owner
@@ -256,6 +264,13 @@ class _Delivery:
     worker: bool = True
 
 
+#: The end of a plan's tiers, as opposed to a ``None`` tier that defers the rest.
+_NO_TIERS: list[_Delivery] = []
+#: A worker search resumed from an earlier pass, which skipped the candidates before its
+#: cursor: its end proves nothing about them, and the plan's later tiers still follow.
+_PARTIAL_SEARCH: list[_Delivery] = []
+
+
 @dataclass(frozen=True)
 class _Plan:
     """Who gets an event: each tier goes to all its sessions, stopping at the first
@@ -264,6 +279,18 @@ class _Plan:
     tiers: Iterable[list[_Delivery] | None] = field(default_factory=list)
     automatic: str | None = None
     relay: bool = False
+
+
+_TicketKey = tuple[int, str, str]
+
+
+@dataclass(frozen=True)
+class _Waiting:
+    """An event a pass found nobody to take, and what that depended on."""
+
+    ticket: _TicketKey
+    state: int
+    inputs: object
 
 
 def _commenters(comments: Sequence[TicketEvent]) -> list[str]:
@@ -363,6 +390,13 @@ class FactoryNotifications:
         self._retry_at: OrderedDict[str, tuple[int, float]] = OrderedDict()
         self._latest_delivery: dict[str, bool | None] = {}
         self._candidate_cursors: OrderedDict[tuple[int, str], str] = OrderedDict()
+        # Events no session could take. A pass woken by a write to another ticket leaves
+        # them pending without planning them again, until a write or link reaches their
+        # ticket, the project's settings or roles change, or a timed or general pass runs.
+        self._waiting: OrderedDict[tuple[int, str], _Waiting] = OrderedDict()
+        self._changed_tickets: set[_TicketKey] = set()
+        self._recheck_all = True
+        self._pass_inputs: dict[tuple[int, str], object | None] = {}
         self._relays: dict[tuple[int, str, str], deque[tuple[str, float]]] = {}
         # Each project's roles, loaded once per delivery pass.
         self._pass_roles: dict[str, _HopRoles] = {}
@@ -378,7 +412,8 @@ class FactoryNotifications:
         self._enabled = turn_end_enabled
         self._loop = asyncio.get_running_loop()
         self._stops = [
-            self._runtime.on_ticket_events(lambda _change: self.wake()),
+            self._runtime.on_ticket_events(self._ticket_changed),
+            self._runtime.on_ticket_links(self._ticket_changed),
             self._runtime.on_turn_end(
                 lambda _end: self.wake(),
                 enabled=lambda: True,
@@ -388,10 +423,28 @@ class FactoryNotifications:
         self._task = asyncio.create_task(self._run(), name="factory-notifications")
 
     def wake(self) -> None:
-        """Ask for a pass soon. Safe from any thread; runs no query."""
+        """Ask for a pass soon that plans every pending event again. Safe from any
+        thread; runs no query."""
+        self._call_soon(self._recheck_everything)
+
+    def _ticket_changed(self, change: TicketActivityChange | TicketLinkChange) -> None:
+        """Ask for a pass soon after a write or link on one ticket. Safe from any
+        thread; runs no query."""
+        ticket = (change.workspace_id, change.project_id, change.ticket_id)
+        self._call_soon(lambda: self._recheck_ticket(ticket))
+
+    def _call_soon(self, callback: Callable[[], None]) -> None:
         loop = self._loop
         if loop is not None and not loop.is_closed():
-            loop.call_soon_threadsafe(self._wake.set)
+            loop.call_soon_threadsafe(callback)
+
+    def _recheck_everything(self) -> None:
+        self._recheck_all = True
+        self._wake.set()
+
+    def _recheck_ticket(self, ticket: _TicketKey) -> None:
+        self._changed_tickets.add(ticket)
+        self._wake.set()
 
     async def stop(self) -> None:
         for stop in self._stops:
@@ -418,7 +471,8 @@ class FactoryNotifications:
                 if timed and await asyncio.to_thread(self._elect_scanner):
                     await self._run_owned_pass()
                 else:
-                    await self.run_pass()
+                    # Only a timed pass plans again what nobody could take regardless.
+                    await self.run_pass(recheck=timed)
                     if timed and not await asyncio.to_thread(self._elect_scanner):
                         await self._board_scan.maybe_scan(leased=True)
                 if self._legacy_polling or not await asyncio.to_thread(self._elect_scanner):
@@ -501,15 +555,26 @@ class FactoryNotifications:
             )
         return again
 
-    async def run_pass(self, *, leased: bool = False) -> bool:
+    async def run_pass(self, *, leased: bool = False, recheck: bool = True) -> bool:
         """Settle up to :data:`PAGES_PER_PASS` pages of pending events.
 
+        :param recheck: Plan again the events earlier passes found nobody to take. When
+            ``False``, only those whose ticket was written or linked since, or whose
+            project's settings or roles changed, are planned again.
         :returns: Whether events are left that a later pass may deliver.
         """
+        self._attempted_batches.clear()
+        self._start_waiting_pass(recheck)
+        try:
+            return await self._run_pages(leased)
+        finally:
+            # What this pass read about its projects ages; later reads go to the store.
+            self._pass_inputs.clear()
+            self._pass_roles.clear()
+
+    async def _run_pages(self, leased: bool) -> bool:
         again = False
         exhausted: set[int] = set()
-        self._pass_roles.clear()
-        self._attempted_batches.clear()
         for _ in range(PAGES_PER_PASS):
             if not await self._background_open():
                 return False
@@ -614,6 +679,16 @@ class FactoryNotifications:
                     await self._settle_all([event], state)
                     imported |= state == NOTIFICATION_DIGEST_PENDING
                 return imported
+            # The project's roles are read for this only when something here is waiting.
+            waiting: list[PendingNotification] = []
+            if any((event.workspace_id, event.id) in self._waiting for event in events):
+                inputs = await self._pass_recipient_inputs(project)
+                waiting = [event for event in events if self._still_waiting(event, inputs)]
+            if waiting:
+                skipped = {event.id for event in waiting}
+                events = [event for event in events if event.id not in skipped]
+                if not events:
+                    return True
             try:
                 decoded = await asyncio.to_thread(
                     self._runtime.tickets.notification_events, events
@@ -621,7 +696,7 @@ class FactoryNotifications:
             except SQLAlchemyError:
                 _logger.warning("Notification storage unavailable for project %s", project_id)
                 return await self._expire_unopened(events)
-            again = False
+            again = bool(waiting)
             digests: list[TicketEvent] = []
             for event in events:
                 opened = decoded.get(event.id)
@@ -636,6 +711,8 @@ class FactoryNotifications:
                 if opened.notification_state in DIGEST_STATES:
                     digests.append(opened)
                     continue
+                # Read before the plan, so a role that starts meanwhile changes them.
+                await self._pass_recipient_inputs(project)
                 try:
                     state = await self._event(project, opened)
                 except EnvelopeWorkspaceError:
@@ -667,11 +744,92 @@ class FactoryNotifications:
                     again = True
             return again
 
+    def _start_waiting_pass(self, recheck: bool) -> None:
+        """Forget the waiting events this pass must plan again."""
+        self._pass_inputs.clear()
+        self._pass_roles.clear()
+        changed, self._changed_tickets = self._changed_tickets, set()
+        if recheck or self._recheck_all:
+            self._recheck_all = False
+            self._waiting.clear()
+        elif changed:
+            stale = [key for key, waiting in self._waiting.items() if waiting.ticket in changed]
+            for key in stale:
+                del self._waiting[key]
+
+    @staticmethod
+    def _recipient_inputs(project: Project, roles: dict[str, ProjectIdentity]) -> object:
+        """What, beyond its ticket, decides whether an event in *project* has anyone to
+        take it: the project's owner and settings and its roles' names and sessions."""
+        return (
+            project.user_id,
+            project.config,
+            tuple((role.id, role.name, role.active_session_id) for role in roles.values()),
+        )
+
+    async def _pass_recipient_inputs(self, project: Project) -> object | None:
+        """:meth:`_recipient_inputs`, from the pass's roles, which planning then reuses.
+
+        ``None`` when the roles can't be read: this pass then neither skips nor remembers
+        the project's events, and each event's own planning meets the error in its own
+        isolation, as it did before anything was remembered.
+        """
+        key = (current_workspace_id(), project.id)
+        if key not in self._pass_inputs:
+            try:
+                roles = await asyncio.to_thread(self._pass_roles_for(project))
+            except EnvelopeWorkspaceError:
+                raise
+            except (SQLAlchemyError, EnvelopeDecodeError, EnvelopeCipherUnavailableError):
+                _logger.warning("Could not read the roles of project %s", project.id)
+                self._pass_inputs[key] = None
+            else:
+                self._pass_inputs[key] = self._recipient_inputs(project, roles)
+        return self._pass_inputs[key]
+
+    def _identity(
+        self, project: Project, identity_id: str, load_roles: _HopRoles
+    ) -> ProjectIdentity | None:
+        """The identity, from the roles this pass already read when it has them."""
+        found = (load_roles.read_so_far() or {}).get(identity_id)
+        # The roles are one page without retired roles; anything else is read on its own.
+        return found or self._runtime.identities.get_identity(project.id, identity_id)
+
+    def _still_waiting(self, event: PendingNotification, inputs: object | None) -> bool:
+        """Whether *event* still has nobody to take it, as this pass knows without
+        planning it again."""
+        waiting = self._waiting.get((event.workspace_id, event.id))
+        return (
+            inputs is not None
+            and waiting is not None
+            and waiting.state == event.notification_state
+            and waiting.inputs == inputs
+            and self._clock() - event.created_at
+            < min(PENDING_MAX_AGE_SECONDS, NO_ROUTER_MAX_AGE_SECONDS)
+        )
+
+    def _remember_waiting(self, project: Project, events: Iterable[TicketEvent]) -> None:
+        """Remember that this pass found nobody to take *events*."""
+        inputs = self._pass_inputs.get((current_workspace_id(), project.id))
+        if inputs is None:
+            return
+        for event in events:
+            key = (event.workspace_id, event.id)
+            self._waiting[key] = _Waiting(
+                (event.workspace_id, event.project_id, event.ticket_id),
+                event.notification_state,
+                inputs,
+            )
+            self._waiting.move_to_end(key)
+        while len(self._waiting) > WAITING_EVENTS_MAX:
+            self._waiting.popitem(last=False)
+
     async def _settle_all(
         self, events: Sequence[PendingNotification | TicketEvent], state: int
     ) -> None:
         for event in events:
             self._candidate_cursors.pop((event.workspace_id, event.id), None)
+            self._waiting.pop((event.workspace_id, event.id), None)
             settled = await asyncio.to_thread(
                 self._runtime.tickets.set_notification_state,
                 event,
@@ -760,6 +918,9 @@ class FactoryNotifications:
                 continue
             router = await asyncio.to_thread(self._router, project, load_roles)
             if router is None:
+                # The roles the router check just read; nothing more is read for this.
+                await self._pass_recipient_inputs(project)
+                self._remember_waiting(project, group)
                 again = True
                 continue
             own_events = [event for event in group if event.actor.session_id == router.id]
@@ -1058,7 +1219,17 @@ class FactoryNotifications:
             )
             return NOTIFICATION_SKIPPED
         tiers = iter(plan.tiers)
-        while (tier := await asyncio.to_thread(lambda: next(tiers, None))) is not None:
+        offered = False
+        partial = False
+        while (tier := await asyncio.to_thread(lambda: next(tiers, _NO_TIERS))) is not None:
+            if tier is _NO_TIERS:
+                if not offered and not partial:
+                    self._remember_waiting(project, [event])
+                return None
+            if tier is _PARTIAL_SEARCH:
+                partial = True
+                continue
+            offered |= bool(tier)
             if event.kind == "comment" and event.actor.session_id is None and tier:
                 # Claim router comments too, so a concurrent pair cannot also own them.
                 workers = [delivery.session.id for delivery in tier if delivery.worker]
@@ -1119,6 +1290,7 @@ class FactoryNotifications:
                 person = event.kind == "comment" and event.actor.session_id is None
                 worker = person and any(delivery.worker for delivery in taken)
                 return NOTIFICATION_AWAITING_WORKER if worker else NOTIFICATION_QUEUED
+        # A None tier defers the rest of the candidates to a later pass.
         return None
 
     async def _expired_handoff(
@@ -1277,9 +1449,9 @@ class FactoryNotifications:
         ticket = self._runtime.tickets.get_ticket(project.id, event.ticket_id)
         if ticket is None:
             return NOTIFICATION_SKIPPED
-        if event.kind == "comment" and event.actor.session_id is None:
-            return self._person_comment(project, ticket, event)
         load_roles = load_roles or self._pass_roles_for(project)
+        if event.kind == "comment" and event.actor.session_id is None:
+            return self._person_comment(project, ticket, event, load_roles)
         plan = self._review(project, ticket, event, load_roles)
         if (
             isinstance(plan, int)
@@ -1340,8 +1512,10 @@ class FactoryNotifications:
             return None
         return session
 
-    def _person_comment(self, project: Project, ticket: Ticket, event: TicketEvent) -> _Plan:
-        roles = self._roles(project)
+    def _person_comment(
+        self, project: Project, ticket: Ticket, event: TicketEvent, load_roles: _HopRoles
+    ) -> _Plan:
+        roles = load_roles()
         settings = factory_settings(project.config)
         router_role = roles.get(effective_router(settings, list(roles)) or "")
         router = self._role_session(project, router_role)
@@ -1428,6 +1602,8 @@ class FactoryNotifications:
                     yield [delivery(session)]
         cursor_key = (event.workspace_id, event.id)
         after = self._candidate_cursors.get(cursor_key)
+        # A search resumed from an earlier pass skipped the candidates before its cursor.
+        resumed = after is not None
         remaining = CANDIDATES_PER_PASS
         while remaining > 0:
             page = self._runtime.tickets.ticket_sessions(
@@ -1443,6 +1619,9 @@ class FactoryNotifications:
             after = page.next_cursor
             if after is None:
                 self._candidate_cursors.pop(cursor_key, None)
+                if resumed:
+                    # Nobody after the cursor is no proof that nobody can take the event.
+                    yield _PARTIAL_SEARCH
                 return
             remaining -= len(page.items)
             self._candidate_cursors[cursor_key] = after
@@ -1467,7 +1646,7 @@ class FactoryNotifications:
         if not moved_in and (event.kind != "comment" or ticket.stage_id != stage.id):
             return NOTIFICATION_DIGEST_PENDING
         reviewer = self._role_session(
-            project, self._runtime.identities.get_identity(project.id, reviewer_ids[0])
+            project, self._identity(project, reviewer_ids[0], load_roles)
         )
         author = event.actor.session_id
         if reviewer is not None and author == reviewer.id and moved_in:
