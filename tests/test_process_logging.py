@@ -13,7 +13,9 @@ import textwrap
 import threading
 import time
 import weakref
+from collections.abc import Iterator
 from pathlib import Path
+from typing import cast
 
 import pytest
 
@@ -26,6 +28,7 @@ from omnigent.process_logging import (
     LOG_TO_STDERR_ENV_VAR,
     LOG_TTY_FD_ENV_VAR,
     PROCESS_LOG_FILE_ENV_VAR,
+    BackgroundFileHandler,
     RedactingLogFormatter,
     TerminalLogFormatter,
     TerminalWriter,
@@ -36,6 +39,7 @@ from omnigent.process_logging import (
     configure_process_logging,
     current_process_log_path,
     ensure_stdio_survives_unencodable_output,
+    flush_background_log_writes,
     log_info_once,
     log_once,
     nonblocking_terminal_stdio,
@@ -1498,3 +1502,160 @@ def test_redaction_prefix_hits_follow_the_final_output(
     redacted, found = redact_log_text_with_hits(text, hit_prefix_chars=limit)
     assert redacted == redact_log_text(text)
     assert found == rules
+
+
+@pytest.fixture
+def background_writer(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Give the test its own background log writer and stop it afterwards."""
+    monkeypatch.setattr(process_logging, "_background_writer", None)
+    monkeypatch.setattr(process_logging, "_write_inline", False)
+    yield
+    flush_background_log_writes(timeout_s=5)
+
+
+class _ArgsFormatter(logging.Formatter):
+    """Reads ``record.args`` like uvicorn's access formatter does."""
+
+    def formatMessage(self, record: logging.LogRecord) -> str:
+        assert isinstance(record.args, tuple)
+        return f"{super().formatMessage(record)} args={record.args!r}"
+
+
+def _log_lines(logger: logging.Logger) -> None:
+    logger.info("plain %s", "record")
+    logger.warning("access %s %s", "GET /x", 200)
+    try:
+        raise ValueError("boom")
+    except ValueError:
+        logger.exception("failed %d", 3)
+
+
+def test_background_file_handler_writes_the_same_bytes_as_a_file_handler(
+    tmp_path: Path, background_writer: None
+) -> None:
+    fmt = "%(levelname)s %(name)s | %(message)s"
+    written: dict[str, str] = {}
+    for kind in ("direct", "background"):
+        path = tmp_path / f"{kind}.log"
+        handler: logging.Handler = logging.FileHandler(path, encoding="utf-8")
+        handler.setFormatter(_ArgsFormatter(fmt))
+        if kind == "background":
+            handler = BackgroundFileHandler(handler)
+        logger = logging.getLogger("tests.background_bytes")
+        logger.propagate = False
+        logger.setLevel(logging.INFO)
+        logger.addHandler(handler)
+        try:
+            _log_lines(logger)
+        finally:
+            logger.removeHandler(handler)
+        flush_background_log_writes(timeout_s=5)
+        handler.close()
+        written[kind] = path.read_text(encoding="utf-8")
+
+    assert "Traceback" in written["direct"]
+    assert "args=('GET /x', 200)" in written["direct"]
+    assert written["background"] == written["direct"]
+
+
+class _StalledStream(io.StringIO):
+    """A stream whose writes wait until ``release`` is set, like a stalled disk."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.release = threading.Event()
+
+    def write(self, text: str) -> int:
+        self.release.wait(10)
+        return super().write(text)
+
+
+def test_background_file_handler_does_not_wait_for_a_stalled_write(
+    background_writer: None,
+) -> None:
+    stream = _StalledStream()
+    target = logging.StreamHandler(stream)
+    handler = BackgroundFileHandler(target)
+    logger = logging.getLogger("tests.background_stall")
+    logger.propagate = False
+    logger.setLevel(logging.INFO)
+    logger.addHandler(handler)
+    try:
+        started = time.monotonic()
+        for n in range(50):
+            logger.info("record %d", n)
+        assert time.monotonic() - started < 1.0
+        assert stream.getvalue() == ""
+    finally:
+        logger.removeHandler(handler)
+        stream.release.set()
+    flush_background_log_writes(timeout_s=5)
+    assert stream.getvalue().splitlines() == [f"record {n}" for n in range(50)]
+
+
+def test_background_writes_move_the_process_file_handlers_off_the_logging_thread(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, background_writer: None
+) -> None:
+    """The process log and a file handler set up earlier (the CLI log) both move."""
+    monkeypatch.setattr("omnigent.process_logging._current_process_log_path", None)
+    monkeypatch.delenv(PROCESS_LOG_FILE_ENV_VAR, raising=False)
+    logger_name = "omnigent.test_background_writes"
+    logger = logging.getLogger(logger_name)
+    logger.propagate = False
+    earlier_path = tmp_path / "cli.log"
+    earlier = logging.FileHandler(earlier_path, encoding="utf-8")
+    logger.addHandler(earlier)
+    path = configure_process_logging(
+        "server",
+        log_path=tmp_path / "server.log",
+        level=logging.INFO,
+        logger_names=(logger_name,),
+        root=False,
+        background_writes=True,
+    )
+    try:
+        assert all(
+            isinstance(h, BackgroundFileHandler)
+            for h in logger.handlers
+            if isinstance(h, logging.FileHandler | BackgroundFileHandler)
+        )
+        assert {
+            cast(logging.FileHandler, h.target).baseFilename
+            for h in logger.handlers
+            if isinstance(h, BackgroundFileHandler)
+        } == {str(earlier_path), str(path)}
+        logger.info("moved off the loop")
+        flush_background_log_writes(timeout_s=5)
+        assert "moved off the loop" in path.read_text(encoding="utf-8")
+        assert "moved off the loop" in earlier_path.read_text(encoding="utf-8")
+    finally:
+        for handler in list(logger.handlers):
+            logger.removeHandler(handler)
+            handler.close()
+        logger.propagate = True
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+def test_background_file_handler_writes_inline_in_a_forked_child(
+    tmp_path: Path, background_writer: None
+) -> None:
+    """A forked child has no writer thread and may leave through ``os._exit``."""
+    path = tmp_path / "forked.log"
+    handler = BackgroundFileHandler(logging.FileHandler(path, encoding="utf-8"))
+    logger = logging.getLogger("tests.background_fork")
+    logger.propagate = False
+    logger.setLevel(logging.INFO)
+    logger.addHandler(handler)
+    try:
+        logger.info("parent")
+        flush_background_log_writes(timeout_s=5)
+        pid = os.fork()
+        if pid == 0:
+            logger.info("child")
+            os._exit(0)
+        _, status = os.waitpid(pid, 0)
+        assert os.waitstatus_to_exitcode(status) == 0
+        assert path.read_text(encoding="utf-8").splitlines() == ["parent", "child"]
+    finally:
+        logger.removeHandler(handler)
+        handler.target.close()

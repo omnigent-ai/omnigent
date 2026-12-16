@@ -603,14 +603,16 @@ def _server_uvicorn_log_config(
             mirror = should_log_to_stderr() or sys.stderr.isatty()
         else:
             mirror = log_to_stderr
+        # Written on a background thread: these records are logged on the event
+        # loop, which must not wait on a slow disk (see BackgroundFileHandler).
         handlers["server_file"] = {
-            "class": "logging.FileHandler",
+            "()": "omnigent.process_logging.background_file_handler",
             "formatter": "default_file",
             "filename": str(log_path),
             "encoding": "utf-8",
         }
         handlers["server_access_file"] = {
-            "class": "logging.FileHandler",
+            "()": "omnigent.process_logging.background_file_handler",
             "formatter": "access_file",
             "filename": str(log_path),
             "encoding": "utf-8",
@@ -5433,6 +5435,7 @@ def server(
     server_log_path = configure_process_logging(
         "server",
         logger_names=("omnigent", "uvicorn", "uvicorn.error", "uvicorn.access"),
+        background_writes=True,
     )
 
     app = create_app(
