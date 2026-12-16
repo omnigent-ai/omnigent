@@ -34,38 +34,54 @@ export type UpdateHarnessOutcome =
     }
   | { kind: "busy"; runningSessions: number | null };
 
-const STATUS_LABELS: Record<HarnessReportStatus, string> = {
-  ok: "Up to date",
-  "update-available": "Update available",
-  "too-old": "Too old to run",
-  missing: "Not installed",
-  unknown: "Version unknown",
-};
-
-/** Sentence-case status label for a report row. */
-export function harnessReportStatusLabel(status: HarnessReportStatus): string {
-  return STATUS_LABELS[status];
-}
-
-/** Installed-version cell text: the version, or a dash when there is none. */
-export function harnessReportInstalledLabel(row: HarnessReportRow): string {
-  return row.installed_version ?? "—";
+/** Everything one harness row on the settings list needs for its version line. */
+export interface HarnessVersionView {
+  row: HarnessReportRow;
+  /** True while this row's update request is in flight. */
+  updating: boolean;
+  /** Set when the host refused the update because sessions are running. */
+  busy: { runningSessions: number | null } | null;
+  /** Plain-words reason the last update of this row failed, or null. */
+  failure: string | null;
+  onUpdate: () => void;
+  onUpdateAnyway: () => void;
 }
 
 /**
- * Latest-version cell text. A lookup the user has not asked for reads "Not
- * checked"; a failed lookup says so instead of blanking the cell.
+ * Report id for a settings harness slug. Terminal wrappers such as
+ * `claude-native` share the install id the report uses (`claude`).
  */
-export function harnessReportLatestLabel(row: HarnessReportRow): string {
-  if (row.latest_version !== null) return row.latest_version;
-  if (row.latest_error !== null) return "Unavailable offline";
-  return row.latest_source !== null ? "Not checked" : "—";
+export function reportIdForHarness(harness: string): string {
+  return harness.replace(/-native$/, "");
+}
+
+/**
+ * The badge a row shows when it needs attention: below its minimum, or an update
+ * a check found. Returns null otherwise, so "up to date" is never claimed.
+ */
+export function harnessVersionBadge(row: HarnessReportRow): string | null {
+  if (row.status === "too-old") {
+    return `Below minimum (needs ${row.minimum_version ?? "a newer version"})`;
+  }
+  if (row.status === "update-available") {
+    return `Update available ${row.latest_version ?? ""}`.trim();
+  }
+  return null;
+}
+
+/** Clock time of a check in 24-hour HH:MM, e.g. `"14:05"`. */
+export function formatCheckedTime(epochMs: number): string {
+  return new Date(epochMs).toLocaleTimeString([], {
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
 }
 
 /**
  * Load the version report for one host. Latest versions are fetched only when
  * `checkLatest` is set. Resolves to `null` when the host predates the report,
- * so the caller can hide the panel rather than show an error.
+ * so the caller can hide the feature rather than show an error.
  */
 export async function fetchHarnessReport(
   hostId: string,

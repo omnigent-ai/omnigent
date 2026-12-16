@@ -6,9 +6,9 @@ vi.mock("@/lib/identity", () => ({ authenticatedFetch: vi.fn() }));
 import { authenticatedFetch } from "@/lib/identity";
 import {
   fetchHarnessReport,
-  harnessReportInstalledLabel,
-  harnessReportLatestLabel,
-  harnessReportStatusLabel,
+  formatCheckedTime,
+  harnessVersionBadge,
+  reportIdForHarness,
   updateHarnessOnHost,
 } from "@/lib/harnessReport";
 
@@ -27,25 +27,42 @@ function row(overrides: Partial<HarnessReportRow> = {}): HarnessReportRow {
   };
 }
 
-describe("harness report labels", () => {
-  it("uses sentence-case status copy", () => {
-    expect(harnessReportStatusLabel("update-available")).toBe("Update available");
-    expect(harnessReportStatusLabel("too-old")).toBe("Too old to run");
-    expect(harnessReportStatusLabel("missing")).toBe("Not installed");
+describe("harnessVersionBadge", () => {
+  it("names the minimum a too-old harness needs", () => {
+    expect(harnessVersionBadge(row())).toBe("Below minimum (needs 2.1.161)");
   });
 
-  it("shows a dash for a missing installed version", () => {
-    expect(harnessReportInstalledLabel(row({ installed_version: null }))).toBe("—");
+  it("names the version an update-available harness can move to", () => {
+    expect(
+      harnessVersionBadge(
+        row({ status: "update-available", minimum_version: null, latest_version: "0.170.0" }),
+      ),
+    ).toBe("Update available 0.170.0");
   });
 
-  it("explains an unavailable latest lookup instead of blanking it", () => {
-    expect(harnessReportLatestLabel(row({ latest_error: "URLError" }))).toBe("Unavailable offline");
-    expect(harnessReportLatestLabel(row({ latest_version: "2.1.170" }))).toBe("2.1.170");
-    expect(harnessReportLatestLabel(row())).toBe("—");
+  it("never claims up to date, and shows nothing for an unchecked or missing harness", () => {
+    expect(harnessVersionBadge(row({ status: "ok", minimum_version: null }))).toBeNull();
+    expect(harnessVersionBadge(row({ status: "missing", installed_version: null }))).toBeNull();
+    expect(harnessVersionBadge(row({ status: "unknown", minimum_version: null }))).toBeNull();
+  });
+});
+
+describe("reportIdForHarness", () => {
+  it("maps a terminal wrapper slug to the install id the report uses", () => {
+    expect(reportIdForHarness("claude-native")).toBe("claude");
+    expect(reportIdForHarness("codex-native")).toBe("codex");
   });
 
-  it("marks a latest version that was not requested as not checked", () => {
-    expect(harnessReportLatestLabel(row({ latest_source: "npm" }))).toBe("Not checked");
+  it("leaves an id without the wrapper suffix unchanged", () => {
+    expect(reportIdForHarness("opencode")).toBe("opencode");
+    expect(reportIdForHarness("kimi")).toBe("kimi");
+  });
+});
+
+describe("formatCheckedTime", () => {
+  it("formats a check time as a 24-hour HH:MM clock", () => {
+    expect(formatCheckedTime(new Date(2026, 0, 1, 9, 5).getTime())).toMatch(/^09:05$/);
+    expect(formatCheckedTime(new Date(2026, 0, 1, 21, 40).getTime())).toMatch(/^21:40$/);
   });
 });
 
