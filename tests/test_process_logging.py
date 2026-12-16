@@ -1993,3 +1993,37 @@ def test_background_file_handler_keeps_the_target_rotating(
     assert (tmp_path / "rotating.log.1").read_text(encoding="utf-8").splitlines() == [
         f"record 1 {'x' * 20}"
     ]
+
+
+_LOG_AFTER_DICT_CONFIG_THEN_EXIT = """
+import logging, logging.config, sys, time
+from omnigent import process_logging
+
+
+class SlowFile(logging.FileHandler):
+    def emit(self, record):
+        time.sleep(0.01)
+        super().emit(record)
+
+
+logger = logging.getLogger("kept")
+logger.propagate = False
+logger.setLevel(logging.INFO)
+logger.addHandler(process_logging.BackgroundFileHandler(SlowFile(sys.argv[1], encoding="utf-8")))
+# Drops the wrapper from logging.shutdown's list; the logger keeps it.
+logging.config.dictConfig({"version": 1, "disable_existing_loggers": False})
+for n in range(100):
+    logger.info("record %d", n)
+"""
+
+
+def test_interpreter_exit_drains_handlers_dict_config_left_behind(tmp_path: Path) -> None:
+    path = tmp_path / "kept.log"
+    completed = subprocess.run(
+        [sys.executable, "-c", _LOG_AFTER_DICT_CONFIG_THEN_EXIT, str(path)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert path.read_text(encoding="utf-8").splitlines() == [f"record {n}" for n in range(100)]

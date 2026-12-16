@@ -1205,6 +1205,9 @@ _exit_drain_deadline: float | None = None
 def _note_exit_started() -> None:
     global _exiting
     _exiting = True
+    # dictConfig may have dropped every wrapper from logging.shutdown's list
+    # while loggers keep using them, so drain here too.
+    _drain_for_exit()
 
 
 # Runs before logging.shutdown, which logging registered earlier.
