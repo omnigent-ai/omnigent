@@ -227,15 +227,17 @@ def rank(corpora: Sequence[PathCorpus], query: str, limit: int) -> tuple[list[Ra
     scored: list[tuple[int, int, str]] = []
     matched = 0
     for corpus in corpora:
-        by_path = corpus.match(shortlist, names=False)
-        by_name = corpus.match(shortlist, names=True)
+        by_path = {hit.index: hit for hit in corpus.match(shortlist, names=False)}
+        by_name = {hit.index: hit for hit in corpus.match(shortlist, names=True)}
         matched += len(by_path)
-        for index in {hit.index for hit in by_path} | {hit.index for hit in by_name}:
+        # Each shortlist can drop a different half of a candidate's score.
+        # Only match that missing half individually.
+        for index in by_path.keys() | by_name.keys():
             path = corpus.paths[index]
-            path_hit = scorer.match_one(path, index)
+            path_hit = by_path.get(index) or scorer.match_one(path, index)
             if path_hit is None:
                 continue
-            name_hit = scorer.match_one(file_name(path), index)
+            name_hit = by_name.get(index) or scorer.match_one(file_name(path), index)
             score = path_hit.score + (name_hit.score if name_hit is not None else 0)
             scored.append((-score, len(path), path))
     scored.sort()
