@@ -206,7 +206,7 @@ async def test_an_owned_space_through_unknown_and_lost_ownership(
             rpc, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
         )
         assert cached.json()["result"]["value"] == {"title": "v1"}
-        owner.notify_lost(space["id"])
+        await _notified(owner.notify_lost, space["id"])
         after_loss = await owned.post(
             rpc, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
         )
@@ -263,7 +263,7 @@ async def test_an_owned_space_through_unknown_and_lost_ownership(
         # elsewhere is seen at once. A read elsewhere still names the key, and an unknown
         # owner's write is still refused, retryably, leaving the store unchanged.
         owner.answer = True
-        owner.notify_acquired(space["id"])
+        await _notified(owner.notify_acquired, space["id"])
         offset[0] += 46
         owner.epoch = 0
         for _ in range(2):  # the catch-up, then a read a positive epoch would fill the cache with
@@ -527,7 +527,7 @@ async def test_a_newly_acquired_space_is_served_uncached_until_its_grace_period_
             base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
         )  # warm
 
-        owner.notify_acquired(space["id"])
+        await _notified(owner.notify_acquired, space["id"])
         # A read inside the grace period: it must not fill the cache, or the next read would be
         # served from it.
         await client.post(base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE))
@@ -548,7 +548,7 @@ async def test_a_newly_acquired_space_is_served_uncached_until_its_grace_period_
 
         # Another acquisition whose grace passes before any request: the grace is measured from
         # the notification, so the first request after it catches up and caches at once.
-        owner.notify_acquired(space["id"])
+        await _notified(owner.notify_acquired, space["id"])
         offset[0] += 46
         await client.post(base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE))
         await other.post(
@@ -602,7 +602,7 @@ async def test_a_catch_up_cancelled_before_its_job_starts_still_releases_its_res
                 headers=_as(ALICE),
             )
             record = created.json()["result"]
-            owner.notify_acquired(space["id"])
+            await _notified(owner.notify_acquired, space["id"])
             offset[0] += 46  # grace is over; the next read starts the catch-up
 
             blocker_running = threading.Event()
@@ -799,6 +799,25 @@ def _gate_bookkeeping(app: Any) -> dict[str, int]:
     return sizes
 
 
+async def _notified(notify: Callable[[str], None], space_id: str) -> None:
+    """Deliver an ownership notification from a thread of its own, as a provider's notifier
+    does: its listeners may wait for the cache lock, which the event loop never takes. A thread
+    of its own, so a test that holds the loop's executor can still notify."""
+    loop = asyncio.get_running_loop()
+    delivered: asyncio.Future[None] = loop.create_future()
+
+    def deliver() -> None:
+        try:
+            notify(space_id)
+        except BaseException as error:  # raised to the awaiting test
+            loop.call_soon_threadsafe(delivered.set_exception, error)
+        else:
+            loop.call_soon_threadsafe(delivered.set_result, None)
+
+    threading.Thread(target=deliver).start()
+    await delivered
+
+
 def _hold_lock(cache: SpaceCache) -> tuple[threading.Thread, threading.Event]:
     """Hold *cache*'s lock on another thread until the returned event is set (bounded at 5s, so
     a loop blocked on the lock still gets it back). Returns once the lock is held."""
@@ -954,7 +973,7 @@ async def test_a_read_during_a_fallback_write_held_at_commit_is_not_admitted_to_
                 headers=_as(ALICE),
             )
             record = created.json()["result"]
-            owner.notify_acquired(space["id"])
+            await _notified(owner.notify_acquired, space["id"])
             offset[0] += 92  # grace and warm-up are over: the write's catch-up is reserved
 
             def hold_a_worker() -> None:
@@ -988,8 +1007,10 @@ async def test_a_read_during_a_fallback_write_held_at_commit_is_not_admitted_to_
                 lambda: executor._work_queue.qsize() == 1, timeout_s=5, interval_s=0.01
             )
             assert executor._work_queue.qsize() == 1
-            owner.notify_lost(space["id"])
-            owner.notify_acquired(space["id"])  # a new acquisition, inside its grace period
+            await _notified(owner.notify_lost, space["id"])
+            await _notified(
+                owner.notify_acquired, space["id"]
+            )  # a new acquisition, inside its grace period
             offset[0] += (
                 46  # the new acquisition's grace is over: only the write keeps reads uncached
             )
@@ -1128,7 +1149,7 @@ async def test_an_uncached_rpc_bars_cached_serving_only_until_its_body_shows_a_r
             headers=_as(ALICE),
         )
         record = created.json()["result"]
-        owner.notify_acquired(space["id"])
+        await _notified(owner.notify_acquired, space["id"])
         # A read that is still waiting for its body, inside the grace period: it reads the store.
         slow_read = asyncio.create_task(
             owned.post(
@@ -1257,7 +1278,7 @@ async def test_an_old_catch_up_does_not_end_a_newer_acquisitions_grace_period(
         loop.set_default_executor(executor)
         executor.submit(release.wait, 10)
         executor.submit(release.wait, 10)
-        owner.notify_acquired(space["id"])
+        await _notified(owner.notify_acquired, space["id"])
         offset[0] += 46
         catching = asyncio.create_task(
             client.post(base, json=_rpc(space, "list"), headers=_as(ALICE))
@@ -1268,8 +1289,8 @@ async def test_an_old_catch_up_does_not_end_a_newer_acquisitions_grace_period(
         )
         assert executor._work_queue.qsize() == 1
         # The space is lost and taken again while the first catch-up is still queued.
-        owner.notify_lost(space["id"])
-        owner.notify_acquired(space["id"])
+        await _notified(owner.notify_lost, space["id"])
+        await _notified(owner.notify_acquired, space["id"])
         release.set()
         await catching
 
@@ -1839,24 +1860,27 @@ async def test_a_cached_read_never_admits_a_value_an_uncached_rename_is_still_re
     ) as client:
         space = await _published(client)
         base = f"/v1/spaces/{space['id']}"
-        owner.notify_acquired(space["id"])
+        await _notified(owner.notify_acquired, space["id"])
 
         armed["on"] = True
         rename = asyncio.create_task(
             client.patch(base, json={"name": "Gamma"}, headers=_as(ALICE))
         )
-        await asyncio.to_thread(started.wait, 10)
-        offset[0] += 46  # the grace period is over while the rename is still in flight
-        before_commit = await client.get(base, headers=_as(ALICE))
-        assert before_commit.json()["name"] == "Board"
+        try:
+            assert await asyncio.to_thread(started.wait, 10)
+            offset[0] += 46  # the grace period is over while the rename is still in flight
+            before_commit = await client.get(base, headers=_as(ALICE))
+            assert before_commit.json()["name"] == "Board"
 
-        commit_gate.set()
-        await asyncio.to_thread(committed.wait, 10)
-        after_commit = await client.get(base, headers=_as(ALICE))
-        assert after_commit.json()["name"] == "Gamma"
-
-        finish_gate.set()
-        renamed = await rename
+            commit_gate.set()
+            assert await asyncio.to_thread(committed.wait, 10)
+            after_commit = await client.get(base, headers=_as(ALICE))
+            assert after_commit.json()["name"] == "Gamma"
+        finally:
+            # Released and settled on every path, so a failed check leaves no rename waiting.
+            commit_gate.set()
+            finish_gate.set()
+            renamed = await rename
         assert renamed.status_code == 200, renamed.text
         assert (await client.get(base, headers=_as(ALICE))).json()["name"] == "Gamma"
 
@@ -2013,9 +2037,9 @@ async def test_a_write_admitted_as_owner_is_refused_after_ownership_becomes_unkn
             )
         )
         await held.entered.wait()
-        former_owner.notify_lost(space["id"])
+        await _notified(former_owner.notify_lost, space["id"])
         former_owner.answer = None
-        successor_owner.notify_acquired(space["id"])
+        await _notified(successor_owner.notify_acquired, space["id"])
         offset[0] += 46
         assert (
             await successor.post(
@@ -2370,11 +2394,11 @@ async def test_a_write_admitted_before_a_reacquisition_is_refused_after_it(
             )
             await held.entered.wait()
             if notifications == "applied":
-                owner.notify_lost(space["id"])
-                owner.notify_acquired(space["id"])
+                await _notified(owner.notify_lost, space["id"])
+                await _notified(owner.notify_acquired, space["id"])
                 gate.set()
             elif notifications == "loss-only":
-                owner.notify_lost(space["id"])  # owns() keeps answering True
+                await _notified(owner.notify_lost, space["id"])  # owns() keeps answering True
                 applied = await client.get(f"/v1/spaces/{space['id']}", headers=_as(ALICE))
                 assert applied.status_code == 200  # a request of the space applied the loss
                 gate.set()
@@ -2456,7 +2480,7 @@ async def test_repeated_cancellation_of_an_uncached_request_still_lets_cached_se
             headers=_as(ALICE),
         )
         record = created.json()["result"]
-        owner.notify_acquired(space["id"])  # grace period: this read is uncached
+        await _notified(owner.notify_acquired, space["id"])  # grace period: this read is uncached
 
         stalling["on"] = True
         reading = asyncio.create_task(
