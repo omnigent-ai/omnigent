@@ -8,7 +8,7 @@ import { SidebarDataProvider } from "@/hooks/useSidebarData";
 // The page composes several live data sources, so we mock at their seams:
 //  - `useConversations` (the session list + its paging drain),
 //  - `useCommentInbox` (the comment side of the inbox),
-//  - `getSession` / `approve` (per-session snapshot fetch + the verdict POST).
+//  - `getSessionSlim` / `approve` (per-session snapshot fetch + the verdict POST).
 // The pure assembly helper `collectInboxItems` and the display helpers are
 // left REAL, so raw events follow the production parse path. Native delivery
 // tests also use the real ApprovalCard; other prompts use an Accept-button stub.
@@ -135,7 +135,7 @@ vi.mock("@/lib/proactiveInbox", async (importActual) => ({
 // Real exports (ApiError, codes) so failure handling sees genuine error types.
 vi.mock("@/lib/sessionsApi", async (importActual) => ({
   ...(await importActual<typeof sessionsApi>()),
-  getSession: vi.fn(),
+  getSessionSlim: vi.fn(),
   approve: vi.fn(),
   fetchSessionItemsPage: vi.fn(),
   postEvent: vi.fn(),
@@ -273,9 +273,9 @@ beforeEach(() => {
   vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(proactiveInboxStub());
   vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([]));
   vi.mocked(commentInboxHook.useCommentInbox).mockReturnValue(commentInboxStub());
-  vi.mocked(sessionsApi.getSession).mockResolvedValue({
+  vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
     pendingElicitations: [],
-  } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+  } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>);
   vi.mocked(sessionsApi.approve).mockResolvedValue(
     {} as Awaited<ReturnType<typeof sessionsApi.approve>>,
   );
@@ -401,9 +401,9 @@ describe("InboxPage approval items", () => {
     // elicitation becomes a card; the first card is expanded by default.
     const row = conversation({ id: "sess_1", title: "My Session" });
     vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+    vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
       pendingElicitations: [rawElicitation("eli_1", "Approve this dangerous op?")],
-    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>);
     renderPage();
 
     expect(await screen.findByText("Approve this dangerous op?")).toBeInTheDocument();
@@ -424,7 +424,7 @@ describe("InboxPage approval items", () => {
     renderPage();
 
     expect(await screen.findByText("Nothing waiting on you")).toBeInTheDocument();
-    expect(sessionsApi.getSession).not.toHaveBeenCalled();
+    expect(sessionsApi.getSessionSlim).not.toHaveBeenCalled();
   });
 
   it("collapses an item when its toggle is clicked and hides the card", async () => {
@@ -432,9 +432,9 @@ describe("InboxPage approval items", () => {
     // (otherwise-default-expanded) first item so its ApprovalCard unmounts.
     const row = conversation({ id: "sess_1" });
     vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+    vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
       pendingElicitations: [rawElicitation("eli_1", "Claude wants to call **Bash**")],
-    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>);
     renderPage();
 
     const item = await screen.findByTestId("inbox-item");
@@ -465,13 +465,13 @@ describe("InboxPage approval items", () => {
   it("keeps a question card's answers when its row is collapsed and reopened", async () => {
     const row = conversation({ id: "sess_1" });
     vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+    vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
       pendingElicitations: [
         rawElicitation("eli_question", "Claude has questions", {
           ask_user_question: { questions: draftQuestions },
         }),
       ],
-    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>);
     renderPage();
 
     fireEvent.change(await screen.findByTestId("ask-user-question-custom-input"), {
@@ -492,9 +492,9 @@ describe("InboxPage approval items", () => {
     const message = "Agent wants to call sys_os_shell('ls **/vendor/**'). Approve?";
     const row = conversation({ id: "sess_1" });
     vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+    vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
       pendingElicitations: [rawElicitation("eli_1", message)],
-    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>);
     renderPage();
 
     const item = await screen.findByTestId("inbox-item");
@@ -509,14 +509,14 @@ describe("InboxPage approval items", () => {
     // WHY: a collapsed row must say what would run; "wants to call Bash" alone does not.
     const row = conversation({ id: "sess_1" });
     vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+    vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
       pendingElicitations: [
         rawElicitation("eli_1", "Claude wants to call **Bash**", {
           content_preview: 'Bash({"command": "git push origin release\\n# later"})',
           cwd: "/work/project",
         }),
       ],
-    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>);
     renderPage();
 
     const item = await screen.findByTestId("inbox-item");
@@ -533,9 +533,9 @@ describe("InboxPage approval items", () => {
     // verdict through `approve()` to the resolve-target session.
     const row = conversation({ id: "sess_1" });
     vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+    vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
       pendingElicitations: [rawElicitation("eli_1", "Approve this?")],
-    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>);
     saveAskUserQuestionDraft("eli_1", draftSignature, unsentDraft);
     renderPage();
 
@@ -553,14 +553,14 @@ describe("InboxPage approval items", () => {
   it("offers auto mode from a snapshot and sends the choice to the owning session", async () => {
     const row = conversation({ id: "parent" });
     vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+    vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
       pendingElicitations: [
         rawElicitation("eli_auto", "Claude needs permission", {
           target_session_id: "child",
           allow_auto_mode: true,
         }),
       ],
-    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>);
     renderPage();
 
     fireEvent.click(await screen.findByRole("button", { name: "Stub Auto Mode" }));
@@ -577,13 +577,13 @@ describe("InboxPage approval items", () => {
     const row = conversation({ id: "sess_directory" });
     const directories = ["/worktrees/branch", "/mount/real-branch"];
     vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+    vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
       pendingElicitations: [
         rawElicitation("eli_directory", "Claude wants to call **Edit**", {
           permission_directories: directories,
         }),
       ],
-    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>);
     renderPage();
 
     const button = await screen.findByRole("button", {
@@ -607,9 +607,9 @@ describe("InboxPage approval items", () => {
     // returns to pending and the user can retry.
     const row = conversation({ id: "sess_1" });
     vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+    vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
       pendingElicitations: [rawElicitation("eli_1", "Approve this?")],
-    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>);
     vi.mocked(sessionsApi.approve).mockRejectedValue(new Error("nope"));
     saveAskUserQuestionDraft("eli_1", draftSignature, unsentDraft);
     renderPage();
@@ -630,9 +630,9 @@ describe("InboxPage approval items", () => {
     // approve button reappears.
     const row = conversation({ id: "sess_1" });
     vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+    vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
       pendingElicitations: [rawElicitation("eli_1", "Approve this?")],
-    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>);
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
@@ -655,9 +655,9 @@ describe("InboxPage approval items", () => {
     // Simulate a snapshot refresh that still lists the same elicitation
     // (hook retry re-parked it). Update the row's updated_at so the
     // query key changes, which triggers a refetch with fresh data.
-    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+    vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
       pendingElicitations: [rawElicitation("eli_1", "Approve this?")],
-    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>);
     const updatedRow = conversation({ id: "sess_1", updated_at: 1_700_000_001 });
     vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([updatedRow]));
     rerender(
@@ -697,9 +697,9 @@ describe("InboxPage approval items", () => {
         </QueryClientProvider>
       );
     };
-    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+    vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
       pendingElicitations: [rawElicitation("eli_q1", "Which format?")],
-    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>);
     const { rerender } = render(page(1));
     await waitFor(() =>
       expect(screen.getByTestId("approval-card")).toHaveTextContent("Which format?"),
@@ -710,9 +710,9 @@ describe("InboxPage approval items", () => {
     await waitFor(() => expect(screen.queryByTestId("approval-card")).not.toBeInTheDocument());
 
     // The session asks again, with the same `updated_at`.
-    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+    vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
       pendingElicitations: [rawElicitation("eli_q2", "Ship it behind a flag?")],
-    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>);
     rerender(page(1));
     await waitFor(() =>
       expect(screen.getByTestId("approval-card")).toHaveTextContent("Ship it behind a flag?"),
@@ -747,17 +747,17 @@ describe("InboxPage approval items", () => {
         </QueryClientProvider>
       );
     };
-    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+    vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
       pendingElicitations: [rawElicitation("eli_q1", "Which format?")],
-    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>);
     const { rerender } = render(page(10));
     await waitFor(() =>
       expect(screen.getByTestId("approval-card")).toHaveTextContent("Which format?"),
     );
 
-    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+    vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
       pendingElicitations: [rawElicitation("eli_q2", "Ship it behind a flag?")],
-    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>);
     rerender(page(11));
     await waitFor(() =>
       expect(screen.getByTestId("approval-card")).toHaveTextContent("Ship it behind a flag?"),
@@ -770,11 +770,11 @@ describe("InboxPage approval items", () => {
     // must target that session, not the row it surfaced under.
     const row = conversation({ id: "parent" });
     vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+    vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
       pendingElicitations: [
         rawElicitation("eli_child", "Child approval?", { target_session_id: "child" }),
       ],
-    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>);
     renderPage();
 
     fireEvent.click(await screen.findByRole("button", { name: "Stub Accept" }));
@@ -790,9 +790,9 @@ describe("InboxPage approval items", () => {
     // not read as coming from a sub-agent.
     const row = conversation({ id: "parent" });
     vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+    vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
       pendingElicitations: [rawElicitation("eli_own", "Own approval?")],
-    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>);
     renderPage();
 
     expect(await screen.findByRole("button", { name: "Stub Accept" })).toBeInTheDocument();
@@ -890,9 +890,9 @@ describe("InboxPage leaves unread sessions to the sidebar", () => {
   it("still lists the approval of a session that also has unseen output", async () => {
     const row = unreadConversation({ pending_elicitations_count: 1 });
     vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+    vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
       pendingElicitations: [rawElicitation("eli_1", "Approve this?")],
-    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>);
     renderPage();
 
     expect(await screen.findByTestId("inbox-item")).toBeInTheDocument();
@@ -915,9 +915,9 @@ describe("InboxPage recency groups", () => {
     vi.mocked(commentInboxHook.useCommentInbox).mockReturnValue(
       commentInboxStub({ items: [unseenComment(nowSeconds - 30)] }),
     );
-    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+    vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
       pendingElicitations: [rawElicitation("eli_1", "Approve this?")],
-    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>);
     renderPage();
 
     await screen.findByTestId("inbox-item");
@@ -937,9 +937,9 @@ describe("InboxPage filter tabs", () => {
     vi.mocked(commentInboxHook.useCommentInbox).mockReturnValue(
       commentInboxStub({ items: [unseenComment()] }),
     );
-    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+    vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
       pendingElicitations: [rawElicitation("eli_1", "Approve this?")],
-    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>);
     renderPage();
   }
 
@@ -999,13 +999,13 @@ it.each(
     const row = conversation();
     vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
     let delivery = { state: "ready", attempt: "first", action: "accept" };
-    vi.mocked(sessionsApi.getSession).mockImplementation(
+    vi.mocked(sessionsApi.getSessionSlim).mockImplementation(
       async () =>
         ({
           pendingElicitations: [
             rawElicitation("eli_1", "Approve pwd", { native_delivery: delivery }),
           ],
-        }) as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>,
+        }) as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>,
     );
     const submissions: {
       resolve: (value: Awaited<ReturnType<typeof sessionsApi.approve>>) => void;
@@ -1066,9 +1066,11 @@ it("recovers a native request after an empty snapshot without reloading", async 
     }),
   ];
   let pendingElicitations = pending;
-  vi.mocked(sessionsApi.getSession).mockImplementation(
+  vi.mocked(sessionsApi.getSessionSlim).mockImplementation(
     async () =>
-      ({ pendingElicitations }) as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>,
+      ({ pendingElicitations }) as unknown as Awaited<
+        ReturnType<typeof sessionsApi.getSessionSlim>
+      >,
   );
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false, staleTime: 30_000, refetchOnWindowFocus: false } },
@@ -1144,9 +1146,9 @@ describe("interrupted runs", () => {
     vi.mocked(conversationsHook.useConversations).mockReturnValue(
       conversationsStub([approvalRow, row]),
     );
-    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+    vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
       pendingElicitations: [rawElicitation("eli_1", "Approve this?")],
-    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>);
     renderPage();
 
     expect(await screen.findByText("Approve this?")).toBeInTheDocument();
@@ -1672,9 +1674,9 @@ describe("InboxPage mark all as read", () => {
     vi.mocked(conversationsHook.useConversations).mockReturnValue(
       conversationsStub([unread, approval]),
     );
-    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+    vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
       pendingElicitations: [rawElicitation("eli_1", "Run the migration?")],
-    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>);
     vi.mocked(commentInboxHook.useCommentInbox).mockReturnValue(
       commentInboxStub({ items: [unseenComment()] }),
     );

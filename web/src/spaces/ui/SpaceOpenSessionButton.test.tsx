@@ -17,7 +17,7 @@ import * as sessionsApi from "@/lib/sessionsApi";
 
 vi.mock("@/lib/sessionsApi", async (importActual) => ({
   ...(await importActual<typeof sessionsApi>()),
-  getSession: vi.fn(),
+  getSessionSlim: vi.fn(),
   approve: vi.fn(),
 }));
 
@@ -158,7 +158,7 @@ describe("SpaceOpenSessionButton", () => {
   beforeEach(() => {
     vi.useFakeTimers();
     queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    vi.mocked(sessionsApi.getSession).mockReset();
+    vi.mocked(sessionsApi.getSessionSlim).mockReset();
     vi.mocked(sessionsApi.approve).mockReset();
   });
   afterEach(() => {
@@ -550,7 +550,7 @@ describe("SpaceOpenSessionButton", () => {
 
     it("opens a dropdown with the session's waiting options when Needs response is clicked, and submits the answer", async () => {
       vi.useRealTimers();
-      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+      vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
         id: "conv_wait",
         pendingElicitations: [
           {
@@ -583,14 +583,14 @@ describe("SpaceOpenSessionButton", () => {
       const trigger = badge()!;
       expect(trigger.tagName).toBe("BUTTON");
       // Does not fetch session prompts until the viewer clicks the chip.
-      expect(sessionsApi.getSession).not.toHaveBeenCalled();
+      expect(sessionsApi.getSessionSlim).not.toHaveBeenCalled();
 
       fireEvent.click(trigger);
       const popover = await screen.findByTestId("space-needs-response-popover");
       expect(
         await within(popover).findByText("Which format should we export?"),
       ).toBeInTheDocument();
-      expect(sessionsApi.getSession).toHaveBeenCalledWith("conv_wait");
+      expect(sessionsApi.getSessionSlim).toHaveBeenCalledWith("conv_wait");
 
       fireEvent.click(within(popover).getByRole("radio", { name: /Parquet/i }));
       fireEvent.click(within(popover).getByRole("button", { name: "Submit" }));
@@ -623,7 +623,7 @@ describe("SpaceOpenSessionButton", () => {
 
       const popover = await screen.findByTestId("space-needs-response-popover");
       expect(popover).toHaveTextContent(/Waiting for you in the agent's terminal/i);
-      expect(sessionsApi.getSession).not.toHaveBeenCalled();
+      expect(sessionsApi.getSessionSlim).not.toHaveBeenCalled();
       const openBtn = within(popover).getByRole("button", { name: "Open session" });
       fireEvent.click(openBtn);
       expect(onOpenSession).toHaveBeenCalledTimes(1);
@@ -631,7 +631,7 @@ describe("SpaceOpenSessionButton", () => {
 
     it("does not reopen automatically when the next prompt arrives after awaiting ends", async () => {
       vi.useRealTimers();
-      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+      vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
         id: "conv_cycle",
         pendingElicitations: [
           {
@@ -653,18 +653,18 @@ describe("SpaceOpenSessionButton", () => {
       await waitFor(() => expect(screen.queryByTestId("space-needs-response-popover")).toBeNull());
 
       // Next prompt arrives: badge returns, but dropdown stays closed until clicked again.
-      vi.mocked(sessionsApi.getSession).mockClear();
+      vi.mocked(sessionsApi.getSessionSlim).mockClear();
       act(() => {
         listSession({ id: "conv_cycle", status: "running", pending_elicitations_count: 1 });
       });
       await waitFor(() => expect(badge()).toHaveAttribute("data-state", "awaiting"));
       expect(screen.queryByTestId("space-needs-response-popover")).toBeNull();
-      expect(sessionsApi.getSession).not.toHaveBeenCalled();
+      expect(sessionsApi.getSessionSlim).not.toHaveBeenCalled();
     });
 
     it("keeps the dropdown open on Escape while an editor suggestions menu is open", async () => {
       vi.useRealTimers();
-      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+      vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
         id: "conv_esc",
         pendingElicitations: [
           {
@@ -697,7 +697,7 @@ describe("SpaceOpenSessionButton", () => {
     it("shows a fallback with Open session when loading pending prompts fails", async () => {
       vi.useRealTimers();
       const onOpenSession = vi.fn();
-      vi.mocked(sessionsApi.getSession).mockRejectedValue(new Error("offline"));
+      vi.mocked(sessionsApi.getSessionSlim).mockRejectedValue(new Error("offline"));
       listSession({ id: "conv_err", status: "running", pending_elicitations_count: 1 });
       renderButton({ sessionId: "conv_err", onOpenSession });
 
@@ -710,7 +710,7 @@ describe("SpaceOpenSessionButton", () => {
 
     it("still dismisses on Escape and outside click after expanding Show request on a file-edit approval", async () => {
       vi.useRealTimers();
-      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+      vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
         id: "conv_edit",
         pendingElicitations: [
           {
@@ -759,7 +759,7 @@ describe("SpaceOpenSessionButton", () => {
 
     it("supports numeric selection and Enter submission for a question inside the dropdown", async () => {
       vi.useRealTimers();
-      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+      vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
         id: "conv_keys",
         pendingElicitations: [
           {
