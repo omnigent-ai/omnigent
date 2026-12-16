@@ -1,5 +1,5 @@
 // Shared real-viewer and HTTP fixtures; faults and assertions stay in each journey.
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, vi } from "vitest";
@@ -187,8 +187,8 @@ export function mount(
   );
   return client;
 }
-export async function mode(name: string) {
-  const button = await screen.findByRole("button", { name: /View mode:/ });
+export async function mode(name: string, container = document.body) {
+  const button = await within(container).findByRole("button", { name: /View mode:/ });
   if (button.getAttribute("aria-label") === `View mode: ${name}`) return;
   fireEvent.pointerDown(button, { button: 0, ctrlKey: false });
   fireEvent.click(await screen.findByRole("menuitem", { name }));
@@ -214,8 +214,8 @@ export async function edit(text = "Retain my edit. ") {
   await screen.findByText(/Unsaved changes/);
   return current;
 }
-export async function select(start: number, end: number) {
-  await mode("Source");
+export async function select(start: number, end: number, toolbar?: HTMLElement) {
+  await mode("Source", toolbar);
   const line = await waitFor(() => {
     const found = screen.getByRole("dialog").querySelector('[data-line="1"]');
     if (!found) throw new Error("Source not loaded");

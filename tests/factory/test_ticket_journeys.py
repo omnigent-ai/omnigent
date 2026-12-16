@@ -16,7 +16,7 @@ import sqlalchemy as sa
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
-from omnigent.db.db_models import SqlProjectTicket
+from omnigent.db.db_models import SqlProjectTicket, SqlProjectTicketSession
 from omnigent.errors import OmnigentError
 from omnigent.factory import ticket_store, tickets
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
@@ -1383,20 +1383,6 @@ async def test_list_card_status_preserves_session_privacy(
     await board.request("PATCH", f"/{ticket['id']}", remove_labels=["needs-human"])
     answered = (await board.request("GET"))["data"][0]["card_status"]["agents"]
     assert not any(agent["raised_ask"] or agent["can_respond"] for agent in answered)
-    # Idle sessions fill the sample while the oldest link, outside it, still runs: no stall claim.
-    from omnigent.factory.assignees import identity_assignee
-
-    for session_id in linked[1:]:
-        sessions.set_session_live_status(session_id, "idle")
-    await board.request(
-        "PATCH",
-        f"/{ticket['id']}",
-        add_labels=[{"key": "assignee", "value": identity_assignee(role.id)}],
-    )
-    quiet = (await board.request("GET"))["data"][0]["card_status"]
-    assert quiet["agents_total"] == 4 and len(quiet["agents"]) == 3
-    assert quiet["stall"] is None
-    answered = quiet["agents"]
 
     if ask_reason == "question" and not archived:
         for count in (500, 501):
@@ -1480,7 +1466,17 @@ async def test_list_card_wait_contract(board: Any, reason: Any, waiting: Any, ki
 
 
 @pytest.mark.parametrize(
-    "scenario", ["quiet", "moving", "reminded", "waiting", "subagents", "failed-background"]
+    "scenario",
+    [
+        "quiet",
+        "moving",
+        "reminded",
+        "waiting",
+        "untimed-wait",
+        "subagents",
+        "failed-background",
+        "overflow",
+    ],
 )
 async def test_list_card_stall_clock_follows_the_scanner(
     board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, scenario: str
@@ -1499,6 +1495,8 @@ async def test_list_card_stall_clock_follows_the_scanner(
     labels = [{"key": "assignee", "value": identity_assignee(role.id)}]
     if scenario == "waiting":
         labels.append({"key": "waiting", "value": "2030-01-01T10:00Z Later"})
+    if scenario == "untimed-wait":
+        labels.append({"key": "waiting", "value": "tomorrow Check the schema"})
     ticket = board.factory.tickets.create_ticket(
         board.project,
         title="Stuck work",
@@ -1510,7 +1508,7 @@ async def test_list_card_stall_clock_follows_the_scanner(
     monkeypatch.setattr(ticket_store, "now_epoch", real_now)
     if scenario == "moving":
         await board.request("POST", f"/{ticket.id}/comments", text="Still on it")
-    if scenario in ("subagents", "failed-background"):
+    if scenario in ("subagents", "failed-background", "overflow"):
         from omnigent.db.utils import now_epoch
         from omnigent.stores.conversation_store.sqlalchemy_store import (
             SqlAlchemyConversationStore,
@@ -1519,17 +1517,32 @@ async def test_list_card_stall_clock_follows_the_scanner(
 
         # The one linked session is waiting on its sub-agents, or its turn failed while its
         # background work still runs: either way, work is still going on.
+        # For overflow, three readable idle sessions fill the card's sample while the oldest
+        # link, outside it, still runs.
         sessions = SqlAlchemyConversationStore(db_uri)
-        session_id = _seed_session(db_uri, ALICE)
-        sessions.set_conversation_project(session_id, board.project)
-        sessions.set_runner_id(session_id, "busy-runner")
-        if scenario == "subagents":
-            sessions.set_session_live_status(session_id, "waiting")
-        else:
-            sessions.set_session_live_status(session_id, "failed")
-            sessions.set_background_work_running(session_id, True, runner_id="busy-runner")
+        states = {
+            "subagents": ["waiting"],
+            "failed-background": ["failed"],
+            "overflow": ["running", "idle", "idle", "idle"],
+        }[scenario]
+        linked = []
+        for state in states:
+            session_id = _seed_session(db_uri, ALICE)
+            linked.append(session_id)
+            sessions.set_conversation_project(session_id, board.project)
+            sessions.set_runner_id(session_id, "busy-runner")
+            sessions.set_session_live_status(session_id, state)
+            if scenario == "failed-background":
+                sessions.set_background_work_running(session_id, True, runner_id="busy-runner")
+            await board.request("PUT", f"/{ticket.id}/sessions/{session_id}")
+            # Links are sampled newest first, so each one is made a second after the last.
+            with board.factory.tickets._engine.begin() as connection:
+                connection.execute(
+                    sa.update(SqlProjectTicketSession)
+                    .where(SqlProjectTicketSession.session_id == session_id)
+                    .values(created_at=now_epoch() + len(linked))
+                )
         sessions.touch_runner_liveness(["busy-runner"], now_epoch())
-        await board.request("PUT", f"/{ticket.id}/sessions/{session_id}")
     if scenario == "reminded":
         board.factory.tickets.append_scan_reminder(
             ticket,
@@ -1539,8 +1552,16 @@ async def test_list_card_stall_clock_follows_the_scanner(
         )
     listed = (await board.request("GET"))["data"][0]
     stall = listed["card_status"]["stall"]
-    if scenario in ("waiting", "subagents", "failed-background"):
+    if scenario == "overflow":
+        assert listed["card_status"]["agents_total"] == 4 and stall is None
+        # With the running session unlinked, every link is in view and idle.
+        await board.request("DELETE", f"/{ticket.id}/sessions/{linked[0]}")
+        assert (await board.request("GET"))["data"][0]["card_status"]["stall"] is not None
+    elif scenario in ("waiting", "subagents", "failed-background"):
         assert stall is None
+    elif scenario == "untimed-wait":
+        # An untimed wait's clock runs from the last activity, and shows the day it waits.
+        assert stall == {"idle_since": long_ago, "after_s": 24 * 3600}
     elif scenario == "quiet" or scenario == "reminded":
         assert stall == {"idle_since": long_ago, "after_s": 1800}
     else:
@@ -1567,10 +1588,10 @@ async def test_list_card_stall_reads_stay_flat_as_the_page_grows(board: Any, db_
                 labels=[{"key": "assignee", "value": identity_assignee(role.id)}],
             )
 
-    async def selects() -> list[str]:
+    async def selects(stalled: bool = True) -> list[str]:
         with recorded_statements(db_uri) as observed:
             listed = await board.request("GET", "?limit=100")
-        assert all(row["card_status"]["stall"] for row in listed["data"])
+        assert all(bool(row["card_status"]["stall"]) is stalled for row in listed["data"])
         return [sql for sql in observed if sql.lstrip().upper().startswith("SELECT")]
 
     file_stalled_cards(1)
@@ -1581,6 +1602,14 @@ async def test_list_card_stall_reads_stay_flat_as_the_page_grows(board: Any, db_
     assert len(hundred_cards) == len(one_card), hundred_cards
     # The page's own role reads; the stall check reuses them instead of adding a fourth.
     assert sum("project_identities" in sql for sql in one_card) == 3, one_card
+    # The stall clock's whole cost is its one batched activity read, as the PR promises.
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+    SqlAlchemyProjectStore(db_uri).update(
+        board.project, user_id=ALICE, config={"reliability": {"enabled": False}}
+    )
+    without_stalls = await selects(stalled=False)
+    assert len(hundred_cards) - len(without_stalls) == 1, without_stalls
 
 
 @pytest.mark.parametrize("count", [1, 100])
@@ -1648,8 +1677,8 @@ async def test_list_card_query_budget_is_constant(
         return [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
 
     extra = len(selects(observed)) - len(selects(baseline))
-    assert extra == {"direct": 11, "project": 15, "restricted": 18}[access_mode], selects(observed)
-    assert len(selects(observed)) == {"direct": 15, "project": 21, "restricted": 24}[access_mode]
+    assert extra == {"direct": 11, "project": 15, "restricted": 17}[access_mode], selects(observed)
+    assert len(selects(observed)) == {"direct": 15, "project": 21, "restricted": 23}[access_mode]
     assert len(listed["data"]) == count
     assert all(row["card_status"]["agents_total"] == 4 for row in listed["data"])
     assert all(len(row["card_status"]["agents"]) == 3 for row in listed["data"])

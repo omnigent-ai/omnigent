@@ -92,6 +92,10 @@ const RESTORED =
 const HOST_OFFLINE = /host for this session is offline/i;
 const HOST_OFFLINE_ERROR =
   "The session's host is offline, so this wasn't sent. Retry once it's back.";
+// The plain refusal while the sandbox starts; one carrying the provider's advice shows as is.
+const SANDBOX_STARTING = /^The session's sandbox is still starting; try again shortly\.$/i;
+const SANDBOX_STARTING_ERROR =
+  "The session's sandbox is still starting, so this wasn't sent. Retry once it's ready.";
 const LOOK = "Look in the chat: if it isn't there, Retry sends it.";
 const STALLED = `The server didn't answer, so this may have reached the agent. ${LOOK}`;
 
@@ -294,6 +298,7 @@ async function postableNow(
 function failureMessage(failure: string, refused: boolean): string {
   if (!refused) return `Couldn't tell whether this reached the agent (${failure}). ${LOOK}`;
   if (HOST_OFFLINE.test(failure)) return HOST_OFFLINE_ERROR;
+  if (SANDBOX_STARTING.test(failure)) return SANDBOX_STARTING_ERROR;
   return `Couldn't send: ${failure}`;
 }
 

@@ -318,9 +318,10 @@ export interface Conversation {
    * `runner_online: false`, `host_online: true`. `null` when the session
    * has no `host_id` (not host-bound). Emitted alongside `runner_online`
    * by `GET /v1/sessions`, `GET /v1/sessions/{id}`, the
-   * `WS /v1/sessions/updates` stream, and `GET /health`. Used only by the
+   * `WS /v1/sessions/updates` stream, and `GET /health`. Used by the
    * open-session view to pick the right message when `runner_online` is
-   * false (host up vs. host down); absent (`undefined`) on older servers.
+   * false (host up vs. host down), and by the background queue flush to
+   * release sends held for an offline host; absent (`undefined`) on older servers.
    */
   host_online?: boolean | null;
   /**
@@ -390,6 +391,12 @@ export interface Conversation {
    * Per-viewer; lifts the active-row dot suppression on the client.
    */
   viewer_unread?: boolean;
+  /**
+   * Epoch-microsecond revision of the requesting user's latest read-state
+   * write, so the read-state mirror can apply a newer read or "Mark as
+   * unread" from another device and ignore an older value.
+   */
+  viewer_read_state_revision?: number | null;
   /**
    * Excerpt of the chat content that matched the current `search_query`,
    * centered on the match with `…` marking elided ends. Present only on

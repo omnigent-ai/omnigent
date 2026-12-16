@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
 from omnigent.factory.assignees import assigned_identity, assigned_person
@@ -16,6 +17,8 @@ from omnigent.factory.assignees import assigned_identity, assigned_person
 DEFAULT_STALL_MINUTES = 30
 WAITING_LABEL = "waiting"
 NEEDS_HUMAN_LABEL = "needs-human"
+#: An untimed wait stays quiet until this long after its ticket's last genuine activity.
+UNTIMED_WAIT_QUIET_SECONDS = 24 * 3600
 
 
 def system_event(event: Any) -> bool:
@@ -114,19 +117,62 @@ def stall_watched(
     roles: Mapping[str, str],
     *,
     linked: bool,
+    prose_wait_ok: bool = False,
 ) -> bool:
     """Whether a reminder can name this ticket if it goes quiet.
 
     :param watched: The stages a reminder watches, by id.
     :param roles: The project's role names by id.
     :param linked: Whether the ticket has at least one linked session.
+    :param prose_wait_ok: Allow a role's initial-stage wait with no parsed timestamp.
     """
-    if stage_id not in watched or _asked_or_waiting(labels):
+    if stage_id not in watched or any(label.get("key") == NEEDS_HUMAN_LABEL for label in labels):
         return False
+    if any(label.get("key") == WAITING_LABEL for label in labels):
+        return prose_wait_ok and assignee_role(labels) in roles
     handled = bool(assignee_person(labels)) and bool(agent_label(labels))
     if assignee_role(labels) in roles or handled:
         return True
     return needs_link(labels, stage_id, watched) and linked
+
+
+def parse_wait(labels: Sequence[Mapping[str, Any]]) -> tuple[str, float, str] | None:
+    """Read a waiting timestamp with an explicit timezone and its optional note."""
+    for label in labels:
+        if label["key"] != "waiting":
+            continue
+        raw = label.get("value", "")
+        when, _, note = raw.strip().partition(" ")
+        try:
+            parsed = datetime.fromisoformat(when)
+            # Never guess the setter's timezone; retain ambiguous waits for correction.
+            if parsed.tzinfo is not None:
+                return raw, parsed.timestamp(), note.strip()
+        except (ValueError, OverflowError):
+            pass
+    return None
+
+
+def untimed_wait_watched(
+    labels: Sequence[Mapping[str, Any]],
+    stage_id: str,
+    first_stage_id: str,
+    watched: Mapping[str, str],
+    roles: Mapping[str, str],
+) -> bool:
+    """A role's wait past the first stage that no ISO time can time.
+
+    Such a wait stays quiet for UNTIMED_WAIT_QUIET_SECONDS after the ticket's last genuine
+    activity, then the stall path reminds the role.
+    """
+    return (
+        stage_id != first_stage_id
+        and stage_id in watched
+        and assignee_role(labels) in roles
+        and any(label.get("key") == WAITING_LABEL for label in labels)
+        and parse_wait(labels) is None
+        and not any(label.get("key") == NEEDS_HUMAN_LABEL for label in labels)
+    )
 
 
 def genuine_activity(events: Iterable[Any]) -> Any | None:

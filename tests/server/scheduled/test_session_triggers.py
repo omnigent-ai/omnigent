@@ -133,6 +133,123 @@ def test_filters_narrow_the_sessions_that_fire(stores: _Stores) -> None:
     assert [e["session_id"] for e in stores.events(by_project)] == [match.id]
 
 
+@pytest.mark.parametrize("task_count", [4, 32])
+@pytest.mark.parametrize("event_kind", ["session", "ticket"])
+def test_cached_triggers_are_validated_once_for_repeated_unrelated_events(
+    stores: _Stores,
+    monkeypatch: pytest.MonkeyPatch,
+    db_uri: str,
+    task_count: int,
+    event_kind: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from types import SimpleNamespace
+
+    from omnigent.factory.runtime import TicketActivityChange
+    from tests._helpers.statements import recorded_statements
+
+    monkeypatch.setattr(session_triggers, "_TASK_LIST_TTL_SECONDS", float("inf"))
+    for _ in range(task_count):
+        stores.task(events=["ticket.ask" if event_kind == "session" else "turn.completed"])
+    if event_kind == "ticket":
+        # An unrelated ticket hint must not reach any Factory reads.
+        factory = SimpleNamespace(on_ticket_events=lambda _: lambda: None)
+        session_triggers.configure(
+            stores.tasks, stores.conversations, stores.permissions, factory_runtime=factory
+        )
+    validations = 0
+    parse = session_triggers.parse_session_trigger
+
+    def counted_parse(config: dict[str, Any] | None) -> Any:
+        nonlocal validations
+        validations += 1
+        return parse(config)
+
+    monkeypatch.setattr(session_triggers, "parse_session_trigger", counted_parse)
+    with recorded_statements(db_uri) as statements:
+        for index in range(16):
+            if event_kind == "session":
+                _notify("turn.completed", "a" * 32, occurrence=f"r{index}")
+            else:
+                future = session_triggers.notify_ticket_change(
+                    TicketActivityChange(0, "a" * 32, "b" * 32, index)
+                )
+                assert future is not None
+                future.result(timeout=10)
+    # Unrelated events read neither a session nor runs, and reuse the task snapshot.
+    reads = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
+    assert len(reads) == 1 and "FROM scheduled_tasks" in reads[0], reads
+    assert "Could not record omnigent-triggered runs" not in caplog.text
+    assert stores.tasks.list_pending_runs() == []
+    assert validations == task_count
+
+
+def test_cached_trigger_candidates_remain_workspace_scoped(stores: _Stores) -> None:
+    from omnigent.db.db_models import workspace_scope
+
+    scenarios = []
+    for workspace_id, event_type in ((1, "turn.completed"), (2, "session.renamed")):
+        with workspace_scope(workspace_id):
+            stores.permissions.ensure_user(ALICE)
+            task = stores.task(events=[event_type])
+            conv = stores.session()
+            scenarios.append((workspace_id, event_type, task, conv))
+    for index in range(2):
+        for workspace_id, event_type, task, conv in scenarios:
+            with workspace_scope(workspace_id):
+                _notify(event_type, conv.id, occurrence=f"r{index}")
+                assert len(stores.events(task)) == index + 1
+
+
+@pytest.mark.parametrize("refresh", ["invalidate", "expire"])
+def test_cached_trigger_candidates_refresh_after_an_edit(
+    stores: _Stores, monkeypatch: pytest.MonkeyPatch, refresh: str
+) -> None:
+    monkeypatch.setattr(session_triggers, "_TASK_LIST_TTL_SECONDS", 3600)
+    task = stores.task(events=["ticket.ask"])
+    conv = stores.session()
+    _notify("turn.completed", conv.id, occurrence="before_edit")
+    stores.tasks.update(
+        task.id, trigger_config={"provider": "omnigent", "events": ["turn.completed"]}
+    )
+    _notify("turn.completed", conv.id, occurrence="before_refresh")
+    assert stores.events(task) == []
+    if refresh == "invalidate":
+        session_triggers.invalidate_tasks()
+    else:
+        monkeypatch.setattr(session_triggers, "_TASK_LIST_TTL_SECONDS", 0)
+    _notify("turn.completed", conv.id, occurrence="after_refresh")
+    _notify("turn.completed", conv.id, occurrence="after_refresh")
+    assert stores.events(task) == [{"type": "turn.completed", "session_id": conv.id}]
+
+
+@pytest.mark.parametrize("source", ["created", "continued"])
+def test_unreadable_trigger_rows_still_prevent_automation_loops(
+    stores: _Stores, caplog: pytest.LogCaptureFixture, source: str
+) -> None:
+    continued = stores.session()
+    unreadable = stores.task(
+        events=["unknown.event"],
+        **(
+            {"session_mode": "continue", "session_id": continued.id}
+            if source == "continued"
+            else {}
+        ),
+    )
+    listener = stores.task(events=["turn.completed", "turn.failed"])
+    conv = (
+        continued
+        if source == "continued"
+        else stores.session(labels={SCHEDULED_TASK_ORIGIN_LABEL_KEY: unreadable.id})
+    )
+    _notify("turn.completed", conv.id, occurrence="routine")
+    assert stores.events(listener) == []
+    _notify("turn.failed", conv.id, occurrence="failure")
+    assert stores.events(listener) == [{"type": "turn.failed", "session_id": conv.id}]
+    assert stores.events(unreadable) == []
+    assert "Ignoring a session trigger that no longer validates" in caplog.text
+
+
 def test_one_tasks_recording_failure_leaves_later_matches_their_run(
     monkeypatch: pytest.MonkeyPatch, stores: _Stores
 ) -> None:
@@ -997,6 +1114,43 @@ def test_configuring_triggers_while_off_makes_no_worker(db_uri: str) -> None:
     assert session_triggers._worker is None
 
 
+def test_ticket_writes_record_themselves_only_without_a_ticket_listener(db_uri: str) -> None:
+    # With the listener recording writes, a request recording them too would double each run.
+    from types import SimpleNamespace
+
+    stores = _Stores(db_uri)
+    listeners: list[Any] = []
+    # Only the listener subscription is read; a full runtime needs Factory's stores.
+    runtime: Any = SimpleNamespace(
+        on_ticket_events=lambda listener: listeners.append(listener) or (lambda: None)
+    )
+    try:
+        session_triggers.configure(
+            stores.tasks, stores.conversations, stores.permissions, factory_runtime=runtime
+        )
+        assert listeners and not session_triggers.records_ticket_writes()
+        session_triggers.configure(
+            stores.tasks,
+            stores.conversations,
+            stores.permissions,
+            factory_runtime=runtime,
+            listen_for_tickets=False,
+        )
+        assert session_triggers.records_ticket_writes()
+        session_triggers.configure(
+            stores.tasks,
+            stores.conversations,
+            stores.permissions,
+            factory_runtime=runtime,
+            is_enabled=lambda: False,
+            listen_for_tickets=False,
+        )
+        assert not session_triggers.records_ticket_writes()
+    finally:
+        session_triggers.configure(None)
+    assert not session_triggers.records_ticket_writes()
+
+
 def test_an_oversized_raw_collection_is_refused_before_its_items_are_validated() -> None:
     from pydantic import ValidationError
 
@@ -1299,3 +1453,19 @@ def test_a_task_whose_events_go_out_alone_keeps_the_lower_cap(
     assert len([run for run in runs if run.status == "scheduled"]) == recorded
     skips = [run.error_code for run in runs if run.status == "skipped"]
     assert skips == ([] if recorded == 11 else ["rate_limited"])
+
+
+def test_the_recorders_grouping_is_independent_of_the_scheduler_wake(stores: _Stores) -> None:
+    # The project recorder sizes its cap to the build's grouped executor, while a session
+    # scheduler that doesn't group keeps the ungrouped cap, whatever the recorder says.
+    task = stores.task(events=["ticket.created"])
+    session_triggers.configure(
+        stores.tasks, stores.conversations, stores.permissions, groups_events=True
+    )
+    assert session_triggers.max_event_runs_per_minute(task) == 60
+    session_triggers.configure(stores.tasks, stores.conversations, stores.permissions)
+    session_triggers.install_scheduler_wake(lambda: None, groups_events=False)
+    try:
+        assert session_triggers.max_event_runs_per_minute(task) == 10
+    finally:
+        session_triggers.install_scheduler_wake(None)

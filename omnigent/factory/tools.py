@@ -15,9 +15,11 @@ own. A side chat of a role's session (the Lead or an identity) keeps the role's
 persona but not its authority, so it reads and comments but makes no coordination
 writes.
 
-Deleting, retiring and restoring identities, and choosing the router or the reviewers,
-take the owner in person, so no tool offers them. File names and contents that people and
-agents wrote come back inside the fence for file data, marked as data, not instructions.
+Deleting, retiring and restoring identities, and choosing the router, take the owner in
+person, so no tool offers them. Choosing the reviewers does too, except that the Lead's own
+session may choose them once, while the project has none, so setting up a project needs no
+manual step. File names and contents that people and agents wrote come back inside the
+fence for file data, marked as data, not instructions.
 """
 
 from __future__ import annotations
@@ -27,10 +29,11 @@ import json
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from omnigent.debug_logging import add_audit_attrs
 from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import file_comments, file_folders, files, identities, tickets
@@ -40,10 +43,17 @@ from omnigent.factory.file_routes import LinkCreate, LinkEdit
 from omnigent.factory.helper_limit import MAX_CONCURRENT_HELPERS_SETTING, max_concurrent_helpers
 from omnigent.factory.identity_routes import IdentityCreate, IdentityEdit
 from omnigent.factory.identity_sessions import replace_identity_session, start_identity_session
-from omnigent.factory.identity_store import IDENTITY_PAGE_MAX, api_identity_id, identity_key
+from omnigent.factory.identity_store import (
+    IDENTITY_PAGE_MAX,
+    LEAD_IDENTITY_UUID,
+    REVIEWER_IDENTITY_MAX,
+    api_identity_id,
+    identity_key,
+)
 from omnigent.factory.intake import FileTicket, file_ticket
 from omnigent.factory.notifications import tool_turn
 from omnigent.factory.project_settings import factory_settings
+from omnigent.factory.router_source import require_router_source
 from omnigent.factory.session_control import interrupt_session
 from omnigent.factory.stages import project_stages
 from omnigent.factory.ticket_routes import (
@@ -56,7 +66,7 @@ from omnigent.factory.ticket_routes import (
 from omnigent.factory.ticket_store import EVENT_PAGE_MAX, TICKET_PAGE_MAX
 from omnigent.factory.work_rules import WORK_RULES_SETTING, project_work_rules
 from omnigent.runtime.content_resolver import MAX_TEXT_UPLOAD_BYTES
-from omnigent.server.auth import LEVEL_READ
+from omnigent.server.auth import LEVEL_MANAGE, LEVEL_READ
 from omnigent.server.project_text_refresh import refresh_after_project_text_edit
 from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
@@ -142,6 +152,10 @@ class _SessionUnlink(_TicketRef):
 
 class _SessionInterrupt(_Arguments):
     session_id: str = Id
+
+
+class _ReviewerSet(_Arguments):
+    identity_ids: list[Annotated[str, Id]] = Field(min_length=1, max_length=REVIEWER_IDENTITY_MAX)
 
 
 class _IdentityPage(_Arguments):
@@ -299,6 +313,30 @@ def _in_thread(action: Callable[..., Any], *names: str, **fixed: Any) -> _Run:
     return run
 
 
+_RECEIPT_TICKET_KEYS = ("id", "number", "title", "stage_id", "labels", "last_position")
+_RECEIPT_EVENT_KEYS = ("id", "position", "kind")
+
+
+def _write_receipt(result: Any) -> Any:
+    """A board write's receipt: the ticket's identity and place, and the new comment's
+    id and position. The ticket's description and state come from ``ticket_get``."""
+    if isinstance(result, dict) and "comment" in result:
+        return {
+            "ticket": {key: result["ticket"][key] for key in _RECEIPT_TICKET_KEYS},
+            "comment": {key: result["comment"][key] for key in _RECEIPT_EVENT_KEYS},
+        }
+    return {key: result[key] for key in _RECEIPT_TICKET_KEYS}
+
+
+def _receipted(action: Callable[..., Any], *names: str) -> _Run:
+    run = _in_thread(action, *names)
+
+    async def receipt(call: _Call, arguments: BaseModel) -> Any:
+        return _write_receipt(await run(call, arguments))
+
+    return receipt
+
+
 async def _update_identity(call: _Call, arguments: BaseModel) -> Any:
     """Update an identity, then carry a changed name or persona into its running sessions."""
     assert isinstance(arguments, _IdentityUpdate)
@@ -382,6 +420,47 @@ async def _unlink(call: _Call, arguments: BaseModel) -> dict[str, Any]:
         arguments.session_id,
     )
     return {"removed": removed}
+
+
+async def _set_reviewers(call: _Call, arguments: BaseModel) -> dict[str, Any]:
+    """Choose the project's reviewers from the Lead's own session, for the owner."""
+    assert isinstance(arguments, _ReviewerSet)
+    refusal = OmnigentError(
+        "Only the project's Lead, in its own session, can choose the project's reviewers",
+        code=ErrorCode.FORBIDDEN,
+    )
+    request = call.request
+    if request is None:
+        raise refusal
+
+    def choose() -> dict[str, Any]:
+        source, project = require_router_source(
+            request,
+            call.factory,
+            call.caller,
+            action="Choosing the project's reviewers",
+            refusal=refusal,
+        )
+        if identities.router_identity(call.factory, project) != LEAD_IDENTITY_UUID:
+            raise refusal
+        # It acts for the person who asked, who needs the access the route needs.
+        asker = call.factory.project_level(project, call.caller.user_id)
+        if asker is None or asker < LEVEL_MANAGE:
+            raise OmnigentError(
+                "Choosing the project's reviewers needs a Manager or the owner to ask",
+                code=ErrorCode.FORBIDDEN,
+            )
+        add_audit_attrs(
+            factory_tool="reviewer_set",
+            source_session_id=source.id,
+            asker_user_id=call.caller.user_id or "",
+            reviewer_identity_ids=",".join(arguments.identity_ids),
+        )
+        return identities.set_reviewer(
+            call.factory, call.caller, arguments.identity_ids, by_lead=True
+        )
+
+    return await asyncio.to_thread(choose)
 
 
 async def _interrupt(call: _Call, arguments: BaseModel) -> dict[str, Any]:
@@ -599,9 +678,10 @@ TOOLS: tuple[_Tool, ...] = (
         "File a ticket; only title is needed. It starts in the first stage; labels, "
         "related tickets or a later stage need Editor. Tickets outlive sessions and "
         "can't be deleted. Optional external_ref is an HTTP or HTTPS URL saved as a ticket link. "
-        "Returns the ticket with completed_at, as ticket_get does." + _SCOPE,
+        "Returns a receipt: the ticket's id, number, title, stage_id, labels and "
+        "last_position. ticket_get reads the whole ticket." + _SCOPE,
         TicketCreate,
-        _in_thread(tickets.create_ticket),
+        _receipted(tickets.create_ticket),
     ),
     _Tool(
         "ticket_update",
@@ -609,18 +689,20 @@ TOOLS: tuple[_Tool, ...] = (
         "work opened as outputs (Editor). A sign-off needs its giver: product-ok, risk-ok "
         "and push-ok a Manager in person, owner-ok the owner in person, and approved the "
         "owner or a current project Reviewer using its own uncapped Manager authority. "
-        "The asker is recorded for audit. Returns "
-        "the ticket with completed_at, as ticket_get does." + _SCOPE,
+        "The asker is recorded for audit. Returns a receipt: the ticket's id, number, "
+        "title, stage_id, labels and last_position. ticket_get reads the whole ticket." + _SCOPE,
         _TicketUpdate,
-        _in_thread(tickets.update_ticket, "ticket_id"),
+        _receipted(tickets.update_ticket, "ticket_id"),
     ),
     _Tool(
         "ticket_comment",
         "Comment on a ticket, listing any pull requests it reports as outputs. A final "
         "update, for the human, needs Editor and a ticket in one of its end stages. "
-        "Returns the ticket, with completed_at, and the comment." + _SCOPE,
+        "Returns a receipt: the ticket's id, number, title, stage_id, labels and "
+        "last_position, and the comment's id, position and kind. ticket_get reads the whole "
+        "ticket." + _SCOPE,
         _TicketComment,
-        _in_thread(tickets.comment_on_ticket, "ticket_id"),
+        _receipted(tickets.comment_on_ticket, "ticket_id"),
     ),
     _Tool(
         "ticket_link_session",
@@ -725,6 +807,16 @@ TOOLS: tuple[_Tool, ...] = (
         "its status (Editor). You can't rewrite or delete a comment." + _SCOPE,
         _FileComments,
         _file_comments,
+    ),
+    _Tool(
+        "reviewer_set",
+        "Choose the project's reviewers, the roles whose sessions may approve changes: "
+        "their identity ids, the first one getting work that goes to one reviewer. Only the "
+        "Lead's own session may call, for a Manager or the owner, and only while the project "
+        "has no reviewer; it can't name the Lead. After that, the owner changes them in the "
+        "Team panel." + _SCOPE,
+        _ReviewerSet,
+        _set_reviewers,
     ),
     _Tool(
         "session_interrupt",

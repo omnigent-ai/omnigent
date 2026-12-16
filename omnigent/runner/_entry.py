@@ -1856,7 +1856,7 @@ async def _resolve_agent_spec_from_server(
         requested agent.
     :raises AgentSpecFetchError: For transport errors, credential failures, 5xx
         responses or a rate limit that outlasts the wait.
-    :raises RuntimeError: For other non-200 responses except 404.
+    :raises RuntimeError: For other non-200 responses or a redacted bundle.
     """
     from omnigent.automations_availability import (
         ACCEPTED_TOOL_GROUPS_HEADER,
@@ -1904,6 +1904,11 @@ async def _resolve_agent_spec_from_server(
         if resp.is_server_error or resp.status_code == 429:
             raise AgentSpecFetchError(message)
         raise RuntimeError(message)
+    if resp.headers.get("X-Agent-Bundle-Redacted", "false").strip().lower() != "false":
+        raise RuntimeError(
+            f"spec_resolver: GET {path} returned a redacted agent bundle; "
+            "the runner's credentials lack edit access to the session"
+        )
     return await spec_cache.resolve(resp, agent_id)
 
 

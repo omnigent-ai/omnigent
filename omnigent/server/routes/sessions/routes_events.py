@@ -15,6 +15,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal, Never, cast
 
+import cachetools
 import httpx
 from fastapi import (
     APIRouter,
@@ -216,6 +217,7 @@ from omnigent.server.routes._sessions.common import (
 )
 from omnigent.server.routes._sessions.helpers import (
     _TUI_INJECT_FORWARD_TIMEOUT_S,
+    ManagedLaunchWaitTimeoutError,
     SessionLiveness,
     _apply_pending_policy_ask_writes,
     _await_settled_managed_launch,
@@ -405,7 +407,22 @@ _retry_recovery_tasks: WorkspaceScopedCache[_RetryFlight, asyncio.Task[dict[str,
 # One background start per Lead that a Slack forward found without a connected runner.
 _forward_starts: WorkspaceScopedCache[str, asyncio.Task[None]] = WorkspaceScopedCache()
 # Each Lead's failed starts in a row and when the next may run, as unattended relaunches back off.
-_forward_start_failures: WorkspaceScopedCache[str, tuple[int, float]] = WorkspaceScopedCache()
+# Bounded like this module's other per-session caches; an evicted Lead just starts again.
+_forward_start_failures: WorkspaceScopedCache[str, tuple[int, float]] = WorkspaceScopedCache(
+    lambda: cachetools.LRUCache(maxsize=2048)
+)
+# The clock those backoffs run on.
+_forward_clock = time.monotonic
+
+
+def _forward_start_due(session_id: str) -> bool:
+    """Whether a forward may start this Lead now: no start of it is running or backing off."""
+    running = _forward_starts.get(session_id)
+    if running is not None and not running.done():
+        return False
+    failed = _forward_start_failures.get(session_id)
+    return failed is None or _forward_clock() >= failed[1]
+
 
 # POST /events types that arrive per streamed chunk — the harness echoing its
 # own live output back. Their per-call audit row is pure noise (the content is
@@ -613,13 +630,9 @@ def _start_lead_for_forward(
     background, or leave a start already running. The forward is refused meanwhile, so
     the watcher's next poll delivers it once the Lead is up. *request* keeps the wake on
     the route the forward came by."""
-    running = _forward_starts.get(conv.id)
-    if running is not None and not running.done():
+    if not _forward_start_due(conv.id):
         return
-
     failed = _forward_start_failures.get(conv.id)
-    if failed is not None and time.monotonic() < failed[1]:
-        return
 
     async def start() -> None:
         started = False
@@ -659,7 +672,7 @@ def _start_lead_for_forward(
 
             # A runner that keeps exiting isn't relaunched on every poll.
             failures = (failed[0] if failed is not None else 0) + 1
-            retry_at = time.monotonic() + unattended_relaunch_backoff_s(failures)
+            retry_at = _forward_clock() + unattended_relaunch_backoff_s(failures)
             _forward_start_failures[conv.id] = (failures, retry_at)
 
     task = asyncio.create_task(start(), name=f"forward-start-{conv.id}")
@@ -863,19 +876,56 @@ async def _unrecoverable_side_chat_source(
     return source
 
 
-# A client that keeps an unsent message and resends it when the host is back
-# sets this header; the server then refuses instead of recording a failed turn.
+# A client that keeps a refused message and resends it later (host offline, sandbox
+# starting) sets this header; the server then refuses instead of recording a failed turn.
 HOST_OFFLINE_HOLD_HEADER = "x-omnigent-hold-when-host-offline"
 
 
 def _client_holds_host_offline_sends(headers: Mapping[str, str]) -> bool:
-    """Report whether the posting client resends a message after its host reconnects."""
+    """Report whether the posting client keeps a refused message and resends it later."""
     return headers.get(HOST_OFFLINE_HOLD_HEADER, "").lower() == "on"
 
 
 def _host_offline_hold_message() -> str:
     """Return the refusal text for a send the client holds until the host reconnects."""
     return "The host for this session is offline. Your message will be sent when it reconnects."
+
+
+def _sandbox_starting_message(provider_hint: str | None) -> str:
+    """Return the refusal text for a held send whose sandbox is still starting.
+
+    It promises no resend: not every client that sends the hold header resends.
+    """
+    if provider_hint:
+        return (
+            "The session's sandbox is still starting; its host has not connected to the "
+            f"server — {provider_hint}"
+        )
+    return "The session's sandbox is still starting; try again shortly."
+
+
+async def _await_managed_launch_for_send[LaunchResult](
+    launch_wait: Awaitable[LaunchResult], *, headers: Mapping[str, str]
+) -> LaunchResult:
+    """
+    Await a managed-launch rendezvous; for a client that holds sends, map a wait that
+    ran out on a launch still running to ``sandbox_starting``.
+
+    :param launch_wait: The rendezvous to await.
+    :param headers: The message POST's headers, which say whether the client holds sends.
+    :returns: The rendezvous result.
+    :raises OmnigentError: 503 ``sandbox_starting`` when the client holds sends and the
+        rendezvous timed out; otherwise the rendezvous error, unchanged.
+    """
+    try:
+        return await launch_wait
+    except ManagedLaunchWaitTimeoutError as timeout:
+        # Only the timeout converts: a launch that failed keeps its own error.
+        if not _client_holds_host_offline_sends(headers):
+            raise
+        raise OmnigentError(
+            _sandbox_starting_message(timeout.provider_hint), code=ErrorCode.SANDBOX_STARTING
+        ) from None
 
 
 def _refuse_offline_host_send(
@@ -4044,7 +4094,9 @@ def register_events_routes(
                 ) from exc
             return {"queued": True, "item_id": body.data["call_id"]}
         if forwarding_source_id is not None:
-            forwarding_client = await _get_runner_client(session_id, runner_router)
+            forwarding_client = await _get_runner_client(
+                session_id, runner_router, conversation=conv
+            )
             if forwarding_client is None:
                 host = await _raise_if_runner_on_another_replica(
                     conv, request.app.state, conversation_store
@@ -4054,7 +4106,14 @@ def register_events_routes(
                     _raise_if_managed_wake_misses_host_tunnel,
                 )
 
-                if host is not None and host.host_id == conv.host_id and _deployment_is_sharded():
+                # A forward that won't start the Lead now, as one is running or backing off,
+                # needs no routing check before its refusal.
+                if (
+                    host is not None
+                    and host.host_id == conv.host_id
+                    and _deployment_is_sharded()
+                    and _forward_start_due(conv.id)
+                ):
                     # A start must run where the host's tunnel lands: re-address the forward first.
                     await _raise_if_managed_wake_misses_host_tunnel(
                         conv=conv, host=host, request=request, app_state=request.app.state
@@ -4067,6 +4126,9 @@ def register_events_routes(
                     cast(Request, request),
                 )
                 await refuse_forwarding_unavailable()
+            # The Lead is reachable again, however it came up: an older failed start no longer
+            # holds back the next one.
+            _forward_start_failures.pop(conv.id, None)
             # A connected Lead this server hasn't set up since restarting is set up below.
         start_fire_stage("runner_start", session_id=session_id)
         # Whether the runner was initially unavailable or was woken below. In
@@ -4078,12 +4140,15 @@ def register_events_routes(
         if (
             forwarding_source_id is None
             and conv.host_id is not None
-            and await _maybe_wake_stale_resumable_managed_sandbox(
-                session_id=session_id,
-                conv=conv,
-                app_state=request.app.state,
-                conversation_store=conversation_store,
-                request=request,
+            and await _await_managed_launch_for_send(
+                _maybe_wake_stale_resumable_managed_sandbox(
+                    session_id=session_id,
+                    conv=conv,
+                    app_state=request.app.state,
+                    conversation_store=conversation_store,
+                    request=request,
+                ),
+                headers=request.headers,
             )
         ):
             # A resumable managed wake may have re-launched the runner and
@@ -4096,7 +4161,8 @@ def register_events_routes(
                 raise _session_not_found()
             conv = conv_after_wake
             _runner_needs_session_init = True
-        runner_client = await _get_runner_client(session_id, runner_router)
+        runner_client = await _get_runner_client(session_id, runner_router, conversation=conv)
+        dispatch_conv = conv if runner_client is not None else None
         if runner_client is None:
             await refuse_forwarding_unavailable()
         # Managed-launch rendezvous: a ``host_type="managed"`` create
@@ -4113,7 +4179,10 @@ def register_events_routes(
                 _managed_tracker.get(session_id) if _managed_tracker is not None else None
             )
             if _managed_launch is not None:
-                await _await_settled_managed_launch(_managed_launch)
+                await _await_managed_launch_for_send(
+                    _await_settled_managed_launch(_managed_launch),
+                    headers=request.headers,
+                )
                 # The launch bound host_id / workspace / runner_id to
                 # the row after this handler's fetch — re-read so the
                 # resolution below sees the bound runner.
@@ -4288,12 +4357,15 @@ def register_events_routes(
             if runner_client is None and _host_reg is not None:
                 _host_conn = _host_reg.get(conv.host_id)
                 if _host_conn is None:
-                    if await _maybe_relaunch_managed_sandbox(
-                        session_id=session_id,
-                        conv=conv,
-                        app_state=request.app.state,
-                        conversation_store=conversation_store,
-                        request=request,
+                    if await _await_managed_launch_for_send(
+                        _maybe_relaunch_managed_sandbox(
+                            session_id=session_id,
+                            conv=conv,
+                            app_state=request.app.state,
+                            conversation_store=conversation_store,
+                            request=request,
+                        ),
+                        headers=request.headers,
                     ):
                         conv_after_relaunch = await asyncio.to_thread(
                             conversation_store.get_conversation, session_id
@@ -4667,10 +4739,13 @@ def register_events_routes(
                 "No runner bound for session",
                 code=ErrorCode.RUNNER_UNAVAILABLE,
             )
-        refreshed_conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
-        if refreshed_conv is None:
+        if dispatch_conv is None:
+            dispatch_conv = await asyncio.to_thread(
+                conversation_store.get_conversation, session_id
+            )
+        if dispatch_conv is None:
             raise _session_not_found()
-        conv = refreshed_conv
+        conv = dispatch_conv
         if human_input:
             await _end_run_pull_request_turn(request.app, session_id, conv.labels)
         # A human's next turn ends attribution from an earlier continuation.
