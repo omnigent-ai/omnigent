@@ -2,7 +2,6 @@
 
 import { isFeatureEnabled, type ServerInfo } from "./capabilities";
 
-// Earlier builds also saved automatic tab switches. Only v2 records explicit choices.
 const OWNER_STORAGE_KEY = "omnigent:sidebar-owner:v2";
 const LEGACY_OWNER_STORAGE_KEY = "omnigent:sidebar-owner";
 const ARCHIVED_STORAGE_KEY = "omnigent:session-filter";
@@ -27,7 +26,7 @@ export function readSidebarArchived(): boolean {
   }
 }
 
-// Older builds also saved Mine on automatic tab switches. Only carry over explicit choices.
+// Old builds saved automatic switches too. Carry over only unambiguous owner choices.
 function readLegacyOwner(): "all" | "shared" | null {
   const owner = window.localStorage.getItem(LEGACY_OWNER_STORAGE_KEY);
   if (owner === "none") return "all";

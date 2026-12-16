@@ -29,6 +29,7 @@ import { gridSessionIds, splitGrid } from "@/grid/gridLayout";
 import { getCurrentUserId } from "@/lib/identity";
 import { withBasePath } from "@/lib/basePath";
 import { attachBrowserView, detachBrowserViews } from "@/lib/browserViewAttachment";
+import { onSessionCreatedHere, onSessionCreationAttempt } from "@/lib/sessionCreations";
 import { sessionIdAtPath } from "@/lib/sessionRoutes";
 import { isTempConvId } from "@/lib/tempConversationId";
 import { switchSessionBeforeNavigate } from "@/lib/warmSessionSwitch";
@@ -1250,6 +1251,29 @@ function SidebarImpl({
   const location = useLocation();
   const navigationType = useNavigationType();
   const previousPath = useRef(location.pathname);
+  const composerCreation = useRef<{ attempt: number; sessionId?: string } | null>(null);
+
+  // Match the result to a send begun on this composer, even if an older create finishes here.
+  useLayoutEffect(() => {
+    if (!temporaryMine) return;
+    const stopAttempts = onSessionCreationAttempt((attempt, outcome) => {
+      if (outcome === "begun" && previousPath.current === rebasePath("/")) {
+        composerCreation.current = { attempt };
+      } else if (composerCreation.current?.attempt === attempt) {
+        composerCreation.current = null;
+      }
+    });
+    const stopCreated = onSessionCreatedHere((sessionId, _message, _seq, attempt) => {
+      const creation = composerCreation.current;
+      if (creation?.attempt === attempt) creation.sessionId = sessionId;
+    });
+    return () => {
+      stopAttempts();
+      stopCreated();
+      composerCreation.current = null;
+    };
+  }, [temporaryMine, rebasePath]);
+
   useLayoutEffect(() => {
     const from = previousPath.current;
     previousPath.current = location.pathname;
@@ -1257,12 +1281,24 @@ function SidebarImpl({
 
     if (navigationType !== "POP") {
       const composer = rebasePath("/");
-      if (location.pathname === composer) return;
-      // First send can open a temporary session before replacing it with the server ID.
-      const promotesDraft =
-        navigationType === "REPLACE" && isTempConvId(sessionIdAtPath(from, rebasePath));
-      if ((from === composer || promotesDraft) && sessionIdAtPath(location.pathname, rebasePath)) {
+      if (location.pathname === composer) {
+        composerCreation.current = null;
         return;
+      }
+      const creation = composerCreation.current;
+      const destination = sessionIdAtPath(location.pathname, rebasePath);
+      if (creation && destination) {
+        // The composer activates its temporary ID before the server assigns a real one.
+        if (
+          from === composer &&
+          isTempConvId(destination) &&
+          useChatStore.getState().conversationId === destination
+        ) {
+          return;
+        }
+        const promotesDraft =
+          navigationType === "REPLACE" && isTempConvId(sessionIdAtPath(from, rebasePath));
+        if ((from === composer || promotesDraft) && creation.sessionId === destination) return;
       }
     }
     setTemporaryMine(false);

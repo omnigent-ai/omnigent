@@ -20,6 +20,11 @@ import {
   markRecentlyCreated,
   PINNED_LABEL_KEY,
 } from "@/lib/sessionListCache";
+import {
+  beginSessionCreation,
+  noteSessionCreatedHere,
+  resetSessionCreations,
+} from "@/lib/sessionCreations";
 import { MUTED_LABEL_KEY } from "@/lib/sessionMute";
 import * as sessionsApi from "@/lib/sessionsApi";
 import { readSidebarOwnerFilter, writeSidebarOwnerFilter } from "@/lib/sessionFilterPreferences";
@@ -6818,6 +6823,21 @@ describe("sidebar_grouping_ui release flag", () => {
     expect(within(projects).getByText("3 selected")).toBeInTheDocument();
   });
 
+  function renderNewSessionSidebar() {
+    onTestFinished(resetSessionCreations);
+    let navigate!: ReturnType<typeof useNavigate>;
+    function Navigation() {
+      navigate = useNavigate();
+      return null;
+    }
+    const view = renderSidebarAt({
+      route: "/c/conv_shared",
+      features: { sidebar_grouping_ui: true, sidebar_owner_filter_all_default: true },
+      children: <Navigation />,
+    });
+    return { navigate, refresh: () => view.setOpen(true) };
+  }
+
   it.each(["all", "shared", "archived"])(
     "shows Mine temporarily after New session from %s",
     (start) => {
@@ -6825,11 +6845,9 @@ describe("sidebar_grouping_ui release flag", () => {
       const archived = start === "archived";
       if (archived) localStorage.setItem("omnigent:session-filter", "archived-auto");
       const done = conv("conv_archived", "Claude Code", { archived: true });
-      mockConversations([...SHARED_AND_OWNED, done, conv("conv_new", "Claude Code")]);
-      renderSidebar(true, "/c/initial", undefined, {
-        ...FALLBACK_SERVER_INFO,
-        features: { sidebar_grouping_ui: true, sidebar_owner_filter_all_default: true },
-      });
+      const rows = [...SHARED_AND_OWNED, done];
+      mockConversations(rows);
+      const { navigate, refresh } = renderNewSessionSidebar();
       const restoredRow = archived ? "conv_archived" : "conv_shared";
       expect(screen.getByText(restoredRow)).toBeInTheDocument();
       const button = start === "all" ? "sessions-new-session" : "new-chat-button";
@@ -6838,7 +6856,19 @@ describe("sidebar_grouping_ui release flag", () => {
       expect(readSidebarOwnerFilter(true)).toBe(start === "shared" ? "shared" : null);
       const stored = localStorage.getItem("omnigent:session-filter");
       expect(stored).toBe(archived ? "archived-auto" : null);
-      fireEvent.click(screen.getByRole("link", { name: /conv_new/ }));
+      const attempt = beginSessionCreation();
+      const optimistic = start === "shared";
+      if (optimistic) {
+        act(() => {
+          useChatStore.setState({ conversationId: "temp:new" });
+          navigate("/c/temp:new");
+        });
+        expect(screen.queryByText(restoredRow)).toBeNull();
+      }
+      noteSessionCreatedHere("conv_new", "First message", attempt);
+      mockConversations([...rows, conv("conv_new", "Claude Code")]);
+      refresh();
+      act(() => navigate("/c/conv_new", { replace: optimistic }));
       expect(screen.queryByText(restoredRow)).toBeNull();
       expect(screen.getByText("conv_new")).toBeInTheDocument();
       fireEvent.click(screen.getByRole("link", { name: /conv_mine/ }));
@@ -6846,17 +6876,16 @@ describe("sidebar_grouping_ui release flag", () => {
     },
   );
 
-  it("restores Others on Back from New session without sending", () => {
-    function Back() {
-      const navigate = useNavigate();
-      return <button type="button" aria-label="Go back" onClick={() => navigate(-1)} />;
-    }
+  it.each(["Back", "row click"])("restores Others on %s without sending", (action) => {
     writeSidebarOwnerFilter("shared");
+    const earlier = beginSessionCreation();
     mockConversations(SHARED_AND_OWNED);
-    renderSidebarAt({ route: "/c/conv_shared", children: <Back /> });
-    fireEvent.click(screen.getByTestId("new-chat-button"));
+    const { navigate } = renderNewSessionSidebar();
+    fireEvent.click(screen.getByTestId("sessions-new-session"));
     expect(screen.queryByText("conv_shared")).toBeNull();
-    fireEvent.click(screen.getByLabelText("Go back"));
+    noteSessionCreatedHere("conv_mine", "Earlier message", earlier);
+    if (action === "Back") act(() => navigate(-1));
+    else fireEvent.click(screen.getByRole("link", { name: /conv_mine/ }));
     expect(screen.getByText("conv_shared")).toBeInTheDocument();
     expect(screen.queryByText("conv_mine")).toBeNull();
   });
