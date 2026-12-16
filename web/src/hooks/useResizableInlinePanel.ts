@@ -24,23 +24,18 @@ const CHAT_MIN_WIDTH_PX = 480;
 /** Visual gap between the chat column and the rail. */
 const GAP_PX = 8;
 
-// ~36 % of viewport, clamped [420, 600] — ~30 % wider than the prior default so
-// the first manual open lands at a comfortable working width.
+// The panel and any tools beside it share 36% of the window by default.
 const DEFAULT_RATIO = 0.36;
 const DEFAULT_MIN_PX = 420;
 const DEFAULT_MAX_PX = 600;
 const DEFAULT_SSR_PX = 500;
 
-function defaultWidthPx(): number {
+function defaultWidthPx(rightInsetPx: number, widenWindow = false): number {
   if (typeof window === "undefined") return DEFAULT_SSR_PX;
-  const candidate = Math.round(window.innerWidth * DEFAULT_RATIO);
-  return Math.max(DEFAULT_MIN_PX, Math.min(DEFAULT_MAX_PX, candidate));
-}
-
-/** The default width once the window grows by it, which keeps the chat's width unchanged. */
-function defaultWidthInWiderWindowPx(): number {
-  if (typeof window === "undefined") return DEFAULT_SSR_PX;
-  const candidate = Math.round((window.innerWidth * DEFAULT_RATIO) / (1 - DEFAULT_RATIO));
+  const available = window.innerWidth * DEFAULT_RATIO - rightInsetPx;
+  // When opening grows the window by the panel width, the strip is already on screen.
+  // Solve panel + inset = ratio * (window + panel) for the panel width.
+  const candidate = Math.round(widenWindow ? available / (1 - DEFAULT_RATIO) : available);
   return Math.max(DEFAULT_MIN_PX, Math.min(DEFAULT_MAX_PX, candidate));
 }
 
@@ -159,21 +154,24 @@ function getServerSnapshot(): number | null {
  * conversation (the panel then uses the default width and resizes are not
  * persisted).
  *
- * `reservedPx` is layout width the panel may not claim — the open sidebar. It
+ * `leftInsetPx` is layout width the panel may not claim — the open sidebar. It
  * tightens the ceiling without touching the persisted preference, so opening
  * the sidebar temporarily shrinks the panel and collapsing it restores the
  * user's width.
  *
  * `persistEnabled` disables manual resizing while the storage key is tentative.
  * `chatMinWidthPx` lets a nested Canvas conversation use its own width floor.
+ * `rightInsetPx` is the distance from the panel's right edge to the window edge.
  */
 export function useResizableInlinePanel(
   sessionId: string | null,
   minWidthPx = MIN_WIDTH_PX,
-  reservedPx = 0,
+  leftInsetPx = 0,
   persistEnabled = true,
   chatMinWidthPx = CHAT_MIN_WIDTH_PX,
+  rightInsetPx = 0,
 ) {
+  const reservedPx = leftInsetPx + rightInsetPx;
   const raw = useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
   // On a session switch the module store still holds the previous session's
   // width until the effect below re-seeds it after commit. Derive this render's
@@ -188,7 +186,7 @@ export function useResizableInlinePanel(
   }
   // Clamped at render time only — the store keeps the user's preferred width, so
   // a temporary squeeze (sidebar opening) is undone when the space returns.
-  const preferredPanelWidth = Math.max(minWidthPx, effectiveRaw ?? defaultWidthPx());
+  const preferredPanelWidth = Math.max(minWidthPx, effectiveRaw ?? defaultWidthPx(rightInsetPx));
   const resolvedWidth = clamp(preferredPanelWidth, minWidthPx, reservedPx, chatMinWidthPx);
   // Drives the drag listeners' lifecycle: they mount only while a drag is
   // live, so there's no idle window-level mousemove handler firing during
@@ -203,6 +201,8 @@ export function useResizableInlinePanel(
   const overlayRef = useRef<HTMLDivElement | null>(null);
   const minWidthRef = useRef(minWidthPx);
   minWidthRef.current = minWidthPx;
+  const rightInsetRef = useRef(rightInsetPx);
+  rightInsetRef.current = rightInsetPx;
   const reservedRef = useRef(reservedPx);
   reservedRef.current = reservedPx;
   const chatMinRef = useRef(chatMinWidthPx);
@@ -327,7 +327,7 @@ export function useResizableInlinePanel(
     }
 
     function onMouseMove(e: MouseEvent) {
-      pending = window.innerWidth - e.clientX;
+      pending = window.innerWidth - rightInsetRef.current - e.clientX;
       if (frame === 0) frame = requestAnimationFrame(flush);
     }
 
@@ -376,8 +376,8 @@ export function useResizableInlinePanel(
   // The store holds the choice clamped to this viewport; a wider window can fit all of it.
   const widthInWiderWindow = useCallback(() => {
     const chosen = sessionId === currentSessionId ? preferredWidth : effectiveRaw;
-    return Math.max(minWidthPx, chosen ?? defaultWidthInWiderWindowPx());
-  }, [sessionId, effectiveRaw, minWidthPx]);
+    return Math.max(minWidthPx, chosen ?? defaultWidthPx(rightInsetPx, true));
+  }, [sessionId, effectiveRaw, minWidthPx, rightInsetPx]);
 
   return {
     panelWidth: resolvedWidth,
