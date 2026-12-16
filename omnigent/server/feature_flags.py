@@ -100,6 +100,7 @@ class Feature(StrEnum):
     SERVING_CAPACITY = "serving_capacity"
     SAVED_MESSAGE_DELIVERY = "saved_message_delivery"
     TRANSIENT_ERROR_RETRIES = "transient_error_retries"
+    CLAUDE_NATIVE_HOST_DISK_HOLD_DEADLINE = "claude_native_host_disk_hold_deadline"
 
 
 class FeatureIntent(StrEnum):
@@ -688,6 +689,16 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description=(
             "In the CLI's and host's SDK client, also ride out 502, 503, 504, a reset or a read "
             "timeout on reads and idempotent writes, within the 429 retry budget"
+        ),
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.CLAUDE_NATIVE_HOST_DISK_HOLD_DEADLINE,
+        description=(
+            "Stop holding a claude-native message while the host's disk stays full: fail "
+            "the turn with the host disk-full reason after a few minutes"
         ),
         owner="server",
         review_by_release="0.32.0",

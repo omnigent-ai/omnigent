@@ -430,6 +430,125 @@ async def test_run_turn_cancels_a_full_disk_hold_without_failing(
     injected.assert_not_called()
 
 
+async def _drain_disk_hold(turn: Any, limit: int = 200) -> list[Any]:
+    """
+    Collect up to *limit* events of a full-disk turn, closing it if it never ends.
+
+    :param turn: The ``run_turn`` async generator.
+    :param limit: Events to collect before giving up on a turn that keeps holding.
+    :returns: The events collected, in order.
+    """
+    events: list[Any] = []
+    try:
+        async for event in turn:
+            events.append(event)
+            if len(events) >= limit:
+                break
+    finally:
+        await turn.aclose()
+    return events
+
+
+@pytest.mark.asyncio
+async def test_full_disk_hold_fails_with_host_disk_full_when_deadline_flag_is_on(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """
+    With the deadline flag on, a disk that stays full fails the turn with ``host_disk_full``.
+
+    Without the bound the message waits until the harness's absolute turn ceiling,
+    which surfaces as an unclassified runtime error.
+    """
+    monkeypatch.setenv("OMNIGENT_FEATURES", "claude_native_host_disk_hold_deadline")
+    monkeypatch.setattr(claude_native_executor, "_delivery_disk_full", Mock(return_value=True))
+    monkeypatch.setattr(claude_native_executor, "_HOST_DISK_POLL_S", 0.005)
+    monkeypatch.setattr(claude_native_executor, "_HOST_DISK_HOLD_S", 0.02, raising=False)
+    injected = Mock()
+    monkeypatch.setattr(claude_native_executor, "inject_user_message", injected)
+
+    executor = ClaudeNativeExecutor(tmp_path)
+    events = await _drain_disk_hold(
+        executor.run_turn(
+            messages=[{"role": "user", "content": "hello from web"}],
+            tools=[],
+            system_prompt="ignored",
+        )
+    )
+
+    assert isinstance(events[0], TextChunk)
+    assert isinstance(events[-1], ExecutorError)
+    assert events[-1].code == "host_disk_full"
+    assert "host's disk is full" in events[-1].message
+    assert events[-1].undelivered is True
+    injected.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_full_disk_hold_keeps_waiting_when_deadline_flag_is_off(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """With the flag off (default), a full disk keeps holding and never fails the turn."""
+    monkeypatch.delenv("OMNIGENT_FEATURES", raising=False)
+    monkeypatch.setattr(claude_native_executor, "_delivery_disk_full", Mock(return_value=True))
+    monkeypatch.setattr(claude_native_executor, "_HOST_DISK_POLL_S", 0.0)
+    monkeypatch.setattr(claude_native_executor, "_HOST_DISK_HOLD_S", 0.0, raising=False)
+    injected = Mock()
+    monkeypatch.setattr(claude_native_executor, "inject_user_message", injected)
+
+    executor = ClaudeNativeExecutor(tmp_path)
+    events = await _drain_disk_hold(
+        executor.run_turn(
+            messages=[{"role": "user", "content": "hello from web"}],
+            tools=[],
+            system_prompt="ignored",
+        ),
+        limit=50,
+    )
+
+    assert isinstance(events[0], TextChunk)
+    assert len(events) == 50
+    assert all(isinstance(event, ExecutorWait) for event in events[1:])
+    injected.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_full_disk_hold_delivers_when_space_returns_before_the_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """With the flag on, space freed inside the deadline still delivers the message."""
+    monkeypatch.setenv("OMNIGENT_FEATURES", "claude_native_host_disk_hold_deadline")
+    full_states = iter([True, True, False])
+    monkeypatch.setattr(
+        claude_native_executor,
+        "_delivery_disk_full",
+        Mock(side_effect=lambda _bridge_dir: next(full_states, False)),
+    )
+    monkeypatch.setattr(claude_native_executor, "_HOST_DISK_POLL_S", 0.0)
+    monkeypatch.setattr(claude_native_executor, "_HOST_DISK_HOLD_S", 60.0, raising=False)
+    typed: list[str] = []
+    monkeypatch.setattr(
+        claude_native_executor,
+        "inject_user_message",
+        lambda _bridge_dir, *, content, timeout_s=30.0: typed.append(content),
+    )
+
+    executor = ClaudeNativeExecutor(tmp_path)
+    events = await _drain_disk_hold(
+        executor.run_turn(
+            messages=[{"role": "user", "content": "hello from web"}],
+            tools=[],
+            system_prompt="ignored",
+        )
+    )
+
+    assert not any(isinstance(event, ExecutorError) for event in events)
+    assert events[-1] == TurnComplete(response=None)
+    assert typed == ["hello from web"]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("command", ["/login", "/logout"])
 async def test_enqueue_session_message_refuses_auth_commands(

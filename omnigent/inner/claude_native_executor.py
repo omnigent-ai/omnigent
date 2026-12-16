@@ -65,6 +65,7 @@ from omnigent.inner.native_attachments import (
     framework_notices,
 )
 from omnigent.models.claude_model_vocabulary import claude_model_command_arg, normalized_model_id
+from omnigent.server.feature_flags import Feature, resolve_feature_flags
 
 _logger = logging.getLogger(__name__)
 
@@ -95,6 +96,14 @@ _HOST_DISK_POLL_S = 5.0
 _HOST_DISK_WAIT_MESSAGE = (
     "The host's disk is full, so Claude Code can't save this conversation. "
     "Free up disk space on the host; this message will be sent when there is room."
+)
+# Bounds the full-disk hold when the claude_native_host_disk_hold_deadline flag is on.
+# Without it a full disk holds the message until the harness's absolute turn ceiling.
+_HOST_DISK_HOLD_S = 5 * 60.0
+_HOST_DISK_FAILURE_CODE = "host_disk_full"
+_HOST_DISK_FAILURE_MESSAGE = (
+    "The host's disk is full, so the agent can't save the conversation. "
+    "Free up disk space on the host, then send your message again."
 )
 
 
@@ -439,7 +448,20 @@ class ClaudeNativeExecutor(Executor):
                 extra={"session_id": self._request_session_id},
             )
             yield TextChunk(text=_HOST_DISK_WAIT_MESSAGE)
+            disk_loop = asyncio.get_running_loop()
+            bounded = resolve_feature_flags().enabled(
+                Feature.CLAUDE_NATIVE_HOST_DISK_HOLD_DEADLINE
+            )
+            disk_deadline = disk_loop.time() + _HOST_DISK_HOLD_S
             while await asyncio.to_thread(_delivery_disk_full, self._bridge_dir):
+                if bounded and disk_loop.time() >= disk_deadline:
+                    # Nothing was typed, so the person's queued copy is the only record.
+                    yield ExecutorError(
+                        message=_HOST_DISK_FAILURE_MESSAGE,
+                        code=_HOST_DISK_FAILURE_CODE,
+                        undelivered=True,
+                    )
+                    return
                 yield ExecutorWait()
                 await asyncio.sleep(_HOST_DISK_POLL_S)
         from omnigent.runtime import telemetry
