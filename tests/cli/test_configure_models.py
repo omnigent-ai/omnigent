@@ -57,6 +57,13 @@ from omnigent.onboarding.configure_models import (
     kind_glyph,
     provider_display_name,
 )
+from omnigent.onboarding.genie_app_server import (
+    GenieAccessSelection,
+    GenieProfile,
+    GenieProfiles,
+    GenieSignIn,
+    GenieStartupCheck,
+)
 from omnigent.onboarding.provider_config import (
     ANTHROPIC_FAMILY,
     GEMINI_FAMILY,
@@ -2349,14 +2356,114 @@ def test_overview_genie_row_ignores_path_when_its_path_override_is_broken(
     assert "✗ Not installed" in options[names.index("Genie")]
 
 
+_GENIE_LOGIN_COMMAND = "/opt/genie/databricks auth login"
+_GENIE_MENU = "Genie — select or add a workspace"
+
+
+def _stub_genie_setup(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    choices: list[int],
+    profiles: list[GenieProfile] | None = None,
+    in_use: str | None = None,
+    sign_in_status: str = "completed",
+    selections: list[GenieAccessSelection] | None = None,
+    check: GenieStartupCheck | None = None,
+    users: dict[str, list[str]] | None = None,
+) -> dict[str, list]:
+    """Stub Genie's app-server steps and the menus of Genie's drill-in.
+
+    :param choices: Answers for the menus, in the order they open.
+    :param profiles: The profiles Genie lists; a completed sign-in to a new
+        workspace adds one.
+    :param in_use: The profile Genie uses at the start (``None``: not signed in).
+    :param selections: What each ``use_genie_profile`` returns; selected by default.
+    :param check: The startup check after a selected profile; available by default.
+    :returns: The recorded menu ``titles``, ``options`` and ``statuses``,
+        ``sign_ins`` and ``uses``, and ``in_use``, the one-item list Genie's
+        signed-in state reads.
+    """
+    from omnigent.onboarding import genie_setup
+
+    listed = list(profiles or [])
+    recorded: dict[str, list] = {
+        "titles": [],
+        "options": [],
+        "statuses": [],
+        "sign_ins": [],
+        "uses": [],
+        "in_use": [in_use],
+    }
+    answers = iter(choices)
+    outcomes = iter(selections or [GenieAccessSelection("selected")] * 3)
+
+    def _select(title: str, options: list[str], **kwargs: object) -> int:
+        recorded["titles"].append(title)
+        recorded["options"].append(options)
+        recorded["statuses"].append(kwargs.get("status"))
+        return next(answers)
+
+    def _sign_in(profile: str, *, host: str | None = None) -> GenieSignIn:
+        recorded["sign_ins"].append((profile, host))
+        if sign_in_status == "completed" and host is not None:
+            listed.append(GenieProfile(profile, host))
+        message = "denied" if sign_in_status == "failed" else None
+        return GenieSignIn(sign_in_status, message, profile)  # type: ignore[arg-type]
+
+    def _use(profile: str) -> tuple[GenieAccessSelection, GenieStartupCheck | None]:
+        recorded["uses"].append(profile)
+        selection = next(outcomes)
+        if selection.outcome != "selected":
+            return selection, None
+        recorded["in_use"][0] = profile
+        return selection, check or GenieStartupCheck("available", provider_configured=True)
+
+    monkeypatch.setattr("omnigent.onboarding.interactive.select", _select)
+    monkeypatch.setattr(
+        "omnigent.onboarding.harness_install.genie_onboarded",
+        lambda: recorded["in_use"][0] is not None,
+    )
+    monkeypatch.setattr(
+        "omnigent.onboarding.harness_install.genie_workspace",
+        lambda: ("https://unused.example.com", recorded["in_use"][0]),
+    )
+    monkeypatch.setattr(
+        genie_setup, "installed_genie_predates_setup_requests", lambda: (False, "0.6.0")
+    )
+    monkeypatch.setattr(
+        genie_setup,
+        "list_genie_profiles",
+        lambda: GenieProfiles(tuple(listed), _GENIE_LOGIN_COMMAND),
+    )
+    monkeypatch.setattr(genie_setup, "sign_in_genie", _sign_in)
+    monkeypatch.setattr(genie_setup, "use_genie_profile", _use)
+    monkeypatch.setattr(genie_setup, "databricks_profile_users", lambda _config: users or {})
+    monkeypatch.setattr(
+        "omnigent.onboarding.harness_install.harness_cli_installed", lambda key, **_kwargs: True
+    )
+    return recorded
+
+
+def _url(monkeypatch: pytest.MonkeyPatch, entered: str) -> None:
+    """Answer the workspace URL prompt with *entered*."""
+    monkeypatch.setattr(
+        "omnigent.onboarding.interactive.prompt_text", lambda *_args, **_kwargs: entered
+    )
+
+
 @pytest.mark.parametrize("installed", [False, True])
-def test_genie_drill_in_installs_then_runs_genie_onboarding(
+def test_genie_drill_in_installs_then_adds_a_workspace_through_genie(
     monkeypatch: pytest.MonkeyPatch, installed: bool
 ) -> None:
-    """Opening Genie installs it when missing, then signs in with ``genie`` itself."""
+    """With no profile, "+ Add a workspace" asks for a URL and Genie's own sign-in adds it.
+
+    No Databricks CLI of the user's is involved: Genie signs in with the one it bundles.
+    The menu then lists the new workspace as the one in use.
+    """
     from omnigent import cli_config
 
-    state = {"installed": installed, "signed_in": False}
+    recorded = _stub_genie_setup(monkeypatch, choices=[0, 2])
+    state = {"installed": installed}
     installs: list[tuple[str, dict[str, object]]] = []
 
     def _install(key: str, **kwargs: object) -> bool:
@@ -2364,38 +2471,295 @@ def test_genie_drill_in_installs_then_runs_genie_onboarding(
         state["installed"] = True
         return True
 
-    logins: list[str] = []
-
-    def _sign_in(key: str) -> bool:
-        logins.append(key)
-        state["signed_in"] = True
-        return True
-
-    choices = iter([0])  # "Sign in with `genie`"; a signed-in Genie then returns
-    statuses: list[str] = []
-
-    def _select(title: str, options: list[str], **kwargs: object) -> int:
-        assert title == "Genie"
-        statuses.append(str(kwargs.get("status")))
-        return next(choices)
-
     monkeypatch.setattr(
         "omnigent.onboarding.harness_install.harness_cli_installed",
         lambda key, **_kwargs: state["installed"],
     )
-    monkeypatch.setattr(
-        "omnigent.onboarding.harness_install.genie_onboarded", lambda: state["signed_in"]
-    )
-    monkeypatch.setattr("omnigent.onboarding.harness_install.harness_login", _sign_in)
     monkeypatch.setattr(cli_config, "_prompt_install_harness", _install)
-    monkeypatch.setattr("omnigent.onboarding.interactive.select", _select)
+    _url(monkeypatch, "workspace.example.com/browse?o=1")
 
     cli_config._manage_genie_harness()
 
     expected = [] if installed else [("genie", {"label": "Genie", "next_step": "sign-in"})]
     assert installs == expected
+    assert recorded["titles"] == [_GENIE_MENU, _GENIE_MENU]
+    assert recorded["options"] == [
+        ["+ Add a workspace", "← Back"],
+        [
+            "[bold green]workspace.example.com · profile workspace  ✓ in use[/]",
+            "+ Add a workspace",
+            "← Back",
+        ],
+    ]
+    assert recorded["statuses"] == ["✗ Not signed in", "✓ Genie uses profile workspace"]
+    assert recorded["sign_ins"] == [("workspace", "https://workspace.example.com")]
+    assert recorded["uses"] == ["workspace"]
+
+
+def test_a_signed_in_genie_marks_its_workspace_and_switches_to_another(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Signed in, the menu marks the workspace in use; choosing another makes Genie use it."""
+    from omnigent import cli_config
+
+    recorded = _stub_genie_setup(
+        monkeypatch,
+        profiles=[
+            GenieProfile("work", "https://work.example.com"),
+            GenieProfile("team", "https://team.example.com"),
+        ],
+        in_use="work",
+        choices=[1, 3],  # team, then Back
+    )
+
+    cli_config._manage_genie_harness()
+
+    assert recorded["options"][0][:2] == [
+        "[bold green]work.example.com · profile work  ✓ in use[/]",
+        "team.example.com · profile team",
+    ]
+    assert recorded["options"][1][:2] == [
+        "work.example.com · profile work",
+        "[bold green]team.example.com · profile team  ✓ in use[/]",
+    ]
+    assert recorded["statuses"] == [None, "✓ Genie uses profile team"]
+    assert recorded["sign_ins"] == []
+    assert recorded["uses"] == ["team"]
+
+
+def test_genie_drill_in_lists_the_workspace_other_harnesses_use_first(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Claude's Databricks workspace leads the list; choosing it needs no new sign-in."""
+    from omnigent import cli_config
+
+    recorded = _stub_genie_setup(
+        monkeypatch,
+        profiles=[
+            GenieProfile("work", "https://work.example.com"),
+            GenieProfile("team", "https://team.example.com"),
+        ],
+        choices=[0, 3],
+        users={"team": ["Claude"]},
+    )
+
+    cli_config._manage_genie_harness()
+
+    assert recorded["options"][0] == [
+        "team.example.com · profile team · used by Claude",
+        "work.example.com · profile work",
+        "+ Add a workspace",
+        "← Back",
+    ]
+    assert recorded["sign_ins"] == []
+    assert recorded["uses"] == ["team"]
+
+
+def test_adding_a_workspace_that_has_a_profile_reuses_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A URL for a workspace that already has a profile uses it instead of signing in again."""
+    from omnigent import cli_config
+
+    recorded = _stub_genie_setup(
+        monkeypatch,
+        profiles=[GenieProfile("work", "https://work.example.com")],
+        choices=[1, 2],  # "+ Add a workspace", then Back
+    )
+    _url(monkeypatch, "https://WORK.example.com/")
+
+    cli_config._manage_genie_harness()
+
+    assert recorded["sign_ins"] == []
+    assert recorded["uses"] == ["work"]
+
+
+def test_an_empty_workspace_url_goes_back_to_the_list(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Enter on an empty URL returns to the menu without a sign-in."""
+    import io
+
+    from omnigent import cli_config
+
+    recorded = _stub_genie_setup(monkeypatch, choices=[0, 1])
+    monkeypatch.setattr("sys.stdin", io.StringIO("\n"))
+
+    cli_config._manage_genie_harness()
+
+    assert recorded["sign_ins"] == []
+    assert recorded["uses"] == []
+    assert recorded["statuses"] == ["✗ Not signed in", "✗ Not signed in"]
+
+
+@pytest.mark.parametrize(
+    ("sign_in_status", "status"),
+    [
+        ("browserDisabled", "✗ No browser to sign in"),
+        ("cancelled", "✗ Sign-in cancelled"),
+        ("failed", "✗ Sign-in failed: denied"),
+    ],
+)
+def test_a_sign_in_that_does_not_complete_keeps_genie_signed_out(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    sign_in_status: str,
+    status: str,
+) -> None:
+    """A sign-in that didn't finish shows why, and the command to run it by hand."""
+    from omnigent import cli_config
+
+    recorded = _stub_genie_setup(monkeypatch, choices=[0, 1], sign_in_status=sign_in_status)
+    _url(monkeypatch, "https://workspace.example.com")
+
+    cli_config._manage_genie_harness()
+
+    assert recorded["uses"] == []
+    assert recorded["statuses"] == ["✗ Not signed in", status]
+    output = " ".join(capsys.readouterr().out.split())
+    assert (
+        f"{_GENIE_LOGIN_COMMAND} --host https://workspace.example.com --profile workspace"
+        in output
+    )
+
+
+def test_genie_signs_in_again_when_the_profile_expired(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Genie asking for a fresh sign-in runs it for that profile, then uses the profile."""
+    from omnigent import cli_config
+
+    recorded = _stub_genie_setup(
+        monkeypatch,
+        profiles=[GenieProfile("work", "https://work.example.com")],
+        choices=[0, 2],
+        selections=[GenieAccessSelection("signInRequired"), GenieAccessSelection("selected")],
+    )
+
+    cli_config._manage_genie_harness()
+
+    assert recorded["sign_ins"] == [("work", None)]
+    assert recorded["uses"] == ["work", "work"]
+
+
+@pytest.mark.parametrize(
+    ("selection", "check", "status"),
+    [
+        (
+            GenieAccessSelection("rejected", "Genie Code is not enabled here"),
+            None,
+            "✗ Genie Code is not enabled here",
+        ),
+        (
+            GenieAccessSelection("selected"),
+            GenieStartupCheck("blocked", provider_configured=True, text="no models"),
+            "! Genie uses profile work but can't run there: no models",
+        ),
+    ],
+    ids=["refused", "blocked"],
+)
+def test_genie_says_why_it_cannot_use_a_workspace(
+    monkeypatch: pytest.MonkeyPatch,
+    selection: GenieAccessSelection,
+    check: GenieStartupCheck | None,
+    status: str,
+) -> None:
+    """Genie's own reason (e.g. no Genie Code on that workspace) becomes the status."""
+    from omnigent import cli_config
+
+    recorded = _stub_genie_setup(
+        monkeypatch,
+        profiles=[GenieProfile("work", "https://work.example.com")],
+        choices=[0, 2],
+        selections=[selection],
+        check=check,
+    )
+
+    cli_config._manage_genie_harness()
+
+    assert recorded["statuses"][1] == status
+
+
+def test_a_genie_that_does_not_start_offers_a_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Until Genie answers there is nothing to list, so the menu says why and can retry."""
+    from omnigent import cli_config
+    from omnigent.onboarding import genie_setup
+    from omnigent.onboarding.genie_app_server import GenieAppServerError
+
+    recorded = _stub_genie_setup(monkeypatch, choices=[0, 1])  # Try again, then Back
+    working = genie_setup.list_genie_profiles
+    attempts: list[int] = []
+
+    def _list() -> GenieProfiles:
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise GenieAppServerError("Genie did not start.")
+        return working()
+
+    monkeypatch.setattr(genie_setup, "list_genie_profiles", _list)
+
+    cli_config._manage_genie_harness()
+
+    assert recorded["titles"] == ["Genie", _GENIE_MENU]
+    assert recorded["statuses"][0] == "✗ Genie: Genie did not start."
+    assert len(attempts) == 2
+
+
+def test_a_genie_missing_a_later_request_falls_back_to_its_own_screen(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Genie (e.g. a dev build) that lists profiles but can't choose one runs bare ``genie``."""
+    from omnigent import cli_config
+    from omnigent.onboarding import genie_setup
+    from omnigent.onboarding.genie_app_server import GenieMethodsUnsupported
+
+    recorded = _stub_genie_setup(
+        monkeypatch,
+        profiles=[GenieProfile("work", "https://work.example.com")],
+        choices=[0, 0],  # work, then "Sign in with `genie`"
+    )
+
+    def _unsupported(_profile: str) -> object:
+        raise GenieMethodsUnsupported("account/databricks/setup")
+
+    monkeypatch.setattr(genie_setup, "use_genie_profile", _unsupported)
+    logins: list[str] = []
+
+    def _login(key: str) -> bool:
+        logins.append(key)
+        recorded["in_use"][0] = "work"
+        return True
+
+    monkeypatch.setattr("omnigent.onboarding.harness_install.harness_login", _login)
+
+    cli_config._manage_genie_harness()
+
+    assert recorded["titles"] == [_GENIE_MENU, "Genie"]
     assert logins == ["genie"]
-    assert statuses == ["✗ Not signed in"]
+
+
+def test_an_older_genie_signs_in_on_its_own_screen(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A Genie before 0.6.0 has no workspace requests, so setup runs bare ``genie`` as before."""
+    from omnigent import cli_config
+    from omnigent.onboarding import genie_setup
+
+    recorded = _stub_genie_setup(monkeypatch, choices=[0])
+    monkeypatch.setattr(
+        genie_setup, "installed_genie_predates_setup_requests", lambda: (True, "0.5.1")
+    )
+
+    def _no_requests() -> GenieProfiles:
+        raise AssertionError("asked a Genie without the requests to list profiles")
+
+    monkeypatch.setattr(genie_setup, "list_genie_profiles", _no_requests)
+    logins: list[str] = []
+
+    def _login(key: str) -> bool:
+        logins.append(key)
+        recorded["in_use"][0] = "work"
+        return True
+
+    monkeypatch.setattr("omnigent.onboarding.harness_install.harness_login", _login)
+
+    cli_config._manage_genie_harness()
+
+    assert logins == ["genie"]
+    assert recorded["titles"] == ["Genie"]
+    assert recorded["statuses"] == ["✗ Not signed in"]
 
 
 def test_genie_drill_in_stops_when_the_install_is_declined(
