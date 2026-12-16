@@ -148,8 +148,8 @@ def _reason_text(answer: _Answer) -> str:
     return error if isinstance(error, str) else ""
 
 
-@pytest.mark.min_server_version("0.26.0")
-@pytest.mark.min_runner_version("0.26.0")
+@pytest.mark.min_server_version("0.27.0")
+@pytest.mark.min_runner_version("0.27.0")
 def test_a_hung_model_check_is_reported_with_a_reason_and_not_restarted_on_every_poll(
     tmp_path: Path, isolated_mock_llm_server_url: str
 ) -> None:

@@ -109,8 +109,8 @@ def _hung_claude_stack(tmp_path: Path) -> Iterator[str]:
         yield stack.base_url
 
 
-@pytest.mark.min_server_version("0.26.0")
-@pytest.mark.min_runner_version("0.26.0")
+@pytest.mark.min_server_version("0.27.0")
+@pytest.mark.min_runner_version("0.27.0")
 def test_new_chat_model_menu_says_why_the_host_has_no_claude_models(
     request: pytest.FixtureRequest, tmp_path: Path
 ) -> None:
