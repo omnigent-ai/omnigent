@@ -1,4 +1,7 @@
 // Guards the fenced-block format the server writes and the chat reads as a Factory card.
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   MANDATE_PROPOSAL_FENCE,
@@ -121,5 +124,36 @@ describe("a factory-team block", () => {
     ["a long title", JSON.stringify({ title: "x".repeat(81), roles: [role] })],
   ])("keeps a block with %s as code", (_case, body) => {
     expect(parseFactoryFence("factory-team", body)).toBeNull();
+  });
+});
+
+// The Lead ends /setup-project with these blocks, so the skill's examples must read as cards.
+describe("the setup-project skill's closing blocks", () => {
+  const skill = readFileSync(
+    path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      "../../../omnigent/resources/skills/setup-project/SKILL.md",
+    ),
+    "utf8",
+  );
+  const blocks = [...skill.matchAll(/^ *```(factory-[a-z-]+)\n([\s\S]*?)\n *```$/gm)].map(
+    ([, language, body]) => ({ language: language!, body: body! }),
+  );
+  // What the Lead puts in place of each placeholder: a role's and a proposal's ids, and a line.
+  const filled = (body: string) =>
+    body
+      .replaceAll("<role id>", "a".repeat(32))
+      .replaceAll("<what this role does>", "Builds the feature")
+      .replaceAll("<proposal id>", "b".repeat(32));
+
+  it("shows the team, then the mandate proposal", () => {
+    expect(blocks.map(({ language }) => language)).toEqual([TEAM_FENCE, MANDATE_PROPOSAL_FENCE]);
+  });
+
+  it("reads each block as its card once the placeholders are filled in", () => {
+    for (const { language, body } of blocks) {
+      expect(filled(body), language).not.toMatch(/<[^>]*>/);
+      expect(parseFactoryFence(language, filled(body)), language).not.toBeNull();
+    }
   });
 });

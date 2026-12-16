@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from pathlib import Path
 from typing import Any
@@ -10,7 +11,14 @@ import httpx
 import pytest
 from fastapi import FastAPI, Request
 
+from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+from omnigent.factory.ticket_store import (
+    NOTIFICATION_PENDING,
+    NOTIFICATION_QUEUED,
+    NOTIFICATION_ROUTER_PENDING,
+)
+from omnigent.planes.api import TurnDeliveryRequest
 from omnigent.planes.guards import CONVERSATION_READS, PlaneWriteError
 from omnigent.planes.routes import (
     PROJECT_SERVED_NOW,
@@ -19,26 +27,60 @@ from omnigent.planes.routes import (
     route_identity,
 )
 from omnigent.server import app as app_module
+from omnigent.server import session_live_state
+from omnigent.server.auth import LEVEL_OWNER
 from omnigent.stores.conversation_store import ConversationStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests.server.test_factory_access import ALICE, AS_ALICE, AS_BOB, _app
 
 FACTORY_PATH = "/v1/projects/{project_id}/factory"
+# Ticket writes the project plane serves, so their events are planned after commit.
+PROJECT_TICKET_WRITES = {
+    ("/v1/projects/{project_id}/tickets:delete-all", "POST"),
+    ("/v1/projects/{project_id}/tickets", "POST"),
+    ("/v1/projects/{project_id}/tickets/{ticket_id}", "PATCH"),
+    ("/v1/projects/{project_id}/tickets/{ticket_id}/owner", "POST"),
+    ("/v1/projects/{project_id}/tickets/{ticket_id}/comments", "POST"),
+    ("/v1/projects/{project_id}/tickets/{ticket_id}/sign-offs", "POST"),
+    ("/v1/projects/{project_id}/tickets/{ticket_id}/sessions/{session_id}", "PUT"),
+    ("/v1/projects/{project_id}/tickets/{ticket_id}/sessions/{session_id}", "DELETE"),
+    ("/v1/projects/{project_id}/tickets/{ticket_id}/seen", "POST"),
+}
 
 
 @pytest.fixture
 def plane_app(runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     opened = []
 
-    def build(plane: str | None, features: str = "factory") -> FastAPI:
-        app, _ = _app(db_uri, tmp_path, features, plane=plane)
+    def build(
+        plane: str | None,
+        features: str = "factory",
+        *,
+        scheduled_task_store: Any = None,
+        scheduled_task_dispatch: Any = None,
+        without_project_store: bool = False,
+    ) -> FastAPI:
+        app, _ = _app(
+            db_uri,
+            tmp_path,
+            features,
+            plane=plane,
+            scheduled_task_store=scheduled_task_store,
+            scheduled_task_dispatch=scheduled_task_dispatch,
+            without_project_store=without_project_store,
+        )
         opened.append(app)
         return app
 
     yield build
     for app in opened:
-        app.state.factory.close()
+        if app.state.factory is not None:
+            app.state.factory.close()
+    # Building an app installs its conversation store process-wide; a project-plane store is
+    # read-only, so later tests in this process must not inherit it.
+    session_live_state.configure(None)
 
 
 def _routes(app: FastAPI) -> list[tuple[str, tuple[str, ...], Any]]:
@@ -173,8 +215,8 @@ async def test_plane_route_mounting(
         assert {route_identity(entry.route) for entry in recorded} == PROJECT_SERVED_NOW | set(
             SHARED_ROUTES
         )
-        assert routes == {(FACTORY_PATH, "GET"), ("/health", "GET")}
-        assert len(app.routes) == 2
+        assert routes == {(FACTORY_PATH, "GET"), ("/health", "GET"), *PROJECT_TICKET_WRITES}
+        assert len(app.routes) == len(PROJECT_SERVED_NOW) + len(SHARED_ROUTES)
 
 
 @pytest.mark.asyncio
@@ -276,3 +318,479 @@ async def test_session_plane_keeps_the_existing_worker_lifespan(
     app = plane_app(plane)
     async with app.router.lifespan_context(app):
         assert started == ["harness", "seed", "beta-hooks", "retention", "notifications"]
+
+
+class _SessionPlane:
+    """A session-plane client that records each turn and can be made unreachable."""
+
+    def __init__(self, *, unreachable: bool = False) -> None:
+        self.unreachable = unreachable
+        self.calls: list[tuple[str, TurnDeliveryRequest]] = []
+
+    async def deliver(self, session_id: str, request: TurnDeliveryRequest) -> bool:
+        self.calls.append((session_id, request))
+        if self.unreachable:
+            raise ConnectionError("session plane unreachable")
+        return True
+
+    async def withdraw_forwards(
+        self, session_id: str, workspace_id: int, project_id: str, binding_id: str
+    ) -> int:
+        return 0
+
+
+def _project_with_lead_session(db_uri: str, factory) -> tuple[str, str]:
+    """A Factory project whose Lead works in one saved session; returns their ids."""
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+    project = SqlAlchemyProjectStore(db_uri).create(uuid.uuid4().hex, "Board", ALICE)
+    factory.settings.update(project.id, actor_user_id=ALICE, changes={"enabled": True})
+    lead = factory.identities.get_identity(project.id, LEAD_IDENTITY_UUID)
+    assert lead is not None
+    conversations = SqlAlchemyConversationStore(db_uri)
+    session = conversations.create_conversation(project_id=project.id)
+    # A project delivers only to sessions its owner owns.
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user(ALICE)
+    permissions.grant(ALICE, session.id, LEVEL_OWNER)
+    conversations.set_labels(session.id, {PROJECT_IDENTITY_LABEL_KEY: lead.id})
+    assert factory.identities.set_active_session(project.id, lead.id, session.id)
+    return project.id, session.id
+
+
+async def _write_comment(client: httpx.AsyncClient, project_id: str) -> str:
+    created = await client.post(
+        f"/v1/projects/{project_id}/tickets", json={"title": "Fix login"}, headers=AS_ALICE
+    )
+    assert created.status_code < 300, created.text
+    ticket_id = created.json()["id"]
+    commented = await client.post(
+        f"/v1/projects/{project_id}/tickets/{ticket_id}/comments",
+        json={"text": "Ship it?"},
+        headers=AS_ALICE,
+    )
+    assert commented.status_code < 300, commented.text
+    return ticket_id
+
+
+@pytest.mark.asyncio
+async def test_project_plane_pushes_a_write_to_the_lead_after_its_response(
+    plane_app, db_uri: str
+) -> None:
+    app = plane_app("project")
+    delivery = _SessionPlane()
+    app.state.turn_delivery = delivery
+    project_id, lead_session = _project_with_lead_session(db_uri, app.state.factory)
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            ticket_id = await _write_comment(client, project_id)
+    # Background tasks finish before the response returns: the filing and the comment both went.
+    assert {session for session, _ in delivery.calls} == {lead_session}
+    assert len(delivery.calls) == 2
+    assert len({request.stable_id for _, request in delivery.calls}) == 2
+    comments = [
+        e
+        for e in app.state.factory.tickets.list_events(project_id, ticket_id, limit=100).items
+        if e.kind == "comment"
+    ]
+    assert [e.notification_state for e in comments] == [NOTIFICATION_QUEUED]
+
+
+@pytest.mark.parametrize(
+    ("plane", "pushes"), [("all", True), ("project", True), ("session", False)]
+)
+def test_ticket_writes_push_wherever_they_are_served(plane_app, plane: str, pushes: bool) -> None:
+    # A session plane serves no ticket writes, so it has nothing to push.
+    app = plane_app(plane)
+    assert (app.state.factory_push is not None) is pushes
+
+
+@pytest.mark.asyncio
+async def test_all_plane_pushes_a_write_to_the_lead_without_the_outbox(
+    plane_app, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A deployment whose outbox can't run still delivers request-made writes.
+    from omnigent.factory.notifications import FactoryNotifications
+
+    monkeypatch.setattr(FactoryNotifications, "start", lambda self, **kwargs: None)
+    app = plane_app("all")
+    delivery = _SessionPlane()
+    app.state.turn_delivery = delivery
+    project_id, lead_session = _project_with_lead_session(db_uri, app.state.factory)
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            await _write_comment(client, project_id)
+    assert {session for session, _ in delivery.calls} == {lead_session}
+    assert len({request.stable_id for _, request in delivery.calls}) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_failed_push_leaves_the_write_and_its_event_for_the_outbox(
+    plane_app, db_uri: str
+) -> None:
+    app = plane_app("project")
+    delivery = _SessionPlane(unreachable=True)
+    app.state.turn_delivery = delivery
+    project_id, _ = _project_with_lead_session(db_uri, app.state.factory)
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            ticket_id = await _write_comment(client, project_id)
+    # The attempt happened and failed, so the write stands and the event waits for the outbox.
+    assert delivery.calls
+    comments = [
+        e
+        for e in app.state.factory.tickets.list_events(project_id, ticket_id, limit=100).items
+        if e.kind == "comment"
+    ]
+    assert [e.notification_state for e in comments] in (
+        [NOTIFICATION_PENDING],
+        [NOTIFICATION_ROUTER_PENDING],
+    )
+
+
+@pytest.mark.asyncio
+async def test_project_plane_ticket_write_records_a_matching_automation_once(
+    plane_app, db_uri: str
+) -> None:
+    # Regression: the project plane has no ticket listener, so its own write must record it.
+    from omnigent.server.scheduled.session_triggers import EVENT_TRIGGER_RULE, invalidate_tasks
+    from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
+
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
+    tasks.configure_dispatch(True)
+    tasks.create(
+        uuid.uuid4().hex,
+        "watcher",
+        "Review tickets.",
+        EVENT_TRIGGER_RULE,
+        ALICE,
+        uuid.uuid4().hex,
+        "UTC",
+        host_id=uuid.uuid4().hex,
+        session_mode="new",
+        session_id=None,
+        trigger_config={"provider": "omnigent", "events": ["ticket.created"]},
+    )
+    invalidate_tasks()
+    app = plane_app(
+        "project",
+        "factory,automations,automations_v2,session_triggers",
+        scheduled_task_store=tasks,
+    )
+    delivery = _SessionPlane()
+    app.state.turn_delivery = delivery
+    project_id, _ = _project_with_lead_session(db_uri, app.state.factory)
+    recorded: list[Any] = []
+    original = tasks.record_event_runs
+
+    def spy(task, **kwargs):
+        recorded.append(kwargs["events"])
+        return original(task, **kwargs)
+
+    tasks.record_event_runs = spy
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            created = await client.post(
+                f"/v1/projects/{project_id}/tickets", json={"title": "Fix login"}, headers=AS_ALICE
+            )
+            assert created.status_code < 300, created.text
+    assert len(recorded) == 1
+    [(occurrence, _)] = recorded[0]
+    assert f"ticket:{project_id}:" in occurrence and occurrence.endswith(":ticket.created")
+
+
+@pytest.mark.asyncio
+async def test_project_plane_ticket_writes_run_without_session_writes(
+    plane_app, db_uri: str
+) -> None:
+    # A read-only conversation store raises PlaneWriteError, which would surface as a 500.
+    app = plane_app("project")
+    project_id, session_id = _project_with_lead_session(db_uri, app.state.factory)
+    base = f"/v1/projects/{project_id}"
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            created = await client.post(
+                f"{base}/tickets", json={"title": "Fix login"}, headers=AS_ALICE
+            )
+            assert created.status_code < 300, created.text
+            ticket = f"{base}/tickets/{created.json()['id']}"
+            writes = [
+                ("PATCH", ticket, {"title": "Fix the login"}),
+                ("POST", f"{ticket}/owner", {"owner_id": ALICE, "expected_owner_id": None}),
+                ("PUT", f"{ticket}/sessions/{session_id}", {"involvement": "worker"}),
+                ("DELETE", f"{ticket}/sessions/{session_id}", None),
+                ("POST", f"{ticket}/seen", {"position": 0}),
+                ("POST", f"{base}/tickets:delete-all?dry_run=true", None),
+            ]
+            for method, url, body in writes:
+                response = await client.request(method, url, json=body, headers=AS_ALICE)
+                # Ownership handoffs sit behind their own gate, which answers 404 here.
+                expected = 404 if url.endswith("/owner") else 200
+                assert response.status_code == expected, f"{method} {url}: {response.text}"
+
+
+def _automation_store(db_uri: str, *events: str):
+    """A scheduled-task store holding one automation that watches *events*, and a spy that
+    records each event run the store is asked to record."""
+    from omnigent.server.scheduled.session_triggers import EVENT_TRIGGER_RULE, invalidate_tasks
+    from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
+
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
+    tasks.configure_dispatch(True)
+    tasks.create(
+        uuid.uuid4().hex,
+        "watcher",
+        "Review tickets.",
+        EVENT_TRIGGER_RULE,
+        ALICE,
+        uuid.uuid4().hex,
+        "UTC",
+        host_id=uuid.uuid4().hex,
+        session_mode="new",
+        session_id=None,
+        trigger_config={"provider": "omnigent", "events": list(events)},
+    )
+    invalidate_tasks()
+    recorded: list[Any] = []
+    original = tasks.record_event_runs
+
+    def spy(task, **kwargs):
+        outcomes = original(task, **kwargs)
+        recorded.append((kwargs["events"], outcomes))
+        return outcomes
+
+    tasks.record_event_runs = spy
+    return tasks, recorded
+
+
+TRIGGER_FEATURES = "factory,automations,automations_v2,session_triggers"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("write", ["create", "comment"])
+async def test_a_failed_read_after_the_commit_keeps_the_automation_run(
+    plane_app, db_uri: str, monkeypatch: pytest.MonkeyPatch, write: str
+) -> None:
+    # Regression: the write committed, then a read it makes afterwards failed. The run stands,
+    # and the error response is still the failure the read raised.
+    from omnigent.factory import tickets as tickets_module
+
+    event = "ticket.created" if write == "create" else "ticket.comment"
+    tasks, recorded = _automation_store(db_uri, event)
+    app = plane_app("project", TRIGGER_FEATURES, scheduled_task_store=tasks)
+    project_id, _ = _project_with_lead_session(db_uri, app.state.factory)
+
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("read after commit failed")
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            if write == "create":
+                monkeypatch.setattr(tickets_module, "_with_ask", unavailable)
+                response = await client.post(
+                    f"/v1/projects/{project_id}/tickets",
+                    json={"title": "Fix login"},
+                    headers=AS_ALICE,
+                )
+            else:
+                filed = await client.post(
+                    f"/v1/projects/{project_id}/tickets",
+                    json={"title": "Fix login"},
+                    headers=AS_ALICE,
+                )
+                ticket_id = filed.json()["id"]
+                monkeypatch.setattr(tickets_module, "_with_ask", unavailable)
+                response = await client.post(
+                    f"/v1/projects/{project_id}/tickets/{ticket_id}/comments",
+                    json={"text": "Ship it?"},
+                    headers=AS_ALICE,
+                )
+    assert response.status_code == 500
+    [(keys, outcomes)] = recorded
+    assert list(outcomes.values()) == ["recorded"]
+    assert all(key.endswith(f":{event}") for key, _ in keys)
+
+
+@pytest.mark.asyncio
+async def test_a_burst_of_matching_writes_on_the_project_plane_records_every_run(
+    plane_app, db_uri: str
+) -> None:
+    # Twelve matching events in a minute: the project recorder's cap follows this build's
+    # grouped executor, not the ungrouped cap of ten that a session scheduler would apply.
+    tasks, recorded = _automation_store(db_uri, "ticket.created")
+    app = plane_app("project", TRIGGER_FEATURES, scheduled_task_store=tasks)
+    project_id, _ = _project_with_lead_session(db_uri, app.state.factory)
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            for index in range(12):
+                created = await client.post(
+                    f"/v1/projects/{project_id}/tickets",
+                    json={"title": f"Ticket {index}"},
+                    headers=AS_ALICE,
+                )
+                assert created.status_code < 300, created.text
+    outcomes = [outcome for _, batch in recorded for outcome in batch.values()]
+    assert outcomes.count("recorded") == 12, outcomes
+
+
+@pytest.mark.asyncio
+async def test_with_event_triggers_off_a_project_ticket_write_schedules_no_recording(
+    plane_app, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Automations are on but event triggers aren't: nothing is scheduled or read for them.
+    from omnigent.factory import ticket_routes
+
+    tasks, recorded = _automation_store(db_uri, "ticket.created")
+    store_calls: list[str] = []
+    for name in ("list_event_triggered_tasks", "record_event_runs"):
+        original = getattr(tasks, name)
+
+        def tracked(*args, __name=name, __original=original, **kwargs):
+            store_calls.append(__name)
+            return __original(*args, **kwargs)
+
+        monkeypatch.setattr(tasks, name, tracked)
+    scheduled: list[Any] = []
+
+    async def unexpected(changes):
+        scheduled.append(changes)
+
+    monkeypatch.setattr(ticket_routes, "_record_triggers", unexpected)
+    app = plane_app("project", "factory,automations,automations_v2", scheduled_task_store=tasks)
+    project_id, _ = _project_with_lead_session(db_uri, app.state.factory)
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            created = await client.post(
+                f"/v1/projects/{project_id}/tickets", json={"title": "Fix login"}, headers=AS_ALICE
+            )
+            assert created.status_code < 300, created.text
+    assert scheduled == []
+    assert store_calls == []
+    assert recorded == []
+
+
+@pytest.mark.asyncio
+async def test_a_project_plane_without_a_project_store_starts_and_serves(plane_app) -> None:
+    # Without Factory there is nothing to record or push; the lifespan must still run.
+    app = plane_app("project", without_project_store=True)
+    assert app.state.factory is None
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            assert (await client.get("/health")).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_a_project_recorder_follows_the_session_schedulers_grouping(
+    plane_app, db_uri: str
+) -> None:
+    # Custom ungrouped executor: the project recorder applies the same ungrouped cap of ten
+    # that the session scheduler applies, so twelve matching writes persist ten runs.
+    from omnigent.server.scheduled.dispatch_scheduler import ScheduledTaskDispatchHooks
+
+    async def on_fire(*args, **kwargs):
+        return None
+
+    async def on_expired(*args, **kwargs):
+        return None
+
+    hooks = ScheduledTaskDispatchHooks(
+        on_fire=on_fire, on_expired=on_expired, delivers_event_groups=False
+    )
+    tasks, recorded = _automation_store(db_uri, "ticket.created")
+    app = plane_app(
+        "project",
+        TRIGGER_FEATURES,
+        scheduled_task_store=tasks,
+        scheduled_task_dispatch=hooks,
+    )
+    project_id, _ = _project_with_lead_session(db_uri, app.state.factory)
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            for index in range(12):
+                created = await client.post(
+                    f"/v1/projects/{project_id}/tickets",
+                    json={"title": f"Ticket {index}"},
+                    headers=AS_ALICE,
+                )
+                assert created.status_code < 300, created.text
+    outcomes = [outcome for _, batch in recorded for outcome in batch.values()]
+    assert outcomes.count("recorded") == 10, outcomes
+    assert outcomes.count("rate_limited") == 2, outcomes
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_write_waits_for_its_commit_and_records_its_changes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The write runs joined: a cancel waits for the commit, and the change the commit made is
+    # handled before the cancellation reaches the request.
+    import threading
+    from types import SimpleNamespace
+
+    from fastapi import BackgroundTasks
+
+    from omnigent.factory import ticket_routes
+    from omnigent.factory.runtime import FactoryRuntime
+    from omnigent.server.scheduled import session_triggers
+
+    recorded: list[Any] = []
+    pushed: list[Any] = []
+
+    async def record(changes):
+        recorded.extend(changes)
+
+    async def push(changes):
+        pushed.extend(changes)
+
+    monkeypatch.setattr(ticket_routes, "_record_triggers", record)
+    monkeypatch.setattr(session_triggers, "records_ticket_writes", lambda: True)
+    # A bare runtime-shaped object: only the listener bookkeeping the write path touches.
+    fake = SimpleNamespace(_lock=threading.Lock(), _ticket_listeners=[])
+    factory = SimpleNamespace(
+        ticket_events_written=lambda ticket, events=(): FactoryRuntime.ticket_events_written(
+            fake, ticket, events
+        )
+    )
+    monkeypatch.setattr(ticket_routes, "factory_for", lambda request, owner: factory)
+    committed = threading.Event()
+    release = threading.Event()
+
+    def action(factory_arg, caller):
+        ticket = SimpleNamespace(project_id="p", ticket_id="t", id="t", next_event_position=1)
+        factory_arg.ticket_events_written(ticket, [object()])
+        committed.set()
+        release.wait(5)
+        return "done"
+
+    request = SimpleNamespace(
+        app=SimpleNamespace(state=SimpleNamespace(factory_push=SimpleNamespace(after_write=push)))
+    )
+    caller = SimpleNamespace(project=SimpleNamespace(user_id=None))
+    task = asyncio.create_task(ticket_routes.run_write(BackgroundTasks(), request, caller, action))
+    await asyncio.wait_for(asyncio.to_thread(committed.wait, 5), 5)
+    task.cancel()
+    await asyncio.sleep(0.05)
+    assert not task.done()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert len(recorded) == 1 and len(pushed) == 1
