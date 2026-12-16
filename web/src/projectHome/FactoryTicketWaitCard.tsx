@@ -8,7 +8,8 @@ const TICKET_REFERENCE = /\bT-([1-9][0-9]{0,14})\b/g;
 
 /** The recorded wait label, when it contains visible text. */
 export function recordedTicketWait(labels: readonly TicketLabel[]): string | null {
-  return labels.find((label) => label.key === WAITING_LABEL)?.value.trim() || null;
+  const value = labels.find((label) => label.key === WAITING_LABEL)?.value;
+  return value?.trim() ? value : null;
 }
 
 function RecordedWaitText({ projectId, text }: { projectId: string; text: string }) {

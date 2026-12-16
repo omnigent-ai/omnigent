@@ -18,10 +18,12 @@ function WaitCard({ waiting }: { waiting?: string }) {
 }
 
 it("shows recorded wait text with every named ticket reference navigable", () => {
-  render(<WaitCard waiting="until T-55 and T-46 / #17264 merge" />);
+  render(<WaitCard waiting="  until T-55 and T-46 / #17264 merge  " />);
 
   const card = screen.getByRole("region", { name: "Recorded wait" });
-  expect(card).toHaveTextContent("until T-55 and T-46 / #17264 merge");
+  expect(within(card).getByRole("link", { name: "T-55" }).parentElement?.textContent).toBe(
+    "  until T-55 and T-46 / #17264 merge  ",
+  );
   expect(
     within(card)
       .getAllByRole("link")
