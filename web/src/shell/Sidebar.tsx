@@ -2200,7 +2200,7 @@ function ProjectFolder({
   onActivate,
   collapsedFamilies,
   onToggleFamily,
-  pinnedConversationIds,
+  pinnedSet,
   sessionShortcutSlots,
   activeOverride,
   frozenSortKeys,
@@ -2261,7 +2261,7 @@ function ProjectFolder({
   onActivate?: () => void;
   collapsedFamilies: CollapsedSessionFamilies;
   onToggleFamily: (familyId: string) => void;
-  pinnedConversationIds: string[];
+  pinnedSet: ReadonlySet<string>;
   /** Jump slot per numbered row (the first ten the sidebar lists). */
   sessionShortcutSlots: ReadonlyMap<string, number>;
   activeOverride: ActiveChatOverride | null;
@@ -2296,7 +2296,6 @@ function ProjectFolder({
     if (expanded) registerFolder(name, watchedRows);
   }, [expanded, name, watchedRows, registerFolder]);
   useEffect(() => () => registerFolder(name, null), [expanded, name, registerFolder]);
-  const pinnedSet = useMemo(() => new Set(pinnedConversationIds), [pinnedConversationIds]);
   const conversations = useMemo(() => {
     // Union the folder's own pages with its members from the globally-loaded
     // window, window rows winning: those carry the move overlay
@@ -2608,7 +2607,7 @@ function ProjectFolder({
           heldConversations={expanded ? undefined : [...(draftRow ? [draftRow] : []), ...heldRows]}
           listRef={listRef}
           activeConversationId={activeConversationId}
-          pinnedConversationIds={pinnedConversationIds}
+          pinnedSet={pinnedSet}
           sessionShortcutSlots={sessionShortcutSlots}
           // Projects default collapsed: shown only when explicitly expanded.
           collapsed={!expanded}
@@ -4211,7 +4210,7 @@ function ConversationList({
     collapsedFamilies,
     onToggleFamily: toggleFamily,
     activeConversationId: displayedActiveId,
-    pinnedConversationIds,
+    pinnedSet,
     sessionShortcutSlots,
     onRowClick,
     onTogglePinned,
@@ -4610,7 +4609,7 @@ function ConversationList({
                           conversations={sections.pinned}
                           familyConversations={loadedSections.pinned}
                           activeConversationId={displayedActiveId}
-                          pinnedConversationIds={pinnedConversationIds}
+                          pinnedSet={pinnedSet}
                           sessionShortcutSlots={sessionShortcutSlots}
                           collapsed={effectiveCollapsedSections.includes("Pinned")}
                           onToggleCollapsed={() => effectiveToggleSectionCollapsed("Pinned")}
@@ -4719,7 +4718,7 @@ function ConversationList({
                               }
                               collapsedFamilies={collapsedFamilies}
                               onToggleFamily={toggleFamily}
-                              pinnedConversationIds={pinnedConversationIds}
+                              pinnedSet={pinnedSet}
                               sessionShortcutSlots={sessionShortcutSlots}
                               activeOverride={activeOverride}
                               frozenSortKeys={frozenKeys}
@@ -5765,7 +5764,7 @@ function ConversationSection({
   familyConversations,
   heldConversations,
   activeConversationId,
-  pinnedConversationIds,
+  pinnedSet,
   collapsed,
   onToggleCollapsed,
   onActivate,
@@ -5810,7 +5809,7 @@ function ConversationSection({
       derives its own `isActive` by comparing against this. Resolved once by the
       list owner so a row never runs the (multi-step) active-root query itself. */
   activeConversationId: string | null;
-  pinnedConversationIds: string[];
+  pinnedSet: ReadonlySet<string>;
   /** Jump slot per numbered row (the first ten the sidebar lists). */
   sessionShortcutSlots?: ReadonlyMap<string, number>;
   /** Whether this section is currently collapsed. */
@@ -5914,14 +5913,28 @@ function ConversationSection({
       ? !collapsedFamilies.has(row.family.id)
       : undefined;
   const visibleFamilyRows = orderSessionFamilies(rows, collapsedFamilies);
-  const reorderRows = visibleFamilyRows.filter((row) => !isNestedFamilyRow(row));
+  // Nested sessions move with their head, so only top-level rows occupy order slots.
+  const reorderRows = reorderGroup
+    ? visibleFamilyRows.filter((row) => !isNestedFamilyRow(row))
+    : [];
+  // A provisional row has no server id yet, so it can't be a Move up/down target.
+  const reorderNeighbour = (row: Conversation | undefined) =>
+    row?.provisional ? undefined : row?.id;
+  const reorderByRow = new Map(
+    reorderRows.map((row, index) => [
+      row,
+      {
+        reorderGroup,
+        reorderIndex: index,
+        previousId: reorderNeighbour(reorderRows[index - 1]),
+        nextId: reorderNeighbour(reorderRows[index + 1]),
+      },
+    ]),
+  );
 
   const groupingEmptyState = isFeatureEnabled(useContext(ServerInfoContext), "sidebar_grouping_ui");
   const grids = useGridSessions();
   const gridMembers = new Set(grids?.activeGrid ? gridSessionIds(grids.activeGrid.layout) : []);
-  // A provisional row has no server id yet, so it can't be a Move up/down target.
-  const reorderNeighbour = (row: Conversation | undefined) =>
-    reorderGroup && row && !row.provisional ? row.id : undefined;
   // Collapsed badges and the muted bell share the header's right edge with the
   // absolutely-positioned controls, so both need the same click-through gate.
   const protectsTrailingBadge = (isCollapsed && marker != null) || muted;
@@ -6054,7 +6067,7 @@ function ConversationSection({
                   inActiveGrid={gridMembers.has(conv.id)}
                   gridSelected={conv.id === grids?.selectedSessionId}
                   gridsEnabled={grids?.enabled ?? false}
-                  isPinned={isSessionPinned(conv, new Set(pinnedConversationIds))}
+                  isPinned={isSessionPinned(conv, pinnedSet)}
                   shortcutSlot={sessionShortcutSlots?.get(conv.id)}
                   onClick={onRowClick}
                   onTogglePinned={onTogglePinned}
@@ -6062,10 +6075,7 @@ function ConversationSection({
                   isSelected={selectedIds.has(conv.id)}
                   onToggleSelected={onToggleSelected}
                   onProjectAssigned={onProjectAssigned}
-                  reorderGroup={isNestedFamilyRow(conv) ? undefined : reorderGroup}
-                  previousId={reorderNeighbour(reorderRows[reorderRows.indexOf(conv) - 1])}
-                  nextId={reorderNeighbour(reorderRows[reorderRows.indexOf(conv) + 1])}
-                  reorderIndex={reorderGroup ? reorderRows.indexOf(conv) : undefined}
+                  {...reorderByRow.get(conv)}
                 />
               ))}
             </ul>
