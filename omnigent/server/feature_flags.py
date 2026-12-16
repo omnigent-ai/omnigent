@@ -102,6 +102,7 @@ class Feature(StrEnum):
     SAVED_MESSAGE_DELIVERY = "saved_message_delivery"
     TRANSIENT_ERROR_RETRIES = "transient_error_retries"
     INBOX_SUBAGENT_READ_ONLY = "inbox_subagent_read_only"
+    NATIVE_USAGE_REPORT_OVERLAP = "native_usage_report_overlap"
 
 
 class FeatureIntent(StrEnum):
@@ -702,6 +703,18 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         frontend_visible=False,
     ),
     FeatureDefinition(
+        feature=Feature.NATIVE_USAGE_REPORT_OVERLAP,
+        description=(
+            "Write a statusLine usage report's usage and context labels at the same time, "
+            "so the report waits for one database commit instead of two in a row; "
+            "off writes them one after the other"
+        ),
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
+    FeatureDefinition(
         feature=Feature.COMPARISON_PATCH_DIFFS,
         description=(
             "Show the Changes review's diffs from the host's patch of the comparison, "
@@ -828,6 +841,25 @@ def host_chrome_agent_tools_stamp() -> bool | None:
         )
     except Exception:  # a live provider fails closed
         _logger.warning("Couldn't read the host Chrome agent flags; stamping off", exc_info=True)
+        return False
+
+
+def native_usage_report_overlap_enabled() -> bool:
+    """
+    Whether a native usage report's usage and context-label writes run at the same time, right now.
+
+    Read for each report from the serving process's flags. Outside a server, or when the provider
+    fails, the answer is off, which keeps the writes one after the other.
+    """
+    current = _serving_feature_flags
+    if current is None:
+        return False
+    try:
+        return current().enabled(Feature.NATIVE_USAGE_REPORT_OVERLAP)
+    except Exception:  # the default is the sequential writes
+        _logger.warning(
+            "Couldn't read native_usage_report_overlap; writing in turn", exc_info=True
+        )
         return False
 
 
