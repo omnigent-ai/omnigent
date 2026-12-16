@@ -132,6 +132,11 @@ CAP_CHROME_COPY_SIGN_INS = "chrome_copy_sign_ins"
 # The host turns its host-owned Chrome on or off without a restart and saves it as
 # ``host.chrome_browser`` (``host.chrome_browser_config``):
 CAP_CHROME_BROWSER_CONFIG = "chrome_browser_config"
+# The host bridges ``host.desktop_open`` to its local VNC server. Advertised only
+# when ``OMNIGENT_DESKTOP_VNC_ADDR`` is set, so it isn't in HOST_CAPABILITIES.
+CAP_DESKTOP_VNC = "desktop_vnc_v1"
+# Carries the single-use ticket on the host's desktop data socket upgrade.
+DESKTOP_TICKET_HEADER = "X-Omnigent-Desktop-Ticket"
 
 # Every capability THIS build supports; reported verbatim in the hello frame.
 HOST_CAPABILITIES: list[str] = [
@@ -363,6 +368,7 @@ class HostFrameKind(str, Enum):
     CHROME_COPY_SIGN_INS_RESULT = "host.chrome_copy_sign_ins_result"
     CHROME_BROWSER_CONFIG = "host.chrome_browser_config"
     CHROME_BROWSER_CONFIG_RESULT = "host.chrome_browser_config_result"
+    DESKTOP_OPEN = "host.desktop_open"
 
 
 # ── Frame dataclasses ────────────────────────────────────
@@ -2046,6 +2052,18 @@ class HostChromeCopySignInsResultFrame:
     source_profile: str | None = None
 
 
+@dataclass
+class HostDesktopOpenFrame:
+    """Server → host: dial the desktop data socket for one browser attach.
+
+    :param attach_id: Identifies the pending browser attach, for logs.
+    :param ticket: Single-use credential for the data socket; never logged.
+    """
+
+    attach_id: str
+    ticket: str = field(repr=False)
+
+
 HostFrame = (
     HostRecoverSessionsFrame
     | HostHelloFrame
@@ -2133,6 +2151,7 @@ HostFrame = (
     | HostChromeCopySignInsResultFrame
     | HostChromeBrowserConfigFrame
     | HostChromeBrowserConfigResultFrame
+    | HostDesktopOpenFrame
 )
 
 
@@ -3074,6 +3093,14 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "environment": frame.environment,
             }
         )
+    if isinstance(frame, HostDesktopOpenFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.DESKTOP_OPEN.value,
+                "attach_id": frame.attach_id,
+                "ticket": frame.ticket,
+            }
+        )
     if isinstance(frame, HostChromeBrowserConfigFrame):
         return _encode_payload(
             {
@@ -3706,6 +3733,11 @@ def _decode_known_host_frame(
                 profile_setup=_optional_profile_setup(msg),
                 error=_optional_nullable_str(msg, "error"),
                 environment=_optional_profile_setup(msg, "environment"),
+            )
+        case HostFrameKind.DESKTOP_OPEN:
+            return HostDesktopOpenFrame(
+                attach_id=_required_str(msg, "attach_id"),
+                ticket=_required_str(msg, "ticket"),
             )
         case HostFrameKind.CHROME_BROWSER_CONFIG:
             return HostChromeBrowserConfigFrame(

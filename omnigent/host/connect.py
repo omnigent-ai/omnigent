@@ -75,7 +75,9 @@ from omnigent.harness_aliases import (
 from omnigent.harness_availability import HARNESS_BINARY_MISSING, HarnessAvailability
 from omnigent.host import HOST_FATAL_EXIT_CODE
 from omnigent.host.daemon_lifecycle import DaemonLifecycleLock
+from omnigent.host.desktop_bridge import desktop_vnc_addr_from_env
 from omnigent.host.frames import (
+    CAP_DESKTOP_VNC,
     DISK_STATUS_MAX_VOLUMES,
     HARNESS_NOT_CONFIGURED_ERROR_CODE,
     HOST_CAPABILITIES,
@@ -6762,7 +6764,10 @@ class HostProcess:
             interactive_shells=self._interactive_shells,
             telemetry_opt_out=_tel_opt_out,
             installation_id=_tel_install_id,
-            capabilities=list(HOST_CAPABILITIES),
+            capabilities=[
+                *HOST_CAPABILITIES,
+                *([CAP_DESKTOP_VNC] if desktop_vnc_addr_from_env() else []),
+            ],
             connection_id=connection_id,
             workspace_socket=str(binding.path) if (binding := self._workspace_binding) else None,
             workspace_token_key=binding.token_key if binding else None,
