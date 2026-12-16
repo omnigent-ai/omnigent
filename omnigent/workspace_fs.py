@@ -269,13 +269,16 @@ class WorkspaceReaderError(Exception):
     :param status: HTTP status the runner would have returned.
     :param code: Machine-readable error code, e.g. ``"not_found"``.
     :param message: Human-readable detail.
+    :param reason: For ``git_status_failed``, the
+        :class:`~omnigent.runtime.filesystem_registry.GitStatusReason`, e.g. ``"timeout"``.
     """
 
-    def __init__(self, status: int, code: str, message: str) -> None:
+    def __init__(self, status: int, code: str, message: str, reason: str | None = None) -> None:
         super().__init__(message)
         self.status = status
         self.code = code
         self.message = message
+        self.reason = reason
 
 
 @dataclass(frozen=True)
@@ -837,7 +840,9 @@ class WorkspaceReader:
         try:
             raw_changes = self._registry.list_changed_files(session_id, limit=10_000)
         except GitStatusUnavailable as exc:
-            raise WorkspaceReaderError(500, "git_status_failed", exc.reason) from exc
+            raise WorkspaceReaderError(
+                500, "git_status_failed", exc.reason, exc.reason_class.value
+            ) from exc
         data = [
             {
                 "object": "session.environment.filesystem.entry",
@@ -873,7 +878,9 @@ class WorkspaceReader:
         try:
             record = self._registry.get_changed_file(session_id, relative_path)
         except GitStatusUnavailable as exc:
-            raise WorkspaceReaderError(500, "git_status_failed", exc.reason) from exc
+            raise WorkspaceReaderError(
+                500, "git_status_failed", exc.reason, exc.reason_class.value
+            ) from exc
         if record is None:
             raise WorkspaceReaderError(
                 404,
@@ -885,7 +892,9 @@ class WorkspaceReader:
         try:
             before: str | None = self._registry.get_baseline(relative_path)
         except GitStatusUnavailable as exc:
-            raise WorkspaceReaderError(500, "git_status_failed", exc.reason) from exc
+            raise WorkspaceReaderError(
+                500, "git_status_failed", exc.reason, exc.reason_class.value
+            ) from exc
         after: str | None = None
         if not is_deleted:
             resolved = self._resolve(relative_path)

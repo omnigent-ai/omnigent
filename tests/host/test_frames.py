@@ -2859,6 +2859,23 @@ def test_fs_result_error_round_trip() -> None:
     assert decoded == original
 
 
+def test_fs_result_git_status_reason_round_trip() -> None:
+    """A git failure's reason class reaches the server; frames without one keep their shape."""
+    original = HostFsResultFrame(
+        request_id="req_fs_4",
+        status="error",
+        error_status=500,
+        error_code="git_status_failed",
+        error="Workspace exceeds 32 repositories",
+        error_reason="repo_limit",
+    )
+    decoded = decode_host_frame(encode_host_frame(original))
+    assert decoded == original
+    plain = HostFsResultFrame(request_id="req_fs_5", status="error", error_status=500)
+    assert "error_reason" not in encode_host_frame(plain)
+    assert decode_host_frame(encode_host_frame(plain)) == plain
+
+
 def test_fs_result_null_payload_round_trip() -> None:
     """
     Verify an fs result with a null payload decodes cleanly.

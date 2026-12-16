@@ -11981,6 +11981,56 @@ async def test_github_info_falls_back_to_host_when_runner_offline(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("host_reason", "logged_reason"),
+    [("runner_required", "runner_required"), ("/srv/private", "unrecognized"), (None, None)],
+)
+async def test_changes_served_by_host_logs_its_failure_reason(
+    offline_env_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    host_reason: str | None,
+    logged_reason: str | None,
+) -> None:
+    """A host-served read answered with a 502 logs the host's status, code and reason class."""
+    from omnigent.debug_logging import set_current_request_id
+    from omnigent.server.routes import _host_filesystem
+
+    message = "Repository 'private-repo': git status exited 128"
+
+    async def _fake_read(**_kwargs: Any) -> dict[str, Any]:
+        raise _host_filesystem.HostFsError(500, "git_status_failed", message, host_reason)
+
+    monkeypatch.setattr(_host_filesystem, "read_workspace_from_host", _fake_read)
+    set_current_request_id("0123456789abcdef0123456789abcdef")
+    with caplog.at_level(logging.WARNING):
+        resp = await offline_env_client.get(
+            f"/v1/sessions/{_OFFLINE_SESSION}/resources/environments/default/changes"
+        )
+
+    assert resp.status_code == 502, resp.text
+    logged = [
+        record
+        for record in caplog.records
+        if getattr(record, "event_name", None) == "host_workspace_read_failed"
+    ]
+    assert len(logged) == 1
+    expected: dict[str, object] = {
+        "op": "changes",
+        "http_status": 500,
+        "host_error_code": "git_status_failed",
+        "request_id": "0123456789abcdef0123456789abcdef",
+    }
+    if logged_reason is not None:
+        expected["reason"] = logged_reason
+    assert logged[0].attributes == expected
+    assert getattr(logged[0], "session_id", None) == _OFFLINE_SESSION
+    for private in ("private-repo", "/srv/private", _OFFLINE_WORKSPACE):
+        assert private not in logged[0].getMessage()
+        assert private not in str(logged[0].attributes)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("previous_path", "status"),
     [
         (None, 200),
@@ -13909,6 +13959,58 @@ async def test_routes_that_do_not_opt_in_still_report_a_runner_refusal_as_502(
 
     assert resp.status_code == 502, resp.text
     assert resp.json() == {"detail": _RUNNER_REFUSAL}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("runner_reason", "logged_reason"),
+    [("repo_limit", "repo_limit"), ("Path /srv/cache", "unrecognized")],
+)
+async def test_changes_502_logs_the_runner_reason_and_request_id(
+    runner_globals_reset: None,
+    caplog: pytest.LogCaptureFixture,
+    runner_reason: str,
+    logged_reason: str,
+) -> None:
+    """The diagnostic carries the runner's reason class and the HTTP request's id."""
+    from omnigent.debug_logging import set_current_request_id
+
+    del runner_globals_reset
+    session_id = "79b22ebd2309e48fdeb450c65611d51b"
+    permissions = _StubPermissionStore()
+    permissions.add_grant("alice@example.com", session_id, LEVEL_OWNER)
+    changes = f"/v1/sessions/{session_id}/resources/environments/default/changes"
+    body = {
+        "error": {"code": "git_status_failed", "message": _RUNNER_REFUSAL, "reason": runner_reason}
+    }
+    runner = _FakeRunnerClient(responses={changes: (500, body)})
+    set_runner_router(_FakeRunnerRouter(runner))  # type: ignore[arg-type]
+    app = _sessions_app(
+        _ConversationStore(),
+        auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
+        permission_store=permissions,
+    )
+    set_current_request_id("fedcba9876543210fedcba9876543210")
+    with caplog.at_level(logging.WARNING):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://server"
+        ) as client:
+            resp = await client.get(changes, headers={"X-Forwarded-Email": "alice@example.com"})
+
+    assert resp.status_code == 502, resp.text
+    assert runner.calls, "the listing must reach the runner"
+    (record,) = [
+        record
+        for record in caplog.records
+        if getattr(record, "event_name", None) == "runner_resource_read_failed"
+    ]
+    assert record.attributes == {
+        "http_status": 500,
+        "runner_error_code": "git_status_failed",
+        "reason": logged_reason,
+        "request_id": "fedcba9876543210fedcba9876543210",
+    }
+    assert "/srv/cache" not in str(record.attributes)
 
 
 @pytest.mark.asyncio

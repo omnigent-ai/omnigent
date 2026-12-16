@@ -1755,6 +1755,7 @@ async def test_multi_repo_routes_bind_session_git_and_preserve_repository_metada
     workspace: Path,
     monkeypatch: pytest.MonkeyPatch,
     request: pytest.FixtureRequest,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     for name in ("alpha", "beta"):
         repo = workspace / name
@@ -1816,6 +1817,7 @@ async def test_multi_repo_routes_bind_session_git_and_preserve_repository_metada
     response = await client.get(f"{base}/diff/beta/same.txt")
     assert response.status_code == 500
     assert response.json()["error"]["code"] == "git_status_failed"
+    assert response.json()["error"]["reason"] == "size_cap"
 
     for suffix in ("changes", "diff/beta/same.txt"):
         response = await client.get(
@@ -1825,10 +1827,20 @@ async def test_multi_repo_routes_bind_session_git_and_preserve_repository_metada
         assert response.json()["error"]["code"] == "not_found"
 
     _corrupt_repository(workspace / "broken")
-    response = await client.get(f"{base}/changes")
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="omnigent.runner.app"):
+        response = await client.get(f"{base}/changes")
     assert response.status_code == 500
     assert response.json()["error"]["code"] == "git_status_failed"
     assert "Repository 'broken'" in response.json()["error"]["message"]
+    assert response.json()["error"]["reason"] == "git_error"
+    (logged,) = [
+        record
+        for record in caplog.records
+        if getattr(record, "event_name", None) == "git_status_failed"
+    ]
+    assert logged.attributes == {"operation": "changes", "reason": "git_error"}
+    assert "broken" not in logged.getMessage()
 
 
 # ── Concurrent /changes listings ─────────────────────────────────────────────

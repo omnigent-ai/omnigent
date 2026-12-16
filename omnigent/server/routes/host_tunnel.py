@@ -1401,6 +1401,7 @@ async def _receive_loop(
                         "error_status": frame.error_status,
                         "error_code": frame.error_code,
                         "error": frame.error,
+                        "error_reason": frame.error_reason,
                     }
                 )
             continue

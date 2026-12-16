@@ -27,6 +27,8 @@ from omnigent.runtime.filesystem_registry import (
     _CURSOR_PLUMBING_PATHS,
     AgentEditFilesystemRegistry,
     GitFilesystemRegistry,
+    GitOutputTooLarge,
+    GitStatusReason,
     GitStatusUnavailable,
     MultiRepositoryFilesystemRegistry,
     _count_untracked_lines,
@@ -2034,8 +2036,13 @@ def test_multi_repo_discovery_bounds_fail_without_partial_results(
             patches.setattr(
                 "omnigent.runtime.filesystem_registry.time.monotonic", lambda: next(clock)
             )
-        with pytest.raises(GitStatusUnavailable, match=r"discovery limit|32 repositories"):
+        with pytest.raises(GitStatusUnavailable, match=r"discovery limit|32 repositories") as exc:
             reader.list_changed_files("session", limit=100)
+    assert exc.value.reason_class == (
+        GitStatusReason.REPO_LIMIT
+        if boundary == "repositories"
+        else GitStatusReason.DISCOVERY_LIMIT
+    )
 
 
 def test_large_parent_preserves_loose_files_and_discovers_late_repositories(
@@ -2085,6 +2092,52 @@ def test_multi_repo_baseline_failures_are_not_missing_originals(
         reader.get_baseline("repo/file.txt")
 
 
+@pytest.mark.parametrize(
+    ("failure", "expected"),
+    [
+        ("timeout", GitStatusReason.TIMEOUT),
+        ("deadline", GitStatusReason.TIMEOUT),
+        ("size_cap", GitStatusReason.SIZE_CAP),
+        ("spawn", GitStatusReason.OTHER),
+        ("bad_object", GitStatusReason.BAD_OBJECT),
+        ("exit", GitStatusReason.GIT_ERROR),
+    ],
+)
+def test_multi_repo_status_failures_carry_their_reason_class(
+    tmp_path: Path, failure: str, expected: GitStatusReason
+) -> None:
+    """A repository's git failure keeps its class through the per-repository wrapper."""
+    repo = tmp_path / "private-repo"
+    repo.mkdir()
+    _init_git_with_commit(repo, "file.txt", "original")
+
+    def failing_git(
+        argv: list[str], cwd: Path, timeout: float
+    ) -> subprocess.CompletedProcess[bytes]:
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired(argv, timeout)
+        if failure == "deadline":
+            raise GitStatusUnavailable(
+                "Repository changes exceeded the eight-second budget", GitStatusReason.TIMEOUT
+            )
+        if failure == "size_cap":
+            raise GitOutputTooLarge("Git output exceeds the 10 MiB read limit")
+        if failure == "spawn":
+            raise OSError("Resource temporarily unavailable")
+        stderr = b"fatal: bad object HEAD\n" if failure == "bad_object" else b"fatal: oops\n"
+        return subprocess.CompletedProcess(argv, 128, b"", stderr)
+
+    reader = MultiRepositoryFilesystemRegistry(tmp_path).with_git_runner(failing_git)
+    with pytest.raises(GitStatusUnavailable, match="Repository 'private-repo'") as exc:
+        reader.list_changed_files("session", limit=100)
+    assert exc.value.reason_class == expected
+    assert "private-repo" not in exc.value.reason_class.value
+
+
+def test_git_status_unavailable_defaults_to_other() -> None:
+    assert GitStatusUnavailable("anything").reason_class == GitStatusReason.OTHER
+
+
 def _corrupt_repository(repo: Path) -> None:
     """Create a committed repository at *repo* whose index git can no longer read."""
     repo.mkdir(parents=True)
@@ -2095,8 +2148,9 @@ def _corrupt_repository(repo: Path) -> None:
 def test_multi_repo_requires_runner_and_surfaces_failed_repository(tmp_path: Path) -> None:
     _corrupt_repository(tmp_path / "broken")
     registry = MultiRepositoryFilesystemRegistry(tmp_path)
-    with pytest.raises(GitStatusUnavailable, match="session runner"):
+    with pytest.raises(GitStatusUnavailable, match="session runner") as required:
         registry.list_changed_files("session", limit=100)
+    assert required.value.reason_class == GitStatusReason.RUNNER_REQUIRED
     with pytest.raises(GitStatusUnavailable, match="Repository 'broken': git status exited"):
         registry.with_git_runner(_trusted_test_git).list_changed_files("session", limit=100)
 

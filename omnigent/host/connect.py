@@ -4740,12 +4740,27 @@ class HostProcess:
                 ):
                     payload = self._dispatch_fs_op(reader, frame.op, frame.session_id, params)
         except WorkspaceReaderError as exc:
+            if exc.reason is not None:
+                # The reason class alone: the message can name a repository.
+                _logger.warning(
+                    "host fs_request op %r failed: %s (%s)",
+                    frame.op,
+                    exc.code,
+                    exc.reason,
+                    extra=debug_event(
+                        "git_status_failed",
+                        session_id=frame.session_id,
+                        operation=frame.op,
+                        reason=exc.reason,
+                    ),
+                )
             return HostFsResultFrame(
                 request_id=frame.request_id,
                 status="error",
                 error_status=exc.status,
                 error_code=exc.code,
                 error=exc.message,
+                error_reason=exc.reason,
             )
         except ValueError as exc:
             return HostFsResultFrame(

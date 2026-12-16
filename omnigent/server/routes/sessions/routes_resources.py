@@ -32,7 +32,7 @@ from fastapi import (
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from omnigent.debug_logging import StageTimings, debug_event
+from omnigent.debug_logging import StageTimings, current_request_id, debug_event
 from omnigent.entities import (
     Conversation,
     StoredFile,
@@ -56,6 +56,7 @@ from omnigent.runner.transports.ws_tunnel.frames import (
     BODY_CHUNK_MAX_BYTES,
     CAP_REQUEST_BODY_CHUNKS,
 )
+from omnigent.runtime.filesystem_registry import GitStatusReason
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
 from omnigent.server import session_pull_requests as server_prs
 from omnigent.server._elicitation_registry import (
@@ -174,6 +175,7 @@ from omnigent.terminals.shell_inspection import ShellInspection
 
 if TYPE_CHECKING:
     from omnigent.inner.native_attachments import FilesystemAttachmentPolicy
+    from omnigent.server.routes._host_filesystem import HostFsError
 
 
 def _runner_resource_write_payload(
@@ -320,12 +322,44 @@ _EXCEPTION_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}")
 _RUNNER_READ_FAILURE_CODES = frozenset({"non-JSON", "untyped", "no_runner", "transport"})
 
 
+def _error_code(code: str) -> str:
+    """*code* when it is a well-formed error code, else ``"unrecognized"``, so no path gets in."""
+    return code if _RUNNER_ERROR_CODE_RE.fullmatch(code) else "unrecognized"
+
+
+def _git_status_reason(payload: object) -> str | None:
+    """The reason class in a ``git_status_failed`` error body, for logging.
+
+    :param payload: A runner's decoded error body, or the reason a host sent.
+    :returns: The reason, e.g. ``"timeout"``; ``"unrecognized"`` for a value outside the
+        known set; ``None`` when there is none (e.g. from an older runner or host).
+    """
+    reason = payload
+    if isinstance(payload, dict):
+        error = payload.get("error")
+        reason = error.get("reason") if isinstance(error, dict) else None
+    if reason is None:
+        return None
+    return str(reason) if reason in GitStatusReason._value2member_map_ else "unrecognized"
+
+
+def _request_id_attribute() -> dict[str, str]:
+    """The HTTP request's id as a log attribute, so the row joins its access and audit rows.
+
+    Passed explicitly because an embedding application's logging may stamp its own
+    ``request_id`` on each record, which the debug-log sink would otherwise prefer.
+    """
+    request_id = current_request_id()
+    return {"request_id": request_id} if request_id else {}
+
+
 def _log_runner_read_failure(
     session_id: str,
     runner_status: int,
     runner_error_code: str,
     *,
     transport_error: str | None = None,
+    reason: str | None = None,
 ) -> None:
     """Record a runner read the server answers with a 502, by its status and code alone.
 
@@ -337,16 +371,17 @@ def _log_runner_read_failure(
         to the runner failed.
     :param transport_error: For ``"transport"``, the exception's class name, e.g.
         ``"ConnectError"``.
+    :param reason: For ``git_status_failed``, the runner's reason class, e.g. ``"timeout"``.
     """
-    if runner_error_code not in _RUNNER_READ_FAILURE_CODES and not _RUNNER_ERROR_CODE_RE.fullmatch(
-        runner_error_code
-    ):
-        runner_error_code = "unrecognized"
-    transport: dict[str, str] = {}
+    if runner_error_code not in _RUNNER_READ_FAILURE_CODES:
+        runner_error_code = _error_code(runner_error_code)
+    extra: dict[str, str] = {}
     if transport_error is not None:
-        transport["transport_error"] = (
+        extra["transport_error"] = (
             transport_error if _EXCEPTION_NAME_RE.fullmatch(transport_error) else "unrecognized"
         )
+    if reason is not None:
+        extra["reason"] = reason
     _logger.warning(
         "Runner resource read failed; answering 502",
         extra=debug_event(
@@ -354,7 +389,32 @@ def _log_runner_read_failure(
             session_id=session_id,
             http_status=runner_status,
             runner_error_code=runner_error_code,
-            **transport,
+            **extra,
+            **_request_id_attribute(),
+        ),
+    )
+
+
+def _log_host_read_failure(session_id: str, op: str, exc: HostFsError) -> None:
+    """Record a host-served read the server answers with a 502, by status, code and reason.
+
+    :param session_id: The session whose host was asked.
+    :param op: The host op, e.g. ``"changes"``.
+    :param exc: The host's failure; its message is not logged, as it can name a path.
+    """
+    reason = _git_status_reason(exc.reason)
+    _logger.warning(
+        "Host workspace read failed; answering 502: %s %s",
+        exc.status,
+        reason or exc.code,
+        extra=debug_event(
+            "host_workspace_read_failed",
+            session_id=session_id,
+            op=_error_code(op),
+            http_status=exc.status,
+            host_error_code=_error_code(exc.code),
+            **({"reason": reason} if reason is not None else {}),
+            **_request_id_attribute(),
         ),
     )
 
@@ -1029,7 +1089,14 @@ def register_resources_routes(
             if filesystem_refusals is not None and refusal is not None:
                 detail = msg if filesystem_refusals == "runner_message" else refusal
                 raise HTTPException(status_code=resp.status_code, detail=detail)
-            _log_runner_read_failure(session_id, resp.status_code, code)
+            _log_runner_read_failure(
+                session_id,
+                resp.status_code,
+                code,
+                reason=_git_status_reason(response_payload)
+                if code == "git_status_failed"
+                else None,
+            )
             raise HTTPException(status_code=502, detail=msg)
         if not isinstance(response_payload, dict):
             raise HTTPException(
@@ -1600,6 +1667,7 @@ def register_resources_routes(
                 raise HTTPException(status_code=400, detail=exc.message) from exc
             # Any other host FS failure (e.g. git_status_failed 500) mirrors the
             # runner proxy, which wraps non-200/404 responses as a 502.
+            _log_host_read_failure(session_id, op, exc)
             raise HTTPException(status_code=502, detail=exc.message) from exc
 
     async def _write_workspace_via_host(

@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from omnigent.harnesses.claude_native.bridge import ClaudeNativeToolRelay
     from omnigent.harnesses.claude_native.main import ClaudeNativeUcodeConfig
     from omnigent.inner.terminal import TerminalInstance
+    from omnigent.runtime.filesystem_registry import GitStatusUnavailable
     from omnigent.terminals.registry import TerminalListEntry, TerminalRegistry
 
 import httpx
@@ -28,6 +29,7 @@ from starlette.responses import RangeNotSatisfiable
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from omnigent._platform import normalize_interactive_shells
+from omnigent.debug_logging import debug_event
 from omnigent.entities.session_resources import (
     DEFAULT_ENVIRONMENT_ID,
     SessionResourceView,
@@ -166,6 +168,40 @@ def _server_tracking_fields(body: Mapping[str, Any]) -> dict[str, Any]:
         "server_tracked": body.get("server_tracked"),
         "default_pr_url": body.get("default_pr_url"),
     }
+
+
+def _git_status_failed(
+    exc: GitStatusUnavailable, *, session_id: str, operation: str
+) -> JSONResponse:
+    """Answer and log a changed-files read that git could not complete.
+
+    The log line carries only the reason class, never a path or repository name.
+
+    :param exc: The failure, e.g. a timeout.
+    :param session_id: The session whose workspace was read.
+    :param operation: The read, ``"changes"`` or ``"diff"``.
+    :returns: The 500 the server relays to its caller.
+    """
+    _logger.warning(
+        "Changed-files read failed: %s",
+        exc.reason_class.value,
+        extra=debug_event(
+            "git_status_failed",
+            session_id=session_id,
+            operation=operation,
+            reason=exc.reason_class.value,
+        ),
+    )
+    return JSONResponse(
+        status_code=500,
+        content={
+            "error": {
+                "code": "git_status_failed",
+                "message": exc.reason,
+                "reason": exc.reason_class.value,
+            }
+        },
+    )
 
 
 def _invalid_write_body(message: str) -> JSONResponse:
@@ -1564,10 +1600,7 @@ def register_resource_routes(
         try:
             raw_changes = await changes_scans.run((session_id, environment_id), scan)
         except GitStatusUnavailable as exc:
-            return JSONResponse(
-                status_code=500,
-                content={"error": {"code": "git_status_failed", "message": exc.reason}},
-            )
+            return _git_status_failed(exc, session_id=session_id, operation="changes")
         data = [
             {
                 "object": "session.environment.filesystem.entry",
@@ -1645,10 +1678,7 @@ def register_resource_routes(
                 else None
             )
         except GitStatusUnavailable as exc:
-            return JSONResponse(
-                status_code=500,
-                content={"error": {"code": "git_status_failed", "message": exc.reason}},
-            )
+            return _git_status_failed(exc, session_id=session_id, operation="diff")
         if record is None:
             return JSONResponse(
                 status_code=404,

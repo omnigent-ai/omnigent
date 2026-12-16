@@ -1490,6 +1490,8 @@ class HostFsResultFrame:
     :param error_code: Machine-readable error code on failure (e.g.
         ``"not_found"``), or ``None`` on success.
     :param error: Human-readable error detail on failure, or ``None``.
+    :param error_reason: For ``git_status_failed``, why git failed (e.g. ``"timeout"``),
+        or ``None``.
     """
 
     request_id: str
@@ -1498,6 +1500,7 @@ class HostFsResultFrame:
     error_status: int | None = None
     error_code: str | None = None
     error: str | None = None
+    error_reason: str | None = None
 
 
 @dataclass
@@ -2747,6 +2750,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "error_status": frame.error_status,
                 "error_code": frame.error_code,
                 "error": frame.error,
+                **({"error_reason": frame.error_reason} if frame.error_reason else {}),
             }
         )
     if isinstance(frame, HostModelOptionsFrame):
@@ -4374,6 +4378,7 @@ def _decode_fs_result(msg: _JsonObject) -> HostFsResultFrame:
         error_status=error_status,
         error_code=_optional_nullable_str(msg, "error_code"),
         error=_optional_nullable_str(msg, "error"),
+        error_reason=_optional_nullable_str(msg, "error_reason"),
     )
 
 

@@ -1517,6 +1517,10 @@ class CallerProcessOSEnvironment(OSEnvironment):
         if result.get("timed_out"):
             raise subprocess.TimeoutExpired(["git", *argv], timeout)
         if result.get("error"):
+            if result.get("code") == "size_cap":
+                from omnigent.runtime.filesystem_registry import GitOutputTooLarge
+
+                raise GitOutputTooLarge(result["error"])
             raise OSError(result["error"])
         return subprocess.CompletedProcess(
             ["git", *argv],
@@ -1873,7 +1877,7 @@ def _handle_helper_request(
                     stderr.read(10 * 1024 * 1024 + 1),
                 )
             if max(len(output), len(errors)) > 10 * 1024 * 1024:
-                return {"error": "Git output exceeds the 10 MiB read limit"}
+                return {"error": "Git output exceeds the 10 MiB read limit", "code": "size_cap"}
             return {
                 "returncode": completed.returncode,
                 "stdout": base64.b64encode(output).decode("ascii"),

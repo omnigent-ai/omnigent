@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import enum
 import fnmatch
 import logging
 import os
@@ -164,6 +165,34 @@ def _verbose_status_reason(returncode: int, stderr: str) -> str:
     return _with_verbose_stderr(reason, stderr)
 
 
+class GitStatusReason(enum.StrEnum):
+    """Why a changed-files read failed, as a fixed set that never names a path or repository.
+
+    Errors and logs carry it so failures can be counted by cause.
+    """
+
+    TIMEOUT = "timeout"
+    """A git command or the multi-repository budget ran out of time."""
+    REPO_LIMIT = "repo_limit"
+    """The workspace holds more repositories than one listing reads."""
+    DISCOVERY_LIMIT = "discovery_limit"
+    """Finding the workspace's repositories took too long or saw too many entries."""
+    SIZE_CAP = "size_cap"
+    """Git's output, or the number of changed files, passed the read limit."""
+    BAD_OBJECT = "bad_object"
+    """Git needed an object the repository doesn't hold locally."""
+    GIT_ERROR = "git_error"
+    """Git ran and failed for another reason."""
+    RUNNER_REQUIRED = "runner_required"
+    """Only the session's runner can read this workspace's repositories."""
+    OTHER = "other"
+    """Anything else, e.g. git could not be started."""
+
+
+class GitOutputTooLarge(OSError):
+    """A git read's output passed the read limit."""
+
+
 class GitStatusUnavailable(RuntimeError):
     """A ``git`` invocation backing the changed-files view could not complete.
 
@@ -174,11 +203,24 @@ class GitStatusUnavailable(RuntimeError):
     a clean tree.  When raised, the failure is also logged at WARNING with the
     git argv, the directory it ran in, the exit code, stderr, and the
     wall-clock duration so the next occurrence diagnoses itself.
+
+    :param reason: Human-readable detail, which may name a repository.
+    :param reason_class: The failure's cause, safe to log and count.
     """
 
-    def __init__(self, reason: str) -> None:
+    def __init__(self, reason: str, reason_class: GitStatusReason = GitStatusReason.OTHER) -> None:
         super().__init__(reason)
         self.reason = reason
+        self.reason_class = reason_class
+
+
+def _run_failure_reason(exc: BaseException) -> GitStatusReason:
+    """The reason class of a git command that raised *exc* instead of exiting."""
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return GitStatusReason.TIMEOUT
+    if isinstance(exc, GitOutputTooLarge):
+        return GitStatusReason.SIZE_CAP
+    return GitStatusReason.OTHER
 
 
 class _GitStatusFailed(GitStatusUnavailable):
@@ -1417,9 +1459,13 @@ class GitFilesystemRegistry(FilesystemRegistry):
             # A submodule gitlink can report a missing object without a missing baseline.
             if _is_missing_object_error(result.stderr) and not self._is_head_gitlink(git_path):
                 # Reporting the file as new would show its whole content as added.
-                raise GitStatusUnavailable("the HEAD baseline is not available locally")
+                raise GitStatusUnavailable(
+                    "the HEAD baseline is not available locally", GitStatusReason.BAD_OBJECT
+                )
             if self._run_git_command is not None and result.stderr not in missing:
-                raise GitStatusUnavailable("git show could not read the HEAD baseline")
+                raise GitStatusUnavailable(
+                    "git show could not read the HEAD baseline", GitStatusReason.GIT_ERROR
+                )
         except GitStatusUnavailable:
             raise
         except Exception as exc:
@@ -1429,7 +1475,9 @@ class GitFilesystemRegistry(FilesystemRegistry):
                 exc_info=True,
             )
             if self._run_git_command is not None:
-                raise GitStatusUnavailable("git show could not read the HEAD baseline") from exc
+                raise GitStatusUnavailable(
+                    "git show could not read the HEAD baseline", _run_failure_reason(exc)
+                ) from exc
         return None
 
     # ── Internals ─────────────────────────────────────────────────
@@ -1562,7 +1610,9 @@ class GitFilesystemRegistry(FilesystemRegistry):
                 self._git_root,
                 elapsed,
             )
-            raise GitStatusUnavailable(f"git status timed out after {elapsed:.1f}s") from exc
+            raise GitStatusUnavailable(
+                f"git status timed out after {elapsed:.1f}s", GitStatusReason.TIMEOUT
+            ) from exc
         except OSError as exc:
             elapsed = time.monotonic() - started
             _logger.warning(
@@ -1573,7 +1623,9 @@ class GitFilesystemRegistry(FilesystemRegistry):
                 elapsed,
                 exc,
             )
-            raise GitStatusUnavailable(f"git status could not run: {exc}") from exc
+            raise GitStatusUnavailable(
+                f"git status could not run: {exc}", _run_failure_reason(exc)
+            ) from exc
 
         elapsed = time.monotonic() - started
         if result.returncode != 0:
@@ -1587,7 +1639,12 @@ class GitFilesystemRegistry(FilesystemRegistry):
                 elapsed,
                 stderr,
             )
-            raise _GitStatusFailed(_verbose_status_reason(result.returncode, stderr))
+            raise _GitStatusFailed(
+                _verbose_status_reason(result.returncode, stderr),
+                GitStatusReason.BAD_OBJECT
+                if _is_missing_object_error(result.stderr)
+                else GitStatusReason.GIT_ERROR,
+            )
         return result.stdout.decode("utf-8", errors="replace").splitlines()
 
     def _expand_untracked_directories(self, lines: list[str]) -> list[str]:
@@ -1800,7 +1857,9 @@ class MultiRepositoryFilesystemRegistry(AgentEditFilesystemRegistry):
         ) -> subprocess.CompletedProcess[bytes]:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise GitStatusUnavailable("Repository changes exceeded the eight-second budget")
+                raise GitStatusUnavailable(
+                    "Repository changes exceeded the eight-second budget", GitStatusReason.TIMEOUT
+                )
             return run_git(argv, cwd, min(timeout, remaining))
 
         reader._run_repository_git = bounded_run
@@ -1816,7 +1875,9 @@ class MultiRepositoryFilesystemRegistry(AgentEditFilesystemRegistry):
             with os.scandir(self._cwd) as entries:
                 for count, entry in enumerate(entries, 1):
                     if count > 65_536 or time.monotonic() > deadline:
-                        raise GitStatusUnavailable("Repository discovery limit exceeded")
+                        raise GitStatusUnavailable(
+                            "Repository discovery limit exceeded", GitStatusReason.DISCOVERY_LIMIT
+                        )
                     if entry.name in _SKIP_DIRS or not entry.is_dir(follow_symlinks=False):
                         continue
                     root = Path(entry.path)
@@ -1824,7 +1885,9 @@ class MultiRepositoryFilesystemRegistry(AgentEditFilesystemRegistry):
                     if self._is_repository(root, revalidate=True):
                         roots[entry.name] = root
                         if len(roots) > 32:
-                            raise GitStatusUnavailable("Workspace exceeds 32 repositories")
+                            raise GitStatusUnavailable(
+                                "Workspace exceeds 32 repositories", GitStatusReason.REPO_LIMIT
+                            )
         except OSError as exc:
             raise GitStatusUnavailable("Repository discovery could not complete") from exc
         # A completed scan saw every child, so verdicts for children since removed are dropped.
@@ -1869,7 +1932,8 @@ class MultiRepositoryFilesystemRegistry(AgentEditFilesystemRegistry):
     def _reader(self, root: Path) -> GitFilesystemRegistry:
         if self._run_repository_git is None:
             raise GitStatusUnavailable(
-                "Multi-repository changes require the session runner; reconnect to refresh"
+                "Multi-repository changes require the session runner; reconnect to refresh",
+                GitStatusReason.RUNNER_REQUIRED,
             )
         # Child readers do not start optional Git configuration writes.
         return GitFilesystemRegistry(root, root, run_git=self._run_repository_git)
@@ -1899,14 +1963,16 @@ class MultiRepositoryFilesystemRegistry(AgentEditFilesystemRegistry):
                 repository_records, repository_untracked = self._reader(root)._list_git_changes()
             except GitStatusUnavailable as exc:
                 raise GitStatusUnavailable(
-                    f"Repository {prefix or root.name!r}: {exc.reason}"
+                    f"Repository {prefix or root.name!r}: {exc.reason}", exc.reason_class
                 ) from exc
             records.extend(self._prefix(record, prefix) for record in repository_records)
             untracked.update(
                 f"{prefix}/{path}" if prefix else path for path in repository_untracked
             )
             if len(records) > 10_000:
-                raise GitStatusUnavailable("Workspace exceeds 10000 changed files")
+                raise GitStatusUnavailable(
+                    "Workspace exceeds 10000 changed files", GitStatusReason.SIZE_CAP
+                )
         records.sort(key=lambda record: (record["modified_at"] or 0, record["path"]), reverse=True)
         records = records[:limit]
         _count_untracked_lines(self._cwd, records, untracked)
