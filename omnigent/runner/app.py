@@ -6357,6 +6357,7 @@ def create_runner_app(
         await_notify: bool = False,
         session_labels: Mapping[str, str] | None = None,
         effective_spec_entry: _SpecEntry | None = None,
+        memory_suppressed: bool | None = None,
     ) -> None:
         import json as _json
 
@@ -6385,7 +6386,11 @@ def create_runner_app(
             # Keep it: once resolution recovers, the resolved spec differs
             # from the stored one and the relay rebuilds then.
             binding = _session_comment_relays.get(session_id)
-            if binding is not None and binding.workflows_enabled == workflows_enabled:
+            if (
+                binding is not None
+                and binding.workflows_enabled == workflows_enabled
+                and (memory_suppressed is None or binding.memory_suppressed == memory_suppressed)
+            ):
                 return
             spec_entry = binding.spec_entry if binding is not None else None
 
@@ -6418,12 +6423,19 @@ def create_runner_app(
         # can reassign it independently — the terminal-launch and per-harness
         # startup paths — all pass a bridge hint and take the branch below.
         current = _session_comment_relays.get(session_id)
+        if memory_suppressed is None:
+            memory_suppressed = (
+                current.memory_suppressed
+                if current is not None and current.spec_entry is spec_entry
+                else False
+            )
         if (
             current is not None
             and current.spec_entry is spec_entry
             and current.workflows_enabled == workflows_enabled
             and current.routing_available == routing_stamp()
             and current.host_chrome == host_chrome
+            and current.memory_suppressed == memory_suppressed
             and known_bridge_dir is None
         ):
             return
@@ -6448,6 +6460,7 @@ def create_runner_app(
             and current.workflows_enabled == workflows_enabled
             and current.routing_available == routing_stamp()
             and current.host_chrome == host_chrome
+            and current.memory_suppressed == memory_suppressed
             and current.bridge_dir == bridge_dir
         ):
             return
@@ -6459,6 +6472,10 @@ def create_runner_app(
         from omnigent.spec.types import MEMORY_TOOL_NAMES
 
         relay_spec = _unwrap_spec_entry(spec_entry)
+        if memory_suppressed and relay_spec is not None:
+            from omnigent.memory_availability import without_memory_tools
+
+            relay_spec = without_memory_tools(relay_spec)
         relay_routing = routing_stamp()
         relay_schemas: list[_JsonObject] = filter_workflow_tool_schemas(
             build_native_relay_tool_schemas(relay_spec),
@@ -6643,6 +6660,7 @@ def create_runner_app(
             spec_entry=spec_entry,
             bridge_dir=bridge_dir,
             workflows_enabled=workflows_enabled,
+            memory_suppressed=memory_suppressed,
             routing_available=relay_routing,
             host_chrome=host_chrome,
         )

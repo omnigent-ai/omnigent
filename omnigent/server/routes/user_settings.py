@@ -56,6 +56,8 @@ def create_user_settings_router(
                 raise OmnigentError("Session owner unavailable", code=ErrorCode.FORBIDDEN)
         else:
             user_id = require_user(request, auth_provider)
+        if source:
+            return store.get_managed_memory_enabled(user_id=user_id, strict=True)
         return store.get_managed_memory_enabled(user_id=user_id)
 
     @memory_router.get("/settings/managed-memory", response_model=ManagedMemorySettings)

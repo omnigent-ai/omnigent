@@ -59,7 +59,7 @@ class UserSettingsStore:
             self._engine, query_name_prefix="omnigent.user_settings_store", immediate=True
         )
 
-    def get_managed_memory_enabled(self, *, user_id: str | None) -> bool:
+    def get_managed_memory_enabled(self, *, user_id: str | None, strict: bool = False) -> bool:
         """Return the workspace user's choice; an unset preference stays enabled."""
         preference_user_id = RESERVED_USER_LOCAL if user_id is None else user_id
         with self._session("read_managed_memory_enabled") as session:
@@ -74,9 +74,14 @@ class UserSettingsStore:
             return True
         # Unexpected stored values must not silently re-enable memory.
         try:
-            return decode(raw, max_decoded_bytes=16) == "true"
+            value = decode(raw, max_decoded_bytes=16)
+            if value not in ("true", "false"):
+                raise ValueError("Invalid managed memory preference")
+            return value == "true"
         except (ValueError, zstandard.ZstdError):
             _logger.warning("Stored managed memory preference is unreadable; disabling memory")
+            if strict:
+                raise
             return False
 
     def save_managed_memory_enabled(self, enabled: bool, *, user_id: str | None) -> bool:

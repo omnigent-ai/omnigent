@@ -334,8 +334,8 @@ with someone who can add input refuses the memory tools.
 
 Open **Settings > Manage memory** and view the saved note. Turn off **Use
 managed memory**. The current session can no longer read or write memories,
-but its chat history stays intact. New Claude Code and Codex sessions disable
-their own memory and skip the offer to import local notes. You can still
+but its chat history stays intact. New Claude Code and Codex sessions follow
+their own memory settings and skip the offer to import local notes. You can still
 view notes, select them across pages and delete them in Settings.
 
 **Managed MCP config (Claude):** on a disposable machine whose Claude Code
@@ -1733,9 +1733,10 @@ against the real app, including retries and independent calls that share a call 
 
 - Long-term memory is separate from a harness's own memory. With managed memory
   on, Omnigent disables Codex memory and turns off Claude Code auto memory
-  unless the runner already sets `CLAUDE_CODE_DISABLE_AUTO_MEMORY`. Opting out
-  overrides even `CLAUDE_CODE_DISABLE_AUTO_MEMORY=0` and `features.memories=true`
-  on the next launch. Claude Code started outside Omnigent still uses its own
+  unless the runner already sets `CLAUDE_CODE_DISABLE_AUTO_MEMORY`. After opting
+  out, new sessions preserve the harness's own defaults and settings, including
+  `CLAUDE_CODE_DISABLE_AUTO_MEMORY` and `features.memories`. Claude Code started
+  outside Omnigent still uses its own
   memory. Its
   host-local notes can then answer a recall question by themselves and make
   `long-term-memory` look like it works when it doesn't, so recall from a

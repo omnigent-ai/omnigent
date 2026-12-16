@@ -275,8 +275,8 @@ function MemorySettings({ server, viewer, searchAvailable }: MemorySettingsProps
               <p className="font-medium">Use managed memory</p>
               <p className="mt-1 text-muted-foreground">
                 Turning this off stops managed-memory reads and writes in new and ongoing sessions.
-                Saved memories remain available below to view and delete. Existing chat context is
-                unchanged.
+                New sessions use the harness's own memory settings. Saved memories remain available
+                below to view and delete. Existing chat context is unchanged.
               </p>
             </div>
             <Switch

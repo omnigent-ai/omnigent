@@ -24,7 +24,7 @@ from omnigent.models import model_catalog_store
 from omnigent.runner.app import ResolvedSpec
 from omnigent.runner.native import orchestration as runner_native
 from omnigent.runner.resource_registry import SessionResourceRegistry
-from omnigent.spec.types import AgentSpec, ExecutorSpec
+from omnigent.spec.types import AgentSpec, ExecutorSpec, ToolGroupsConfig
 from tests.runner.conftest import (
     REAL_CODEX_LAUNCH_CATALOG,
     REAL_CODEX_REPROBED_LAUNCH_CATALOG,
@@ -357,6 +357,60 @@ async def test_launch_with_omnigent_memory_turns_codex_memory_off_and_offers_its
 
     assert harness.builds[0]["extra_config_overrides"][-1] == "features.memories=false"
     assert "## Codex's own memory" in harness.builds[0]["developer_instructions"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native_setting", [None, True, False])
+@pytest.mark.parametrize("feature_off", [False, True])
+async def test_codex_launch_opt_out_matches_feature_off(
+    codex_launch_harness: _LaunchHarness,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    native_setting: bool | None,
+    feature_off: bool,
+) -> None:
+    harness = codex_launch_harness
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    home = tmp_path / "codex-home"
+    home.mkdir(parents=True, exist_ok=True)
+    config = home / "config.toml"
+    contents = (
+        "" if native_setting is None else f"[features]\nmemories = {str(native_setting).lower()}\n"
+    )
+    config.write_text(contents)
+    notes = home / "memories" / "MEMORY.md"
+    notes.parent.mkdir(parents=True)
+    notes.write_text("A local note")
+    harness.agent_spec = AgentSpec(
+        spec_version=1,
+        executor=ExecutorSpec(config={"harness": "codex-native"}),
+        memory_preference_available=not feature_off,
+        tool_groups=ToolGroupsConfig(memory=not feature_off),
+    )
+    harness.snapshot["model_override"] = "gpt-5.6-sol"
+    harness.seed_catalog([{"id": "gpt-5.6-sol", "model": "gpt-5.6-sol", "isDefault": True}])
+    paths: list[str] = []
+
+    def request(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        if request.url.path == "/v1/settings/managed-memory":
+            return httpx.Response(200, json={"enabled": False})
+        if request.url.path == "/v1/info":
+            return httpx.Response(200, json={"memory": True})
+        return httpx.Response(200, json=harness.snapshot)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(request), base_url="http://runner.test"
+    ) as memory_server:
+        harness.server_client = memory_server
+        await harness.launch()
+
+    assert "features.memories=false" not in harness.builds[0]["extra_config_overrides"]
+    instructions = harness.builds[0]["developer_instructions"]
+    assert "## Long-term memory" not in instructions
+    assert "## Codex's own memory" not in instructions
+    assert "/v1/memory/entries" not in paths
+    assert config.read_text() == contents
 
 
 @pytest.mark.asyncio

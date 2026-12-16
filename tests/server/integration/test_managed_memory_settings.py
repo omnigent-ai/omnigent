@@ -50,16 +50,18 @@ from omnigent.spec.types import AgentSpec
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.memory_store.hindsight_store import HindsightMemoryStore
 from omnigent.stores.memory_store.sqlalchemy_store import SqlAlchemyMemoryStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.user_settings_store import UserSettingsStore
+from tests.stores.fake_hindsight import FakeHindsight
 
 _EMAIL = "alice@example.test"
 _OTHER_EMAIL = "bob@example.test"
 
 
 @pytest.fixture
-def memory_settings_server(tmp_path):
+def memory_settings_server(tmp_path, request):
     """Real SQL stores and product routes; header auth replaces the external identity proxy."""
     metadata = f"sqlite:///{tmp_path / 'metadata.db'}"
     history = f"sqlite:///{tmp_path / 'history.db'}"
@@ -69,7 +71,11 @@ def memory_settings_server(tmp_path):
         agents = SqlAlchemyAgentStore(metadata, history)
         artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
         settings = UserSettingsStore(metadata)
-        memory = SqlAlchemyMemoryStore(metadata)
+        memory = (
+            HindsightMemoryStore(FakeHindsight())
+            if getattr(request, "param", None) == "hindsight"
+            else SqlAlchemyMemoryStore(metadata)
+        )
         session_id = "a" * 32
         token = "synthetic-runner-binding"
         agents.create("b" * 32, "test-agent", "test-bundle")
@@ -225,6 +231,27 @@ def test_unexpected_saved_memory_choice_does_not_enable_memory(memory_settings_s
         session.commit()
     assert server.client.get("/v1/settings/managed-memory").json() == {"enabled": False}
 
+    async def check_launch():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=server.app, raise_app_exceptions=False),
+            base_url="http://test",
+            headers={
+                RUNNER_TUNNEL_TOKEN_HEADER: server.runner_headers[RUNNER_TUNNEL_TOKEN_HEADER]
+            },
+        ) as client:
+            spec = AgentSpec(spec_version=1, memory_preference_available=True)
+            choice = await _session_memory_opted_out(spec, client, server.session_id)
+            assert choice is None
+            assert await _claude_auto_memory_env(spec, client, opted_out=choice) == {
+                "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"
+            }
+            assert await _codex_own_memory_launch(spec, client, session_id=server.session_id) == (
+                ["features.memories=false"],
+                None,
+            )
+
+    asyncio.run(check_launch())
+
 
 def test_memory_choice_requires_auth_and_rejects_caller_supplied_identity(memory_settings_server):
     server = memory_settings_server
@@ -264,6 +291,7 @@ def test_saved_opt_out_blocks_each_agent_operation(memory_settings_server, metho
     assert "disabled in your settings" in str(error.value)
 
 
+@pytest.mark.parametrize("memory_settings_server", ["hindsight"], indirect=True)
 def test_opt_out_preserves_direct_management_and_live_reenable(memory_settings_server):
     server = memory_settings_server
     http = server.client
@@ -275,6 +303,12 @@ def test_opt_out_preserves_direct_management_and_live_reenable(memory_settings_s
     assert error.value.code == ErrorCode.FORBIDDEN
     assert http.get("/v1/memory/entries").json()["entries"][0]["path"] == "/note"
     assert http.get("/v1/memory/entry", params={"path": "/note"}).json()["content"] == "remembered"
+    assert (
+        http.post("/v1/memory/search", json={"query": "remembered"}).json()["hits"][0]["entry"][
+            "path"
+        ]
+        == "/note"
+    )
     assert server.app.state.memory_available() is True
     http.put("/v1/settings/managed-memory", json={"enabled": True})
     # The same running session and runner binding can use memory again without a restart.
@@ -333,11 +367,15 @@ def test_feature_off_does_not_query_preferences_and_launch_headers_distinguish_o
         event.remove(engine, "before_cursor_execute", record)
 
 
-def test_native_launch_refreshes_preference_and_overrides_inherited_native_memory(
-    memory_settings_server, monkeypatch
+@pytest.mark.parametrize("native_setting", ["0", "1", None])
+def test_native_launch_refreshes_preference_and_preserves_inherited_native_memory(
+    memory_settings_server, monkeypatch, native_setting
 ):
     server = memory_settings_server
-    monkeypatch.setenv("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "0")
+    if native_setting is None:
+        monkeypatch.delenv("CLAUDE_CODE_DISABLE_AUTO_MEMORY", raising=False)
+    else:
+        monkeypatch.setenv("CLAUDE_CODE_DISABLE_AUTO_MEMORY", native_setting)
     spec = AgentSpec(spec_version=1, memory_preference_available=True)
 
     async def run():
@@ -350,17 +388,17 @@ def test_native_launch_refreshes_preference_and_overrides_inherited_native_memor
         ) as client:
             server.client.put("/v1/settings/managed-memory", json={"enabled": False})
             opted_out = await _session_memory_opted_out(spec, client, server.session_id)
-            assert await _claude_auto_memory_env(spec, client, opted_out=opted_out) == {
-                "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"
-            }
+            assert opted_out is True
+            assert await _claude_auto_memory_env(spec, client, opted_out=opted_out) == {}
             client.headers["x-test-user"] = _OTHER_EMAIL
             assert await _codex_own_memory_launch(spec, client, session_id=server.session_id) == (
-                ["features.memories=false"],
+                [],
                 None,
             )
             del client.headers["x-test-user"]
             server.client.put("/v1/settings/managed-memory", json={"enabled": True})
             opted_out = await _session_memory_opted_out(spec, client, server.session_id)
+            assert opted_out is False
             assert await _claude_auto_memory_env(spec, client, opted_out=opted_out) == {}
 
     with pytest.raises(OmnigentError) as error:
@@ -426,9 +464,9 @@ def test_native_unavailable_is_not_opt_out_and_explicit_snapshot_survives_outage
 
             assert await claude_env(spec, client) == {}
             assert await _codex_own_memory_launch(spec, client) == ([], None)
-            assert await claude_env(disabled, client) == {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
+            assert await claude_env(disabled, client) == {}
             assert await _codex_own_memory_launch(disabled, client) == (
-                ["features.memories=false"],
+                [],
                 None,
             )
             advertised = AgentSpec(spec_version=1, memory_preference_available=True)

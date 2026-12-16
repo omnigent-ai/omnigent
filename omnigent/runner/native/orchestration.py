@@ -24,7 +24,7 @@ import urllib.parse
 import uuid
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, MutableMapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, TypeGuard
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol, TypeGuard
 
 from omnigent.util.claude_launch_args import (
     claude_legacy_launch_prompt,
@@ -167,6 +167,7 @@ class _EnsureCommentRelay(Protocol):
         explicit_bridge_dir: Path | None = None,
         await_notify: bool = False,
         session_labels: Mapping[str, str] | None = None,
+        memory_suppressed: bool | None = None,
     ) -> None:
         pass
 
@@ -3043,6 +3044,7 @@ async def _auto_create_pi_terminal(
         session_id=session_id,
         server_client=server_client,
     )
+    memory_preference = await _session_memory_opted_out(agent_spec, server_client, session_id)
     workspace = str(launch_config.workspace)
     bridge_dir = prepare_bridge_dir(session_id)
     # Drop stale payloads so a relaunched Pi process can't replay them.
@@ -3088,6 +3090,10 @@ async def _auto_create_pi_terminal(
         from omnigent.tools.browser_agent_tools import filter_native_relay_browser_tools
 
         spec_for_tools = _unwrap_resolved_spec(agent_spec)
+        if memory_preference is not False and spec_for_tools is not None:
+            from omnigent.memory_availability import without_memory_tools
+
+            spec_for_tools = without_memory_tools(spec_for_tools)
         relay_tools = filter_workflow_tool_schemas(
             build_native_relay_tool_schemas(spec_for_tools),
             enabled=await server_workflows_enabled(server_client),
@@ -3157,7 +3163,11 @@ async def _auto_create_pi_terminal(
         if system_prompt_mode == "replace" and raw_author_instructions(pi_spec) is None:
             raise ValueError("system_prompt_mode='replace' requires non-empty instructions")
     startup_instructions = await _native_startup_instructions(
-        agent_spec, server_client, session_id, workspace=workspace
+        agent_spec,
+        server_client,
+        session_id,
+        workspace=workspace,
+        memory_suppressed=memory_preference is not False,
     )
     instructions_path = write_agent_instructions(bridge_dir, startup_instructions)
     provider_args: list[str] = []
@@ -3313,6 +3323,7 @@ async def _auto_create_pi_terminal(
             session_id,
             explicit_bridge_dir=bridge_dir,
             await_notify=False,
+            memory_suppressed=memory_preference is not False,
         )
         from omnigent.harnesses.claude_native.bridge import _TOOL_RELAY_FILE, _read_json_file
         from omnigent.harnesses.pi_native.bridge import inject_relay_into_config
@@ -6269,8 +6280,13 @@ async def _auto_create_codex_terminal(
 
         _codex_routing_note = smart_routing_spawn_note("codex-native")
     # Decided before the instructions are composed, since the offer goes into them.
+    memory_preference = await _session_memory_opted_out(agent_spec, server_client, session_id)
     _codex_memory_overrides, _codex_memory_import = await _codex_own_memory_launch(
-        agent_spec, server_client, session_id=session_id, offer=not launch_config.has_parent
+        agent_spec,
+        server_client,
+        session_id=session_id,
+        offer=not launch_config.has_parent,
+        preference=memory_preference,
     )
     _codex_developer_instructions = await _native_startup_instructions(
         agent_spec,
@@ -6279,6 +6295,7 @@ async def _auto_create_codex_terminal(
         _codex_routing_note,
         _codex_memory_import,
         workspace=workspace,
+        memory_suppressed=memory_preference is not False,
     )
     # SDK initialization can block on DNS/auth before model discovery times out.
     # Keep it off the runner loop so heartbeats and other sessions can progress.
@@ -6357,7 +6374,12 @@ async def _auto_create_codex_terminal(
     # Codex can list tools during startup or resume, before the first turn.
     # Keep notification asynchronous: its lazy MCP server may not exist yet.
     if ensure_comment_relay is not None:
-        await ensure_comment_relay(session_id, explicit_bridge_dir=bridge_dir, await_notify=False)
+        await ensure_comment_relay(
+            session_id,
+            explicit_bridge_dir=bridge_dir,
+            await_notify=False,
+            memory_suppressed=memory_preference is not False,
+        )
 
     app_server.listen_url = codex_ws_url
     await app_server.start()
@@ -7632,8 +7654,13 @@ async def _auto_create_antigravity_terminal(
             bridge_dir,
         ),
     }
+    memory_preference = await _session_memory_opted_out(agent_spec, server_client, session_id)
     startup_instructions = await _native_startup_instructions(
-        agent_spec, server_client, session_id, workspace=workspace
+        agent_spec,
+        server_client,
+        session_id,
+        workspace=workspace,
+        memory_suppressed=memory_preference is not False,
     )
     try:
         await asyncio.to_thread(write_agent_instructions, bridge_dir, startup_instructions)
@@ -7677,6 +7704,7 @@ async def _auto_create_antigravity_terminal(
             explicit_bridge_dir=bridge_dir,
             await_notify=False,
             session_labels=relay_labels,
+            memory_suppressed=memory_preference is not False,
         )
 
     _logger.info(
@@ -8370,6 +8398,7 @@ async def _native_startup_instructions(
     session_id: str,
     *launch_notes: str | None,
     workspace: str | Path | None = None,
+    memory_suppressed: bool = False,
 ) -> str:
     """
     Compose a native harness's startup instructions, including long-term memory.
@@ -8390,7 +8419,13 @@ async def _native_startup_instructions(
     parts = [
         _native_startup_instructions_from_spec(agent_spec),
         *launch_notes,
-        await memory_startup_guidance(server_client, session_id, agent_spec, workspace=workspace),
+        (
+            None
+            if memory_suppressed
+            else await memory_startup_guidance(
+                server_client, session_id, agent_spec, workspace=workspace
+            )
+        ),
         latest_session_instructions(session_id),
     ]
     return "\n\n".join(part for part in parts if part)
@@ -8410,8 +8445,8 @@ async def _session_has_omnigent_memory(
     """
     Whether the agent has the memory tools and the server confirms memory is on.
 
-    Apart from an explicit user opt-out, native memory stays available when
-    managed memory cannot be reached.
+    A missing backend leaves native memory available. An unreadable preference
+    is handled separately by the launch helpers.
 
     :param agent_spec: The session's agent spec, or ``None``.
     :param server_client: The runner's client for the Omnigent server.
@@ -8434,23 +8469,26 @@ async def _claude_auto_memory_env(
     agent_spec: AgentSpec | ResolvedSpec | None,
     server_client: httpx.AsyncClient | None,
     *,
-    opted_out: bool,
+    opted_out: bool | None,
 ) -> dict[str, str]:
     """
-    Disable native memory for managed-memory sessions or an explicit opt-out.
+    Disable native memory for managed-memory sessions or an unknown preference.
 
     Two memory systems would keep separate, possibly conflicting notes, and
     Claude Code's stays on the host, so a sandboxed session would lose it. A
-    value already set in the runner's environment is kept unless the user opted out.
+    value already set in the runner's environment is kept unless the preference
+    could not be read.
 
     :param agent_spec: The session's agent spec, or ``None``.
     :param server_client: The runner's client for the Omnigent server.
-    :param opted_out: The session owner's refreshed choice.
+    :param opted_out: The session owner's refreshed choice, or ``None`` if unknown.
     :returns: ``{"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}`` when Omnigent memory
-        is on or the user opted out, otherwise ``{}``.
+        is on or the preference is unknown, otherwise ``{}``.
     """
-    if opted_out:
+    if opted_out is None:
         return {_CLAUDE_AUTO_MEMORY_OFF_ENV: "1"}
+    if opted_out:
+        return {}
     if _CLAUDE_AUTO_MEMORY_OFF_ENV in os.environ:
         return {}
     has_memory = await _session_has_omnigent_memory(agent_spec, server_client)
@@ -8461,7 +8499,7 @@ async def _session_memory_opted_out(
     agent_spec: AgentSpec | ResolvedSpec | None,
     client: httpx.AsyncClient | None,
     session_id: str | None,
-) -> bool:
+) -> bool | None:
     """Refresh the choice on launch; fail closed when an advertised setting is unavailable."""
     spec = agent_spec.spec if isinstance(agent_spec, ResolvedSpec) else agent_spec
     snapshot = spec is not None and spec.memory_opted_out
@@ -8482,7 +8520,7 @@ async def _session_memory_opted_out(
                 _logger.debug(
                     "Memory preference unavailable; disabling native memory", exc_info=True
                 )
-        return True
+        return None
     return snapshot
 
 
@@ -8492,9 +8530,10 @@ async def _codex_own_memory_launch(
     *,
     session_id: str | None = None,
     offer: bool = True,
+    preference: bool | Literal["refresh"] | None = "refresh",
 ) -> tuple[list[str], str | None]:
     """
-    Disable native memory for managed-memory sessions or an explicit opt-out.
+    Disable native memory for managed-memory sessions or an unknown preference.
 
     The same rule as :func:`_claude_auto_memory_env`. Codex's memory is off unless
     the user enabled it, so the override changes nothing for most launches.
@@ -8505,12 +8544,20 @@ async def _codex_own_memory_launch(
     :param session_id: Source session for a launch-time preference refresh.
     :param offer: Whether this launch may make the import offer; ``False`` for a
         child session, whose reply goes to its parent rather than the user.
+    :param preference: The refreshed opt-out choice, or ``"refresh"`` to read it.
     :returns: The launch's extra config overrides and the one-time import offer,
         e.g. ``(["features.memories=false"], None)``; ``([], None)`` without
         Omnigent memory.
     """
-    if await _session_memory_opted_out(agent_spec, server_client, session_id):
+    opted_out = (
+        await _session_memory_opted_out(agent_spec, server_client, session_id)
+        if preference == "refresh"
+        else preference
+    )
+    if opted_out is None:
         return [_CODEX_OWN_MEMORY_OFF_OVERRIDE], None
+    if opted_out:
+        return [], None
     if not await _session_has_omnigent_memory(agent_spec, server_client):
         return [], None
     from omnigent.inner.codex_executor import _codex_home_config_source_from_env
@@ -9998,6 +10045,7 @@ async def _auto_create_claude_terminal(
     publish_event: Callable[[str, _JsonObject], None],
     *,
     server_client: httpx.AsyncClient,
+    ensure_comment_relay: _EnsureCommentRelay | None = None,
     event_dispatcher: RunnerEventDispatcher | None = None,
     bundle_dir: Path | None = None,
     agent_name: str | None = None,
@@ -10835,6 +10883,14 @@ async def _auto_create_claude_terminal(
     claude_auto_memory_env = await _claude_auto_memory_env(
         agent_spec, server_client, opted_out=memory_opted_out
     )
+    if ensure_comment_relay is not None and (
+        memory_opted_out is not False or (spec is not None and spec.memory_preference_available)
+    ):
+        await ensure_comment_relay(
+            session_id,
+            explicit_bridge_dir=bridge_dir,
+            memory_suppressed=memory_opted_out is not False,
+        )
 
     # Apply the per-harness startup command/args override from config
     # (``harness.claude-native.{command,args}`` in ~/.omnigent/config.yaml) so a
@@ -10888,7 +10944,7 @@ async def _auto_create_claude_terminal(
     claude_memory_import = None
     offer_claim: tuple[Path, dict[str, str]] | None = None
     if (
-        not memory_opted_out
+        memory_opted_out is False
         and _CLAUDE_AUTO_MEMORY_OFF_ENV in claude_auto_memory_env
         and not launch_metadata.has_parent
     ):
@@ -10929,6 +10985,7 @@ async def _auto_create_claude_terminal(
         routed_spawn_note,
         claude_memory_import,
         workspace=workspace,
+        memory_suppressed=memory_opted_out is not False,
     )
     given_project_instructions = latest_session_instructions(session_id)
     claude_args = augment_claude_args(
@@ -10946,6 +11003,7 @@ async def _auto_create_claude_terminal(
         api_key_helper=claude_config.api_key_helper if claude_config is not None else None,
         model_overrides=claude_config.model_overrides if claude_config is not None else None,
         subagent_router_dir=subagent_router_dir,
+<<<<<<< HEAD
         append_system_prompt=startup_instructions,
         allowed_tools=routed_spawn_tools,
         # The route-turn hook is registered only when this session can
@@ -11911,6 +11969,7 @@ async def _launch_claude(ctx: NativeLaunchContext) -> SessionResourceView:
         ctx.resource_registry,
         ctx.publish_event,
         server_client=ctx.server_client,
+        ensure_comment_relay=ctx.ensure_comment_relay,
         event_dispatcher=ctx.event_dispatcher,
         bundle_dir=ctx.bundle_dir,
         agent_name=ctx.agent_name,
