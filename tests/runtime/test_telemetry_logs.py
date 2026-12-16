@@ -256,6 +256,7 @@ def test_log_emitted_in_span_carries_trace_and_span_ids(
     telemetry._init_otel_logs()
     root_logger = logging.getLogger()
     handler = next(h for h in root_logger.handlers if h.get_name() == _BRIDGE_NAME)
+    assert isinstance(handler, LoggingHandler)
     previous_level = root_logger.level
     root_logger.setLevel(logging.DEBUG)
 
@@ -267,9 +268,9 @@ def test_log_emitted_in_span_carries_trace_and_span_ids(
             logging.getLogger("omnigent.test").info("hello from inside the span")
     finally:
         root_logger.setLevel(previous_level)
-        handler.flush()
         tracer_provider.shutdown()
 
+    assert handler._logger_provider.force_flush()
     records = log_exporter.get_finished_logs()
     matched = [
         record for record in records if record.log_record.body == "hello from inside the span"
