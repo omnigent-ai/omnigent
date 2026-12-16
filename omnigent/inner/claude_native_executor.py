@@ -200,7 +200,7 @@ class ClaudeNativeExecutor(Executor):
         return True
 
     def preserves_framework_notices(self) -> bool:
-        """:returns: ``True``: a mid-turn message keeps its sender notice for its prompt hook."""
+        """Keep framework blocks separate from text typed into the shared pane."""
         return True
 
     async def enqueue_session_message(self, session_key: str, content: EnqueuedContent) -> bool:
@@ -232,7 +232,7 @@ class ClaudeNativeExecutor(Executor):
             return False
         try:
             async with self._inject_lock:
-                await self._inject_prompt(text, framework_notices(content))
+                await self._inject_prompt(text, framework_notices(content, written=False))
         except RuntimeError:
             return False
         return True
@@ -398,8 +398,8 @@ class ClaudeNativeExecutor(Executor):
     async def _inject_prompt(self, text: str, notices: list[str]) -> None:
         """Inject user text with its one-shot context, held under the injection lock."""
         self._require_active_session()
-        # Every injection queues an entry, even with no note, so a same-text prompt from
-        # someone else can't take this one's note. The hook only runs once Claude takes it.
+        # The shared pane gives UserPromptSubmit no injection ID. Only attachment
+        # notices can travel by text match, never a server-written sender identity.
         entry_id = secrets.token_hex(8)
         try:
             await _run_blocking_to_completion(
@@ -905,5 +905,5 @@ def _latest_framework_notices(messages: list[Message]) -> list[str]:
     """Return framework context attached to the latest user turn."""
     for message in reversed(messages):
         if message.get("role") == "user":
-            return framework_notices(message.get("content"))
+            return framework_notices(message.get("content"), written=False)
     return []

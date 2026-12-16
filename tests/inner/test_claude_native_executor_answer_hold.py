@@ -500,25 +500,26 @@ async def test_a_terminal_dialog_that_awaits_no_answer_is_reported_at_once(
 
 
 @pytest.mark.asyncio
-async def test_a_refused_then_retried_message_keeps_its_own_sender_for_its_hook(
+async def test_a_refused_then_retried_message_keeps_only_its_attachment_notice(
     pane: _Pane, tmp_path: Path
 ) -> None:
-    """
-    A refusal before typing leaves no mark, so the retried prompt's hook gets its sender.
-
-    Alice's refused attempt is removed, not left as a no-note mark. Bob's identical message
-    afterwards is then named for Bob, and Alice's hook still names Alice.
-    """
+    """A refusal leaves no marker that could suppress the retried attachment notice."""
     from omnigent.harnesses.claude_native import bridge as claude_bridge
-    from omnigent.inner.native_attachments import framework_text_notice_block
+    from omnigent.inner.native_attachments import (
+        framework_notice_block,
+        framework_text_notice_block,
+        resize_notice,
+    )
+    from omnigent.runtime.prompt import sender_notice
 
     bridge_dir = tmp_path / "bridge"
     executor = ClaudeNativeExecutor(bridge_dir)
 
-    async def send(sender: str) -> list[object]:
+    async def send(sender: str, dimensions: dict[str, int]) -> list[object]:
         content = [
             {"type": "input_text", "text": "hello from the web"},
-            framework_text_notice_block(f'Message sender: "{sender}"'),
+            framework_notice_block(dimensions),
+            framework_text_notice_block(sender_notice(sender)),
         ]
         return [
             event
@@ -528,13 +529,15 @@ async def test_a_refused_then_retried_message_keeps_its_own_sender_for_its_hook(
         ]
 
     pane.refusals = [True]
-    assert await send("alice") == [TurnComplete(response=None)]
+    portrait = {"width": 4000, "height": 6000}
+    assert await send("alice", portrait) == [TurnComplete(response=None)]
     assert pane.deliveries == 2, "Alice's first attempt was refused and retried once."
     assert claude_bridge.take_pending_framework_context(bridge_dir, "hello from the web") == (
-        'Message sender: "alice"'
+        resize_notice(portrait)
     )
 
-    assert await send("bob") == [TurnComplete(response=None)]
+    landscape = {"width": 6000, "height": 4000}
+    assert await send("bob", landscape) == [TurnComplete(response=None)]
     assert claude_bridge.take_pending_framework_context(bridge_dir, "hello from the web") == (
-        'Message sender: "bob"'
+        resize_notice(landscape)
     )

@@ -2088,11 +2088,9 @@ def register_events_routes(
         forwarding_source_id: str | None = None
         factory_source_session_id: str | None = None
         forwarding_cap: int | None = None
-        # A person writing to the session, not an agent, workflow or runner.
-        human_input = (
+        sender_is_person = (
             isinstance(request, Request)
             and not peer_message
-            and body.workflow_run_id is None
             and not request.headers.get(ORCHESTRATION_SOURCE_HEADER)
             and not request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER)
             and (
@@ -2100,6 +2098,8 @@ def register_events_routes(
                 or body.type == _SLASH_COMMAND_TYPE
             )
         )
+        # A person's workflow control belongs to the current run and must not end it.
+        human_input = sender_is_person and body.workflow_run_id is None
         interactive_run_id = (
             conv.labels.get(SCHEDULED_TASK_RUN_LABEL_KEY)
             if human_input and not conv.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY)
@@ -2582,7 +2582,7 @@ def register_events_routes(
                 sender_session_id=await _admitted_sender_session_id(
                     request, current, body, conversation_store, peer_source, ancestry
                 ),
-                sender_is_person=human_input,
+                sender_is_person=sender_is_person,
             )
             await startup.deliver_pending(request.app, session_id, current)
             return {
@@ -5106,7 +5106,7 @@ def register_events_routes(
                 sender_session_id=await _admitted_sender_session_id(
                     request, conv, body, conversation_store, peer_source, ancestry
                 ),
-                sender_is_person=human_input,
+                sender_is_person=sender_is_person,
             )
             await startup.deliver_pending(request.app, session_id, conv)
             return {
@@ -5141,9 +5141,14 @@ def register_events_routes(
                     label_keys=(AUTO_HARNESS_LABEL_KEY,),
                 )
             routing_parent = ancestry.get(conv.parent_conversation_id) or routing_parent
-        # The agent is already loaded above, so only a message needs its harness read.
+        # An empty mapping preserves a known miss while still honoring harness overrides.
         notice_harness = (
-            await asyncio.to_thread(_resolve_harness, conv, agent=_agent, agent_cache=agent_cache)
+            await asyncio.to_thread(
+                _resolve_harness,
+                conv,
+                agents_by_id={_agent.id: _agent} if _agent is not None else {},
+                agent_cache=agent_cache,
+            )
             if body.type == "message"
             else None
         )

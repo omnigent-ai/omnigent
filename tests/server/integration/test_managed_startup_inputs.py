@@ -1711,18 +1711,35 @@ async def _first_turn(
 
 
 @pytest.mark.parametrize(
-    "auth_app,user_id", [(False, "alice"), (True, "local")], indirect=["auth_app"]
+    "auth_app,user_id,workflow_control",
+    [(False, "alice", False), (True, "local", False), (False, "alice", True)],
+    indirect=["auth_app"],
+    ids=["person", "local", "workflow-control"],
 )
 async def test_person_message_queued_during_startup_names_that_person(
     auth_app: FastAPI,
     auth_client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
     user_id: str,
+    workflow_control: bool,
 ) -> None:
+    from omnigent.server.session_journal import open_store
+
     if user_id != "local":
         auth_client.headers["X-Forwarded-Email"] = "alice"
     session_id = await _pending_session(auth_app, auth_client)
-    response = await auth_client.post(f"/v1/sessions/{session_id}/events", json=_INPUT)
+    body = dict(_INPUT)
+    if workflow_control:
+        journal = open_store(auth_app.state.startup_inputs.conversations)
+        assert journal is not None
+        plan = journal.append(
+            session_id,
+            "plan",
+            {"name": "Review", "steps": [{"id": "check", "name": "Check"}]},
+            idempotency_key="plan",
+        )
+        body["workflow_run_id"] = plan.entry.id
+    response = await auth_client.post(f"/v1/sessions/{session_id}/events", json=body)
     assert response.status_code == 202, response.text
     turn = await _first_turn(auth_app, monkeypatch, session_id)
     notices = framework_notices(turn["content"])
@@ -1752,6 +1769,30 @@ async def test_client_supplied_sender_fields_cannot_change_the_person_named(
     turn = await _first_turn(auth_app, monkeypatch, session_id)
     [notice] = framework_notices(turn["content"])
     assert notice.startswith('Message sender: "alice"')
+
+
+async def test_sender_resolution_reuses_missing_agent_lookup(
+    auth_app: FastAPI, auth_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, db_uri: str
+) -> None:
+    import re
+
+    from tests._helpers.statements import recorded_statements
+    from tests.server.helpers import create_test_session
+
+    auth_client.headers["X-Forwarded-Email"] = "alice"
+    session = await create_test_session(auth_client)
+    assert not session.get("harness_override")
+    assert auth_app.state.agent_store.delete(session["agent_id"])
+    forwarded: list[dict[str, Any]] = []
+    async with _stub_runner(monkeypatch, forwarded):
+        with recorded_statements(db_uri, own_work_only=True) as statements:
+            response = await auth_client.post(f"/v1/sessions/{session['id']}/events", json=_INPUT)
+    assert response.status_code == 202, response.text
+    [turn] = [event for event in forwarded if event.get("type") == "message"]
+    assert turn["content"] == _INPUT["data"]["content"]
+    reads = [sql for sql in statements if re.search(r"\bFROM\s+agents\b", sql, re.I)]
+    # Existing admission, native terminal and dispatch checks account for eight reads.
+    assert 0 < len(reads) <= 8
 
 
 # A person's queued message, with Factory off, costs the same agent and artifact reads as a

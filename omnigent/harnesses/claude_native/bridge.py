@@ -279,6 +279,10 @@ def take_pending_framework_context(bridge_dir: Path, prompt: str | None) -> str 
             for i in group[1:]:
                 entries[i] = {**entries[i], "notice": ""}
         note = entries[index]["notice"] if trusted else None
+        # Older executors joined sender and attachment notices in one string.
+        # A matching prompt in the shared pane cannot establish who submitted it.
+        if note and "Message sender: " in note:
+            note = None
         _write_pending_framework_context(bridge_dir, entries[:index] + entries[index + 1 :])
         return note
 

@@ -20,7 +20,12 @@ from omnigent.harnesses.claude_native.bridge import read_transcript_items_since
 from omnigent.harnesses.claude_native.forwarder import _external_conversation_item_event
 from omnigent.harnesses.claude_native.main import _claude_transcript_records_from_session_items
 from omnigent.inner.claude_native_executor import _content_to_text
-from omnigent.inner.native_attachments import framework_notices, framework_text_notice_block
+from omnigent.inner.native_attachments import (
+    framework_notice_block,
+    framework_notices,
+    framework_text_notice_block,
+    resize_notice,
+)
 from omnigent.runner.app import _prompt_wait_expired_failure
 from omnigent.runtime import pending_inputs
 from omnigent.runtime.prompt import (
@@ -332,17 +337,15 @@ async def test_undelivered_claude_native_message_stores_the_typed_text(
 
 
 # Claude Code may queue a prompt and run its hook after a later message rewrote the
-# context file; that prompt must get no context rather than another person's sender.
+# context file; that prompt must get no context rather than an unrelated attachment notice.
 def test_queued_prompt_never_takes_another_prompts_context(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     from omnigent.harnesses.claude_native import bridge, hook
 
-    pending = [
-        {"prompt": "from bob", "notice": sender_notice(BOB), "at": bridge._pending_context_now()}
-    ]
+    pending = [{"prompt": "from bob", "notice": "downscaled", "at": bridge._pending_context_now()}]
     (tmp_path / "pending_framework_context.json").write_text(json.dumps(pending), encoding="utf-8")
-    for prompt, expected in [("from alice", None), ("  from   bob ", sender_notice(BOB))]:
+    for prompt, expected in [("from alice", None), ("  from   bob ", "downscaled")]:
         monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"prompt": prompt})))
         assert hook.main(["framework-context", "--bridge-dir", str(tmp_path)]) == 0
         out = capsys.readouterr().out
@@ -395,9 +398,7 @@ def _prompt_hook_context(
     return json.loads(out)["hookSpecificOutput"]["additionalContext"] if out else None
 
 
-# A second person's message typed while Claude is mid-turn reaches Claude with its own
-# sender. The adapter used to flatten it to text first, which dropped the notice.
-async def test_mid_turn_claude_native_message_reaches_the_agent_with_its_sender(
+async def test_mid_turn_claude_native_message_keeps_sender_out_of_the_shared_pane(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from omnigent.inner import claude_native_executor
@@ -416,7 +417,9 @@ async def test_mid_turn_claude_native_message_reaches_the_agent_with_its_sender(
     await _steer_through_adapter(executor, content)
 
     assert typed_text == ["ship it"]
-    assert _prompt_hook_context(tmp_path, "ship it", monkeypatch) == sender_notice(BOB)
+    [pending] = json.loads((tmp_path / "pending_framework_context.json").read_text())
+    assert pending["notice"] == ""
+    assert _prompt_hook_context(tmp_path, "ship it", monkeypatch) is None
     assert not (tmp_path / "pending_framework_context.json").exists()
 
 
@@ -461,15 +464,19 @@ async def test_mid_turn_claude_native_text_is_typed_exactly_as_before(
     await _steer_through_adapter(executor, content)
 
     assert typed_text == [typed]
-    expected_context = sender_notice(author) if author is not None else None
-    assert _prompt_hook_context(tmp_path, typed, monkeypatch) == expected_context
+    assert _prompt_hook_context(tmp_path, typed, monkeypatch) is None
 
 
-async def _queue_mid_turn(executor: Any, author: str | None, text: str) -> None:
+async def _queue_mid_turn(
+    executor: Any, author: str | None, text: str, *, dimensions: dict[str, int] | None = None
+) -> None:
     """Queue *text* from *author* mid-turn, as the executor receives it."""
     from omnigent.server.message_sender import claude_native_content_with_sender
 
-    content = claude_native_content_with_sender([{"type": "input_text", "text": text}], author)
+    blocks: list[dict[str, Any]] = [{"type": "input_text", "text": text}]
+    if dimensions:
+        blocks.append(framework_notice_block(dimensions))
+    content = claude_native_content_with_sender(blocks, author)
     assert await executor.enqueue_session_message("session-key", content)
 
 
@@ -481,6 +488,19 @@ def _native_executor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
         claude_native_executor, "inject_user_message", lambda *_args, **_kwargs: None
     )
     return ClaudeNativeExecutor(tmp_path)
+
+
+def test_unrecorded_terminal_submission_cannot_borrow_a_pending_sender(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.harnesses.claude_native import bridge
+
+    bridge.add_pending_framework_context(
+        tmp_path, "yes", sender_notice("session other"), "pending"
+    )
+
+    # The person submits the same text directly in the pane before the queued turn.
+    assert _prompt_hook_context(tmp_path, "yes", monkeypatch) is None
 
 
 # Two people send the same text mid-turn, so the note can't be trusted: no submission of that
@@ -509,17 +529,17 @@ async def test_dropped_entry_gives_the_next_same_text_no_sender(
     assert _prompt_hook_context(tmp_path, "yes", monkeypatch) is None
 
 
-# The same sender's duplicates keep the right note: both copies name the same person.
-async def test_same_sender_duplicates_keep_their_note(
+async def test_same_sender_duplicates_keep_only_their_attachment_note(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     executor = _native_executor(tmp_path, monkeypatch)
-    await _queue_mid_turn(executor, ALICE, "yes")
-    await _queue_mid_turn(executor, ALICE, "yes")
+    dimensions = {"width": 6000, "height": 4000}
+    await _queue_mid_turn(executor, ALICE, "yes", dimensions=dimensions)
+    await _queue_mid_turn(executor, ALICE, "yes", dimensions=dimensions)
 
     contexts = [_prompt_hook_context(tmp_path, "yes", monkeypatch) for _ in range(3)]
 
-    assert contexts == [sender_notice(ALICE), sender_notice(ALICE), None]
+    assert contexts == [resize_notice(dimensions), resize_notice(dimensions), None]
 
 
 # Distinct texts from different people each keep their own note.
@@ -527,11 +547,13 @@ async def test_distinct_texts_keep_their_own_notes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     executor = _native_executor(tmp_path, monkeypatch)
-    await _queue_mid_turn(executor, ALICE, "a")
-    await _queue_mid_turn(executor, BOB, "b")
+    portrait = {"width": 4000, "height": 6000}
+    landscape = {"width": 6000, "height": 4000}
+    await _queue_mid_turn(executor, ALICE, "a", dimensions=portrait)
+    await _queue_mid_turn(executor, BOB, "b", dimensions=landscape)
 
-    assert _prompt_hook_context(tmp_path, "b", monkeypatch) == sender_notice(BOB)
-    assert _prompt_hook_context(tmp_path, "a", monkeypatch) == sender_notice(ALICE)
+    assert _prompt_hook_context(tmp_path, "b", monkeypatch) == resize_notice(landscape)
+    assert _prompt_hook_context(tmp_path, "a", monkeypatch) == resize_notice(portrait)
 
 
 # An entry past its time-to-live gives no note, and a fresh one still does. Queued and
@@ -552,12 +574,13 @@ async def test_entry_past_its_time_to_live_gives_no_note(
     clock = {"now": 1000.0}
     monkeypatch.setattr(bridge, "_pending_context_now", lambda: clock["now"])
     executor = _native_executor(tmp_path, monkeypatch)
-    await _queue_mid_turn(executor, ALICE, "yes")
+    dimensions = {"width": 6000, "height": 4000}
+    await _queue_mid_turn(executor, ALICE, "yes", dimensions=dimensions)
     clock["now"] += submitted_after_s
 
     context = _prompt_hook_context(tmp_path, "yes", monkeypatch)
 
-    assert context == (sender_notice(ALICE) if expected_is_note else None)
+    assert context == (resize_notice(dimensions) if expected_is_note else None)
 
 
 # A new Claude process starts with an empty queue, so a stale entry is gone at launch.
@@ -568,7 +591,7 @@ async def test_launching_claude_clears_a_stale_entry(
 
     bridge_dir = bridge.prepare_bridge_dir("conv_launch", workspace=tmp_path)
     executor = _native_executor(bridge_dir, monkeypatch)
-    await _queue_mid_turn(executor, ALICE, "yes")  # left behind by a previous process
+    await _queue_mid_turn(executor, ALICE, "yes", dimensions={"width": 6000, "height": 4000})
 
     bridge.augment_claude_args((), bridge_dir=bridge_dir, python_executable=sys.executable)
 
@@ -582,14 +605,12 @@ def test_entries_are_never_evicted_and_no_note_moves(
 ) -> None:
     from omnigent.harnesses.claude_native import bridge
 
-    bridge.add_pending_framework_context(tmp_path, "yes", sender_notice(ALICE), "alice-yes")
+    bridge.add_pending_framework_context(tmp_path, "yes", "portrait", "alice-yes")
     for index in range(40):
-        bridge.add_pending_framework_context(
-            tmp_path, f"m{index}", sender_notice(ALICE), f"alice-m{index}"
-        )
-    bridge.add_pending_framework_context(tmp_path, "yes", sender_notice(BOB), "bob-yes")
+        bridge.add_pending_framework_context(tmp_path, f"m{index}", "portrait", f"alice-m{index}")
+    bridge.add_pending_framework_context(tmp_path, "yes", "landscape", "bob-yes")
 
-    assert _prompt_hook_context(tmp_path, "m0", monkeypatch) == sender_notice(ALICE)
+    assert _prompt_hook_context(tmp_path, "m0", monkeypatch) == "portrait"
     assert _prompt_hook_context(tmp_path, "yes", monkeypatch) is None
 
 
