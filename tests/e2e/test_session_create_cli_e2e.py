@@ -124,19 +124,23 @@ def test_session_create_runs_a_worker_in_a_managed_sandbox(
     base_env = {key: value for key, value in os.environ.items() if key in _AMBIENT_ENV_ALLOWLIST}
     home = tmp_path / "home"
     (home / ".omnigent").mkdir(parents=True)
-    isolated_env = {
-        "HOME": str(home),
-        "OMNIGENT_CONFIG_HOME": str(home / ".omnigent"),
+    llm_env = {
         "OPENAI_BASE_URL": f"{isolated_mock_llm_server_url}/v1",
         "OPENAI_API_KEY": "mock-key",
         "OMNIGENT_RUNNER_ENV_PASSTHROUGH": "OPENAI_API_KEY,OPENAI_BASE_URL",
+    }
+    cli_env = {
+        **base_env,
+        **llm_env,
+        "HOME": str(home),
+        "OMNIGENT_CONFIG_HOME": str(home / ".omnigent"),
     }
     sandbox_host_id = uuid.uuid4().hex
     with (
         server_runner(
             tmp_path / "stack",
             server_bootstrap="from tests.e2e._gateway_preview_server import main; main()",
-            server_env={**isolated_env, "OMNIGENT_E2E_GATEWAY_ROOT": str(tmp_path)},
+            server_env={**llm_env, "OMNIGENT_E2E_GATEWAY_ROOT": str(tmp_path)},
             base_env=base_env,
             server_cwd=Path(__file__).resolve().parents[2],
             health_timeout=_SERVER_HEALTH_TIMEOUT_S,
@@ -151,7 +155,7 @@ def test_session_create_runs_a_worker_in_a_managed_sandbox(
                 *("--host-id", sandbox_host_id, "--title", "Managed worker", "--json"),
                 *("-m", f"Reply with exactly the literal string {marker} and nothing else."),
             ],
-            env={**base_env, **isolated_env},
+            env=cli_env,
             cwd=tmp_path,
         )
         assert created.returncode == 0, created.stderr
