@@ -1586,9 +1586,7 @@ class FactoryNotifications:
             return None
         role = roles.get((asked.labels or {}).get(PROJECT_IDENTITY_LABEL_KEY) or "")
         if role is not None:
-            live = self._runtime.live_identity_session(project, role, read_only=True)
-            if live is not None:
-                return live
+            return self._runtime.live_identity_session(project, role, read_only=True)
         return self._runtime.deliverable_session(project, asked)
 
     def _assignee_session(

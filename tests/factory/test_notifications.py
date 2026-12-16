@@ -1421,14 +1421,14 @@ async def test_a_label_only_clear_of_an_ask_wakes_the_asker_and_other_edits_dige
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("replaced_but_open", [False, True], ids=["closed", "replaced_open"])
+@pytest.mark.parametrize("scenario", ["closed", "replaced_open", "role_not_live"])
 async def test_an_answer_to_a_closed_or_replaced_asker_reaches_its_roles_live_session(
-    board: _Board, replaced_but_open: bool
+    board: _Board, scenario: str
 ) -> None:
-    """An asker session that is closed or no longer its role's session hands the answer to
-    the role's live session, whether or not the old session is still open."""
+    """An answer goes to the asker's role's live session. When the role has none, the
+    still-open old asker is skipped and the ticket's other tiers take the answer."""
     project = board.project()
-    board.lead(project)
+    lead = board.lead(project)
     role = board.role(project, "Writer")
     asker = role.active_session_id
     assert asker is not None
@@ -1440,14 +1440,15 @@ async def test_an_answer_to_a_closed_or_replaced_asker_reaches_its_roles_live_se
         add_labels=[{"key": "needs-human", "value": "Which region?"}],
     )
     live = board.session(project, role)
-    if not replaced_but_open:
-        board.conversations.set_labels(
-            asker, {PROJECT_IDENTITY_LABEL_KEY: role.id, CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE}
-        )
+    closed = {PROJECT_IDENTITY_LABEL_KEY: role.id, CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE}
+    if scenario == "closed":
+        board.conversations.set_labels(asker, closed)
+    elif scenario == "role_not_live":
+        board.conversations.set_labels(live, closed)
     board.comment(project, ticket, "Europe.")
     await board.worker.run_pass()
     answers = [turn.session_id for turn in board.sent.turns if "Europe." in turn.text]
-    assert answers == [live]
+    assert answers == ([lead] if scenario == "role_not_live" else [live])
 
 
 @pytest.mark.asyncio
