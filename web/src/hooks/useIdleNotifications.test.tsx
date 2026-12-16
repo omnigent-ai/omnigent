@@ -1308,6 +1308,33 @@ describe("useIdleNotifications badge (native shell)", () => {
     expect(setBadgeMock).toHaveBeenLastCalledWith(0);
   });
 
+  it("updates the native badge for reads and unread marks from another client without a data tick", () => {
+    seedReadState([{ id: "a", viewer_last_seen: 50, viewer_read_state_revision: 1 }]);
+    setConversations([{ ...conv("a", "idle"), updated_at: 100 }]);
+    renderHook(() => useIdleNotifications());
+    expect(setBadgeMock).toHaveBeenLastCalledWith(
+      1,
+      expect.objectContaining({ navigatePath: "/c/a" }),
+    );
+
+    act(() =>
+      seedReadState([
+        { id: "a", viewer_last_seen: 200, viewer_unread: false, viewer_read_state_revision: 2 },
+      ]),
+    );
+    expect(setBadgeMock).toHaveBeenLastCalledWith(0);
+
+    act(() =>
+      seedReadState([
+        { id: "a", viewer_last_seen: 99, viewer_unread: true, viewer_read_state_revision: 3 },
+      ]),
+    );
+    expect(setBadgeMock).toHaveBeenLastCalledWith(
+      1,
+      expect.objectContaining({ navigatePath: "/c/a" }),
+    );
+  });
+
   it("suppresses the actively-viewed session while the window is focused", () => {
     setWindowFocused(true);
     // 'a' is unseen by the baseline, but the user is looking right at it.
