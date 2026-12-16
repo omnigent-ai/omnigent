@@ -1372,16 +1372,31 @@ async def test_comments_default_to_the_human_from_the_router_and_answering_worke
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("clear", ["sign_off", "removal", "review_move"])
+@pytest.mark.parametrize(
+    "clear",
+    [
+        "sign_off",
+        "removal",
+        "review_move",
+        "title",
+        "assignee",
+        "stage",
+        "label_added",
+        "label_removed",
+    ],
+)
 async def test_a_label_only_clear_of_an_ask_wakes_the_asker_and_other_edits_digest(
     board: _Board, clear: str
 ) -> None:
     """A person clearing an agent's needs-human ask without a comment wakes that agent, by a
-    sign-off or by removing the label. A clear that also moves the ticket into review takes the
-    review move's handoff to the Reviewer and leaves the asker asleep; a clear with no agent
-    asker and other label-only edits stay in the digest."""
+    sign-off or by removing the label alone. A clear that also moves the ticket into review takes
+    the review move's handoff to the Reviewer. A clear mixed with any other edit, or with no agent
+    asker, takes the ordinary digest path, so the router gets it after the window."""
+    from omnigent.factory.assignees import identity_assignee
+
+    clear_only = clear in ("sign_off", "removal")
     project = board.project()
-    board.lead(project)
+    router = board.lead(project)
     reviewer = None
     if clear == "review_move":
         reviewer = board.role(project, "Reviewer")
@@ -1390,6 +1405,7 @@ async def test_a_label_only_clear_of_an_ask_wakes_the_asker_and_other_edits_dige
         )
         project = board.factory.project(project.id)
         assert project is not None
+    builder = board.role(project, "Builder")
     asker = board.session(project)
     ticket = board.ticket(project)
     tickets.update_ticket(
@@ -1416,17 +1432,56 @@ async def test_a_label_only_clear_of_an_ask_wakes_the_asker_and_other_edits_dige
             stage_id="review",
             remove_labels=["needs-human"],
         )
+    elif clear == "title":
+        tickets.update_ticket(
+            board.factory,
+            board.person(project),
+            ticket,
+            title="Fix the login badly",
+            remove_labels=["needs-human"],
+        )
+    elif clear == "assignee":
+        tickets.update_ticket(
+            board.factory,
+            board.person(project),
+            ticket,
+            add_labels=[{"key": "assignee", "value": identity_assignee(builder.id)}],
+            remove_labels=["needs-human"],
+        )
+    elif clear == "stage":
+        tickets.update_ticket(
+            board.factory,
+            board.person(project),
+            ticket,
+            stage_id="in_progress",
+            remove_labels=["needs-human"],
+        )
+    elif clear == "label_added":
+        tickets.update_ticket(
+            board.factory,
+            board.person(project),
+            ticket,
+            add_labels=[{"key": "area", "value": "auth"}],
+            remove_labels=["needs-human"],
+        )
+    elif clear == "label_removed":
+        tickets.update_ticket(
+            board.factory,
+            board.person(project),
+            ticket,
+            remove_labels=["needs-human", "kind"],
+        )
     else:
         tickets.update_ticket(
             board.factory, board.person(project), ticket, remove_labels=["needs-human"]
         )
     await board.worker.run_pass()
     cleared = [turn for turn in board.sent.turns if "cleared the needs-human" in turn.text]
-    if clear == "review_move":
-        assert cleared == []
-    else:
+    if clear_only:
         assert [turn.session_id for turn in cleared] == [asker]
         assert "without a comment" in cleared[0].text
+    else:
+        assert cleared == []
     if reviewer is not None:
         [handoff] = [turn for turn in board.sent.turns if turn.automatic == "ticket_update"]
         assert handoff.session_id == reviewer.active_session_id
@@ -1443,9 +1498,17 @@ async def test_a_label_only_clear_of_an_ask_wakes_the_asker_and_other_edits_dige
     )
     await board.worker.run_pass()
     cleared = [turn for turn in board.sent.turns if "cleared the needs-human" in turn.text]
-    expected_cleared = [] if clear == "review_move" else [asker]
+    expected_cleared = [asker] if clear_only else []
     assert [turn.session_id for turn in cleared] == expected_cleared
-    assert board.states(project, ticket, "updated")[-1] == NOTIFICATION_DIGEST_PENDING
+    if clear_only or clear == "review_move":
+        assert board.states(project, ticket, "updated")[-1] == NOTIFICATION_DIGEST_PENDING
+        return
+    # Mixed edits digest to the router once the window passes; nothing reaches it before.
+    assert router not in board.sent.to()
+    board.worker._clock = lambda: time.time() + 3600
+    await board.worker.run_pass()
+    digests = [turn for turn in board.sent.turns if turn.session_id == router]
+    assert digests and all(ticket in turn.text for turn in digests)
 
 
 @pytest.mark.asyncio
@@ -1455,6 +1518,8 @@ async def test_a_label_only_clear_of_an_ask_wakes_the_asker_and_other_edits_dige
         ("writer", 2, 0, 11),
         ("router", 1, 0, 11),
         ("replaced_router", 2, 0, 11),
+        # The router was archived with no replacement, so its one read finds it unavailable.
+        ("archived_router", 1, 0, 11),
         ("writer_and_review", 1, 1, 9),
         # The Reviewer's pending comment and the person's comment share one pass read per session.
         ("reviewer_latest", 3, 1, 16),
@@ -1485,7 +1550,7 @@ async def test_a_clear_reads_the_asker_and_its_ticket_events_once(
         )
         project = board.factory.project(project.id)
         assert project is not None
-    asker = router if asker_kind in ("router", "replaced_router") else None
+    asker = router if asker_kind in ("router", "replaced_router", "archived_router") else None
     role_writer = board.role(project, "Writer")
     if asker is None:
         asker = role_writer.active_session_id
@@ -1511,6 +1576,11 @@ async def test_a_clear_reads_the_asker_and_its_ticket_events_once(
         tickets.update_ticket(
             board.factory, board.person(project), ticket, remove_labels=["needs-human"]
         )
+    elif asker_kind == "archived_router":
+        board.conversations.update_conversation(router, archived=True)
+        tickets.update_ticket(
+            board.factory, board.person(project), ticket, remove_labels=["needs-human"]
+        )
     elif reviewed:
         tickets.update_ticket(
             board.factory,
@@ -1525,18 +1595,18 @@ async def test_a_clear_reads_the_asker_and_its_ticket_events_once(
         )
     session_reads: list[tuple[str, tuple[str, ...] | None]] = []
     identity_lookups: list[str] = []
-    read_session = board.factory.project_session
+    read_session = board.factory.conversation_store.get_conversation
     lookup_identity = board.factory.identities.get_identity
 
-    def counted_session(project_arg: Any, session_id: str, **options: Any) -> Any:
+    def counted_session(session_id: str, **options: Any) -> Any:
         session_reads.append((session_id, options.get("label_keys")))
-        return read_session(project_arg, session_id, **options)
+        return read_session(session_id, **options)
 
     def counted_identity(project_id: str, identity_id: str, *args: Any, **kwargs: Any) -> Any:
         identity_lookups.append(identity_id)
         return lookup_identity(project_id, identity_id, *args, **kwargs)
 
-    monkeypatch.setattr(board.factory, "project_session", counted_session)
+    monkeypatch.setattr(board.factory.conversation_store, "get_conversation", counted_session)
     monkeypatch.setattr(board.factory.identities, "get_identity", counted_identity)
     with recorded_statements(engines=[sa.Engine]) as statements:
         await board.worker.run_pass()
@@ -1554,6 +1624,8 @@ async def test_a_clear_reads_the_asker_and_its_ticket_events_once(
         assert _cleared_sessions(board) == [asker]
     if asker_kind == "replaced_router":
         assert _cleared_sessions(board) == [replacement]
+    if asker_kind == "archived_router":
+        assert _cleared_sessions(board) == []
     if asker_kind == "writer_and_review":
         assert _handoff_sessions(board) == [reviewer.active_session_id]
         assert _cleared_sessions(board) == []

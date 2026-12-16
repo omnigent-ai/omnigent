@@ -338,21 +338,9 @@ def _agent_authored(event: TicketEvent) -> bool:
     return event.actor.session_id is not None and event.actor.agent_id != SYSTEM_ACTOR
 
 
-def _moves_into_review(settings: Mapping[str, Any], event: TicketEvent) -> bool:
-    """Whether *event* moved its ticket into the review stage."""
-    stage = review_stage(settings, project_stages(settings))
-    changes = event.payload.get("changes")
-    return (
-        stage is not None
-        and event.kind == "updated"
-        and isinstance(changes, dict)
-        and changes.get("stage_id") == stage.id
-    )
-
-
 def _clears_ask_alone(event: TicketEvent) -> bool:
-    """Whether a label-only edit cleared needs-human; a comment's clear is its comment's."""
-    return event.kind == "updated" and event.payload.get("cleared_by") not in (None, "comment")
+    """Whether an edit only cleared needs-human; the writer flags it, so other edits digest."""
+    return event.kind == "updated" and event.payload.get("clears_ask_alone") is True
 
 
 def _routine_stage(settings: Mapping[str, Any], stage_id: object) -> bool:
@@ -1484,11 +1472,10 @@ class FactoryNotifications:
             if event.kind == "comment":
                 asker_id = self._asker(project, ticket, event)
                 return self._person_comment(project, ticket, event, load_roles, asker_id, loaded)
-            # A clear with no agent asker stays in the digest, as a label-only edit does. A clear
-            # that moves the ticket into review is the review move's handoff instead.
+            # Only a clear-only edit wakes its asker; a clear with no agent asker, or mixed with
+            # other edits, takes the ordinary path below.
             asker_id = None
-            settings = factory_settings(project.config)
-            if _clears_ask_alone(event) and not _moves_into_review(settings, event):
+            if _clears_ask_alone(event):
                 asker_id = self._asker(project, ticket, event)
             if asker_id is not None:
                 return self._person_comment(project, ticket, event, load_roles, asker_id, loaded)
@@ -1550,19 +1537,41 @@ class FactoryNotifications:
         loaded: dict[str, Conversation | None] | None = None,
     ) -> Conversation | None:
         """The role's session while it still works as the role in this project. A pass
-        passes `loaded` so each live session is read once."""
+        passes `loaded` so each stored session is read once."""
         if role is None:
             return None
-        if loaded is not None and role.active_session_id in loaded:
-            return loaded[role.active_session_id]
-        session = self._runtime.project_session(
-            project, role.active_session_id, label_keys=_ROLE_SESSION_LABEL_KEYS
-        )
+        session = self._deliverable(project, role.active_session_id, loaded)
         if session is not None and session.labels.get(PROJECT_IDENTITY_LABEL_KEY) != role.id:
-            session = None
-        if loaded is not None and role.active_session_id is not None:
-            loaded[role.active_session_id] = session
+            return None
         return session
+
+    def _stored_session(
+        self, session_id: str | None, loaded: dict[str, Conversation | None] | None
+    ) -> Conversation | None:
+        """The session's stored row. A pass caches the raw row, so an absent or ineligible
+        session is read once too; eligibility is checked on each use."""
+        if session_id is None:
+            return None
+        if loaded is not None and session_id in loaded:
+            return loaded[session_id]
+        store = self._runtime.conversation_store
+        session = (
+            store.get_conversation(session_id, label_keys=_ROLE_SESSION_LABEL_KEYS)
+            if store is not None
+            else None
+        )
+        if loaded is not None:
+            loaded[session_id] = session
+        return session
+
+    def _deliverable(
+        self,
+        project: Project,
+        session_id: str | None,
+        loaded: dict[str, Conversation | None] | None,
+    ) -> Conversation | None:
+        """The stored session when it may receive *project*'s ticket deliveries."""
+        return self._runtime.deliverable_session(project, self._stored_session(session_id, loaded))
 
     def _person_comment(
         self,
@@ -1606,9 +1615,6 @@ class FactoryNotifications:
         reviewer_id = reviewer.id if reviewer is not None else None
         router_id = router.id if router is not None else None
         asker = self._asker_session(project, asker_id, roles, retired_identities(settings), loaded)
-        for session in (router, asker):
-            if session is not None:
-                loaded[session.id] = session
         # Outside review, the Reviewer's approval is rarely what a person answers.
         skipped = {asker_id, None if in_review else reviewer_id}
         order = responder_order(
@@ -1620,9 +1626,7 @@ class FactoryNotifications:
         )
         tiers = []
         for session_id, why in order:
-            session = loaded.get(session_id) or self._runtime.project_session(
-                project, session_id, label_keys=_ROLE_SESSION_LABEL_KEYS
-            )
+            session = self._deliverable(project, session_id, loaded)
             if session is not None:
                 tiers.append([delivery(session, why)])
         # A replaced asker session stays out of the worker tiers even while it is open.
@@ -1655,16 +1659,7 @@ class FactoryNotifications:
         """The asker's identity's live session, or None when it has none, since the asker
         session may be closed, replaced, retired or its role deleted. Only an asker with no
         identity is answered while it's open."""
-        if asker_id is None:
-            return None
-        known = known_sessions.get(asker_id) if known_sessions is not None else None
-        if known is not None:
-            asked = known
-        else:
-            store = self._runtime.conversation_store
-            if store is None:
-                return None
-            asked = store.get_conversation(asker_id, label_keys=_ROLE_SESSION_LABEL_KEYS)
+        asked = self._stored_session(asker_id, known_sessions)
         if asked is None:
             return None
         identity_id = (asked.labels or {}).get(PROJECT_IDENTITY_LABEL_KEY)
@@ -1678,18 +1673,12 @@ class FactoryNotifications:
         if identity is None:
             return None
         active_id = identity.active_session_id
-        if known_sessions is not None and active_id in known_sessions:
-            # The role's live session was read this pass; an absent one stays absent.
-            live = known_sessions[active_id]
-            if live is None:
-                return None
-            return self._runtime.live_identity_session(
-                project, identity, read_only=True, conversation=live
-            )
         # The asker is loaded already; reuse it when it is the role's live session.
-        loaded = asked if asked.id == active_id else None
+        live = asked if asked.id == active_id else self._stored_session(active_id, known_sessions)
+        if live is None:
+            return None
         return self._runtime.live_identity_session(
-            project, identity, read_only=True, conversation=loaded
+            project, identity, read_only=True, conversation=live
         )
 
     def _assignee_session(

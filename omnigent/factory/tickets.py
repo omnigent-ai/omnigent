@@ -287,6 +287,20 @@ def labels_after(
     return result
 
 
+def clears_ask_alone(
+    before: Sequence[Mapping[str, Any]],
+    after: Sequence[Mapping[str, Any]],
+    cleared_by: str | None,
+) -> bool:
+    """Whether a label edit only cleared needs-human, adding at most the signing gate label."""
+    if cleared_by in (None, "comment"):
+        return False
+    removed = [label["key"] for label in before if label not in after]
+    added = [label["key"] for label in after if label not in before]
+    gate = cleared_by if cleared_by in GATE_LABELS else None
+    return removed == [NEEDS_HUMAN_LABEL] and all(key == gate for key in added)
+
+
 def _related(ticket_id: str | None, related_ids: Sequence[str]) -> list[str]:
     if len(related_ids) > RELATED_IDS_MAX:
         raise _invalid(f"A ticket can list at most {RELATED_IDS_MAX} related tickets")
@@ -1099,6 +1113,16 @@ def update_ticket(
         payload: dict[str, Any] = {"changes": changes}
         if settled.cleared_by is not None:
             payload["cleared_by"] = settled.cleared_by
+        only_clear = (
+            moved_to is None
+            and posted is None
+            and not linked
+            and not final
+            and not set(changes) - {"labels"}
+            and clears_ask_alone(ticket.labels, settled.labels, settled.cleared_by)
+        )
+        if only_clear:
+            payload["clears_ask_alone"] = True
         if redacted := _redacted_writes(found, changes):
             payload["redacted"] = redacted
         if moved_to is not None:

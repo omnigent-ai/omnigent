@@ -143,6 +143,8 @@ def approve_sign_off(
         }
         if settled.cleared_by is not None:
             payload["cleared_by"] = settled.cleared_by
+        if tickets.clears_ask_alone(ticket.labels, settled.labels, settled.cleared_by):
+            payload["clears_ask_alone"] = True
         return TicketChange(
             labels=settled.labels,
             latest_update=f"Gave {key} sign-off",
