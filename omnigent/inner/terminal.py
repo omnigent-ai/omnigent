@@ -90,6 +90,10 @@ logger = logging.getLogger(__name__)
 
 _TMUX_CONFIG_PATH = os.devnull
 _TMUX_CONVERSATION_LINK_OPTION = "@omnigent-conversation-link"
+# Holds the launch directory: ``new-session -c`` would expand a format in the
+# path (e.g. ``#(cmd)``) as a tmux job outside the sandbox, while an option's
+# value is substituted without a second expansion.
+_TMUX_START_DIR_OPTION = "@omnigent-start-dir"
 
 _TMUX_START_ON_ATTACH_CHANNEL = "omnigent-start-on-attach"
 # Each terminal instance lives in a private tmpdir with this prefix
@@ -505,6 +509,21 @@ _SEND_KEYS_LITERAL_CHARS_PER_CALL = 1024
 # The same cap covers the whole launch invocation, setup options included, so a
 # shell-quoted pane command above this size runs from a private script instead.
 _TMUX_INLINE_COMMAND_BYTES = 8192
+
+
+def _tmux_literal_arg(value: str) -> str:
+    """Return *value* so tmux passes it to ``send-keys`` as one operand, unchanged.
+
+    When tmux parses its own argv into commands, an argument that ends in ``;``
+    ends the command and starts another one; tmux strips one backslash from a
+    trailing ``\\;`` instead. So a trailing ``;`` gets a backslash in front.
+    Callers also pass ``--`` before the operands, so a value starting with ``-``
+    is not read as an option.
+    """
+    if value.endswith(";"):
+        return value[:-1] + "\\;"
+    return value
+
 
 # Idle poll backoff: after _IDLE_POLL_BACKOFF_AFTER_SECONDS of quiet the watcher
 # grows its poll interval toward a ceiling (any pane change, wake, or kill switch
@@ -1975,6 +1994,13 @@ class TerminalInstance:
                 _TMUX_CONVERSATION_LINK_OPTION,
                 self.conversation_link or _TMUX_EMPTY_OPTION_VALUE,
             ],
+            # A trailing ``;`` would end the tmux command, so it is escaped.
+            [
+                "set-option",
+                "-g",
+                _TMUX_START_DIR_OPTION,
+                f"{host_cwd[:-1]}\\;" if host_cwd.endswith(";") else host_cwd,
+            ],
         ]
         if self.tmux_start_on_attach:
             option_commands.append(
@@ -2013,7 +2039,7 @@ class TerminalInstance:
                         "-y",
                         "24",
                         "-c",
-                        host_cwd,
+                        f"#{{{_TMUX_START_DIR_OPTION}}}",
                         inner_str,
                     ],
                     *pane_died_hook,
@@ -2108,14 +2134,17 @@ class TerminalInstance:
                         "-l",
                         "-t",
                         self.tmux_target,
-                        text[start : start + _SEND_KEYS_LITERAL_CHARS_PER_CALL],
+                        "--",
+                        _tmux_literal_arg(text[start : start + _SEND_KEYS_LITERAL_CHARS_PER_CALL]),
                     )
 
             if keys:
                 if text:
                     await asyncio.sleep(0.05)
                 for key in keys.split():
-                    await self._tmux("send-keys", "-t", self.tmux_target, key)
+                    await self._tmux(
+                        "send-keys", "-t", self.tmux_target, "--", _tmux_literal_arg(key)
+                    )
         except (_TmuxProcessStartError, _TmuxCommandFailedError) as exc:
             return {"error": str(exc)}
         except RuntimeError:

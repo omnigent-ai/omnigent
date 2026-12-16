@@ -427,6 +427,7 @@ from omnigent.server.routes._sessions.helpers import (
     _spec_harness,
     _stable_id_reuse_is_exact_retry,
     _stop_session_via_runner,
+    _untargeted_elicitation_event,
     _usage_by_model_for_display,
     _validate_session_workspace,
     _validate_terminal_launch_args,
@@ -471,7 +472,7 @@ from omnigent.server.schemas import (
     SessionUsageEvent,
 )
 from omnigent.server.session_hooks import notify_stored_turn_end
-from omnigent.server.session_instructions import with_session_instructions
+from omnigent.server.session_instructions import session_init_payload_with_window
 from omnigent.server.session_level_cap import (
     continuation_level_cap,
     has_level_cap,
@@ -635,6 +636,9 @@ async def _publish_and_wait_for_harness_elicitation(
     """
     if elicitation_id is None:
         elicitation_id = f"elicit_{secrets.token_hex(16)}"
+    # Hook bodies may not name a resolve target.
+    if params.target_session_id is not None:
+        params = params.model_copy(update={"target_session_id": None})
     future: asyncio.Future[ElicitationResult] = asyncio.get_running_loop().create_future()
     # ``resolved_elsewhere`` is set when a native-side signal proves the
     # prompt was answered outside the web UI: either a mirrored tool
@@ -1912,6 +1916,7 @@ def _build_session_response(
         conv.background_work_running is True,
         _blocked_on_for(conv.id, conv.blocked_on),
     )
+    waiting_pending_inputs, dropped_pending_inputs = pending_inputs.snapshot_and_dropped(conv.id)
     return SessionResponse(
         id=conv.id,
         agent_id=conv.agent_id,
@@ -1975,7 +1980,8 @@ def _build_session_response(
         # so a client that posted then navigated away / rebound re-
         # hydrates the optimistic bubble. Empty for non-native sessions
         # (their message is already persisted into ``items``).
-        pending_inputs=pending_inputs.snapshot_for(conv.id),
+        pending_inputs=waiting_pending_inputs,
+        dropped_pending_inputs=dropped_pending_inputs,
         workspace=conv.workspace,
         git_branch=conv.git_branch,
         archived=conv.archived,
@@ -4453,6 +4459,9 @@ def _native_input_reason_code(event: Mapping[str, Any]) -> str:
 def _record_native_input_lifecycle(session_id: str, event: Mapping[str, Any]) -> None:
     """Retain an identity-linked runner lifecycle edge or hold report on its queued web input."""
     event_type = event.get("type")
+    if event_type == "response.heartbeat":
+        # A running turn keeps its session's queued inputs alive, not only the one it holds.
+        pending_inputs.renew_queued(session_id)
     stage = _NATIVE_INPUT_LIFECYCLE_STAGES.get(event_type) if isinstance(event_type, str) else None
     identity = input_attributes(event)
     if any(
@@ -7839,7 +7848,7 @@ async def _ensure_runner_session_initialized(
             resp = await runner_client.post(
                 "/v1/sessions",
                 json=await with_execution_source(
-                    await with_session_instructions(
+                    await session_init_payload_with_window(
                         build_runner_session_init_payload(
                             conv,
                             server_version=VERSION,
@@ -11501,6 +11510,26 @@ async def _fail_turn_lost_with_runner(
         await _record_turn_lost_with_runner(session_id, conversation_store, runner_id, failure)
 
 
+def _runner_sse_frames(chunk: str, fragments: list[str]) -> Iterator[str]:
+    """Assemble runner SSE frames without rescanning or copying unfinished prefixes."""
+    start = 0
+    # A delimiter can straddle chunks; the previous newline belongs to neither frame.
+    if fragments and fragments[-1].endswith("\n") and chunk.startswith("\n"):
+        fragments[-1] = fragments[-1][:-1]
+        frame = "".join(fragments)
+        fragments.clear()
+        start = 1
+        yield frame
+    while (end := chunk.find("\n\n", start)) >= 0:
+        fragments.append(chunk[start:end])
+        frame = "".join(fragments)
+        fragments.clear()
+        start = end + 2
+        yield frame
+    if start < len(chunk):
+        fragments.append(chunk[start:])
+
+
 async def _relay_runner_stream_once(
     session_id: str,
     runner_client: httpx.AsyncClient,
@@ -11596,12 +11625,10 @@ async def _relay_runner_stream_once(
                     telemetry_schema=_RELAY_TELEMETRY_SCHEMA,
                 ),
             )
-            buffer = ""
+            frame_fragments: list[str] = []
             text_chunks = cast(AsyncGenerator[str, None], resp.aiter_text())
             async for chunk in text_chunks:
-                buffer += chunk
-                while "\n\n" in buffer:
-                    frame, _, buffer = buffer.partition("\n\n")
+                for frame in _runner_sse_frames(chunk, frame_fragments):
                     data_line = next(
                         (ln for ln in frame.splitlines() if ln.startswith("data:")),
                         None,
@@ -12403,6 +12430,8 @@ async def _relay_runner_stream_once(
                                 },
                             }
                     if evt_type == "response.elicitation_request":
+                        # Only the server's ancestor mirrors may name a resolve target.
+                        event = _untargeted_elicitation_event(event)
                         session_stream.publish(session_id, event)
                         await asyncio.to_thread(
                             _publish_elicitation_request_to_ancestors,
@@ -15263,6 +15292,9 @@ async def _create_session_from_existing_agent(
 
     native_agent = native_coding_agent_for_agent_name(agent.name)
     initial_labels = dict(body.labels) if body.labels else {}
+    # Server-set after the reserved-label check: the HTTP resolution's and a role's launch window.
+    initial_labels.update(project_resolution.launch_labels)
+    initial_labels.update(getattr(request.state, "role_launch_labels", None) or {})
     if role_session is not None and role_session.started_by is not None:
         from omnigent.stores.conversation_store import FACTORY_STARTED_BY_LABEL_KEY
 

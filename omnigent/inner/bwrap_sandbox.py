@@ -91,6 +91,7 @@ from .sandbox import (
     SandboxBackend,
     SandboxPolicy,
     _check_relative_grant_containment,
+    _contained_relative_grant,
     register_backend,
 )
 
@@ -987,8 +988,25 @@ def _resolve_grant(cwd: Path, root: str) -> Path:
     access, so a symlink there must not block the launch.
     """
     resolved = _resolve_root(cwd, root)
+    if _single_grant_resolution_enabled() and not _is_unchecked_grant(root):
+        return Path(_contained_relative_grant(cwd, root, os.path.expanduser(root)))
     _check_relative_grant_containment(cwd, root)
     return resolved
+
+
+def _single_grant_resolution_enabled() -> bool:
+    """Return whether relative grants bind the containment-checked path.
+
+    ``OMNIGENT_BWRAP_SINGLE_GRANT_RESOLUTION_ENABLED=0`` restores the earlier
+    two-resolution behaviour as a kill switch.
+    """
+    return os.environ.get("OMNIGENT_BWRAP_SINGLE_GRANT_RESOLUTION_ENABLED", "").strip() != "0"
+
+
+def _is_unchecked_grant(root: str) -> bool:
+    """Return whether *root* is an absolute, ``~`` or ``..`` grant, which the
+    containment check deliberately leaves to the spec author."""
+    return Path(os.path.expanduser(root)).is_absolute() or ".." in Path(root).parts
 
 
 def _is_same_path(a: Path, b: Path) -> bool:

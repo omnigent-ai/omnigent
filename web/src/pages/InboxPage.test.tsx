@@ -26,6 +26,7 @@ import { usePaletteCommandsStore } from "@/store/paletteCommands";
 import {
   chooseSettingValue,
   expectSetting,
+  markupWithoutReactIds as markup,
   registeredPaletteCommands,
 } from "@/test/paletteCommands";
 import type { ComponentProps } from "react";
@@ -1982,8 +1983,6 @@ describe("InboxPage mark all as read", () => {
 });
 
 describe("the Inbox in ⌘K", () => {
-  /** Markup without React's generated ids, which count every `useId` call in the tree. */
-  const markup = (element: HTMLElement) => element.innerHTML.replace(/:r[0-9a-z]+:/g, ":id:");
   const command = (label: string) =>
     registeredPaletteCommands().find((candidate) => candidate.label === label);
 

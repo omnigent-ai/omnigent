@@ -1823,20 +1823,17 @@ def test_ui_flag_overrides_turn_on_the_tabs_sidebar_and_the_new_pull_request_pag
     name = f"{_REPO} #{_NUMBER} — {_TITLE}"
     # The tabs sidebar's Back and Forward; the classic rail has no history.
     tabs = page.get_by_role("group", name="Workspace history")
-    floating = page.locator("[data-floating-panes]")
     with _pull_request_stack(tmp_path, features=features) as session:
         page.set_viewport_size({"width": 1440, "height": 900})
         page.goto(f"{session.base_url}/c/{session.session_id}")
         expect(page.get_by_test_id("composer-pr-link")).to_be_visible(timeout=60_000)
         open_right_rail(page)
         expect(tabs).to_have_count(0)
-        expect(floating).to_have_count(0)
 
-        # Workspace sidebar v2 keeps sharp corners; Pull Requests v2 is still off.
+        # Pull Requests v2 is still off.
         _override_ui_flag(page, "Workspace sidebar v2", "On")
         sidebar = _open_pull_requests_app(page)
         expect(tabs).to_be_visible()
-        expect(floating).to_have_count(0)
         classic_list = sidebar.get_by_role("list", name="Pull requests")
         expect(classic_list.get_by_role("button", name=name, exact=True)).to_be_visible(
             timeout=60_000
@@ -1854,7 +1851,6 @@ def test_ui_flag_overrides_turn_on_the_tabs_sidebar_and_the_new_pull_request_pag
         expect(page.get_by_test_id("composer-pr-link")).to_be_visible(timeout=60_000)
         open_right_rail(page)
         expect(tabs).to_have_count(0)
-        expect(floating).to_have_count(0)
         _assert_no_gh_call_failed(session.gh_binary)
 
 

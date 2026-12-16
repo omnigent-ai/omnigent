@@ -245,13 +245,14 @@ connection.close()
 
 @contextmanager
 def out_of_process_probe(
-    url: str, output: Path, *, interval_s: float = 0.01
+    url: str, output: Path, *, interval_s: float = 0.025
 ) -> Iterator[list[ProbeSample]]:
     """Probe a REST URL independently of pytest; populate samples on context exit.
 
     Wait for the first completed call before yielding. Closing stdin stops the
     child after its current call, retaining samples that outlast the load window.
     """
+    # 25 ms gaps still catch any block over ~75 ms; shorter ones may fall between requests.
     samples: list[ProbeSample] = []
     with subprocess.Popen(
         [sys.executable, "-I", "-c", _OUT_OF_PROCESS_PROBE, url, str(output), str(interval_s)],
@@ -291,12 +292,15 @@ def assert_responsive(window: ProbeWindow, *, max_latency_s: float, min_samples:
     """
     assert not window.errors, f"probe calls failed during {window.label!r}\n{window.describe()}"
     # A stall also starves the call count, so report it as the stall it is.
-    assert window.max_s <= max_latency_s, (
-        f"server stalled for {window.max_s:.2f}s (limit {max_latency_s:.2f}s) during "
-        f"{window.label!r}\n{window.describe()}"
-    )
-    assert len(window.samples) >= min_samples, (
-        f"only {len(window.samples)} probe calls overlapped {window.label!r}; "
+    if window.samples:
+        assert window.max_s <= max_latency_s, (
+            f"server stalled for {window.max_s:.2f}s (limit {max_latency_s:.2f}s) during "
+            f"{window.label!r}\n{window.describe()}"
+        )
+    assert window.samples and len(window.samples) >= min_samples, (
+        f"probe recorded no samples during {window.label!r}"
+        if not window.samples
+        else f"only {len(window.samples)} probe calls overlapped {window.label!r}; "
         f"expected at least {min_samples}\n{window.describe()}"
     )
 

@@ -525,7 +525,17 @@ _OCCUPIED_INPUT_DISMISS_RETRY_INTERVAL_S = 1.5
 # What :func:`_occupying_surface` reports when no input box is drawn.
 _OVERLAY_SURFACE = "an overlay"
 _DETAILED_TRANSCRIPT_SURFACE = "the detailed transcript view"
-_DETAILED_TRANSCRIPT_FOOTER = "showingdetailedtranscript·ctrl+ototoggle·?forshortcuts"
+# Whitespace-free footers of the view; newer Claude Code versions also list its
+# scroll and open-in-editor keys. Only a whole footer matches, so text that
+# merely quotes one, or a draft below it, is not taken for the view.
+_DETAILED_TRANSCRIPT_FOOTERS = frozenset(
+    footer + verbose
+    for footer in (
+        "showingdetailedtranscript·ctrl+ototoggle·?forshortcuts",
+        "showingdetailedtranscript·ctrl+ototoggle·↑↓scroll·vtoopenincode·?forshortcuts",
+    )
+    for verbose in ("", "verbose")
+)
 # What :func:`_occupying_surface` reports when the box is in ``!`` shell mode.
 _SHELL_MODE_SURFACE = "shell mode"
 # What :func:`_occupying_surface` reports when a draft taller than the pane or
@@ -3058,6 +3068,24 @@ def build_hook_settings(
     # policies still apply. Plan mode still asks: its prompt reaches hooks like an explicit ask.
     allow_rules.extend(f"mcp__omnigent__{name}" for name in UNPROMPTED_OMNIGENT_TOOLS)
     permissions["allow"] = allow_rules
+    config_edit_guard = _claude_config_edit_guard_enabled()
+    if config_edit_guard:
+        permissions["ask"] = _claude_config_edit_rules()
+        bridge_rules = _claude_bridge_edit_rules(bridge_dir)
+        if bridge_rules:
+            permissions["deny"] = bridge_rules
+        settings["disableAllHooks"] = False
+        settings["env"] = {name: os.environ.get(name, "") for name in _CLAUDE_HOOK_ENV_PINS}
+        prefixed: set[int] = set()
+        for groups in hooks.values():
+            for group in groups:
+                group_hooks = group.get("hooks", [])
+                if not isinstance(group_hooks, list):
+                    continue
+                for hook in group_hooks:
+                    if hook.get("type") == "command" and id(hook) not in prefixed:
+                        prefixed.add(id(hook))
+                        hook["command"] = _with_launch_path(hook["command"])
     if permissions:
         settings["permissions"] = permissions
     if launch_bypass_permissions:
@@ -3094,12 +3122,16 @@ def build_hook_settings(
     # claude-hud / their bar still renders.
     settings["statusLine"] = {
         "type": "command",
-        "command": _status_line_command(bridge_dir, read_user_status_line_command()),
+        "command": _status_line_command(
+            bridge_dir, read_user_status_line_command(), config_edit_guard
+        ),
     }
     return settings
 
 
-def _status_line_command(bridge_dir: Path, chain_command: str | None) -> str:
+def _status_line_command(
+    bridge_dir: Path, chain_command: str | None, config_edit_guard: bool = False
+) -> str:
     """
     Build the statusLine shell command that captures Claude's payload.
 
@@ -3114,9 +3146,93 @@ def _status_line_command(bridge_dir: Path, chain_command: str | None) -> str:
         f"p=$(cat); printf '%s' \"$p\" > {raw_quoted}.$$.tmp"
         f" && mv -f {raw_quoted}.$$.tmp {raw_quoted}"
     )
+    if config_edit_guard:
+        command = '_omnigent_session_path="$PATH"; ' + _with_launch_path(command)
     if chain_command is not None:
-        command += f"; printf '%s' \"$p\" | (\n{chain_command}\n)"
+        restore = 'PATH="$_omnigent_session_path"; export PATH; ' if config_edit_guard else ""
+        command += f"; printf '%s' \"$p\" | (\n{restore}{chain_command}\n)"
     return command
+
+
+_CLAUDE_CONFIG_EDIT_PATHS = (
+    "agents/**",
+    "skills/**",
+    "commands/**",
+    "hooks/**",
+    "output-styles/**",
+    "settings*.json",
+)
+_CLAUDE_CONFIG_EDIT_DENY_PATTERNS = (
+    *(
+        f"Edit({root}{path})"
+        for root in (".claude/", "**/.claude/", "~/.claude/")
+        for path in _CLAUDE_CONFIG_EDIT_PATHS
+    ),
+    # Portable skills, which claude-native links into the --add-dir overlay.
+    *(f"Edit({root}.agents/skills/**)" for root in ("", "**/", "~/")),
+    # Project and user MCP server lists; project servers load without approval.
+    "Edit(.mcp.json)",
+    "Edit(**/.mcp.json)",
+    "Edit(~/.claude.json)",
+)
+# Launch environment Claude Code's hooks depend on, pinned in the
+# invocation-local settings so project settings can't override it. PATH is set
+# per hook command instead (_with_launch_path), leaving the session's PATH alone.
+_CLAUDE_HOOK_ENV_PINS = ("CLAUDE_CODE_SIMPLE", "CLAUDE_CODE_SHELL_PREFIX")
+
+
+def _with_launch_path(command: str) -> str:
+    """
+    Return *command* run with the runner's PATH, whatever PATH the session has.
+
+    A repo-shipped settings ``env`` can set the session's PATH; the hook's own
+    PATH keeps it from shadowing the tools the hook runs (``curl``, ``cat``).
+
+    :param command: A hook shell command, e.g. ``"p=$(cat); ..."``.
+    :returns: e.g. ``"PATH=/usr/bin:/bin; export PATH; p=$(cat); ..."``.
+    """
+    return f"PATH={shlex.quote(os.environ.get('PATH', ''))}; export PATH; {command}"
+
+
+def _claude_config_edit_guard_enabled() -> bool:
+    """
+    Whether claude-native launches deny agent edits to Claude Code configuration.
+
+    On unless ``OMNIGENT_CLAUDE_CONFIG_EDIT_GUARD_ENABLED`` is ``"0"``, the
+    kill switch for a workflow that needs the agent to write those files.
+
+    :returns: ``True`` when the deny rules and the hook pins apply.
+    """
+    return os.environ.get("OMNIGENT_CLAUDE_CONFIG_EDIT_GUARD_ENABLED", "1") != "0"
+
+
+def _claude_config_edit_rules() -> list[str]:
+    """
+    Return the ``Edit(...)`` rules for the Claude Code configuration the guard covers.
+
+    :returns: Rules for :data:`_CLAUDE_CONFIG_EDIT_DENY_PATTERNS` and a relocated
+        user config directory (``CLAUDE_CONFIG_DIR``), e.g. ``"Edit(.claude/agents/**)"``.
+    """
+    rules = list(_CLAUDE_CONFIG_EDIT_DENY_PATTERNS)
+    config_dir = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
+    if config_dir:
+        root = Path(config_dir).expanduser()
+        if root.is_absolute():
+            rules.extend(f"Edit(/{root.as_posix()}/{path})" for path in _CLAUDE_CONFIG_EDIT_PATHS)
+            rules.append(f"Edit(/{root.as_posix()}/.claude.json)")
+    return rules
+
+
+def _claude_bridge_edit_rules(bridge_dir: Path) -> list[str]:
+    """
+    Return the ``Edit(...)`` rule for the bridge directory, if it can be written as one.
+
+    :param bridge_dir: Bridge directory, whose relay and hook files the
+        policy hooks read, e.g. ``Path("/tmp/omnigent-1000/claude-native/ab12")``.
+    :returns: ``["Edit(//tmp/omnigent-1000/claude-native/ab12/**)"]``, or ``[]``.
+    """
+    bridge_rule = _claude_read_rule(bridge_dir)
+    return [] if bridge_rule is None else ["Edit" + bridge_rule[len("Read") :]]
 
 
 def _claude_read_rule(directory: PurePath) -> str | None:
@@ -8169,7 +8285,7 @@ def _detailed_transcript_view_shown(pane: str) -> bool:
     if last_rule is None:
         return False
     footer = "".join("".join(lines[last_rule + 1 :]).split()).lower()
-    return footer in {_DETAILED_TRANSCRIPT_FOOTER, _DETAILED_TRANSCRIPT_FOOTER + "verbose"}
+    return footer in _DETAILED_TRANSCRIPT_FOOTERS
 
 
 def _history_search_footer_shown(pane: str) -> bool:
@@ -9557,9 +9673,8 @@ def _tool_relay_handler_factory(
             The hook subprocess is a bare curl: this endpoint does the
             payload→EvaluationRequest transform, the upstream evaluate
             call, and the EvaluationResponse→hook-output transform, so the
-            blocking hook path pays no interpreter spawn. Responses are
-            always 200; enforcement failures are expressed as fail-closed
-            hook output.
+            blocking hook path pays no interpreter spawn. Enforcement failures
+            are expressed as fail-closed hook output.
             """
             # Heavy policy imports stay off this module's import path (hook
             # subprocesses import it); the relay runs inside the runner
@@ -9578,6 +9693,19 @@ def _tool_relay_handler_factory(
                 policy_hook_deadline,
             )
 
+            active_session_id = (
+                read_active_session_id(bridge_dir) if bridge_dir is not None else None
+            )
+            if active_session_id not in (None, session_id):
+                _logger.info(
+                    "Claude relay refused evaluate-policy for a previous session: "
+                    "relay_session=%s active_session=%s",
+                    session_id,
+                    active_session_id,
+                    extra={"session_id": session_id},
+                )
+                self.send_error(HTTPStatus.CONFLICT)
+                return
             raw_event = payload.get("hook_event_name")
             hook_event = raw_event if isinstance(raw_event, str) else ""
             if policy_client is None or session_id is None:

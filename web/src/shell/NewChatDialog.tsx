@@ -5,6 +5,7 @@ import {
 } from "@/lib/nestedSessionDrafts";
 import { PROMPT_APPEND_PARAM, SPACE_START_PARAM } from "@/spaces/host/spacePages";
 import { landingDrafts } from "./landingDrafts";
+import { NewSessionFactory, NewSessionGreeting } from "./newSessionHome/NewSessionHome";
 import { useSiblingSessionDestinations } from "@/hooks/useSharing";
 import { useLoadedConversations } from "@/hooks/useSidebarData";
 import { useStableCallback } from "@/hooks/useStableCallback";
@@ -196,7 +197,7 @@ import {
   sandboxProfilesEnabled,
 } from "@/lib/capabilities";
 import { isBootFallbackInfo } from "@/lib/bootCapabilities";
-import { useHeading, usePoweredBy } from "@/lib/branding";
+import { useBranding, useHeading, usePoweredBy } from "@/lib/branding";
 import {
   isSlashCommandText,
   matchSlashCommandInvocation,
@@ -2176,7 +2177,7 @@ export function AgentHarnessPicker({
 // Drafts survive navigation within this page load, with one slot per source; a
 // refresh keeps only the text and its tags. Successful creation clears only its slot.
 export interface LandingDraft {
-  /** Parked at prompt-link consumption: the composer keeps it in step with edits. */
+  /** Parked when a link or idea fills the composer; kept in step with edits. */
   fromLink?: boolean;
   /**
    * The space whose start message a link put in this draft. A link from anywhere else, or a
@@ -2559,6 +2560,7 @@ function NewChatLandingContent({
   // submit the form and would otherwise bypass the Button entirely.
   const { trackClick } = useOmnigentAnalytics();
   const heading = useHeading();
+  const branding = useBranding();
   const poweredBy = usePoweredBy();
   const serverUrl = getCliServerUrl();
 
@@ -7928,14 +7930,34 @@ function NewChatLandingContent({
   // The chord the panel advertises beside Send, in ARIA's spelling.
   const sendKeyShortcuts = submitWithModEnter ? `${ARIA_MOD_KEY}+Enter` : "Enter";
   let composerAppearance: "panel" | "glass" | "default" = "default";
+  const isPlainNewSession = !floating && !onProjectHome && !siblingSourceId && !selectedProject;
+  const showNewSessionHome = isPlainNewSession && !isMobileViewport;
+  const showFactoryIdeas =
+    showNewSessionHome && info !== "loading" && info.factory_available === true;
   if (floating) composerAppearance = "panel";
+  else if (showNewSessionHome) composerAppearance = "default";
   else if (isMobileViewport) composerAppearance = "glass";
   // The panel's prompt sits under the window's top edge, so suggestions open below it.
   const suggestionPlacement = floating ? "below" : "above";
 
+  const factoryIdeas = showFactoryIdeas && (
+    <NewSessionFactory
+      onChooseIdea={(prompt) => {
+        setMessage(prompt);
+        resetTaggedMentionsRef.current();
+        linkSpaceRef.current = undefined;
+        keptLinkedRef.current = null;
+        forgetKeptLinkedPrompt(siblingSourceId, null);
+        syncsParkedDraftRef.current = true;
+        textareaRef.current?.focus();
+        landingSurface?.scrollTo?.({ top: 0, behavior: "auto" });
+      }}
+    />
+  );
+
   return (
-    // Desktop keeps the centered composition; mobile docks the composer. The
-    // project home floats just the composer over its board.
+    // The full-page home scrolls as one column; project and floating composers
+    // keep their existing placement.
     <div
       ref={setLandingSurface}
       className={cn(
@@ -7943,27 +7965,32 @@ function NewChatLandingContent({
         floating
           ? "min-h-0 flex-1 overflow-y-auto"
           : !onProjectHome &&
-              "min-h-0 flex-1 items-stretch justify-center md:items-center md:pb-24",
+              (showNewSessionHome
+                ? "new-session-home min-h-0 flex-1 items-start justify-center overflow-y-auto"
+                : "min-h-0 flex-1 items-stretch justify-center md:items-center md:pb-24"),
       )}
       data-testid="new-chat-landing"
       data-presentation={presentation.kind}
     >
-      {/* Padding lives inside the 800px cap, so the composer surface reaches
-          its shared 48rem column (800 − 32 = 768px) on desktop. px-4 (16px
-          gutters) keeps the composer from feeling cramped against the
-          viewport edges on phones. */}
+      {/* The composer uses the shared 768px column width, with 16px gutters
+          keeping it clear of the viewport edges on phones. */}
       <div
         className={cn(
-          "flex min-h-0 w-full flex-col md:select-none",
+          "flex min-h-0 w-full flex-col",
+          !showNewSessionHome && "md:select-none",
           floating
             ? "flex-1"
-            : !onProjectHome &&
+            : showNewSessionHome
+              ? "new-session-home-content"
+              : !onProjectHome &&
                 "max-w-[800px] items-center px-4 pt-8 pb-[max(16px,env(safe-area-inset-bottom))] md:pb-16",
         )}
       >
         {/* The panel has its own header, so it shows no heading. */}
         {floating ? null : onProjectHome ? (
           isMobileViewport && workspaceControls
+        ) : showNewSessionHome ? (
+          <NewSessionGreeting heading={heading} showGreeting={branding.heading === null} />
         ) : (
           /* On phones the heading yields its height first, so a long draft cannot
             push Send below the keyboard. */
@@ -8024,6 +8051,7 @@ function NewChatLandingContent({
           className={cn(
             "relative flex min-w-0 flex-col gap-0",
             floating ? "min-h-0 w-full flex-1" : COMPOSER_COLUMN_WIDTH,
+            showNewSessionHome && "new-session-home-surface",
           )}
           data-testid="new-chat-landing-composer-surface"
         >
@@ -9030,6 +9058,7 @@ function NewChatLandingContent({
             </Button>
           </div>
         ) : null}
+        {showNewSessionHome && factoryIdeas}
       </div>
 
       {poweredBy ? (

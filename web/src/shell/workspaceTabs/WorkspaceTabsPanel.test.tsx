@@ -28,6 +28,7 @@ import { pullRequestRecordKey, sessionRecordOwner } from "@/lib/pullRequestRecor
 import type * as PullRequestPageRouteModule from "@/pullRequestPage/pullRequestPageRoute";
 import type { PullRequestPageRoute } from "@/pullRequestPage/pullRequestPageRoute";
 import type * as PanesViewGateModule from "../panesViewGate";
+import type * as UseTabsSidebarModule from "../useTabsSidebar";
 import {
   appPaneTabActions,
   useAppPaneTitles,
@@ -200,13 +201,11 @@ vi.mock("../panesViewGate", async (importOriginal) => ({
   usePanesSplitsAllowed: (readOnly: boolean) => panesGate.shown && !readOnly,
 }));
 
-// `on`: the Floating panes corners. `layout`: the floating design, whichever corners are chosen.
-const floatingPanes = vi.hoisted(() => ({ on: false, wide: true, layout: true }));
-vi.mock("../useFloatingPanes", () => ({
-  useFloatingPanes: () => floatingPanes.on,
-  useFloatingPanesShown: () => floatingPanes.on && floatingPanes.wide,
-  useFloatingLayout: () => floatingPanes.layout,
-  useFloatingLayoutShown: () => floatingPanes.layout && floatingPanes.wide,
+// `layout`: the tabs sidebar's wide strip; `wide`: the window is 48rem or wider.
+const wideStrip = vi.hoisted(() => ({ wide: true, layout: true }));
+vi.mock("../useTabsSidebar", async (importOriginal) => ({
+  ...(await importOriginal<typeof UseTabsSidebarModule>()),
+  useWideTabsSidebar: () => wideStrip.layout && wideStrip.wide,
 }));
 
 // How many strip entries the strip shares its width among, as the panel last said.
@@ -307,9 +306,8 @@ beforeEach(() => {
   placeViews.bySession.clear();
   placeViews.ran.length = 0;
   placeViews.owns.clear();
-  floatingPanes.on = false;
-  floatingPanes.wide = true;
-  floatingPanes.layout = true;
+  wideStrip.wide = true;
+  wideStrip.layout = true;
 });
 
 afterEach(() => {
@@ -482,56 +480,22 @@ describe("the panel's placement", () => {
   });
 });
 
-describe("the gutter beside floating panes", () => {
-  const gutter = () => document.querySelector<HTMLElement>("[data-workspace-rail-gutter-handle]");
-  const rail = () => document.querySelector<HTMLElement>('aside[aria-label="Workspace"]')!;
-
-  it("drags the docked rail from a band beside it, placed by the rail's width", () => {
-    floatingPanes.on = true;
-    const onMouseDown = vi.fn();
-    renderPanels([
-      { conversationId: "conv_a", open: true, handleProps: { tabIndex: 0, onMouseDown } },
-    ]);
-    expect(rail().nextElementSibling).toBe(gutter());
-    expect(gutter()!.style.right).toBe("355px");
-    fireEvent.mouseDown(gutter()!);
-    expect(onMouseDown).toHaveBeenCalledTimes(1);
-  });
-
-  it.each([
-    ["without floating panes", { floating: false }],
-    ["full screen", { floating: true, maximized: true }],
-    ["in a grid cell", { floating: true, contained: true }],
-  ])("has no band %s", (_case, { floating, ...overrides }) => {
-    floatingPanes.on = floating;
-    renderPanels([{ conversationId: "conv_a", open: true, ...overrides }]);
-    expect(gutter()).toBeNull();
-  });
-});
-
 describe("the strip's Collapse right panel button", () => {
   const collapse = () => screen.getByRole("button", { name: "Collapse right panel", hidden: true });
 
-  it.each([
-    ["floating panes", true],
-    ["sharp corners", false],
-  ])(
-    "with %s, shows the collapse-right icon, stays in a narrow strip and hides the sidebar",
-    (_, floating) => {
-      floatingPanes.on = floating;
-      const onHide = vi.fn();
-      renderPanels([{ conversationId: "conv_a", open: true, onHide }]);
-      expect(collapse().querySelector(".lucide-panel-right-close")).not.toBeNull();
-      expect(collapse().querySelector(".lucide-x")).toBeNull();
-      // The header hides its own toggle while this sidebar is open, so this one never folds away.
-      expect(collapse().className).not.toContain("@max-[240px]/rail:hidden");
-      fireEvent.click(collapse());
-      expect(onHide).toHaveBeenCalledTimes(1);
-    },
-  );
+  it("shows the collapse-right icon, stays in a narrow strip and hides the sidebar", () => {
+    const onHide = vi.fn();
+    renderPanels([{ conversationId: "conv_a", open: true, onHide }]);
+    expect(collapse().querySelector(".lucide-panel-right-close")).not.toBeNull();
+    expect(collapse().querySelector(".lucide-x")).toBeNull();
+    // The header hides its own toggle while this sidebar is open, so this one never folds away.
+    expect(collapse().className).not.toContain("@max-[240px]/rail:hidden");
+    fireEvent.click(collapse());
+    expect(onHide).toHaveBeenCalledTimes(1);
+  });
 
-  it("without the floating design, keeps its X and leaves a narrow strip to the header's toggle", () => {
-    floatingPanes.layout = false;
+  it("without the wide strip, keeps its X and leaves a narrow strip to the header's toggle", () => {
+    wideStrip.layout = false;
     renderPanels([{ conversationId: "conv_a", open: true, onHide: vi.fn() }]);
     expect(collapse().querySelector(".lucide-x")).not.toBeNull();
     expect(collapse().querySelector(".lucide-panel-right-close")).toBeNull();
@@ -565,7 +529,7 @@ describe("All tabs' place in the strip", () => {
     document.querySelectorAll('aside[aria-label="Workspace"] [data-slot="separator"]');
 
   it("leads the strip as layers before the tabs, with the divider after New tab", () => {
-    floatingPanes.layout = false;
+    wideStrip.layout = false;
     renderPanels([{ conversationId: "conv_a", open: true }]);
     const allTabs = button("All tabs");
     expect(precedes(allTabs, firstTab())).toBe(true);
@@ -575,11 +539,7 @@ describe("All tabs' place in the strip", () => {
     expect(precedes(stripDividers()[0]!, button("Full screen"))).toBe(true);
   });
 
-  it.each([
-    ["floating panes", true],
-    ["sharp corners", false],
-  ])("with %s, opens from a chevron beside Full screen, after the divider", (_, floating) => {
-    floatingPanes.on = floating;
+  it("opens from a chevron beside Full screen, after the divider", () => {
     renderPanels([{ conversationId: "conv_a", open: true }]);
     const allTabs = button("All tabs");
     expect(precedes(firstTab(), allTabs)).toBe(true);
@@ -592,8 +552,7 @@ describe("All tabs' place in the strip", () => {
     expect(precedes(stripDividers()[0]!, allTabs)).toBe(true);
   });
 
-  it("keeps the classic place in a grid cell, which floating panes leave as it is", () => {
-    floatingPanes.on = true;
+  it("keeps the classic place in a grid cell", () => {
     renderPanels([{ conversationId: "conv_a", open: true, contained: true }]);
     const allTabs = button("All tabs");
     expect(precedes(allTabs, firstTab())).toBe(true);
@@ -601,13 +560,12 @@ describe("All tabs' place in the strip", () => {
     expect(precedes(button("New tab"), stripDividers()[0]!)).toBe(true);
   });
 
-  // The drawer holds the tabs below the desktop breakpoint, past 48rem too, where the panes float.
+  // The drawer holds the tabs below the desktop breakpoint, past 48rem too.
   it.each([
     ["a narrow window's", false],
     ["a wider window's", true],
   ])("in %s drawer, stays before the tabs as layers with the flag on", async (_, wide) => {
-    floatingPanes.on = true;
-    floatingPanes.wide = wide;
+    wideStrip.wide = wide;
     renderPanels([{ conversationId: "conv_a", open: true, placement: "drawer" }]);
     const allTabs = button("All tabs");
     expect(precedes(allTabs, firstTab())).toBe(true);
@@ -622,46 +580,11 @@ describe("All tabs' place in the strip", () => {
     );
   });
 
-  it.each([
-    ["floating panes", true],
-    ["sharp corners", false],
-  ])("with %s, lines its list up with the button's end", async (_, floating) => {
-    floatingPanes.on = floating;
+  it("lines its list up with the button's end", async () => {
     renderPanels([{ conversationId: "conv_a", open: true }]);
     await userEvent.click(button("All tabs"));
     const list = await screen.findByRole("dialog", { hidden: true });
     expect(list).toHaveAttribute("data-align", "end");
-  });
-});
-
-describe("the strip with either Pane corners", () => {
-  // The strip's header controls and dividers, in document order.
-  const stripControls = () =>
-    [
-      ...document.querySelectorAll(
-        'aside[aria-label="Workspace"] button[aria-label], aside[aria-label="Workspace"] [data-slot="separator"]',
-      ),
-    ]
-      .filter((element) => !element.closest('[role="tab"]'))
-      .map((element) => {
-        if (element.getAttribute("data-slot") === "separator") return "divider";
-        const icon = element.querySelector("svg[class*='lucide-']")?.getAttribute("class") ?? "";
-        const iconName = icon
-          .split(" ")
-          .find((name) => name.startsWith("lucide-") && name !== "lucide");
-        return `${element.getAttribute("aria-label")}:${iconName ?? ""}`;
-      });
-
-  it("shows the same controls in the same order, so the corners change only the styling", () => {
-    floatingPanes.on = true;
-    renderPanels([{ conversationId: "conv_a", open: true, onHide: vi.fn() }]);
-    const withFloatingPanes = stripControls();
-    cleanup();
-    floatingPanes.on = false;
-    renderPanels([{ conversationId: "conv_a", open: true, onHide: vi.fn() }]);
-    expect(withFloatingPanes).toContain("All tabs:lucide-chevron-down");
-    expect(withFloatingPanes).toContain("Collapse right panel:lucide-panel-right-close");
-    expect(stripControls()).toEqual(withFloatingPanes);
   });
 });
 
@@ -1354,67 +1277,6 @@ describe("a shell's tab", () => {
     );
     await waitFor(() => expect(stubOf("term_0")).not.toBeNull());
     expect(shownTerminals()).toHaveLength(MOUNTED_SHELL_TAB_LIMIT);
-  });
-
-  it.each([
-    {
-      name: "floats its body while a shown split's panes are cards",
-      floating: true,
-      contained: false,
-      cards: true,
-    },
-    {
-      name: "keeps its body's card without floating panes",
-      floating: false,
-      contained: false,
-      cards: false,
-    },
-    {
-      // A grid's sidebar keeps flush panes even with floating panes on.
-      name: "keeps its body's card in a contained grid with floating panes",
-      floating: true,
-      contained: true,
-      cards: false,
-    },
-  ])("$name", async ({ floating, contained, cards }) => {
-    panesGate.shown = true;
-    floatingPanes.on = floating;
-    const { select } = await openShells("s-split-cards", ["term_a", "term_b", "term_c"], {
-      permissionLevel: LEVEL_OWNER,
-      contained,
-    });
-    select("term_c");
-    const host = screen
-      .getAllByTestId("terminal-view-stub")[0]
-      .closest<HTMLElement>("[data-workspace-terminal-host]")!;
-    const body = host.closest<HTMLElement>("[data-workspace-panel-content]")!;
-    // A lone shell stays flush in the body's card.
-    expect(body).not.toHaveAttribute("data-panes-float");
-    expect(host).toHaveClass("bg-card");
-
-    act(() =>
-      updateTerminalGroups("s-split-cards", () => [
-        {
-          id: "g_ab",
-          split: {
-            layout: {
-              axis: "columns",
-              ratio: 0.5,
-              children: ["terminal:term_a", "terminal:term_b"],
-            },
-            focusedKey: "terminal:term_a",
-          },
-        },
-      ]),
-    );
-    select("term_a");
-    await waitFor(() => expect(body.hasAttribute("data-panes-float")).toBe(cards));
-    expect(host.classList.contains("bg-card")).toBe(!cards);
-
-    // Another tab shows: the body is a card again, though the split stays mounted behind it.
-    act(() => void openWorkspaceNewTab("s-split-cards"));
-    await waitFor(() => expect(body).not.toHaveAttribute("data-panes-float"));
-    expect(host).toHaveClass("bg-card");
   });
 
   it("keeps only the selected split's shells attached while the sidebar is closed", async () => {
@@ -2445,8 +2307,6 @@ describe("dragging a tab onto the session's panes", () => {
 
   beforeEach(() => {
     panesGate.shown = true;
-    // With floating panes only the main view's panes take a dropped tab, not the sidebar's split.
-    floatingPanes.on = true;
     // jsdom has no layout: the strip's entries sit in a row for the drag's collisions.
     vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (
       this: Element,
@@ -2734,9 +2594,8 @@ describe("dragging a tab onto the session's panes", () => {
     expect(store.tabs().map((tab) => tab.id)).toEqual([before[1], before[0]]);
   });
 
-  it("measures and previews a dropped tab in the main view's split only, without floating panes", async () => {
+  it("measures and previews a dropped tab in the main view's split only", async () => {
     const conversationId = "s-drag-one-drop-target";
-    floatingPanes.on = false;
     const store = await openWithSplit(conversationId);
     // The sidebar shows its split of shells a and b.
     act(() => void store.select(store.tabs()[2]!.id));
