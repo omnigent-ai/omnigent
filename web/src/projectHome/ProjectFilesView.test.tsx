@@ -364,15 +364,21 @@ describe("Factory files", () => {
   );
 
   it.each([
-    ["UTF-8 BOM", "\ufeffAlpha\nBeta\n"],
-    ["CRLF", "Alpha\r\nBeta\r\n"],
-  ])("preserves %s when editing one character", async (_format, original) => {
+    ["UTF-8 BOM", "\ufeffAlpha\nBeta\n", true],
+    ["CRLF", "Alpha\r\nBeta\r\n", true],
+    ["mixed CRLF and LF", "Alpha\r\nBeta\n", false],
+  ] as const)("preserves %s in project files", async (_format, original, canEdit) => {
     const state = await serve();
     const encoder = new TextEncoder();
     state.content = encoder.encode(original);
     state.onRequest = ({ method }) =>
       method === "PUT" ? json({ ...state.file, revision: "second" }) : undefined;
     mount();
+    if (!canEdit) {
+      expect(await screen.findByText(/Alpha/)).toBeVisible();
+      expect(screen.queryByRole("button", { name: "Edit" })).toBeNull();
+      return;
+    }
     fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
     expect(screen.getByLabelText("Document text")).toHaveValue("Alpha\nBeta\n");
     fill("Document text", "Alpha\nZeta\n");

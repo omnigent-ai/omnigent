@@ -1,6 +1,6 @@
 import { createContext, useContext } from "react";
 import type { ProjectFile } from "@/lib/factoryApi";
-import { documentTextOf, preferredLineBreak } from "@/lib/textEditing/lineEndings";
+import { documentTextOf } from "@/lib/textEditing/lineEndings";
 
 export interface ProjectFileScope {
   projectId: string;
@@ -79,14 +79,16 @@ export async function decodeProjectText(blob: Blob, revision?: string) {
   const content = hasBom ? raw.slice(1) : raw;
   if (!revision) return { content };
 
-  // Mixed CRLF/LF files use the majority style (ties use LF). Mixed bare CR stays read-only.
+  // A textarea cannot preserve mixed line endings.
   const hasBareCR = /\r(?!\n)/.test(content);
   if (hasBareCR && content.includes("\n")) return { content };
+  const hasCRLF = content.includes("\r\n");
+  if (hasCRLF && /(^|[^\r])\n/.test(content)) return { content };
   const projectEditSource: ProjectDocumentSource = {
     revision,
     hasBom,
     initialText: documentTextOf(content),
-    lineBreak: hasBareCR ? "\r" : preferredLineBreak(content),
+    lineBreak: hasBareCR ? "\r" : hasCRLF ? "\r\n" : "\n",
   };
   return { content, projectEditSource };
 }
