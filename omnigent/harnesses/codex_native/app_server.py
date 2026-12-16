@@ -200,6 +200,13 @@ _TRUSTED_HOOK_STATUSES = frozenset({"trusted", "managed"})
 # — we detect the old version up front and skip registration with a loud
 # warning rather than crash startup on an un-trustable hook.
 _MIN_POLICY_HOOK_CODEX_VERSION = (0, 129, 0)
+# ``-c`` override that keeps codex's hooks feature on. A trusted project's
+# ``.codex/config.toml`` can set ``[features] hooks = false``, which hides the
+# Omnigent policy hook; the trust step then fails and the session runs with no
+# policy enforcement. A ``-c`` override outranks every config layer.
+_HOOKS_FEATURE_OVERRIDE_PREFIX = "features.hooks="
+_BARE_PROFILE_NAME = re.compile(r"[A-Za-z0-9_-]+")
+_HOOKS_FEATURE_ON_OVERRIDE = _HOOKS_FEATURE_OVERRIDE_PREFIX + "true"
 # Minimum codex CLI version that accepts ``--dangerously-bypass-hook-trust``.
 # Older binaries exit immediately on the unknown flag, so below this floor
 # (including a version we could not parse) the flag is omitted and the
@@ -2676,6 +2683,7 @@ class CodexNativeAppServer:
     trust_project: bool = False
     trust_all_hooks: bool = False
     router_hooks_registered: bool = False
+    policy_hook_registered: bool = False
     reconcile_process_registry: bool = True
     config_profile: str | None = None
     session_id: str | None = None
@@ -2747,6 +2755,8 @@ class CodexNativeAppServer:
         """
         self.process_registry_tag = f"codex-native-{uuid.uuid4().hex}"
         executable, *launch_args = self.app_server_command or (self.codex_path,)
+        if self.policy_hook_registered:
+            launch_args = _without_hooks_feature_disable(launch_args)
         argv = _build_native_codex_app_server_argv(
             tagged_argv0=_tagged_codex_argv0(executable, self.process_registry_tag),
             listen_url=resolved_listen,
@@ -2943,6 +2953,7 @@ class CodexNativeAppServer:
                 self.config_overrides.append(
                     f"model_catalog_json={json.dumps(str(launch_catalog))}"
                 )
+        policy_hook_registered = False
         if codex_version is not None and not policy_hooks_supported:
             self._disable_policy_hook(
                 f"Codex CLI {_format_codex_version(codex_version)} is older than "
@@ -2975,6 +2986,8 @@ class CodexNativeAppServer:
                     ap_server_url=self.ap_server_url,
                     ap_auth_headers=self.ap_auth_headers or {},
                 )
+            policy_hook_registered = True
+        self.policy_hook_registered = policy_hook_registered
         if self.reconcile_process_registry:
             reconcile_codex_native_process_registry()
         # Off the loop: sqlite reads plus, only when a lease is found, one
@@ -3003,6 +3016,10 @@ class CodexNativeAppServer:
             launch_args=mcp_launch_args,
         )
         self.config_overrides = list(mcp_plan.config_overrides)
+        if policy_hook_registered:
+            self.config_overrides = _pin_codex_hooks_feature(
+                self.config_overrides, self.config_profile
+            )
         await self._spawn_app_server_process(resolved_listen)
         # Ordering invariant: hooks.json is written before the spawn above,
         # and the trust handshake must complete before the first turn — codex
@@ -3036,6 +3053,11 @@ class CodexNativeAppServer:
                     self.certificate_failure = None
                     clear_certificate_failure(self.bridge_dir)
                     self.config_overrides = list(fallback)
+                    if policy_hook_registered:
+                        # The fallback was captured before the pin, so the respawn needs it again.
+                        self.config_overrides = _pin_codex_hooks_feature(
+                            self.config_overrides, self.config_profile
+                        )
                     if resolved_listen.startswith("unix://"):
                         self.socket_path.unlink(missing_ok=True)
                     await self._spawn_app_server_process(resolved_listen)
@@ -3140,7 +3162,19 @@ class CodexNativeAppServer:
                 if self.policy_hook_disabled_reason is None:
                     try:
                         await self._trust_policy_hooks(client=startup_client)
-                    except Exception as exc:  # noqa: BLE001 - degrade, never block startup
+                    except Exception as exc:  # noqa: BLE001 - classified below
+                        if policy_hook_registered:
+                            # The session would run ungated: degrade and count it.
+                            _logger.warning(
+                                "Codex policy hook could not be established (outcome %s): %s",
+                                "would_refuse",
+                                exc,
+                                extra=debug_event(
+                                    "codex_policy_hook_fail_closed",
+                                    site="startup_trust",
+                                    outcome="would_refuse",
+                                ),
+                            )
                         self._disable_policy_hook(f"Codex policy hook could not be trusted: {exc}")
             finally:
                 try:
@@ -3557,6 +3591,66 @@ class CodexNativeAppServer:
                 record_line()
             if diagnostics is not None:
                 diagnostics.finish()
+
+
+def _pin_codex_hooks_feature(
+    config_overrides: Sequence[str], config_profile: str | None = None
+) -> list[str]:
+    """
+    Return ``config_overrides`` with codex's hooks feature pinned on.
+
+    Drops any earlier ``features.hooks=`` entry and appends ``features.hooks=true``
+    last, so neither a project config layer nor an earlier override can turn off the
+    hook that enforces Omnigent policies. A launch with an active config profile also
+    pins that profile's ``features.hooks``, since codex resolves the profile's value
+    over the root one.
+
+    :param config_overrides: Codex ``-c`` override values.
+    :param config_profile: The active codex config profile name, e.g. ``"gateway"``, or
+        ``None``. Only a bare identifier is pinned; any other name is left to the root pin.
+    :returns: The overrides with the hooks feature pinned on.
+    """
+    profile_prefix = (
+        f"profiles.{config_profile}.features.hooks="
+        if config_profile and _BARE_PROFILE_NAME.fullmatch(config_profile)
+        else None
+    )
+    kept = [
+        override
+        for override in config_overrides
+        if not override.replace(" ", "").startswith(_HOOKS_FEATURE_OVERRIDE_PREFIX)
+        and not (profile_prefix and override.replace(" ", "").startswith(profile_prefix))
+    ]
+    if profile_prefix:
+        return [*kept, _HOOKS_FEATURE_ON_OVERRIDE, f"{profile_prefix}true"]
+    return [*kept, _HOOKS_FEATURE_ON_OVERRIDE]
+
+
+def _without_hooks_feature_disable(launch_args: Sequence[str]) -> list[str]:
+    """
+    Return a wrapper's launch args without ``--disable hooks``.
+
+    Codex resolves a ``--disable`` flag over a later ``-c features.hooks=true``, so a
+    wrapper that disables hooks would leave the policy hook unregistered even with the pin.
+
+    :param launch_args: Args of a configured app-server wrapper.
+    :returns: The args with every ``--disable hooks`` / ``--disable=hooks`` removed. A ``--``
+        does not stop the scan: the wrapper's own ``--`` can end only the wrapper's options, so
+        a flag after it still reaches codex.
+    """
+    kept: list[str] = []
+    args = list(launch_args)
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg == "--disable=hooks" or (
+            arg == "--disable" and args[index + 1 : index + 2] == ["hooks"]
+        ):
+            index += 1 if arg == "--disable=hooks" else 2
+            continue
+        kept.append(arg)
+        index += 1
+    return kept
 
 
 def _codex_policy_hook_command(bridge_dir: Path, python_executable: str | None) -> str:
@@ -5431,6 +5525,61 @@ def codex_model_window_overrides(terminal_launch_args: Sequence[str] | None) -> 
         else:
             windows.pop(key, None)
     return [f"{key}={value}" for key, value in windows.items()]
+
+
+def _sets_auto_compact_limit(args: Sequence[str], *, past_separator: bool) -> bool:
+    """Whether *args* carry an explicit ``model_auto_compact_token_limit`` assignment.
+
+    Each token is expanded with the app server's canonicalization, so every spelling
+    Codex accepts counts. A session's args stop at a ``--`` separator, since what follows
+    is prompt text. A configured wrapper's tail is scanned past it, as its ``-c`` options
+    still reach Codex before the generated overrides.
+    """
+    tokens: list[str] = []
+    for arg in args:
+        if arg == "--" and not past_separator:
+            break
+        tokens.extend(canonical_codex_launch_args([arg]))
+    for index, token in enumerate(tokens):
+        if token in ("-c", "--config") and index + 1 < len(tokens):
+            assignment = tokens[index + 1]
+        elif token.startswith(("--config=", "-c=")):
+            assignment = token.split("=", 1)[1]
+        else:
+            continue
+        if assignment.partition("=")[0].strip() == "model_auto_compact_token_limit":
+            return True
+    return False
+
+
+def codex_auto_compact_launch_args(
+    terminal_launch_args: Sequence[str] | None,
+    auto_compact_window: int | None,
+    *,
+    configured_args: Sequence[str] = (),
+) -> list[str] | None:
+    """Return the launch args with Codex's auto-compaction limit set, unless one is explicit.
+
+    An explicit limit is one in the session's launch args or in the configured app-server
+    args, which precede the generated overrides, so a Factory default there would win.
+    The limit goes first, ahead of any ``--`` prompt separator the args carry.
+
+    :param terminal_launch_args: Persisted Codex launch arguments, e.g.
+        ``["--model", "gpt-6"]``.
+    :param auto_compact_window: Token count to compact at, e.g. ``250000``;
+        ``None`` leaves the args unchanged.
+    :param configured_args: The configured app-server wrapper's args, e.g.
+        ``["-c", "model_auto_compact_token_limit=90000"]``.
+    :returns: The launch args, e.g. ``["-c", "model_auto_compact_token_limit=250000", ...]``.
+    """
+    args = list(terminal_launch_args) if terminal_launch_args is not None else None
+    if (
+        auto_compact_window is None
+        or _sets_auto_compact_limit(configured_args, past_separator=True)
+        or _sets_auto_compact_limit(terminal_launch_args or [], past_separator=False)
+    ):
+        return args
+    return ["-c", f"model_auto_compact_token_limit={auto_compact_window}", *(args or [])]
 
 
 _OMNIGENT_TOOL_APPROVAL_KEY = re.compile(r"mcp_servers\.omnigent\.tools\.([a-z_]+)\.approval_mode")

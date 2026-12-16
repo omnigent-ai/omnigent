@@ -23,7 +23,6 @@ import logging
 import math
 import os
 import random
-import threading
 import time
 from collections.abc import Awaitable, Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
@@ -294,6 +293,8 @@ class _OwnerDecision:
     writes_pending: bool = False
     # The grace period is over: the space's cache is reset and caught up before this request.
     catch_up: Callable[[str], Awaitable[bool]] | None = None
+    # A whole-cache reset started with this decision, awaited before the request.
+    reset: Awaitable[None] | None = None
     # With catch_up: the tracker a request uses if the catch-up finds ownership has moved.
     fallback_track: Callable[[str], Callable[..., Awaitable[None]]] | None = None
     # With catch_up: re-admits a request under the acquisition now held, as (generation, stamp);
@@ -586,6 +587,10 @@ class _SpaceRoute(APIRoute):
             try:
                 decision = self._owner_gate(request, space_id)
                 cache_for_request = decision.cache
+                if decision.reset is not None:
+                    # Already running, and counted on the loop until its worker reports: a
+                    # refusal or a cancelled request neither skips it nor leaves it counted.
+                    await decision.reset
                 if decision.catch_up is not None and space_id is not None:
                     # The loop retires the reservation when the worker reports, even if cancelled.
                     if not await decision.catch_up(space_id):
@@ -607,7 +612,7 @@ class _SpaceRoute(APIRoute):
                         _reserve(request, decision.track, space_id)
                 if decision.drop is not None and space_id is not None:
                     # Off the loop: the drop waits for the cache lock, which workers hold. Run
-                    # before any refusal, so a reset the decision carries is never skipped.
+                    # before any refusal, so a drop the decision carries is never skipped.
                     await asyncio.to_thread(decision.drop, space_id)
                 # An RPC's method is in its body: its handler refuses the writes among them.
                 if decision.unknown and _may_commit(request):
@@ -837,7 +842,8 @@ class _SpaceSignals:
 class _OwnershipInbox:
     """Ownership changes posted from any thread, applied on the event loop in bounded batches.
 
-    A space keeps only its latest unapplied ownership change; catch-up reports keep their order.
+    A space keeps only its latest unapplied ownership change; catch-up and reset reports keep
+    their order.
     Dict and deque stores are atomic, so neither posting nor taking takes a lock: the event
     loop never waits on a notifier.
     """
@@ -850,7 +856,7 @@ class _OwnershipInbox:
     def post(self, change: tuple[Any, ...]) -> bool:
         """Queue *change*. Returns whether the caller must schedule a drain: one is scheduled at
         a time, however many changes arrive meanwhile."""
-        if change[0] == "caught_up":
+        if change[0] in ("caught_up", "reset"):
             self._reports.append(change)
         else:
             self._latest[change[1]] = change
@@ -868,7 +874,7 @@ class _OwnershipInbox:
         return self._latest.pop(space_id, None)
 
     def take_batch(self, limit: int) -> list[tuple[Any, ...]]:
-        """Up to *limit* changes: ownership changes oldest first, then catch-up reports.
+        """Up to *limit* changes: ownership changes oldest first, then reports.
 
         Clears the wake flag first, so a change posted while the batch is applied schedules
         (or finds) the next drain.
@@ -1035,12 +1041,12 @@ def create_spaces_router(
     # The last attestation seen from the provider (see ``SpaceOwnership.writers_fenced``); None
     # before the first.
     attested_seen: list[bool | None] = [None]
-    # Set when attestation comes back: the next request drops everything cached before it.
-    attestation_returned: list[bool] = [False]
-    # Whole-cache resets decided but not yet run (each runs on a worker before its request).
-    # Nothing is served from the cache meanwhile, however short the warm-up.
+    # Set when the next request must drop everything cached first: attestation came back, or a
+    # reset failed.
+    reset_owed: list[bool] = [False]
+    # Whole-cache resets started and not yet reported back by their worker. Nothing is served
+    # from the cache meanwhile, however short the warm-up. Only the event loop touches this.
     resets_pending = [0]
-    resets_lock = threading.Lock()
     # Loop-owned; notifier threads only queue changes. Keep state only for held spaces or active
     # requests, and retire only the generation a catch-up started for.
     acquired_at: dict[str, tuple[int, float]] = {}
@@ -1113,7 +1119,8 @@ def create_spaces_router(
             if attested:
                 # Attestation that was missing or withdrawn restarts the warm-up, as the flag does.
                 flag_on_since[0] = clock()
-                attestation_returned[0] = withdrawn_before
+                if withdrawn_before:
+                    reset_owed[0] = True
         if not attested:
             return None
         provided = ownership.cache_epoch()
@@ -1130,19 +1137,52 @@ def create_spaces_router(
         return _OwnerDecision(drop=drop, unknown=owns is None)
 
     def _rewarming_decision(space_id: str) -> _OwnerDecision:
-        """Serve uncached, drop everything cached, and let cached serving start only once the
-        warm-up that has restarted is over and the drop has run."""
-        with resets_lock:
-            resets_pending[0] += 1
+        """Serve uncached and start dropping everything cached. Cached serving starts only once
+        the warm-up that has restarted is over and the drop has reported back."""
+        return replace(
+            _uncached_decision(space_id),
+            drop=None,  # the reset drops this space too
+            reset=_start_reset(),
+            watched=owner_cache,
+            warming=True,
+        )
 
-        def reset(_space_id: str) -> None:
+    def _start_reset() -> asyncio.Future[None]:
+        """Drop everything cached on a worker, counted until the worker reports. On the loop.
+
+        The job is not tied to the request that started it, so cancelling the request cancels
+        only its wait. The count is given back on the loop, once, when the worker reports or the
+        job cannot be submitted.
+        """
+        loop = asyncio.get_running_loop()
+        done: asyncio.Future[None] = loop.create_future()
+
+        def reset() -> None:
             try:
                 owner_cache.drop_all()
-            finally:
-                with resets_lock:
-                    resets_pending[0] -= 1
+            except Exception as error:  # noqa: BLE001 - reported to the request that awaits it
+                _post(("reset", done, error))
+            else:
+                _post(("reset", done, None))
 
-        return replace(_uncached_decision(space_id), drop=reset, watched=owner_cache, warming=True)
+        resets_pending[0] += 1
+        try:
+            loop.run_in_executor(None, reset)
+        except Exception as error:  # noqa: BLE001 - e.g. the executor is shut down
+            _reset_reported(done, error)
+        return done
+
+    def _reset_reported(done: asyncio.Future[None], error: Exception | None) -> None:
+        """Give back a reset's count, on the loop. One that failed is owed to the next request."""
+        resets_pending[0] -= 1
+        if error is not None:
+            reset_owed[0] = True
+        if done.done():
+            return  # the request that awaited it was cancelled
+        if error is not None:
+            done.set_exception(error)
+        else:
+            done.set_result(None)
 
     def _decide(enabled: bool, space_id: str | None) -> _OwnerDecision:
         """How a space request meets the owner cache.
@@ -1181,15 +1221,13 @@ def create_spaces_router(
         current = _effective_epoch(enabled)
         if current is None:
             return _uncached_decision(space_id)
-        if attestation_returned[0]:
+        if reset_owed[0]:
             # Unfenced writers may have run while attestation was missing, and the epoch need not
             # change: nothing cached before it returned is served, whatever the warm-up's length.
-            attestation_returned[0] = False
+            reset_owed[0] = False
             return _rewarming_decision(space_id)
-        with resets_lock:
-            resetting = resets_pending[0] > 0
-        if resetting:
-            # A whole-cache reset is decided and still to run: what it drops is not served.
+        if enabled and resets_pending[0]:
+            # A whole-cache reset has started and not reported back: what it drops is not served.
             return replace(_uncached_decision(space_id), watched=owner_cache, warming=True)
         if current != owner_cache.epoch_value:
             if current == 0:
@@ -1401,6 +1439,8 @@ def create_spaces_router(
                 # Nothing was notified since this loss and no fenced request is in flight to
                 # compare its stamp with, so the entry is not needed to refuse anything.
                 del ownership_stamps[change[1]]
+        elif kind == "reset":
+            _reset_reported(change[1], change[2])
         else:  # "caught_up": the reservation and the acquisition marker retire in one step
             _, space_id, generation, done, error = change
             if catching_up.get(space_id) == generation:

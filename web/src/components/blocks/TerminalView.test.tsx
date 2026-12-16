@@ -1898,7 +1898,8 @@ describe("closed bridge overlay", () => {
 
       rerender(<TerminalView {...props} resumeGeneration={1} />);
       await waitFor(() => expect(terminalSessionMock.instances).toHaveLength(2));
-      expect(previous.dispose).toHaveBeenCalledTimes(1);
+      // TerminalSession's real disposal is tested separately for idempotence.
+      expect(previous.dispose).toHaveBeenCalled();
       const connected = terminalSessionMock.instances[1];
       act(() => connected.onState({ kind: "connected" }));
       rerender(<TerminalView {...props} resumeGeneration={2} />);

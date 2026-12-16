@@ -20,8 +20,9 @@ _logger = logging.getLogger(__name__)
 FEATURES_ENV_VAR = "OMNIGENT_FEATURES"
 _REMOVED_HARNESS_INSTALL_ENV_VAR = "OMNIGENT_HARNESS_INSTALL_ENABLED"
 # Features made unconditional; leftover names or ``-name`` kill switches are ignored.
-# ``gadgets`` was renamed to ``spaces``; the old name never enables anything.
-_RETIRED_FEATURES = frozenset({"custom_agents_settings_ui", "gadgets"})
+# ``gadgets`` was renamed to ``spaces``; the old name never enables anything. Panes always have
+# sharp corners, so ``floating_panes`` no longer does anything.
+_RETIRED_FEATURES = frozenset({"custom_agents_settings_ui", "floating_panes", "gadgets"})
 
 
 class Feature(StrEnum):
@@ -78,7 +79,6 @@ class Feature(StrEnum):
     SIDEBAR_SAVED_VIEWS = "sidebar_saved_views"
     CHROME_BROWSER = "chrome_browser"
     CHROME_BROWSER_AGENT_TOOLS = "chrome_browser_agent_tools"
-    FLOATING_PANES = "floating_panes"
     SPACES = "spaces"
     SPACE_SHARING = "space_sharing"
     SPACE_OWNER_CACHE = "space_owner_cache"
@@ -96,6 +96,7 @@ class Feature(StrEnum):
     WORKING_COPY_SNAPSHOT = "working_copy_snapshot"
     COMPARISON_PATCH_DIFFS = "comparison_patch_diffs"
     GITHUB_READ_BUDGET = "github_read_budget"
+    GITHUB_ETAG_READS = "github_etag_reads"
     HOST_SAVED_INPUT_SCAN = "host_saved_input_scan"
     SERVING_CAPACITY = "serving_capacity"
     SAVED_MESSAGE_DELIVERY = "saved_message_delivery"
@@ -604,12 +605,6 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.30.0",
     ),
     FeatureDefinition(
-        feature=Feature.FLOATING_PANES,
-        description="Float the session's panes as rounded cards on the sidebar's color",
-        owner="web",
-        review_by_release="0.27.0",
-    ),
-    FeatureDefinition(
         feature=Feature.REDUCED_UI_POLLING,
         description="Pause hidden-tab polls and slow healthy sidebar polling during live updates",
         owner="web",
@@ -731,6 +726,16 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.33.0",
         default_enabled=True,
     ),
+    FeatureDefinition(
+        feature=Feature.GITHUB_ETAG_READS,
+        description=(
+            "Before reading a pull request with GraphQL, ask GitHub's REST API with ETags "
+            "whether it changed, and reuse the last read while it hasn't"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
+    ),
 )
 
 
@@ -836,6 +841,21 @@ def github_read_budget_stamp() -> bool | None:
     except Exception:  # the default is the safe side: it only removes reads
         _logger.warning("Couldn't read github_read_budget; stamping on", exc_info=True)
         return True
+
+
+def github_etag_reads_stamp() -> bool | None:
+    """
+    Whether ``github_etag_reads`` is on right now, stamped beside ``github_read_budget``.
+    ``None`` outside a server; a failing provider stamps off, the flag's default.
+    """
+    current = _serving_feature_flags
+    if current is None:
+        return None
+    try:
+        return current().enabled(Feature.GITHUB_ETAG_READS)
+    except Exception:  # off is the safe side: it adds no calls
+        _logger.warning("Couldn't read github_etag_reads; stamping off", exc_info=True)
+        return False
 
 
 def deployment_gate_enabled(gate: DeploymentGate, name: str) -> bool:

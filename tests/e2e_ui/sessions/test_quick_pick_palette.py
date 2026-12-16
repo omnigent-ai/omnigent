@@ -407,14 +407,16 @@ def test_quick_pick_marks_all_read_and_filters_the_inbox(
     run_palette_command(page, "inbox filter", "Inbox filter")
     heading = page.locator('[data-slot="quick-pick-heading"]')
     expect(heading).to_have_text("Inbox filter")
-    page.get_by_role("dialog").get_by_role("combobox").fill("unread")
-    expect(page.get_by_role("dialog").get_by_role("option").first).to_contain_text("Unread")
+    page.get_by_role("dialog").get_by_role("combobox").fill("awaiting")
+    expect(page.get_by_role("dialog").get_by_role("option").first).to_contain_text(
+        "Awaiting response"
+    )
     page.keyboard.press("Enter")
     # Choosing a value returns to the command list; close it to see the page.
     expect(heading).to_have_count(0)
     page.keyboard.press("Escape")
     expect(page.get_by_role("combobox", name="Command palette")).to_have_count(0)
-    expect(page.get_by_role("tab", name="Unread")).to_have_attribute(
+    expect(page.get_by_role("tab", name="Awaiting response")).to_have_attribute(
         "aria-selected", "true", timeout=10_000
     )
 

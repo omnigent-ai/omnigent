@@ -1032,15 +1032,20 @@ def _codex_thread_location(
 
     Returns that rollout, its home, and the home's thread row.
     """
+    candidates_by_home: dict[Path, list[Path]] | None = None
     selected: tuple[Path, Path, dict[str, object] | None] | None = None
     selected_mtime = 0.0
     for home in homes:
         thread_row = _codex_thread_row(home, session_id)
-        rollout_path = _codex_recorded_rollout(home, thread_row) or _newest_codex_rollout(
-            rollout.path
-            for rollout in rollouts
-            if rollout.home == home and rollout.thread_id == session_id
-        )
+        rollout_path = _codex_recorded_rollout(home, thread_row)
+        if rollout_path is None:
+            if candidates_by_home is None:
+                # Native sessions have private homes; scan the catalog once, not per home.
+                candidates_by_home = {}
+                for rollout in rollouts:
+                    if rollout.thread_id == session_id:
+                        candidates_by_home.setdefault(rollout.home, []).append(rollout.path)
+            rollout_path = _newest_codex_rollout(candidates_by_home.get(home, ()))
         if rollout_path is None:
             continue
         try:
@@ -1708,20 +1713,21 @@ def _pi_message_items(
 
 
 def _pi_compaction_item(
-    branch: list[dict[str, object]], index: int
+    branch: list[dict[str, object]], index: int, entry_positions: dict[str, int]
 ) -> tuple[NewConversationItem, ...]:
     """Keep a checkpoint alongside history for the shared native resume converter."""
     checkpoint = branch[index]
     summary = checkpoint.get("summary")
     if not isinstance(summary, str) or not summary.strip():
         return ()
+    if not entry_positions:
+        for position, record in enumerate(branch):
+            # Index once; unlinked transcripts can repeat ids, and the first wins.
+            entry_positions.setdefault(cast(str, record["id"]), position)
     first_kept = checkpoint.get("firstKeptEntryId")
-    kept_index = next(
-        (position for position in range(index + 1) if branch[position]["id"] == first_kept),
-        None,
-    )
+    kept_index = entry_positions.get(first_kept) if isinstance(first_kept, str) else None
     # A damaged boundary cannot justify discarding any of the readable history.
-    if kept_index is None:
+    if kept_index is None or kept_index > index:
         return ()
     # Match the live extension's text-only resume snapshot; keep images in history.
     snapshot = [
@@ -1798,11 +1804,12 @@ def load_pi_session(
     workspace_value = header.get("cwd")
     workspace = workspace_value.strip() if isinstance(workspace_value, str) else None
     branch = _pi_active_branch(records)
+    entry_positions: dict[str, int] = {}
     items = tuple(
         item
         for index, record in enumerate(branch)
         for item in (
-            _pi_compaction_item(branch, index)
+            _pi_compaction_item(branch, index, entry_positions)
             if record.get("type") == "compaction"
             else _pi_message_items(record)
         )

@@ -290,19 +290,23 @@ def resolve_harness_skills(ctx: SkillSourceContext, harness: str | None) -> list
     return [s for s in _dedup(provider(native_ctx)) if s.user_invocable]
 
 
-# Skills Omnigent ships, each for agents that have the tool group it drives.
+# Skills Omnigent ships, each for agents that have the tool group it drives. A skill
+# with no group is for the sessions the server offers it to (``SESSION_FRAMEWORK_SKILLS``).
 FRAMEWORK_SKILLS_DIR = Path(__file__).resolve().parent.parent / "resources" / "skills"
-_FRAMEWORK_SKILL_GROUPS = {
+_FRAMEWORK_SKILL_GROUPS: dict[str, str | None] = {
     "workflow": "journal",
     "save-workflow": "journal",
     "import-memory": "memory",
     "space": "spaces",
     "orchestrator": "scheduled_tasks",
+    "setup-project": None,
 }
 # These also need their server feature enabled; the others follow their tool group alone
 # (the runner turns ``spaces`` off for a server without spaces).
 WORKFLOW_FRAMEWORK_SKILLS = frozenset({"workflow", "save-workflow"})
 SESSION_TRIGGER_FRAMEWORK_SKILLS = frozenset({"orchestrator"})
+# Offered only to a session whose session-init names them, e.g. a Factory project's Lead.
+SESSION_FRAMEWORK_SKILLS = frozenset({"setup-project"})
 
 
 def framework_skill_names(spec: AgentSpec | None = None) -> list[str]:
@@ -314,7 +318,7 @@ def framework_skill_names(spec: AgentSpec | None = None) -> list[str]:
     return [
         name
         for name, group in _FRAMEWORK_SKILL_GROUPS.items()
-        if spec is None or getattr(spec.tool_groups, group)
+        if spec is None or group is None or getattr(spec.tool_groups, group)
     ]
 
 
@@ -323,6 +327,7 @@ def framework_skills(
     *,
     workflows_enabled: bool = False,
     session_triggers_enabled: bool = False,
+    session_skills: frozenset[str] = frozenset(),
 ) -> list[SkillSpec]:
     """The skills Omnigent ships for the agent's tool groups, e.g. ``workflow``.
 
@@ -335,12 +340,16 @@ def framework_skills(
         the workflow skills only.
     :param session_triggers_enabled: Whether the server enables omnigent event
         triggers; required for the ``orchestrator`` skill.
+    :param session_skills: The skills the server offers this session in its
+        session-init, e.g. ``{"setup-project"}``; required for each of
+        ``SESSION_FRAMEWORK_SKILLS``.
     """
     names = {
         name
         for name in framework_skill_names(spec)
         if (workflows_enabled or name not in WORKFLOW_FRAMEWORK_SKILLS)
         and (session_triggers_enabled or name not in SESSION_TRIGGER_FRAMEWORK_SKILLS)
+        and (name in session_skills or name not in SESSION_FRAMEWORK_SKILLS)
     }
     if not names or not FRAMEWORK_SKILLS_DIR.is_dir():
         return []
@@ -359,6 +368,7 @@ def resolve_session_skills(
     warnings: list[str] | None = None,
     workflows_enabled: bool = False,
     session_triggers_enabled: bool = False,
+    session_skills: frozenset[str] = frozenset(),
 ) -> list[SkillSpec]:
     """Use identical precedence and filters for menu discovery and invocation."""
     from omnigent.harness_aliases import canonicalize_harness
@@ -386,6 +396,12 @@ def resolve_session_skills(
                 continue
             if resolved_dir in seen_dirs:
                 continue
+            # A native bundle's link to a session skill the server no longer offers.
+            if (
+                skill.name in SESSION_FRAMEWORK_SKILLS - session_skills
+                and resolved_dir == (FRAMEWORK_SKILLS_DIR / skill.name).resolve()
+            ):
+                continue
         seen.add(skill.name)
         if resolved_dir is not None:
             seen_dirs.add(resolved_dir)
@@ -397,6 +413,7 @@ def resolve_session_skills(
             spec,
             workflows_enabled=workflows_enabled,
             session_triggers_enabled=session_triggers_enabled,
+            session_skills=session_skills,
         )
         if skill.user_invocable and skill.name not in seen
     )

@@ -754,7 +754,9 @@ _GLOBAL_CONFIG_KEYS: frozenset[str] = frozenset(
         _AUTO_OPEN_CONVERSATION_CONFIG_KEY,
     }
 )
-_USER_LEVEL_ONLY_CONFIG_KEYS: frozenset[str] = frozenset({"server", "session_title_instructions"})
+_USER_LEVEL_ONLY_CONFIG_KEYS: frozenset[str] = frozenset(
+    {"server", "default_agent", "session_title_instructions"}
+)
 _BOOLEAN_CONFIG_KEYS: frozenset[str] = frozenset({_AUTO_OPEN_CONVERSATION_CONFIG_KEY})
 _CONFIG_TRUE_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 _CONFIG_FALSE_VALUES: frozenset[str] = frozenset({"0", "false", "no", "off"})
@@ -12559,7 +12561,7 @@ def _validate_config_set_scope(settings: Mapping[str, object], *, is_global: boo
         names = ", ".join(repr(key) for key in user_only)
         raise click.ClickException(
             f"Config key(s) {names} can only be set with --global because they "
-            "configure user-level server behavior."
+            "are user-level settings."
         )
 
 
@@ -13033,12 +13035,12 @@ def config_set(is_global: bool, settings: tuple[str, ...]) -> None:
     Without ``--global``, pairs are written to ``.omnigent/config.yaml``
     in the current directory (project-level, like ``.git/config``); with
     ``--global`` to ``~/.omnigent/config.yaml`` (user-level, like
-    ``~/.gitconfig``). Project defaults take precedence except for harness
-    executables and arguments, which are user-owned.
+    ``~/.gitconfig``). Project defaults take precedence except for the default
+    agent and harness executables and arguments, which are user-owned.
 
     Supported keys: auto_open_conversation, default_agent, harness,
-    model, server, session_title_instructions. Server selection and session
-    title instructions require ``--global``. A project-local ``server`` is
+    model, server, session_title_instructions. Server selection, the default
+    agent and session title instructions require ``--global``. A project-local ``server`` is
     ignored; use ``--server`` for a per-invocation destination.
 
     :param is_global: When ``True``, write to ``~/.omnigent/config.yaml``;
@@ -13048,7 +13050,7 @@ def config_set(is_global: bool, settings: tuple[str, ...]) -> None:
 
     \b
     Examples:
-      omnigent config set default_agent=examples/hello_world.yaml
+      omnigent config set --global default_agent=examples/hello_world.yaml
       omnigent config set --global server=https://<app>.databricksapps.com
     """
     parsed = _parse_config_settings(settings, resolve_paths=is_global)
@@ -15373,11 +15375,10 @@ def pane_split(direction: str | None, parent_pane: str) -> None:
         parent_pane,
     ]
     picker_cmd = " ".join(shlex.quote(p) for p in picker_argv)
-    # Resolve the parent pane's working directory and pass it via
-    # ``-c`` so the new pane inherits the same cwd. Without this,
-    # tmux's ``split-window`` / ``new-window`` defaults to the
-    # tmux server's cwd (often the user's HOME), which means
-    # relative agent paths in the parent's launch argv (e.g.
+    # Resolve the parent pane's working directory so the new pane inherits
+    # the same cwd. Without this, tmux's ``split-window`` / ``new-window``
+    # defaults to the tmux server's cwd (often the user's HOME), which
+    # means relative agent paths in the parent's launch argv (e.g.
     # ``examples/databricks_coding_agent.yaml``) don't resolve in
     # the new pane and the spawned REPL exits with "agent path
     # not found" within seconds.
@@ -15387,13 +15388,17 @@ def pane_split(direction: str | None, parent_pane: str) -> None:
         text=True,
         check=False,
     ).stdout.strip()
-    cwd_args = ["-c", parent_cwd] if parent_cwd else []
+    # Not passed as ``-c``: tmux expands formats in it, so a directory name such as ``#(cmd)``
+    # would run as a tmux job. A command client with no session gives new panes its own cwd.
+    if parent_cwd:
+        with contextlib.suppress(OSError):
+            os.chdir(parent_cwd)
     if direction == "v":
-        argv = ["tmux", "split-window", "-v", "-t", parent_pane, *cwd_args, picker_cmd]
+        argv = ["tmux", "split-window", "-v", "-t", parent_pane, picker_cmd]
     elif direction == "h":
-        argv = ["tmux", "split-window", "-h", "-t", parent_pane, *cwd_args, picker_cmd]
+        argv = ["tmux", "split-window", "-h", "-t", parent_pane, picker_cmd]
     else:  # "w"
-        argv = ["tmux", "new-window", *cwd_args, picker_cmd]
+        argv = ["tmux", "new-window", picker_cmd]
     os.execvp("tmux", argv)
 
 

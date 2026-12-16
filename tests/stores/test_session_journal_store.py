@@ -941,6 +941,190 @@ def test_plan_step_statuses_reads_each_steps_newest_status(
     ]
 
 
+@pytest.mark.parametrize("batch_size", [None, 2])
+@pytest.mark.parametrize("operation", ["current", "next"])
+def test_run_boundary_pages_share_one_bounded_read(
+    journal: SessionJournalStore,
+    conversations: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+    batch_size: int | None,
+    operation: str,
+) -> None:
+    from omnigent.db.db_models import current_workspace_id, workspace_scope
+    from tests._helpers.statements import recorded_statements
+
+    if batch_size is not None:
+        monkeypatch.setattr(session_journal_store, "_RUN_BOUNDARY_BATCH_SIZE", batch_size)
+    sealed = _SealedJournal(journal.storage_location)
+    first = sealed.append(
+        SESSION, "plan", _plan("a"), idempotency_key="first", workflow_id=WORKFLOW
+    ).entry
+    replan = sealed.append(SESSION, "plan", _plan("a"), idempotency_key="replan").entry
+    second = sealed.append(
+        SESSION, "plan", _plan("a"), idempotency_key="second", workflow_id=WORKFLOW
+    ).entry
+    third = sealed.append(
+        SESSION, "plan", _plan("a"), idempotency_key="third", workflow_id=WORKFLOW
+    ).entry
+    other = sealed.append(OTHER, "plan", _plan("a"), idempotency_key="other").entry
+    legacy_id = "6" * 32
+    conversations.create_conversation(conversation_id=legacy_id)
+    legacy = sealed.append(legacy_id, "plan", _plan("a"), idempotency_key="legacy").entry
+    boundaries = sealed.list_entries(SESSION, kind="plan_status").entries
+    engine = get_or_create_engine(sealed.storage_location)
+    with engine.begin() as connection:
+        for boundary, created_at in zip(boundaries, [500, 300, 100], strict=True):
+            connection.execute(
+                sa.update(SqlSessionJournalEntry)
+                .where(
+                    SqlSessionJournalEntry.workspace_id == current_workspace_id(),
+                    SqlSessionJournalEntry.conversation_id == SESSION,
+                    SqlSessionJournalEntry.position == boundary.position,
+                )
+                .values(created_at=created_at)
+            )
+        connection.execute(
+            sa.delete(SqlSessionJournalEntry).where(
+                SqlSessionJournalEntry.workspace_id == current_workspace_id(),
+                SqlSessionJournalEntry.conversation_id == legacy_id,
+                SqlSessionJournalEntry.kind == session_journal_store._PLAN_STATUS_KIND,
+            )
+        )
+    plans = [second, other, first, third, replan, legacy, first]
+    sealed.calls.clear()
+
+    def check_mysql_hints(connection, _cursor, statement, *_args):
+        if engine.dialect.name == "mysql" and statement.startswith("SELECT"):
+            warnings = connection.exec_driver_sql("SHOW WARNINGS").mappings().all()
+            # A deadline on a non-leading UNION arm is rejected with warning 3125.
+            assert all(warning["Code"] != 3125 for warning in warnings), warnings
+
+    sa.event.listen(engine, "after_cursor_execute", check_mysql_hints)
+    try:
+        with recorded_statements(engines=[engine]) as statements:
+            if operation == "current":
+                assert sealed.current_run_plan_ids(plans) == {third.id, other.id, legacy.id}
+            else:
+                assert sealed.next_run_starts(plans) == [100, None, 300, None, 300, None, 300]
+    finally:
+        sa.event.remove(engine, "after_cursor_execute", check_mysql_hints)
+    reads = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
+    probes = (
+        len({plan.conversation_id for plan in plans}) if operation == "current" else len(plans)
+    )
+    capacity = sealed._run_boundary_batch_size
+    assert len(reads) == (probes + capacity - 1) // capacity
+    assert all("content" not in sql.lower() for sql in reads)
+    assert sealed.calls == []
+
+    with workspace_scope(current_workspace_id() + 1):
+        assert sealed.current_run_plan_ids(plans) == {plan.id for plan in plans}
+        assert sealed.next_run_starts(plans) == [None] * len(plans)
+    with recorded_statements(engines=[engine]) as statements:
+        assert sealed.current_run_plan_ids([]) == set()
+        assert sealed.next_run_starts([]) == []
+    assert statements == []
+
+
+def test_run_boundary_batches_fit_d1_parameter_budget(journal: SessionJournalStore) -> None:
+    plan = journal.append(SESSION, "plan", _plan("a"), idempotency_key="plan").entry
+    journal._dialect = "cloudflare_d1"
+    parameter_counts: list[int] = []
+
+    def enforce_parameter_budget(_connection, _cursor, statement, parameters, *_args):
+        if statement.lstrip().upper().startswith("SELECT"):
+            parameter_counts.append(len(parameters))
+            assert len(parameters) <= 100
+
+    engine = get_or_create_engine(journal.storage_location)
+    sa.event.listen(engine, "before_cursor_execute", enforce_parameter_budget)
+    try:
+        assert journal.next_run_starts([plan] * 21) == [None] * 21
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", enforce_parameter_budget)
+    assert 1 <= len(parameter_counts) <= 3
+
+
+@pytest.mark.parametrize("batch_size", [None, 2])
+@pytest.mark.parametrize("encrypted", [False, True])
+def test_first_workflow_runs_batch_each_sessions_first_plan(
+    journal: SessionJournalStore,
+    conversations: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+    batch_size: int | None,
+    encrypted: bool,
+) -> None:
+    from omnigent.db.db_models import current_workspace_id, workspace_scope
+    from tests._helpers.statements import recorded_statements
+
+    if batch_size is not None:
+        monkeypatch.setattr(session_journal_store, "_RUN_BOUNDARY_BATCH_SIZE", batch_size)
+    if encrypted:
+        journal = _SealedJournal(journal.storage_location)
+    first = journal.append(
+        SESSION, "plan", _plan("first"), idempotency_key="first", workflow_id=WORKFLOW
+    ).entry
+    journal.append(
+        SESSION, "plan", _plan("later"), idempotency_key="later", workflow_id=OTHER_WORKFLOW
+    )
+    journal.append(OTHER, "plan", _plan("unsaved"), idempotency_key="unsaved")
+    journal.append(OTHER, "plan", _plan("saved"), idempotency_key="saved", workflow_id=WORKFLOW)
+    notes_only, empty, noted = (f"{number:032x}" for number in (6, 7, 8))
+    for session_id in (notes_only, empty, noted):
+        conversations.create_conversation(conversation_id=session_id)
+    _note(journal, "notes-only", session=notes_only)
+    _note(journal, "before-plan", session=noted)
+    after_note = journal.append(
+        noted, "plan", _plan("after-note"), idempotency_key="plan", workflow_id=OTHER_WORKFLOW
+    ).entry
+    session_ids = [SESSION, OTHER, MISSING, notes_only, empty, noted, SESSION]
+    engine = get_or_create_engine(journal.storage_location)
+    if encrypted:
+        journal.calls.clear()
+    with recorded_statements(engines=[engine]) as statements:
+        found = journal.first_workflow_runs(session_ids)
+    assert found == {SESSION: first, noted: after_note}
+    reads = [statement for statement in statements if "FROM session_journal_entries" in statement]
+    capacity = journal._run_boundary_batch_size
+    assert len(reads) == (len(set(session_ids)) + capacity - 1) // capacity
+    if encrypted:
+        assert journal.calls == [("decrypt", 2)]
+
+    assert journal.first_workflow_runs([SESSION]) == {SESSION: first}
+    assert journal.first_workflow_runs([OTHER]) == {}
+    with workspace_scope(current_workspace_id() + 1):
+        assert journal.first_workflow_runs(session_ids) == {}
+    with recorded_statements(engines=[engine]) as statements:
+        assert journal.first_workflow_runs([]) == {}
+    assert statements == []
+
+
+def test_first_workflow_run_batches_fit_d1_parameter_budget(
+    journal: SessionJournalStore, conversations: SqlAlchemyConversationStore
+) -> None:
+    session_ids = [f"{number:032x}" for number in range(20, 41)]
+    for session_id in session_ids:
+        conversations.create_conversation(conversation_id=session_id)
+    first = journal.append(
+        session_ids[-1], "plan", _plan("build"), idempotency_key="plan", workflow_id=WORKFLOW
+    ).entry
+    journal._dialect = "cloudflare_d1"
+    parameter_counts: list[int] = []
+
+    def enforce_parameter_budget(_connection, _cursor, statement, parameters, *_args):
+        if "FROM session_journal_entries" in statement:
+            parameter_counts.append(len(parameters))
+            assert len(parameters) <= 100
+
+    engine = get_or_create_engine(journal.storage_location)
+    sa.event.listen(engine, "before_cursor_execute", enforce_parameter_budget)
+    try:
+        assert journal.first_workflow_runs(session_ids) == {session_ids[-1]: first}
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", enforce_parameter_budget)
+    assert len(parameter_counts) == 3
+
+
 @pytest.mark.parametrize("continuation_kind", ["plan", "status", "note"])
 @pytest.mark.parametrize("encrypted", [False, True])
 def test_an_automation_runs_start_plan_is_its_first(

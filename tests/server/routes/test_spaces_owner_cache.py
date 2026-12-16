@@ -479,25 +479,31 @@ async def test_the_off_path_makes_no_ownership_call(
     assert owner.fence_checks == 0
 
 
-@pytest.mark.parametrize("case", ["cached", "nothing-cached", "notifier-waiting"])
+@pytest.mark.parametrize("case", ["cached", "resetting", "nothing-cached", "notifier-waiting"])
 async def test_a_refusal_keeps_the_event_loop_running_while_another_thread_holds_the_cache_lock(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
-    # A refusal for a space with cached entries drops them in a worker, which waits for the lock;
-    # a refusal for a space with nothing cached answers without waiting for it at all, also while
-    # an ownership notification for another space waits on the lock. The loop never takes a lock
-    # a worker thread holds.
+    # A refusal for a space with cached entries drops them in a worker, which waits for the lock,
+    # as does the whole-cache reset of the first refusal after the feature is back during a
+    # drain; a refusal for a space with nothing cached answers without waiting for it at all, also
+    # while an ownership notification for another space waits on the lock. The loop never takes
+    # a lock a worker thread holds.
     owner = _Ownership(True)
     app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
     notifier: threading.Thread | None = None
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
-        if case == "cached":
+        if case in ("cached", "resetting"):
             space = await _published(client)
             path = f"/v1/spaces/{space['id']}/rpc"
             body = _rpc(space, "list")
             await client.post(path, json=body, headers=_as(ALICE))  # warm
+            if case == "resetting":
+                features = app.state.feature_flags
+                app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces"})
+                await client.post(path, json=body, headers=_as(ALICE))  # the drain starts
+                app.state.feature_flags = features
         else:
             notified = await _published(client) if case == "notifier-waiting" else None
             path, body = "/v1/spaces/" + "a" * 32 + "/rpc", {}
@@ -537,7 +543,7 @@ async def test_a_refusal_keeps_the_event_loop_running_while_another_thread_holds
     gaps = [later - earlier for earlier, later in itertools.pairwise(ticks)]
     assert ticks[-1] > started, "the event loop did not run after the refusal"
     assert max(gaps) < 1.0, f"the event loop stalled for {max(gaps):.2f}s"
-    if case != "cached":
+    if case in ("nothing-cached", "notifier-waiting"):
         # The lock is held for up to 5 s; a refusal that waited for it would take that long.
         assert elapsed < 2.0, f"the refusal waited {elapsed:.2f}s for the cache lock"
 
@@ -1369,8 +1375,10 @@ async def test_nothing_read_during_the_flag_warm_up_is_served_once_it_is_over(
 
 
 async def test_a_cache_from_before_a_flag_off_period_is_not_served_after_it_is_on_again(
-    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    stores: SimpleNamespace, tmp_path: Path
 ) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
     owner = _Ownership(True)
     on = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces,space_owner_cache"})
     off = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces"})
@@ -1428,12 +1436,12 @@ async def test_a_cache_from_before_a_flag_off_period_is_not_served_after_it_is_o
         owner.answer = True
 
         # Re-enabled during a drain once more, with the whole-cache reset that the first request
-        # after it carries held on its worker. The warm-up is zero here, so only the pending
-        # reset keeps a concurrent read of another space from the cache from before.
+        # after it starts queued behind a busy worker. The warm-up is zero here, so only the
+        # pending reset keeps a read of another space from the cache from before. The first
+        # request is cancelled while its reset waits; once the reset runs, the cache serves again.
         other, other_base, other_record = await _published_record(client)
-        await client.post(
-            other_base, json=_rpc(other, "get", id=other_record["id"]), headers=_as(ALICE)
-        )  # cached
+        get_other = _rpc(other, "get", id=other_record["id"])
+        await client.post(other_base, json=get_other, headers=_as(ALICE))  # cached
         app.state.feature_flags = off
         await client.post(base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE))
         written = await _replace(
@@ -1441,28 +1449,50 @@ async def test_a_cache_from_before_a_flag_off_period_is_not_served_after_it_is_o
         )
         assert written.status_code == 200, written.text
         app.state.feature_flags = on
-        cache = _owner_cache_of(app)
-        real_drop_all = cache.drop_all
-        held, release = threading.Event(), threading.Event()
-
-        def held_drop_all() -> None:
-            held.set()
-            release.wait(10)
-            real_drop_all()
-
-        monkeypatch.setattr(cache, "drop_all", held_drop_all)
-        first = asyncio.create_task(
-            client.post(base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE))
-        )
+        loop = asyncio.get_running_loop()
+        # One worker, occupied: the reset's job queues behind the blocker.
+        held = ThreadPoolExecutor(max_workers=1)
+        release_blocker = threading.Event()
         try:
-            assert await asyncio.to_thread(held.wait, 10)
-            concurrent = await client.post(
-                other_base, json=_rpc(other, "get", id=other_record["id"]), headers=_as(ALICE)
+            loop.set_default_executor(held)
+            blocker_running = threading.Event()
+            held.submit(lambda: (blocker_running.set(), release_blocker.wait(10)))
+            assert blocker_running.wait(10)
+            first = asyncio.create_task(
+                client.post(base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE))
             )
+            await poll_until_async(
+                lambda: held._work_queue.qsize() == 1, timeout_s=5, interval_s=0.01
+            )
+            # Later jobs run at once on another executor; the reset still waits for its worker.
+            loop.set_default_executor(ThreadPoolExecutor(max_workers=4))
+            concurrent = await client.post(other_base, json=get_other, headers=_as(ALICE))
+            first.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await first
+            assert held._work_queue.qsize() == 1
+            release_blocker.set()
+            # One FIFO worker: once this job runs, the reset ran and its report reached the loop.
+            await loop.run_in_executor(held, lambda: None)
+
+            warmed = await client.post(other_base, json=get_other, headers=_as(ALICE))
+            rewritten = await _replace(
+                elsewhere,
+                other,
+                other_record,
+                written.json()["result"]["version"],
+                "written after",
+                "w2",
+            )
+            assert rewritten.status_code == 200, rewritten.text
+            cached = await client.post(other_base, json=get_other, headers=_as(ALICE))
         finally:
-            release.set()
-        assert (await first).status_code == 200
-        assert concurrent.json()["result"]["value"] == {"title": "written meanwhile"}
+            release_blocker.set()
+            held.shutdown(wait=True)
+    assert concurrent.json()["result"]["value"] == {"title": "written meanwhile"}
+    assert warmed.json()["result"]["value"] == {"title": "written meanwhile"}
+    # Served from what the owner cached after the reset, not the store's newer value.
+    assert cached.json()["result"]["value"] == {"title": "written meanwhile"}
 
 
 async def _published_record(client: httpx.AsyncClient) -> tuple[dict, str, dict]:
