@@ -53,7 +53,12 @@ and the recording protocol for comparing revisions.
   Source at that line, rather than the rich editor, and a range (`:12-18`,
   `#L12-L18`) highlights every cited line. Inline-code paths open the same way,
   also with a `(lines 12–18)` note after them, a `b/` diff prefix or a `../`
-  climb; a folder opens the Files tree. Right-clicking or long-pressing the
+  climb; a folder opens the Files tree. With `chat_prose_file_references` on,
+  paths written in plain text link the same way once found (never while the
+  reply streams in; at most 20 per text block), and a bare file name
+  (`cli_auth.py:753`) not at the workspace root opens the one changed file of
+  that name, or, cited with a position or as a link and clicked, searches the
+  workspace and opens a single match. Right-clicking or long-pressing the
   link opens its menu. Where the window's file action host runs (the tabs
   sidebar), a path the resolver accepts gets the shared file actions: Open file
   at the cited line (only once the file is found), Copy path, Copy relative path,
@@ -239,6 +244,12 @@ These runs do not cover every Markdown shape or establish the limits for every m
   `tests/browser_ui/files/test_file_line_navigation.py::test_citation_preserves_offline_markdown_draft_with_diff_preference`
   exercises a citation, offline editing, and the dirty-navigation guard. Its
   health polling uses simulated time; it is not a performance sample.
+- `chat-link`, text paths and bare names: the "file references in chat text and
+  bare file names" tests in `web/src/components/blocks/ChatMarkdown.fileLinks.test.tsx`
+  cover the flag off, streaming, the per-text-block cap, the click search's
+  outcomes and offline links.
+  Manually, with the flag on, ask for a reply citing `src/app.ts:12` in plain
+  text and a bare `cli_auth.py:753`, then click each once the reply finishes.
 - `chat-link` menu: in `web/src/components/blocks/ChatMarkdown.fileLinks.test.tsx`,
   the "copying a file link's path" tests cover the classic Copy path for
   openable, missing, and unverified links. The "a file link's menu with the tabs

@@ -81,6 +81,8 @@ interface FileViewerContextType {
    * verified against the filesystem API via the session id below.
    */
   isChangedPath: (path: string) => boolean;
+  /** The changed-files list's paths whose file name is `name`; absent where there is no list. */
+  changedPathsNamed?: (name: string) => readonly string[];
   /**
    * The focused session id, so chat consumers can verify whether an
    * arbitrary referenced path exists in the workspace (not just the
@@ -163,6 +165,14 @@ const ALWAYS_FALSE = () => false;
  */
 export function useIsChangedPath(): (path: string) => boolean {
   return useContext(FileViewerContext)?.isChangedPath ?? ALWAYS_FALSE;
+}
+
+const NO_PATHS: readonly string[] = [];
+const NONE_NAMED = () => NO_PATHS;
+
+/** The changed paths named like a bare file reference; none outside AppShell. */
+export function useChangedPathsNamed(): (name: string) => readonly string[] {
+  return useContext(FileViewerContext)?.changedPathsNamed ?? NONE_NAMED;
 }
 
 /**

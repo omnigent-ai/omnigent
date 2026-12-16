@@ -37,6 +37,22 @@ export function useWorkspaceResources({
     [changedFiles.data],
   );
   const isChangedPath = useCallback((path: string) => changedPaths.has(path), [changedPaths]);
+  // Grouped on the first lookup, which only a bare file name in chat makes.
+  const changedPathsNamed = useMemo(() => {
+    let byName: Map<string, string[]> | null = null;
+    return (name: string): readonly string[] => {
+      if (!byName) {
+        byName = new Map();
+        for (const path of changedPaths) {
+          const pathName = path.slice(path.lastIndexOf("/") + 1);
+          const named = byName.get(pathName);
+          if (named) named.push(path);
+          else byName.set(pathName, [path]);
+        }
+      }
+      return byName.get(name) ?? [];
+    };
+  }, [changedPaths]);
   const { terminals } = useTerminals(sessionId ?? null, { reconcileWhilePending: terminalPending });
   const agentTerminal = useMemo(() => findAgentTerminal(terminals), [terminals]);
   // Hide the agent terminal from shells only when it has its own Terminal view.
@@ -51,6 +67,7 @@ export function useWorkspaceResources({
     changedCount: changedFiles.data?.data.length ?? 0,
     changedFiles: changedFiles.data?.data ?? NO_CHANGED_FILES,
     isChangedPath,
+    changedPathsNamed,
     terminals,
     agentTerminal,
     openTerminals,

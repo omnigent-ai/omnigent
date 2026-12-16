@@ -7,7 +7,9 @@
 import { describe, expect, it } from "vitest";
 import { shortFileCitationLabel, splitFileCitation } from "@/lib/fileReferences";
 import {
+  markProseFileReferences,
   markWorkspaceFileLinks,
+  PROSE_FILE_REFERENCE_TAG,
   rewriteFileUriLinks,
   WORKSPACE_FILE_LINK_ATTR,
 } from "./streamdown-security";
@@ -17,6 +19,7 @@ interface TestNode {
   tagName?: string;
   properties?: Record<string, unknown>;
   children?: TestNode[];
+  value?: string;
 }
 
 function anchor(href: string): TestNode {
@@ -243,5 +246,37 @@ describe("shortFileCitationLabel", () => {
 
   it.each(["README.md", "README.md:12", "docs/"])("has no shorter label for %s", (text) => {
     expect(shortFileCitationLabel(text)).toBeNull();
+  });
+});
+
+describe("markProseFileReferences", () => {
+  const text = (value: string): TestNode => ({ type: "text", value });
+  const element = (tagName: string, children: TestNode[], className?: string[]): TestNode => ({
+    type: "element",
+    tagName,
+    properties: className ? { className } : {},
+    children,
+  });
+
+  it("wraps paths in prose text, but not in links, code, kbd or math", () => {
+    const paragraph = element("p", [
+      text("Edited src/app.ts:12, "),
+      element("a", [text("src/linked.ts")]),
+      element("code", [text("src/code.ts")]),
+      element("kbd", [text("src/key.ts")]),
+      element("span", [element("span", [text("src/tex.ts")])], ["katex"]),
+      element("math", [text("src/mathml.ts")]),
+      text(" and docs/notes.md."),
+    ]);
+    markProseFileReferences()({ type: "root", children: [paragraph] });
+
+    const marked = (node: TestNode): TestNode[] =>
+      node.tagName === PROSE_FILE_REFERENCE_TAG ? [node] : (node.children ?? []).flatMap(marked);
+    expect(marked(paragraph).map((node) => node.children?.[0]?.value)).toEqual([
+      "src/app.ts:12",
+      "docs/notes.md",
+    ]);
+    expect(paragraph.children?.[0]).toEqual(text("Edited "));
+    expect(paragraph.children?.at(-1)).toEqual(text("."));
   });
 });

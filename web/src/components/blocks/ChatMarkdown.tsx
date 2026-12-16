@@ -42,17 +42,23 @@ import {
 } from "@/components/ai-elements/pullRequestRefs";
 import {
   INLINE_CODE_LINE_NOTE_ATTR,
+  markProseFileReferences,
+  PROSE_FILE_REFERENCE_TAG,
   sameServerSessionPath,
   WORKSPACE_FILE_LINK_ATTR,
   WORKSPACE_IMAGE_ATTR,
 } from "@/components/ai-elements/streamdown-security";
 import {
+  bareFileName,
   type FileCitation,
+  type FileReferenceSource,
   inlineCodePathText,
   parseFileReference,
   shortFileCitationLabel,
   splitFileCitation,
 } from "@/lib/fileReferences";
+import { isFeatureEnabled } from "@/lib/capabilities";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { WorkspaceMarkdownImage } from "./WorkspaceMarkdownImage";
 import { ConversationScopeContext } from "@/components/chat/conversationScope";
 import { ZoomableImage } from "@/components/ImageLightbox";
@@ -88,6 +94,7 @@ import {
 } from "@/lib/mentionPills";
 import { randomUUID } from "@/lib/randomUUID";
 import {
+  useChangedPathsNamed,
   useFileViewer,
   useFileViewerConversationId,
   useFolderOpener,
@@ -97,6 +104,7 @@ import {
 } from "@/shell/FileViewerContext";
 import {
   climbFromWorkspaceRoot,
+  findWorkspaceFilesNamed,
   looksLikeWorkspaceFilePath,
   resolveChatFilePath,
   useWorkspaceFileExists,
@@ -107,7 +115,7 @@ import {
   pullRequestInfoQueryKey,
   usePullRequestInfoSnapshot,
 } from "@/hooks/usePullRequests";
-import { skipToken, useQuery } from "@tanstack/react-query";
+import { skipToken, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   sessionGithubHosts,
   sessionPullRequestTarget,
@@ -166,31 +174,56 @@ interface WorkspaceFileOpener {
   verified: boolean;
 }
 
+// Distinct text references checked per text block (one Markdown text), so a long
+// reply lists a bounded set of folders.
+const MAX_PROSE_REFERENCES_PER_TEXT_BLOCK = 20;
+
+/** Admits a text block's first distinct text references, in reading order, up to the cap. */
+function createProseReferenceBudget(): (text: string) => boolean {
+  const admitted = new Set<string>();
+  return (text) => {
+    if (admitted.size < MAX_PROSE_REFERENCES_PER_TEXT_BLOCK) admitted.add(text);
+    return admitted.has(text);
+  };
+}
+
+/**
+ * The text block's reference budget. Set only where `chat_prose_file_references`
+ * is on, so it is also that feature's gate for everything the opener adds.
+ */
+const ProseReferenceBudgetContext = createContext<((text: string) => boolean) | null>(null);
+
 /**
  * Resolves `text` to an openable file, returning the click handler that opens
  * it in the FileViewer plus the openability verdict. Shared by the
- * inline-code and link renderers so both judge a path the same way.
+ * inline-code, link and text renderers so all judge a path the same way.
  */
 function useWorkspaceFileOpener(
   text: string,
-  explicitLink = false,
+  source: FileReferenceSource = "code",
   // A position cited outside the path text, e.g. `(lines 10–12)` after inline code.
   notedPosition: FileCitation | null = null,
 ): WorkspaceFileOpener {
+  const explicitLink = source === "link";
   const openFile = useFileViewer();
   const openFolder = useFolderOpener();
   const isChangedPath = useIsChangedPath();
+  const changedPathsNamed = useChangedPathsNamed();
   const conversationId = useFileViewerConversationId();
   const sandboxResumable = useWorkspaceSandboxResumable();
   const { root, home } = useChatLinkWorkspacePaths();
   const serveable = useWorkspaceServeable(conversationId);
+  const queryClient = useQueryClient();
+  // Gates what bare names add here: a root listing, changed-file names, a click search.
+  const proseReferences = useContext(ProseReferenceBudgetContext) !== null;
+  const streaming = useIsStreamingText();
 
   // Agents cite a file with the position they mean, `docs/notes.md:12` or
   // `:12:7`. The position is not part of the filename, so no such path is ever
   // in the changed-files list or on disk; drop it before resolving, but keep
   // the line so the viewer can land on the cited change. The link shows the file
   // name and position; the full citation stays its accessible name.
-  const reference = parseFileReference(text, explicitLink ? "link" : "code");
+  const reference = parseFileReference(text, source);
   const citation = reference?.citation ?? splitFileCitation(text);
   const position = citation.hasPosition ? citation : notedPosition;
   const citedLine = position?.line ?? null;
@@ -212,6 +245,11 @@ function useWorkspaceFileOpener(
   const isChangedFile = (path: string | undefined) =>
     !folderHint && !!path && !path.startsWith("/") && isChangedPath(path);
 
+  // A bare file name (`cli_auth.py:753`) may name a file anywhere in the workspace.
+  // It is looked up only once its reply has finished streaming in.
+  const bareName = proseReferences && reference ? bareFileName(reference) : null;
+  const lookUpName = bareName !== null && !streaming;
+
   const literalResolution = resolve(literal);
   const literalChanged = isChangedFile(literalResolution?.path);
   // A slash-ended folder name earns a listing; with a space it is a command (`mypy src/`).
@@ -219,16 +257,29 @@ function useWorkspaceFileOpener(
   const { exists, isDirectory, settled } = useWorkspaceFileExists(
     conversationId,
     openFile && literalResolution && !literalChanged ? literalResolution.path : null,
-    explicitLink || folderShaped || (literalResolution?.trusted ?? false) || isVideoFile(literal),
+    explicitLink ||
+      folderShaped ||
+      source === "prose" ||
+      lookUpName ||
+      (literalResolution?.trusted ?? false) ||
+      isVideoFile(literal),
   );
   // The unprefixed form is taken only from the changed-files list, once the
   // literal path is known absent, so a shown link never changes its target.
-  const unprefixedResolution =
-    !literalChanged && settled && !exists && !isDirectory ? resolve(unprefixed) : null;
+  const literalAbsent = !literalChanged && settled && !exists && !isDirectory;
+  const unprefixedResolution = literalAbsent ? resolve(unprefixed) : null;
   const unprefixedChanged = isChangedFile(unprefixedResolution?.path);
-  const resolution = unprefixedChanged ? unprefixedResolution : literalResolution;
+  // A bare name not at the root opens the one changed file of that name, as the live
+  // changed-files list has it, so that target follows the list.
+  const namedChanges = lookUpName && literalAbsent ? changedPathsNamed(bareName) : [];
+  const namedChange = namedChanges.length === 1 ? namedChanges[0] : null;
+  const resolution = unprefixedChanged
+    ? unprefixedResolution
+    : namedChange
+      ? { path: namedChange, trusted: true }
+      : literalResolution;
   const cited = unprefixedChanged && unprefixed ? unprefixed : literal;
-  const isChanged = literalChanged || unprefixedChanged;
+  const isChanged = literalChanged || unprefixedChanged || namedChange !== null;
   const linkPath = resolution?.path ?? null;
   const copyPath = linkPath === null ? cited : (absoluteWorkspacePath(linkPath, root) ?? linkPath);
   // Only paths accepted by the resolver get shared file actions.
@@ -236,17 +287,32 @@ function useWorkspaceFileOpener(
 
   // Keep recognized paths actionable while verification is pending or the
   // resumable sandbox cannot serve them; request a wake only on activation.
-  // A folder or a diff-prefixed path waits for verification instead.
+  // A folder, a diff-prefixed path, a text path or a bare name waits for verification instead.
   const canOpenWithoutVerifiedListing =
     !!linkPath &&
     !folderHint &&
     !unprefixed &&
+    source !== "prose" &&
+    (explicitLink || !bareName) &&
     sandboxResumable &&
     (!settled || serveable !== true) &&
     (explicitLink ||
       resolution?.trusted === true ||
       looksLikeWorkspaceFilePath(cited) ||
       isVideoFile(cited));
+
+  const openAt = (path: string) => {
+    if (!openFile) return;
+    if (citedLine === null) {
+      openFile(path);
+    } else {
+      openFile(path, {
+        line: citedLine,
+        ...(position?.column ? { column: position.column } : {}),
+        ...(position?.endLine ? { endLine: position.endLine } : {}),
+      });
+    }
+  };
 
   // The Files tree navigates by host-absolute path.
   if (openFolder && isDirectory && linkPath && copyPath.startsWith("/")) {
@@ -258,6 +324,35 @@ function useWorkspaceFileOpener(
       isFolder: true,
       targetPath,
       verified: true,
+    };
+  }
+
+  // Nothing free placed a bare name, so a click searches the workspace for it, never
+  // waking it. Outside a link it needs a position (`cli_auth.py:753`): `console.log` isn't a file.
+  const searchName =
+    lookUpName &&
+    literalAbsent &&
+    namedChanges.length === 0 &&
+    serveable !== false &&
+    (explicitLink || position !== null)
+      ? bareName
+      : null;
+  if (openFile && conversationId && searchName) {
+    const searchAndOpen = async () => {
+      const found = await findWorkspaceFilesNamed(queryClient, conversationId, searchName).catch(
+        () => null,
+      );
+      if (found?.complete && found.paths.length === 1) openAt(found.paths[0]);
+      else showToast(fileNameSearchMiss(searchName, found));
+    };
+    return {
+      open: () => void searchAndOpen(),
+      unopenable: false,
+      resolvedPath: "",
+      copyPath: searchName,
+      isFolder: false,
+      targetPath: null,
+      verified: false,
     };
   }
 
@@ -290,15 +385,7 @@ function useWorkspaceFileOpener(
       if (sandboxResumable && serveable !== true && conversationId) {
         requestSandboxWake(conversationId);
       }
-      if (citedLine === null) {
-        openFile(linkPath);
-      } else {
-        openFile(linkPath, {
-          line: citedLine,
-          ...(position?.column ? { column: position.column } : {}),
-          ...(position?.endLine ? { endLine: position.endLine } : {}),
-        });
-      }
+      openAt(linkPath);
     },
     unopenable: false,
     resolvedPath: linkPath,
@@ -307,6 +394,18 @@ function useWorkspaceFileOpener(
     targetPath,
     verified: isChanged || (exists && !folderHint),
   };
+}
+
+/** Why a click search for a bare file name opened nothing; null when it couldn't run. */
+function fileNameSearchMiss(
+  name: string,
+  found: { paths: string[]; complete: boolean } | null,
+): string {
+  if (!found) return `Can't open ${name}: the workspace couldn't be searched.`;
+  if (found.paths.length > 1)
+    return `Can't open ${name}: several files in this workspace have that name.`;
+  if (!found.complete) return `Can't open ${name}: the workspace search didn't finish.`;
+  return `Can't open ${name}: no file of that name was found in this workspace.`;
 }
 
 /**
@@ -346,7 +445,7 @@ function WorkspacePathInlineCode({
   // A backtick span is prose by default (`git status`, `useState`), so a
   // non-openable one just stays styled inline code — only an explicit
   // markdown link (WorkspaceFileLink) earns dead-path feedback.
-  const { open: openWorkspaceFile, verified } = useWorkspaceFileOpener(text, false, notedPosition);
+  const { open: openWorkspaceFile, verified } = useWorkspaceFileOpener(text, "code", notedPosition);
 
   if (openWorkspaceFile) {
     const shortLabel = shortFileCitationLabel(inlineCodePathText(text));
@@ -403,6 +502,48 @@ function WorkspacePathInlineCode({
 const STREAMDOWN_LINK_CLASS = "wrap-anywhere font-medium text-link underline";
 /** What Streamdown marks its links with, which the chat's link styles select. */
 const STREAMDOWN_LINK_DATA = { "data-streamdown": "link" };
+
+/**
+ * A file path or bare file name written in a message's text, wrapped by
+ * `markProseFileReferences`: a link once it is found, else the text as written.
+ */
+function ProseFileReference({ children }: { children?: React.ReactNode; node?: unknown }) {
+  const text = typeof children === "string" ? children : "";
+  const admit = useContext(ProseReferenceBudgetContext);
+  // Nothing is checked while the reply streams in, so a half-written path lists nothing.
+  const streaming = useIsStreamingText();
+  const checked = !streaming && !!admit?.(text);
+  const { open, copyPath, targetPath, isFolder, verified } = useWorkspaceFileOpener(
+    checked ? text : "",
+    "prose",
+  );
+  if (!open) return children;
+  return (
+    <FileLinkContextMenu
+      copyPath={copyPath}
+      targetPath={targetPath}
+      directory={isFolder}
+      onOpen={open}
+    >
+      <span
+        role="button"
+        tabIndex={0}
+        data-streamdown="link"
+        data-unverified={verified ? undefined : ""}
+        className={cn(STREAMDOWN_LINK_CLASS, "cursor-pointer decoration-dotted underline-offset-2")}
+        onClick={open}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            open();
+          }
+        }}
+      >
+        {children}
+      </span>
+    </FileLinkContextMenu>
+  );
+}
 
 function githubPullRequest(href: string | undefined): string | null {
   if (!href) return null;
@@ -545,7 +686,7 @@ export function WorkspaceFileLink({
     isFolder,
     targetPath,
     verified,
-  } = useWorkspaceFileOpener(path, true);
+  } = useWorkspaceFileOpener(path, "link");
   // Scopes the desktop in-app browser route to this conversation's view.
   const conversationId = useFileViewerConversationId();
   const { root, home } = useChatLinkWorkspacePaths();
@@ -1141,7 +1282,7 @@ function FileMentionPill({
   lineSpan?: string;
   children: React.ReactNode;
 }) {
-  const { open } = useWorkspaceFileOpener(path, true);
+  const { open } = useWorkspaceFileOpener(path, "link");
   const Icon = isDir ? FolderIcon : FileTextIcon;
   return (
     <button
@@ -1285,6 +1426,7 @@ function SessionPillContent({
 
 const FILE_PATH_AWARE_COMPONENTS = {
   inlineCode: WorkspacePathInlineCode,
+  [PROSE_FILE_REFERENCE_TAG]: ProseFileReference,
   img: ZoomableMarkdownImage,
   a: MarkdownLink,
 };
@@ -1620,6 +1762,8 @@ export function FilePathAwareMessageResponse({
   }, [leadingCommand, componentOverrides]);
   const [videoRow, setVideoRow] = useState<HTMLElement | null>(null);
   const personMentionMarker = useMemo(() => `${PERSON_MENTION_TITLE_PREFIX}${randomUUID()}:`, []);
+  // Off, text is never scanned for file references, so nothing new is listed or searched.
+  const proseReferences = isFeatureEnabled(useServerInfo(), "chat_prose_file_references");
 
   // Extend (don't replace) Streamdown's defaults so remark-gfm survives. With
   // no option set we pass `undefined` so Streamdown uses its defaults unchanged.
@@ -1672,8 +1816,9 @@ export function FilePathAwareMessageResponse({
           ]
         : []),
       ...(rehypePluginsAfterSanitizing ?? []),
+      ...(proseReferences ? [markProseFileReferences] : []),
     ],
-    [mentionForms, personMentionMarker, rehypePluginsAfterSanitizing],
+    [mentionForms, personMentionMarker, rehypePluginsAfterSanitizing, proseReferences],
   );
 
   // Throttle the markdown so the live (still-growing) bubble re-parses a few
@@ -1688,6 +1833,8 @@ export function FilePathAwareMessageResponse({
     [isString, children],
   );
   const throttledText = useThrottledValue(normalizedText, STREAM_MARKDOWN_THROTTLE_MS);
+  // A new text is a new text block, with its own budget.
+  const admitProseReference = useMemo(createProseReferenceBudget, [normalizedText]);
 
   // Defense-in-depth: a string child that is huge or carries a
   // giant unbroken token (e.g. a base64 data URL serialized into the text
@@ -1706,20 +1853,22 @@ export function FilePathAwareMessageResponse({
 
   return (
     <MessageVideoRowContext.Provider value={videoRow}>
-      <MessageResponse
-        // Streamdown's memo ignores plugin changes, so a command published after
-        // the first render needs a fresh tree.
-        key={`${leadingCommand ?? ""}:${mentionForms.map((mention) => JSON.stringify(mention)).join("|")}`}
-        {...props}
-        components={components}
-        remarkPlugins={remarkPlugins}
-        rehypePluginsAfterSanitizing={finalRehypePlugins}
-        markFileLinks
-        // The shown text can trail the latest by one interval after the stream ends.
-        isStreaming={isStreaming || throttledText !== normalizedText}
-      >
-        {isString ? throttledText : children}
-      </MessageResponse>
+      <ProseReferenceBudgetContext.Provider value={proseReferences ? admitProseReference : null}>
+        <MessageResponse
+          // Streamdown's memo ignores plugin changes, so a command published after
+          // the first render, or the feature turning on, needs a fresh tree.
+          key={`${proseReferences}:${leadingCommand ?? ""}:${mentionForms.map((mention) => JSON.stringify(mention)).join("|")}`}
+          {...props}
+          components={components}
+          remarkPlugins={remarkPlugins}
+          rehypePluginsAfterSanitizing={finalRehypePlugins}
+          markFileLinks
+          // The shown text can trail the latest by one interval after the stream ends.
+          isStreaming={isStreaming || throttledText !== normalizedText}
+        >
+          {isString ? throttledText : children}
+        </MessageResponse>
+      </ProseReferenceBudgetContext.Provider>
       {/* Several videos scroll sideways instead of stacking. */}
       <div
         ref={setVideoRow}

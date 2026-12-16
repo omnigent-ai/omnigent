@@ -27,6 +27,7 @@ import {
   type RoleMentionForm,
 } from "@/lib/mentionPills";
 import { userColor } from "@/lib/userBadge";
+import { PROSE_FILE_REFERENCE_TAG } from "@/components/ai-elements/streamdown-security";
 import { FilePathAwareMessageResponse } from "./ChatMarkdown";
 
 vi.mock("@/components/ui/toast", () => ({ showToast: vi.fn() }));
@@ -115,6 +116,7 @@ const FILE_VIEWER = {
   openFile,
   openGithubTab: () => {},
   isChangedPath: (p: string) => changedPaths.includes(p),
+  changedPathsNamed: (name: string) => changedPaths.filter((p) => p.split("/").pop() === name),
   conversationId: undefined as string | undefined,
   workspaceRoot: WORKSPACE as string | null,
   workspaceHome: "/home/u" as string | null,
@@ -131,6 +133,12 @@ const FILE_VIEWER_WITH_SESSION = {
 
 /** A server with the tabs sidebar on, whose window-wide host runs file actions. */
 const TABS_SIDEBAR_SERVER = { features: { workspace_sidebar_v2: true } } as unknown as ServerInfo;
+const PROSE_SERVER = { features: { chat_prose_file_references: true } } as unknown as ServerInfo;
+const PROSE_OFF_SERVER = {
+  features: { chat_prose_file_references: false },
+} as unknown as ServerInfo;
+/** A session whose resumable sandbox is asleep while the runner and host are offline. */
+const ASLEEP_VIEWER = { ...FILE_VIEWER_WITH_SESSION, sandboxResumable: true };
 
 function renderMarkdown(
   markdown: string,
@@ -1446,4 +1454,299 @@ describe("file references in other written forms", () => {
       expect(fetchMock).not.toHaveBeenCalled();
     },
   );
+});
+
+describe("file references in chat text and bare file names", () => {
+  // Lets pending requests start and answers land before asserting nothing more happened.
+  const settle = (ms = 0) =>
+    new Promise<void>((resolve) => {
+      setTimeout(resolve, ms);
+    });
+
+  function listing(paths: string[]): Response {
+    return jsonResponse({
+      object: "list",
+      data: paths.map((path) => ({ name: path.split("/").pop(), path, type: "file", bytes: 5 })),
+      has_more: false,
+    });
+  }
+  const searchCalls = () =>
+    fetchMock.mock.calls.map(([url]) => String(url)).filter((url) => url.includes("/search"));
+
+  function renderProse(
+    markdown: string,
+    changed: string[] = [],
+    viewer: typeof FILE_VIEWER = FILE_VIEWER_WITH_SESSION,
+  ) {
+    renderMarkdown(markdown, changed, viewer, PROSE_SERVER, { host: false });
+  }
+
+  it.each([
+    [PROSE_OFF_SERVER, 0],
+    [PROSE_SERVER, 2],
+  ])("scans text and looks up bare names only with the feature on", async (serverInfo, marked) => {
+    fetchMock.mockResolvedValue(listing([]));
+    const Probe = ({ children }: Record<string, unknown> & { children?: React.ReactNode }) => (
+      <mark data-testid="prose-reference">{children}</mark>
+    );
+    render(
+      <QueryClientProvider
+        client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+      >
+        <CapabilitiesContext.Provider value={serverInfo}>
+          <FileViewerContext.Provider value={FILE_VIEWER_WITH_SESSION}>
+            <FilePathAwareMessageResponse components={{ [PROSE_FILE_REFERENCE_TAG]: Probe }}>
+              {"Edited src/app.ts:12 and cli_auth.py:753; see `cli_auth.py`."}
+            </FilePathAwareMessageResponse>
+          </FileViewerContext.Provider>
+        </CapabilitiesContext.Provider>
+      </QueryClientProvider>,
+    );
+
+    expect(screen.queryAllByTestId("prose-reference")).toHaveLength(marked);
+    if (marked) {
+      // The opener's gate: the inline code's bare name lists the workspace root.
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+    } else {
+      await settle();
+      expect(fetchMock).not.toHaveBeenCalled();
+    }
+  });
+
+  it("lists each folder once and links what it finds, with the real renderer", async () => {
+    fetchMock.mockImplementation(async (url: string) =>
+      listing(url.includes("/filesystem/src?") ? ["src/app.ts"] : []),
+    );
+    renderProse("Edited src/app.ts:12 and cli_auth.py:753; see `cli_auth.py`.");
+
+    expect(await screen.findByRole("button", { name: "src/app.ts:12" })).not.toHaveAttribute(
+      "data-unverified",
+    );
+    // Not at the root and not changed: a click would search for it.
+    expect(await screen.findByRole("button", { name: "cli_auth.py:753" })).toHaveAttribute(
+      "data-unverified",
+    );
+    // `src` and the root, once each; inline code's bare name has no position to search.
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole("button", { name: "cli_auth.py" })).toBeNull();
+    expect(searchCalls()).toEqual([]);
+  });
+
+  it("links a text path once its folder's listing finds it", async () => {
+    fetchMock.mockResolvedValue(listing(["src/app.ts"]));
+    renderProse("I edited src/app.ts:12.");
+
+    const link = await screen.findByRole("button", { name: "src/app.ts:12" });
+    expect(link).not.toHaveAttribute("data-unverified");
+    fireEvent.click(link);
+    expect(openFile).toHaveBeenCalledWith("src/app.ts", { line: 12 });
+    expect(fetchMock.mock.calls[0][0]).toContain("/filesystem/src?");
+  });
+
+  it("opens a diff-prefixed text path's changed file once the literal path is absent", async () => {
+    fetchMock.mockResolvedValue(listing([]));
+    renderProse("See b/server/index.js#L10.", ["server/index.js"]);
+
+    fireEvent.click(await screen.findByRole("button", { name: "b/server/index.js#L10" }));
+    expect(openFile).toHaveBeenCalledWith("server/index.js", { line: 10 });
+  });
+
+  it("leaves slash-words, routes and fractions as text without listing anything", async () => {
+    renderProse("Use client/server and/or run /merge, 1/2 the time.");
+
+    await settle();
+    expect(screen.queryByRole("button")).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("checks nothing while the reply streams in", async () => {
+    changedPaths = ["src/app.ts", "omnigent/cli_auth.py"];
+    fetchMock.mockResolvedValue(listing([]));
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const tree = (isStreaming: boolean) => (
+      <QueryClientProvider client={client}>
+        <CapabilitiesContext.Provider value={PROSE_SERVER}>
+          <FileViewerContext.Provider value={FILE_VIEWER_WITH_SESSION}>
+            <FilePathAwareMessageResponse isStreaming={isStreaming}>
+              {"I edited src/app.ts and cli_auth.py:3, see `cli_auth.py`"}
+            </FilePathAwareMessageResponse>
+          </FileViewerContext.Provider>
+        </CapabilitiesContext.Provider>
+      </QueryClientProvider>
+    );
+    const { rerender } = render(tree(true));
+
+    await settle();
+    expect(screen.queryByRole("button")).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    rerender(tree(false));
+    expect(screen.getByRole("button", { name: "src/app.ts" })).toBeVisible();
+    fireEvent.click(await screen.findByRole("button", { name: "cli_auth.py:3" }));
+    expect(openFile).toHaveBeenCalledWith("omnigent/cli_auth.py", { line: 3 });
+  });
+
+  it("checks at most 20 distinct text references per text block", async () => {
+    fetchMock.mockResolvedValue(listing([]));
+    const paths = Array.from({ length: 21 }, (_, index) => `dir${index}/notes.md`);
+    renderProse(`See ${paths.join(", ")} and ${paths[0]} again.`);
+
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(20));
+    await settle(20);
+    expect(fetchMock).toHaveBeenCalledTimes(20);
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes("/dir20?"))).toBe(false);
+  });
+
+  describe("a bare file name", () => {
+    it("opens the one changed file of that name once the root listing lacks it", async () => {
+      fetchMock.mockResolvedValue(listing([]));
+      renderProse("`cli_auth.py:753`", ["omnigent/cli_auth.py"]);
+
+      // Unverified until the root is listed, so the link can't change target.
+      expect(screen.queryByRole("button")).toBeNull();
+      fireEvent.click(await screen.findByRole("button", { name: "cli_auth.py:753" }));
+      expect(openFile).toHaveBeenCalledWith("omnigent/cli_auth.py", { line: 753 });
+      expect(fetchMock).toHaveBeenCalledOnce();
+      expect(searchCalls()).toEqual([]);
+    });
+
+    it("keeps to the root's file of that name when it exists", async () => {
+      fetchMock.mockResolvedValue(listing(["cli_auth.py"]));
+      renderProse("`cli_auth.py`", ["omnigent/cli_auth.py"]);
+
+      fireEvent.click(await screen.findByRole("button", { name: "cli_auth.py" }));
+      expect(openFile).toHaveBeenCalledWith("cli_auth.py");
+      expect(openFile).not.toHaveBeenCalledWith("omnigent/cli_auth.py");
+    });
+
+    const file = (path: string) => ({ name: path.split("/").pop(), path, type: "file" });
+    it.each([
+      [
+        "one file has that name",
+        [file("omnigent/cli_auth.py"), file("tests/test_cli_auth.py")],
+        false,
+        null,
+      ],
+      ["none has it", [], false, "no file of that name"],
+      ["several have it", [file("a/cli_auth.py"), file("b/cli_auth.py")], false, "several files"],
+      ["the search is cut short", [file("omnigent/cli_auth.py")], true, "didn't finish"],
+    ])(
+      "searches the workspace only when clicked, when %s",
+      async (_case, data, truncated, message) => {
+        fetchMock.mockImplementation(async (url: string) =>
+          url.includes("/search")
+            ? jsonResponse({ object: "list", data, has_more: false, truncated })
+            : listing([]),
+        );
+        renderProse("See cli_auth.py:753 for it.");
+
+        const reference = await screen.findByRole("button", { name: "cli_auth.py:753" });
+        // Clickable to search, but drawn neutral: nothing has found it yet.
+        expect(reference).toHaveAttribute("data-unverified");
+        expect(searchCalls()).toEqual([]);
+        fireEvent.click(reference);
+
+        await waitFor(() =>
+          expect(openFile.mock.calls.length + toastMock.mock.calls.length).toBe(1),
+        );
+        expect(searchCalls()).toHaveLength(1);
+        const search = new URL(searchCalls()[0], "http://x").searchParams;
+        expect(search.get("q")).toBe("cli_auth.py");
+        expect(search.get("exclude")).toContain("**/node_modules");
+        if (message) expect(String(toastMock.mock.calls[0][0])).toContain(message);
+        else expect(openFile).toHaveBeenCalledWith("omnigent/cli_auth.py", { line: 753 });
+      },
+    );
+
+    it("isn't worth a search without a position, in text or inline code", async () => {
+      fetchMock.mockResolvedValue(listing([]));
+      renderProse(
+        "See cli_auth.py for it, `README.md`, `console.log`, `res.json` and `cli_auth.py:3`.",
+      );
+
+      // Once the cited one is searchable, the root listing has answered for all of them.
+      expect(await screen.findByRole("button", { name: "cli_auth.py:3" })).toBeVisible();
+      for (const name of ["cli_auth.py", "README.md", "console.log", "res.json"]) {
+        expect(screen.queryByRole("button", { name })).toBeNull();
+      }
+      expect(screen.getByText("console.log").tagName).toBe("CODE");
+      expect(fetchMock).toHaveBeenCalledOnce();
+    });
+
+    it("searches for a bare name a Markdown link names, with no position", async () => {
+      fetchMock.mockImplementation(async (url: string) =>
+        url.includes("/search")
+          ? jsonResponse({ object: "list", data: [file("omnigent/cli_auth.py")], has_more: false })
+          : listing([]),
+      );
+      renderProse("[cli_auth.py](cli_auth.py)");
+
+      const link = await screen.findByRole("button", { name: "cli_auth.py" });
+      expect(link).toHaveAttribute("data-unverified");
+      expect(searchCalls()).toEqual([]);
+      fireEvent.click(link);
+      await waitFor(() => expect(openFile).toHaveBeenCalledWith("omnigent/cli_auth.py"));
+      expect(toastMock).not.toHaveBeenCalled();
+    });
+
+    it("says a workspace it can't reach couldn't be searched, and asks again next click", async () => {
+      fetchMock.mockImplementation(async (url: string) =>
+        url.includes("/search") ? jsonResponse({ detail: "no environment" }, 404) : listing([]),
+      );
+      renderProse("See cli_auth.py:753 for it.");
+
+      const reference = await screen.findByRole("button", { name: "cli_auth.py:753" });
+      fireEvent.click(reference);
+      await waitFor(() => expect(toastMock).toHaveBeenCalledOnce());
+      expect(String(toastMock.mock.calls[0][0])).toContain("couldn't be searched");
+
+      fireEvent.click(reference);
+      await waitFor(() => expect(toastMock).toHaveBeenCalledTimes(2));
+      expect(searchCalls()).toHaveLength(2);
+      expect(openFile).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("while the workspace can't be reached", () => {
+    beforeEach(() => {
+      workspaceHealth.runnerOnline = false;
+      workspaceHealth.hostOnline = false;
+    });
+
+    it("leaves an unverified text path or bare name as text and wakes nothing", async () => {
+      renderProse("Edited src/app.ts, cli_auth.py:3 and `cli_auth.py`.", [], ASLEEP_VIEWER);
+
+      await settle();
+      expect(screen.queryByRole("button")).toBeNull();
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(requestSandboxWakeMock).not.toHaveBeenCalled();
+    });
+
+    it("keeps a text path found before as a link", async () => {
+      changedPaths = ["src/app.ts"];
+      openFile.mockClear();
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      client.setQueryData(["workspace-dir-listing", "conv_1", "docs"], {
+        files: [{ path: "docs/notes.md", name: "notes.md", type: "file" }],
+        truncated: false,
+      });
+      render(
+        <QueryClientProvider client={client}>
+          <CapabilitiesContext.Provider value={PROSE_SERVER}>
+            <FileViewerContext.Provider value={ASLEEP_VIEWER}>
+              <FilePathAwareMessageResponse>
+                {"Edited src/app.ts and docs/notes.md."}
+              </FilePathAwareMessageResponse>
+            </FileViewerContext.Provider>
+          </CapabilitiesContext.Provider>
+        </QueryClientProvider>,
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: "docs/notes.md" }));
+      expect(openFile).toHaveBeenCalledWith("docs/notes.md");
+      fireEvent.click(screen.getByRole("button", { name: "src/app.ts" }));
+      expect(openFile).toHaveBeenLastCalledWith("src/app.ts");
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+  });
 });

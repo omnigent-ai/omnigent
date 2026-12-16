@@ -883,6 +883,47 @@ async function fetchWorkspaceFileSearch(
   };
 }
 
+// Dependency and cache folders a file-name search never walks: the ones the host defers, and
+// Python's and Next.js's caches. Other ignored folders stay searchable, as agents write output there.
+const NAME_SEARCH_EXCLUDES =
+  "**/node_modules,**/.venv,**/.mypy_cache,**/.codex-tmp,**/__pycache__,**/.next";
+
+/**
+ * The workspace files named `name`, from one search (the workspace API, else
+ * REST) capped at the search limit and the host's scan budget; `complete` is
+ * false when it was cut short, so neither uniqueness nor absence is proven.
+ * Rejects, caching nothing, when the workspace can't be searched.
+ */
+export async function findWorkspaceFilesNamed(
+  queryClient: QueryClient,
+  conversationId: string,
+  name: string,
+): Promise<{ paths: string[]; complete: boolean }> {
+  const result = await queryClient.fetchQuery({
+    queryKey: ["workspace-file-name-search", conversationId, name],
+    queryFn: async ({ signal }) => {
+      const found = await fetchWorkspaceFileSearch(
+        conversationId,
+        name,
+        "",
+        NAME_SEARCH_EXCLUDES,
+        "",
+        signal,
+      );
+      if (found.unavailable) throw new Error("The workspace can't be searched right now.");
+      return found;
+    },
+    // A second click soon after reuses the answer, as the dir listings do.
+    staleTime: 30_000,
+  });
+  const paths = result.files
+    .filter(
+      (file) => file.type === "file" && (file.path === name || file.path.endsWith(`/${name}`)),
+    )
+    .map((file) => file.path);
+  return { paths, complete: !result.truncated && !result.hasMore };
+}
+
 /**
  * Search for files recursively in the workspace by name/path substring,
  * optionally scoped by include/exclude glob filters (VSCode-style).

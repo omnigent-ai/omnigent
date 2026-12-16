@@ -1190,6 +1190,7 @@ function AppShellImpl() {
     changedCount,
     changedFiles,
     isChangedPath,
+    changedPathsNamed,
   } = useWorkspaceResources({
     sessionId: serverConversationId,
     permissionLevel: activeSession?.permissionLevel ?? activeConv?.permission_level ?? null,
@@ -3355,6 +3356,7 @@ function AppShellImpl() {
       showsPullRequestTabs,
       openFolder: showFilesPanel ? openFolderInFiles : undefined,
       isChangedPath,
+      changedPathsNamed,
       conversationId,
       workspaceRoot,
       workspaceHome,
@@ -3375,6 +3377,7 @@ function AppShellImpl() {
       showFilesPanel,
       openFolderInFiles,
       isChangedPath,
+      changedPathsNamed,
       conversationId,
       workspaceRoot,
       workspaceHome,

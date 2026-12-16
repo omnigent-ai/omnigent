@@ -3,6 +3,8 @@
 
 import { describe, expect, it } from "vitest";
 import {
+  bareFileName,
+  findProseFileReferences,
   inlineCodePathText,
   parseFileReference,
   splitFileCitation,
@@ -105,6 +107,59 @@ describe("parseFileReference in a link target", () => {
 
   it.each(["/", ".", "..", "https://example.com/a.md"])("rejects %s", (text) => {
     expect(parseFileReference(text, "link")).toBeNull();
+  });
+});
+
+describe("findProseFileReferences", () => {
+  const found = (text: string) =>
+    findProseFileReferences(text).map(({ start, end }) => text.slice(start, end));
+
+  it.each([
+    ["Wrote ~/ws/notes.md, then left.", ["~/ws/notes.md"]],
+    ["Failing at (managed_hosts.py:1421) now", ["managed_hosts.py:1421"]],
+    ["I edited src/app.ts:12.", ["src/app.ts:12"]],
+    ['"absolute_file_path": "/home/u/ws/a.tsx",', ["/home/u/ws/a.tsx"]],
+    ["the tmp/out/ folder", ["tmp/out/"]],
+    ["read README.md first", ["README.md"]],
+    ["See Makefile:12.", ["Makefile:12"]],
+    ["see cli_auth.py:753 and b/server/index.js#L10", ["cli_auth.py:753", "b/server/index.js#L10"]],
+  ])("finds the reference in %s", (text, expected) => {
+    expect(found(text)).toEqual(expected);
+  });
+
+  it.each([
+    "pub/sub and ALB/NLB, 1/2 of the time",
+    "client/server and/or TCP/IP",
+    "run /merge or /health, or call /v1/sessions/list",
+    "see /home/u/universe/experimental/data for it",
+    "see https://example.com/docs/a.md",
+    "v1.2 and 3.14",
+    "before the 19.x job, e.g. on example.com",
+    "run it with --out=dist/app.js",
+    "set config=src/app.ts and see @types/node/index.d.ts",
+    'wrote key"src/a.ts and mailed user@example.com:/srv/app.py',
+    "on github.com/org/repo/blob/main/a.md or example.com/docs/a.md",
+    "open localhost:3000/app.js and /favicon.ico",
+  ])("finds nothing in %s", (text) => {
+    expect(found(text)).toEqual([]);
+  });
+});
+
+describe("bareFileName", () => {
+  it.each([
+    ["cli_auth.py:753", "code", "cli_auth.py"],
+    ["README.md", "code", "README.md"],
+    ["Makefile", "code", "Makefile"],
+    ["Makefile:12", "prose", "Makefile"],
+    ["process.env", "code", null],
+    ["checks/src/lib.rs", "code", null],
+    ["./notes.md", "code", null],
+    ["/abs/x.ts", "code", null],
+    ["~/x.ts", "code", null],
+    ["docs/", "code", null],
+  ] as const)("%s in %s → %s", (text, source, expected) => {
+    const reference = parseFileReference(text, source);
+    expect(reference && bareFileName(reference)).toBe(expected);
   });
 });
 

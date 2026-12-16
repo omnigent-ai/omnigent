@@ -192,6 +192,7 @@ export function GridSessionPane({
     changedCount,
     changedFiles,
     isChangedPath,
+    changedPathsNamed,
     terminals,
     agentTerminal,
     openTerminals,
@@ -486,6 +487,7 @@ export function GridSessionPane({
       sandboxResumable: session?.hostResumable ?? false,
       sessionHostId: session?.hostId,
       isChangedPath,
+      changedPathsNamed,
     }),
     [
       tabsSidebar,
@@ -503,6 +505,7 @@ export function GridSessionPane({
       session?.hostResumable,
       session?.hostId,
       isChangedPath,
+      changedPathsNamed,
     ],
   );
   const rightRailTab =

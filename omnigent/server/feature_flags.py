@@ -105,6 +105,7 @@ class Feature(StrEnum):
     TRANSIENT_ERROR_RETRIES = "transient_error_retries"
     SCHEDULED_RUN_SANDBOX_CLEANUP = "scheduled_run_sandbox_cleanup"
     INBOX_SUBAGENT_READ_ONLY = "inbox_subagent_read_only"
+    CHAT_PROSE_FILE_REFERENCES = "chat_prose_file_references"
 
 
 class FeatureIntent(StrEnum):
@@ -747,6 +748,15 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="web",
         review_by_release="0.33.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.CHAT_PROSE_FILE_REFERENCES,
+        description=(
+            "Link file paths written in chat prose and bare file names once they are found, "
+            "searching the workspace for a bare name only when it is clicked"
+        ),
+        owner="web",
+        review_by_release="0.34.0",
     ),
 )
 

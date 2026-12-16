@@ -3,7 +3,7 @@ import { createMathPlugin } from "@streamdown/math";
 import { mermaid } from "./mermaidPlugin";
 import { defaultRehypePlugins, type LinkSafetyConfig, type StreamdownProps } from "streamdown";
 import { lazyCodePlugin } from "./lazyCodePlugin";
-import { splitFileCitation, trailingLineNote } from "@/lib/fileReferences";
+import { findProseFileReferences, splitFileCitation, trailingLineNote } from "@/lib/fileReferences";
 
 type StreamdownRehypePlugins = NonNullable<StreamdownProps["rehypePlugins"]>;
 type StreamdownRehypePlugin = StreamdownRehypePlugins[number];
@@ -70,6 +70,8 @@ export const WORKSPACE_IMAGE_ATTR = "data-omnigent-image";
 const PARKED_WORKSPACE_IMAGE_TAG = "omnigent-workspace-image";
 // On an inline code span: a `(lines 10–12)` position written right after it, as `:10-12`.
 export const INLINE_CODE_LINE_NOTE_ATTR = "data-omnigent-line";
+// A file reference found in prose text, drawn by the chat's file opener.
+export const PROSE_FILE_REFERENCE_TAG = "omnigent-file-ref";
 
 // A protocol, protocol-relative or in-page href, never a workspace file. A `:12`
 // position is a file citation; a `:12-18` range only after a file extension
@@ -290,6 +292,55 @@ function markInlineCodeLineNotes() {
       });
     });
   };
+}
+
+// Elements whose text is never scanned for prose file references.
+const NO_PROSE_REFERENCES = new Set([
+  "a",
+  "code",
+  "pre",
+  "kbd",
+  "samp",
+  "script",
+  "style",
+  "svg",
+  "math",
+  PROSE_FILE_REFERENCE_TAG,
+]);
+
+/** Wraps each file reference in prose text in a {@link PROSE_FILE_REFERENCE_TAG} element. */
+export function markProseFileReferences() {
+  const visit = (node: HastElement) => {
+    const className = node.properties?.className;
+    if (NO_PROSE_REFERENCES.has(node.tagName ?? "")) return;
+    if (Array.isArray(className) && className.includes("katex")) return;
+    node.children = node.children?.flatMap((child) => {
+      if (child.type === "text") return splitProseText(child);
+      visit(child);
+      return [child];
+    });
+  };
+  return (tree: HastElement) => visit(tree);
+}
+
+function splitProseText(node: HastElement): HastElement[] {
+  const text = node.value ?? "";
+  const references = findProseFileReferences(text);
+  if (!references.length) return [node];
+  const parts: HastElement[] = [];
+  let cursor = 0;
+  for (const { start, end } of references) {
+    if (start > cursor) parts.push({ type: "text", value: text.slice(cursor, start) });
+    parts.push({
+      type: "element",
+      tagName: PROSE_FILE_REFERENCE_TAG,
+      properties: {},
+      children: [{ type: "text", value: text.slice(start, end) }],
+    });
+    cursor = end;
+  }
+  if (cursor < text.length) parts.push({ type: "text", value: text.slice(cursor) });
+  return parts;
 }
 
 /**

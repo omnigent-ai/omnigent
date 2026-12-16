@@ -86,6 +86,12 @@ export const OVERRIDABLE_UI_FEATURES: readonly OverridableUiFeature[] = [
     label: "Terminal theme colors",
     description: "Color terminal panes from the active theme, including custom themes.",
   },
+  {
+    feature: "chat_prose_file_references",
+    label: "File paths in chat prose",
+    description:
+      "Link file paths written in plain chat text and bare file names, once they are found.",
+  },
 ];
 
 /**

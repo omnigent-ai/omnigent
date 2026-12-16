@@ -89,6 +89,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "comparison_patch_diffs": True,
         "github_read_budget": True,
         "inbox_subagent_read_only": False,
+        "chat_prose_file_references": False,
     }
 
 
@@ -335,6 +336,16 @@ def test_terminal_theme_colors_is_an_opt_in_frontend_feature() -> None:
 
     assert flags.enabled(Feature.TERMINAL_THEME_COLORS)
     assert flags.frontend_dict()["terminal_theme_colors"] is True
+
+
+def test_chat_prose_file_references_is_an_opt_in_frontend_feature() -> None:
+    assert not resolve_feature_flags({}).enabled(Feature.CHAT_PROSE_FILE_REFERENCES)
+    assert resolve_feature_flags({}).frontend_dict()["chat_prose_file_references"] is False
+
+    flags = resolve_feature_flags({FEATURES_ENV_VAR: "chat_prose_file_references"})
+
+    assert flags.enabled(Feature.CHAT_PROSE_FILE_REFERENCES)
+    assert flags.frontend_dict()["chat_prose_file_references"] is True
 
 
 def test_terminal_file_upload_is_an_opt_in_frontend_feature() -> None:
