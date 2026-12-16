@@ -6424,10 +6424,11 @@ def create_runner_app(
         # startup paths — all pass a bridge hint and take the branch below.
         current = _session_comment_relays.get(session_id)
         if memory_suppressed is None:
+            cached_spec = _unwrap_spec_entry(spec_entry)
             memory_suppressed = (
                 current.memory_suppressed
                 if current is not None and current.spec_entry is spec_entry
-                else False
+                else bool(cached_spec is not None and cached_spec.memory_opted_out)
             )
         if (
             current is not None
@@ -6472,10 +6473,16 @@ def create_runner_app(
         from omnigent.spec.types import MEMORY_TOOL_NAMES
 
         relay_spec = _unwrap_spec_entry(spec_entry)
-        if memory_suppressed and relay_spec is not None:
-            from omnigent.memory_availability import without_memory_tools
+        if relay_spec is not None:
+            from omnigent.memory_availability import (
+                with_authored_memory_tools,
+                without_memory_tools,
+            )
 
-            relay_spec = without_memory_tools(relay_spec)
+            if memory_suppressed:
+                relay_spec = without_memory_tools(relay_spec)
+            elif relay_spec.memory_opted_out and relay_spec.memory_preference_available:
+                relay_spec = with_authored_memory_tools(relay_spec)
         relay_routing = routing_stamp()
         relay_schemas: list[_JsonObject] = filter_workflow_tool_schemas(
             build_native_relay_tool_schemas(relay_spec),
@@ -10492,6 +10499,20 @@ def create_runner_app(
             },
         )
 
+    def _memory_dispatch_spec(
+        session_id: str, entry: _SpecEntry | None, spec: AgentSpec
+    ) -> AgentSpec:
+        binding = _session_comment_relays.get(session_id)
+        if binding is None or binding.spec_entry is not entry:
+            return spec
+        from omnigent.memory_availability import with_authored_memory_tools, without_memory_tools
+
+        if binding.memory_suppressed:
+            return without_memory_tools(spec)
+        if spec.memory_opted_out and spec.memory_preference_available:
+            return with_authored_memory_tools(spec)
+        return spec
+
     register_mcp_routes(
         app,
         _publish_event=_publish_event,
@@ -10517,6 +10538,7 @@ def create_runner_app(
         terminal_registry=terminal_registry,
         wake_on_async_result=_wake_on_async_result,
         request_compaction=_request_session_compaction,
+        memory_dispatch_spec=_memory_dispatch_spec,
     )
 
     async def _catch_up_scan() -> None:

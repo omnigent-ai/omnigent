@@ -5930,6 +5930,7 @@ async def test_codex_tui_recovery_preserves_live_control_plane(
     from unittest.mock import AsyncMock
 
     from omnigent.harnesses.codex_native.bridge import CodexNativeBridgeState
+    from omnigent.memory_availability import with_memory_preference, without_memory_tools
     from omnigent.runner.native import orchestration as native
     from omnigent.runner.native.orchestration import (
         _CodexNativeLaunchConfig,
@@ -5978,22 +5979,18 @@ async def test_codex_tui_recovery_preserves_live_control_plane(
         id="terminal_codex_main", type="terminal", session_id=session_id, name="Codex"
     )
     launch_result = _CodexNativeTuiLaunch(fake_view, None, None)
-    launch = AsyncMock(
-        side_effect=RuntimeError("TUI launch failed") if launch_fails else None,
-        return_value=launch_result,
-    )
+    launch = AsyncMock(return_value=launch_result)
     monkeypatch.setattr(native, "_launch_codex_native_tui", launch)
-    spec = AgentSpec(spec_version=1, memory_preference_available=True)
+    spec = with_memory_preference(without_memory_tools(AgentSpec(spec_version=1), opted_out=True))
     bundle = tmp_path / "bundle"
-    native._ensure_orchestrator_skills_in_bundle(bundle, spec)
     import_skill = bundle / "skills" / "import-memory"
-    assert import_skill.is_symlink()
     relay = AsyncMock()
+    enabled = True
     transport = httpx.MockTransport(
         lambda request: httpx.Response(
             200,
             json=(
-                {"enabled": False}
+                {"enabled": enabled}
                 if request.url.path == "/v1/settings/managed-memory"
                 else {"features": {}}
             ),
@@ -6001,6 +5998,28 @@ async def test_codex_tui_recovery_preserves_live_control_plane(
     )
     try:
         async with httpx.AsyncClient(transport=transport, base_url="http://ap.example") as client:
+            result = await native._auto_create_codex_terminal(
+                session_id,
+                cast(Any, None),
+                lambda *_: None,
+                agent_spec=spec,
+                bundle_dir=bundle,
+                server_client=client,
+                ensure_comment_relay=relay,
+            )
+            assert result is fake_view
+            assert import_skill.is_symlink()
+            relay.assert_awaited_once_with(
+                session_id,
+                explicit_bridge_dir=bridge_dir,
+                await_notify=False,
+                memory_suppressed=False,
+            )
+            enabled = False
+            relay.reset_mock()
+            launch.reset_mock()
+            if launch_fails:
+                launch.side_effect = RuntimeError("TUI launch failed")
             if launch_fails:
                 with pytest.raises(RuntimeError, match="TUI launch failed"):
                     await native._auto_create_codex_terminal(

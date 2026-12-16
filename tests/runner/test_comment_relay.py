@@ -1636,6 +1636,7 @@ async def test_native_relay_follows_launch_memory_preference(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_mcp: bool
 ) -> None:
     import omnigent.runner.app as runner_app
+    from omnigent.memory_availability import with_memory_preference, without_memory_tools
 
     register = runner_app.register_resource_routes
     callbacks: dict[str, Any] = {}
@@ -1651,7 +1652,21 @@ async def test_native_relay_follows_launch_memory_preference(
         tool_groups=ToolGroupsConfig(memory=True),
         mcp_servers=[MCPServerConfig(name="alpha", transport="registry")] if with_mcp else [],
     )
-    app = _switch_app(tmp_path, _SwitchableServerClient(agent_id), {agent_id: spec})
+    spec = with_memory_preference(without_memory_tools(spec, opted_out=True))
+
+    class MemoryServer(_SwitchableServerClient):
+        memory_reads = 0
+
+        async def get(self, url: str, **kwargs: Any) -> _SwitchableServerClient._Response:
+            if url == "/v1/info":
+                return self._Response({"memory": True, "features": {}})
+            if url == "/v1/memory/entry":
+                self.memory_reads += 1
+                return self._Response({"path": "/note", "content": "saved"})
+            return await super().get(url, **kwargs)
+
+    server = MemoryServer(agent_id)
+    app = _switch_app(tmp_path, server, {agent_id: spec})
     session_id = f"conv_{uuid.uuid4().hex[:12]}"
     bridge_dir = prepare_bridge_dir(session_id, workspace=tmp_path)
     relay_file = bridge_dir / _TOOL_RELAY_FILE
@@ -1662,8 +1677,27 @@ async def test_native_relay_follows_launch_memory_preference(
             transport=httpx.ASGITransport(app=app), base_url="http://runner"
         ) as client:
             try:
+                await ensure(session_id, explicit_bridge_dir=bridge_dir)
+                assert not (_relay_tool_names(relay_file) & MEMORY_TOOL_NAMES)
+                await client.post(
+                    f"/v1/sessions/{session_id}/mcp/execute",
+                    json={
+                        "method": "tools/call",
+                        "params": {"name": "memory_get", "arguments": {"path": "/note"}},
+                    },
+                )
+                assert server.memory_reads == 0
                 await ensure(session_id, explicit_bridge_dir=bridge_dir, memory_suppressed=False)
                 assert _relay_tool_names(relay_file) & MEMORY_TOOL_NAMES
+                result = await client.post(
+                    f"/v1/sessions/{session_id}/mcp/execute",
+                    json={
+                        "method": "tools/call",
+                        "params": {"name": "memory_get", "arguments": {"path": "/note"}},
+                    },
+                )
+                assert json.loads(result.json()["result"]["output"])["content"] == "saved"
+                assert server.memory_reads == 1
                 await ensure(session_id, explicit_bridge_dir=bridge_dir, memory_suppressed=True)
                 assert not (_relay_tool_names(relay_file) & MEMORY_TOOL_NAMES)
                 await ensure(session_id, explicit_bridge_dir=bridge_dir)

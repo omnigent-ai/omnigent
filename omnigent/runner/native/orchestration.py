@@ -3089,11 +3089,7 @@ async def _auto_create_pi_terminal(
         )
         from omnigent.tools.browser_agent_tools import filter_native_relay_browser_tools
 
-        spec_for_tools = _unwrap_resolved_spec(agent_spec)
-        if memory_preference is not False and spec_for_tools is not None:
-            from omnigent.memory_availability import without_memory_tools
-
-            spec_for_tools = without_memory_tools(spec_for_tools)
+        spec_for_tools = _unwrap_resolved_spec(_memory_skill_spec(agent_spec, memory_preference))
         relay_tools = filter_workflow_tool_schemas(
             build_native_relay_tool_schemas(spec_for_tools),
             enabled=await server_workflows_enabled(server_client),
@@ -8430,7 +8426,10 @@ async def _native_startup_instructions(
             None
             if memory_suppressed
             else await memory_startup_guidance(
-                server_client, session_id, agent_spec, workspace=workspace
+                server_client,
+                session_id,
+                _memory_skill_spec(agent_spec, False),
+                workspace=workspace,
             )
         ),
         latest_session_instructions(session_id),
@@ -8498,7 +8497,9 @@ async def _claude_auto_memory_env(
         return {}
     if _CLAUDE_AUTO_MEMORY_OFF_ENV in os.environ:
         return {}
-    has_memory = await _session_has_omnigent_memory(agent_spec, server_client)
+    has_memory = await _session_has_omnigent_memory(
+        _memory_skill_spec(agent_spec, opted_out), server_client
+    )
     return {_CLAUDE_AUTO_MEMORY_OFF_ENV: "1"} if has_memory else {}
 
 
@@ -8536,10 +8537,14 @@ def _memory_skill_spec(
 ) -> AgentSpec | ResolvedSpec | None:
     """Suppress framework memory skills when the launch cannot use managed memory."""
     spec = _unwrap_resolved_spec(agent_spec)
-    if opted_out is False or spec is None:
+    if spec is None:
         return agent_spec
-    from omnigent.memory_availability import without_memory_tools
+    from omnigent.memory_availability import with_authored_memory_tools, without_memory_tools
 
+    if opted_out is False:
+        if spec.memory_opted_out and spec.memory_preference_available:
+            return with_authored_memory_tools(spec)
+        return agent_spec
     return without_memory_tools(spec)
 
 
@@ -8577,7 +8582,9 @@ async def _codex_own_memory_launch(
         return [_CODEX_OWN_MEMORY_OFF_OVERRIDE], None
     if opted_out:
         return [], None
-    if not await _session_has_omnigent_memory(agent_spec, server_client):
+    if not await _session_has_omnigent_memory(
+        _memory_skill_spec(agent_spec, opted_out), server_client
+    ):
         return [], None
     from omnigent.inner.codex_executor import _codex_home_config_source_from_env
 

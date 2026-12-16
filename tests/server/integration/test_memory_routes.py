@@ -460,8 +460,15 @@ async def test_bundle_download_offers_search_for_a_backend_that_can_search(
     url = f"/v1/sessions/{session['id']}/agent/contents"
 
     enabled = await auth_client.get(url, headers=ALICE)
+    saved = await auth_client.put(
+        "/v1/settings/managed-memory", headers=ALICE, json={"enabled": False}
+    )
+    opted_out = await auth_client.get(url, headers=ALICE)
     auth_app.state.feature_flags = resolve_feature_flags({})
     disabled = await auth_client.get(url, headers=ALICE)
 
+    assert saved.status_code == 200
     assert enabled.headers[MEMORY_SEARCH_HEADER] == "1"
+    assert opted_out.headers[MEMORY_HEADER] == "0"
+    assert opted_out.headers[MEMORY_SEARCH_HEADER] == "1"
     assert disabled.headers[MEMORY_SEARCH_HEADER] == "0"

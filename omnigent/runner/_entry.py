@@ -1827,7 +1827,7 @@ def _load_agent_spec_bundle(
             spec = without_memory_tools(
                 spec, opted_out=resp.headers.get(MEMORY_OPT_OUT_HEADER) == "1"
             )
-        elif resp.headers.get(MEMORY_SEARCH_HEADER) != "1":
+        if resp.headers.get(MEMORY_SEARCH_HEADER) != "1":
             spec = without_memory_search(spec)
         if resp.headers.get(MEMORY_PREFERENCE_HEADER) == "1":
             spec = with_memory_preference(spec)

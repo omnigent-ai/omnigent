@@ -462,6 +462,7 @@ def register_agent_routes(
             )
         memory_available = getattr(request.app.state, "memory_available", None)
         memory_on = memory_available is not None and memory_available()
+        memory_backend_on = memory_on
         settings_store = getattr(request.app.state, "user_settings_store", None)
         owner_lookup: list[str | None] = []
 
@@ -538,7 +539,9 @@ def register_agent_routes(
         memory_search_available = getattr(request.app.state, "memory_search_available", None)
         selection_headers[MEMORY_SEARCH_HEADER] = (
             "1"
-            if memory_on and memory_search_available is not None and memory_search_available()
+            if memory_backend_on
+            and memory_search_available is not None
+            and memory_search_available()
             else "0"
         )
         return Response(
