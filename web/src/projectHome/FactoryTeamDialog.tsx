@@ -1117,7 +1117,14 @@ function IdentityPane({
             agentId={agentId}
             agentSelectionSupported={agentSelectionSupported}
             ownerSet={identity.owner_set}
-            permission={identity}
+            permission={
+              !access.owner ||
+              (agentId === identityAgentId(identity) &&
+                overrides.harness === identity.session_overrides.harness &&
+                overrides.host_id === identity.session_overrides.host_id)
+                ? identity
+                : undefined
+            }
             onAgentChange={(next) => {
               setAgentId(next);
               setSaved(null);

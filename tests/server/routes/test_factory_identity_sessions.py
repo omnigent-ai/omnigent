@@ -4212,7 +4212,11 @@ async def _project_without_agents(client: Any, db_uri: str) -> tuple[str, str]:
 
 @pytest.mark.parametrize("skips_approval", [False, True])
 async def test_default_agent_checks_modes_until_suppressed(
-    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, skips_approval: bool
+    client_for: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    skips_approval: bool,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     if skips_approval:
         monkeypatch.setitem(
@@ -4235,12 +4239,29 @@ async def test_default_agent_checks_modes_until_suppressed(
         assert stored is not None and "permission_mode" not in stored.session_overrides
         return
     assert saved.status_code == 200, saved.text
+    assert saved.json()["effective_harness"] == "claude-native"
+    assert saved.json()["effective_permission_mode"] == "plan"
+    assert set(saved.json()["available_permission_modes"]) == {
+        "default",
+        "plan",
+        "auto",
+        "acceptEdits",
+    }
     incompatible = await client.patch(
         url, json={"session_overrides": {"permission_mode": "read-only"}}, headers=HEADERS
     )
     assert incompatible.status_code == 400 and "claude-native" in incompatible.text
     client._transport.app.state.suppressed_agent_names = {CLAUDE_NATIVE_AGENT_NAME}
-    assert (await client.get(url, headers=HEADERS)).json()["saved_permission_mode"] == "plan"
+    with caplog.at_level("INFO", logger="omnigent.factory.identities"):
+        unavailable = (await client.get(url, headers=HEADERS)).json()
+    assert any(
+        record.levelname == "INFO"
+        and record.exc_info is None
+        and "Could not resolve permission display" in record.message
+        for record in caplog.records
+    )
+    assert unavailable["saved_permission_mode"] == "plan"
+    assert unavailable["effective_harness"] is None
     refused = await client.patch(
         url,
         json={
@@ -4272,15 +4293,60 @@ async def test_default_agent_checks_modes_until_suppressed(
     assert inherited.status_code == 200, inherited.text
 
 
-@pytest.mark.parametrize("bundle", ["missing", "corrupt", "truncated"])
+@pytest.mark.parametrize(
+    "bundle",
+    [
+        "missing",
+        "corrupt",
+        "truncated",
+        "cold",
+        "cold-native",
+        "transient",
+        "cache-recovery",
+        "derive-error",
+    ],
+)
 async def test_a_role_whose_agent_bundle_is_unreadable_refuses_a_changed_mode(
-    client_for: Any, db_uri: str, tmp_path: Path, bundle: str
+    client_for: Any,
+    db_uri: str,
+    tmp_path: Path,
+    bundle: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
+    from unittest.mock import Mock, patch
+
+    from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
+
     client = client_for("factory")
+    cache = client._transport.app.state.factory.agent_cache
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
     # The agent row exists, but its stored bundle is absent or not a tarball.
+    cold = bundle in {"cold", "cold-native"}
+    transient = bundle in {"transient", "cache-recovery"}
+    inherited_mode = cold or bundle in {"derive-error", "cache-recovery"}
     SqlAlchemyAgentStore(db_uri).create(
-        BROKEN_AGENT_ID, "broken-agent", f"{BROKEN_AGENT_ID}/bundle"
+        BROKEN_AGENT_ID,
+        CODEX_NATIVE_AGENT_NAME if bundle == "cold-native" else "broken-agent",
+        f"{BROKEN_AGENT_ID}/bundle",
+    )
+    if cold or transient or bundle == "derive-error":
+        LocalArtifactStore(str(tmp_path / "artifacts")).put(
+            f"{BROKEN_AGENT_ID}/bundle",
+            bundle_files({"config.yaml": _spec("broken-agent", "harness: codex-native")}),
+        )
+    if bundle == "derive-error":
+        from omnigent.factory import identities
+
+        cache.load_spec(BROKEN_AGENT_ID, f"{BROKEN_AGENT_ID}/bundle")
+        monkeypatch.setattr(
+            identities,
+            "_derive_terminal_launch_args_from_spec",
+            Mock(side_effect=ValueError("invalid terminal arguments")),
+        )
+    cache.load_spec(IDENTITY_AGENT_ID, f"{IDENTITY_AGENT_ID}/bundle")
+    healthy = SqlAlchemyProjectIdentityStore(db_uri).create_identity(
+        project_id, actor_user_id=ALICE, name="Healthy", agent_id=IDENTITY_AGENT_ID
     )
     if bundle == "corrupt":
         LocalArtifactStore(str(tmp_path / "artifacts")).put(
@@ -4307,19 +4373,93 @@ async def test_a_role_whose_agent_bundle_is_unreadable_refuses_a_changed_mode(
         identity_id,
         actor_user_id=ALICE,
         agent_id=BROKEN_AGENT_ID,
-        session_overrides={"workspace": "/work/reviewer", "permission_mode": "plan"},
+        session_overrides={
+            "workspace": "/work/reviewer",
+            **({} if inherited_mode else {"permission_mode": "plan"}),
+        },
     )
     url = f"/v1/projects/{project_id}/identities/{identity_id}"
-    listed = await client.get(f"/v1/projects/{project_id}/identities", headers=HEADERS)
-    [role] = [item for item in listed.json()["data"] if item["id"] == identity_id]
-    assert role["saved_permission_mode"] == "plan"
-    refused = await client.patch(
-        url,
-        json={
-            "session_overrides": {"workspace": "/work/reviewer", "permission_mode": "read-only"}
-        },
-        headers=HEADERS,
+    with patch.object(cache, "load", side_effect=AssertionError("GET loaded from disk")) as load:
+        listed = await client.get(f"/v1/projects/{project_id}/identities", headers=HEADERS)
+        load.assert_not_called()
+    assert listed.status_code == 200, listed.text
+    [intact] = [item for item in listed.json()["data"] if item["id"] == healthy.id]
+    assert (intact["effective_harness"], intact["effective_permission_mode"]) == (
+        "claude-sdk",
+        "default",
     )
+    [role] = [item for item in listed.json()["data"] if item["id"] == identity_id]
+    assert role["saved_permission_mode"] == (None if inherited_mode else "plan")
+    assert role["effective_harness"] == ("codex-native" if bundle == "cold-native" else None)
+    assert role["effective_permission_mode"] is None
+    if bundle == "derive-error":
+        assert role["available_permission_modes"] == []
+        assert any(
+            record.exc_info and "Could not resolve permission display" in record.message
+            for record in caplog.records
+        )
+        return
+    offered = set(role["available_permission_modes"])
+    assert offered and not offered & APPROVAL_SKIPPING_PERMISSION_MODES
+    if cold:
+        assert "read-only" in offered
+        assert ("plan" in offered) == (bundle == "cold")
+        if bundle == "cold":
+            assert (
+                offered
+                == {mode for choices in PERMISSION_LAUNCH_ARGS.values() for mode in choices}
+                - APPROVAL_SKIPPING_PERMISSION_MODES
+            )
+        invalid = await client.patch(
+            url, json={"session_overrides": {"permission_mode": "plan"}}, headers=HEADERS
+        )
+        assert invalid.status_code == 400 and "codex-native" in invalid.text
+    changed_mode = {
+        "session_overrides": {"workspace": "/work/reviewer", "permission_mode": "read-only"}
+    }
+    real_load = cache.load
+    with patch.object(cache, "load", wraps=real_load) as load:
+        if transient:
+
+            def fail_once(*args: Any, **kwargs: Any):
+                if load.call_count == 1:
+                    raise OSError("agent temporarily unavailable")
+                return real_load(*args, **kwargs)
+
+            load.side_effect = fail_once
+        refused = await client.patch(url, json=changed_mode, headers=HEADERS)
+        if cold:
+            assert refused.status_code == 200, refused.text
+            assert refused.json()["effective_permission_mode"] == "read-only"
+            return
+        if transient:
+            assert refused.status_code == 400, refused.text
+            unavailable = await client.get(url, headers=HEADERS)
+            assert unavailable.status_code == 200, unavailable.text
+            assert unavailable.json()["available_permission_modes"] == []
+            assert load.call_count == 1
+            if bundle == "cache-recovery":
+                cache.load_spec(BROKEN_AGENT_ID, f"{BROKEN_AGENT_ID}/bundle")
+            else:
+                again = await client.patch(url, json=changed_mode, headers=HEADERS)
+                assert again.status_code == 200, again.text
+                assert again.json()["effective_permission_mode"] == "read-only"
+            listed = await client.get(f"/v1/projects/{project_id}/identities", headers=HEADERS)
+            assert listed.status_code == 200, listed.text
+            [role] = [item for item in listed.json()["data"] if item["id"] == identity_id]
+            assert role["effective_harness"] == "codex-native"
+            assert set(role["available_permission_modes"]) == {
+                "ask-for-approval",
+                "approve-for-me",
+                "read-only",
+            }
+            if bundle == "transient":
+                assert role["effective_permission_mode"] == "read-only"
+            assert load.call_count == 2
+            return
+        again = await client.patch(url, json=changed_mode, headers=HEADERS)
+        assert again.status_code == 400, again.text
+        assert load.call_count == 2
     assert refused.status_code == 400, refused.text
     assert "can't be read right now" in refused.text, refused.text
     stored = SqlAlchemyProjectIdentityStore(db_uri).get_identity(project_id, identity_id)
@@ -4329,6 +4469,15 @@ async def test_a_role_whose_agent_bundle_is_unreadable_refuses_a_changed_mode(
     )
     assert inherited.json()["saved_permission_mode"] is None
     assert inherited.status_code == 200, inherited.text
+    repaired_location = f"{BROKEN_AGENT_ID}/repaired"
+    LocalArtifactStore(str(tmp_path / "artifacts")).put(
+        repaired_location,
+        bundle_files({"config.yaml": _spec("repaired-agent", "harness: codex-native")}),
+    )
+    SqlAlchemyAgentStore(db_uri).update(BROKEN_AGENT_ID, bundle_location=repaired_location)
+    repaired = await client.patch(url, json=changed_mode, headers=HEADERS)
+    assert repaired.status_code == 200, repaired.text
+    assert repaired.json()["effective_permission_mode"] == "read-only"
 
 
 async def test_an_identity_session_keeps_its_role_mode_when_asked_for_automatic_review(
@@ -5427,6 +5576,12 @@ async def test_role_default_agent_matches_the_target_hosts_harnesses(
     assert placement.status_code == 200, placement.text
     started = await _start(client, project_id, identity_id)
     if codex_available:
+        with recorded_statements(db_uri) as statements:
+            listing = await client.get(f"/v1/projects/{project_id}/identities", headers=HEADERS)
+        [role] = [item for item in listing.json()["data"] if item["id"] == identity_id]
+        assert role["effective_harness"] == "codex-native"
+        assert role["effective_permission_mode"] == "approve-for-me"
+        assert len([sql for sql in statements if "FROM agents" in sql]) <= 2
         assert placement.json()["agent_name"] == f"{CODEX_NATIVE_AGENT_NAME} (server default)"
         assert started.status_code == 200, started.text
         session = app.state.factory.conversation_store.get_conversation(

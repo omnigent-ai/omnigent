@@ -395,6 +395,7 @@ class FactoryRuntime:
         )
         self.agent_store = agent_store
         self.agent_cache = agent_cache
+        self.identity_spec_failures: dict[tuple[int, str], tuple[int, str]] = {}
         self.artifact_store = artifact_store
         self.file_store = file_store
         self.comment_store = comment_store

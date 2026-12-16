@@ -175,7 +175,14 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
         limit: int = Query(default=IDENTITY_PAGE, ge=1, le=IDENTITY_PAGE_MAX),
     ) -> dict[str, Any]:
         """The project's identities, oldest first, and the one that receives routed events."""
-        result = await run(request, caller, identities.list_identities, after=after, limit=limit)
+        result = await run(
+            request,
+            caller,
+            identities.list_identities,
+            launch_request=request,
+            after=after,
+            limit=limit,
+        )
         result["lead_session_controls"] = True
         conversations = factory_for(request, caller.project.user_id).conversation_store
         for item in result["data"]:
@@ -245,7 +252,9 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
         request: Request, identity_id: IdentityId, caller: reader
     ) -> dict[str, Any]:
         """One identity; the Lead's id is ``orchestrator``."""
-        return await run(request, caller, identities.get_identity, identity_id)
+        return await run(
+            request, caller, identities.get_identity, identity_id, launch_request=request
+        )
 
     @router.patch(identity_path)
     async def update_identity(
@@ -288,7 +297,12 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
     ) -> dict[str, Any]:
         """Retire an identity so it starts no sessions; a Manager in person."""
         return await run(
-            request, caller, identities.retire_identity, identity_id, reason=body.reason
+            request,
+            caller,
+            identities.retire_identity,
+            identity_id,
+            reason=body.reason,
+            launch_request=request,
         )
 
     @router.post(identity_path + "/restore")
@@ -296,7 +310,9 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
         request: Request, identity_id: IdentityId, caller: manager_in_person
     ) -> dict[str, Any]:
         """Restore a retired identity; a Manager in person."""
-        return await run(request, caller, identities.restore_identity, identity_id)
+        return await run(
+            request, caller, identities.restore_identity, identity_id, launch_request=request
+        )
 
     @router.put("/projects/{project_id}/factory/router")
     async def set_router(

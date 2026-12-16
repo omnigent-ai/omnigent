@@ -229,11 +229,13 @@ async def test_a_rename_keeps_the_id_and_names_stay_unique(
         "harness": "claude-native",
         "permission_mode": "plan",
     }
-    owned = await client.patch(
-        _url(project_id, f"/{pm}"),
-        json={"agent_id": chosen_agent, "session_overrides": picked},
-        headers=AS_ALICE,
-    )
+    with recorded_statements(db_uri) as statements:
+        owned = await client.patch(
+            _url(project_id, f"/{pm}"),
+            json={"agent_id": chosen_agent, "session_overrides": picked},
+            headers=AS_ALICE,
+        )
+    assert len([sql for sql in statements if "FROM agents" in sql]) == 1
     assert owned.status_code == 200 and owned.json()["session_overrides"] == picked
     assert owned.json()["agent_id"] == chosen_agent
     bypass = {"permission_mode": "bypassPermissions"}

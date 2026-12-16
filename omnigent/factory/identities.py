@@ -59,13 +59,20 @@ from omnigent.factory.role_agents import (
     prepare_role_agent,
     role_agent_id,
 )
-from omnigent.factory.role_launch import role_create_permission_args
+from omnigent.factory.role_launch import role_create_permission_args, role_permission_args
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.session_overlay import with_project_defaults
 from omnigent.factory.ticket_store import parse_id
-from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
+from omnigent.native.permission_modes import (
+    APPROVAL_SKIPPING_PERMISSION_MODES,
+    PERMISSION_LAUNCH_ARGS,
+)
 from omnigent.server.auth import LEVEL_MANAGE
-from omnigent.server.launch_resolver import resolve_launch_harness
+from omnigent.server.launch_resolver import (
+    _derive_terminal_launch_args_from_spec,
+    _spec_harness,
+    resolve_launch_harness,
+)
 from omnigent.spec import AgentSpec
 
 _logger = logging.getLogger(__name__)
@@ -131,20 +138,32 @@ class _RoleAgents:
                 self.agents[agent.id] = agent
         return self.defaults[host_id]
 
-    def spec(self, agent: Agent) -> AgentSpec:
+    def spec(self, agent: Agent, *, memory_only: bool = False) -> AgentSpec | None:
+        failure_key = (current_workspace_id(), agent.id)
+        revision = (agent.version, agent.bundle_location)
+        failures = self.factory.identity_spec_failures
         if agent.id not in self.specs:
             cache = self.factory.agent_cache
             spec = None
             if cache is not None:
                 try:
-                    spec = cache.load_spec(
-                        agent.id, agent.bundle_location, expand_env=agent.operator_authored
+                    spec = (
+                        cache.peek_spec(agent.id, agent.bundle_location)
+                        if memory_only
+                        else cache.load_spec(
+                            agent.id, agent.bundle_location, expand_env=agent.operator_authored
+                        )
                     )
+                    if spec is not None:
+                        failures.pop(failure_key, None)
                 except Exception:
+                    failures[failure_key] = revision
                     _logger.exception("agent %r spec failed to load", agent.id)
             self.specs[agent.id] = spec
         spec = self.specs[agent.id]
         if spec is None:
+            if memory_only and failures.get(failure_key) != revision:
+                return None
             raise OmnigentError(
                 "This role's agent can't be read right now, so its permission mode can't be "
                 "checked. Leave it inherited or try again later.",
@@ -168,7 +187,9 @@ class _RoleAgents:
                     "or a server agent",
                     code=ErrorCode.INVALID_INPUT,
                 )
-            require_spec_keeps_approval(self.spec(agent), name)
+            spec = self.spec(agent)
+            assert spec is not None
+            require_spec_keeps_approval(spec, name)
         previous = current.session_overrides if current else {}
         proposed = overrides if overrides is not None else previous
         mode = proposed.get("permission_mode")
@@ -185,26 +206,93 @@ class _RoleAgents:
         ):
             return
         settings = with_project_defaults(proposed, self.project.config)
-        agent = self.resolve(selected if isinstance(selected, str) else None, settings)
+        harness, _ = self.launch(selected if isinstance(selected, str) else None, settings, name)
+        role_create_permission_args(harness, mode)
+
+    def launch(
+        self,
+        agent_id: str | None,
+        settings: Mapping[str, Any],
+        name: str,
+        *,
+        memory_only: bool = False,
+    ) -> tuple[str | None, AgentSpec | None]:
+        agent = self.resolve(agent_id, settings)
         if agent is None:
             raise OmnigentError(
                 "Choose an agent for this role before setting its permission mode, "
                 "or leave it inherited.",
                 code=ErrorCode.INVALID_INPUT,
             )
-        spec = self.spec(agent)
+        spec = self.spec(agent, memory_only=memory_only)
         override = settings.get("harness")
         if override is not None and not isinstance(override, str):
             raise OmnigentError("A role's harness must be a string", code=ErrorCode.INVALID_INPUT)
         harness = resolve_launch_harness(agent, override, spec)
-        require_spec_keeps_approval(spec, name, harness_override=harness)
-        role_create_permission_args(harness, mode)
+        if spec is not None:
+            require_spec_keeps_approval(spec, name, harness_override=harness)
+        return harness, spec
 
-
-def _permission_view(identity: ProjectIdentity) -> dict[str, Any]:
-    """The role's stored permission mode, which every reader sees."""
-    saved = identity.session_overrides.get("permission_mode")
-    return {"saved_permission_mode": saved if isinstance(saved, str) else None}
+    def permission_view(self, identity: ProjectIdentity, *, owner: bool) -> dict[str, Any]:
+        """Keep the saved choice visible even when the next start cannot be resolved."""
+        saved = identity.session_overrides.get("permission_mode")
+        view: dict[str, Any] = {
+            "saved_permission_mode": saved if isinstance(saved, str) else None,
+            "effective_harness": None,
+            "effective_permission_mode": None,
+            "available_permission_modes": [],
+        }
+        unknown = view.copy()
+        try:
+            settings = with_project_defaults(identity.session_overrides, self.project.config)
+            harness, spec = self.launch(
+                identity.agent_id, settings, identity.name, memory_only=True
+            )
+            view["effective_harness"] = harness
+            modes = PERMISSION_LAUNCH_ARGS.get(harness or "", {})
+            if spec is None and harness is None:
+                modes = {
+                    mode: args
+                    for choices in PERMISSION_LAUNCH_ARGS.values()
+                    for mode, args in choices.items()
+                }
+            view["available_permission_modes"] = [
+                mode
+                for mode, args in modes.items()
+                if mode not in APPROVAL_SKIPPING_PERMISSION_MODES
+                and (spec is None or args)
+                and (spec is not None or owner)
+            ]
+            if spec is None:
+                return view
+            mode = settings.get("permission_mode")
+            if mode is not None:
+                if not isinstance(mode, str):
+                    return view
+                args = role_create_permission_args(harness, mode)
+            else:
+                mode = (
+                    spec.executor.config.get("permission_mode")
+                    if _spec_harness(spec) == harness
+                    else None
+                )
+                if not modes:
+                    view["effective_permission_mode"] = mode
+                    return view
+                args = None
+                if mode is None and _spec_harness(spec) == harness:
+                    args = _derive_terminal_launch_args_from_spec(spec, headless_defaults=False)
+                args = args or role_permission_args(harness, mode)
+            view["effective_permission_mode"] = next(
+                (key for key, flags in modes.items() if flags == args), None
+            )
+        except OmnigentError as exc:
+            _logger.info("Could not resolve permission display for role %s: %s", identity.id, exc)
+            return unknown
+        except Exception:
+            _logger.exception("Could not resolve permission display for role %s", identity.id)
+            return unknown
+        return view
 
 
 def _require_level(
@@ -320,6 +408,7 @@ def _view(
     identity: ProjectIdentity,
     *,
     project: Project | None = None,
+    agents: _RoleAgents,
 ) -> dict[str, Any]:
     project = project or caller.project
     return {
@@ -329,8 +418,8 @@ def _view(
             router_identity(factory, project),
             owner=caller.is_owner,
         ),
-        **_permission_view(identity),
         "agent_is_role_copy": agent_is_role_copy(project, identity),
+        **agents.permission_view(identity, owner=caller.is_owner),
     }
 
 
@@ -340,9 +429,11 @@ def list_identities(
     *,
     after: str | None,
     limit: int,
+    launch_request: Request | None = None,
 ) -> dict[str, Any]:
     """One page of the project's identities, oldest first, and its router."""
     project = caller.project
+    agents = _RoleAgents(factory, project, launch_request)
     page = factory.identities.list_identities(project.id, after=after, limit=limit)
     complete = after is None and page.next_cursor is None
     all_identities = (
@@ -360,8 +451,8 @@ def list_identities(
                     router_id,
                     owner=caller.is_owner,
                 ),
-                **_permission_view(item),
                 "agent_is_role_copy": agent_is_role_copy(project, item),
+                **agents.permission_view(item, owner=caller.is_owner),
             }
             for item in page.items
         ],
@@ -389,12 +480,18 @@ def _reviewers_view(
 
 
 def get_identity(
-    factory: FactoryRuntime, caller: FactoryCaller, identity_id: str
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    identity_id: str,
+    *,
+    launch_request: Request | None = None,
 ) -> dict[str, Any]:
     identity = factory.identities.get_identity(caller.project.id, identity_id)
     if identity is None:
         raise _identity_not_found()
-    return _view(factory, caller, identity)
+    return _view(
+        factory, caller, identity, agents=_RoleAgents(factory, caller.project, launch_request)
+    )
 
 
 def create_identity(
@@ -451,7 +548,7 @@ def create_identity(
         identity_id=identity_id,
         minted_agent=minted,
     )
-    return _view(factory, caller, identity)
+    return _view(factory, caller, identity, agents=agents)
 
 
 def _own_copy_for_reset(factory: FactoryRuntime, project: Project, identity_id: str) -> str | None:
@@ -538,7 +635,7 @@ def update_identity(
     )
     if identity is None:
         raise _identity_not_found()
-    return _view(factory, caller, identity)
+    return _view(factory, caller, identity, agents=agents)
 
 
 def delete_identity(
@@ -564,6 +661,7 @@ def retire_identity(
     identity_id: str,
     *,
     reason: str,
+    launch_request: Request | None = None,
 ) -> dict[str, Any]:
     """Retire an identity: it keeps its row and name but starts no sessions."""
     _require_level(caller, LEVEL_MANAGE, "Retiring an identity", human_only=True)
@@ -579,11 +677,21 @@ def retire_identity(
     )
     if project is None:
         raise not_found()
-    return _view(factory, caller, identity, project=project)
+    return _view(
+        factory,
+        caller,
+        identity,
+        project=project,
+        agents=_RoleAgents(factory, project, launch_request),
+    )
 
 
 def restore_identity(
-    factory: FactoryRuntime, caller: FactoryCaller, identity_id: str
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    identity_id: str,
+    *,
+    launch_request: Request | None = None,
 ) -> dict[str, Any]:
     """Bring back a retired identity."""
     _require_level(caller, LEVEL_MANAGE, "Restoring an identity", human_only=True)
@@ -592,7 +700,13 @@ def restore_identity(
     if identity is None:
         raise _identity_not_found()
     if identity.is_lead:
-        return _view(factory, caller, identity, project=project)
+        return _view(
+            factory,
+            caller,
+            identity,
+            project=project,
+            agents=_RoleAgents(factory, project, launch_request),
+        )
     restored = factory.settings.set_retired(
         project.id,
         identity.id,
@@ -602,7 +716,13 @@ def restore_identity(
     )
     if restored is None:
         raise not_found()
-    return _view(factory, caller, identity, project=restored)
+    return _view(
+        factory,
+        caller,
+        identity,
+        project=restored,
+        agents=_RoleAgents(factory, restored, launch_request),
+    )
 
 
 def set_router(

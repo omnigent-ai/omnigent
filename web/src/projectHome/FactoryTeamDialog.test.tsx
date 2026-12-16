@@ -1,9 +1,10 @@
 // Guards Factory Team editing, permissions and role-session navigation.
+import type * as SidebarData from "@/hooks/useSidebarData";
 import type * as NewChatModule from "@/shell/NewChatDialog";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
@@ -28,9 +29,10 @@ vi.mock("@/shell/NewChatDialog", async (importOriginal) => ({
 vi.mock("@/projectHome/ProjectKanbanBoard", () => ({
   ProjectKanbanBoard: () => <p data-testid="sessions-board">Sessions</p>,
 }));
-// The owner's agent picker; a Manager's dialog must never ask for it.
-const agentsMock = vi.hoisted(() => vi.fn());
-vi.mock("@/hooks/useAvailableAgents", () => ({ useAvailableAgents: agentsMock }));
+vi.mock("@/hooks/useSidebarData", async (original) => ({
+  ...(await original<typeof SidebarData>()),
+  useSidebarData: () => ({ mine: { data: { pages: [] } } }),
+}));
 const AGENTS = [
   {
     id: "ag_claude",
@@ -204,6 +206,8 @@ function serve({
   ): Promise<Reply> {
     const fromOverride = await override?.(method, path, body, headers, search);
     if (fromOverride) return fromOverride;
+    if (path === "/v1/agents") return [200, list(search.has("scope") ? [] : AGENTS)];
+    if (path === "/v1/harnesses") return [200, list([])];
     if (betaAvailable && path === `${PROJECT}/kpis/values`) {
       const identityId = search.get("identity_id");
       if (identityId === null) return [200, kpiValues([])];
@@ -448,11 +452,6 @@ const writes = (recorded: Recorded[]) => recorded.filter((call) => call.method !
 /** The Lead's instructions are its Charter; every other role's are its Instructions. */
 const fieldFor = (memberName: string) => (memberName === "Lead" ? "Charter" : "Instructions");
 
-beforeEach(() => {
-  agentsMock.mockReset();
-  agentsMock.mockReturnValue({ data: AGENTS, isSuccess: true, isPlaceholderData: false });
-});
-
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
@@ -496,21 +495,23 @@ const PLACED = {
 
 describe("a role's session settings", () => {
   it("shows decorative agent icons without changing option names or requesting more data", async () => {
-    const recorded = serve({ owned: true, projectConfig: { agent_id: "ag_claude" } });
-    agentsMock.mockReturnValue({
-      data: [
-        ...AGENTS,
-        {
-          id: "ag_opencode",
-          name: "opencode",
-          display_name: "OpenCode",
-          harness: "opencode-native",
-        },
-        { id: "ag_pi", name: "pi", display_name: "Pi", harness: "pi-native" },
-        { id: "ag_custom", name: "custom", display_name: "Custom agent", harness: null },
-      ],
-      isSuccess: true,
-      isPlaceholderData: false,
+    const recorded = serve({
+      owned: true,
+      projectConfig: { agent_id: "ag_claude" },
+      override: (_, path) =>
+        path === "/v1/agents"
+          ? [
+              200,
+              {
+                data: [
+                  ...AGENTS,
+                  { id: "ag_opencode", name: "opencode-native-ui", harness: "opencode-native" },
+                  { id: "ag_pi", name: "pi-native-ui", harness: "pi-native" },
+                  { id: "ag_custom", name: "custom agent", harness: null },
+                ],
+              },
+            ]
+          : undefined,
     });
     const settings = renderSettings("ag_codex", {});
     const trigger = within(settings).getByRole("combobox", { name: "Agent" });
@@ -539,7 +540,7 @@ describe("a role's session settings", () => {
     const custom = screen.getByRole("option", { name: "Custom agent" });
     expect(custom.querySelector("svg.lucide-bot")).toHaveAttribute("aria-hidden", "true");
     expect(screen.getAllByRole("option")).toHaveLength(8);
-    expect(recorded.map((call) => [call.method, call.path])).toEqual([["GET", PROJECT]]);
+    expect(recorded.filter((call) => call.path === "/v1/agents")).toHaveLength(1);
   });
 
   it.each([{}, { agent_id: "ag_missing" }])(
@@ -605,7 +606,12 @@ describe("a role's session settings", () => {
           ...(redacted ? { model: "gpt-5" } : PLACED.session_overrides),
           ...(legacyAgent ? { agent_id: PLACED.agent_id } : {}),
         },
-        saved_permission_mode: "approve-for-me",
+        ...(!legacyAgent && { saved_permission_mode: "approve-for-me" }),
+        ...(redacted && {
+          effective_harness: "codex-native",
+          effective_permission_mode: "approve-for-me",
+          available_permission_modes: ["read-only", "ask-for-approval", "approve-for-me"],
+        }),
       };
       const recorded = serve({ owned: false, level: MANAGER, identities: [LEAD, role] });
       renderHome();
@@ -616,11 +622,20 @@ describe("a role's session settings", () => {
           (call) => call.method === "GET" && call.path.startsWith(`${PROJECT}/identities`),
         )?.path,
       ).toBe(`${PROJECT}/identities?limit=100`);
-      expect(within(dialog).getByText("Set by owner: Agent, Workspace.")).toBeInTheDocument();
-      expect(within(dialog).getByText("Saved: approve-for-me")).toBeInTheDocument();
-      expect(
-        within(dialog).getByText("Only the project owner can change this."),
-      ).toBeInTheDocument();
+      if (legacyAgent) {
+        expect(dialog).toHaveTextContent("Set by owner: Agent, Permission mode, Workspace.");
+      } else {
+        expect(dialog).toHaveTextContent("Set by owner: Agent, Workspace.");
+        expect(dialog).toHaveTextContent("Saved: approve-for-me");
+        expect(dialog).toHaveTextContent("Only the project owner can change this.");
+      }
+      if (redacted) {
+        expect(dialog).toHaveTextContent("Harness: codex-native");
+        expect(dialog).toHaveTextContent("Effective permission mode: approve-for-me");
+        expect(dialog).toHaveTextContent(
+          "Available modes: read-only, ask-for-approval, approve-for-me",
+        );
+      }
       expect(dialog).not.toHaveTextContent("ag_codex");
 
       expect(within(dialog).getByRole("textbox", { name: "Model" })).toHaveValue("gpt-5");
@@ -631,7 +646,7 @@ describe("a role's session settings", () => {
         expect(dialog).not.toHaveTextContent(key);
       }
       expect(dialog).not.toHaveTextContent("/work/design");
-      expect(agentsMock).not.toHaveBeenCalled();
+      expect(recorded.some((call) => call.path.startsWith("/v1/agents"))).toBe(false);
 
       fireEvent.change(within(dialog).getByRole("textbox", { name: "Model" }), {
         target: { value: "gpt-5.1" },
@@ -775,19 +790,29 @@ describe("a role's session settings", () => {
       agent_id: "ag_claude",
       session_overrides: { permission_mode: "plan", workspace: "/work/design" },
       saved_permission_mode: "plan",
+      effective_harness: "claude-native",
+      effective_permission_mode: "plan",
+      available_permission_modes: ["plan", "acceptEdits"],
     };
-    const recorded = serve({ owned: true, identities: [LEAD, supported] });
+    const unreadable = {
+      ...REVIEWER,
+      agent_id: "ag_missing",
+      session_overrides: { permission_mode: "plan" },
+      saved_permission_mode: "plan",
+      effective_harness: null,
+      effective_permission_mode: null,
+      available_permission_modes: [],
+    };
+    const recorded = serve({ owned: true, identities: [LEAD, supported, unreadable] });
     renderHome();
     const dialog = await openTeam();
     pick(dialog, "Designer");
     expect(await optionsOf(dialog, "Permission mode")).toEqual([
       "Project / agent default",
-      "Manual",
       "Plan",
       "Accept edits",
-      "Auto",
     ]);
-
+    expect(recorded.some((call) => call.path === "/v1/agents")).toBe(true);
     await pickOption(dialog, "Permission mode", "Accept edits");
     fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
     await waitFor(() => expect(writes(recorded)).toHaveLength(1));
@@ -801,6 +826,13 @@ describe("a role's session settings", () => {
     expect(JSON.parse(writes(recorded)[1].body!)).toEqual({
       session_overrides: { workspace: "/work/design" },
     });
+    await within(dialog).findByTestId("factory-team-saved");
+    pick(dialog, "Reviewer");
+    expect(within(dialog).getByRole("combobox", { name: "Permission mode" })).toBeDisabled();
+    fireEvent.click(await within(dialog).findByRole("button", { name: "Remove permission_mode" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(writes(recorded)).toHaveLength(3));
+    expect(JSON.parse(writes(recorded)[2].body!)).toEqual({ session_overrides: {} });
   });
 
   it("never offers a stored mode that skips approval, even one an older server kept", async () => {
@@ -899,8 +931,10 @@ describe("a role's session settings", () => {
   });
 
   it("keeps session settings read-only while discovery is incomplete", async () => {
-    agentsMock.mockReturnValue({ data: AGENTS, isSuccess: true, isPlaceholderData: true });
-    serve({ owned: true });
+    serve({
+      owned: true,
+      override: (_, path) => (path === "/v1/agents" ? new Promise<Reply>(() => {}) : undefined),
+    });
     const dialog = renderSettings(PLACED.agent_id, PLACED.session_overrides);
     expect(within(dialog).getByRole("combobox", { name: "Agent" })).toBeDisabled();
     expect(within(dialog).getByRole("combobox", { name: "Permission mode" })).toBeDisabled();
