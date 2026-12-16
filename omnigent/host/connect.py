@@ -143,6 +143,8 @@ from omnigent.host.frames import (
     HostMcpToolsResultFrame,
     HostModelOptionsFrame,
     HostModelOptionsResultFrame,
+    HostPermissionPolicyFrame,
+    HostPermissionPolicyResultFrame,
     HostPluginsFrame,
     HostPluginsResultFrame,
     HostProbeAccountsFrame,
@@ -293,6 +295,7 @@ if TYPE_CHECKING:
     from omnigent.host.chrome_profile_setup import ChromeProfileSetup, SetupOutcome
     from omnigent.host.chrome_sign_in_copy import SignInCopier
     from omnigent.host.mcp_tools import HostMcpTools
+    from omnigent.host.permission_policy import HostPermissionPolicies
     from omnigent.host.workspace_binding import WorkspaceSocketBinding
     from omnigent.host.workspace_service import WorkspaceSocket
     from omnigent.workspace_fs import WorkspaceReader
@@ -1545,6 +1548,8 @@ class HostProcess:
         self._mcp_inventory = HostMcpInventory()
         # Built on first use: its imports are not needed to reach the server.
         self._mcp_tools: HostMcpTools | None = None
+        # Built on first use, like the MCP tools probe: it imports the Genie executor.
+        self._permission_policies: HostPermissionPolicies | None = None
         # Retain the host's refreshable auth context after the first tunnel
         # handshake so runner launches can reuse its warm bearer. Failed or
         # unavailable resolution is not latched, allowing a later reconnect
@@ -4948,6 +4953,29 @@ class HostProcess:
             )
         return HostMcpToolsResultFrame(request_id=frame.request_id, status="ok", **result)
 
+    async def _handle_permission_policy(
+        self, frame: HostPermissionPolicyFrame
+    ) -> HostPermissionPolicyResultFrame:
+        """Which of ``frame.harness``'s permission modes this machine's admin policy forbids."""
+        if self._permission_policies is None:
+            from omnigent.host.permission_policy import HostPermissionPolicies
+
+            self._permission_policies = HostPermissionPolicies()
+        try:
+            forbidden = await self._permission_policies.forbidden_modes(frame.harness)
+        except Exception:  # an unread policy greys out nothing
+            _logger.warning("permission policy probe failed for %s", frame.harness, exc_info=True)
+            forbidden = None
+        if forbidden is None:
+            return HostPermissionPolicyResultFrame(
+                request_id=frame.request_id,
+                status="failed",
+                error="the permission policy couldn't be read",
+            )
+        return HostPermissionPolicyResultFrame(
+            request_id=frame.request_id, status="ok", forbidden_modes=forbidden
+        )
+
     def _fetch_skill_bundle(self, frame: HostSkillsFrame) -> httpx.Response:
         """Read the bound session bundle using this host's existing credentials."""
         from urllib.parse import quote
@@ -7345,6 +7373,9 @@ class HostProcess:
         elif isinstance(frame, HostMcpToolsFrame):
             tools_result = await self._handle_mcp_tools(frame)
             await self._send_text(ws, self._encode_frame(tools_result))
+        elif isinstance(frame, HostPermissionPolicyFrame):
+            policy_result = await self._handle_permission_policy(frame)
+            await self._send_text(ws, self._encode_frame(policy_result))
         elif isinstance(frame, HostHarnessStartupFrame):
             startup_result = await asyncio.to_thread(self._handle_harness_startup, frame)
             await self._send_text(ws, self._encode_frame(startup_result))

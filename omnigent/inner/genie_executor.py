@@ -26,16 +26,22 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import json
 import logging
 import os
+import tempfile
 from collections.abc import AsyncIterator, Mapping
+from pathlib import Path
 from typing import Any
 
 from omnigent._platform import resolve_cli_binary
+from omnigent.inner._subprocess_lifecycle import terminate_subprocess
 from omnigent.inner.codex_executor import (
     CodexElicitationHandler,
     CodexExecutor,
+    _codex_home_config_source_from_env,
     _CodexAppServerSession,
+    _populate_codex_home_config,
 )
 from omnigent.inner.executor import ExecutorConfig, ExecutorEvent, Message, ToolSpec
 from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
@@ -196,6 +202,14 @@ async def _admin_policy(session: _CodexAppServerSession) -> dict[str, frozenset[
             "genie: configRequirements/read failed; sending the mode as is", exc_info=True
         )
         return {}
+    return _parse_admin_policy(response)
+
+
+def _parse_admin_policy(response: Mapping[str, Any]) -> dict[str, frozenset[str]]:
+    """The allowed values per thread/start key in a ``configRequirements/read`` reply.
+
+    A key the policy doesn't bound, or a reply without requirements, is absent.
+    """
     result = response.get("result")
     requirements = result.get("requirements") if isinstance(result, dict) else None
     if not isinstance(requirements, dict):
@@ -206,6 +220,17 @@ async def _admin_policy(session: _CodexAppServerSession) -> dict[str, frozenset[
         if isinstance(values, list):
             allowed[key] = frozenset(v for v in values if isinstance(v, str))
     return allowed
+
+
+def _disallowed_by_admin_policy(
+    settings: Mapping[str, str], allowed: Mapping[str, frozenset[str]]
+) -> list[str]:
+    """The thread/start keys of ``settings`` whose value Genie's admin policy disallows."""
+    return [
+        key
+        for key, value in settings.items()
+        if (values := allowed.get(key)) is not None and value not in values
+    ]
 
 
 def _within_admin_policy(
@@ -219,25 +244,154 @@ def _within_admin_policy(
     Genie's own setting applies.
     """
     permitted: dict[str, str | None] = dict(settings)
-    sandboxes = allowed.get("sandbox")
-    sandbox = settings.get("sandbox")
-    if sandboxes is not None and sandbox is not None and sandbox not in sandboxes:
-        rank = _SANDBOX_RANK.get(sandbox, 0)
-        narrower = [m for m in sandboxes if _SANDBOX_RANK.get(m, rank) < rank]
-        widest = max(narrower, key=_SANDBOX_RANK.__getitem__, default="read-only")
-        logger.warning(
-            "genie: the admin policy doesn't allow sandbox %r; using %r", sandbox, widest
-        )
-        permitted["sandbox"] = widest
-    for key in ("approvalPolicy", "approvalsReviewer"):
-        values = allowed.get(key)
-        value = settings.get(key)
-        if values is not None and value is not None and value not in values:
+    for key in _disallowed_by_admin_policy(settings, allowed):
+        value = settings[key]
+        if key == "sandbox":
+            rank = _SANDBOX_RANK.get(value, 0)
+            narrower = [m for m in allowed[key] if _SANDBOX_RANK.get(m, rank) < rank]
+            widest = max(narrower, key=_SANDBOX_RANK.__getitem__, default="read-only")
+            logger.warning(
+                "genie: the admin policy doesn't allow sandbox %r; using %r", value, widest
+            )
+            permitted[key] = widest
+        else:
             logger.warning(
                 "genie: the admin policy doesn't allow %s %r; leaving it to Genie", key, value
             )
             permitted[key] = None
     return permitted
+
+
+# Why the New Chat picker greys out a mode: the first of its settings the policy disallows.
+_FORBIDDEN_MODE_REASONS = {
+    ("sandbox", "danger-full-access"): "Your Genie admin policy doesn't allow full access",
+    ("sandbox", "workspace-write"): "Your Genie admin policy doesn't allow edits in the workspace",
+    ("approvalPolicy", "never"): "Your Genie admin policy requires approvals",
+    ("approvalPolicy", "on-request"): "Your Genie admin policy doesn't allow asking on request",
+    ("approvalsReviewer", "auto_review"): "Your Genie admin policy doesn't allow Genie's reviewer",
+    ("approvalsReviewer", "user"): "Your Genie admin policy requires Genie's reviewer",
+}
+
+
+def genie_forbidden_permission_modes(allowed: Mapping[str, frozenset[str]]) -> dict[str, str]:
+    """The Genie permission modes an admin policy forbids, each with a short reason.
+
+    A mode is forbidden when the policy disallows any of its thread/start settings, the
+    same rule :func:`_within_admin_policy` narrows a session's mode by at thread start.
+
+    :param allowed: What the policy allows per thread/start key, as
+        :func:`_parse_admin_policy` reads it, e.g. ``{"sandbox": frozenset({"read-only"})}``.
+    :returns: Mode id to reason, e.g. ``{"full-access": "Your Genie admin policy ..."}``.
+    """
+    forbidden: dict[str, str] = {}
+    for mode, settings in _GENIE_THREAD_START_SETTINGS.items():
+        disallowed = _disallowed_by_admin_policy(settings, allowed)
+        if disallowed:
+            key = disallowed[0]
+            forbidden[mode] = _FORBIDDEN_MODE_REASONS.get(
+                (key, settings[key]), "Your Genie admin policy doesn't allow this mode"
+            )
+    return forbidden
+
+
+_POLICY_PROBE_TIMEOUT_S = 10.0
+_POLICY_PROBE_LINE_LIMIT = 4 * 1024 * 1024
+
+
+async def probe_genie_forbidden_permission_modes(
+    *, timeout_s: float = _POLICY_PROBE_TIMEOUT_S
+) -> dict[str, str] | None:
+    """Ask this machine's ``genie app-server`` which permission modes its admin policy forbids.
+
+    Runs ``genie app-server`` over stdio in a private ``GENIE_HOME`` seeded from the user's
+    (so a provider-scoped policy applies), reads ``configRequirements/read`` and removes the
+    home. Starts no thread and no model call.
+
+    :param timeout_s: Seconds for the whole probe, e.g. ``10.0``.
+    :returns: Forbidden mode to reason (see :func:`genie_forbidden_permission_modes`), or
+        ``None`` when the policy couldn't be read: no ``genie``, a failed start, an error
+        reply or a timeout.
+    """
+    genie = _find_genie_cli()
+    if genie is None:
+        return None
+    try:
+        with tempfile.TemporaryDirectory(
+            prefix="omnigent-genie-policy-", ignore_cleanup_errors=True
+        ) as home:
+            await asyncio.to_thread(_seed_policy_probe_home, Path(home))
+            response = await asyncio.wait_for(
+                _read_genie_requirements(genie, Path(home)), timeout=timeout_s
+            )
+    except Exception as exc:  # noqa: BLE001 — an unread policy greys out nothing
+        logger.warning("genie: the admin policy probe failed (%s)", str(exc)[:200] or type(exc))
+        return None
+    if response is None or "error" in response:
+        return None
+    return genie_forbidden_permission_modes(_parse_admin_policy(response))
+
+
+def _seed_policy_probe_home(home: Path) -> None:
+    """Copy the provider config (and its credentials) the executor's private home gets."""
+    source = _codex_home_config_source_from_env(GENIE_HOME_ENV_VAR, GENIE_HOME_DIR_NAME)
+    _populate_codex_home_config(home, source, minimal_config=True, keep_model_selection=True)
+
+
+async def _read_genie_requirements(genie: str, home: Path) -> dict[str, Any] | None:
+    """Initialize ``genie app-server`` in ``home`` and return its ``configRequirements/read``."""
+    proc = await asyncio.create_subprocess_exec(
+        genie,
+        "app-server",
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+        cwd=str(home),
+        env={**os.environ, GENIE_HOME_ENV_VAR: str(home)},
+        limit=_POLICY_PROBE_LINE_LIMIT,
+        start_new_session=True,
+    )
+    try:
+        assert proc.stdin is not None and proc.stdout is not None
+        stdin, stdout = proc.stdin, proc.stdout
+
+        async def call(request_id: int, method: str, params: dict[str, Any]) -> dict[str, Any]:
+            await _send_line(stdin, {"id": request_id, "method": method, "params": params})
+            while True:
+                line = await stdout.readline()
+                if not line:
+                    raise RuntimeError(f"genie app-server exited before answering {method}")
+                with contextlib.suppress(ValueError):
+                    message = json.loads(line)
+                    # Notifications and server requests are skipped; only our answer counts.
+                    if (
+                        isinstance(message, dict)
+                        and message.get("id") == request_id
+                        and ("result" in message or "error" in message)
+                    ):
+                        return message
+
+        initialized = await call(
+            1,
+            "initialize",
+            {
+                "clientInfo": {"name": "omnigent-genie-policy-probe", "version": "0.1"},
+                # The policy's approval lists are experimental fields in Genie's protocol.
+                "capabilities": {"experimentalApi": True},
+            },
+        )
+        if "error" in initialized:
+            return initialized
+        await _send_line(stdin, {"method": "initialized"})
+        return await call(2, "configRequirements/read", {})
+    finally:
+        await terminate_subprocess(
+            proc, terminate_timeout=2.0, kill_timeout=1.0, label="genie policy probe"
+        )
+
+
+async def _send_line(stdin: asyncio.StreamWriter, message: dict[str, Any]) -> None:
+    stdin.write(json.dumps(message).encode() + b"\n")
+    await stdin.drain()
 
 
 def _genie_provenance(params: ElicitationRequestParams) -> ElicitationRequestParams:

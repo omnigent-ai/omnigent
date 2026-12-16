@@ -339,6 +339,7 @@ import {
   CODEX_NATIVE_APPROVAL_MODES,
   GENIE_DEFAULT_PERMISSION_MODE,
   GENIE_PERMISSION_MODES,
+  genieAllowedPermissionMode,
   genieLaunchArgs,
   CODEX_NATIVE_BYPASS_APPROVAL_OPTION,
   CODEX_NATIVE_BYPASS_APPROVAL_VALUE,
@@ -357,8 +358,10 @@ import {
   fetchHostsNow,
   useHostFileMentions,
   useHostModelOptions,
+  useHostPermissionPolicy,
   useHosts,
   withoutSandboxHosts,
+  type ForbiddenPermissionModes,
   type Host,
 } from "@/hooks/useHosts";
 import {
@@ -491,6 +494,9 @@ const AGENT_PICKER_DESCRIPTIONS: Record<string, string> = {
 // landing composer. Deliberately an allowlist while the pattern proves
 // out — other agents keep the "/" menu as the only skill surface.
 const SKILL_PILL_AGENTS = new Set(["polly", "debby"]);
+
+// Stable, so the Genie policy effect doesn't rerun while no host policy is known.
+const NO_FORBIDDEN_GENIE_MODES: ForbiddenPermissionModes = Object.freeze({});
 
 function createdHarnessOptions({
   harness,
@@ -4187,6 +4193,9 @@ function NewChatLandingContent({
       ? `${restoredDraft?.pickedAgentId ?? ""}|${pickedHarness ?? ""}`
       : null,
   );
+  // The mode the host's Genie admin policy moved the picker off, put back when a host allows
+  // it again. A start remembers it, not the stand-in: one host's policy isn't the user's pick.
+  const genieDisplacedModeRef = useRef<string | null>(null);
   const readRememberedRef = useRef(readRememberedHarnessOptions);
   readRememberedRef.current = readRememberedHarnessOptions;
   const selectedAgentId = selectedAgent?.id;
@@ -4199,6 +4208,7 @@ function NewChatLandingContent({
     const seedKey = `${selectedAgentId}|${pickedHarness ?? ""}`;
     if (genieSeededForRef.current === seedKey) return;
     genieSeededForRef.current = seedKey;
+    genieDisplacedModeRef.current = null;
     const remembered = readRememberedRef.current("genie").mode;
     setApprovalMode(
       GENIE_PERMISSION_MODES.some((mode) => mode.value === remembered)
@@ -4207,6 +4217,25 @@ function NewChatLandingContent({
     );
     setBypassSandbox(false);
   }, [isGenieAgent, selectedAgentId, pickedHarness]);
+  // Modes the selected host's Genie admin policy forbids are greyed out; an older host or an
+  // unread policy greys out nothing, and the runner still narrows a forbidden mode.
+  const { data: hostGenieForbiddenModes } = useHostPermissionPolicy(
+    selectedHostId,
+    "genie",
+    geniePermissionPickable && hostSelected && selectedHost?.status === "online",
+  );
+  const genieForbiddenModes: ForbiddenPermissionModes =
+    (geniePermissionPickable ? hostGenieForbiddenModes : undefined) ?? NO_FORBIDDEN_GENIE_MODES;
+  useEffect(() => {
+    if (!geniePermissionPickable) {
+      genieDisplacedModeRef.current = null;
+      return;
+    }
+    const wanted = genieDisplacedModeRef.current ?? approvalMode;
+    const allowed = genieAllowedPermissionMode(wanted, genieForbiddenModes);
+    genieDisplacedModeRef.current = allowed === wanted ? null : wanted;
+    if (allowed !== approvalMode) setApprovalMode(allowed);
+  }, [geniePermissionPickable, approvalMode, genieForbiddenModes]);
   const supportsCursorMode = nativeAgentHasCapability(selectedAgent, "cursorMode");
   const supportsDevinPermission = nativeAgentHasCapability(selectedAgent, "devinPermission");
   const supportsAgySkipPermissions = nativeAgentHasCapability(selectedAgent, "skipPermissions");
@@ -4970,11 +4999,18 @@ function NewChatLandingContent({
       return [agent.id, [compactModelTriggerLabel(label), effort].filter(Boolean).join(" ")];
     }),
   );
-  const directModeOptions: readonly { value: string; label: string }[] = smartRoutingHarnessSelected
-    ? smartRoutingApprovalSupported
-      ? SMART_ROUTING_APPROVAL_OPTIONS
-      : []
-    : nativePermissionOptions(permissionHarness);
+  const directModeOptions: readonly { value: string; label: string; disabledReason?: string }[] =
+    smartRoutingHarnessSelected
+      ? smartRoutingApprovalSupported
+        ? SMART_ROUTING_APPROVAL_OPTIONS
+        : []
+      : geniePermissionPickable
+        ? nativePermissionOptions(permissionHarness).map((option) =>
+            Object.hasOwn(genieForbiddenModes, option.value)
+              ? { ...option, disabledReason: genieForbiddenModes[option.value] }
+              : option,
+          )
+        : nativePermissionOptions(permissionHarness);
   // Unsaved custom agents launch through the host runners route, which cannot
   // refuse a host too old to start Codex in Plan mode.
   const codexPlanLaunchEnabled = isFeatureEnabled(info, "codex_plan_at_launch");
@@ -5009,6 +5045,8 @@ function NewChatLandingContent({
         });
         return;
       }
+      // A pick replaces any mode the host's policy moved the picker off.
+      if (geniePermissionPickable) genieDisplacedModeRef.current = null;
       setApprovalMode(mode);
       setBypassSandbox(false);
     } else if (supportsCursorMode) setCursorExecMode(mode);
@@ -7113,7 +7151,7 @@ function NewChatLandingContent({
           terminal_launch_args: smartRoutingHarnessSelected
             ? undefined
             : geniePermissionPickable
-              ? genieLaunchArgs(approvalMode)
+              ? genieLaunchArgs(genieAllowedPermissionMode(approvalMode, genieForbiddenModes))
               : agentSupportsPermissionMode &&
                   permissionMode !== CLAUDE_NATIVE_DEFAULT_PERMISSION_MODE
                 ? ["--permission-mode", permissionMode]
@@ -7268,7 +7306,7 @@ function NewChatLandingContent({
           supportsEffortPicker:
             selectedNativeHarness === "pi-native" || selectedNativeHarness === "codex-native",
           permissionMode,
-          approvalMode,
+          approvalMode: (geniePermissionPickable && genieDisplacedModeRef.current) || approvalMode,
           bypassSandbox,
           cursorExecMode,
           agySkipMode,

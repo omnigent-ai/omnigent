@@ -92,6 +92,8 @@ from omnigent.host.frames import (
     HostMcpToolsResultFrame,
     HostModelOptionsFrame,
     HostModelOptionsResultFrame,
+    HostPermissionPolicyFrame,
+    HostPermissionPolicyResultFrame,
     HostPluginsFrame,
     HostPluginsResultFrame,
     HostProbeAccountsFrame,
@@ -14487,6 +14489,40 @@ async def test_host_answers_mcp_tools_over_the_tunnel(monkeypatch):
     result = decode_host_frame(ws.sent[-1])
     assert isinstance(result, HostMcpToolsResultFrame)
     assert (result.request_id, result.status, result.connection) == ("m", "ok", "connected")
+
+
+async def test_host_answers_genie_s_permission_policy_over_the_tunnel(monkeypatch):
+    async def probe():
+        return {"full-access": "Your Genie admin policy doesn't allow full access"}
+
+    monkeypatch.setattr(
+        "omnigent.host.permission_policy.probe_genie_forbidden_permission_modes", probe
+    )
+    host = _make_host_process()
+    ws = _RecordingWS()
+    host._start_frame_task(ws, encode_host_frame(HostPermissionPolicyFrame("p", "genie")))
+    await _drain_frame_tasks(host)
+    result = decode_host_frame(ws.sent[-1])
+    assert isinstance(result, HostPermissionPolicyResultFrame)
+    assert (result.request_id, result.status) == ("p", "ok")
+    assert set(result.forbidden_modes) == {"full-access"}
+
+
+@pytest.mark.parametrize("answer", [None, RuntimeError("synthetic-private-detail")])
+async def test_an_unread_permission_policy_reports_a_failure(monkeypatch, caplog, answer):
+    async def probe():
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(
+        "omnigent.host.permission_policy.probe_genie_forbidden_permission_modes", probe
+    )
+    result = await _make_host_process()._handle_permission_policy(
+        HostPermissionPolicyFrame("p", "genie")
+    )
+    assert (result.status, result.forbidden_modes) == ("failed", {})
+    assert "synthetic-private-detail" not in encode_host_frame(result)
 
 
 @pytest.mark.parametrize("error,status", [(RuntimeError, "failed"), (BlockingIOError, "busy")])

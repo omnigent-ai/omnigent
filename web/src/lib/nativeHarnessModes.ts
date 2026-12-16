@@ -283,6 +283,21 @@ export const GENIE_PERMISSION_MODES: NativeHarnessMode[] = [
   },
 ];
 
+/**
+ * The Genie mode a start can launch with on a host: ``mode`` unless the host's admin policy
+ * forbids it, else the first allowed one in picker order. When the policy forbids every
+ * mode, ``mode`` stays and the runner narrows it to what the policy allows.
+ */
+export function genieAllowedPermissionMode(
+  mode: string,
+  forbidden: Readonly<Record<string, string>>,
+): string {
+  if (!Object.hasOwn(forbidden, mode)) return mode;
+  return (
+    GENIE_PERMISSION_MODES.find((option) => !Object.hasOwn(forbidden, option.value))?.value ?? mode
+  );
+}
+
 /** A Genie pick's launch args; a value that isn't a Genie row asks, since no flag is Full Access. */
 export function genieLaunchArgs(mode: string): string[] {
   const row =

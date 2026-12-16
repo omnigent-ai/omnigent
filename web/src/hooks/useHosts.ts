@@ -301,6 +301,47 @@ export function useHostModelOptions(
   return query;
 }
 
+/** The permission modes a host's admin policy forbids, mode id to a short reason. */
+export type ForbiddenPermissionModes = Readonly<Record<string, string>>;
+
+const NO_FORBIDDEN_MODES: ForbiddenPermissionModes = Object.freeze({});
+
+/**
+ * Which of ``harness``'s permission modes the host's admin policy forbids (Genie's
+ * ``requirements.toml``). Anything short of an answer greys out nothing: the runner still
+ * narrows a forbidden mode to what the policy allows.
+ */
+async function fetchHostPermissionPolicy(
+  hostId: string,
+  harness: string,
+): Promise<ForbiddenPermissionModes> {
+  const res = await authenticatedFetch(
+    `/v1/hosts/${encodeURIComponent(hostId)}/harnesses/${encodeURIComponent(harness)}/permission-policy`,
+  );
+  if (!res.ok) return NO_FORBIDDEN_MODES;
+  const body = (await res.json()) as { forbidden_modes?: unknown };
+  const modes = body.forbidden_modes;
+  if (typeof modes !== "object" || modes === null || Array.isArray(modes)) {
+    return NO_FORBIDDEN_MODES;
+  }
+  const entries = Object.entries(modes);
+  if (!entries.every(([, reason]) => typeof reason === "string")) return NO_FORBIDDEN_MODES;
+  return Object.fromEntries(entries) as ForbiddenPermissionModes;
+}
+
+/** The permission modes to grey out for ``harness`` on the selected host, at most once a minute. */
+export function useHostPermissionPolicy(hostId: string | null, harness: string, enabled: boolean) {
+  const server = getOmnigentServerIdentity();
+  return useQuery({
+    queryKey: ["host-permission-policy", hostId, harness, server],
+    queryFn: () => fetchHostPermissionPolicy(hostId as string, harness),
+    enabled: enabled && hostId !== null,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+  });
+}
+
 export interface InstallHarnessResult {
   object: "harness_install";
   harness: string;

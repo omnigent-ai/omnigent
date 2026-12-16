@@ -47,6 +47,7 @@ from omnigent.host.frames import (
     HostHelloFrame,
     HostMcpServersResultFrame,
     HostMcpToolsResultFrame,
+    HostPermissionPolicyResultFrame,
     HostPluginsResultFrame,
     HostProbeAccountsFrame,
     HostSetMcpServerEnabledResultFrame,
@@ -170,6 +171,14 @@ def _fail_pending_mcp_tools(conn: HostConnection) -> None:
     """Settle probes immediately when their host connection disappears."""
     while conn.pending_mcp_tools:
         _request_id, future = conn.pending_mcp_tools.popitem()
+        if not future.done():
+            future.set_exception(ConnectionError("host disconnected"))
+
+
+def _fail_pending_permission_policy(conn: HostConnection) -> None:
+    """Settle permission-policy requests when their host connection disappears."""
+    while conn.pending_permission_policy:
+        _request_id, future = conn.pending_permission_policy.popitem()
         if not future.done():
             future.set_exception(ConnectionError("host disconnected"))
 
@@ -532,6 +541,8 @@ class HostConnection:
     :param pending_mcp_servers: Per-``request_id`` futures for MCP inventory requests.
     :param pending_skill_content: Per-request futures for transient SKILL.md reads.
     :param pending_mcp_tools: Per-request futures for lazy MCP discovery.
+    :param pending_permission_policy: Per-request futures for the permission modes a
+        harness's admin policy forbids (the New Chat picker greys them out).
     """
 
     workspace_id: int
@@ -665,6 +676,9 @@ class HostConnection:
         field(default_factory=dict)
     )
     pending_mcp_tools: dict[str, asyncio.Future[HostMcpToolsResultFrame]] = field(
+        default_factory=dict
+    )
+    pending_permission_policy: dict[str, asyncio.Future[HostPermissionPolicyResultFrame]] = field(
         default_factory=dict
     )
     pending_mcp_servers: dict[str, asyncio.Future[HostMcpServersResultFrame]] = field(
@@ -844,6 +858,7 @@ class HostRegistry:
                 _fail_pending_workspace_calls(old)
                 _fail_pending_skill_content(old)
                 _fail_pending_mcp_tools(old)
+                _fail_pending_permission_policy(old)
                 _fail_pending_skills(old)
                 _fail_pending_mcp_servers(old)
                 _fail_pending_worktrees(old)
@@ -931,6 +946,7 @@ class HostRegistry:
         _fail_pending_workspace_calls(removed)
         _fail_pending_skill_content(removed)
         _fail_pending_mcp_tools(removed)
+        _fail_pending_permission_policy(removed)
         _fail_pending_skills(removed)
         _fail_pending_mcp_servers(removed)
         _fail_pending_worktrees(removed)

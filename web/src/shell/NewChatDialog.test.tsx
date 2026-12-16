@@ -140,6 +140,7 @@ import { BACKGROUND_SESSION_TITLES_STORAGE_KEY } from "@/lib/backgroundSessionTi
 import {
   useHostFileMentions,
   useHostModelOptions,
+  useHostPermissionPolicy,
   fetchHosts,
   useHosts,
   useInstallHarness,
@@ -312,6 +313,7 @@ vi.mock("@/hooks/useHosts", async (importOriginal) => {
     useHosts: vi.fn(),
     useHostFileMentions: vi.fn(),
     useHostModelOptions: vi.fn(),
+    useHostPermissionPolicy: vi.fn(),
     fetchHosts: fetchHostsMock,
     // The on-demand refresh reads through the mocked fetch; filtering stays real.
     fetchHostsNow: vi.fn(() => fetchHostsMock(true)),
@@ -1315,6 +1317,16 @@ function mockAgents(
   } as unknown as ReturnType<typeof useAvailableAgents>);
 }
 
+/** What the selected host's Genie admin policy forbids; ``undefined`` while unknown. */
+function mockGeniePolicy(forbidden: Record<string, string> | undefined) {
+  vi.mocked(useHostPermissionPolicy)
+    .mockReset()
+    .mockImplementation(
+      (_hostId, _harness, enabled) =>
+        ({ data: enabled ? forbidden : undefined }) as ReturnType<typeof useHostPermissionPolicy>,
+    );
+}
+
 function mockModelQueries(
   resultForHarness: (harness: string) => Partial<ReturnType<typeof useHostModelOptions>>,
 ) {
@@ -1351,6 +1363,7 @@ function setupLandingMocks() {
   useProjectConfigMock.mockReset();
   useProjectConfigMock.mockReturnValue(DISABLED_QUERY_RESULT);
   useHostModelOptionsMock.mockReset();
+  mockGeniePolicy(undefined);
   vi.mocked(useSandboxModelOptions).mockReturnValue({
     data: {
       configured: false,
@@ -6545,6 +6558,92 @@ describe("NewChatLandingScreen", () => {
 
     await submitAndReadBody();
     expect(readHarnessOptions("genie").mode).toBe("ask-for-approval");
+  });
+
+  describe("under the host's Genie admin policy", () => {
+    const noFullAccess = { "full-access": "Your Genie admin policy doesn't allow full access" };
+
+    function renderGenie() {
+      mockAgents([
+        ...DEFAULT_LANDING_AGENTS,
+        testAgent("g1", "genie", { display_name: "Genie", harness: "genie" }),
+      ]);
+      localStorage.setItem(LAST_AGENT_KEY, "g1");
+      renderLanding();
+    }
+
+    it("asks the selected online host about Genie's policy only while Genie is picked", () => {
+      mockGeniePolicy(noFullAccess);
+      renderGenie();
+      expect(vi.mocked(useHostPermissionPolicy)).toHaveBeenLastCalledWith("host_1", "genie", true);
+      selectAgent("a1");
+      expect(vi.mocked(useHostPermissionPolicy)).toHaveBeenLastCalledWith("host_1", "genie", false);
+    });
+
+    it("greys out a forbidden mode with the policy's reason and starts on an allowed one", async () => {
+      authenticatedFetchMock.mockResolvedValue({
+        ok: true,
+        json: async () => ({ id: "conv_new" }),
+      } as unknown as Response);
+      writeHarnessOption("genie", { mode: "full-access" });
+      mockGeniePolicy(noFullAccess);
+      renderGenie();
+      expect(screen.getByTestId("new-chat-landing-permission-chip")).toHaveAccessibleName(
+        "Permission mode: Ask for approval",
+      );
+      openPermissions();
+      const row = screen.getByTestId("new-chat-landing-permission-option-full-access");
+      expect(row).toHaveAttribute("aria-disabled", "true");
+      expect(row).toHaveTextContent("Your Genie admin policy doesn't allow full access");
+      expect(
+        screen.getByTestId("new-chat-landing-permission-option-approve-for-me"),
+      ).not.toHaveAttribute("aria-disabled");
+      closeMenu();
+
+      const { body } = await submitAndReadBody();
+      expect(body.terminal_launch_args).toEqual(["--genie-permission-mode", "ask-for-approval"]);
+      // One host's policy doesn't replace the user's own choice.
+      expect(readHarnessOptions("genie").mode).toBe("full-access");
+    });
+
+    it("puts the user's mode back on a host whose policy allows it", () => {
+      writeHarnessOption("genie", { mode: "full-access" });
+      mockGeniePolicy(noFullAccess);
+      renderGenie();
+      expect(screen.getByTestId("new-chat-landing-permission-chip")).toHaveAccessibleName(
+        "Permission mode: Ask for approval",
+      );
+      mockGeniePolicy({});
+      fireEvent.change(screen.getByTestId("new-chat-landing-input"), {
+        target: { value: "rerender" },
+      });
+      expect(screen.getByTestId("new-chat-landing-permission-chip")).toHaveAccessibleName(
+        "Permission mode: Full Access",
+      );
+    });
+
+    it("keeps a mode picked under the policy when the policy changes", () => {
+      mockGeniePolicy(noFullAccess);
+      renderGenie();
+      pickPermissionOption("approve-for-me");
+      mockGeniePolicy({});
+      fireEvent.change(screen.getByTestId("new-chat-landing-input"), {
+        target: { value: "rerender" },
+      });
+      expect(screen.getByTestId("new-chat-landing-permission-chip")).toHaveAccessibleName(
+        "Permission mode: Approve for me",
+      );
+    });
+
+    it("shows every mode while the host's policy is unknown", () => {
+      renderGenie();
+      openPermissions();
+      for (const mode of ["ask-for-approval", "approve-for-me", "full-access"]) {
+        expect(
+          screen.getByTestId(`new-chat-landing-permission-option-${mode}`),
+        ).not.toHaveAttribute("aria-disabled");
+      }
+    });
   });
 
   it("keeps the SDK row for a Default agent that runs Genie", () => {
