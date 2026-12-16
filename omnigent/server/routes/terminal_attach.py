@@ -73,7 +73,7 @@ import contextlib
 import logging
 import time
 from collections.abc import Awaitable, Callable
-from typing import Any, Final
+from typing import Any, Final, cast
 
 from fastapi import APIRouter, Query, WebSocket, WebSocketDisconnect, WebSocketException
 from starlette import status
@@ -503,9 +503,11 @@ class _ViewerFellBehind(_RunnerWSClosed):
 
 def _transport_abort(websocket: WebSocket) -> Callable[[], None] | None:
     """The server's hook for resetting *websocket*'s connection, when it offers one."""
-    extension = (websocket.scope.get("extensions") or {}).get(TRANSPORT_ABORT_EXTENSION)
-    abort = extension.get("abort") if isinstance(extension, dict) else None
-    return abort if callable(abort) else None
+    extension: object = (websocket.scope.get("extensions") or {}).get(TRANSPORT_ABORT_EXTENSION)
+    abort: object = extension.get("abort") if isinstance(extension, dict) else None
+    if not callable(abort):
+        return None
+    return cast(Callable[[], None], abort)
 
 
 async def _shuttle_ws_frames(
@@ -578,7 +580,8 @@ async def _shuttle_ws_frames(
     }
     wait_backlog_overflow = getattr(runner_ws, "wait_backlog_overflow", None)
     if callable(wait_backlog_overflow):
-        tasks[asyncio.create_task(_viewer_fell_behind(wait_backlog_overflow))] = "runner-to-client"
+        wait = cast(Callable[[], Awaitable[None]], wait_backlog_overflow)
+        tasks[asyncio.create_task(_viewer_fell_behind(wait))] = "runner-to-client"
     try:
         done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         for task in done:
