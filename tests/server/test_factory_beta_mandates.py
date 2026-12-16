@@ -393,6 +393,50 @@ async def test_only_the_request_whose_delete_wins_records_the_outcome(
     assert beta.get_doc(project, "mandate_outcome", key) is None
 
 
+@pytest.mark.parametrize("marked", [True, False])
+@pytest.mark.asyncio
+async def test_a_replaced_proposal_cant_be_accepted(make: Any, db_uri: str, marked: bool) -> None:
+    """A proposal its session replaced is refused by both accepts, marked or not, and
+    changes nothing; it can still be dismissed, and the newer one accepted."""
+    app, client, project, session_id = await make("factory", opted_in=True)
+    beta = app.state.factory.beta
+    path = _path(project)
+    if marked:
+        await _tool_propose(client, session_id, "Ship weekly.")
+        await _tool_propose(client, session_id, "Ship daily.")
+    else:
+        # Two waiting proposals of a session with a numeric id, the earlier one unmarked.
+        for offset, text in enumerate(("Ship weekly.", "Ship daily.")):
+            payload = {
+                "v": 1,
+                "text": text,
+                "source_session_id": "9007199254740993",
+                "proposed_ns": 1_800_000_000_000_000_000 + offset,
+            }
+            assert beta.put_doc(project, "mandate_proposal", uuid.uuid4().hex, payload)
+    ids = {item["text"]: item["id"] for item in (await client.get(path)).json()["items"]}
+    earlier, newer = ids["Ship weekly."], ids["Ship daily."]
+    stored = beta.get_doc(project, "mandate_proposal", earlier)
+    assert stored is not None and ("replaced_by" in stored.payload) is marked
+
+    def mandate() -> object:
+        stored_project = SqlAlchemyProjectStore(db_uri).get(project, user_id=None)
+        assert stored_project is not None
+        return stored_project.config.get("factory", {}).get("mandate")
+
+    before = mandate()
+    for route, body in (("accept", None), ("accept-edited", {"text": "Ship hourly."})):
+        response = await client.post(f"{path}/{earlier}/{route}", json=body)
+        assert response.status_code == 409, response.text
+        assert "newer proposal from the same session replaced" in response.text
+    assert mandate() == before
+    state = (await client.get(f"{path}/{earlier}")).json()
+    assert state["state"] == "pending" and state["replaced"] is True
+    assert (await client.post(f"{path}/{newer}/accept")).json() == {"accepted": True}
+    assert mandate() == "Ship daily."
+    assert (await client.post(f"{path}/{earlier}/dismiss")).json() == {"dismissed": True}
+
+
 @pytest.mark.parametrize("fault", ["write rate spent", "page can't be opened"])
 @pytest.mark.asyncio
 async def test_a_lost_replacement_mark_still_reads_replaced(

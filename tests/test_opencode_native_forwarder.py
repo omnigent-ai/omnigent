@@ -839,6 +839,77 @@ async def test_usage_updated_overrides_cumulative_totals() -> None:
     assert usage["context_tokens"] == 100  # latest step, not the totals
 
 
+@pytest.mark.parametrize("history_size", [0, 1, 1024])
+async def test_authoritative_usage_does_not_rescan_step_history(
+    history_size: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
+    fwd = _forwarder(server, opencode)
+    for index in range(history_size):
+        fwd._record_step_usage(
+            f"msg_{index}",
+            {
+                "cost": 0.01,
+                "tokens": {
+                    "input": 1000 + index,
+                    "output": 50,
+                    "cache": {"read": 20, "write": 3},
+                },
+            },
+            None,
+        )
+    token_reads = 0
+    original_int_or_zero = fwd_mod._int_or_zero
+
+    def count_token_read(value: object) -> int:
+        nonlocal token_reads
+        token_reads += 1
+        return original_int_or_zero(value)
+
+    monkeypatch.setattr(fwd_mod, "_int_or_zero", count_token_read)
+    await fwd.handle_event(
+        _event(
+            "session.usage.updated",
+            cost=0.05,
+            tokens={"input": 900, "output": 40, "cache": {"read": 30}},
+        )
+    )
+    usage = _datas(server.posts, "external_session_usage")[-1]
+    assert usage == {
+        "cumulative_cost_usd": 0.05,
+        "cumulative_input_tokens": 900,
+        "cumulative_output_tokens": 40,
+        "cumulative_cache_read_input_tokens": 30,
+        **({"context_tokens": 1023 + history_size - 1} if history_size else {}),
+    }
+    # Only authoritative totals and the latest step contribute to this report.
+    assert token_reads == (6 if history_size else 3)
+
+
+async def test_usage_keeps_latest_inserted_step_when_an_older_step_changes() -> None:
+    server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
+    fwd = _forwarder(server, opencode)
+    for message_id, input_tokens in [("msg_first", 10), ("msg_last", 20), ("msg_first", 30)]:
+        fwd._record_step_usage(
+            message_id,
+            {"cost": 0.01, "tokens": {"input": input_tokens, "output": 1}},
+            None,
+        )
+    await fwd._post_session_usage()
+    fallback = _datas(server.posts, "external_session_usage")[-1]
+    assert fallback["cumulative_input_tokens"] == 50
+    assert fallback["cumulative_cost_usd"] == 0.02
+    assert fallback["context_tokens"] == 20
+
+    await fwd.handle_event(
+        _event("session.usage.updated", cost=0.05, tokens={"input": 900, "output": 40})
+    )
+    authoritative = _datas(server.posts, "external_session_usage")[-1]
+    assert authoritative["cumulative_input_tokens"] == 900
+    assert authoritative["cumulative_cost_usd"] == 0.05
+    assert authoritative["context_tokens"] == 20
+
+
 @pytest.mark.parametrize(
     "first_delivery",
     ["accepted", "transport-error", "401", "503", "302", "timeout", "retry-timeout"],
