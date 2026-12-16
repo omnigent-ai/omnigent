@@ -3715,6 +3715,40 @@ class SqlAlchemyConversationStore(ConversationStore):
         owner = self.get_session_owner_authority(conversation_id, owner_only=owner_only)
         return owner.user_id if owner is not None else None
 
+    def get_session_owner_bounded(self, conversation_id: str) -> str | None:
+        from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_PUBLIC
+
+        max_grants = 100
+        grants = (
+            select(SqlSessionPermission.user_id, SqlSessionPermission.level)
+            .where(SqlSessionPermission.workspace_id == current_workspace_id())
+            .where(SqlSessionPermission.conversation_id == conversation_id)
+            .order_by(SqlSessionPermission.user_id)
+            .limit(max_grants + 1)
+            .subquery()
+        )
+        query = select(grants.c.user_id, grants.c.level, SqlUser.deleted_at).outerjoin(
+            SqlUser,
+            and_(
+                SqlUser.workspace_id == current_workspace_id(),
+                SqlUser.id == grants.c.user_id,
+            ),
+        )
+        with self._session("select_session_owner_bounded") as session:
+            rows = session.execute(query).all()
+        if len(rows) > max_grants:
+            return None
+        return next(
+            (
+                row.user_id
+                for row in rows
+                if row.level >= LEVEL_OWNER
+                and row.user_id != RESERVED_USER_PUBLIC
+                and row.deleted_at is None
+            ),
+            None,
+        )
+
     def get_session_owner_authority(
         self, conversation_id: str, *, owner_only: bool = False
     ) -> AccountAuthority | None:

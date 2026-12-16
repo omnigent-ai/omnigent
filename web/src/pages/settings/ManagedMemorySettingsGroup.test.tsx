@@ -431,15 +431,26 @@ it("splits selections across pages into batches of at most 100", async () => {
 it("persists the workspace preference across mounts while keeping management available", async () => {
   let enabled = true;
   let holdRefresh = false;
+  let holdSave = false;
+  let refreshCount = 0;
   let finishRefresh!: (response: Response) => void;
+  let finishSave!: (response: Response) => void;
   vi.mocked(authenticatedFetch).mockImplementation(async (input, init) => {
     if (String(input) === "/v1/settings/managed-memory") {
       if (holdRefresh && !init?.method) {
+        refreshCount++;
         return new Promise<Response>((resolve) => {
           finishRefresh = resolve;
         });
       }
-      if (init?.method === "PUT") enabled = JSON.parse(String(init.body)).enabled;
+      if (init?.method === "PUT") {
+        enabled = JSON.parse(String(init.body)).enabled;
+        if (holdSave) {
+          return new Promise<Response>((resolve) => {
+            finishSave = resolve;
+          });
+        }
+      }
       return Response.json({ enabled });
     }
     return Response.json({ entries: [{ path: "/saved", description: "Saved note" }] });
@@ -458,8 +469,20 @@ it("persists the workspace preference across mounts while keeping management ava
   holdRefresh = false;
   await act(async () => finishRefresh(Response.json({ enabled })));
   await waitFor(() => expect(toggle).toBeEnabled());
+  holdSave = true;
   fireEvent.click(toggle);
+  await waitFor(() => expect(finishSave).toBeDefined());
+  holdRefresh = true;
+  void act(() => {
+    void client.invalidateQueries({ queryKey: ["managed-memory"] });
+  });
+  await waitFor(() => expect(refreshCount).toBe(2));
+  await act(async () => finishSave(Response.json({ enabled: false })));
   await waitFor(() => expect(toggle.getAttribute("aria-checked")).toBe("false"));
+  await act(async () => finishRefresh(Response.json({ enabled: true })));
+  await waitFor(() => expect(toggle.getAttribute("aria-checked")).toBe("false"));
+  holdSave = false;
+  holdRefresh = false;
   expect(enabled).toBe(false);
   expect(screen.getByText("Saved note")).toBeTruthy();
   expect(screen.getByRole("button", { name: "View memory" })).toBeTruthy();

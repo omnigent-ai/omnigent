@@ -35,6 +35,13 @@ def session_owner_id(
     return conversation_store.get_session_owner(conversation.root_conversation_id, owner_only=True)
 
 
+def session_memory_owner_id(
+    conversation_store: ConversationStore, conversation: Conversation
+) -> str | None:
+    """Resolve the root owner for memory without an unbounded grant scan."""
+    return conversation_store.get_session_owner_bounded(conversation.root_conversation_id)
+
+
 class ProjectSessionAccess(Protocol):
     """Session access a server's projects confer, beyond the sessions' own grants."""
 

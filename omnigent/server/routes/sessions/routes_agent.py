@@ -76,7 +76,11 @@ from omnigent.server.bundles import (
 )
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.host_registry import HostRegistry
-from omnigent.server.permissions import check_session_access, session_owner_id
+from omnigent.server.permissions import (
+    check_session_access,
+    session_memory_owner_id,
+    session_owner_id,
+)
 from omnigent.server.routes._auth_helpers import (
     can_mutate_session_agent as _can_mutate_session_agent,
 )
@@ -511,7 +515,11 @@ def register_agent_routes(
         if memory_on and settings_store is not None:
             try:
                 preference_on = True
-                owner = await session_owner() if permission_store is not None else None
+                owner = (
+                    await asyncio.to_thread(session_memory_owner_id, conversation_store, conv)
+                    if permission_store is not None
+                    else None
+                )
                 memory_opted_out = (
                     permission_store is not None and owner is None
                 ) or not await asyncio.to_thread(

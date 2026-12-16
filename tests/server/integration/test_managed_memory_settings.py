@@ -6,7 +6,6 @@ import asyncio
 import io
 import tarfile
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import httpx
 import pytest
@@ -18,7 +17,7 @@ from starlette.testclient import TestClient
 
 from omnigent import cli as omnigent_cli
 from omnigent.db.account_authority import account_checks_scope
-from omnigent.db.db_models import workspace_scope
+from omnigent.db.db_models import SqlSessionPermission, workspace_scope
 from omnigent.db.preference_rows import upsert_preference_row
 from omnigent.db.utils import get_or_create_engine
 from omnigent.errors import ErrorCode, OmnigentError
@@ -40,7 +39,7 @@ from omnigent.runner.native.orchestration import (
     _session_memory_opted_out,
 )
 from omnigent.server import app as upstream_app
-from omnigent.server.auth import LEVEL_OWNER, UnifiedAuthProvider
+from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, UnifiedAuthProvider
 from omnigent.server.feature_flags import Feature
 from omnigent.server.graceful_shutdown import ShutdownSignalingServer
 from omnigent.server.routes.memory import create_memory_router
@@ -54,6 +53,7 @@ from omnigent.stores.memory_store.hindsight_store import HindsightMemoryStore
 from omnigent.stores.memory_store.sqlalchemy_store import SqlAlchemyMemoryStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.user_settings_store import UserSettingsStore
+from tests._helpers.statements import recorded_statements
 from tests.stores.fake_hindsight import FakeHindsight
 
 _EMAIL = "alice@example.test"
@@ -144,6 +144,7 @@ def memory_settings_server(tmp_path, request):
         client=client,
         gate=gate,
         settings=settings,
+        conversations=conversations,
         metadata=metadata,
         session_id=session_id,
         runner_headers={
@@ -267,6 +268,71 @@ def test_memory_choice_requires_auth_and_rejects_caller_supplied_identity(memory
     ]:
         assert server.client.put(path, json=body).status_code == 422
     assert server.client.get(path).json() == {"enabled": True}
+
+
+def test_memory_owner_scan_is_bounded_and_overflow_fails_closed(memory_settings_server):
+    server = memory_settings_server
+    engine = get_or_create_engine(server.metadata)
+    path = "/v1/settings/managed-memory"
+    bundle = f"/v1/sessions/{server.session_id}/agent/contents"
+    assert server.client.put(path, json={"enabled": False}).status_code == 200
+    assert (
+        server.client.put(
+            "/v1/memory/entry", json={"path": "/note", "content": "retained"}
+        ).status_code
+        == 200
+    )
+    with Session(engine) as session:
+        session.add_all(
+            SqlSessionPermission(
+                workspace_id=0,
+                conversation_id=server.session_id,
+                user_id=f"shared-{i:03}@example.test",
+                level=LEVEL_READ,
+            )
+            for i in range(99)
+        )
+        session.commit()
+
+    captured = []
+
+    def record(_connection, _cursor, statement, parameters, _context, _many):
+        if "FROM session_permissions" in statement and "LIMIT" in statement:
+            captured.append((statement, parameters))
+
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        assert server.client.get(path, headers=server.runner_headers).json() == {"enabled": False}
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+    assert len(captured) == 1
+    with engine.connect() as connection:
+        plan = connection.exec_driver_sql("EXPLAIN QUERY PLAN " + captured[0][0], captured[0][1])
+        details = " ".join(row[3] for row in plan)
+    assert "ix_session_permissions_conversation_id" in details
+    assert "TEMP B-TREE" not in details
+
+    with Session(engine) as session:
+        session.add(
+            SqlSessionPermission(
+                workspace_id=0,
+                conversation_id=server.session_id,
+                user_id="overflow@example.test",
+                level=LEVEL_READ,
+            )
+        )
+        session.commit()
+    assert server.conversations.get_session_owner_bounded(server.session_id) is None
+    with recorded_statements(server.metadata) as statements:
+        with pytest.raises(OmnigentError) as error:
+            server.client.get(path, headers=server.runner_headers)
+        assert error.value.code == ErrorCode.FORBIDDEN
+        response = server.client.get(bundle)
+        assert response.headers[MEMORY_HEADER] == "0"
+        assert response.headers[MEMORY_OPT_OUT_HEADER] == "1"
+    assert not any("preferences" in statement.lower() for statement in statements)
+    assert server.client.get(path).json() == {"enabled": False}
+    assert server.client.get("/v1/memory/entries").json()["entries"][0]["path"] == "/note"
 
 
 @pytest.mark.parametrize(
@@ -420,11 +486,33 @@ def test_bundle_only_advertises_usable_preferences_and_survives_errors(memory_se
     assert headers[MEMORY_HEADER] == "1"
     server.app.state.user_settings_store = server.settings
 
-    with patch.object(server.settings, "get_managed_memory_enabled", side_effect=RuntimeError):
+    def fail_preference_read(_connection, _cursor, statement, _parameters, _context, _many):
+        if "FROM preferences" in statement:
+            raise RuntimeError("preference storage unavailable")
+
+    engine = get_or_create_engine(server.metadata)
+    event.listen(engine, "before_cursor_execute", fail_preference_read)
+    try:
         response = server.client.get(path)
         assert response.status_code == 200
         assert response.headers[MEMORY_HEADER] == "0"
         assert response.headers[MEMORY_OPT_OUT_HEADER] == "1"
+    finally:
+        event.remove(engine, "before_cursor_execute", fail_preference_read)
+
+    def fail_owner_read(_connection, _cursor, statement, _parameters, _context, _many):
+        if "FROM session_permissions" in statement and "LIMIT" in statement:
+            raise RuntimeError("owner storage unavailable")
+
+    event.listen(engine, "before_cursor_execute", fail_owner_read)
+    try:
+        with pytest.raises(RuntimeError, match="owner storage unavailable"):
+            server.client.get("/v1/settings/managed-memory", headers=server.runner_headers)
+        response = server.client.get(path)
+        assert response.headers[MEMORY_HEADER] == "0"
+        assert response.headers[MEMORY_OPT_OUT_HEADER] == "1"
+    finally:
+        event.remove(engine, "before_cursor_execute", fail_owner_read)
 
 
 def test_missing_settings_store_does_not_query_preferences(memory_settings_server):
@@ -432,15 +520,14 @@ def test_missing_settings_store_does_not_query_preferences(memory_settings_serve
     http = server.client
     assert http.put("/v1/settings/managed-memory", json={"enabled": False}).status_code == 200
     server.app.state.user_settings_store = None
-    with patch.object(
-        server.settings, "get_managed_memory_enabled", side_effect=AssertionError("query")
-    ):
+    with recorded_statements(server.metadata) as statements:
         with pytest.raises(OmnigentError) as error:
             http.get("/v1/settings/managed-memory")
         assert error.value.code == ErrorCode.NOT_FOUND
         response = http.get(f"/v1/sessions/{server.session_id}/agent/contents")
         assert response.headers[MEMORY_PREFERENCE_HEADER] == "0"
         assert response.headers[MEMORY_HEADER] == "1"
+    assert not any("preferences" in statement.lower() for statement in statements)
 
 
 def test_native_unavailable_is_not_opt_out_and_explicit_snapshot_survives_outage(monkeypatch):

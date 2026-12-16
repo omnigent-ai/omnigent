@@ -10,7 +10,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.server.auth import AuthProvider
 from omnigent.server.mcp_identity import runner_authorized
-from omnigent.server.permissions import session_owner_id
+from omnigent.server.permissions import session_memory_owner_id
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes.memory import _MemoryPreferenceRoute
 from omnigent.server.schemas import (
@@ -51,7 +51,7 @@ def create_user_settings_router(
             session = conversation_store.get_conversation(source)
             if session is None or not runner_authorized(request, session, bound_only=True):
                 raise OmnigentError("Session runner required", code=ErrorCode.FORBIDDEN)
-            user_id = session_owner_id(conversation_store, permission_store, session)
+            user_id = session_memory_owner_id(conversation_store, session)
             if user_id is None:
                 raise OmnigentError("Session owner unavailable", code=ErrorCode.FORBIDDEN)
         else:

@@ -123,7 +123,10 @@ function MemorySettings({ server, viewer, searchAvailable }: MemorySettingsProps
           body: JSON.stringify({ enabled }),
         }),
       ),
-    onSuccess: (saved) => client.setQueryData(preferenceKey, saved),
+    onSuccess: async (saved) => {
+      await client.cancelQueries({ queryKey: preferenceKey, exact: true });
+      client.setQueryData(preferenceKey, saved);
+    },
   });
   const searching = searchAvailable && prefix !== "" && !prefix.startsWith("/");
   const settled = !searchAvailable || prefixInput.trim() === prefix;
