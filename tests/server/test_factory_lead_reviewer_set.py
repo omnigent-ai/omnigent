@@ -89,7 +89,32 @@ async def test_the_lead_marks_the_reviewer_it_created_and_the_call_is_audited(
     failed, message = await _call(
         client, lead, "reviewer_set", identity_ids=[created["id"]], parse_json=False
     )
-    assert failed and "already has a reviewer" in message
+    assert failed and "already been chosen" in message
+
+
+@pytest.mark.parametrize("choice", [[], "the role"], ids=["cleared", "set, then cleared"])
+async def test_a_choice_the_owner_made_stays_theirs_even_once_cleared(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    choice: object,
+) -> None:
+    """An owner who cleared the reviewers, to keep approving in person, leaves a project
+    that looks new; the Lead still may not choose them."""
+    client, project, role, lead = await _team(client_for, db_uri)
+    path = f"/v1/projects/{project}/factory/reviewer"
+    if choice == "the role":
+        response = await client.put(
+            path, json={"identity_ids": [api_identity_id(role)]}, headers=HEADERS
+        )
+        assert response.status_code == 200, response.text
+    response = await client.put(path, json={"identity_ids": []}, headers=HEADERS)
+    assert response.status_code == 200, response.text
+    assert _reviewer(client, project) is None
+    failed, message = await _call(
+        client, lead, "reviewer_set", identity_ids=[api_identity_id(role)], parse_json=False
+    )
+    assert failed and "already been chosen" in message, message
+    assert _reviewer(client, project) is None
 
 
 @pytest.mark.parametrize(

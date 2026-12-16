@@ -78,6 +78,9 @@ ROUTER_SETTING = "router_identity"
 REVIEWER_SETTING = "reviewer_identity"
 #: Other reviewers, bound to the first: {"first": identity_id, "ids": [identity_id, ...]}.
 EXTRA_REVIEWERS_SETTING = "extra_reviewer_identities"
+#: ``True`` once a person has set or cleared the reviewers, so the Lead's tool, which may
+#: choose them only for a project whose reviewers were never chosen, leaves them alone.
+REVIEWERS_CHOSEN_SETTING = "reviewers_chosen"
 #: Most identities a project may name as its reviewers.
 REVIEWER_IDENTITY_MAX = 5
 RETIRED_SETTING = "retired_roles"

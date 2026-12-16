@@ -61,6 +61,7 @@ from omnigent.factory.identity_store import (
     RETIRED_SETTING,
     REVIEWER_IDENTITY_MAX,
     REVIEWER_SETTING,
+    REVIEWERS_CHOSEN_SETTING,
     ROUTER_SETTING,
     SqlAlchemyProjectIdentityStore,
     effective_router,
@@ -126,6 +127,7 @@ NON_OWNER_SETTINGS: Mapping[str, int] = MappingProxyType(
         ROUTER_SETTING: LEVEL_MANAGE,
         REVIEWER_SETTING: LEVEL_MANAGE,
         EXTRA_REVIEWERS_SETTING: LEVEL_MANAGE,
+        REVIEWERS_CHOSEN_SETTING: LEVEL_MANAGE,
         RETIRED_SETTING: LEVEL_MANAGE,
         MAX_CONCURRENT_HELPERS_SETTING: LEVEL_MANAGE,
     }
@@ -146,6 +148,7 @@ SETTINGS_KEYS: frozenset[str] = frozenset(
         ROUTER_SETTING,
         REVIEWER_SETTING,
         EXTRA_REVIEWERS_SETTING,
+        REVIEWERS_CHOSEN_SETTING,
         RETIRED_SETTING,
         REVIEW_STAGE_SETTING,
         MAX_CONCURRENT_HELPERS_SETTING,
@@ -326,6 +329,8 @@ def _checked(key: str, value: object, project_id: str) -> object:
         return validate_mandate(value)
     if key == WORK_RULES_SETTING:
         return validate_work_rules(value).document()
+    if key == REVIEWERS_CHOSEN_SETTING and value is not True:
+        raise _invalid(f"{REVIEWERS_CHOSEN_SETTING} can only be true")
     if key == REVIEWER_SETTING:
         if not isinstance(value, str) or not _PROJECT_ID.fullmatch(value):
             raise _invalid(f"{REVIEWER_SETTING} must be an identity id")

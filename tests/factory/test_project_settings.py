@@ -30,6 +30,7 @@ from omnigent.factory.identity_store import (
     EXTRA_REVIEWERS_SETTING,
     LEAD_IDENTITY_UUID,
     REVIEWER_SETTING,
+    REVIEWERS_CHOSEN_SETTING,
     SqlAlchemyProjectIdentityStore,
 )
 from omnigent.factory.project_settings import (
@@ -789,6 +790,7 @@ def test_manager_settings_need_manage_from_anyone_but_the_owner(
         "router_identity": LEVEL_MANAGE,
         REVIEWER_SETTING: LEVEL_MANAGE,
         EXTRA_REVIEWERS_SETTING: LEVEL_MANAGE,
+        REVIEWERS_CHOSEN_SETTING: LEVEL_MANAGE,
         "retired_roles": LEVEL_MANAGE,
         MAX_CONCURRENT_HELPERS_SETTING: LEVEL_MANAGE,
     }
@@ -808,6 +810,7 @@ def test_manager_settings_need_manage_from_anyone_but_the_owner(
             }
         },
         {MAX_CONCURRENT_HELPERS_SETTING: 4},
+        {REVIEWERS_CHOSEN_SETTING: True},
     ):
         if allowed:
             assert settings.update(
