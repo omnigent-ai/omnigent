@@ -56,7 +56,7 @@ Each decision is final unless a later PR revises this doc.
 - Consequence: never let the 19 DOM package resolve `react` through `node_modules`.
   - In bundles, the shim aliases intercept `react-dom-19`'s internal `require("react")`.
   - In tests, the Node resolve hook does (PR 6).
-  - A parent-scoped override (`"react-dom@19>react": "19.2.9"`) is untested.
+  - Tried in PR 6 (19.3.1): a parent-scoped override `'react-dom@19>react'` only rewrites react-dom-19's peer range; the peer still resolves to the importer's React 18. `packageExtensions` adding `react` as a dependency of `react-dom@19` is relinked to 18 by the global override too. So react-dom-19 always links React 18 in `node_modules`, and loading it outside the redirect fails; the test hook (PR 6) and the 19-internal proxies (D16, PR 7) cover every load.
 - Catalog entries with `npm:` aliases are accepted.
 
 ### F2: The embed bundles `react-dom/client` (a live managed bug when the host runs 19)
@@ -290,9 +290,9 @@ All of PRs 1–4 must stay green on 18 (CI). Their Test Plans include a local fu
   - assert that `require(require.resolve("react"))` and `require(require.resolve("react-dom/client"))` return the same 19 instances;
   - render and unmount a `useState` component through RTL;
   - do all of this before importing `@testing-library/react`'s `cleanup`/`configure`.
-- `web/.oxlintrc.json` `no-restricted-imports`:
-  - `react`: `use`, `useActionState`, `useOptimistic`;
-  - `react-dom`: `useFormStatus`, `requestFormReset`, `preconnect`, `prefetchDNS`, `preinit`, `preinitModule`, `preload`, `preloadModule`.
+- `web/.oxlintrc.json`: the React 19 exports missing from 18, from `react-19`/`react-dom-19` vs the installed packages.
+  - `no-restricted-imports` (named and namespace imports): `react`: `Activity`, `ViewTransition`, `addTransitionType`, `cache`, `cacheSignal`, `captureOwnerStack`, `unstable_useCacheRefresh`, `use`, `useActionState`, `useEffectEvent`, `useOptimistic`; `react-dom`: `preconnect`, `prefetchDNS`, `preinit`, `preinitModule`, `preload`, `preloadModule`, `requestFormReset`, `useFormState`, `useFormStatus`.
+  - `no-restricted-properties`: the same names as `React.<name>` / `ReactDOM.<name>`, for default imports.
   - Ref-as-prop and `<Context>` used as a provider can't be linted; reviews and E2E (runtime 18) cover them.
 - CI commands are unchanged; the suite now runs on 19.
 - Test Plan: full suite green on 19. Removing the hook locally fails the setup assertion.

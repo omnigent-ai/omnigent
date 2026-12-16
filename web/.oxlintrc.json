@@ -41,27 +41,143 @@
     "typescript/no-explicit-any": "error",
     "typescript/no-import-type-side-effects": "error",
     "typescript/no-inferrable-types": "error",
+    "no-restricted-properties": [
+      "error",
+      {
+        "object": "React",
+        "property": "Activity",
+        "message": "The runtime still defaults to React 18; don't use React 19-only APIs."
+      },
+      {
+        "object": "React",
+        "property": "ViewTransition",
+        "message": "The runtime still defaults to React 18; don't use React 19-only APIs."
+      },
+      {
+        "object": "React",
+        "property": "addTransitionType",
+        "message": "The runtime still defaults to React 18; don't use React 19-only APIs."
+      },
+      {
+        "object": "React",
+        "property": "cache",
+        "message": "The runtime still defaults to React 18; don't use React 19-only APIs."
+      },
+      {
+        "object": "React",
+        "property": "cacheSignal",
+        "message": "The runtime still defaults to React 18; don't use React 19-only APIs."
+      },
+      {
+        "object": "React",
+        "property": "captureOwnerStack",
+        "message": "The runtime still defaults to React 18; don't use React 19-only APIs."
+      },
+      {
+        "object": "React",
+        "property": "unstable_useCacheRefresh",
+        "message": "The runtime still defaults to React 18; don't use React 19-only APIs."
+      },
+      {
+        "object": "React",
+        "property": "use",
+        "message": "The runtime still defaults to React 18; don't use React 19-only APIs."
+      },
+      {
+        "object": "React",
+        "property": "useActionState",
+        "message": "The runtime still defaults to React 18; don't use React 19-only APIs."
+      },
+      {
+        "object": "React",
+        "property": "useEffectEvent",
+        "message": "The runtime still defaults to React 18; don't use React 19-only APIs."
+      },
+      {
+        "object": "React",
+        "property": "useOptimistic",
+        "message": "The runtime still defaults to React 18; don't use React 19-only APIs."
+      },
+      {
+        "object": "ReactDOM",
+        "property": "preconnect",
+        "message": "The runtime still defaults to React 18; don't use React 19-only APIs."
+      },
+      {
+        "object": "ReactDOM",
+        "property": "prefetchDNS",
+        "message": "The runtime still defaults to React 18; don't use React 19-only APIs."
+      },
+      {
+        "object": "ReactDOM",
+        "property": "preinit",
+        "message": "The runtime still defaults to React 18; don't use React 19-only APIs."
+      },
+      {
+        "object": "ReactDOM",
+        "property": "preinitModule",
+        "message": "The runtime still defaults to React 18; don't use React 19-only APIs."
+      },
+      {
+        "object": "ReactDOM",
+        "property": "preload",
+        "message": "The runtime still defaults to React 18; don't use React 19-only APIs."
+      },
+      {
+        "object": "ReactDOM",
+        "property": "preloadModule",
+        "message": "The runtime still defaults to React 18; don't use React 19-only APIs."
+      },
+      {
+        "object": "ReactDOM",
+        "property": "requestFormReset",
+        "message": "The runtime still defaults to React 18; don't use React 19-only APIs."
+      },
+      {
+        "object": "ReactDOM",
+        "property": "useFormState",
+        "message": "The runtime still defaults to React 18; don't use React 19-only APIs."
+      },
+      {
+        "object": "ReactDOM",
+        "property": "useFormStatus",
+        "message": "The runtime still defaults to React 18; don't use React 19-only APIs."
+      }
+    ],
     "no-restricted-imports": [
       "error",
       {
         "paths": [
           {
             "name": "react",
-            "importNames": ["use", "useActionState", "useOptimistic"],
+            "importNames": [
+              "Activity",
+              "ViewTransition",
+              "addTransitionType",
+              "cache",
+              "cacheSignal",
+              "captureOwnerStack",
+              "unstable_useCacheRefresh",
+              "use",
+              "useActionState",
+              "useEffectEvent",
+              "useOptimistic"
+            ],
             "allowTypeImports": true,
             "message": "The runtime still defaults to React 18; don't use React 19-only APIs."
           },
           {
             "name": "react-dom",
             "importNames": [
-              "useFormStatus",
-              "requestFormReset",
               "preconnect",
               "prefetchDNS",
               "preinit",
               "preinitModule",
               "preload",
-              "preloadModule"
+              "preloadModule",
+              "requestFormReset",
+              "useFormState",
+              "useFormStatus"
             ],
             "message": "The runtime still defaults to React 18; don't use React 19-only APIs."
           },

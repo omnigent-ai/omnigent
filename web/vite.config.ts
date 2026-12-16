@@ -361,13 +361,12 @@ export default defineConfig(({ command, mode }) => ({
   test: {
     globals: true,
     environment: "jsdom",
-    ...(mode === "test" && {
-      execArgv: ["--import", path.resolve(__dirname, "./test/react19-hooks.mjs")],
-      alias: [
-        { find: /^react(?=\/|$)/, replacement: "react-19" },
-        { find: /^react-dom(?=\/|$)/, replacement: "react-dom-19" },
-      ],
-    }),
+    // Unit tests run on React 19; the app build keeps the installed React 18.
+    execArgv: ["--import", path.resolve(__dirname, "./test/react19-hooks.mjs")],
+    alias: [
+      { find: /^react(?=\/|$)/, replacement: "react-19" },
+      { find: /^react-dom(?=\/|$)/, replacement: "react-dom-19" },
+    ],
     setupFiles: ["./src/test-setup.ts"],
     // Scope discovery to src/ — the web suite lives there. Without this,
     // vitest's default glob descends into the nested electron package and

@@ -3,6 +3,7 @@ import "@testing-library/jest-dom/vitest";
 import type * as ReactVirtualModule from "@tanstack/react-virtual";
 import React from "react";
 import { version as reactDomVersion } from "react-dom";
+import { createRoot } from "react-dom/client";
 import { afterEach, vi } from "vitest";
 
 import type * as GitHubPollFocusModule from "@/lib/githubPollFocus";
@@ -14,13 +15,17 @@ const testingLibraryRequire = createRequire(require.resolve("@testing-library/re
 if (!React.version.startsWith("19.") || !reactDomVersion.startsWith("19.")) {
   throw new Error(`Vitest requires React 19: react=${React.version}, react-dom=${reactDomVersion}`);
 }
+// Node 22's require.resolve can skip the hook and return the installed React 18 path.
 if (
   require(require.resolve("react")) !== React ||
-  require(require.resolve("react-dom/client")) !== require("react-dom/client")
+  require(require.resolve("react-dom/client")).createRoot !== createRoot
 ) {
   throw new Error("Vitest React redirect failed: resolved React paths loaded different instances");
 }
-if (testingLibraryRequire("react") !== React) {
+if (
+  testingLibraryRequire("react") !== React ||
+  testingLibraryRequire("react-dom/client").createRoot !== createRoot
+) {
   throw new Error(
     "Vitest React redirect failed: Testing Library resolved a different React instance",
   );
