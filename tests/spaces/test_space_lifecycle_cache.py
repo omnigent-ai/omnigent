@@ -129,16 +129,21 @@ def test_a_creation_whose_write_passes_its_deadline_leaves_no_space(
 ) -> None:
     # The deadline passes while the third staged file of the creation is written (for a copy: the
     # owner's head, the copy's metadata, then its settings), after the space exists. A cached
-    # reader warms that space meanwhile, and another person is granted access to it. The cleanup,
-    # through its rollback path, must leave no space and no grant behind, and the reader must not
-    # answer for it. Access is the production class over a permission store that keeps space
-    # grants; OSS persists none, so the test store keeps them in memory.
-    from omnigent.server.auth import LEVEL_READ
+    # reader warms that space meanwhile. The cleanup, through its rollback path, must leave no
+    # space behind, ask the access layer to drop any sharing state kept for it, and the reader
+    # must not answer for it. Access is the production class over the SQL permission store,
+    # observed only: OSS keeps no space grants, so dropping them is the access layer's contract.
     from omnigent.spaces.access import PermissionStoreSpaceAccess
-    from tests.spaces.grant_store import SpaceGrantStore
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 
-    grants = SpaceGrantStore(db_uri)
-    access = PermissionStoreSpaceAccess(spaces.store, grants)
+    forgotten: list[str] = []
+
+    class _Observed(PermissionStoreSpaceAccess):
+        def forget(self, space_id: str) -> None:
+            forgotten.append(space_id)
+            super().forget(space_id)
+
+    access = _Observed(spaces.store, SqlAlchemyPermissionStore(db_uri))
     cache = SpaceCache()
     service = SpaceService(spaces.store, access, SpaceViewer(person(1)), cache=cache)
     reader = SpaceService(spaces.store, access, SpaceViewer(person(1)), cache=cache)
@@ -155,7 +160,6 @@ def test_a_creation_whose_write_passes_its_deadline_leaves_no_space(
             if item["name"] == name:
                 warmed.append(item["id"])
                 reader.get(item["id"])
-                grants.grant_for_space(person(2), item["id"], LEVEL_READ)  # completes meanwhile
 
     _late_on_the_third_staged_file(monkeypatch, warm_the_space)
 
@@ -172,4 +176,4 @@ def test_a_creation_whose_write_passes_its_deadline_leaves_no_space(
     with pytest.raises(NotFound):
         # A later request gets its own service, so nothing this one resolved carries over.
         SpaceService(spaces.store, access, SpaceViewer(person(1)), cache=cache).get(warmed[0])
-    assert grants.list_for_space(warmed[0]) == ([], None)
+    assert forgotten == [warmed[0]]
