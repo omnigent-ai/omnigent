@@ -42,6 +42,7 @@ from tests.e2e_ui.conftest import (
     _server_state,
     configure_mock_llm,
     native_claude_mock_session_context,
+    open_session_tool,
     reset_mock_llm,
     set_fallback_mock_llm,
 )
@@ -200,10 +201,7 @@ def _open_session(page: Page, base_url: str, session_id: str) -> None:
 
 
 def _open_tasks_tab(page: Page) -> None:
-    expand = page.get_by_role("button", name="Expand right panel")
-    if expand.count():
-        expand.first.click()
-    page.locator("[data-workspace-tab=tasks]").first.click()
+    open_session_tool(page, "Tasks")
     expect(page.get_by_test_id("tasks-panel")).to_be_visible(timeout=30_000)
 
 

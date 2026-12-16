@@ -617,8 +617,8 @@ describe("WorkspaceTabsPanel session tools", () => {
       expect(bar.queryByRole("button", { name: "All tabs" })).toBeNull();
       const close = bar.getByRole("button", { name: "Close right panel" });
       expect(close.querySelector(".lucide-x")).toBeTruthy();
-      // With no "+" to make room for, the X stays in a narrow strip.
-      expect(close.className).not.toContain("@max-[240px]/rail:hidden");
+      // A narrow strip hides the X; the tool strip still closes the panel.
+      expect(close.className).toContain("@max-[240px]/rail:hidden");
       expect(bar.getAllByRole("button").slice(-2)).toEqual([
         bar.getByRole("button", { name: "Full screen" }),
         close,

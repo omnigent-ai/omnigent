@@ -24,6 +24,7 @@ from tests.e2e_ui.conftest import (
     _TERMINAL_PANEL_FILE_CONTENT,
     configure_mock_llm,
     open_right_rail,
+    open_session_tool,
 )
 
 
@@ -45,12 +46,15 @@ def test_workspace_tab_hover_tooltip(
     """Explain fixed workspace tabs on hover without changing selection."""
     base_url, session_id = terminal_session
     page.goto(f"{base_url}/c/{session_id}")
-    open_right_rail(page)
+    open_session_tool(page, "Files")
 
-    rail = page.get_by_role("complementary", name="Workspace")
-    tab = rail.get_by_role("tab", name=re.compile(f"^{tab_name}"))
+    tab = page.get_by_role("toolbar", name="Session tools").get_by_role(
+        "button", name=tab_name, exact=True
+    )
 
-    expect(tab).to_have_attribute("data-state", expected_state)
+    expect(tab).to_have_attribute(
+        "aria-pressed", "true" if expected_state == "active" else "false"
+    )
     tab.hover()
     tip = page.get_by_role("tooltip")
     expect(tip).to_contain_text(tooltip)
@@ -59,7 +63,9 @@ def test_workspace_tab_hover_tooltip(
     expect(keycaps).to_have_count(2)
     expect(keycaps.nth(0)).to_have_text("⌃" if sys.platform == "darwin" else "Alt")
     expect(keycaps.nth(1)).to_have_text(shortcut)
-    expect(tab).to_have_attribute("data-state", expected_state)
+    expect(tab).to_have_attribute(
+        "aria-pressed", "true" if expected_state == "active" else "false"
+    )
 
 
 @pytest.fixture
@@ -152,6 +158,8 @@ def test_right_panel_terminals_and_file_viewer(
         # launch rides an LLM turn, so allow main's generous 60s. The tab's
         # accessible name starts with its label "zsh · main"; the "Close …" x is
         # a separate button, so anchor the regex to disambiguate.
+        wait_until_shells_read(base_url, session_id, ["idle"])
+        open_session_tool(page, "Shell")
         shell_tab = rail.get_by_role("button", name=re.compile(r"^zsh · main"))
         expect(shell_tab).to_be_visible(timeout=60_000)
 
@@ -181,7 +189,7 @@ def test_right_panel_terminals_and_file_viewer(
         # file-open button (visible text) and an icon-only Download button
         # (aria-label "Download <name>"). Filter to the open button by its
         # visible text so the locator stays single-element under strict mode.
-        rail.get_by_role("tab", name=re.compile("Files")).click()
+        open_session_tool(page, "Files")
         file_button = rail.get_by_role(
             "button", name=re.compile(re.escape(_TERMINAL_PANEL_FILE))
         ).filter(has_text=_TERMINAL_PANEL_FILE)
@@ -294,9 +302,8 @@ def test_file_viewer_download_saves_the_complete_file(
     request.addfinalizer(lambda: target.unlink(missing_ok=True))
 
     page.goto(f"{base_url}/c/{session_id}")
-    open_right_rail(page)
+    open_session_tool(page, "Files")
     rail = page.get_by_role("complementary", name="Workspace")
-    rail.get_by_role("tab", name=re.compile("^Files")).click()
     # The row's open button carries the name as visible text; the icon-only
     # copy-path button next to it carries it only in its label.
     row = rail.get_by_role("button", name=re.compile(re.escape(file_name))).filter(

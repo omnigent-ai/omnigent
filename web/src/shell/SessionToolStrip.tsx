@@ -9,6 +9,7 @@ import {
 } from "react";
 import { GripVerticalIcon, MoreHorizontalIcon, PinIcon } from "lucide-react";
 
+import { workspaceTabShortcutKeys } from "@/components/KeyboardShortcut";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Toolbar, ToolbarButton } from "@/components/ui/toolbar";
@@ -17,11 +18,14 @@ import { SuppressBrowserView } from "@/hooks/useSuppressBrowserView";
 import { cn } from "@/lib/utils";
 import { isStorageEventFor } from "@/lib/storedChoicePreference";
 
-interface SessionTool {
+export interface SessionTool {
   id: string;
   label: string;
   icon: ReactNode;
   disabled?: boolean;
+  ariaKeyShortcuts?: string;
+  tooltipShortcut?: string | readonly string[];
+  badge?: string | number;
 }
 
 interface SessionToolStripProps {
@@ -244,6 +248,8 @@ export function SessionToolStrip({ tools, activeId, onSelect, onCollapse }: Sess
                     size="icon"
                     className={cn("size-8", tool.id === activeId && SELECTED_CLASS)}
                     aria-label={tool.label}
+                    aria-keyshortcuts={tool.ariaKeyShortcuts}
+                    aria-description={tool.badge === undefined ? undefined : String(tool.badge)}
                     aria-pressed={tool.id === activeId}
                     disabled={tool.disabled}
                     onClick={() => (tool.id === activeId ? onCollapse() : onSelect(tool.id))}
@@ -254,11 +260,21 @@ export function SessionToolStrip({ tools, activeId, onSelect, onCollapse }: Sess
                     >
                       {tool.icon}
                     </span>
+                    {tool.badge !== undefined && <span className="sr-only">{tool.badge}</span>}
                   </Button>
                 </ToolbarButton>
               </span>
             </TooltipTrigger>
-            <TooltipContent side="left">{tool.label}</TooltipContent>
+            <TooltipContent
+              side="left"
+              shortcut={
+                typeof tool.tooltipShortcut === "string"
+                  ? workspaceTabShortcutKeys(tool.tooltipShortcut)
+                  : tool.tooltipShortcut
+              }
+            >
+              {tool.label}
+            </TooltipContent>
           </Tooltip>
         ))}
         <Popover

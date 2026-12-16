@@ -46,6 +46,7 @@ from tests.browser_ui.chat.session_contract import (
     message_item,
     model_option,
 )
+from tests.e2e_ui.conftest import open_right_rail
 
 
 def _settle_menu(menu: Locator) -> None:
@@ -351,7 +352,7 @@ def test_wrapped_attachment_rows_keep_the_grid(
     open_live(page, chat, DESKTOP)
     workspace = page.get_by_role("complementary", name="Workspace")
     if not workspace.is_visible():
-        page.get_by_role("button", name="Expand right panel").click()
+        open_right_rail(page)
         expect(workspace).to_be_visible()
     workspace.evaluate(
         "el => Promise.all(el.getAnimations().map(animation => animation.finished))"
@@ -638,7 +639,7 @@ def test_model_flyout_stays_inside_the_chat_beside_the_workspace(
     )
     chat.update_session(labels={"omnigent.wrapper": "claude-code-native-ui"})
     open_live(page, chat, DESKTOP)
-    page.get_by_role("button", name="Expand right panel").click()
+    open_right_rail(page)
     workspace = page.get_by_role("complementary", name="Workspace")
     expect(workspace).to_be_visible()
     workspace.evaluate(
@@ -823,7 +824,7 @@ def test_chat_width_scales_while_prose_remains_readable(
     assert widths["composerLeft"] == pytest.approx(widths["frameLeft"], abs=TOLERANCE)
 
     if viewport_width == 3200:
-        page.get_by_role("button", name="Expand right panel").click()
+        open_right_rail(page)
         workspace = page.get_by_role("complementary", name="Workspace")
         expect(workspace).to_be_visible()
         workspace.evaluate(
@@ -1492,7 +1493,7 @@ def test_fully_visible_transcript_paints_no_scrollbar(
     chat = chat_session_contract
     _single_reply(chat, 140)
     open_live(page, chat, {"width": 1400, "height": 900})
-    page.get_by_role("button", name="Expand right panel").click()
+    open_right_rail(page)
     expect(page.get_by_role("complementary", name="Workspace")).to_be_visible()
     expect(page.get_by_text("word0000", exact=False)).to_be_visible()
     page.wait_for_timeout(1200)
@@ -1522,7 +1523,7 @@ def test_panel_resize_does_not_summon_a_ghost_scrollbar(
         list_payload([]),
     )
     open_live(page, chat, {"width": 1600, "height": 1000})
-    page.get_by_role("button", name="Expand right panel").click()
+    open_right_rail(page)
     workspace = page.get_by_role("complementary", name="Workspace")
     expect(workspace).to_be_visible()
     workspace.evaluate(

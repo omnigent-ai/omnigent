@@ -34,7 +34,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { cn } from "@/lib/utils";
-import { SessionToolStrip } from "@/shell/SessionToolStrip";
+import { type SessionTool, SessionToolStrip } from "@/shell/SessionToolStrip";
 import { WorkspacePanelHeaderContext, WorkspacePanelHeaderSlot } from "./WorkspacePanelHeader";
 import { RenderErrorBoundary } from "@/components/RenderErrorBoundary";
 import {
@@ -632,6 +632,7 @@ const NO_EXTRA_ITEMS: readonly SpaceRailNewItem[] = [];
 function NewTabMenu({
   conversationId,
   panels,
+  allowShell,
   onOpenPanel,
   onOpenTerminal,
   onOpenBrowser,
@@ -649,6 +650,7 @@ function NewTabMenu({
 }: {
   conversationId: string;
   panels: readonly DefaultWorkspaceTab[];
+  allowShell: boolean;
   onOpenPanel: (tab: DefaultWorkspaceTab) => void;
   /** Open a freshly-created terminal as a rail tab by its tab key. */
   onOpenTerminal: (key: string) => void;
@@ -695,7 +697,7 @@ function NewTabMenu({
   // Shell access mirrors NewTerminalButton's gate: the agent's spec must
   // declare a non-empty ``terminals:`` block.
   const declaredTerminals = agent?.terminals ?? [];
-  const canOpenShell = !readOnly && declaredTerminals.length > 0;
+  const canOpenShell = !readOnly && allowShell && declaredTerminals.length > 0;
   const hasBrowserItem = Boolean(onOpenBrowser || onOpenChromeBrowser);
   const chromeBrowserIsDefault =
     onOpenChromeBrowser !== undefined && effectiveDefaultBrowser() === "chrome";
@@ -2225,7 +2227,8 @@ function WorkspacePanelImpl({
   const newTabMenu = (menuAlign: "start" | "end") => (
     <NewTabMenu
       conversationId={conversationId}
-      panels={unpinnedTabs}
+      panels={toolStripRendered ? [] : unpinnedTabs}
+      allowShell={!toolStripRendered || isEditorLevel(permissionLevel)}
       onOpenPanel={selectPermanentTab}
       onOpenBrowser={showBrowserTab ? addBrowserFromMenu : undefined}
       onOpenChromeBrowser={chromeBrowserAllowed ? () => openNewChromeTab() : undefined}
@@ -2257,12 +2260,30 @@ function WorkspacePanelImpl({
   const availableShellKeys = [
     ...new Set([...openTerminals, ...terminals.map(terminalTabKey)]),
   ].filter((key) => !isAgentTerminalKey(key));
-  const reusableShellKey =
-    selectedTerminalKey !== null &&
-    availableShellKeys.includes(selectedTerminalKey) &&
-    !closingTerminalKeys.includes(selectedTerminalKey)
-      ? selectedTerminalKey
-      : availableShellKeys.find((key) => !closingTerminalKeys.includes(key));
+  // The classic viewer shares one selection across tools. Keep the other tools' resources
+  // while they are hidden, but forget them on a session switch or a return to the file list.
+  const lastResources = useRef<{
+    conversationId: string;
+    files?: string;
+    changes?: string;
+    shell?: string;
+  }>({ conversationId });
+  useEffect(() => {
+    if (lastResources.current.conversationId !== conversationId) {
+      lastResources.current = { conversationId };
+    }
+    const resources = lastResources.current;
+    if (selectedTerminalKey !== null) {
+      if (!isAgentTerminalKey(selectedTerminalKey)) resources.shell = selectedTerminalKey;
+    } else if (selectedFilePath !== null) {
+      resources[rightRailTab === "changes" ? "changes" : "files"] = selectedFilePath;
+    } else if (rightRailTab === "files" || rightRailTab === "changes") {
+      resources[rightRailTab] = undefined;
+    }
+    if (resources.files && !openFiles.includes(resources.files)) delete resources.files;
+    if (resources.changes && !openFiles.includes(resources.changes)) delete resources.changes;
+  }, [conversationId, openFiles, rightRailTab, selectedFilePath, selectedTerminalKey]);
+  const reusableShellKey = availableShellKeys.find((key) => !closingTerminalKeys.includes(key));
   const defaultShell = resolveDefaultShell(sessionAgent?.terminals ?? []);
   const canCreateShell = defaultShell !== null && isEditorLevel(permissionLevel);
   const shellDisabled =
@@ -2281,15 +2302,36 @@ function WorkspacePanelImpl({
     ...availablePanels,
     ...(showContentSearch && showFilesPanel ? ["content-search" as const] : []),
   ];
-  const sessionTools: {
-    id: string;
-    label: string;
-    icon: ReactNode;
-    disabled?: boolean;
-  }[] = [
+  const tabAriaShortcut = (tab: RightRailTab) => {
+    const digit = shortcutFor(tab);
+    return digit === undefined ? undefined : workspaceTabAriaShortcut(digit);
+  };
+  const tabPresentation = (tab: WorkspacePanelTab) =>
+    workspacePanelTabPresentation(WORKSPACE_PANEL_TABS[tab], {
+      pending,
+      showFilesPanel,
+      showGithubTab,
+      showTasksTab,
+      showContentSearch,
+      changedCount,
+      agentCount,
+      subagentsWorking,
+      digit: shortcutFor(tab),
+      digitAriaShortcut: tabAriaShortcut(tab),
+    });
+  const sessionTools: SessionTool[] = [
     ...fixedTools.map((tab) => {
       const { label, icon: Icon } = WORKSPACE_PANEL_TABS[tab];
-      return { id: tab, label, icon: <Icon className="size-4" />, disabled: pending };
+      const presentation = tabPresentation(tab);
+      return {
+        id: tab,
+        label,
+        icon: <Icon className="size-4" />,
+        disabled: pending,
+        ariaKeyShortcuts: presentation?.ariaKeyShortcuts,
+        tooltipShortcut: presentation?.tooltipShortcut,
+        badge: presentation?.badge?.text,
+      };
     }),
     ...(showBrowserTab
       ? [
@@ -2349,7 +2391,14 @@ function WorkspacePanelImpl({
       return;
     } else if (id === "shell") {
       if (reusableShellKey !== undefined) {
-        openTerminalTab(reusableShellKey);
+        const previous = lastResources.current.shell;
+        openTerminalTab(
+          previous &&
+            availableShellKeys.includes(previous) &&
+            !closingTerminalKeys.includes(previous)
+            ? previous
+            : reusableShellKey,
+        );
       } else if (canCreateShell && defaultShell !== null) {
         onShellCreateStart?.();
         createTerminal.launch(defaultShell, {
@@ -2370,7 +2419,12 @@ function WorkspacePanelImpl({
     } else {
       const tab = availablePanels.find((panel) => panel === id);
       if (tab === undefined) return;
-      selectPermanentTab(tab);
+      const previous =
+        tab === "files" || tab === "changes" ? lastResources.current[tab] : undefined;
+      if (previous !== selectedFilePath || rightRailTab !== tab) {
+        selectPermanentTab(tab);
+        if (previous && openFiles.includes(previous)) openFileViewer(previous);
+      }
     }
     onReveal?.();
   };
@@ -2428,10 +2482,6 @@ function WorkspacePanelImpl({
       ? fixedTools.find((tab) => tab === rightRailTab)
       : undefined;
   const fixedPage = fixedPageTitle === undefined ? undefined : WORKSPACE_PANEL_TABS[fixedPageTitle];
-  const tabAriaShortcut = (tab: RightRailTab) => {
-    const digit = shortcutFor(tab);
-    return digit === undefined ? undefined : workspaceTabAriaShortcut(digit);
-  };
   // ⌃1–9 (Alt+1–9 off macOS) shows the Nth fixed tab from anywhere, opening the rail.
   const workspaceTabHotkeyRef = useRef<(index: number) => boolean>(() => false);
   workspaceTabHotkeyRef.current = (index) => {
@@ -2545,18 +2595,7 @@ function WorkspacePanelImpl({
     })),
   ];
   const renderTabTrigger = (tab: WorkspacePanelTab) => {
-    const presentation = workspacePanelTabPresentation(WORKSPACE_PANEL_TABS[tab], {
-      pending,
-      showFilesPanel,
-      showGithubTab,
-      showTasksTab,
-      showContentSearch,
-      changedCount,
-      agentCount,
-      subagentsWorking,
-      digit: shortcutFor(tab),
-      digitAriaShortcut: tabAriaShortcut(tab),
-    });
+    const presentation = tabPresentation(tab);
     if (presentation === null) return null;
     const { label, icon: Icon, badge } = presentation;
     return (
@@ -3105,7 +3144,10 @@ function WorkspacePanelImpl({
           {/* The picker and fullscreen toggle form the trailing control group,
             pinned right outside the scrolling viewport; "+" joins it once tabs exist. */}
           <div className="ml-auto flex shrink-0 items-center gap-1 pl-1">
-            {!toolStripRendered && !spaceFullScreen && showOpenTabs && newTabMenu("end")}
+            {!pending &&
+              !spaceFullScreen &&
+              (toolStripRendered || showOpenTabs) &&
+              newTabMenu("end")}
             {!toolStripRendered && !spaceFullScreen && panelOptions.length > 0 && (
               <DropdownMenu
                 onOpenChange={(isOpen) => {

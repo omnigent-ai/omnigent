@@ -28,7 +28,6 @@ from __future__ import annotations
 import contextlib
 import json
 import os
-import re
 import shutil
 import subprocess
 import time
@@ -48,7 +47,7 @@ from tests.e2e_ui.conftest import (
     _server_state,
     _temp_omnigent_mock_config,
     configure_mock_llm,
-    open_right_rail,
+    open_session_tool,
     reset_mock_llm,
 )
 from tests.helpers.ui_configuration import validate_native_claude_mock_routing
@@ -222,11 +221,12 @@ def test_native_claude_write_lands_in_changes(
 
     # The file exists on disk, so the session's changed-files view must list
     # it. Open the rail only now, so the panel's first fetch is post-write.
-    open_right_rail(page)
     rail = page.get_by_role("complementary", name="Workspace")
-    changes_tab = rail.get_by_role("tab", name=re.compile("^Changes"))
-    changes_tab.click()
-    expect(changes_tab).to_have_attribute("aria-selected", "true")
+    changes_tab = page.get_by_role("toolbar", name="Session tools").get_by_role(
+        "button", name="Changes", exact=True
+    )
+    open_session_tool(page, "Changes")
+    expect(changes_tab).to_have_attribute("aria-pressed", "true")
 
     # Correct behavior: the natively written file is listed. On a build with
     # the bug the panel shows "No workspace changes yet" instead, and this

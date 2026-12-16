@@ -3449,6 +3449,15 @@ describe("space full screen contract", () => {
   });
 });
 
+function mockWideDesktop() {
+  const base = window.matchMedia;
+  const media = vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
+    ...base(query),
+    matches: query === "(min-width: 48rem)" || query === "(min-width: 1181px)",
+  }));
+  onTestFinished(() => media.mockRestore());
+}
+
 describe("Sidebar across the md breakpoint", () => {
   // Resizable viewport: matchMedia answers the md queries from `width` and
   // fires change listeners for the queries a resize flips.
@@ -3456,6 +3465,7 @@ describe("Sidebar across the md breakpoint", () => {
     let width = initialWidth;
     const listeners = new Map<string, Set<EventListenerOrEventListenerObject>>();
     const matches = (query: string) => {
+      if (query === "(min-width: 48rem)") return width >= 768;
       if (query === "(min-width: 1181px)") return width >= 1181;
       if (query === "(max-width: 1180.98px)") return width < 1181;
       return false;
@@ -3511,6 +3521,13 @@ describe("Sidebar across the md breakpoint", () => {
     renderShell("/c/conv_abc?file=README.md");
     expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "README.md");
 
+    const tools = () => screen.queryByRole("toolbar", { name: "Session tools" });
+    resize(768);
+    expect(tools()).toBeInTheDocument();
+    resize(767);
+    expect(tools()).toBeNull();
+    resize(768);
+    expect(tools()).toBeInTheDocument();
     resize(740);
     act(() => sendCommand({ command: "close", browserViewId: null, closingQuits: false }));
     expect(screen.getByText("home", { exact: true })).toBeInTheDocument();
@@ -4346,6 +4363,7 @@ describe("Right workspace card visibility", () => {
 
   function bindSessionWithTasks({ phone = false } = {}) {
     const viewport: Record<string, boolean> = {
+      "(min-width: 48rem)": !phone,
       "(min-width: 1181px)": !phone,
       "(max-width: 1180.98px)": phone,
     };
@@ -4682,6 +4700,7 @@ describe("Right workspace card visibility", () => {
   it.each([false, true])(
     "resets desktop growth on session switches with the next rail open=%s",
     async (nextOpen) => {
+      mockWideDesktop();
       const rightSidebarWindow = {
         getWidensWindow: vi.fn().mockResolvedValue(true),
         setWidensWindow: vi.fn().mockResolvedValue(true),
@@ -5368,6 +5387,7 @@ describe("Right workspace card visibility", () => {
   );
 
   it("preserves a remembered Browser soft tab when the outgoing Files tab becomes unavailable", () => {
+    mockWideDesktop();
     vi.stubGlobal("omnigentDesktop", {
       kind: "electron",
       browserOpenOrNavigate: vi.fn(),
@@ -5578,6 +5598,7 @@ describe("Right workspace card visibility", () => {
   });
 
   it("falls back to Files when Browser mode has no open soft tab", async () => {
+    mockWideDesktop();
     vi.stubGlobal("omnigentDesktop", {
       kind: "electron",
       browserOpenOrNavigate: vi.fn(),
@@ -5607,6 +5628,7 @@ describe("Right workspace card visibility", () => {
   });
 
   it("restores Browser after closing a file and retains the file when its background browser closes", async () => {
+    mockWideDesktop();
     vi.stubGlobal("omnigentDesktop", {
       kind: "electron",
       browserOpenOrNavigate: vi.fn(),
@@ -5707,6 +5729,7 @@ describe("Right workspace card visibility", () => {
   });
 
   it("restores the open file tabs per session (independent of the ?file= param)", () => {
+    mockWideDesktop();
     // Seed conv_filemem with two open file tabs, none of which is in the URL.
     // On mount the rail restores both tabs even though no ?file= is present.
     writeSessionWorkspaceState("conv_filemem", {
@@ -5727,9 +5750,14 @@ describe("Right workspace card visibility", () => {
     expect(screen.getByTitle("a.ts")).toBeInTheDocument();
     expect(screen.getByTitle("b.ts")).toBeInTheDocument();
     expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "b.ts");
+    fireEvent.click(screen.getByRole("button", { name: "Agents" }));
+    expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Files" }));
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "b.ts");
   });
 
   it("restores the focused shell per session (switch away and back keeps its xterm)", () => {
+    mockWideDesktop();
     // Tabs derive 1:1 from the live terminal list, so the strip itself needs no
     // restoring — but which shell was FOCUSED persists per session. Seed a
     // selected shell whose terminal is live and assert its tab renders and its
@@ -5743,7 +5771,10 @@ describe("Right workspace card visibility", () => {
       isLoading: false,
     } as unknown as ReturnType<typeof useWorkspaceEnvironment>);
     useTerminalsMock.mockReturnValue({
-      terminals: [{ id: "terminal_bash_s1", name: "bash", session: "s1", running: true }],
+      terminals: [
+        { id: "terminal_zsh_s2", name: "zsh", session: "s2", running: true },
+        { id: "terminal_bash_s1", name: "bash", session: "s1", running: true },
+      ],
       isLoading: false,
       error: null,
     });
@@ -5754,6 +5785,9 @@ describe("Right workspace card visibility", () => {
     // The remembered tab renders in the strip (title = "name · session"), and
     // the persisted active key drives the rail's xterm (stub echoes the id).
     expect(screen.getByTitle("bash · s1")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Agents" }));
+    fireEvent.click(screen.getByRole("button", { name: "More tools" }));
+    fireEvent.click(screen.getByRole("button", { name: "Open Shell" }));
     expect(screen.getByTestId("terminal-view-stub")).toHaveTextContent("terminal_bash_s1");
   });
 
@@ -8663,6 +8697,7 @@ describe("AppShell desktop Close", () => {
   );
 
   it("keeps a newer selection when a shell opened early fails to create", () => {
+    mockWideDesktop();
     const shell = { id: "terminal_zsh_u-fail2", name: "zsh", session: "u-fail2", running: true };
     let callbacks: TerminalLaunchCallbacks = {};
     vi.mocked(useCreateTerminal).mockReturnValue({
