@@ -77,39 +77,34 @@ describe("NewWorkflowDialog", () => {
     expect(description()).toHaveValue("");
   });
 
-  it("keeps a long pasted prompt or says why it was cut", async () => {
+  it("keeps a long pasted prompt and blocks Create until it fits", async () => {
     const user = userEvent.setup();
-    renderDialog();
+    const { onCreate } = renderDialog();
     const masterPrompt = "Plan each agent's work, then report what changed.\n"
       .repeat(60)
       .slice(0, 2647);
+    fireEvent.change(name(), { target: { value: "Release readiness" } });
 
     await user.click(description());
     await user.paste(masterPrompt);
 
-    const kept = (description() as HTMLTextAreaElement).value;
-    const dialogText = screen.getByRole("dialog").textContent ?? "";
-    expect(
-      kept === masterPrompt || /2,?000|limit|too long|cut off|truncat/i.test(dialogText),
-      `kept ${kept.length} of ${masterPrompt.length} pasted characters and showed no limit`,
-    ).toBe(true);
-  });
-
-  it("blocks Create until a long description fits the limit", () => {
-    const { onCreate } = renderDialog();
-    fireEvent.change(name(), { target: { value: "Release readiness" } });
-    fireEvent.change(description(), { target: { value: `${"x".repeat(2647)}  ` } });
-    expect(next()).toBeDisabled();
-    fireEvent.keyDown(description(), { key: "Enter", metaKey: true });
-    expect(onCreate).not.toHaveBeenCalled();
+    expect(description()).toHaveValue(masterPrompt);
     expect(description()).toHaveAttribute("aria-invalid", "true");
     expect(descriptionCount()).toHaveTextContent(
       "2,647 / 2,000 characters · Shorten it to create the draft.",
     );
+    expect(next()).toBeDisabled();
+    fireEvent.keyDown(description(), { key: "Enter", metaKey: true });
+    expect(onCreate).not.toHaveBeenCalled();
+  });
 
-    // 2,000 code points but 4,000 UTF-16 units: the server counts code points.
+  it("counts the description's characters as the server does", () => {
+    const { onCreate } = renderDialog();
+    fireEvent.change(name(), { target: { value: "Release readiness" } });
+
+    // 2,000 code points (4,000 UTF-16 units); surrounding whitespace is not counted.
     const fits = "😀".repeat(2000);
-    fireEvent.change(description(), { target: { value: fits } });
+    fireEvent.change(description(), { target: { value: `  ${fits}\n\n` } });
     expect(descriptionCount()).toHaveTextContent("2,000 / 2,000 characters");
     expect(description()).not.toHaveAttribute("aria-invalid");
     fireEvent.click(next());

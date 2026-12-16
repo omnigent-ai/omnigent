@@ -158,8 +158,8 @@ export function NewWorkflowDialog({
                 )}
                 data-testid="new-workflow-description-count"
               >
-                {descriptionChars.toLocaleString()} / {DESCRIPTION_MAX_CHARS.toLocaleString()}{" "}
-                characters
+                {descriptionChars.toLocaleString("en-US")} /{" "}
+                {DESCRIPTION_MAX_CHARS.toLocaleString("en-US")} characters
                 {descriptionTooLong && " · Shorten it to create the draft."}
               </p>
             </div>
