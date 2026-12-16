@@ -25,6 +25,7 @@ import {
   PullRequestFailureSchema,
 } from "@/gen/omnigent/api/workspace/v1alpha1/workspace_pb";
 import type { FileContentResponse } from "@/hooks/useFileContent";
+import { ApiError } from "@/lib/apiError";
 import type { ContentSearchResult } from "@/lib/contentSearch";
 import type { RevisionSpec } from "@/lib/customComparison";
 import { getCachedServerInfo, isFeatureEnabled } from "@/lib/capabilities";
@@ -578,8 +579,10 @@ export function listDirectoryViaWorkspaceApi(
  * :param sshTarget: An SSH alias the desktop may try for a host on another
  *     machine it has no destination for, e.g. from the host's provider.
  * :returns: The REST route's payload, or null when the caller should read
- *     through REST: no route is enabled or working, or the API answered with
- *     an error.
+ *     through REST: no route is enabled or working, or the API refused the
+ *     path, e.g. a link out of the workspace, which REST may follow for the owner.
+ * :raises ApiError: 404 when the host has no such file. REST reads the same
+ *     workspace on the same host, so asking it too would only cost a second trip.
  */
 export async function readFileViaWorkspaceApi(
   sessionId: string,
@@ -587,12 +590,19 @@ export async function readFileViaWorkspaceApi(
   signal?: AbortSignal,
   sshTarget?: string | null,
 ): Promise<FileContentResponse | null> {
-  return viaWorkspaceApi(
-    sessionId,
-    "readFile",
-    (client) => collectFile(path, client.readFile({ path }, { signal })),
-    { signal, sshTarget },
-  );
+  try {
+    return await viaWorkspaceApi(
+      sessionId,
+      "readFile",
+      (client) => collectFile(path, client.readFile({ path }, { signal })),
+      { signal, sshTarget, throwAnswers: true },
+    );
+  } catch (error) {
+    if (!(error instanceof ConnectError)) throw error;
+    // REST answers a missing file with this status and text, so callers see the same error.
+    if (error.code === Code.NotFound) throw new ApiError("404 Not Found", 404, null);
+    return null;
+  }
 }
 
 function listedEntry(entry: Entry): ListedEntry {

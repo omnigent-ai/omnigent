@@ -33,6 +33,7 @@ import {
   CreateCommentResponseSchema,
   PullRequestFailureSchema,
 } from "@/gen/omnigent/api/workspace/v1alpha1/workspace_pb";
+import { ApiError } from "@/lib/apiError";
 import { getCachedServerInfo, type ServerInfo } from "@/lib/capabilities";
 import { authenticatedFetch } from "@/lib/identity";
 import { workspaceSocketBridge, type WorkspaceSocketResponse } from "@/lib/nativeBridge";
@@ -267,7 +268,7 @@ describe("readFileViaWorkspaceApi", () => {
     expect(socket.mock.calls[1]![0]).toMatchObject({ hostId: "host-1" });
   });
 
-  it.each(["not_found", "unavailable"])(
+  it.each(["invalid_argument", "unavailable"])(
     "leaves a %s error to REST without giving up on the route",
     async (code) => {
       enable("workspace_api_server_access");
@@ -279,6 +280,17 @@ describe("readFileViaWorkspaceApi", () => {
       expect(authenticatedFetch).toHaveBeenCalledTimes(2);
     },
   );
+
+  it("answers a missing file with REST's 404, without giving up on the route", async () => {
+    enable("workspace_api_server_access");
+    serve(() => stream([], { error: { code: "not_found", message: "no" } }));
+
+    const read = () => readFileViaWorkspaceApi("s-missing", "missing.md");
+    await expect(read()).rejects.toBeInstanceOf(ApiError);
+    await expect(read()).rejects.toMatchObject({ status: 404, message: "404 Not Found" });
+
+    expect(authenticatedFetch).toHaveBeenCalledTimes(2);
+  });
 
   it("stops waiting for a stalled grant when the read is cancelled", async () => {
     enable("workspace_direct_access", "workspace_api_server_access");
@@ -985,8 +997,14 @@ describe("searchFilesViaWorkspaceApi", () => {
         fromSocket(frames([], { error: { code, message: code } })),
       );
 
-      expect(await readFileViaWorkspaceApi(`s-answers-${code}`, "missing.md")).toBeNull();
-      expect(await readFileViaWorkspaceApi(`s-answers-${code}`, "missing.md")).toBeNull();
+      const read = () => readFileViaWorkspaceApi(`s-answers-${code}`, "missing.md");
+      if (code === "not_found") {
+        await expect(read()).rejects.toMatchObject({ status: 404 });
+        await expect(read()).rejects.toMatchObject({ status: 404 });
+      } else {
+        expect(await read()).toBeNull();
+        expect(await read()).toBeNull();
+      }
 
       // An answer: the same grant serves the next read on the same route.
       expect(socket).toHaveBeenCalledTimes(2);
