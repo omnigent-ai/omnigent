@@ -7,6 +7,7 @@
 // row — no patch-in-place gymnastics are needed here.
 
 import {
+  hashKey,
   keepPreviousData,
   useInfiniteQuery,
   useMutation,
@@ -16,7 +17,7 @@ import {
   type InfiniteData,
   type QueryClient,
 } from "@tanstack/react-query";
-import { useEffect, useRef } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import { useNowSelector } from "@/hooks/useNow";
 import { invalidateSessionGrants } from "@/hooks/usePermissions";
 import { LIST_ROW_QUERY_ROOTS } from "@/lib/sessionListCache";
@@ -387,35 +388,86 @@ export function useScheduledTaskRunPullRequests(
   runs: readonly ScheduledTaskRun[] | undefined,
   enabled: boolean,
 ): ReadonlyMap<string, ScheduledTaskRunPullRequests> {
-  const pages: ScheduledTaskRun[][] = [];
-  for (let start = 0; start < (runs?.length ?? 0); start += RUN_STEPS_PAGE) {
-    pages.push((runs ?? []).slice(start, start + RUN_STEPS_PAGE));
-  }
-  const newestUnsettled = hasUnsettledRun(pages[0]);
+  const pages = useMemo(() => {
+    const history = runs ?? [];
+    const result = [];
+    for (let start = 0; start < history.length; start += RUN_STEPS_PAGE) {
+      const page = history.slice(start, start + RUN_STEPS_PAGE);
+      const after = history[start - 1]?.id;
+      const queryKey = [
+        "scheduled-task-run-pull-requests",
+        id,
+        after ?? null,
+        page.map((run) => run.id),
+      ];
+      result.push({ page, after, queryKey });
+    }
+    return result;
+  }, [id, runs]);
+  const newestUnsettled = hasUnsettledRun(pages[0]?.page);
   // A run's status or session activity can bring new PRs. The pages ask again
   // without changing their keys, so a failed answer keeps the PRs already known.
   const queryClient = useQueryClient();
-  const activity = (runs ?? [])
-    .map((run) => `${run.id}:${run.status}:${run.conversationUpdatedAt ?? ""}`)
-    .join(",");
-  const seenActivity = useRef(activity);
+  const seen = useRef({ id, runs });
   useEffect(() => {
-    if (seenActivity.current === activity) return;
-    seenActivity.current = activity;
-    if (enabled) {
-      void queryClient.invalidateQueries({ queryKey: ["scheduled-task-run-pull-requests", id] });
+    const previous = seen.current;
+    seen.current = { id, runs };
+    if (!enabled || (previous.id === id && previous.runs === runs)) return;
+
+    const taskKey = ["scheduled-task-run-pull-requests", id];
+    const before = previous.runs;
+    if (
+      previous.id !== id ||
+      !runs ||
+      before?.length !== runs.length ||
+      runs.some((run, index) => run.id !== before[index]!.id)
+    ) {
+      void queryClient.invalidateQueries({ queryKey: taskKey });
+      return;
     }
-  }, [activity, enabled, id, queryClient]);
+    const changedRuns = new Set<string>();
+    const changedSessions = new Set<string>();
+    for (const [index, run] of runs.entries()) {
+      const prior = before[index]!;
+      if (
+        run.status !== prior.status ||
+        run.conversationId !== prior.conversationId ||
+        run.conversationUpdatedAt !== prior.conversationUpdatedAt
+      ) {
+        changedRuns.add(run.id);
+        if (prior.conversationId != null) changedSessions.add(prior.conversationId);
+        if (run.conversationId != null) changedSessions.add(run.conversationId);
+      }
+    }
+    if (changedRuns.size === 0) return;
+
+    const affected = (run: ScheduledTaskRun) =>
+      changedRuns.has(run.id) ||
+      (run.conversationId != null && changedSessions.has(run.conversationId));
+    const settled = new Set<string>();
+    const cache = queryClient.getQueryCache();
+    const now = Date.now();
+    for (const { page, queryKey } of pages) {
+      if (hasUnsettledRun(page) || page.some(affected)) continue;
+      const hash = hashKey(queryKey);
+      const state = cache.get<ScheduledTaskRunPullRequestsPage>(hash)?.state;
+      if (
+        state?.status === "success" &&
+        !state.isInvalidated &&
+        !runPullRequestsMayChange(page, state.data, now)
+      ) {
+        settled.add(hash);
+      }
+    }
+    void queryClient.invalidateQueries({
+      queryKey: taskKey,
+      predicate: (query) => !settled.has(query.queryHash),
+    });
+  }, [enabled, id, pages, queryClient, runs]);
   return useQueries({
-    queries: pages.map((page, index) => {
-      const after = index === 0 ? undefined : pages[index - 1]!.at(-1)!.id;
+    queries: pages.map(({ page, after, queryKey }, index) => {
       return {
-        queryKey: [
-          "scheduled-task-run-pull-requests",
-          id,
-          after ?? null,
-          page.map((run) => run.id),
-        ],
+        queryKey,
         queryFn: () => listScheduledTaskRunPullRequests(id, { limit: RUN_STEPS_PAGE, after }),
         enabled,
         staleTime: 30_000,
