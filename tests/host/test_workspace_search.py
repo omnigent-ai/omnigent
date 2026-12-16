@@ -200,12 +200,66 @@ async def test_ignored_matches_cannot_crowd_out_an_unignored_one(tmp_path: Path)
     assert "zzz_match" not in _paths(shown)
 
 
-async def test_a_subfolder_search_reports_paths_beneath_it(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("source", "expected", "indexed_paths"),
+    [
+        (FILE_SEARCH_SOURCE_GIT_INDEX, ["main.py"], 1),
+        (FILE_SEARCH_SOURCE_WORKING_TREE, ["main.py", "new_main.py"], 3),
+    ],
+    ids=["git-index", "working-tree"],
+)
+async def test_a_subfolder_search_reports_paths_beneath_it(
+    tmp_path: Path, source: int, expected: list[str], indexed_paths: int
+) -> None:
     root = _ignoring_repository(tmp_path / "repo")
+    for directory in ("other", "src-other", "srcx"):
+        (root / directory).mkdir()
+        for index in range(32):
+            (root / directory / f"main_{index:03}.py").write_text("x")
+    _git(root, "add", "other", "src-other", "srcx")
+    listing = await files_module.workspace_files(root).list_files(
+        files_module.Deadline(10), untracked=source == FILE_SEARCH_SOURCE_WORKING_TREE
+    )
+    assert listing is not None
+    checked = 0
 
-    response = await _search(root, "main", path="src")
+    class CountedPath(str):
+        def startswith(
+            self, prefix: str | tuple[str, ...], start: int = 0, end: int | None = None
+        ) -> bool:
+            nonlocal checked
+            checked += 1
+            return super().startswith(prefix, start, end)
 
-    assert _paths(response) == ["main.py", "new_main.py"]
+    listing.tracked[:] = [CountedPath(path) for path in listing.tracked]
+
+    response = await _search(root, "main", path="src", source=source)
+
+    assert _paths(response) == expected
+    assert response.indexed_paths == indexed_paths
+    assert checked <= 2  # one tracked file, then the first path outside src/
+
+
+async def test_an_index_only_substring_search_does_not_copy_the_tracked_list(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _ignoring_repository(tmp_path / "repo")
+    listing = await files_module.workspace_files(root).list_files(
+        files_module.Deadline(10), untracked=False
+    )
+    assert listing is not None
+    search_indexed_paths = workspace_search.search_indexed_paths
+
+    def search_listed_paths(*args: object, **kwargs: object) -> object:
+        assert args[1] is listing.tracked
+        return search_indexed_paths(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(workspace_search, "search_indexed_paths", search_listed_paths)
+
+    response = await _search(root, "main", source=FILE_SEARCH_SOURCE_GIT_INDEX)
+
+    assert _paths(response) == ["src/main.py"]
+    assert response.indexed_paths == 2
 
 
 @_BOTH_MODES
