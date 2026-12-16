@@ -80,10 +80,10 @@ describe("FeatureFlagsPicker", () => {
     expect(screen.queryByRole("option", { name: "Clear all flag overrides" })).toBeNull();
   });
 
-  it("lists Workspace sidebar v2 and Pull Requests v2, and no floating panes of its own", () => {
+  it("lists Workspace sidebar v2 and Pull Requests v2, and no server-only flag", () => {
     renderPicker(true, {
       workspace_sidebar_v2: false,
-      floating_panes: false,
+      spaces: false,
       pull_requests_v2: false,
       workspace_api_server_access: true,
     });
@@ -91,7 +91,7 @@ describe("FeatureFlagsPicker", () => {
       "Automatic (Off)",
     );
     expect(screen.getByRole("option", { name: /Pull Requests v2/ })).toBeVisible();
-    expect(screen.queryByRole("option", { name: /floating_panes/ })).toBeNull();
+    expect(screen.queryByRole("option", { name: /spaces/i })).toBeNull();
     const input = screen.getByRole("combobox", { name: "UI feature flags" });
     fireEvent.change(input, { target: { value: "Workspace sidebar v2" } });
     fireEvent.keyDown(input, { key: "Enter" });

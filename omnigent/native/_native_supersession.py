@@ -38,17 +38,30 @@ def clear_replacement_create_body(
     ``/clear`` resets only the conversation, so the replacement inherits the
     old session's title and first-class project. Explicit ``workspace`` and
     ``git`` nulls stop project defaults from starting a new workspace or
-    worktree for the terminal that is being transferred.
+    worktree for the terminal that is being transferred. A sub-agent's
+    replacement keeps its parent and sub-agent name, so it stays in the spawn
+    tree and keeps inheriting the root session's policies; as a new root it
+    would run with none of them. It does not take the old title: a child's
+    title is its uniqueness key under the parent and the old child keeps it,
+    so the store gives the replacement its placeholder title instead.
 
     :param old_session: ``GET /v1/sessions/{id}`` snapshot of the session
-        being cleared, e.g. ``{"title": "Fix login", "project_id": "proj_1"}``.
+        being cleared, e.g. ``{"title": "Fix login", "project_id": "proj_1"}``
+        or, for a sub-agent, ``{"parent_session_id": "conv_1", ...}``.
     :param agent_id: Agent for the replacement, e.g. ``"agent_claude"``.
     :param labels: Labels for the replacement, including its bridge id.
     :returns: JSON body for the create request.
     """
     body: dict[str, object] = {"agent_id": agent_id, "labels": labels}
+    parent_session_id = old_session.get("parent_session_id")
+    is_sub_agent = isinstance(parent_session_id, str) and bool(parent_session_id)
+    if is_sub_agent:
+        body["parent_session_id"] = parent_session_id
+        sub_agent_name = old_session.get("sub_agent_name")
+        if isinstance(sub_agent_name, str) and sub_agent_name:
+            body["sub_agent_name"] = sub_agent_name
     title = old_session.get("title")
-    if isinstance(title, str) and title:
+    if not is_sub_agent and isinstance(title, str) and title:
         body["title"] = title[:USER_SESSION_TITLE_MAX_CHARS]
     project_id = old_session.get("project_id")
     if isinstance(project_id, str) and project_id:

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import time
 import uuid
 from collections import Counter
@@ -24,6 +23,7 @@ from omnigent.factory.board_scan import (
     MERGE_CHECKS_PER_TICK,
     SYSTEM_ACTOR,
     SYSTEM_MESSAGE_PREFIX,
+    UNTIMED_WAIT_NOTE,
     reminder_id,
 )
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
@@ -178,9 +178,7 @@ async def test_due_wait_reaches_its_setter_once_across_scanner_restarts(scan_boa
     assert f"T-{ticket['number']}" in delivered[0].text
     assert ticket["title"] in delivered[0].text
     assert role.active_session_id in delivered[0].text
-    wake_text = json.loads(
-        delivered[0].text.split("<<<TICKET_EVENT\n", 1)[1].split("\nTICKET_EVENT>>>", 1)[0]
-    )["text"]
+    wake_text = delivered[0].text
     assert (
         "The project owner did not write this message." in wake_text
         and f'Note from {role.active_session_id}: "Check the import now"' in wake_text
@@ -523,7 +521,8 @@ async def test_stall_delivery_survives_repeated_pass_restart_and_new_activity(sc
             .payload["text"]
             .startswith("Automatic board check:")
         )
-        clock.now += 181
+        # A digest window closes within BACKGROUND_DIGEST_SECONDS (600), so wait past it.
+        clock.now += 601
         await board.worker.run_pass()
         pending = board.conversations.list_pending_inputs(lead)
         assert len(pending) == 1
@@ -605,6 +604,70 @@ async def test_stall_reminder_reaches_the_live_role_then_one_router_follow_up(
     assert len(_turns_to(board, role.active_session_id, "stalled")) == role_stalls
     assert len(_turns_to(board, lead, "stalled")) == router_stalls
     assert len(_turns_to(board, lead, "has not acted")) == follow_ups
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("wait", "silent_hours", "expected"),
+    [
+        ("untimed", 25, "stalled"),
+        ("untimed", 23, "quiet"),
+        ("timed", 25, "due"),
+        ("needs-human", 25, "quiet"),
+        ("person", 25, "quiet"),
+    ],
+    ids=["untimed-25h", "untimed-23h", "timed-due", "needs-human-25h", "person-25h"],
+)
+async def test_untimed_wait_stalls_only_after_a_day_of_silence(
+    scan_board, wait, silent_hours, expected
+):
+    # An untimed wait in a working stage stays quiet for a day, then the stall path reminds the
+    # role. A timed wait still reaches its setter when due, and never as a stall. needs-human
+    # and a person's ticket never take the untimed path.
+    board, clock = scan_board
+    project = board.project()
+    role = board.role(project, "Engineer")
+    person = wait == "person"
+    ticket = _ticket(board, project, None if person else role, stage_id="in_progress")
+    value = "tomorrow Check the schema"
+    if wait == "timed":
+        value = datetime.fromtimestamp(clock() + 3600, UTC).isoformat() + " Check the schema"
+    if person:
+        tickets.update_ticket(
+            board.factory,
+            board.person(project),
+            ticket["id"],
+            add_labels=[{"key": "assignee", "value": "someone@example.com"}],
+        )
+    if wait == "needs-human":
+        tickets.update_ticket(
+            board.factory,
+            board.person(project),
+            ticket["id"],
+            add_labels=[{"key": "needs-human", "value": "question"}],
+        )
+    tickets.update_ticket(
+        board.factory,
+        board.agent(project, role.active_session_id),
+        ticket["id"],
+        add_labels=[{"key": "waiting", "value": value}],
+    )
+    clock.now += silent_hours * 3600
+    await board.worker._board_scan.maybe_scan(leased=False)
+    reminders = _reminders(board, project, ticket)
+    if expected == "quiet":
+        assert reminders == []
+    elif expected == "due":
+        assert len(reminders) == 1
+        assert "is due" in reminders[0].payload["text"]
+        assert "stalled" not in reminders[0].payload["text"]
+    else:
+        assert len(reminders) == 1
+        assert "has stalled" in reminders[0].payload["text"]
+        assert UNTIMED_WAIT_NOTE in reminders[0].payload["text"]
+        assert (
+            ticket_store.notification_singleton_recipient(reminders[0]) == role.active_session_id
+        )
 
 
 @pytest.mark.asyncio
@@ -1253,7 +1316,7 @@ async def test_person_filed_untriaged_ticket_reaches_router_once_across_restarts
         replica = _worker(board, clock, deliver=deliver)
         await replica._board_scan.maybe_scan(leased=False)
         assert len(_reminders(board, project, ticket)) == 1
-        clock.now += 181
+        clock.now += 601  # The digest window closes within BACKGROUND_DIGEST_SECONDS (600).
         await replica.run_pass()
         pending = board.conversations.list_pending_inputs(lead)
         assert len(pending) == 1
@@ -1814,5 +1877,5 @@ def test_system_reminder_reads_as_system_in_activity_and_digest(scan_board):
 
     assert event_view(reminder, Roles())["system"] is True
     assert "system" not in event_view(person, Roles())
-    assert "Ticket activity from System." in ticket_batch_turn([reminder])
-    assert "Ticket activity from System." not in ticket_batch_turn([person])
+    assert "From System:" in ticket_batch_turn([reminder])
+    assert "From System:" not in ticket_batch_turn([person])

@@ -2455,7 +2455,7 @@ def create_scheduled_tasks_router(
         # Room for a timestamp and a task ID in any form the store allocates.
         after: str | None = Query(default=None, max_length=256),
     ) -> AutomationFailurePage:
-        """Latest sessionless failures; session-linked failures use the session Inbox."""
+        """Latest sessionless failures; a session-linked failure shows on its session instead."""
         owner = _owner(request)
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
         cursor = None
@@ -2669,7 +2669,7 @@ def create_scheduled_tasks_router(
         for r in runs:
             session = sessions.get(r.conversation_id) if r.conversation_id is not None else None
             if r.conversation_id is not None and session is not None:
-                last_seen, explicit_unread = _read_state_entry(viewer_id, r.conversation_id)
+                last_seen, explicit_unread, _ = _read_state_entry(viewer_id, r.conversation_id)
                 pending_approvals = pending_counts[r.conversation_id]
                 live = liveness.get(r.conversation_id)
                 # A disconnected runner's persisted count can outlive its approval requests.

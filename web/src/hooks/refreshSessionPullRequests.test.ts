@@ -32,6 +32,8 @@ describe("refreshSessionPullRequests", () => {
       // The session's PR reads go by one predicate.
       undefined,
       ["session-pull-requests", "conv_1"],
+      // The branch's PR lookup, which stops polling once it found one.
+      ["branch-pull-request", "conv_1"],
       // Every stack's members and GitHub's own stacks, which aren't the session's own queries.
       ["pull-request-stack-members"],
       ["pull-request-native-stack"],

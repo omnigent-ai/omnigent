@@ -1236,14 +1236,23 @@ async def test_resume_after_repair_convergence_is_applied_after_lease_release(ma
 
 
 @pytest.mark.asyncio
-async def test_provisioning_failure_and_interrupted_repair_recover(make: Any) -> None:
+@pytest.mark.parametrize("scheduler_running", [True, False])
+async def test_provisioning_failure_and_interrupted_repair_recover(
+    make: Any, db_uri: str, scheduler_running: bool
+) -> None:
     """A committed link and a displaced watcher's retirement survive failures before a
-    replacement is created; the displaced watcher stays managed until it is retired."""
+    replacement is created; the displaced watcher stays managed until it is retired.
+    With a running scheduler its long history goes to the scheduler's purge, not Repair."""
+    from unittest.mock import Mock
+
     from omnigent.factory.beta.slack_manager import manager_configuration
+    from omnigent.server.scheduled.dispatch_scheduler import PersistentTaskScheduler
 
     app, client, project, _ = await make("factory", opted_in=True, people=True)
     _mount_automations(app)
     tasks, factory = app.state.scheduled_task_store, app.state.factory
+    if scheduler_running:
+        app.state.scheduled_task_scheduler = Mock(spec=PersistentTaskScheduler)
     with _sql_failure(tasks._engine, "INSERT INTO scheduled_tasks"):
         linked = await _link(client, project)
     assert linked.status_code == 200 and linked.json()["manager_state"] == "needs_repair"
@@ -1252,6 +1261,10 @@ async def test_provisioning_failure_and_interrupted_repair_recover(make: Any) ->
     repaired = await client.post(path + "/repair")
     assert repaired.status_code == 200, repaired.text
     displaced = tasks.get(repaired.json()["manager_task_id"])
+    runs = 500
+    for index in range(runs):
+        tasks.create_run(uuid.uuid4().hex, displaced.id, "succeeded", index)
+    page = tasks._deleted_task_purge_batch_size
     with _sql_failure(tasks._engine, "INSERT INTO scheduled_tasks"):
         with pytest.raises(sa.exc.SQLAlchemyError):
             await client.post(path + "/repair")
@@ -1270,6 +1283,15 @@ async def test_provisioning_failure_and_interrupted_repair_recover(make: Any) ->
     current = tasks.get(recovered.json()["manager_task_id"])
     assert current.id != displaced.id and current.state == "active"
     assert current.prompt == manager_configuration(project, binding["id"], CHANNEL)["prompt"]
+    if scheduler_running:
+        # Repair deletes the displaced watcher with one purge page; the scheduler finishes it.
+        assert tasks.get(displaced.id).state == "deleted"
+        assert len(tasks.list_runs(displaced.id, limit=runs)[0]) == runs - page
+        cursor = None
+        for _ in range(runs // page + 2):
+            cursor = tasks.purge_deleted_tasks(after=cursor)
+            if tasks.get(displaced.id) is None:
+                break
     assert tasks.get(displaced.id) is None
     payload = factory.beta.get_doc(project, slack_link.BINDING_KIND, binding["id"]).payload
     assert payload["manager_pending_retirement"] is None
@@ -1408,9 +1430,7 @@ async def test_unlink_leaves_a_long_run_history_to_a_running_scheduler(
 
 
 @pytest.mark.asyncio
-async def test_unlink_deferring_history_keeps_its_grant_cleanup_outcome(
-    make: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_unlink_deferring_history_keeps_its_grant_cleanup_outcome(make: Any) -> None:
     """Leaving history to the scheduler doesn't turn a grant cleanup failure into a 409."""
     from unittest.mock import Mock
 
@@ -1418,15 +1438,10 @@ async def test_unlink_deferring_history_keeps_its_grant_cleanup_outcome(
 
     app, client, project, binding, _task = await _manager(make)
     app.state.scheduled_task_scheduler = Mock(spec=PersistentTaskScheduler)
-
-    def refuse(*_args: Any, **_kwargs: Any) -> None:
-        raise RuntimeError("permission store unavailable")
-
-    # The permission store is down for every grant cleanup path.
     permissions = app.state.factory.slack_manager_permissions
-    for method in ("delete_for_scheduled_task", "list_for_scheduled_task"):
-        monkeypatch.setattr(permissions, method, refuse)
-    unlinked = await client.delete(f"{_links(project)}/{binding['id']}")
+    # Grant cleanup's batch reads and deletes fail in the real store's transaction.
+    with _sql_failure(permissions._engine, "scheduled_task_shares"):
+        unlinked = await client.delete(f"{_links(project)}/{binding['id']}")
     assert unlinked.status_code == 200, unlinked.text
     assert _claim(app) is None
     audit = (await client.get(f"/v1/projects/{project}/slack/audit")).json()["data"]

@@ -327,13 +327,34 @@ def register_mcp_routes(
                 spec_entry = _session_spec_cache.get(session_id)
                 spec_workdir = _resolved_workdir_for_spec(spec_entry, runner_workspace)
                 spec = _unwrap_resolved_spec(spec_entry)
-                if spec is None and spec_resolver is not None:
+                if spec is None:
+                    # Builtin tools require the session spec and its sandbox.
                     try:
                         resolved_entry = await _resolve_session_spec_entry(session_id)
                         spec_workdir = _resolved_workdir_for_spec(resolved_entry, runner_workspace)
                         spec = _unwrap_resolved_spec(resolved_entry)
-                    except (OmnigentError, httpx.HTTPError, RuntimeError):
-                        pass
+                    except (OmnigentError, httpx.HTTPError, RuntimeError) as exc:
+                        return JSONResponse(
+                            status_code=200,
+                            content={
+                                "error": {
+                                    "code": -32000,
+                                    "message": _client_safe_error_detail(
+                                        exc, context="builtin tool dispatch"
+                                    ),
+                                }
+                            },
+                        )
+                    if spec is None:
+                        return JSONResponse(
+                            status_code=200,
+                            content={
+                                "error": {
+                                    "code": -32000,
+                                    "message": f"No spec available for session {session_id!r}",
+                                }
+                            },
+                        )
                 _agent_id_local = _session_agent_ids.get(session_id)
 
                 def request_origin_compaction(target: str) -> _JsonObject:

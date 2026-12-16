@@ -1,4 +1,4 @@
-import { createRef, useState, type FormEvent, type ReactNode } from "react";
+import { createRef, useState, version, type FormEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -8,7 +8,7 @@ import {
   ComposerSendButton,
   COMPOSER_LABELS_MIN_GAP_PX,
 } from "./ChatComposer";
-import { composerTargetOf } from "./engine/composerInput";
+import { composerTargetOf, type ComposerTextTarget } from "./engine/composerInput";
 
 describe("ChatComposer", () => {
   function renderEditor(initial: string, submitWithModEnter = false) {
@@ -46,6 +46,42 @@ describe("ChatComposer", () => {
     caretToEnd(input);
     fireEvent.keyDown(input, { key: " " });
     expect(input).toHaveValue(expected);
+  });
+
+  it.each([false, true])("detaches forwarded root and input refs (engine=%s)", (withEngine) => {
+    const rootSeen: (HTMLDivElement | null)[] = [];
+    const inputSeen: (ComposerTextTarget | null)[] = [];
+    const rootCleanup = vi.fn();
+    const inputCleanup = vi.fn();
+    const { unmount } = render(
+      <ChatComposer
+        {...(withEngine ? { engine: "textarea" as const } : {})}
+        ref={(element) => {
+          rootSeen.push(element);
+          return element ? rootCleanup : undefined;
+        }}
+        input={{
+          "aria-label": "Draft",
+          ref: (element: ComposerTextTarget | null) => {
+            inputSeen.push(element);
+            return element ? inputCleanup : undefined;
+          },
+        }}
+        keyboard={{ submitWithModEnter: false, preventsKeyboardSubmit: false }}
+        actions={{ leading: null, trailing: null }}
+      />,
+    );
+    const root = rootSeen[0];
+    const input = screen.getByRole("textbox");
+    expect(root).toBeInstanceOf(HTMLDivElement);
+    expect(inputSeen).toEqual([input]);
+    unmount();
+    // React 18 calls the refs with null; React 19 calls their cleanups.
+    const onReact18 = version.startsWith("18.");
+    expect(rootSeen).toEqual(onReact18 ? [root, null] : [root]);
+    expect(inputSeen).toEqual(onReact18 ? [input, null] : [input]);
+    expect(rootCleanup).toHaveBeenCalledTimes(onReact18 ? 0 : 1);
+    expect(inputCleanup).toHaveBeenCalledTimes(onReact18 ? 0 : 1);
   });
 
   it("marks its textarea as a composer input target", () => {

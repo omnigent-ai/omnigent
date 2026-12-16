@@ -969,6 +969,8 @@ class SqlProject(OmnigentBase):
     :param user_id: Owning user, or ``None`` in single-user mode.
     :param created_at: Unix epoch seconds at row creation.
     :param updated_at: Unix epoch seconds of the last write, or ``None``.
+    :param owner_team: The team that owns the project, while ``user_id`` stays its
+        creator. ``None`` when no team owns it.
     """
 
     __tablename__ = "projects"
@@ -996,8 +998,15 @@ class SqlProject(OmnigentBase):
     # can always override. Opaque and never SQL-filtered — stored compressed
     # (CompressedText).
     config: Mapped[str | None] = mapped_column(CompressedText, nullable=True)
+    # The team that owns the project; user_id stays its creator. Sized like user_id.
+    # Deferred, like project_tickets' filter columns, so a project read never names it
+    # unless asked, and a database migrated before it keeps serving project reads.
+    owner_team: Mapped[str | None] = mapped_column(
+        String(128), nullable=True, deferred=True, deferred_raiseload=True
+    )
 
     __table_args__ = (
+        *sqlite_value_checks("projects", text_chars={"owner_team": 128}),
         # "list my projects" — prefix scan on (workspace_id, user_id) with
         # created_at in the key so the ORDER BY created_at, id is served by the
         # index (no filesort). Personal display order lives in preferences.
@@ -2168,6 +2177,8 @@ class SqlScheduledTask(OmnigentBase):
         a fixed model: on (1) or off (2). ``None`` until the owner chooses.
     :param policies: The policies every session a run starts is given, as a
         compressed JSON list of policy specs. ``None`` means none.
+    :param owner_team: The team that owns the task, while ``user_id`` stays its
+        creator. ``None`` when no team owns it.
     :param notifications: Whether the sessions the task's runs start notify its
         owner; ``False`` starts them muted. Defaults to ``True``.
     :param max_retries: How many times a run whose startup failed is started
@@ -2207,6 +2218,8 @@ class SqlScheduledTask(OmnigentBase):
     # session_permissions.user_id (the column the LEVEL_OWNER grant is
     # written into) and every other user-identity column in this schema.
     user_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # The team that owns the task; user_id stays its creator. Sized like user_id.
+    owner_team: Mapped[str | None] = mapped_column(String(128), nullable=True)
     # Relates to agents.id. No DB foreign key (Rule R032); cascade is app-owned.
     agent_id: Mapped[str] = mapped_column(Uuid16, nullable=False)
     # Per-task overrides — None means fall back to the agent default. Widths
@@ -2299,6 +2312,7 @@ class SqlScheduledTask(OmnigentBase):
         ).ddl_if(callable_=_on_sqlite_family),
         *sqlite_value_checks(
             "scheduled_tasks",
+            text_chars={"owner_team": 128},
             binary_bytes={"policies": SCHEDULED_TASK_POLICIES_MAX_STORED_BYTES},
         ),
         Index("ix_scheduled_tasks_due", "state", "next_run_at", "workspace_id", "id"),

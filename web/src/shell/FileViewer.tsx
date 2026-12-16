@@ -12,6 +12,7 @@ import { anchorStartIn } from "./commentAnchoring";
 //   └──────────────────────────────────┴──────────────────┘
 
 import { DEFAULT_FILES_PANEL_PREFERENCES } from "@/lib/filesPanelPreferences";
+import { SandboxResumeNoticeView } from "@/components/SandboxResumeNotice";
 import { FileViewerContext, useWorkspacePaths, type FilePosition } from "./FileViewerContext";
 import {
   revealInFileManager,
@@ -99,6 +100,7 @@ import {
 } from "@/components/KeyboardShortcut";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { downloadApiFile, downloadWorkspaceFile, useFileContent } from "@/hooks/useFileContent";
+import { useSandboxResume } from "@/hooks/useSandboxResume";
 import { useHostSshTarget } from "@/hooks/useHostSshTarget";
 import { useRepositoryContext } from "@/hooks/useRepositoryContext";
 import { useSessionPullRequests } from "@/hooks/useSessionPullRequests";
@@ -155,6 +157,7 @@ import {
   isBinaryPath,
   isImageFile,
   isMarkdownTooLargeForPreview,
+  isMarkdownTooLargeForCommentablePreview,
   isMarkdownTooLargeForRichView,
   type PreviewableViewMode,
   resolveFileViewMode,
@@ -622,6 +625,7 @@ function FileViewerBody({
       ...(sshTarget ? { sshTarget } : {}),
     },
   );
+  const sandboxResume = useSandboxResume(project ? null : conversationId);
 
   // Build the navigable file list from all changed files (including deleted),
   // sorted the same way FilesPanel sorts its flat view so the "X/N" index
@@ -1376,7 +1380,8 @@ function FileViewerBody({
     path: string;
     source: boolean | undefined;
     noPreview: boolean;
-  }>({ conversationId, path, source: undefined, noPreview: false });
+    overCommentLimit: boolean;
+  }>({ conversationId, path, source: undefined, noPreview: false, overCommentLimit: false });
   // A Markdown file always opens in its default view, so a Preview/Edit/Source
   // choice lasts only for this file visit; persisting it would change how every
   // later Markdown file opens.
@@ -1389,6 +1394,7 @@ function FileViewerBody({
   // replace the editor while it contains newer unsaved edits.
   let markdownSourceFallback = markdownRouting.source;
   let markdownPreviewFallback = markdownRouting.noPreview;
+  let markdownOverCommentLimit = markdownRouting.overCommentLimit;
   if (
     markdownRouting.conversationId !== conversationId ||
     markdownRouting.path !== path ||
@@ -1397,15 +1403,18 @@ function FileViewerBody({
     markdownSourceFallback = fileQuery.data
       ? isMarkdownTooLargeForRichView(lang, fileContent)
       : undefined;
+    // Truncated Markdown stays read-only: the rich view within its limit, Source above it.
     markdownPreviewFallback =
-      !!fileQuery.data &&
-      lang === "markdown" &&
-      (!!fileQuery.data.truncated || isMarkdownTooLargeForPreview(lang, fileContent));
+      !!fileQuery.data && lang === "markdown" && isMarkdownTooLargeForPreview(lang, fileContent);
+    // Latched with the other routing so an autosave crossing the limit keeps the editor mounted.
+    markdownOverCommentLimit =
+      !!fileQuery.data && isMarkdownTooLargeForCommentablePreview(lang, fileContent);
     setMarkdownRouting({
       conversationId,
       path,
       source: markdownSourceFallback,
       noPreview: markdownPreviewFallback,
+      overCommentLimit: markdownOverCommentLimit,
     });
     // Reset the per-visit Preview/Edit choice when the file changes.
     if (markdownRouting.conversationId !== conversationId || markdownRouting.path !== path) {
@@ -1544,11 +1553,12 @@ function FileViewerBody({
     }
   }
 
-  // Switch large markdown to Source for the preview's "switch to edit mode" hint.
+  // The preview's "switch to edit mode" hint opens the editor the file would open in:
+  // Source above the rich-editor limit, the rich editor otherwise.
   const handleRequestEditMode = useCallback(() => {
     setDeepLinkBiasPath(null);
-    setMarkdownMode({ conversationId, path, mode: "source" });
-  }, [conversationId, path]);
+    setMarkdownMode({ conversationId, path, mode: markdownSourceFallback ? "source" : "editor" });
+  }, [conversationId, path, markdownSourceFallback]);
 
   // Persist this viewer's own preferences so they survive a refresh. commentsOpen
   // is intentionally excluded — it's contextual (per-open), not a sticky
@@ -1594,12 +1604,30 @@ function FileViewerBody({
   // Keep cited chart and large Markdown source for the visit so clearing the
   // citation cannot drop unsaved edits by returning to Preview.
   const citedPreviewSource = viewMode === "source" && fileViewMode === "preview";
+  // A citation into medium Markdown opens its editable Source; pin it so clearing the
+  // citation does not return to the rich editor and drop the draft.
+  const citedMediumSource =
+    viewMode === "source" &&
+    fileViewMode === "editor" &&
+    lang === "markdown" &&
+    markdownOverCommentLimit;
   useEffect(() => {
     if (citedPreviewSource) {
-      if (markdownSourceFallback) setMarkdownMode({ conversationId, path, mode: "source" });
-      else if (isChartFile) setDeepLinkBiasPath(path);
+      if (markdownSourceFallback || markdownOverCommentLimit) {
+        setMarkdownMode({ conversationId, path, mode: "source" });
+      } else if (isChartFile) setDeepLinkBiasPath(path);
+    } else if (citedMediumSource) {
+      setMarkdownMode({ conversationId, path, mode: "source" });
     }
-  }, [citedPreviewSource, markdownSourceFallback, isChartFile, conversationId, path]);
+  }, [
+    citedPreviewSource,
+    citedMediumSource,
+    markdownSourceFallback,
+    markdownOverCommentLimit,
+    isChartFile,
+    conversationId,
+    path,
+  ]);
 
   const registerNavigationGuard = useContext(FileViewerContext)?.registerNavigationGuard;
   useLayoutEffect(() => {
@@ -1659,7 +1687,8 @@ function FileViewerBody({
   // would swallow the browser's find-in-page with no find widget to show.
   const isMonacoFindSurface =
     diffViewActive ||
-    ((lang !== "markdown" || markdownSourceFallback) &&
+    ((lang !== "markdown" ||
+      ((markdownSourceFallback || markdownOverCommentLimit) && viewMode === "source")) &&
       viewMode !== "preview" &&
       !isImage &&
       !isPdf &&
@@ -1882,7 +1911,6 @@ function FileViewerBody({
     // Source. Large Markdown has no rich editor: Edit opens editable source for
     // this visit. Leaving the editable surface guards its unsaved edits.
     const largeMarkdown = !!markdownSourceFallback;
-    const editableMode = largeMarkdown ? "source" : "editor";
     const switchTo = (mode: PreviewableViewMode) => {
       // Re-selecting the active mode must not pop a discard dialog for nothing.
       if (mode === viewMode) return;
@@ -1903,7 +1931,12 @@ function FileViewerBody({
           setPreviewableViewMode(mode);
         }
       };
-      if (viewMode === editableMode) {
+      // Markdown's rich editor and its source view both hold unsaved edits, so leaving either guards them.
+      const holdsEdits =
+        lang === "markdown"
+          ? viewMode === "editor" || viewMode === "source"
+          : viewMode === "editor";
+      if (holdsEdits) {
         guardDirty(apply);
       } else {
         apply();
@@ -2610,6 +2643,9 @@ function FileViewerBody({
       </div>
 
       <BesideSidebarContent beside={besideSidebar}>
+        {!project && !fileQuery.data && sandboxResume.status !== "none" && (
+          <SandboxResumeNoticeView view={sandboxResume} layout="banner" purpose="open this file" />
+        )}
         {fileQuery.isRefetchError && !isDeletedFile && (
           <div
             role="status"
@@ -2749,11 +2785,12 @@ function FileViewerBody({
                     searchInputRef={searchInputRef}
                     viewMode={viewMode}
                     markdownSourceFallback={markdownSourceFallback ?? false}
+                    markdownOverCommentLimit={markdownOverCommentLimit}
                     wrapLines={wrapLines}
                     tocOpen={tocOpen}
                     onTocToggle={() => setTocOpen((prev) => !prev)}
                     onRequestEditMode={
-                      lang === "markdown" && markdownSourceFallback
+                      lang === "markdown" && (markdownSourceFallback || markdownOverCommentLimit)
                         ? handleRequestEditMode
                         : undefined
                     }
