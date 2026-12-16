@@ -93,7 +93,6 @@ from omnigent.server.scheduled import session_triggers
 from omnigent.server.scheduled.harness_settings import (
     role_source_launch_options,
     scheduled_agent_harness,
-    scheduled_launch_harness,
     validate_scheduled_permission_mode,
     validate_scheduled_permission_support,
 )
@@ -1471,7 +1470,6 @@ def create_scheduled_tasks_router(
     async def _validate_task_harness(
         agent: Agent,
         permission_mode: str | None,
-        project: Project | None,
         *,
         continues_session: bool = False,
         one_time_session: Conversation | None = None,
@@ -1486,25 +1484,12 @@ def create_scheduled_tasks_router(
             agent_cache=agent_cache,
             continues_session=continues_session,
             one_time_session=one_time_session,
-            project=project,
             source=source,
         )
-        if source is None:
+        if source is None or (existing is not None and existing.agent_id == agent.id):
             return
-        # Only a different replay target needs to inspect the snapshot again.
-        if existing is not None and existing.agent_id == agent.id:
-            project_id = project.id if project else None
-            if source.harness_override is not None or existing.project_id == project_id:
-                return
-            previous_project = await _launch_project(
-                existing.user_id or RESERVED_USER_LOCAL, existing.project_id, assigned=False
-            )
-            previous_harness, _ = await scheduled_launch_harness(
-                agent, agent_cache, project=previous_project, source=source, require_spec=False
-            )
-            if harness == previous_harness:
-                return
 
+        from omnigent.inner.native_attachments import FILESYSTEM_ATTACHMENT_HARNESSES
         from omnigent.server.routes.sessions.routes_core import (
             _require_attachment_compatible_history,
         )
@@ -1517,6 +1502,8 @@ def create_scheduled_tasks_router(
             carries_native_history(harness)
         except SourceHistoryUnsupportedError as exc:
             raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
+        if harness in FILESYSTEM_ATTACHMENT_HARNESSES:
+            return
         await asyncio.to_thread(
             _require_attachment_compatible_history,
             source.id,
@@ -1588,10 +1575,7 @@ def create_scheduled_tasks_router(
         # _require_source_session rejects a session without an agent.
         assert source.agent_id is not None
         source_agent = await asyncio.to_thread(agent_store.get, source.agent_id)
-        # The snapshot keeps the source's agent and override, independent of future runs.
-        source_harness, _ = await scheduled_launch_harness(
-            source_agent, agent_cache, project=None, source=source, require_spec=False
-        )
+        source_harness = await scheduled_agent_harness(source_agent, agent_cache)
         try:
             carry = carries_native_history(source_harness)
         except SourceHistoryUnsupportedError:
@@ -1601,7 +1585,7 @@ def create_scheduled_tasks_router(
             source_agent,
             None,
             agent_cache,
-            harness_override=source_harness,
+            harness_override=source.harness_override,
             preserve_source_permissions=True,
         )
         try:
@@ -2007,7 +1991,7 @@ def create_scheduled_tasks_router(
             joins_session_sandbox=joined_sandbox is not None,
         )
         if body.source_session_id is None and body.session_id is None:
-            await _validate_task_harness(agent, permission_mode, project)
+            await _validate_task_harness(agent, permission_mode)
         if workflow is not None:
             prompt = await _workflow_run_message(agent, workflow, body.workflow_details or "")
             workflow_id: str | None = workflow.id
@@ -2042,7 +2026,6 @@ def create_scheduled_tasks_router(
                     await _validate_task_harness(
                         agent,
                         permission_mode,
-                        project,
                         source=source,
                         up_to_response_id=source_up_to,
                     )
@@ -2073,7 +2056,6 @@ def create_scheduled_tasks_router(
                     await _validate_task_harness(
                         agent,
                         permission_mode,
-                        project,
                         continues_session=True,
                         one_time_session=picked if is_one_time_rule(body.rrule) else None,
                     )
@@ -3030,14 +3012,10 @@ def create_scheduled_tasks_router(
         validate_harness = (
             validate_placement
             or "permission_mode" in fields
-            or (
-                "project_id" in fields
-                and (mode is not None or existing.source_session_id is not None)
-            )
             or (mode is not None and fixed_session_changed)
         )
         project = None
-        if "project_id" in fields or validate_harness:
+        if "project_id" in fields or validate_placement:
             project = await _launch_project(
                 owner,
                 fields.get("project_id", existing.project_id),
@@ -3121,7 +3099,6 @@ def create_scheduled_tasks_router(
             await _validate_task_harness(
                 agent,
                 mode,
-                project,
                 source=source,
                 continues_session=continuing.continues_session,
                 one_time_session=picked if one_time else None,

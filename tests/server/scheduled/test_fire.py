@@ -1345,9 +1345,7 @@ async def test_permission_mode_launch_options(
     deps = _claude_agent_deps(FakeScheduledTaskStore(), FakeConversationStore(), harness=harness)
 
     agent = deps.agent_store.get(task.agent_id)
-    selected, _ = await fire_mod.scheduled_launch_harness(
-        agent, deps.agent_cache, project=None, source=None, require_spec=True
-    )
+    selected = await fire_mod.scheduled_agent_harness(agent, deps.agent_cache)
     launch_args, labels = await fire_mod._permission_mode_launch_options(
         deps, task, agent=agent, harness=selected
     )
@@ -1363,6 +1361,15 @@ async def test_permission_mode_launch_options(
         ("claude-native", "acceptEdits", ["--permission-mode", "acceptEdits"], False, None),
         ("codex-native", "default", None, False, None),
         ("codex-native", "bypass", None, True, None),
+        pytest.param("claude-sdk", None, None, False, None, id="legacy-sdk-wrapper"),
+        pytest.param(
+            "claude-native",
+            "default",
+            ["--permission-mode", "default"],
+            False,
+            "codex-native",
+            id="shared-mode-before-harness-hints",
+        ),
         pytest.param(
             "claude-native",
             "acceptEdits",
@@ -1377,20 +1384,21 @@ async def test_permission_mode_becomes_terminal_launch_args(
     db_uri: str,
     tmp_path: Path,
     harness: str,
-    mode: str,
+    mode: str | None,
     args: list[str] | None,
     bypass: bool,
     project_harness: str | None,
 ) -> None:
     """Each persisted permission choice reaches its native launch representation."""
     from omnigent.runtime.agent_cache import AgentCache
+    from omnigent.server.routes._sessions.helpers import _native_coding_agent_for_session
     from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
     from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 
     agents = SqlAlchemyAgentStore(db_uri)
     artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
     agent_id = generate_agent_id()
-    name = "claude-code-native-ui" if harness == "claude-native" else f"{harness}-ui"
+    name = "claude-native-ui" if harness.startswith("claude-") else f"{harness}-ui"
     bundle = build_agent_bundle(
         name, executor={"type": "omnigent", "config": {"harness": harness}}, include_llm=False
     )
@@ -1448,7 +1456,12 @@ async def test_permission_mode_becomes_terminal_launch_args(
     assert session is not None
     assert session.terminal_launch_args == args
     assert session.harness_override is None
-    assert session.labels["omnigent.wrapper"] == name
+
+    expected = "claude-native" if harness == "claude-sdk" else harness
+    wrapper = "claude-code-native-ui" if expected == "claude-native" else "codex-native-ui"
+    assert session.labels["omnigent.wrapper"] == wrapper
+    delivery = _native_coding_agent_for_session(session)
+    assert delivery is not None and delivery.harness == expected
     assert session.labels.get(CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY) == ("1" if bypass else None)
     assert store.get(task.id).permission_mode == mode
 
@@ -1618,11 +1631,11 @@ async def test_no_reasoning_effort_when_spec_has_none() -> None:
         pytest.param(
             "assistant",
             "claude-native",
-            "read-only",
-            "codex-native-ui",
+            None,
+            "claude-code-native-ui",
             "codex-native",
             "omnigent",
-            id="project-override",
+            id="ordinary-project",
         ),
         pytest.param(
             "assistant",
@@ -1681,9 +1694,7 @@ async def test_native_wrapper_task_stamps_terminal_first_labels(
         "omnigent.ui": "terminal",
         "omnigent.wrapper": wrapper,
     }
-    assert conv_store.created[0]["harness_override"] == (
-        project_harness if executor_type == "omnigent" else None
-    )
+    assert conv_store.created[0].get("harness_override") is None
     if mode is not None:
         assert conv_store.created[0]["terminal_launch_args"] == [
             "--sandbox",
@@ -5360,10 +5371,19 @@ def test_a_run_from_a_session_sends_its_instructions_or_the_opener_when_empty() 
         (True, "ask", "cursor-native", None, False, None),
         (True, "read-only", "codex-native", None, False, None),
         pytest.param(
-            False, "read-only", "claude-sdk", None, False, "codex-native", id="sdk-to-codex"
+            True,
+            "default",
+            "claude-native",
+            None,
+            False,
+            "codex-native",
+            id="role-source-override",
         ),
         pytest.param(
-            False, None, "claude-sdk", None, True, "kiro-native", id="unsupported-native"
+            False, None, "claude-sdk", None, False, "codex-native", id="sdk-source-override"
+        ),
+        pytest.param(
+            False, None, "kiro-native", None, True, "codex-native", id="unsupported-native"
         ),
     ],
 )
@@ -5411,7 +5431,7 @@ async def test_a_run_starts_from_a_copy_of_the_source_session(
         assert [(run["status"], run["error_code"]) for run in store.runs] == [
             (
                 "failed",
-                "source_session_incompatible" if override else "permission_mode_not_allowed",
+                "permission_mode_not_allowed" if role else "source_session_incompatible",
             )
         ]
         return
@@ -5419,11 +5439,12 @@ async def test_a_run_starts_from_a_copy_of_the_source_session(
     if role:
         assert fork["extra_labels"][ROLE_APPROVAL_REQUIRED_LABEL_KEY] == "1"
         assert fork["override_terminal_launch_args"] == role_permission_args(harness, mode)
+    assert not any(update.get("harness_override") for update in conv_store.updated)
     assert (fork["source_id"], fork["agent_id"]) == ("conv_source", "ag_1")
     assert fork["title"].startswith("nightly (")
     # The run rebuilds its native transcript from its own copy, never another session's file.
     assert fork["resume_source_native_session"] is False
-    assert fork["carry_history_into_native"] is True
+    assert fork["carry_history_into_native"] is (harness != "claude-sdk")
     # It plans its own work: the source's journal stays behind.
     assert fork["copy_journal"] is False
     assert {

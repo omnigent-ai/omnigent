@@ -149,7 +149,7 @@ from omnigent.server.scheduled.harness_settings import (
     note_unrecorded_legacy_run_session,
     permission_mode_launch_options,
     role_source_launch_options,
-    scheduled_launch_harness,
+    scheduled_agent_harness,
     validate_scheduled_permission_mode,
 )
 from omnigent.server.scheduled.rrule import is_one_time_rule
@@ -2490,8 +2490,7 @@ async def _presentation_labels(
 
     Two harness shapes get a terminal:
 
-    * A native CLI harness — the terminal is the main view, resolved with the
-      same override and spec precedence as interactive create.
+    * A native CLI harness or legacy wrapper — the terminal is the main view.
     * A non-native SDK agent whose runner auto-creates the ``omnigent`` REPL
       terminal — host-bound only (an in-process session has no runner to host
       a terminal), mirroring ``_repl_terminal_ui_labels``.
@@ -2499,13 +2498,19 @@ async def _presentation_labels(
     Fail-safe: any resolution error omits the labels rather than guessing, so
     the session falls back to Chat-only rather than breaking the fire.
     """
-    from omnigent.native.native_coding_agents import native_coding_agent_for_harness
+    from omnigent.native.native_coding_agents import (
+        native_coding_agent_for_agent_name,
+        native_coding_agent_for_harness,
+    )
     from omnigent.server.routes.sessions import _repl_terminal_ui_labels
 
     try:
         if agent is None:
             return {}
         native_agent = native_coding_agent_for_harness(harness)
+        if native_agent is None:
+            # Legacy SDK-backed wrappers still own native startup input.
+            native_agent = native_coding_agent_for_agent_name(agent.name)
         if native_agent is not None:
             return dict(native_agent.presentation_labels)
         # Non-native SDK session: it only gets a REPL terminal when a runner
@@ -2706,28 +2711,7 @@ async def _create_session_resources(
         if task.source_session_id is not None
         else None
     )
-    harness, harness_override = await scheduled_launch_harness(
-        agent,
-        deps.agent_cache,
-        project=project,
-        source=source,
-        require_spec=task.permission_mode is not None,
-    )
-    if (
-        harness_override is not None
-        and task.permission_mode is not None
-        and task.permission_mode not in PERMISSION_LAUNCH_ARGS.get(harness or "", {})
-    ):
-        _logger.warning(
-            "scheduled fire: task %s harness %s rejects saved permission mode %s; "
-            "using agent default",
-            task.id,
-            harness,
-            task.permission_mode,
-        )
-        harness, harness_override = await scheduled_launch_harness(
-            agent, deps.agent_cache, project=None, source=None, require_spec=True
-        )
+    harness = await scheduled_agent_harness(agent, deps.agent_cache)
     launch_args, permission_labels = await _permission_mode_launch_options(
         deps, task, agent=agent, harness=harness, source=source
     )
@@ -2784,24 +2768,18 @@ async def _create_session_resources(
                 workspace=workspace,
                 git_branch=worktree.branch if worktree else None,
                 terminal_launch_args=launch_args,
-                harness_override=harness_override,
                 labels=labels,
                 project_id=project.id if project else None,
             )
         reasoning_effort = task.reasoning_effort
         if reasoning_effort is None:
             reasoning_effort = await _spec_reasoning_effort(deps, task)
-        if (
-            task.model_override is not None
-            or reasoning_effort is not None
-            or conv.harness_override != harness_override
-        ):
+        if task.model_override is not None or reasoning_effort is not None:
             updated: Conversation | None = await asyncio.to_thread(
                 deps.conversation_store.update_conversation,
                 conv.id,
                 model_override=task.model_override,
                 reasoning_effort=reasoning_effort,
-                harness_override=harness_override,
             )
             if updated is not None:
                 conv = updated
@@ -2888,23 +2866,25 @@ async def _copy_source_session_for_run(
             "no finished reply was found in the session this automation starts from",
             error_code="source_session_incompatible",
         )
+    from omnigent.inner.native_attachments import FILESYSTEM_ATTACHMENT_HARNESSES
     from omnigent.server.routes.sessions.routes_core import _require_attachment_compatible_history
 
-    try:
-        # The source can gain attachments after Create; the run's agent must open them.
-        await asyncio.to_thread(
-            _require_attachment_compatible_history,
-            task.source_session_id,
-            agent,
-            deps.conversation_store,
-            deps.file_store,
-            up_to_response_id=up_to,
-            target_harness=harness,
-        )
-    except OmnigentError as exc:
-        raise _CannotLaunchScheduledFire(
-            exc.message, error_code="source_session_incompatible"
-        ) from exc
+    if harness not in FILESYSTEM_ATTACHMENT_HARNESSES:
+        try:
+            # The source can gain attachments after Create; the run's agent must open them.
+            await asyncio.to_thread(
+                _require_attachment_compatible_history,
+                task.source_session_id,
+                agent,
+                deps.conversation_store,
+                deps.file_store,
+                up_to_response_id=up_to,
+                target_harness=harness,
+            )
+        except OmnigentError as exc:
+            raise _CannotLaunchScheduledFire(
+                exc.message, error_code="source_session_incompatible"
+            ) from exc
     agent_changed = source is not None and source.agent_id != task.agent_id
     dropped = run_copy_dropped_label_keys(
         source.labels if source is not None else {}, agent_changed=agent_changed

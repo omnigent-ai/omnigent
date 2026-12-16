@@ -8,7 +8,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from omnigent.db.workspace_cache import WorkspaceScopedCache
-from omnigent.entities import Agent, Conversation, Project, ScheduledTask
+from omnigent.entities import Conversation, ScheduledTask
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_aliases import canonicalize_harness, is_native_harness
 from omnigent.native.permission_modes import (
@@ -18,7 +18,6 @@ from omnigent.native.permission_modes import (
     PERMISSION_MODE_CONCEPTS,
 )
 from omnigent.server.auth import RESERVED_USER_LOCAL
-from omnigent.server.launch_resolver import resolve_launch_harness
 from omnigent.server.routes._sessions.common import (
     _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
     _CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY,
@@ -83,9 +82,10 @@ def validate_scheduled_permission_mode(mode: str | None) -> str | None:
     return mode
 
 
-async def _scheduled_agent_spec(agent: Any, agent_cache: Any) -> Any:
+async def _scheduled_agent_executor(agent: Any, agent_cache: Any) -> tuple[str | None, Any]:
+    """Load the saved agent's executor; ``(None, None)`` when it cannot be loaded."""
     if agent is None or agent_cache is None or getattr(agent, "bundle_location", None) is None:
-        return None
+        return None, None
     try:
         loaded = await asyncio.to_thread(
             agent_cache.load,
@@ -93,53 +93,12 @@ async def _scheduled_agent_spec(agent: Any, agent_cache: Any) -> Any:
             agent.bundle_location,
             expand_env=agent.operator_authored,
         )
-        return loaded.spec
+        executor = getattr(loaded.spec, "executor", None)
+        raw = (executor.config.get("harness") or executor.type) if executor else None
+        return canonicalize_harness(raw) or raw, executor
     except Exception:
         _logger.exception("Could not resolve harness for scheduled agent %s", agent.id)
-        return None
-
-
-async def _scheduled_agent_executor(agent: Any, agent_cache: Any) -> tuple[str | None, Any]:
-    """Load the saved agent's executor; ``(None, None)`` when it cannot be loaded."""
-    spec = await _scheduled_agent_spec(agent, agent_cache)
-    executor = getattr(spec, "executor", None)
-    raw = (executor.config.get("harness") or executor.type) if executor else None
-    return canonicalize_harness(raw) or raw, executor
-
-
-async def scheduled_launch_harness(
-    agent: Agent | None,
-    agent_cache: Any,
-    *,
-    project: Project | None,
-    source: Conversation | None,
-    require_spec: bool,
-) -> tuple[str | None, str | None]:
-    """Select the source override before the project default, validating against the run agent."""
-    from omnigent.server.routes._sessions.helpers import _validated_harness_override
-
-    if agent is None:
         return None, None
-    override = project.config.get("harness") if project else None
-    if source is not None and source.harness_override is not None:
-        override = source.harness_override
-    if override is not None:
-        try:
-            override = await asyncio.to_thread(
-                _validated_harness_override, override, agent, agent_cache=agent_cache
-            )
-        except OmnigentError:
-            _logger.warning(
-                "Scheduled harness override is invalid for agent %s; using agent default",
-                agent.id,
-                exc_info=True,
-            )
-            override = None
-    # Validation already loaded the spec for an accepted override.
-    spec = None if override else await _scheduled_agent_spec(agent, agent_cache)
-    if require_spec and not override and spec is None:
-        return None, None
-    return resolve_launch_harness(agent, override, spec), override
 
 
 async def scheduled_agent_harness(agent: Any, agent_cache: Any) -> str | None:
@@ -534,7 +493,6 @@ async def validate_scheduled_permission_support(
     agent_cache: Any,
     continues_session: bool = False,
     one_time_session: Conversation | None = None,
-    project: Project | None = None,
     source: Conversation | None = None,
 ) -> str | None:
     """Reject modes belonging to a different harness, or an inherited approval-skipping mode.
@@ -551,7 +509,6 @@ async def validate_scheduled_permission_support(
             raise OmnigentError(problem, code=ErrorCode.INVALID_INPUT)
         if source is None:
             return None
-    override = None
     if one_time_session is not None:
         from omnigent.server.routes._sessions.helpers import _resolve_harness
 
@@ -559,13 +516,7 @@ async def validate_scheduled_permission_support(
             _resolve_harness, one_time_session, agent=agent, agent_cache=agent_cache
         )
     else:
-        harness, override = await scheduled_launch_harness(
-            agent,
-            agent_cache,
-            project=project,
-            source=source,
-            require_spec=permission_mode is not None,
-        )
+        harness = await scheduled_agent_harness(agent, agent_cache)
     if source is not None:
         await role_source_launch_options(
             source, agent, permission_mode, agent_cache, harness_override=harness
@@ -583,14 +534,4 @@ async def validate_scheduled_permission_support(
             f"{_permission_mode_choices(harness)}",
             code=ErrorCode.INVALID_INPUT,
         )
-    if one_time_session is None and override is not None:
-        # Older servers fire using the saved agent, without project or source hints.
-        agent_harness = await scheduled_agent_harness(agent, agent_cache)
-        if permission_mode not in PERMISSION_LAUNCH_ARGS.get(agent_harness or "", {}):
-            raise OmnigentError(
-                f"permission_mode {permission_mode!r} is not supported for the saved agent's "
-                f"harness {agent_harness!r}, which older servers use to fire automations. "
-                f"{_permission_mode_choices(agent_harness)}",
-                code=ErrorCode.INVALID_INPUT,
-            )
     return harness
