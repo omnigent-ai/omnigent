@@ -5,6 +5,8 @@ from __future__ import annotations
 import pytest
 from playwright.sync_api import Page, expect
 
+from tests.e2e_ui.conftest import open_right_rail
+
 pytestmark = pytest.mark.workspace_panel_product_default
 
 _COMPOSER = "Send a message…"
@@ -24,17 +26,7 @@ def _pick_workspace_panel_default(page: Page, value: str) -> None:
 
 
 def _wait_session_ready(page: Page) -> None:
-    """Wait until the session chrome has settled enough to assert rail state.
-
-    The Expand/Collapse toggle only mounts once the rail has content (Agents is
-    always available), so its presence is the portable "shell is ready" signal
-    whether the rail itself is open or collapsed.
-    """
-    expect(
-        page.locator(
-            'button[aria-label="Expand right panel"], button[aria-label="Collapse right panel"]'
-        ).first
-    ).to_be_visible(timeout=60_000)
+    expect(page.get_by_role("toolbar", name="Session tools")).to_be_visible(timeout=60_000)
     expect(page.get_by_placeholder(_COMPOSER)).to_be_visible(timeout=30_000)
 
 
@@ -56,7 +48,7 @@ def test_saved_session_open_state_wins_over_appearance_default(
     page.goto(f"{base_url}/c/{session_a}")
     _wait_session_ready(page)
     expect(page.get_by_role("complementary", name="Workspace")).to_have_count(0)
-    page.get_by_role("button", name="Expand right panel").click()
+    open_right_rail(page)
     expect(page.get_by_role("complementary", name="Workspace")).to_be_visible()
 
     _open_appearance(page, base_url)
@@ -72,4 +64,4 @@ def test_saved_session_open_state_wins_over_appearance_default(
     page.goto(f"{base_url}/c/{session_b}")
     _wait_session_ready(page)
     expect(page.get_by_role("complementary", name="Workspace")).to_have_count(0)
-    expect(page.get_by_role("button", name="Expand right panel")).to_be_visible()
+    expect(page.get_by_role("toolbar", name="Session tools")).to_be_visible()

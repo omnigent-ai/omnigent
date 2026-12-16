@@ -15,11 +15,9 @@ multi-agent case where the badge and rows grow once sub-agents exist.
 
 from __future__ import annotations
 
-import re
-
 from playwright.sync_api import Page, expect
 
-from tests.e2e_ui.conftest import open_right_rail
+from tests.e2e_ui.conftest import open_session_tool
 
 _SUBAGENT_MAIN_ROW = '[data-testid="subagent-main-row"]'
 _SUBAGENT_ROW = '[data-testid="subagent-row"]'
@@ -39,15 +37,16 @@ def test_agents_tab_lists_lone_agent(
 
     # Scope every lookup to the desktop "Workspace" rail so it never
     # matches the hidden mobile drawer that mirrors the same testids.
-    open_right_rail(page)
     rail = page.get_by_role("complementary", name="Workspace")
 
-    agents_tab = rail.get_by_role("tab", name=re.compile("^Agents"))
+    agents_tab = page.get_by_role("toolbar", name="Session tools").get_by_role(
+        "button", name="Agents", exact=True
+    )
     expect(agents_tab).to_be_visible(timeout=30_000)
     # Badge starts at 1 for a lone agent (childSessions.length + 1).
     expect(agents_tab).to_contain_text("1")
 
-    agents_tab.click()
+    open_session_tool(page, "Agents")
     # The panel always renders the "main" row linking back to the root,
     # and a lone agent has no sub-agent rows beneath it.
     expect(rail.locator(_SUBAGENT_MAIN_ROW)).to_be_visible(timeout=30_000)

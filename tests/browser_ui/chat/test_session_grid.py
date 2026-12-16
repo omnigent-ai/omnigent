@@ -12,6 +12,7 @@ from playwright.sync_api import Page, WebSocketRoute, expect
 from tests.browser_ui.chat.session_contract import chat_session_handle, list_payload, message_item
 from tests.browser_ui.conftest import BrowserContract
 from tests.browser_ui.files.test_file_line_navigation import BrowserSession, _mock_markdown_files
+from tests.e2e_ui.conftest import open_right_rail
 
 
 def _drag_session(page: Page, session_id: str, target_id: str, edge: str) -> None:
@@ -184,7 +185,7 @@ def test_session_grid_drag_persist_live_updates_and_close(
         page.add_init_script("localStorage.setItem('omnigent:sidebar-owner:v2', 'all')")
         page.goto(sessions[0].url)
         expect(page.get_by_text("Transcript 0", exact=True)).to_be_visible()
-        page.get_by_role("button", name="Expand right panel", exact=True).click()
+        open_right_rail(page)
         workspace = page.get_by_role("complementary", name="Workspace", exact=True)
         expect(workspace).to_be_visible()
         # Measure both in one frame and retry: the rail's width animates open.

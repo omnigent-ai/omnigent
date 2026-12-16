@@ -33,7 +33,7 @@ from tests.e2e_ui.conftest import (
     _build_hello_world_bundle,
     _ensure_runner_online,
     _server_state,
-    open_right_rail,
+    open_session_tool,
 )
 
 
@@ -91,11 +91,12 @@ def test_real_git_status_failure_reason_reaches_changes_pane(
     (repo / ".git" / "index").write_bytes(b"not a git index")
 
     page.goto(f"{base_url}/c/{session_id}")
-    open_right_rail(page)
     rail = page.get_by_role("complementary", name="Workspace")
-    changes_tab = rail.get_by_role("tab", name=re.compile("^Changes"))
-    changes_tab.click()
-    expect(changes_tab).to_have_attribute("aria-selected", "true")
+    changes_tab = page.get_by_role("toolbar", name="Session tools").get_by_role(
+        "button", name="Changes", exact=True
+    )
+    open_session_tool(page, "Changes")
+    expect(changes_tab).to_have_attribute("aria-pressed", "true")
 
     error_line = rail.get_by_text(re.compile(r"^Failed to load:"))
     expect(error_line).to_be_visible(timeout=30_000)

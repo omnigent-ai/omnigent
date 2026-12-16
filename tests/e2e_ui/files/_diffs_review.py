@@ -64,13 +64,6 @@ def follow_link(page: Page, link: str) -> None:
     )
 
 
-def workspace_tab(sidebar: Locator, name: str) -> Locator:
-    """The strip's tab whose name starts with ``name``."""
-    return sidebar.get_by_role("tablist", name="Workspace tabs").get_by_role(
-        "tab", name=re.compile(rf"^{re.escape(name)}")
-    )
-
-
 def file_header(review: Locator, path: str) -> Locator:
     """A file's header in the review, by its ⋯ menu."""
     return review.get_by_role("button", name=f"More actions for {path}")

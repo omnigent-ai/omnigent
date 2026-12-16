@@ -323,7 +323,13 @@ def test_html_preview_scroll_survives_tab_switch(
 
     # Opening another file unmounts the preview, so returning to plan.html remounts it.
     rail = page.get_by_role("complementary", name="Workspace")
-    rail.get_by_role("tab", name="Files").click()
+    # The Files shortcut shows its tree while leaving the current file open.
+    files = page.get_by_role("toolbar", name="Session tools").get_by_role(
+        "button", name="Files", exact=True
+    )
+    shortcut = files.get_attribute("aria-keyshortcuts")
+    assert shortcut
+    page.keyboard.press(shortcut)
     rail.get_by_role("button", name=re.compile(r"notes\.md")).first.click()
     expect(page.locator(_HTML_PREVIEW)).to_have_count(0, timeout=15_000)
     expect(page.get_by_text("Short notes file.").first).to_be_visible(timeout=30_000)

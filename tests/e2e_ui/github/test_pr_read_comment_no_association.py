@@ -40,7 +40,7 @@ from tests._helpers.server_runner import ServerRunner, server_runner
 from tests._helpers.session import bind_session_runner, post_session_bundle
 from tests.e2e_ui.conftest import (
     configure_mock_llm,
-    open_right_rail,
+    open_session_tool,
     set_fallback_mock_llm,
 )
 from tests.e2e_ui.github._gh_shim import (
@@ -260,9 +260,8 @@ def _open_github_panel(page: Page) -> Locator:
     """Reload like a returning user, open the rail, and select the Pull Requests tab."""
     page.reload()
     expect(page.get_by_placeholder(_COMPOSER)).to_be_visible(timeout=30_000)
-    open_right_rail(page)
+    open_session_tool(page, "Pull Requests")
     rail = page.get_by_role("complementary", name="Workspace")
-    rail.get_by_role("tab", name="Pull Requests").click()
     # The "Link a PR" affordance renders once the panel's info request has
     # settled (with or without tracked PRs), so waiting on it keeps negative
     # assertions from passing vacuously against a still-loading panel.

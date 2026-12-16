@@ -154,32 +154,37 @@ def fetch_with_retry(route: Route, *, attempts: int = 3) -> APIResponse:
     return route.fetch()
 
 
-def open_right_rail(page: Page) -> None:
-    """Expand the right "Workspace" rail if it is collapsed.
-
-    The rail defaults open, but its open-state is remembered per conversation,
-    so a session previously left collapsed lands shut. Idempotent: if the rail
-    is already open this just waits for it.
-
-    The toggle only renders once the rail has content (``hasRailContent``) and
-    on the desktop viewport these tests run at, so the generous timeout covers
-    the changed-files / terminals detection that gates the button.
-
-    :param page: Playwright page already navigated to a ``/c/{id}`` route.
-    :returns: None. Leaves the Workspace rail open.
-    """
-    toggle = (
-        page.locator(
-            'header.chat-header button[aria-label="Expand right panel"], '
-            'header.chat-header button[aria-label="Collapse right panel"]'
-        )
-        .filter(visible=True)
-        .first
-    )
-    expect(toggle).to_be_visible(timeout=60_000)
-    if toggle.get_attribute("aria-label") == "Expand right panel":
-        toggle.click()
+def open_session_tool(page: Page, name: str) -> None:
+    """Select a pinned tool or find it under More, without toggling an active tool closed."""
+    tools = page.get_by_role("toolbar", name="Session tools")
+    expect(tools).to_be_visible(timeout=60_000)
+    button = tools.get_by_role("button", name=name, exact=True)
+    if button.is_visible():
+        if button.get_attribute("aria-pressed") != "true":
+            button.click()
+    else:
+        tools.get_by_role("button", name="More tools").click()
+        page.get_by_role("list", name="Available tools").get_by_role(
+            "button", name=f"Open {name}", exact=True
+        ).click()
     expect(page.get_by_role("complementary", name="Workspace")).to_be_visible()
+
+
+def open_right_rail(page: Page) -> None:
+    """Wait for the session chrome and reveal the Workspace only if it is closed."""
+    rail = page.get_by_role("complementary", name="Workspace")
+    expand = page.get_by_role("button", name="Expand right panel", exact=True)
+    tools = page.get_by_role("toolbar", name="Session tools")
+    expect(rail.or_(expand).or_(tools).first).to_be_visible(timeout=60_000)
+    if rail.is_visible():
+        return
+    if expand.is_visible():
+        expand.click()
+    else:
+        # Files is the usual starting point. Agents also works without a workspace.
+        files = tools.get_by_role("button", name="Files", exact=True)
+        open_session_tool(page, "Files" if files.is_visible() else "Agents")
+    expect(rail).to_be_visible()
 
 
 def stub_session_pull_requests(

@@ -22,14 +22,13 @@ the title/labels shape a live Claude Code session produces, without an LLM run.
 
 from __future__ import annotations
 
-import re
 from collections.abc import Iterator
 
 import httpx
 import pytest
 from playwright.sync_api import Page, expect
 
-from tests.e2e_ui.conftest import open_right_rail
+from tests.e2e_ui.conftest import open_session_tool
 
 # Two parallel Task dispatches with distinct descriptions — the report's
 # journey. The ``subagent_id`` is the opaque Claude-side runtime ID that the
@@ -105,9 +104,8 @@ def test_agents_rail_labels_task_children_by_description(
         assert child["labels"]["omnigent.claude_native.description"] == task["description"]
 
     page.goto(f"{base_url}/c/{parent_id}")
-    open_right_rail(page)
+    open_session_tool(page, "Agents")
     rail = page.get_by_role("complementary", name="Workspace")
-    rail.get_by_role("tab", name=re.compile("^Agents")).click()
 
     rows = rail.locator('[data-testid="subagent-row"]')
     expect(rows).to_have_count(len(children), timeout=30_000)

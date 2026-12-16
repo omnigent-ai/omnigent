@@ -35,7 +35,7 @@ def test_subagent_notices_open_child_chat(
     page.goto(f"{base_url}/c/{parent_id}")
     expect(page.get_by_label("Message the agent")).to_be_visible(timeout=30_000)
     if not mobile:
-        expect(page.get_by_role("button", name="Expand right panel")).to_be_visible()
+        expect(page.get_by_role("toolbar", name="Session tools")).to_be_visible()
         expect(page.get_by_role("complementary", name="Workspace")).to_have_count(0)
 
     # Exercise real registration/status producers while the parent is open.
@@ -93,9 +93,11 @@ def test_subagent_notices_open_child_chat(
         else:
             panel = page.get_by_role("complementary", name="Workspace")
             expect(panel).to_be_visible()
-            expect(panel.get_by_role("tab", name=re.compile("^Agents"))).to_have_attribute(
-                "data-state", "active"
-            )
+            expect(
+                page.get_by_role("toolbar", name="Session tools").get_by_role(
+                    "button", name="Agents", exact=True
+                )
+            ).to_have_attribute("aria-pressed", "true")
             expect(panel.locator(f'[data-child-session-id="{child_id}"]')).to_be_visible(
                 timeout=30_000
             )

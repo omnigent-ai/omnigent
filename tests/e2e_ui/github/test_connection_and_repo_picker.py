@@ -173,11 +173,15 @@ def test_github_alternate_entry_points(
     else:
         open_right_rail(page)
         panel = page.get_by_role("complementary", name="Workspace")
-        tab = panel.get_by_role("tab", name="Pull Requests", exact=True)
+        tab = page.get_by_role("toolbar", name="Session tools").get_by_role(
+            "button", name="Pull Requests", exact=True
+        )
         shortcut = tab.get_attribute("aria-keyshortcuts")
         assert shortcut
-        panel.get_by_role("tab", name="Files", exact=True).focus()
+        page.get_by_role("toolbar", name="Session tools").get_by_role(
+            "button", name="Files", exact=True
+        ).focus()
         page.keyboard.press(shortcut)
-        expect(tab).to_have_attribute("aria-selected", "true")
+        expect(tab).to_have_attribute("aria-pressed", "true")
     expect(panel.get_by_text(_INFO["pr"]["title"], exact=True)).to_be_visible()
     page.screenshot(path=tmp_path / f"github-{entry}.png", animations="disabled")

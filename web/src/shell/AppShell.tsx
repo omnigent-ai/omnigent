@@ -27,6 +27,7 @@ import {
   showWorkspaceTabOrChooser,
   useTabsSidebar,
 } from "@/shell/workspaceTabsRouting";
+import { useWideWindow } from "@/shell/useTabsSidebar";
 import {
   type ComponentProps,
   type CSSProperties,
@@ -700,6 +701,7 @@ function AppShellImpl() {
   const tabsSidebar = useTabsSidebar();
   // Pull Requests v2 shows each pull request in its own sidebar tab, and gives chat PR links a menu.
   const pullRequestsV2 = usePullRequestsV2();
+  const wideWindow = useWideWindow();
   const panesView = usePanesView();
   // The panes view shows the incoming session's panes from the store's switch, before the route
   // commits; its column switches with them, so they never paint in the outgoing session's card.
@@ -1408,6 +1410,7 @@ function AppShellImpl() {
   const showSessionToolStrip = Boolean(
     serverConversationId &&
     desktopLayout &&
+    wideWindow &&
     !touchClient &&
     !canvasMode &&
     gridId === undefined &&

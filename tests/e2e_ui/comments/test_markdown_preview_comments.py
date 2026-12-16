@@ -16,7 +16,7 @@ import pytest
 from PIL import Image, ImageStat
 from playwright.sync_api import Locator, Page, expect
 
-from tests.e2e_ui.conftest import open_right_rail, switch_markdown_view_mode
+from tests.e2e_ui.conftest import open_session_tool, switch_markdown_view_mode
 
 _FILE_PATH = "preview_review.md"
 
@@ -55,7 +55,7 @@ def _comments(base_url: str, session_id: str) -> list[dict]:
 
 def _open_preview(page: Page, base_url: str, session_id: str) -> tuple[Locator, Locator]:
     page.goto(f"{base_url}/c/{session_id}")
-    open_right_rail(page)
+    open_session_tool(page, "Files")
     file_button = page.get_by_role("button", name=re.compile(re.escape(_FILE_PATH))).filter(
         has_text=_FILE_PATH
     )

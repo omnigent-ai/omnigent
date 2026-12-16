@@ -125,9 +125,9 @@ def test_no_browser_tab_in_plain_browser(
     open_right_rail(page)
     rail = page.get_by_role("complementary", name="Workspace")
 
-    # The Files/Agents tabs prove the rail rendered; the Browser tab must be
-    # absent (not merely hidden) in a non-Electron shell.
-    expect(rail.get_by_role("tab", name=re.compile("Agents"))).to_be_visible()
+    tools = page.get_by_role("toolbar", name="Session tools")
+    expect(tools.get_by_role("button", name="Agents", exact=True)).to_be_visible()
+    expect(tools.get_by_role("button", name="Browser", exact=True)).to_have_count(0)
     expect(rail.get_by_role("tab", name=re.compile("Browser"))).to_have_count(0)
 
 

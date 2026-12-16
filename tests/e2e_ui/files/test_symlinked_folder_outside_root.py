@@ -21,7 +21,11 @@ from playwright.sync_api import Locator, Page, Response, expect
 
 from tests._helpers.operator_agents import post_operator_session
 from tests._helpers.session import bind_session_runner, bundle_files
-from tests.e2e_ui.conftest import _ensure_runner_online, _server_state, open_right_rail
+from tests.e2e_ui.conftest import (
+    _ensure_runner_online,
+    _server_state,
+    open_session_tool,
+)
 
 _OUTSIDE_FILE = "inside-outside.txt"
 _OUTSIDE_CONTENT = "file inside the linked worktree"
@@ -110,9 +114,8 @@ def test_symlinked_folder_outside_workspace_lists_its_contents(
     page.on("response", _track_listing)
     page.goto(f"{base_url}/c/{session_id}")
 
-    open_right_rail(page)
+    open_session_tool(page, "Files")
     rail = page.get_by_role("complementary", name="Workspace")
-    rail.get_by_role("tab", name=re.compile("^Files")).click()
     expect(rail.get_by_role("searchbox", name="Search all files")).to_be_visible(timeout=30_000)
 
     _expand(rail, _REGULAR_DIR)

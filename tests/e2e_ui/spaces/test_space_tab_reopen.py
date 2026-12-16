@@ -38,6 +38,8 @@ def _tab(page: Page, name: str):
 
 def _hide(page: Page, name: str) -> None:
     """Hides the named space's tab from this session with its × button, the tab's last button."""
+    page.get_by_role("button", name="Open new", exact=True).click()
+    page.get_by_role("menuitem", name=name, exact=True).click()
     tab = _tab(page, name)
     expect(tab).to_be_visible(timeout=_UI_MS)
     tab.locator("button").last.click()

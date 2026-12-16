@@ -7,7 +7,6 @@ skill discovery, as it does for users; only the model is mocked.
 from __future__ import annotations
 
 import contextlib
-import re
 from collections.abc import Iterator
 from pathlib import Path
 from uuid import uuid4
@@ -19,6 +18,7 @@ from playwright.sync_api import Page, ViewportSize, expect
 from tests._helpers.host import Host, isolated_host
 from tests._helpers.polling import poll_until
 from tests._helpers.session import bundle_files, post_session_bundle
+from tests.e2e_ui.conftest import open_session_tool
 
 pytestmark = pytest.mark.min_server_version("0.23.0")
 
@@ -122,7 +122,7 @@ def test_tasks_tab_runs_a_saved_workflow(
                 expect(panel).to_have_attribute("data-state", "open")
             else:
                 panel = page.get_by_role("complementary", name="Workspace")
-                panel.get_by_role("tab", name=re.compile("^Tasks")).click()
+                open_session_tool(page, "Tasks")
             expect(panel.get_by_text("No tasks yet", exact=True)).to_be_visible()
             # The link shows once skill discovery gives the composer the workflow skill.
             link = panel.get_by_role("button", name="run a workflow", exact=True)
