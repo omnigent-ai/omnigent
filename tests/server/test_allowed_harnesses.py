@@ -4975,3 +4975,91 @@ async def test_pending_startup_retries_after_a_transient_harness_read_failure(
 
     assert launches == [conv.id]
     assert failures == []
+
+
+@pytest.mark.parametrize(("agent_read", "settled"), [("missing", True), ("error", False)])
+async def test_pending_startup_with_a_missing_agent_settles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent_read: str, settled: bool
+) -> None:
+    """An unresolved harness settles the startup only when its agent no longer exists.
+
+    A missing agent row can never resolve, so the startup is failed and reported once
+    rather than rescanned forever. A failed agent read may pass, so it stays pending.
+    """
+    from types import SimpleNamespace
+
+    from omnigent.runtime import _globals
+    from omnigent.server.host_registry import HostRegistry
+    from omnigent.server.routes import sessions as sessions_facade
+    from omnigent.server.routes._sessions import helpers
+    from omnigent.server.startup_inputs import STARTUP_LABEL, ManagedStartupInputs
+
+    db_uri = f"sqlite:///{tmp_path / 'chat.db'}"
+    agent_store = SqlAlchemyAgentStore(db_uri)
+    conversation_store = SqlAlchemyConversationStore(db_uri)
+    file_store = SqlAlchemyFileStore(db_uri)
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    agent_cache = AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache")
+    _ensure_default_agents(agent_store, artifact_store, agent_cache)
+    init_runtime(
+        conversation_store=conversation_store,
+        agent_store=agent_store,
+        agent_cache=agent_cache,
+        file_store=file_store,
+    )
+    polly = agent_store.get_by_name("polly")
+    assert polly is not None
+    host_id = "ef" * 16
+    conv = conversation_store.create_conversation(title="pending start", agent_id=polly.id)
+    conversation_store.set_host_id(conv.id, host_id, workspace="/tmp/pending-start")
+    conversation_store.set_labels(conv.id, {STARTUP_LABEL: "pending"})
+
+    class _AgentStore:
+        def get(self, agent_id: str) -> Any:
+            if agent_read == "error":
+                raise OSError("agent store unavailable")
+            return None  # the agent row was deleted
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(agent_store, name)
+
+    launches: list[str] = []
+    failures: list[str] = []
+
+    async def _launch(target: Any, *_a: Any, **_kw: Any) -> Any:
+        launches.append(target.id)
+        raise AssertionError("no runner may start for an unresolved harness")
+
+    async def _no_housekeeping(*_a: Any, **_kw: Any) -> None:
+        return None
+
+    inputs = ManagedStartupInputs(conversation_store, HostRegistry())
+
+    async def _record_failure(
+        _session_id: str, _failure_id: str, message: str, **_kw: Any
+    ) -> None:
+        failures.append(message)
+
+    monkeypatch.setattr(helpers, "_resolve_harness", lambda *_a, **_kw: None)
+    monkeypatch.setattr(_globals, "_agent_store", _AgentStore())
+    monkeypatch.setattr(sessions_facade, "_launch_runner_on_host", _launch)
+    monkeypatch.setattr(inputs, "_housekeeping", _no_housekeeping)
+    monkeypatch.setattr(inputs, "_report_failure", _record_failure)
+    app = SimpleNamespace(state=SimpleNamespace(allowed_harnesses=lambda: ["claude-sdk"]))
+    connection = SimpleNamespace(host_id=host_id)
+    try:
+        await inputs._recover_session(app, conv.id, connection)  # type: ignore[arg-type]
+        await inputs._recover_session(app, conv.id, connection)  # type: ignore[arg-type]
+    finally:
+        await inputs.shutdown()
+
+    assert launches == []
+    after = conversation_store.get_conversation(conv.id)
+    assert after is not None
+    if settled:
+        assert after.labels.get(STARTUP_LABEL) == "failed"
+        assert len(failures) == 1, failures
+        assert "no longer exists" in failures[0]
+    else:
+        assert after.labels.get(STARTUP_LABEL) == "pending"
+        assert failures == []
