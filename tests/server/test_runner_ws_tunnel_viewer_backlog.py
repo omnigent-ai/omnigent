@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import time
-from collections.abc import Callable
 from contextlib import AsyncExitStack
 from types import SimpleNamespace
 
@@ -31,6 +29,7 @@ from omnigent.server._runner_ws_tunnel import (
     _TunneledWSConn,
     make_tunnel_ws_factory,
 )
+from tests._helpers.polling import poll_until_async
 from tests.budgets import budget
 
 _TERMINAL_PATH = "/v1/sessions/conv1/resources/terminals/t1/attach?read_only=false"
@@ -69,13 +68,6 @@ def _sent_frames(session: RunnerSession) -> list[object]:
     return frames
 
 
-async def _wait_until(predicate: Callable[[], bool]) -> None:
-    deadline = time.monotonic() + budget(5.0)
-    while not predicate():
-        assert time.monotonic() < deadline, "the overflow never tore the channel down"
-        await asyncio.sleep(0.001)
-
-
 @pytest.mark.asyncio
 async def test_a_viewer_that_keeps_up_never_hits_the_bound() -> None:
     """Output the consumer takes doesn't count against the bound, however much flows."""
@@ -112,7 +104,7 @@ async def test_a_viewer_too_far_behind_drops_the_backlog_and_closes_for_reattach
         assert state.overflowed.is_set()
         assert state.buffered_bytes == 0
         # The runner is told to stop streaming, and the channel is released.
-        await _wait_until(lambda: ch_id not in session.ws_channels)
+        await poll_until_async(lambda: ch_id not in session.ws_channels, timeout_s=budget(5.0))
         closes = [frame for frame in _sent_frames(session) if isinstance(frame, WSCloseFrame)]
         assert [(c.ch_id, c.code) for c in closes] == [(ch_id, WS_BACKLOG_OVERFLOW_CODE)]
         assert ch_id not in session.ws_channels
