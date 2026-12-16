@@ -5983,17 +5983,50 @@ async def test_codex_tui_recovery_preserves_live_control_plane(
         return_value=launch_result,
     )
     monkeypatch.setattr(native, "_launch_codex_native_tui", launch)
+    spec = AgentSpec(spec_version=1, memory_preference_available=True)
+    bundle = tmp_path / "bundle"
+    native._ensure_orchestrator_skills_in_bundle(bundle, spec)
+    import_skill = bundle / "skills" / "import-memory"
+    assert import_skill.is_symlink()
+    relay = AsyncMock()
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200,
+            json=(
+                {"enabled": False}
+                if request.url.path == "/v1/settings/managed-memory"
+                else {"features": {}}
+            ),
+        )
+    )
     try:
-        if launch_fails:
-            with pytest.raises(RuntimeError, match="TUI launch failed"):
-                await native._auto_create_codex_terminal(
-                    session_id, cast(Any, None), lambda *_: None
+        async with httpx.AsyncClient(transport=transport, base_url="http://ap.example") as client:
+            if launch_fails:
+                with pytest.raises(RuntimeError, match="TUI launch failed"):
+                    await native._auto_create_codex_terminal(
+                        session_id,
+                        cast(Any, None),
+                        lambda *_: None,
+                        agent_spec=spec,
+                        bundle_dir=bundle,
+                        server_client=client,
+                        ensure_comment_relay=relay,
+                    )
+            else:
+                result = await native._auto_create_codex_terminal(
+                    session_id,
+                    cast(Any, None),
+                    lambda *_: None,
+                    agent_spec=spec,
+                    bundle_dir=bundle,
+                    server_client=client,
+                    ensure_comment_relay=relay,
                 )
-        else:
-            result = await native._auto_create_codex_terminal(
-                session_id, cast(Any, None), lambda *_: None
-            )
-            assert result is fake_view
+                assert result is fake_view
+        assert not import_skill.exists()
+        relay.assert_awaited_once_with(
+            session_id, explicit_bridge_dir=bridge_dir, await_notify=False, memory_suppressed=True
+        )
         cancel.assert_not_awaited()
         assert not forwarder.done()
         assert native._AUTO_CODEX_APP_SERVERS.get(session_id) is fake_server

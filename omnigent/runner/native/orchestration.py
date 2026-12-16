@@ -5797,6 +5797,7 @@ async def _auto_create_codex_terminal(
     app_server = _AUTO_CODEX_APP_SERVERS.get(backend_key)
     forwarder = _AUTO_FORWARDER_TASKS.get(backend_key)
     process = getattr(app_server, "proc", None)
+    memory_preference = await _session_memory_opted_out(agent_spec, server_client, session_id)
     if (
         app_server is not None
         and process is not None
@@ -5814,11 +5815,18 @@ async def _auto_create_codex_terminal(
         await _link_codex_framework_skills(
             session_id,
             bundle_dir=bundle_dir,
-            agent_spec=agent_spec,
+            agent_spec=_memory_skill_spec(agent_spec, memory_preference),
             server_client=server_client,
             codex_home=codex_home,
             skills_filter=skills_filter,
         )
+        if ensure_comment_relay is not None:
+            await ensure_comment_relay(
+                session_id,
+                explicit_bridge_dir=bridge_dir,
+                await_notify=False,
+                memory_suppressed=memory_preference is not False,
+            )
         _logger.info(
             "Recreating Codex terminal on existing app-server for session=%s",
             session_id,
@@ -6225,7 +6233,6 @@ async def _auto_create_codex_terminal(
             codex_path=_codex_cli_path,
             terminal_launch_args=launch_config.terminal_launch_args,
         )
-    memory_preference = await _session_memory_opted_out(agent_spec, server_client, session_id)
     await _link_codex_framework_skills(
         session_id,
         bundle_dir=bundle_dir,
