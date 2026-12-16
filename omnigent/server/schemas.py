@@ -3942,19 +3942,6 @@ class SessionJournalInputRequested(BaseModel):
     elicitation_id: str
 
 
-class ReadStatePutResponse(BaseModel):
-    """
-    Response body for ``PUT /v1/sessions/{session_id}/read-state``.
-
-    :param revision: Epoch-microsecond revision assigned to this write, the
-        same value later reported as ``viewer_read_state_revision`` in the
-        session list. The writing client uses it to ignore list values that
-        predate its own write.
-    """
-
-    revision: int
-
-
 class SessionListItem(BaseModel):
     """
     Lightweight session summary for ``GET /v1/sessions`` list responses.

@@ -195,14 +195,13 @@ async function putReadState(
     return;
   }
   try {
-    const body: unknown = await response.json();
-    const revision = (body as { revision?: unknown } | null)?.revision;
-    if (typeof revision === "number" && revision > (appliedRevision[conversationId] ?? 0)) {
+    const revision = Number(response.headers.get("X-Omnigent-Read-State-Revision"));
+    if (Number.isSafeInteger(revision) && revision > (appliedRevision[conversationId] ?? 0)) {
       appliedRevision[conversationId] = revision;
       persistToStorage();
     }
   } catch {
-    // A bodiless 204 from an older server carries no revision.
+    // Header access must not interrupt best-effort synchronization.
   }
 }
 

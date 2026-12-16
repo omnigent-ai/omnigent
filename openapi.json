@@ -7665,22 +7665,6 @@
         "title": "ReadStatePutRequest",
         "type": "object"
       },
-      "ReadStatePutResponse": {
-        "description": "Response body for `PUT /v1/sessions/{session_id}/read-state`.",
-        "properties": {
-          "revision": {
-            "description": "Epoch-microsecond revision assigned to this write, the same value later reported as `viewer_read_state_revision` in the session list. The writing client uses it to ignore list values that predate its own write.",
-            "format": "int64",
-            "title": "Revision",
-            "type": "integer"
-          }
-        },
-        "required": [
-          "revision"
-        ],
-        "title": "ReadStatePutResponse",
-        "type": "object"
-      },
       "ReasoningData": {
         "description": "Data for a reasoning item.\n\n**Parameters**\n\n- `agent` \u2014 Agent name. Serialized as `\"model\"` in JSON.",
         "properties": {
@@ -27406,7 +27390,7 @@
     },
     "/v1/sessions/{session_id}/read-state": {
       "put": {
-        "description": "Set the calling user's read-state for one session.\n\nRequires `LEVEL_READ` on the session in multi-user mode \u2014 you can\nonly track read-state for sessions you can see. Stores the values\nverbatim (the client enforces the baseline's monotonicity and the\nunread semantics); the server does not interpret them against\nsession status. The client already has the optimistic state; the\nreturned revision lets it ignore list values older than this write.\n\n**Parameters**\n\n- `body` \u2014 The validated `ReadStatePutRequest`.\n\n**Returns:** The revision assigned to this write.\n\n**Raises**\n\n- `OmnigentError` \u2014 403 if the caller lacks read access.",
+        "description": "Set the calling user's read-state for one session.\n\nRequires `LEVEL_READ` on the session in multi-user mode \u2014 you can\nonly track read-state for sessions you can see. Stores the values\nverbatim (the client enforces the baseline's monotonicity and the\nunread semantics); the server does not interpret them against\nsession status. The client already has the optimistic state; the\nrevision response header lets it ignore list values older than this write.\n\n**Parameters**\n\n- `body` \u2014 The validated `ReadStatePutRequest`.\n\n**Returns:** An empty 204 response with the write's revision in a CORS-exposed header.\n\n**Raises**\n\n- `OmnigentError` \u2014 403 if the caller lacks read access.",
         "operationId": "put_read_state_v1_sessions__session_id__read_state_put",
         "parameters": [
           {
@@ -27431,15 +27415,17 @@
           "required": true
         },
         "responses": {
-          "200": {
-            "content": {
-              "application/json": {
+          "204": {
+            "description": "Successful Response",
+            "headers": {
+              "X-Omnigent-Read-State-Revision": {
+                "description": "Revision of this write, also reported as viewer_read_state_revision in session lists.",
                 "schema": {
-                  "$ref": "#/components/schemas/ReadStatePutResponse"
+                  "format": "int64",
+                  "type": "integer"
                 }
               }
-            },
-            "description": "Successful Response"
+            }
           },
           "422": {
             "content": {

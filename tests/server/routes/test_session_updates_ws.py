@@ -457,11 +457,14 @@ def test_read_state_put_pushes_changed_frame(app: FastAPI, stores, fast_rescan: 
                 json={"last_seen": 4_999, "unread": True},
                 headers={"X-Forwarded-Email": ALICE},
             )
-            assert response.status_code == 200
+            assert response.status_code == 204
+            assert response.content == b""
             item = {i["id"]: i for i in _recv_until(ws, {"changed"})["items"]}[s1]  # type: ignore[index]
             assert item["viewer_unread"] is True
             assert item["viewer_last_seen"] == 4_999
-            assert item["viewer_read_state_revision"] == response.json()["revision"]
+            assert item["viewer_read_state_revision"] == int(
+                response.headers["X-Omnigent-Read-State-Revision"]
+            )
     finally:
         sessions_routes._prune_session_read_state(s1)
 

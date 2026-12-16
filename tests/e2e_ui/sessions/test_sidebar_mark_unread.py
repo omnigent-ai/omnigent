@@ -26,7 +26,6 @@ from collections.abc import Callable
 from typing import Any
 from urllib.parse import urlparse
 
-import pytest
 from playwright.sync_api import Browser, Page, Response, Route, expect
 
 from tests._helpers.browser import user_page
@@ -193,13 +192,11 @@ def test_reading_on_one_client_clears_the_dot_on_another_open_client(
         )
 
 
-@pytest.mark.parametrize("reload_other_client", [False, True], ids=["live", "after-reload"])
 def test_marking_unread_on_one_client_lights_the_dot_on_another_open_client(
     page: Page,
     browser: Browser,
     browser_context_args: dict[str, Any],
     seeded_session: tuple[str, str],
-    reload_other_client: bool,
 ) -> None:
     """An unread mark reaches the other client, and reopening from Inbox clears it on both."""
     base_url, session_id = seeded_session
@@ -218,11 +215,11 @@ def test_marking_unread_on_one_client_lights_the_dot_on_another_open_client(
         assert put.value.ok
         expect(unread_dot(row)).to_be_visible()
 
-        if reload_other_client:
-            other.reload()
         expect(unread_dot(sidebar_row(other, session_id))).to_be_visible(
-            timeout=10_000 if reload_other_client else _OTHER_CLIENT_TIMEOUT_MS
+            timeout=_OTHER_CLIENT_TIMEOUT_MS
         )
+        other.reload()
+        expect(unread_dot(sidebar_row(other, session_id))).to_be_visible(timeout=10_000)
 
         page.bring_to_front()
         row.locator(f'a[href="/c/{session_id}"]').click()

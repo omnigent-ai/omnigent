@@ -1,7 +1,7 @@
 """Tests for the per-user read-state feature:
 
   * ``PUT /v1/sessions/{session_id}/read-state`` — set the caller's
-    read-state for one session (returns the write's revision).
+    read-state for one session (204 with the revision in a response header).
   * ``viewer_last_seen`` / ``viewer_unread`` / ``viewer_read_state_revision``
     embedded per-user in the ``GET /v1/sessions`` list items (built by
     ``_build_session_list_item``).
@@ -115,40 +115,41 @@ def test_put_mark_unread_updates_cache_and_returns_revision() -> None:
         "/v1/sessions/conv_a/read-state",
         json={"last_seen": 4_999, "unread": True},
     )
-    assert resp.status_code == 200, resp.text
+    assert resp.status_code == 204, resp.text
+    assert resp.content == b""
     # The single-user (None) caller maps to the shared discovery key.
     key = sessions_mod._discovery_key(None)
     assert sessions_mod._read_last_seen[key]["conv_a"] == 4_999
     assert "conv_a" in sessions_mod._read_explicit_unread[key]
-    assert resp.json() == {"revision": sessions_mod._read_state_revision[key]["conv_a"]}
+    assert (
+        int(resp.headers["X-Omnigent-Read-State-Revision"])
+        == sessions_mod._read_state_revision[key]["conv_a"]
+    )
 
 
-def test_put_mark_seen_clears_unread_and_advances_baseline() -> None:
-    """Marking seen (unread=false) drops the override and moves last_seen up."""
+def test_put_mark_seen_clears_unread_and_advances_baseline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Read transitions advance revisions even at one clock tick and expose them cross-origin."""
+    monkeypatch.setattr(session_helpers, "now_epoch_us", lambda: 1_000)
     client = TestClient(_build_app())
     first = client.put("/v1/sessions/conv_a/read-state", json={"last_seen": 4_999, "unread": True})
 
     resp = client.put(
         "/v1/sessions/conv_a/read-state",
         json={"last_seen": 9_000, "unread": False},
+        headers={"Origin": "https://client.example.test"},
     )
-    assert resp.status_code == 200, resp.text
-    assert resp.json()["revision"] > first.json()["revision"]
+    assert resp.status_code == 204, resp.text
+    assert resp.content == b""
+    assert (
+        int(first.headers["X-Omnigent-Read-State-Revision"]),
+        int(resp.headers["X-Omnigent-Read-State-Revision"]),
+    ) == (1_000, 1_001)
+    assert resp.headers["Access-Control-Expose-Headers"] == "X-Omnigent-Read-State-Revision"
     key = sessions_mod._discovery_key(None)
     assert sessions_mod._read_last_seen[key]["conv_a"] == 9_000
     assert "conv_a" not in sessions_mod._read_explicit_unread.get(key, set())
-
-
-def test_read_state_revision_increases_when_the_clock_does_not(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Back-to-back writes in the same microsecond still get ordered revisions."""
-    monkeypatch.setattr(session_helpers, "now_epoch_us", lambda: 1_000)
-
-    first = sessions_mod._set_read_state("alice@example.com", "conv_a", 4_999, True)
-    second = sessions_mod._set_read_state("alice@example.com", "conv_a", 9_000, False)
-
-    assert (first, second) == (1_000, 1_001)
 
 
 def test_list_item_embeds_viewer_read_state() -> None:
@@ -159,7 +160,7 @@ def test_list_item_embeds_viewer_read_state() -> None:
     item = _build_item(None, _make_conversation("conv_a"))
     assert item.viewer_last_seen == 4_999  # type: ignore[attr-defined]
     assert item.viewer_unread is True  # type: ignore[attr-defined]
-    assert item.viewer_read_state_revision == resp.json()["revision"]  # type: ignore[attr-defined]
+    assert item.viewer_read_state_revision == int(resp.headers["X-Omnigent-Read-State-Revision"])  # type: ignore[attr-defined]
 
 
 def test_list_item_reports_a_booting_session_as_running() -> None:

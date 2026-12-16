@@ -30,7 +30,7 @@ async function loadFresh(): Promise<Mod> {
 async function reloadKeepingStorage(): Promise<Mod> {
   vi.resetModules();
   authFetch.mockReset();
-  authFetch.mockResolvedValue({ ok: true, status: 204, json: async () => ({}) });
+  authFetch.mockResolvedValue(new Response(null, { status: 204 }));
   return import("./useUnseenConversations");
 }
 
@@ -552,8 +552,15 @@ describe("useMarkConversationSeen", () => {
 });
 
 describe("cross-device read-state (server revisions)", () => {
+  function revisionResponse(revision: number): Response {
+    return new Response(null, {
+      status: 204,
+      headers: { "X-Omnigent-Read-State-Revision": String(revision) },
+    });
+  }
+
   function respondWithRevision(revision: number): void {
-    authFetch.mockResolvedValue({ ok: true, status: 200, json: async () => ({ revision }) });
+    authFetch.mockResolvedValue(revisionResponse(revision));
   }
 
   it("applies a newer read from another device to an already-seeded session", async () => {
@@ -587,15 +594,8 @@ describe("cross-device read-state (server revisions)", () => {
 
     expect(mod.isConversationUnseen("conv-1", 5_000, "idle")).toBe(true);
     expect(mod.isExplicitlyUnread("conv-1")).toBe(true);
-  });
 
-  it("ignores a value whose revision is not newer than the one applied", async () => {
-    const mod = await loadFresh();
-    mod.seedReadState([
-      { id: "conv-1", viewer_last_seen: 4_999, viewer_unread: true, viewer_read_state_revision: 5 },
-    ]);
-
-    for (const revision of [5, 4]) {
+    for (const revision of [2, 1]) {
       mod.seedReadState([
         {
           id: "conv-1",
@@ -604,10 +604,25 @@ describe("cross-device read-state (server revisions)", () => {
           viewer_read_state_revision: revision,
         },
       ]);
+      expect(mod.isExplicitlyUnread("conv-1")).toBe(true);
+      expect(mod.isConversationUnseen("conv-1", 5_000, "idle")).toBe(true);
     }
 
-    expect(mod.isConversationUnseen("conv-1", 5_000, "idle")).toBe(true);
+    mod.seedReadState([
+      {
+        id: "conv-1",
+        viewer_last_seen: 6_000,
+        viewer_unread: false,
+        viewer_read_state_revision: 3,
+      },
+    ]);
+    expect(mod.isExplicitlyUnread("conv-1")).toBe(false);
+    mod.seedReadState([
+      { id: "conv-1", viewer_last_seen: null, viewer_unread: true, viewer_read_state_revision: 4 },
+    ]);
     expect(mod.isExplicitlyUnread("conv-1")).toBe(true);
+    expect(mod.isConversationUnseen("conv-1", 6_000, "idle")).toBe(false);
+    expect(mod.isConversationUnseen("conv-1", 6_001, "idle")).toBe(true);
   });
 
   it("never lowers this device's baseline for a newer read", async () => {
@@ -634,7 +649,7 @@ describe("cross-device read-state (server revisions)", () => {
     mod.seedReadState([{ id: "conv-1", viewer_last_seen: 6_000, viewer_read_state_revision: 2 }]);
     expect(mod.isExplicitlyUnread("conv-1")).toBe(true);
 
-    resolvePut({ ok: true, status: 200, json: async () => ({ revision: 3 }) });
+    resolvePut(revisionResponse(3));
     await settlePuts();
     mod.seedReadState([{ id: "conv-1", viewer_last_seen: 6_000, viewer_read_state_revision: 2 }]);
 
@@ -657,7 +672,7 @@ describe("cross-device read-state (server revisions)", () => {
     mod.seedReadState([{ id: "conv-1", viewer_last_seen: 7_000, viewer_read_state_revision: 3 }]);
     expect(mod.isExplicitlyUnread("conv-1")).toBe(true);
 
-    resolvePut({ ok: true, status: 200, json: async () => ({ revision: 2 }) });
+    resolvePut(revisionResponse(2));
     await settlePuts();
 
     expect(mod.isExplicitlyUnread("conv-1")).toBe(false);
@@ -682,7 +697,7 @@ describe("cross-device read-state (server revisions)", () => {
     ]);
     mod.seedReadState([{ id: "conv-1", viewer_last_seen: 4_999, viewer_unread: true }]);
 
-    resolvePut({ ok: true, status: 200, json: async () => ({ revision: 2 }) });
+    resolvePut(revisionResponse(2));
     await settlePuts();
 
     expect(mod.isExplicitlyUnread("conv-1")).toBe(false);
@@ -691,15 +706,20 @@ describe("cross-device read-state (server revisions)", () => {
 
   it.each([
     ["fails", { ok: false, status: 503, json: async () => ({}) }],
+    ["returns a bodiless 204", new Response(null, { status: 204 })],
     [
-      "returns a bodiless 204",
-      {
-        ok: true,
+      "returns a malformed revision header",
+      new Response(null, {
         status: 204,
-        json: async () => {
-          throw new SyntaxError("Unexpected end of JSON input");
-        },
-      },
+        headers: { "X-Omnigent-Read-State-Revision": "not-a-revision" },
+      }),
+    ],
+    [
+      "returns an unsafe revision header",
+      new Response(null, {
+        status: 204,
+        headers: { "X-Omnigent-Read-State-Revision": "9007199254740992" },
+      }),
     ],
   ])(
     "applies a newer value held during a PUT that %s before the first seed",
@@ -796,7 +816,12 @@ describe("cross-device read-state (server revisions)", () => {
   it("records no revision from a failed PUT", async () => {
     const mod = await loadFresh();
     mod.seedReadState([{ id: "conv-1", viewer_last_seen: 6_000, viewer_read_state_revision: 1 }]);
-    authFetch.mockResolvedValue({ ok: false, status: 503, json: async () => ({ revision: 9 }) });
+    authFetch.mockResolvedValue(
+      new Response(null, {
+        status: 503,
+        headers: { "X-Omnigent-Read-State-Revision": "9" },
+      }),
+    );
     mod.markConversationUnread("conv-1", 5_000);
     await settlePuts();
 
@@ -825,9 +850,16 @@ describe("cross-device read-state (server revisions)", () => {
     mod.seedReadState([{ id: "conv-1", viewer_last_seen: 1_000, viewer_read_state_revision: 1 }]);
     const resolvers: ((response: unknown) => void)[] = [];
     authFetch.mockImplementation(
-      () =>
-        new Promise((resolve) => {
+      (_url, init: RequestInit) =>
+        new Promise((resolve, reject) => {
           resolvers.push(resolve);
+          init.signal?.addEventListener(
+            "abort",
+            () => {
+              reject(new DOMException("Aborted", "AbortError"));
+            },
+            { once: true },
+          );
         }),
     );
     mod.markConversationUnread("conv-1", 5_000);
@@ -835,7 +867,6 @@ describe("cross-device read-state (server revisions)", () => {
     expect(putCount()).toBe(1);
     expect(lastPutBody()?.unread).toBe(true);
 
-    resolvers[0]({ ok: true, status: 200, json: async () => ({ revision: 10 }) });
     await settlePuts();
     expect(putCount()).toBe(2);
     expect(lastPutBody()?.unread).toBe(false);
@@ -848,7 +879,7 @@ describe("cross-device read-state (server revisions)", () => {
         viewer_read_state_revision: 10,
       },
     ]);
-    resolvers[1]({ ok: true, status: 200, json: async () => ({ revision: 20 }) });
+    resolvers[1](revisionResponse(20));
     await settlePuts();
 
     // Another device's unread landed between this device's two writes.
@@ -864,19 +895,6 @@ describe("cross-device read-state (server revisions)", () => {
     expect(putCount()).toBe(2);
     expect(mod.isExplicitlyUnread("conv-1")).toBe(false);
     expect(mod.isConversationUnseen("conv-1", 5_000, "idle")).toBe(false);
-  });
-
-  it("applies a revisioned flag without a server baseline, keeping the local one", async () => {
-    const mod = await loadFresh();
-    mod.seedReadState([{ id: "conv-1", viewer_last_seen: 4_999, viewer_read_state_revision: 1 }]);
-
-    mod.seedReadState([
-      { id: "conv-1", viewer_last_seen: null, viewer_unread: true, viewer_read_state_revision: 2 },
-    ]);
-
-    expect(mod.isExplicitlyUnread("conv-1")).toBe(true);
-    expect(mod.isConversationUnseen("conv-1", 4_999, "idle")).toBe(false);
-    expect(mod.isConversationUnseen("conv-1", 5_000, "idle")).toBe(true);
   });
 });
 
