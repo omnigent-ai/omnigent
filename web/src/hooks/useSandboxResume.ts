@@ -5,6 +5,7 @@
 import { useCallback } from "react";
 
 import { useSession } from "@/hooks/useSession";
+import { useReconnectHostWaking } from "@/hooks/useSessionReconnect";
 import { livenessRowFromSession, useSessionLiveness } from "@/hooks/useSessionLiveness";
 import { useSessionActive } from "@/hooks/useWorkspaceChangedFiles";
 import { sandboxResumeDisplay, type SandboxResumeStatus } from "@/lib/sandboxResume";
@@ -51,11 +52,13 @@ export function useSandboxResume(sessionId: string | null | undefined): SandboxR
   const reportedLaunch = launch ?? session?.sandboxStatus ?? null;
   const launchInProgress =
     !!session?.hostResumable && reportedLaunch !== null && !isSandboxLaunchStopped(reportedLaunch);
-  const { status, resumeStatus, failure } = sandboxResumeDisplay(
-    resume,
-    liveness.kind,
-    launchInProgress,
-  );
+  const display = sandboxResumeDisplay(resume, liveness.kind, launchInProgress);
+  // This tab's Reconnect host wake is live, unlike a reported stage that can go stale, so
+  // panels and menus show it as resuming even over an earlier failure, and offer no Resume.
+  const waking = useReconnectHostWaking(sessionId) && display.status !== "none";
+  const status = waking ? "resuming" : display.status;
+  const resumeStatus = waking ? "resuming" : display.resumeStatus;
+  const failure = waking ? null : display.failure;
   const availability = commandSession
     ? resumeSandboxAvailability(commandSession, resumeStatus)
     : HIDDEN;

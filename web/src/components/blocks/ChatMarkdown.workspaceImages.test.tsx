@@ -123,6 +123,20 @@ function renderMarkdown(
 }
 
 describe("assistant workspace markdown images", () => {
+  it("reads no image on a cold load while the host sleeps, though file links resolve", async () => {
+    // Only chat file links fall back to the bound workspace until the environment answers.
+    const asleepViewer = {
+      ...VIEWER,
+      workspaceRoot: null,
+      pendingWorkspaceRoot: "/workspace/project",
+    };
+    renderMarkdown("![shot](shot.png) ![chart](/workspace/project/chart.png)", {
+      viewer: asleepViewer,
+    });
+    await act(async () => {});
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it.each([false, true])(
     "loads an authenticated blob in streaming=%s replies",
     async (streaming) => {

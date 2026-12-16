@@ -14,7 +14,8 @@ import {
   type SandboxResumeEvent,
   type SandboxResumeState,
 } from "@/lib/sandboxResume";
-import { retrySession } from "@/lib/sessionsApi";
+import { abandonSandboxWake, wakeSandboxSession } from "@/lib/sandboxWake";
+import type { PostEventResponse } from "@/lib/sessionsApi";
 import type { SandboxStatus } from "@/lib/types";
 import { useChatStore } from "@/store/chatStore";
 
@@ -52,11 +53,19 @@ function syncTicker(): void {
   }
 }
 
+// Each session's resume's wake request while it is out.
+const wakeRequests = new Map<string, Promise<PostEventResponse>>();
+
 function dispatch(sessionId: string, event: SandboxResumeEvent): void {
   const { bySession, resumedAt } = useSandboxResumeStore.getState();
   const previous = bySession[sessionId];
   const next = reduceSandboxResume(previous, event);
   if (next === previous) return;
+  // A resume that ends before its answer (a launch stop, a time limit) lets the next one ask again.
+  const request = wakeRequests.get(sessionId);
+  if (previous?.phase === "requesting" && next?.phase !== "requesting" && request) {
+    abandonSandboxWake(sessionId, request);
+  }
   const { [sessionId]: _previous, ...rest } = bySession;
   useSandboxResumeStore.setState({
     bySession: next ? { ...rest, [sessionId]: next } : rest,
@@ -108,8 +117,11 @@ export function resumeSandbox(sessionId: string): Promise<void> {
 async function requestResume(sessionId: string): Promise<void> {
   const attempt = ++lastAttempt;
   dispatch(sessionId, { type: "start", attempt, now: Date.now(), launch: launchFor(sessionId) });
+  // Joins a wake already on its way, such as Reconnect host's.
+  const request = wakeSandboxSession(sessionId);
+  wakeRequests.set(sessionId, request);
   try {
-    await retrySession(sessionId);
+    await request;
     const current = useSandboxResumeStore.getState().bySession[sessionId];
     dispatch(sessionId, { type: "request_succeeded", attempt, now: Date.now() });
     if (current?.phase === "requesting" && current.attempt === attempt) refreshRunnerHealth();
@@ -122,6 +134,8 @@ async function requestResume(sessionId: string): Promise<void> {
           ? `Couldn't resume the sandbox: ${error.message}`
           : "Couldn't resume the sandbox. Try again.",
     });
+  } finally {
+    if (wakeRequests.get(sessionId) === request) wakeRequests.delete(sessionId);
   }
 }
 
@@ -141,6 +155,8 @@ export function observeSandboxLaunch(sessionId: string | null, launch: SandboxSt
 /** Test seam: forget every resume and stop the clock. */
 export function resetSandboxResumes(): void {
   pendingRequests.clear();
+  for (const [sessionId, request] of wakeRequests) abandonSandboxWake(sessionId, request);
+  wakeRequests.clear();
   useSandboxResumeStore.setState({ bySession: {}, resumedAt: {} });
   syncTicker();
 }

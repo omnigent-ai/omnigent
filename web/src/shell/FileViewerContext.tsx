@@ -98,6 +98,11 @@ interface FileViewerContextType {
    * against {@link workspaceRoot}. Null when unknown.
    */
   workspaceHome: string | null;
+  /**
+   * The root chat file links alone resolve against while {@link workspaceRoot} is
+   * unknown; see {@link pendingWorkspaceRoot}.
+   */
+  pendingWorkspaceRoot?: string | null;
   /** Whether this session's managed sandbox can be resumed from the web. */
   sandboxResumable?: boolean;
   /** Host running the session, so desktop-only file actions can check it is this machine. */
@@ -178,6 +183,27 @@ export function useFileViewerConversationId(): string | undefined {
 export function useWorkspacePaths(): { root: string | null; home: string | null } {
   const ctx = useContext(FileViewerContext);
   return { root: ctx?.workspaceRoot ?? null, home: ctx?.workspaceHome ?? null };
+}
+
+/**
+ * Until the environment answers (an asleep host), the session's bound workspace: the
+ * server reports it as the root while the runner is away. Pass null for a viewer who
+ * can't browse the workspace.
+ */
+export function pendingWorkspaceRoot(
+  environment: { root: string | null } | undefined,
+  boundWorkspace: string | null | undefined,
+): string | null {
+  return !environment && boundWorkspace?.startsWith("/") ? boundWorkspace : null;
+}
+
+/** The root and home chat file links resolve against, falling back to the pending root. */
+export function useChatLinkWorkspacePaths(): { root: string | null; home: string | null } {
+  const ctx = useContext(FileViewerContext);
+  return {
+    root: ctx?.workspaceRoot ?? ctx?.pendingWorkspaceRoot ?? null,
+    home: ctx?.workspaceHome ?? null,
+  };
 }
 
 /** Whether an unavailable workspace can be brought back by an explicit file action. */

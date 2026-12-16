@@ -45,6 +45,7 @@ const sandboxResume = vi.hoisted(() => ({
   availability: { available: false } as { available: boolean; reason?: string },
   resume: vi.fn(),
 }));
+const workspace = vi.hoisted(() => ({ serveable: undefined as boolean | undefined }));
 
 vi.mock("@/lib/clipboard", () => ({ copyText: vi.fn(() => Promise.resolve()) }));
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
@@ -194,6 +195,7 @@ vi.mock("@/hooks/useFileDiff", () => ({
 }));
 
 vi.mock("@/hooks/useWorkspaceChangedFiles", () => ({
+  useWorkspaceServeable: () => workspace.serveable,
   useWorkspaceChangedFiles: vi.fn(() => ({
     data: {
       available: true,
@@ -434,6 +436,7 @@ beforeEach(() => {
   sandboxResume.failure = null;
   sandboxResume.availability = { available: false };
   sandboxResume.resume.mockReset();
+  workspace.serveable = undefined;
   // FileViewer persists global view preferences (diff/layout/preview) to
   // localStorage. Clear it between tests so a preference written by one test
   // can't leak into another that asserts the hardcoded defaults.
@@ -3630,6 +3633,18 @@ describe("FileViewer content refresh", () => {
     expect(screen.getByRole("alert")).toHaveTextContent("The sandbox didn't come online.");
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(sandboxResume.resume).toHaveBeenCalledOnce();
+  });
+
+  it("says a host that can't be woken from here is offline instead of an empty file", () => {
+    useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+    vi.mocked(useFileContent).mockReturnValue({ data: undefined } as never);
+    workspace.serveable = false;
+    const view = renderViewer({ open: true });
+    expect(screen.getByText("Agent is asleep")).toBeInTheDocument();
+
+    workspace.serveable = true;
+    view.rerender(viewerTree({ open: true }));
+    expect(screen.queryByText("Agent is asleep")).toBeNull();
   });
 
   it.each([

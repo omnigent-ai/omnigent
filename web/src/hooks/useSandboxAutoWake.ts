@@ -5,9 +5,9 @@ import { isSlashCommandText } from "@/components/SlashCommandMenu";
 const wakeRequests = new Set<(sessionId: string, onRejected?: () => void) => boolean>();
 
 /**
- * Whether an explicit host-requiring view action (such as picking Files,
- * Changes, or Pull Requests) may press Reconnect host for the user: the
- * sandbox is asleep, no turn is running, the viewer can edit, and no launch is
+ * Whether an explicit host-requiring view action (such as opening a file link or
+ * picking Files, Changes, or Pull Requests) may resume the sandbox for the user:
+ * it is asleep, no turn is running, the viewer can edit, and no launch is
  * already under way.
  */
 export function canAutoWakeSandbox({

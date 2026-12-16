@@ -2,11 +2,12 @@ import type * as SessionsApiModule from "@/lib/sessionsApi";
 import { act, render, renderHook, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { retrySession } from "@/lib/sessionsApi";
+import { type PostEventResponse, retrySession } from "@/lib/sessionsApi";
 import type { SandboxStatus } from "@/lib/types";
 import { SandboxResumeNotice } from "@/components/SandboxResumeNotice";
 import { SANDBOX_RESUME_TIMED_OUT, SANDBOX_RESUME_TOTAL_LIMIT_MS } from "@/lib/sandboxResume";
 import { useChatStore } from "@/store/chatStore";
+import { useSessionReconnect } from "@/hooks/useSessionReconnect";
 import {
   resetSandboxResumes,
   resumeSandbox,
@@ -39,7 +40,10 @@ vi.mock("@/hooks/useSessionLiveness", () => ({
     return { kind: fixture.liveness };
   },
 }));
-vi.mock("@/hooks/useRunnerHealth", () => ({ refreshRunnerHealth: vi.fn() }));
+vi.mock("@/hooks/useRunnerHealth", () => ({
+  refreshRunnerHealth: vi.fn(),
+  onRunnerHealthPolled: () => () => {},
+}));
 vi.mock("@/hooks/RunnerHealthProvider", () => ({
   useSessionHostOnline: () => fixture.hostOnline,
 }));
@@ -180,6 +184,44 @@ describe("useSandboxResume", () => {
     });
     act(() => useChatStore.setState({ sandboxStatus: { stage: "failed", error: "No capacity" } }));
     expect(useSandboxResumeStore.getState().bySession.session?.phase).toBe("failed");
+  });
+
+  it("shows Reconnect host's wake as resuming over an earlier failure, and Resume joins it", async () => {
+    let answer!: (response: PostEventResponse) => void;
+    vi.mocked(retrySession)
+      .mockRejectedValueOnce(new Error("502 Bad Gateway"))
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+      );
+    const { result } = renderHook(() => ({
+      reconnect: useSessionReconnect({
+        sessionId: "session",
+        hostId: "sandbox-host",
+        hostResumable: true,
+        hostOnline: false,
+        isOwner: true,
+      }),
+      sandbox: useSandboxResume("session"),
+    }));
+    // A file link's resume fails first, then the user picks Reconnect host.
+    await act(async () => {
+      await resumeSandbox("session");
+    });
+    expect(result.current.sandbox.status).toBe("failed");
+    await act(async () => {
+      void result.current.reconnect.reconnect();
+    });
+    expect(result.current.sandbox).toMatchObject({
+      status: "resuming",
+      resumeStatus: "resuming",
+      failure: null,
+    });
+    // A Resume from anywhere joins Reconnect host's request instead of sending another.
+    await act(async () => result.current.sandbox.resume());
+    expect(retrySession).toHaveBeenCalledTimes(2);
+    await act(async () => answer({ queued: false, recovered: true }));
   });
 
   it("reads a running turn from the app's one useSessionActive", () => {

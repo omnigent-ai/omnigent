@@ -293,6 +293,42 @@ describe("markdown links to workspace files", () => {
     expect(openFile).toHaveBeenLastCalledWith("reports/chart.png");
   });
 
+  it("draws a file link in the link colour only once the file is confirmed", () => {
+    workspaceHealth.runnerOnline = false;
+    workspaceHealth.hostOnline = false;
+    renderMarkdown(
+      "[reports/output.csv](reports/output.csv), `reports/chart.png` and [src/app.ts](src/app.ts)",
+      ["src/app.ts"],
+      { ...FILE_VIEWER_WITH_SESSION, sandboxResumable: true },
+    );
+
+    // Open only to wake the sandbox: neutral until a listing confirms it.
+    expect(screen.getByRole("button", { name: "reports/output.csv" })).toHaveAttribute(
+      "data-unverified",
+    );
+    expect(screen.getByRole("button", { name: "reports/chart.png" })).toHaveAttribute(
+      "data-unverified",
+    );
+    expect(screen.getByRole("button", { name: "src/app.ts" })).not.toHaveAttribute(
+      "data-unverified",
+    );
+  });
+
+  it("resolves an absolute path against the bound workspace until the environment answers", () => {
+    workspaceHealth.runnerOnline = false;
+    workspaceHealth.hostOnline = false;
+    const asleepViewer = {
+      ...FILE_VIEWER_WITH_SESSION,
+      workspaceRoot: null,
+      pendingWorkspaceRoot: WORKSPACE,
+      sandboxResumable: true,
+    };
+    renderMarkdown(`\`${WORKSPACE}/reports/chart.png\``, [], asleepViewer);
+
+    fireEvent.click(screen.getByRole("button", { name: `${WORKSPACE}/reports/chart.png` }));
+    expect(openFile).toHaveBeenCalledWith("reports/chart.png");
+  });
+
   it("does not make an unavailable non-resumable host look openable", () => {
     workspaceHealth.runnerOnline = false;
     workspaceHealth.hostOnline = false;

@@ -495,7 +495,7 @@ export function useFileContent(
     }
   }, [serverId, path, sessionActive, visible, queryClient]);
 
-  return useQuery({
+  const fileQuery = useQuery({
     ...fileContentQuery(serverId ?? "", path ?? "", options.sshTarget),
     ...(project
       ? {
@@ -517,4 +517,16 @@ export function useFileContent(
     ...(project ? { gcTime: 0 } : {}),
     ...(options.retry === undefined ? {} : { retry: options.retry }),
   });
+  // Nothing polls a file that never loaded, so a read that failed while the host
+  // was down retries once when the workspace can serve it again.
+  const lastServeable = useRef(serveable);
+  const { isError, data, refetch } = fileQuery;
+  useEffect(() => {
+    const recovered = serveable === true && lastServeable.current !== true;
+    lastServeable.current = serveable;
+    if (recovered && !project && isError && data === undefined) {
+      void refetch({ cancelRefetch: false });
+    }
+  }, [serveable, project, isError, data, refetch]);
+  return fileQuery;
 }

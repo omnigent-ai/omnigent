@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type * as UseRunnerHealthModule from "@/hooks/useRunnerHealth";
 import { refreshRunnerHealth } from "@/hooks/useRunnerHealth";
 import type * as SessionsApiModule from "@/lib/sessionsApi";
-import { wakeSandboxSession } from "@/hooks/useSessionReconnect";
+import { wakeSandboxSession } from "@/lib/sandboxWake";
 import { fetchTerminals, TERMINAL_LIST_TIMEOUT_MS, useTerminals } from "@/hooks/useTerminals";
 import { SANDBOX_RESUME_TOTAL_LIMIT_MS } from "@/lib/sandboxResume";
 import { retrySession } from "@/lib/sessionsApi";

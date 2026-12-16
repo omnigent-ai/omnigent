@@ -6,6 +6,7 @@ import { type ComponentProps, type ReactNode, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Comment } from "@/hooks/useComments";
+import type * as WorkspaceChangedFilesModule from "@/hooks/useWorkspaceChangedFiles";
 import type { useComparisonFileDiff } from "@/hooks/useComparisonFileDiff";
 import {
   downloadWorkspaceFile,
@@ -41,6 +42,11 @@ vi.mock("@/hooks/useFileContent", () => ({
 }));
 vi.mock("@/hooks/useSandboxResume", () => ({
   useSandboxResume: () => sandboxResume.view,
+}));
+const workspace = vi.hoisted(() => ({ serveable: undefined as boolean | undefined }));
+vi.mock("@/hooks/useWorkspaceChangedFiles", async (importOriginal) => ({
+  ...(await importOriginal<typeof WorkspaceChangedFilesModule>()),
+  useWorkspaceServeable: () => workspace.serveable,
 }));
 vi.mock("sonner", () => ({ toast: { error: vi.fn() } }));
 const sessionComments = vi.hoisted(() => ({ data: undefined as Comment[] | undefined }));
@@ -128,6 +134,7 @@ beforeEach(() => {
   sandboxResume.view.failure = null;
   sandboxResume.view.availability = { available: false };
   sandboxResume.view.resume.mockReset();
+  workspace.serveable = undefined;
   comparison.useDiff.mockClear();
   vi.mocked(useFileContent).mockReset();
 });
@@ -540,6 +547,31 @@ describe("FilesPageViewer", () => {
     cleanup();
     renderViewer("a.ts", { isError: true, error: new Error("not found") } as never);
     expect(screen.getByRole("alert")).toHaveTextContent("Couldn’t open a.ts: not found");
+  });
+
+  it("waits on the sandbox's resume rather than a read that failed while it slept", () => {
+    sandboxResume.view.status = "resuming";
+    renderViewer("a.ts", { isError: true, error: new Error("Runner offline") } as never);
+    expect(screen.getByRole("status")).toHaveTextContent("Resuming sandbox…");
+    expect(screen.queryByText(/Couldn’t open a\.ts/)).toBeNull();
+
+    // Once it is back, the retry spins rather than flashing the old failure.
+    cleanup();
+    sandboxResume.view.status = "none";
+    renderViewer("a.ts", {
+      isError: true,
+      isFetching: true,
+      error: new Error("Runner offline"),
+    } as never);
+    expect(screen.getByLabelText("Loading a.ts")).toBeInTheDocument();
+    expect(screen.queryByText(/Couldn’t open a\.ts/)).toBeNull();
+  });
+
+  it("says a host that can't be woken from here is offline instead of spinning", () => {
+    workspace.serveable = false;
+    renderViewer("a.ts", { data: undefined });
+    expect(screen.getByText("Agent is asleep")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Loading a.ts")).toBeNull();
   });
 
   it("shows the comparison's diff for a Markdown file it deleted, where reading the file fails", () => {

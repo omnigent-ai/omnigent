@@ -11,38 +11,19 @@ import {
   isElectronShell,
   supportsArcaConnect,
 } from "@/lib/nativeBridge";
-import { type PostEventResponse, retrySession } from "@/lib/sessionsApi";
+import { abandonSandboxWake, wakeSandboxSession } from "@/lib/sandboxWake";
+import type { PostEventResponse } from "@/lib/sessionsApi";
 import { isSandboxLaunchStopped } from "@/lib/sandboxStatus";
 import type { SandboxStatus } from "@/lib/types";
+import { isSandboxResumeActive } from "@/lib/sandboxResume";
 import { useChatStore } from "@/store/chatStore";
+import { useSandboxResumeStore } from "@/store/sandboxResume";
 
 /** How many scheduled health polls may report a woken sandbox's host offline before it gives up. */
 export const SANDBOX_WAKE_ONLINE_GRACE_POLLS = 3;
 
 /** How long a wake may follow a launch stage that never finishes before Reconnect host returns. */
 export const SANDBOX_WAKE_STAGE_LIMIT_MS = 5 * 60_000;
-
-// One sandbox wake request per session, shared by everything that wakes it
-// (Reconnect host, the Files/Changes/Pull Requests tabs, the terminal's Resume,
-// a shell tab's Resume session): a caller during the request joins it and gets
-// its answer.
-const sandboxWakeRequests = new Map<string, Promise<PostEventResponse>>();
-
-/** Send `retry_session` to wake *sessionId*'s sandbox, or join the one in flight. */
-export function wakeSandboxSession(sessionId: string): Promise<PostEventResponse> {
-  const running = sandboxWakeRequests.get(sessionId);
-  if (running) return running;
-  const request = retrySession(sessionId).finally(() => {
-    if (sandboxWakeRequests.get(sessionId) === request) sandboxWakeRequests.delete(sessionId);
-  });
-  sandboxWakeRequests.set(sessionId, request);
-  return request;
-}
-
-/** Stop joining `request`, a wake its caller gave up waiting for, so the next wake asks again. */
-export function abandonSandboxWake(sessionId: string, request: Promise<PostEventResponse>): void {
-  if (sandboxWakeRequests.get(sessionId) === request) sandboxWakeRequests.delete(sessionId);
-}
 
 // Sessions whose shown view is waking their sandbox, for other panels to say so.
 const startingSandboxes = new Map<string, number>();
@@ -60,23 +41,31 @@ function markSandboxStarting(sessionId: string, delta: 1 | -1): void {
   for (const listener of startingListeners) listener();
 }
 
-/**
- * Whether *sessionId*'s sandbox is starting, as its host dot shows: Reconnect
- * host is waking it, or the server reports its launch in progress (a wake from
- * before a session switch, another tab, or a sent message).
- */
-export function useSandboxStarting(sessionId: string | null | undefined): boolean {
+/** Whether this tab's Reconnect host is waking *sessionId*'s sandbox, until its host reads online. */
+export function useReconnectHostWaking(sessionId: string | null | undefined): boolean {
   const read = useCallback(
     () => (sessionId ? startingSandboxes.has(sessionId) : false),
     [sessionId],
   );
-  const waking = useSyncExternalStore(subscribeStartingSandboxes, read);
+  return useSyncExternalStore(subscribeStartingSandboxes, read);
+}
+
+/**
+ * Whether *sessionId*'s sandbox is starting, as its host dot shows: Reconnect
+ * host or the shared resume is waking it, or the server reports its launch in
+ * progress (a wake from before a session switch, another tab, or a sent message).
+ */
+export function useSandboxStarting(sessionId: string | null | undefined): boolean {
+  const waking = useReconnectHostWaking(sessionId);
+  const resuming = useSandboxResumeStore((state) =>
+    sessionId ? isSandboxResumeActive(state.bySession[sessionId]) : false,
+  );
   const launching = useChatStore((s) =>
     s.conversationId === sessionId && s.sandboxStatus !== null
       ? !isSandboxLaunchStopped(s.sandboxStatus)
       : false,
   );
-  return waking || launching;
+  return waking || resuming || launching;
 }
 
 /** Identifies a reported launch stage by value; snapshots rebuild the object. */
@@ -115,9 +104,12 @@ export function useSessionReconnect({
   // The open session's launch stage, compared against its value at the wake's click.
   const launch = useChatStore((s) => (s.conversationId === sessionId ? s.sandboxStatus : null));
   const launchInProgress = launch !== null && !isSandboxLaunchStopped(launch);
-  const wakeStart = useRef<{ operation: object; launch: string; stageChanged: boolean } | null>(
-    null,
-  );
+  const wakeStart = useRef<{
+    operation: object;
+    launch: string;
+    stageChanged: boolean;
+    request: Promise<PostEventResponse>;
+  } | null>(null);
   const isSessionArcaHost = useCallback(
     () =>
       hostId !== null && isArcaHost({ host_id: hostId, name: hostName ?? "" }, readArcaHostId()),
@@ -237,7 +229,7 @@ export function useSessionReconnect({
       wakeStart.current = null;
       setSandboxWake(null);
       // A request whose answer never comes mustn't capture the next Reconnect host.
-      if (sessionId) sandboxWakeRequests.delete(sessionId);
+      if (sessionId && start) abandonSandboxWake(sessionId, start.request);
     }, SANDBOX_WAKE_STAGE_LIMIT_MS);
     return () => clearTimeout(timer);
   }, [wakeRunning, launchInProgress, sessionId]);
@@ -262,10 +254,11 @@ export function useSessionReconnect({
     inFlight.current = operation;
     const store = useChatStore.getState();
     const clickLaunch = store.conversationId === sessionId ? store.sandboxStatus : null;
-    wakeStart.current = { operation, launch: launchKey(clickLaunch), stageChanged: false };
+    const request = wakeSandboxSession(sessionId);
+    wakeStart.current = { operation, launch: launchKey(clickLaunch), stageChanged: false, request };
     setSandboxWake("waking");
     try {
-      await wakeSandboxSession(sessionId);
+      await request;
       if (inFlight.current !== operation) return;
       setSandboxWake("awaiting_online");
       refreshRunnerHealth();

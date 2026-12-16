@@ -82,7 +82,7 @@ import {
 } from "@/lib/sessionDrafts";
 import { setOmnigentHostConfig } from "@/lib/host";
 import { useSandboxAutoWake } from "@/hooks/useSandboxAutoWake";
-import { wakeSandboxSession } from "@/hooks/useSessionReconnect";
+import { resetSandboxResumes, resumeSandbox } from "@/store/sandboxResume";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
@@ -1034,7 +1034,7 @@ describe("Composer session drafts", () => {
 
 /** The open session's auto-wake listener, as ChatPage mounts it for an asleep, wakeable sandbox. */
 function PrewarmWakeListener({ sessionId }: { sessionId: string }) {
-  useSandboxAutoWake(sessionId, true, () => void wakeSandboxSession(sessionId));
+  useSandboxAutoWake(sessionId, true, () => void resumeSandbox(sessionId));
   return null;
 }
 
@@ -1049,6 +1049,7 @@ describe("Composer sandbox prewarm", () => {
     cleanup();
     clearSessionDrafts();
     localStorage.removeItem("omnigent:prompt-history:conv_prewarm");
+    resetSandboxResumes();
     vi.restoreAllMocks();
   });
 
@@ -11925,6 +11926,7 @@ describe("Composer with the CodeMirror release flag on", () => {
       retry.mockRestore();
       cleanup();
       clearSessionDrafts();
+      resetSandboxResumes();
     });
     const ref = createRef<ComponentRef<typeof Composer>>();
     render(

@@ -2,7 +2,19 @@ import { renderHook } from "@testing-library/react";
 import { type ContextType, createElement, type ReactNode } from "react";
 import { describe, expect, it, vi } from "vitest";
 
-import { FileViewerContext, useShowPullRequests } from "./FileViewerContext";
+import { FileViewerContext, pendingWorkspaceRoot, useShowPullRequests } from "./FileViewerContext";
+
+describe("pendingWorkspaceRoot", () => {
+  it.each([
+    ["the environment answered without a root", { root: null }, "/home/u/ws", null],
+    ["the environment answered with its root", { root: "/home/u/ws" }, "/home/u/ws", null],
+    ["no environment yet, an absolute bound workspace", undefined, "/home/u/ws", "/home/u/ws"],
+    ["no environment yet, a relative bound workspace", undefined, "ws", null],
+    ["no environment yet, nothing bound or not browsable", undefined, null, null],
+  ] as const)("when %s", (_case, environment, bound, expected) => {
+    expect(pendingWorkspaceRoot(environment, bound)).toBe(expected);
+  });
+});
 
 /** A shell, such as a grid pane, that can only open Classic's Pull Requests tab. */
 function classicOnly(openGithubTab: (prUrl?: string) => void) {

@@ -352,13 +352,20 @@ import { useChatInPanes } from "@/shell/panesViewGate";
 import { UNTITLED_CONVERSATION_LABEL } from "@/shell/sidebarNav";
 import { NewChatLandingScreen } from "@/shell/NewChatDialog";
 import { ResumeWithDirectoryDialog } from "@/shell/ResumeWithDirectoryDialog";
-import { useSessionReconnect, wakeSandboxSession } from "@/hooks/useSessionReconnect";
+import { useSessionReconnect } from "@/hooks/useSessionReconnect";
+import { wakeSandboxSession } from "@/lib/sandboxWake";
 import {
   canAutoWakeSandbox,
   useSandboxAutoWake,
   useSandboxPrewarmOnTyping,
 } from "@/hooks/useSandboxAutoWake";
 import { isSandboxLaunchStopped } from "@/lib/sandboxStatus";
+import { isSandboxResumeActive } from "@/lib/sandboxResume";
+import {
+  resumeSandbox,
+  useSandboxResumeObserver,
+  useSandboxResumeState,
+} from "@/store/sandboxResume";
 import { ReconnectSessionDialog } from "@/shell/ReconnectSessionDialog";
 import { useTerminalFirst } from "@/shell/TerminalFirstContext";
 import {
@@ -1024,7 +1031,7 @@ export function ChatPage() {
   const {
     reconnect,
     reconnectsArca,
-    sandboxStarting,
+    sandboxStarting: reconnectStarting,
     dialogOpen,
     setDialogOpen,
     localReconnect,
@@ -1181,8 +1188,8 @@ export function ChatPage() {
   // A sub-agent has no sidebar row, so until its snapshot loads nothing says it takes input.
   const approvalsReadOnly =
     readOnlyReason !== null || (activeSession == null && activeConv == null);
-  // Explicit host-requiring view actions (Files, Changes, Pull Requests) and typing
-  // a prompt wake an asleep sandbox through Reconnect host; merely opening a session does not.
+  // Explicit host-requiring view actions (file links, Files, Changes, Pull Requests) and
+  // typing a prompt wake an asleep sandbox; merely opening a session does not.
   // The snapshot's launch stage counts too: the chat store may not have loaded it yet.
   const autoWakeLaunch = sandboxStatus ?? activeSession?.sandboxStatus ?? null;
   const sandboxAutoWakeAllowed: boolean | null =
@@ -1196,7 +1203,14 @@ export function ChatPage() {
           canEdit: isEditorLevel(permissionLevel) && readOnlyReason === null && !subAgentLabel,
           status: activeSession.status,
         });
-  useSandboxAutoWake(sessionConvId, sandboxAutoWakeAllowed, () => void reconnect());
+  // View actions resume through the shared resume every Resume notice reads, and skip
+  // while Reconnect host's own wake runs, which those notices already show as resuming.
+  useSandboxAutoWake(sessionConvId, sandboxAutoWakeAllowed, () => {
+    if (sessionConvId && !reconnectStarting) void resumeSandbox(sessionConvId);
+  });
+  useSandboxResumeObserver(sessionConvId);
+  const sandboxResume = useSandboxResumeState(sessionConvId);
+  const sandboxStarting = reconnectStarting || isSandboxResumeActive(sandboxResume);
   // Once present, the live session snapshot is authoritative. Memoized so the
   // derived props it feeds (modelPickerKind, effortLevels, wrapperLabel) keep a
   // stable identity across the switch's re-render burst.

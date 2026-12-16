@@ -573,6 +573,35 @@ describe("useFileContent gating", () => {
     await waitFor(() => expect(fetchMock).toHaveBeenCalled());
   });
 
+  it.each([
+    ["straight away", [true]],
+    ["after it reads down", [false, true]],
+  ] as const)(
+    "reads a file that never loaded once more when the workspace can serve it %s",
+    async (_when, liveness) => {
+      onlineMock.mockReturnValue(undefined);
+      hostOnlineMock.mockReturnValue(false);
+      stubChatStore();
+      fetchMock.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const { result, rerender } = renderHook(() => useFileContent("conv_wake", "src/a.txt"), {
+        wrapper: ({ children }) => (
+          <QueryClientProvider client={client}>{children}</QueryClientProvider>
+        ),
+      });
+      await waitFor(() => expect(result.current.isError).toBe(true));
+      for (const online of liveness) {
+        onlineMock.mockReturnValue(online);
+        rerender();
+      }
+      await waitFor(() => expect(result.current.data?.content).toBe("hi"));
+      rerender();
+      await flushMicrotasks();
+      // One read for the recovery, even when re-enabling the query also asks for it.
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    },
+  );
+
   it("does not fetch when conversationId is undefined", async () => {
     onlineMock.mockReturnValue(true);
     stubChatStore();

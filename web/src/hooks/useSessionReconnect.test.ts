@@ -25,8 +25,8 @@ import {
   SANDBOX_WAKE_STAGE_LIMIT_MS,
   useSandboxStarting,
   useSessionReconnect,
-  wakeSandboxSession,
 } from "./useSessionReconnect";
+import { wakeSandboxSession } from "@/lib/sandboxWake";
 
 const healthPollListeners = vi.hoisted(
   () => new Set<(liveness: Map<string, SessionLiveness>, scheduled: boolean) => void>(),

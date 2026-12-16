@@ -9,7 +9,7 @@ import type { SandboxResumeNoticeState } from "@/components/SandboxResumeNotice"
 import { refreshRunnerHealth } from "@/hooks/useRunnerHealth";
 import { useSandboxResume } from "@/hooks/useSandboxResume";
 import { useSession } from "@/hooks/useSession";
-import { abandonSandboxWake, wakeSandboxSession } from "@/hooks/useSessionReconnect";
+import { abandonSandboxWake, wakeSandboxSession } from "@/lib/sandboxWake";
 import type { SessionLiveness } from "@/hooks/useSessionLiveness";
 import { getCliServerUrl } from "@/lib/host";
 import { terminalsQueryKey } from "@/lib/terminals";
