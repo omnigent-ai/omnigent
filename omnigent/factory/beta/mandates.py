@@ -203,7 +203,16 @@ def propose(
         raise BetaStoreError("Factory is off for this project")
     doc = runtime.beta.get_doc(project_id, "mandate_proposal", key)
     if doc is None:
-        raise BetaStoreError("The proposal is no longer available")
+        # Saved, then resolved before this read, as when the session's next proposal
+        # replaced it: it was still proposed, so its card shows how it ended.
+        doc = Doc(
+            project_id=project_id,
+            kind="mandate_proposal",
+            key=key,
+            payload=payload,
+            updated_at=payload["proposed_at"],
+            expires_day=None,
+        )
     _resolve_replaced(runtime, project_id, doc)
     return doc
 

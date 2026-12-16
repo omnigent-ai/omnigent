@@ -23,6 +23,7 @@ import {
   type MandateProposalStatus,
 } from "@/lib/factoryApi";
 import { copyText } from "@/lib/clipboard";
+import { partitionProposals } from "@/lib/mandateProposals";
 import { countHiddenCharacters } from "@/lib/hiddenCharacters";
 import { isRetryableRequestError } from "@/lib/queryRetry";
 import { ApiError } from "@/lib/sessionsApi";
@@ -156,10 +157,15 @@ export function MandateProposalCard({
       factoryKeys.mandateProposalState(tracked, proposalId),
       { id: proposalId, state: next, text: proposed },
     );
-    client.setQueryData<MandateProposalsPage>(
-      factoryKeys.mandateProposals(tracked),
-      (page) => page && { ...page, items: page.items.filter((item) => item.id !== proposalId) },
-    );
+    client.setQueryData<MandateProposalsPage>(factoryKeys.mandateProposals(tracked), (page) => {
+      if (!page) return page;
+      // An older server's earlier proposal set apart as replaced by this one waits again.
+      const rest = [...page.items, ...(page.replaced ?? [])].filter(
+        (item) => item.id !== proposalId,
+      );
+      const { waiting, replaced } = partitionProposals(rest);
+      return { ...page, items: waiting, replaced };
+    });
     if (next !== "dismissed")
       void client.invalidateQueries({ queryKey: factoryKeys.settings(tracked) });
   };

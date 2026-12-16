@@ -475,6 +475,20 @@ describe("the mandate proposal card", () => {
     expect(within(card()).queryByRole("button", { name: /Dismiss|Edit|Accept/ })).toBeNull();
   });
 
+  it("offers an older server's earlier proposal again once the newer one's card resolves it", async () => {
+    // The oldest servers list both and say nothing; accepting the newer one leaves the
+    // earlier one waiting, with no list read in between.
+    serve({ pending: [PROPOSAL, NEWER] });
+    renderTranscript([proposalReply(PROPOSAL, "t1"), proposalReply(NEWER, "t2")]);
+    const cards = () => screen.getAllByRole("region", { name: "Mandate proposal" });
+    expect(await within(cards()[0]!).findByText("· Replaced by a newer proposal")).toBeVisible();
+    expect(await within(cards()[1]!).findByText("· Waiting for review")).toBeVisible();
+    fireEvent.click(within(cards()[1]!).getByRole("button", { name: "Accept" }));
+    expect(await within(cards()[1]!).findByText("· Accepted")).toBeVisible();
+    expect(await within(cards()[0]!).findByText("· Waiting for review")).toBeVisible();
+    expect(within(cards()[0]!).getByRole("button", { name: "Accept" })).toBeEnabled();
+  });
+
   it("offers it again once a replaced one still stored waits again", async () => {
     // A cleanup that failed leaves it stored and unmarked: replaced only while the newer waits.
     const server = serve({ pending: [PROPOSAL, NEWER], replacedIds: [PROPOSAL] });

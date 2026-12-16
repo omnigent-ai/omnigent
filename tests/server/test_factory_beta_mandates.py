@@ -646,6 +646,41 @@ async def test_an_older_servers_proposal_is_resolved_by_its_sessions_next_one(
     assert (await client.get(f"{path}/{newer.key}")).json()["state"] == "pending"
 
 
+@pytest.mark.asyncio
+async def test_a_proposal_replaced_before_it_returns_still_reports_its_save(
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A proposal saved, then replaced by its session's next one before it reads itself
+    back, still returns its card rather than a failure, so the agent has nothing to retry.
+    The newer one waits."""
+    from omnigent.factory.beta import mandates
+
+    app, client, project, session_id = await make("factory", opted_in=True)
+    runtime = app.state.factory
+    beta = runtime.beta
+    real_get = beta.get_doc
+    newer: list[Any] = []
+    paused_once: list[bool] = []
+
+    def paused(project_id: str, kind: str, key: str, **kwargs: Any) -> Any:
+        if kind == "mandate_proposal" and not paused_once:
+            paused_once.append(True)
+            # The newer proposal saves and cleans up between this one's save and its read.
+            newer.append(mandates.propose(runtime, project, "Ship daily.", session_id=session_id))
+        return real_get(project_id, kind, key, **kwargs)
+
+    monkeypatch.setattr(beta, "get_doc", paused)
+    earlier = mandates.propose(runtime, project, "Ship weekly.", session_id=session_id)
+    monkeypatch.setattr(beta, "get_doc", real_get)
+    assert earlier.payload["text"] == "Ship weekly." and newer[0].key != earlier.key
+    assert mandates.proposal_for_agent(earlier).endswith(
+        mandates.mandate_proposal_fence(earlier.key)
+    )
+    path = _path(project)
+    assert [item["id"] for item in (await client.get(path)).json()["items"]] == [newer[0].key]
+    assert (await client.get(f"{path}/{earlier.key}")).json()["state"] == "replaced"
+
+
 @pytest.mark.parametrize("same_moment", [False, True])
 @pytest.mark.asyncio
 async def test_two_proposals_made_at_once_leave_exactly_one_current(
