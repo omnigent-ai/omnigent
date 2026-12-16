@@ -37,7 +37,7 @@ _CLIENT_UPDATE_OUTPUT = (
 )
 
 # Claude Code's turn error when the model's safeguards refuse a request: two 2.1.283
-# wordings, then the wording older releases print.
+# wordings, the wording older releases print, then a gateway-served model's cyber safeguard.
 _CONTENT_POLICY_REFUSAL_OUTPUTS = (
     "API Error: Sonnet 4 can't help with this. Start a new session to continue.\n\n"
     "Send feedback with /feedback or learn more: https://www.anthropic.com/legal/aup\n\n"
@@ -47,6 +47,10 @@ _CONTENT_POLICY_REFUSAL_OUTPUTS = (
     "conversations. Claude Code can't respond to this message with Claude Opus 4.7.",
     "Claude Code is unable to respond to this request, which appears to violate our Usage "
     "Policy. Please double press esc to edit your last message or start a new session.",
+    "This content was flagged for possible cybersecurity risk. If this seems wrong, try "
+    "rephrasing your request. If you’re doing authorized security work that requires more "
+    "cyber permissive safeguards, apply for Daybreak access via "
+    "https://platform.openai.com/settings/organization/status-and-access before retrying.",
 )
 # Codex's turn error when a custom model provider's token command fails its refresh.
 _PROVIDER_AUTH_OUTPUT = (
