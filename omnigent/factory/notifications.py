@@ -145,6 +145,16 @@ def _log_push_failure(ticket_id: str, error: Exception, *, event_id: str | None 
         _logger.error("Could not push ticket activity for %s", subject, exc_info=error)
 
 
+def _next_tier(
+    tiers: Iterator[list[_Delivery] | None],
+) -> tuple[bool, list[_Delivery] | None]:
+    """The next tier and whether there was one; a None tier is a worker deferral, which
+    is distinct from the chain's end."""
+    for tier in tiers:
+        return True, tier
+    return False, None
+
+
 @telemetry_guarded
 def _record_outcome(outcome: Literal["delivered", "skipped", "failed"]) -> None:
     """Count turn-delivery attempts and outbox skip decisions; a digest is one attempt."""
@@ -1245,7 +1255,13 @@ class FactoryNotifications:
             return NOTIFICATION_SKIPPED
         tiers = iter(plan.tiers)
         attempted = False
-        while (tier := await asyncio.to_thread(lambda: next(tiers, None))) is not None:
+        while True:
+            more, tier = await asyncio.to_thread(_next_tier, tiers)
+            if not more:
+                break
+            if tier is None:
+                # A worker traversal deferred the rest of the chain to a later pass.
+                return None
             if event.kind == "comment" and event.actor.session_id is None and tier:
                 # Claim router comments too, so a concurrent pair cannot also own them.
                 workers = [delivery.session.id for delivery in tier if delivery.worker]
@@ -1270,7 +1286,8 @@ class FactoryNotifications:
                     self._send_handoff_later(event, actor, plan.handoff)
                 return _settled_state(event, taken)
         if not attempted and plan.handoff:
-            # No responder was planned, so the Reviewer's handoff is the event's outcome.
+            # The whole chain was exhausted with no responder planned, so the Reviewer's
+            # handoff is the event's outcome.
             taken, pending = await self._deliver_tier(event, actor, plan, list(plan.handoff))
             if pending or not taken:
                 return None

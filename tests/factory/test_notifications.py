@@ -1544,22 +1544,40 @@ def _clear_into_review(board: _Board, project: Any, ticket: str) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("hold", ["responders_refused", "workers_deferred"])
+@pytest.mark.parametrize(
+    "hold", ["responders_refused", "workers_deferred", "deferred_unavailable"]
+)
 async def test_a_clear_into_review_hands_off_only_after_a_responder_accepts(
     board: _Board, monkeypatch: pytest.MonkeyPatch, hold: str
 ) -> None:
-    """When every responder refuses or defers, the clear stays pending as a person comment
-    does and the Reviewer's handoff waits; the retry delivers the clear, then the handoff once."""
+    """When responders refuse or the worker traversal defers, the clear stays pending as a
+    person comment does and the Reviewer's handoff waits; the retry delivers the clear, then the
+    handoff once."""
     project = board.project()
     router = board.lead(project)
     project, ticket, asker, reviewer, workers = _review_clear_setup(
-        board, project, workers=3 if hold == "workers_deferred" else 0
+        board, project, workers=0 if hold == "responders_refused" else 3
     )
-    if hold == "workers_deferred":
-        monkeypatch.setattr(notifications, "CANDIDATES_PER_PASS", 2)
-        board.sent.refused.update({asker, *workers})
-    else:
+    unavailable: set[str] = set()
+    if hold == "responders_refused":
         board.sent.refused.update({asker, router})
+    else:
+        monkeypatch.setattr(notifications, "CANDIDATES_PER_PASS", 2)
+        if hold == "workers_deferred":
+            board.sent.refused.update({asker, *workers})
+        else:
+            # The asker is closed and every linked worker is unavailable, so the deferral comes
+            # before any attempt.
+            board.conversations.set_labels(asker, {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE})
+            unavailable.update(workers)
+            lookup = board.factory.project_session
+            monkeypatch.setattr(
+                board.factory,
+                "project_session",
+                lambda project, session_id: (
+                    None if session_id in unavailable else lookup(project, session_id)
+                ),
+            )
     _clear_into_review(board, project, ticket)
 
     await board.worker.run_pass()
@@ -1569,9 +1587,14 @@ async def test_a_clear_into_review_hands_off_only_after_a_responder_accepts(
     assert board.states(project, ticket, "updated")[-1] != NOTIFICATION_QUEUED
 
     board.sent.refused.clear()
+    unavailable.clear()
     await board.worker.run_pass()
     await _drain_deliveries(board)
-    assert _cleared_sessions(board) == [asker]
+    if hold == "deferred_unavailable":
+        [cleared_to] = _cleared_sessions(board)
+        assert cleared_to in workers
+    else:
+        assert _cleared_sessions(board) == [asker]
     assert _handoff_sessions(board) == [reviewer.active_session_id]
     assert board.states(project, ticket, "updated")[-1] == NOTIFICATION_QUEUED
 
