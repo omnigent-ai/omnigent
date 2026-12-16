@@ -7436,9 +7436,18 @@ class _SessionImportResult:
     link: str | None = None
     message: str | None = None
     raw_exc: BaseException | None = None
+    # Latest items left out because the history was over the import cap.
+    trimmed_item_count: int = 0
     # Only the history from the last compaction onward was sent, because the
     # whole session was rejected as too large.
     trimmed: bool = False
+
+
+def _trimmed_note(result: _SessionImportResult) -> str:
+    """`` (later N left out: too long to import in full)`` for a trimmed import."""
+    if result.trimmed_item_count <= 0:
+        return ""
+    return f" (later {result.trimmed_item_count:,} left out: too long to import in full)"
 
 
 _IMPORT_TRIMMED_NOTE = (
@@ -7659,7 +7668,12 @@ def import_session_command(
                 lambda: httpx.post(
                     f"{base_url}/v1/imports",
                     json=request_body,
-                    headers=_remote_headers(server_url=base_url, host_id=None),
+                    # Keyed by the host the import names, so this machine's imports reach
+                    # the replica its host-mediated imports use and are serialized there.
+                    headers=_remote_headers(
+                        server_url=base_url,
+                        host_id=host_identity.host_id if host_identity is not None else None,
+                    ),
                     timeout=120.0,
                 ),
                 stop=stop,
@@ -7725,13 +7739,16 @@ def import_session_command(
             "imported",
             item_count=item_count,
             link=conversation_url(base_url, session_id),
+            trimmed_item_count=imported.trimmed_item_count,
             trimmed=trimmed,
         )
 
     if not is_batch:
         result = _import_one(import_targets[0])
         if result.status == "imported":
-            click.echo(f"Imported {result.item_count} item(s) into {result.link}")
+            click.echo(
+                f"Imported {result.item_count} item(s){_trimmed_note(result)} into {result.link}"
+            )
             if result.trimmed:
                 click.echo(_IMPORT_TRIMMED_NOTE)
             return
@@ -7778,7 +7795,10 @@ def import_session_command(
         outcome = results[target]
         if outcome.status == "imported":
             imported_count += 1
-            click.echo(f"Imported {outcome.item_count} item(s) from {sid} into {outcome.link}")
+            click.echo(
+                f"Imported {outcome.item_count} item(s){_trimmed_note(outcome)} from {sid} "
+                f"into {outcome.link}"
+            )
             if outcome.trimmed:
                 click.echo(f"  {_IMPORT_TRIMMED_NOTE}")
         elif outcome.status == "already":
