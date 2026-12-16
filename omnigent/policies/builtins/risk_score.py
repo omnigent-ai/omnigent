@@ -102,9 +102,9 @@ _MAX_FAILED_DECODES_PER_SEGMENT = 8
 _EMBEDDED_DECODE_WINDOW_CHARS = 64 * 1024
 
 # Work allowed for scanning one tool result, across every string and nested record in it:
-# characters handed to the decoder, decode attempts, and containers walked. Exhausting any of
-# them scores the result as if it carried the riskiest configured label, so a result too
-# large to scan can never let a guarded tool through.
+# characters searched or handed to the decoder, decode attempts, and containers walked.
+# Exhausting any of them scores the result as if it carried the riskiest configured label,
+# so a result too large to scan can never let a guarded tool through.
 _MAX_RESULT_SCAN_CHARS = 16 * 1024 * 1024
 _MAX_RESULT_SCAN_DECODES = 32_768
 _MAX_RESULT_SCAN_NODES = 262_144
@@ -119,7 +119,7 @@ class _ScanBudget:
     """
     The work left for scanning one tool result; see ``_MAX_RESULT_SCAN_*``.
 
-    :param chars: Characters the decoder may still be handed.
+    :param chars: Characters that may still be searched or handed to the decoder.
     :param decodes: Decode attempts left.
     :param nodes: Dicts and lists left to walk.
     """
@@ -302,8 +302,10 @@ def _collect_labels(  # type: ignore[explicit-any]
     if isinstance(payload, dict):
         is_text_block = payload.get("type") == "text"
         for key, nested in payload.items():
-            if key in label_keys and isinstance(nested, str) and nested.strip():
-                labels.add(nested.strip().lower())
+            if key in label_keys and isinstance(nested, str):
+                budget.charge(chars=len(nested))
+                if nested.strip():
+                    labels.add(nested.strip().lower())
             if not isinstance(nested, str):
                 labels.update(_collect_labels(nested, label_keys, max_depth - 1, budget))
             elif (is_text_block and key == "text") or _SERIALIZED_JSON_PREFIX.match(nested):
@@ -350,8 +352,8 @@ def _embedded_json(text: str, budget: _ScanBudget) -> Iterator[Any]:  # type: ig
     other. Decodes read from a chunk of at most twice ``_EMBEDDED_DECODE_WINDOW_CHARS``
     characters that starts at most one window before the record, so a record up to one window
     long always decodes, a record over two windows is skipped rather than parsed, and the
-    chunks copied add up to about twice the segment. Each attempt, and the characters it could
-    read, is charged to *budget*.
+    chunks copied add up to about twice the segment. The whole text is charged to *budget*
+    before it is searched, and so is each attempt with the characters it could read.
 
     :param text: A tool-result string, e.g.
         ``'{"label_classification": "public"}\n{"label_classification": "Highly Confidential"}'``.
@@ -359,6 +361,9 @@ def _embedded_json(text: str, budget: _ScanBudget) -> Iterator[Any]:  # type: ig
     :returns: Decoded objects and arrays, in order of appearance.
     :raises _ScanBudgetExhausted: When the text needs more work than *budget* holds.
     """
+    # Every character is searched at least once, so the whole text is charged before any
+    # search; a text over the budget is never scanned.
+    budget.charge(chars=len(text))
     if "{" not in text and "[" not in text:
         return
     segment_start = 0
@@ -366,20 +371,18 @@ def _embedded_json(text: str, budget: _ScanBudget) -> Iterator[Any]:  # type: ig
         (match.end() for match in _SEGMENT_BOUNDARY.finditer(text)), (len(text),)
     )
     for segment_end in boundaries:
-        segment = text[segment_start:segment_end]
-        segment_start = segment_end
         failures = 0
         chunk = ""
         chunk_start = 0
-        opener = _JSON_OPENER.search(segment)
+        opener = _JSON_OPENER.search(text, segment_start, segment_end)
         while opener is not None and failures < _MAX_FAILED_DECODES_PER_SEGMENT:
             start = opener.start()
             # Re-slice once fewer than a window of chunk is left, so one record's decode
             # can't parse the whole multi-megabyte segment and copies stay linear.
             chunk_end = chunk_start + len(chunk)
-            if start + _EMBEDDED_DECODE_WINDOW_CHARS > chunk_end and chunk_end < len(segment):
+            if start + _EMBEDDED_DECODE_WINDOW_CHARS > chunk_end and chunk_end < segment_end:
                 chunk_start = start
-                chunk = segment[start : start + 2 * _EMBEDDED_DECODE_WINDOW_CHARS]
+                chunk = text[start : min(start + 2 * _EMBEDDED_DECODE_WINDOW_CHARS, segment_end)]
             offset = start - chunk_start
             try:
                 value, value_end = _JSON_DECODER.raw_decode(chunk, offset)
@@ -391,7 +394,8 @@ def _embedded_json(text: str, budget: _ScanBudget) -> Iterator[Any]:  # type: ig
                 budget.charge(chars=value_end - offset, decodes=1)
                 yield value
                 resume_at = chunk_start + value_end
-            opener = _JSON_OPENER.search(segment, resume_at)
+            opener = _JSON_OPENER.search(text, resume_at, segment_end)
+        segment_start = segment_end
 
 
 def _current_score(event: PolicyEvent, cfg: _RiskCfg) -> int:
