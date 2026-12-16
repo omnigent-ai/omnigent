@@ -134,24 +134,6 @@ async def test_a_slow_cursor_is_behind_once_the_ring_passes_it() -> None:
     assert fresh.seq == 6 and fresh.space.dropped_through == 2
 
 
-async def test_a_closed_space_marks_the_cursor_evicted_and_a_new_log_has_a_new_incarnation() -> (
-    None
-):
-    hub = SpaceUpdateHub()
-    hub.subscribe(SPACE, "alice")
-    before = hub.cursor(SPACE, "alice")
-
-    hub.close_space(SPACE, CLOSE_MOVED)
-    await _settle()
-    after = hub.cursor(SPACE, "alice")
-
-    assert before.space.evicted and before.space.closed == CLOSE_MOVED
-    assert before.viewer.evicted
-    assert after.space is not before.space
-    assert after.space.incarnation != before.space.incarnation
-    assert not after.space.evicted
-
-
 @pytest.mark.parametrize(
     ("operation", "reached", "closed_with"),
     [
@@ -176,8 +158,9 @@ async def test_a_closed_space_marks_the_cursor_evicted_and_a_new_log_has_a_new_i
 async def test_a_close_or_revoke_reaches_only_its_target_sockets(
     operation, reached, closed_with
 ) -> None:
-    # No socket has taken a cursor, so no log exists yet: the sockets are reached by the hub's
-    # own index of them.
+    # Only a close's alice takes a cursor, so the other sockets have no log of their own: each
+    # is reached by the hub's own index of sockets. A close also ends the logs, marking a cursor
+    # on them evicted, and a later cursor reads a new log with a new incarnation.
     hub = SpaceUpdateHub()
     sockets = {
         "alice": hub.subscribe(SPACE, "alice"),
@@ -185,9 +168,18 @@ async def test_a_close_or_revoke_reaches_only_its_target_sockets(
         "alice-elsewhere": hub.subscribe(OTHER_SPACE, "alice"),
     }
     assert all(socket is not None for socket in sockets.values())
+    before = hub.cursor(SPACE, "alice") if closed_with is not None else None
 
     operation(hub)
     await _settle()
+
+    if before is not None:
+        after = hub.cursor(SPACE, "alice")
+        assert before.space.evicted and before.space.closed == closed_with
+        assert before.viewer.evicted
+        assert after.space is not before.space
+        assert after.space.incarnation != before.space.incarnation
+        assert not after.space.evicted
 
     told = {name for name, socket in sockets.items() if socket.notice.is_set()}
     assert told == reached

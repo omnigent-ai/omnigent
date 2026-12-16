@@ -62,14 +62,9 @@ CLOSE_TOO_MANY: Final = 4429
 MAX_SUBSCRIPTIONS_PER_VIEWER: Final = 64
 # Entries a log retains. A cursor that falls further behind than this is resynced.
 RING_SIZE: Final = 1024
-# The space logs, and separately the viewer logs, a process keeps at once: each map is bounded
-# by this. Only watched spaces hold them: a watched space keeps its space log, and each distinct
-# viewer watching it a viewer log. One user's sockets on distinct spaces (at most
-# MAX_SUBSCRIPTIONS_PER_VIEWER) take that many of each, so a few such users can fill both. It is
-# a per-process memory bound: a socket refused past it (4429) falls back to client re-reads.
-# An entry names a collection and a record (identifiers of at most 64 characters), a version and
-# a revision; at those bounds it retains about 0.9 KB (measured), so all the logs together, each
-# full at RING_SIZE, retain at most about 430 MiB, and typical entries about two thirds of that.
+# Shared and viewer logs are capped separately, each at this many per process: a new socket that
+# would need one past the cap is refused (4429) rather than a watched log evicted. Memory per
+# full log is in designs/FEATURE_FLAGS.md.
 MAX_LOGGED_SPACES: Final = 256
 # Waiters woken, and sockets closed, per loop turn.
 WAKE_CHUNK: Final = 64
