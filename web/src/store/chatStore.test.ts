@@ -9425,6 +9425,46 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     };
   }
 
+  it("shares reconnect snapshots between status and launch without losing live updates", async () => {
+    const id = "conv_launch_catchup";
+    const snapshotFields: Record<string, unknown> = { sandbox_status: { stage: "starting" } };
+    const pump = await startMissedEventPump(id, "running", { snapshotFields });
+    pump.bound.set({ pendingUserMessages: [] });
+    pump.sinks[0]!.error();
+    await vi.advanceTimersByTimeAsync(50);
+    const initialReads = pump.snapshotFetches();
+    const stream = pump.sinks[1]!;
+    stream.push(sse("session.sandbox_status", { conversation_id: id, stage: "provisioning" }));
+    await drainAsync();
+
+    // A launch event supersedes the stage in the pending snapshot.
+    const first = holdNextSessionSnapshot(id);
+    await vi.advanceTimersByTimeAsync(3_000);
+    stream.push(sse("session.sandbox_status", { conversation_id: id, stage: "cloning" }));
+    await drainAsync();
+    first();
+    await drainAsync();
+    expect(pump.bound.get().sandboxStatus?.stage).toBe("cloning");
+
+    // A turn event supersedes the turn, but the snapshot can still advance the launch.
+    const second = holdNextSessionSnapshot(id);
+    await vi.advanceTimersByTimeAsync(5_000);
+    stream.push(
+      sse("session.status", { conversation_id: id, status: "running", response_id: "resp_next" }),
+    );
+    await drainAsync();
+    second();
+    await drainAsync();
+    expect(pump.bound.get().activeResponse?.responseId).toBe("resp_next");
+    expect(pump.bound.get().sandboxStatus?.stage).toBe("starting");
+
+    snapshotFields.sandbox_status = null;
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(pump.bound.get().sandboxStatus).toBeNull();
+    await pump.stop();
+    expect(pump.snapshotFetches() - initialReads).toBe(3);
+  });
+
   /** Hold every send POST for `id` until the returned release runs. */
   function holdSendPosts(id: string): () => void {
     const route = fetchMock.getMockImplementation()!;

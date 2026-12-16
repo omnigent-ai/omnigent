@@ -7560,11 +7560,16 @@ function latchedTurnSeenBefore(before: SendLatchEvidence, s: SendLatchEvidence):
  * Re-read only a launch's stage, on screen or not. Live events that leave the launch
  * alone can't void the read; a launch update that lands during it wins instead.
  */
-async function reconcileLaunchStatus(id: string, set: Setter, get: Getter): Promise<void> {
+async function reconcileLaunchStatus(
+  id: string,
+  set: Setter,
+  get: Getter,
+  readSnapshot: () => Promise<Session>,
+): Promise<void> {
   const before = get().sandboxStatus;
   let session: Session;
   try {
-    session = await getSessionSlim(id);
+    session = await readSnapshot();
   } catch {
     return;
   }
@@ -7643,6 +7648,7 @@ async function reconcileActiveSessionStatus(
   set: Setter,
   get: Getter,
   recovery: MissedEventRecovery,
+  readSnapshot: (signal: AbortSignal) => Promise<Session>,
 ): Promise<void> {
   if (
     queryClient === null ||
@@ -7663,9 +7669,7 @@ async function reconcileActiveSessionStatus(
   );
   let session: Session;
   try {
-    // This read must not join the shared React Query request: an older request
-    // could have started before the live event this reconciliation follows.
-    session = await getSessionSlim(id, { signal: snapshotController.signal });
+    session = await readSnapshot(snapshotController.signal);
   } catch {
     return;
   } finally {
@@ -8476,16 +8480,28 @@ export async function startStreamPump(
   // reconciliations stay serialized: a catch-up tick that straddles a slow
   // snapshot fetch (or the periodic tick) is skipped rather than issuing a
   // duplicate concurrent backfill.
-  const runGuardedStatusReconcile = (): void => {
+  const runGuardedStatusReconcile = ({ withStatus = true, withLaunch = false } = {}): void => {
+    // Share only this tick's read. An older request could predate a live event.
+    let snapshot: Promise<Session> | undefined;
+    const readSnapshot = (signal?: AbortSignal) => (snapshot ??= getSessionSlim(id, { signal }));
     if (
-      statusReconcileInFlight ||
-      (reducedUiPollingEnabled() && document.visibilityState === "hidden")
-    )
-      return;
-    statusReconcileInFlight = true;
-    void reconcileActiveSessionStatus(id, controller, set, get, missedEventRecovery).finally(() => {
-      statusReconcileInFlight = false;
-    });
+      withStatus &&
+      !statusReconcileInFlight &&
+      (!reducedUiPollingEnabled() || document.visibilityState !== "hidden")
+    ) {
+      statusReconcileInFlight = true;
+      void reconcileActiveSessionStatus(
+        id,
+        controller,
+        set,
+        get,
+        missedEventRecovery,
+        readSnapshot,
+      ).finally(() => {
+        statusReconcileInFlight = false;
+      });
+    }
+    if (withLaunch) void reconcileLaunchStatus(id, set, get, readSnapshot);
   };
   const stopStatusReconcile = startVisibleInterval(
     runGuardedStatusReconcile,
@@ -8508,9 +8524,11 @@ export async function startStreamPump(
     catchupTimers = RECONNECT_STATUS_CATCHUP_DELAYS_MS.map((delayMs) =>
       window.setTimeout(() => {
         if (controller.signal.aborted || isConversationDisposed(id)) return;
-        if (withStatus) runGuardedStatusReconcile();
         const launch = get().sandboxStatus;
-        if (launch !== null && launch.stage !== "failed") void reconcileLaunchStatus(id, set, get);
+        runGuardedStatusReconcile({
+          withStatus,
+          withLaunch: launch !== null && launch.stage !== "failed",
+        });
       }, delayMs),
     );
   };
