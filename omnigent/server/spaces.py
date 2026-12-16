@@ -2420,17 +2420,8 @@ def create_spaces_router(
         *,
         feature_on: Callable[[], bool],
     ) -> tuple[Cursor, str]:
-        """The snapshot frame of the first records of each collection as ``{id, version}``,
-        encoded, and the cursor it reflects. Sockets that share a load share its encoded frame.
-
-        The cursor is taken before the records are read, so every change at or below it is in
-        them. Concurrent subscribes with the same set share one read and its cursor, so a
-        joiner sees the same frontier its data reflects; each subscriber still
-        establishes its own permission, before it joins the shared read and again before the
-        snapshot is delivered, so a revoke cannot be bypassed by joining another subscriber's
-        load. A page can stop before its limit (a byte or scan budget, deleted entries), so
-        the pages are followed until the collection's limit or its end.
-        """
+        """Return a shared snapshot with a pre-read cursor, encoded, and that cursor; authorize
+        each subscriber before joining and before delivery."""
 
         def authorized_service() -> SpaceService | None:
             # One memoized resolution answers the permission check and every collection read;

@@ -108,6 +108,9 @@ MAX_HTML_BYTES = 1024 * 1024
 # Verified published revisions, kept per process: each data call would otherwise re-read and
 # re-hash its revision. Bounded by the canonical size of the entries.
 MAX_VERIFIED_REVISION_BYTES = 8 * 1024 * 1024
+# The same revisions without their frontend: what a data call or a socket's authorization
+# reads, so it never parses the HTML, which can be a megabyte. Bounded the same way.
+MAX_DESCRIBED_REVISION_BYTES = 2 * 1024 * 1024
 MAX_NAMESPACE_ENTRIES = 1024
 MAX_COLLECTIONS = 16
 MAX_COLLECTION_IDENTITIES = 128
@@ -276,41 +279,59 @@ def canonical_bytes(value: Any) -> bytes:
         raise InvalidInput("Expected a finite JSON value") from exc
 
 
-# Canonical JSON of each verified revision; a hit parses a fresh object, never a shared one.
-_verified_revisions: OrderedDict[tuple[str, str, str], bytes] = OrderedDict()
-_verified_revision_bytes = 0
-_verified_revisions_lock = threading.Lock()
+class _CanonicalCache:
+    """Canonical JSON by key, least recently used first out past a byte budget. A hit parses a
+    fresh object, never a shared one. Safe from any thread."""
+
+    def __init__(self, budget: int) -> None:
+        self._budget = budget
+        self._entries: OrderedDict[tuple[str, str, str], bytes] = OrderedDict()
+        self._bytes = 0
+        self._lock = threading.Lock()
+
+    def get(self, key: tuple[str, str, str]) -> dict | None:
+        with self._lock:
+            content = self._entries.get(key)
+            if content is None:
+                return None
+            self._entries.move_to_end(key)
+        return json.loads(content)
+
+    def put(self, key: tuple[str, str, str], content: bytes) -> None:
+        if len(content) > self._budget:
+            return
+        with self._lock:
+            previous = self._entries.pop(key, None)
+            if previous is not None:
+                self._bytes -= len(previous)
+            self._entries[key] = content
+            self._bytes += len(content)
+            while self._bytes > self._budget:
+                _, evicted = self._entries.popitem(last=False)
+                self._bytes -= len(evicted)
+
+
+# Each key names the space, the revision and the digest the publication names, so a republish or
+# another space never matches it.
+_verified_revisions = _CanonicalCache(MAX_VERIFIED_REVISION_BYTES)
+_described_revisions = _CanonicalCache(MAX_DESCRIBED_REVISION_BYTES)
+
+
+def _check_approved_capabilities(publication: dict) -> None:
+    approved = publication["value"].get("approved_capabilities", [])
+    if not isinstance(approved, list) or any(not isinstance(item, str) for item in approved):
+        raise CorruptData("Published capabilities are invalid")
 
 
 def _verified_revision(space_id: str, revision_id: str, digest: str) -> dict | None:
-    """A revision already checked against this digest. The key names the space, the revision and
-    the digest the publication names, so a republish or another space never matches it."""
-    key = (space_id, revision_id, digest)
-    with _verified_revisions_lock:
-        content = _verified_revisions.get(key)
-        if content is None:
-            return None
-        _verified_revisions.move_to_end(key)
-    return json.loads(content)
+    """A revision already checked against this digest."""
+    return _verified_revisions.get((space_id, revision_id, digest))
 
 
 def _remember_verified_revision(
     space_id: str, revision_id: str, digest: str, content: bytes
 ) -> None:
-    global _verified_revision_bytes
-    size = len(content)
-    if size > MAX_VERIFIED_REVISION_BYTES:
-        return
-    key = (space_id, revision_id, digest)
-    with _verified_revisions_lock:
-        previous = _verified_revisions.pop(key, None)
-        if previous is not None:
-            _verified_revision_bytes -= len(previous)
-        _verified_revisions[key] = content
-        _verified_revision_bytes += size
-        while _verified_revision_bytes > MAX_VERIFIED_REVISION_BYTES:
-            _, evicted = _verified_revisions.popitem(last=False)
-            _verified_revision_bytes -= len(evicted)
+    _verified_revisions.put((space_id, revision_id, digest), content)
 
 
 def _requested_by(value: Any) -> str | None:
@@ -928,7 +949,7 @@ class SpaceService:
         :raises SpaceError: ``PERMISSION_DENIED`` (403) without an approved ``data.read``.
         """
         _space, _permissions, revision, publication = self._active(
-            app_id, _revision_id(revision_id)
+            app_id, _revision_id(revision_id), frontend=False
         )
         _require_approved(revision, publication, "data.read")
 
@@ -983,9 +1004,6 @@ class SpaceService:
         drop the owner cache and end the space's push sockets); else through its own cache."""
         self.__dict__.get("_resolved", {}).pop(space_id, None)
         self.__dict__.get("_publications", {}).pop(space_id, None)
-        revisions = self.__dict__.get("_revisions", {})
-        for key in [key for key in revisions if key[0] == space_id]:
-            del revisions[key]
         if gone and self._on_gone is not None:
             self._on_gone(space_id)
         elif self._cache is not None:
@@ -2608,7 +2626,7 @@ class SpaceService:
         return self._app(space, permissions)
 
     def _active(
-        self, app_id: str, requested_revision: str | None = None
+        self, app_id: str, requested_revision: str | None = None, *, frontend: bool = True
     ) -> tuple[Space, SpacePermissions, dict, dict]:
         space, permissions = self._resolve(app_id)
         publication = self._publication(space)
@@ -2617,26 +2635,35 @@ class SpaceService:
         return (
             space,
             permissions,
-            self._published(space, publication, requested_revision),
+            self._published(space, publication, requested_revision, frontend=frontend),
             publication,
         )
 
     def _published(
-        self, space: Space, publication: dict, requested_revision: str | None = None
+        self,
+        space: Space,
+        publication: dict,
+        requested_revision: str | None = None,
+        *,
+        frontend: bool = True,
     ) -> dict:
-        """The published revision, checked against its publication."""
+        """The published revision, checked against its publication. Without *frontend*, the
+        revision without its HTML, which is all a data call needs: kept per process, so a warm
+        call never parses the HTML."""
         revision_id = publication["value"]["revision_id"]
         if requested_revision is not None and requested_revision != revision_id:
             raise FrontendRevisionChanged(revision_id)
         digest = publication["value"]["digest"]
-        memo: dict[tuple[str, str, str], dict] | None = None
-        if self._memoize_access:
-            # One subscribe's snapshot decodes the revision, up to a megabyte of HTML, once for
-            # all its pages rather than once per page.
-            memo = self.__dict__.setdefault("_revisions", {})
-        revision = None if memo is None else memo.get((space.id, revision_id, digest))
-        if revision is None:
-            revision = _verified_revision(space.id, revision_id, digest)
+        if not frontend:
+            key = (space.id, revision_id, digest)
+            described = _described_revisions.get(key)
+            if described is None:
+                full = self._published(space, publication, requested_revision)
+                described = {name: value for name, value in full.items() if name != "html"}
+                _described_revisions.put(key, canonical_bytes(described))
+            _check_approved_capabilities(publication)
+            return described
+        revision = _verified_revision(space.id, revision_id, digest)
         if revision is None:
             try:
                 revision = self._frontend(space, revision_id, drafts=False)
@@ -2647,11 +2674,7 @@ class SpaceService:
             if hashlib.sha256(content).hexdigest() != digest:
                 raise CorruptData("Published frontend content changed outside the space service")
             _remember_verified_revision(space.id, revision_id, digest, content)
-        if memo is not None:
-            memo[(space.id, revision_id, digest)] = revision
-        approved = publication["value"].get("approved_capabilities", [])
-        if not isinstance(approved, list) or any(not isinstance(item, str) for item in approved):
-            raise CorruptData("Published capabilities are invalid")
+        _check_approved_capabilities(publication)
         return revision
 
     def content(self, app_id: str) -> dict:
@@ -3186,7 +3209,9 @@ class SpaceService:
     def rpc(self, app_id: str, revision_id: Any, method: Any, params: Any) -> Any:
         """A data call from space code (or an agent's ``sys_space_records``); records'
         authors come back as the space-scoped IDs its code sees as the viewer's."""
-        space, permissions, revision, publication = self._active(app_id, _revision_id(revision_id))
+        space, permissions, revision, publication = self._active(
+            app_id, _revision_id(revision_id), frontend=False
+        )
         viewer_write = (
             method in {"data.v1.create", "data.v1.replace", "data.v1.delete"}
             and isinstance(params, dict)

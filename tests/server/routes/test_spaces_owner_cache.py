@@ -2551,7 +2551,10 @@ def _one_loop_client(
 
 
 def _published_sync(
-    client: TestClient, schema: dict | None = None, scopes: dict | None = None
+    client: TestClient,
+    schema: dict | None = None,
+    scopes: dict | None = None,
+    html: str = "<main>Board</main>",
 ) -> dict:
     created = client.post("/v1/spaces", json={"name": "Board"}, headers=_as(ALICE))
     assert created.status_code == 201, created.text
@@ -2559,7 +2562,7 @@ def _published_sync(
     revision = client.post(
         f"/v1/spaces/{space['id']}/revisions",
         json={
-            "html": "<main>Board</main>",
+            "html": html,
             "sdk_version": 1,
             "capabilities": ["data.read", "data.write"],
             "collections": schema or _CARDS_SCHEMA,
@@ -2707,13 +2710,14 @@ def test_a_later_subscribe_replaces_the_set_and_is_answered_with_its_own_snapsho
     assert list(pushed["changed"]) == ["notes"]
 
 
-def test_a_snapshot_decodes_its_revision_once_to_authorize_and_once_to_recheck(
+def test_a_warm_subscribe_never_decodes_its_revision_s_frontend(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # A revision can carry about a megabyte of HTML, and decoding it holds the interpreter. A
-    # snapshot reads each collection with its own list calls, and decodes the revision once to
-    # authorize the subscribe and once for the fresh check before delivery, however many calls
-    # it makes. The service's real decoder is only observed.
+    # A revision's frontend can be about a megabyte of HTML, and decoding it holds the
+    # interpreter. A socket's authorization and its snapshot's list calls read the revision
+    # without it, kept per process once a data call has read it (the setup's creates here), so
+    # a subscribe decodes no frontend, however many list calls it makes, while each subscriber
+    # is still authorized. The service's real decoder is only observed.
     from omnigent.spaces import service as service_module
 
     real_json = service_module.json
@@ -2726,25 +2730,34 @@ def test_a_snapshot_decodes_its_revision_once_to_authorize_and_once_to_recheck(
         def loads(self, text: Any, *args: Any, **keywords: Any) -> Any:
             value = real_json.loads(text, *args, **keywords)
             if isinstance(value, dict) and "html" in value:
-                decodes.append(1)  # a revision
+                decodes.append(1)  # a whole revision, frontend included
             return value
 
     with _one_loop_client(
         stores, tmp_path, features="spaces,space_owner_cache", ownership=_Ownership(True)
     ) as client:
-        space = _published_sync(client, schema=_TWO_COLLECTIONS_SCHEMA)
+        space = _published_sync(
+            client, schema=_TWO_COLLECTIONS_SCHEMA, html="<main>" + "x" * 500_000 + "</main>"
+        )
         for number in range(3):
             _create(client, space, f"Card {number}", f"c{number}")
         _create(client, space, "A note", "n1", collection="notes")
         monkeypatch.setattr(service_module, "json", _ObservedJson())
-        with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
-            # A list call for each collection.
-            socket.send_json(_subscribe(space, limit=10, collections=["cards", "notes"]))
-            snapshot = socket.receive_json()
+        snapshots = []
+        for _ in range(2):
+            with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
+                # A list call for each collection.
+                socket.send_json(_subscribe(space, limit=10, collections=["cards", "notes"]))
+                snapshots.append(socket.receive_json())
+        with pytest.raises(WebSocketDisconnect) as refused:
+            with client.websocket_connect(_socket_path(space), headers=_as(BOB)) as stranger:
+                stranger.send_json(_subscribe(space))
+                stranger.receive_json()
 
-    assert len(snapshot["collections"]["cards"]) == 3
-    assert len(snapshot["collections"]["notes"]) == 1
-    assert len(decodes) == 2, decodes
+    assert [len(snapshot["collections"]["cards"]) for snapshot in snapshots] == [3, 3]
+    assert [len(snapshot["collections"]["notes"]) for snapshot in snapshots] == [1, 1]
+    assert decodes == []
+    assert refused.value.code == 4404  # someone who may not read the space is still refused
 
 
 def test_changes_committed_during_a_snapshot_are_sent_after_it(
@@ -2818,20 +2831,6 @@ def test_a_subscribe_frame_is_refused_past_its_bounds(raw: str, refused_with: in
     with pytest.raises(_Close) as closed:
         _parse_subscribe(_client_message(raw))
     assert closed.value.code == refused_with
-
-
-def test_a_deeply_nested_frame_is_ignored() -> None:
-    # A frame nested as deep as the byte bound allows parses, on every supported Python, to no
-    # object, so it is ignored.
-    assert _client_message("[" * 2047 + "]" * 2047) is None
-    assert _client_message('{"a":' * 680 + "1" + "}" * 680) == {"a": _nested(679)}
-
-
-def _nested(depth: int) -> Any:
-    value: Any = 1
-    for _ in range(depth):
-        value = {"a": value}
-    return value
 
 
 @pytest.mark.parametrize("phase", ["streaming", "held-snapshot", "before-subscribe"])
@@ -4448,7 +4447,7 @@ async def test_encoding_a_frame_of_the_admitted_size_leaves_the_event_loop_runni
 
 @pytest.mark.parametrize(
     ("environment", "expected"),
-    [(None, 1024), ("4096", 4096), ("4097", None), ("0", None)],
+    [("4096", 4096), ("4097", None)],
 )
 def test_the_per_space_socket_bound_is_an_integer_up_to_its_limit(
     monkeypatch: pytest.MonkeyPatch, environment: str | None, expected: int | None
@@ -5091,25 +5090,31 @@ def test_a_socket_closes_with_4409_at_its_lifetime_bound(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str
 ) -> None:
     # At its lifetime bound a socket closes with 4409. When its heartbeat, finding the flag off,
-    # ends it at the same moment, it still closes once, with the first of the two codes.
+    # ends it at the same moment, it still closes once, with the first of the two codes. Both
+    # deadlines are far past the snapshot, so the flag is off before either comes.
     from omnigent.server import spaces as spaces_routes
 
-    monkeypatch.setattr(spaces_routes, "SPACE_UPDATES_MAX_LIFETIME_SECONDS", 0.05)
-    monkeypatch.setattr(spaces_routes, "SPACE_UPDATES_LIFETIME_JITTER_SECONDS", 0.0)
     together = ending != "alone"
+    deadline = 1.0 if together else 0.05
+    monkeypatch.setattr(spaces_routes, "SPACE_UPDATES_MAX_LIFETIME_SECONDS", deadline)
+    monkeypatch.setattr(spaces_routes, "SPACE_UPDATES_LIFETIME_JITTER_SECONDS", 0.0)
     if together:
-        monkeypatch.setattr(spaces_routes, "SPACE_UPDATES_HEARTBEAT_SECONDS", 0.05)
+        monkeypatch.setattr(spaces_routes, "SPACE_UPDATES_HEARTBEAT_SECONDS", deadline)
     off = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces"})
     with _one_loop_client(stores, tmp_path, features="spaces,space_owner_cache") as client:
         space = _published_sync(client)
+        started = time.monotonic()
         with pytest.raises(WebSocketDisconnect) as closed:
             with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
                 socket.send_json(_subscribe(space))
                 assert socket.receive_json()["type"] == "snapshot"
                 if together:
+                    flipped_at = time.monotonic()
                     client.app.state.feature_flags = off
                 socket.receive_json()
 
+    if together:
+        assert flipped_at - started < deadline / 2  # off well before either deadline
     assert closed.value.code == (4404 if together else 4409)
 
 

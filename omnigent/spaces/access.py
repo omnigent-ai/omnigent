@@ -128,15 +128,28 @@ def one_registration_read() -> Iterator[None]:
         _registration_reads.reset(token)
 
 
+# Accounts one statement reads at most: a store may read each as a column of its own, and this
+# stays well under every database's column limit (PostgreSQL's is 1,664).
+REGISTRATIONS_PER_READ = 500
+
+
+def _read_registrations(store: PermissionStore, user_ids: Sequence[str]) -> dict[str, str]:
+    found: dict[str, str] = {}
+    for start in range(0, len(user_ids), REGISTRATIONS_PER_READ):
+        found.update(store.account_registrations(user_ids[start : start + REGISTRATIONS_PER_READ]))
+    return found
+
+
 def account_registrations(store: PermissionStore, user_ids: Sequence[str]) -> dict[str, str]:
     """:meth:`PermissionStore.account_registrations`, reading only users the enclosing
-    :func:`one_registration_read` has not read yet."""
+    :func:`one_registration_read` has not read yet, at most :data:`REGISTRATIONS_PER_READ` to a
+    statement."""
     reads = _registration_reads.get()
     if reads is None:
-        return store.account_registrations(user_ids)
+        return _read_registrations(store, list(dict.fromkeys(user_ids)))
     unread = [user_id for user_id in dict.fromkeys(user_ids) if user_id not in reads]
     if unread:
-        found = store.account_registrations(unread)
+        found = _read_registrations(store, unread)
         for user_id in unread:
             reads[user_id] = found.get(user_id, _UNREGISTERED)
     return {
