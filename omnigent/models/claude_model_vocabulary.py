@@ -113,27 +113,14 @@ def prefix_folded_model_id(model: str) -> str:
 
 
 def qualified_claude_namesake(model: str, rows: Iterable[Mapping[str, Any]]) -> str | None:
-    """The launch spelling of the one listed entry that is *model* in another namespace.
+    """Return the unique cross-``system.ai`` namesake of *model* in *rows*.
 
-    A three-part name (``catalog.schema.model``) is the same model as any other
-    three-part name with the same last segment, so a saved pick can name a model
-    the catalog lists under a different namespace. The launch value is the
-    matched spelling itself, as :func:`claude_catalog_launch_spelling` returns
-    for an exactly listed row: the wire ``model`` when it matches (it is what
-    ``--model`` takes), otherwise the picker ``id``. A ``[1m]`` picker id that
-    matches a bare wire model therefore keeps its marker only when the pick
-    spelled it, and a bare pick never takes a ``[1m]`` id.
-
-    ``[1m]`` and suffixes such as ``-with-guardrails`` are part of the last
-    segment, so they never match a different variant. ``None`` when the pick
-    is not three-part, is itself listed, or matches zero or several rows.
-
-    Only ``system.ai`` maps to another namespace, and only in one direction at
-    a time: a ``system.ai.<model>`` pick may map to a listed ``<cat>.<sch>.<model>``,
-    and a ``<cat>.<sch>.<model>`` pick may map only to a listed
-    ``system.ai.<model>``. Two non-``system.ai`` namespaces never map, because a
-    workspace can register its own service under a reused name. Only candidates
-    in that direction count toward the uniqueness check.
+    A ``system.ai.<model>`` pick matches a listed ``<cat>.<sch>.<model>`` with the
+    same last segment, and the reverse; two other namespaces never match, since a
+    workspace can register its own service under a reused name. The result is the
+    matching wire ``model``, otherwise the matching picker ``id``. Suffixes such
+    as ``[1m]`` and ``-with-guardrails`` must match exactly. ``None`` when the pick
+    is not three-part, is itself listed, or has zero or several namesakes.
 
     :param model: A saved pick, e.g. ``"system.ai.claude-haiku-5-5"``.
     :param rows: Catalog rows, e.g. ``[{"id": "haiku", "model": "cat.sch.claude-haiku-5-5"}]``.
