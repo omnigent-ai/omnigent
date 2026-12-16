@@ -553,9 +553,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         )
         sandbox = task_sandbox(state.sandbox_config, placement.execution_target)
         selection = mcp_selection_for(sandbox)
-        services = previous.mcp_services if previous is not None else ()
-        if "slack" not in services:
-            services = (*services, "slack")
+        stored = previous.mcp_services if previous is not None else ()
         try:
             spec = await asyncio.to_thread(
                 state.factory.agent_cache.load_spec,
@@ -571,7 +569,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             allowed: list[str] = []
             unavailable = (ErrorCode.FORBIDDEN, ErrorCode.CONFLICT, ErrorCode.INVALID_INPUT)
             check = partial(selection.validate, request, spec=spec, user_id=caller.project.user_id)
-            for service in dict.fromkeys(services):
+            for service in dict.fromkeys(("slack", *stored)):
                 if len(allowed) == MAX_MCP_REGISTRY_SERVICES:
                     break
                 try:
