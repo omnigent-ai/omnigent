@@ -3795,8 +3795,10 @@ def create_app(
         if plane == "project"
         else app.state.role_session_create
     )
-    # Project plane only: plans a ticket write's events right after commit, with the outbox's
-    # settings, so a turn is delivered through turn_delivery without waiting for the outbox.
+    # Wherever ticket writes are served: plans a write's events right after commit, with the
+    # outbox's settings, so a turn goes through turn_delivery without waiting for the outbox.
+    # Deployments whose outbox can't read a project's events outside a request rely on this,
+    # and in `all` the outbox settles anything the push leaves.
     app.state.factory_push = (
         FactoryNotifications(
             app.state.factory,
@@ -3810,7 +3812,7 @@ def create_app(
                 app.state.factory_background_gate, "factory_background_gate"
             ),
         )
-        if plane == "project" and app.state.factory is not None
+        if plane != "session" and app.state.factory is not None
         else None
     )
 

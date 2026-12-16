@@ -398,6 +398,36 @@ async def test_project_plane_pushes_a_write_to_the_lead_after_its_response(
     assert [e.notification_state for e in comments] == [NOTIFICATION_QUEUED]
 
 
+@pytest.mark.parametrize(
+    ("plane", "pushes"), [("all", True), ("project", True), ("session", False)]
+)
+def test_ticket_writes_push_wherever_they_are_served(plane_app, plane: str, pushes: bool) -> None:
+    # A session plane serves no ticket writes, so it has nothing to push.
+    app = plane_app(plane)
+    assert (app.state.factory_push is not None) is pushes
+
+
+@pytest.mark.asyncio
+async def test_all_plane_pushes_a_write_to_the_lead_without_the_outbox(
+    plane_app, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A deployment whose outbox can't run still delivers request-made writes.
+    from omnigent.factory.notifications import FactoryNotifications
+
+    monkeypatch.setattr(FactoryNotifications, "start", lambda self, **kwargs: None)
+    app = plane_app("all")
+    delivery = _SessionPlane()
+    app.state.turn_delivery = delivery
+    project_id, lead_session = _project_with_lead_session(db_uri, app.state.factory)
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            await _write_comment(client, project_id)
+    assert {session for session, _ in delivery.calls} == {lead_session}
+    assert len({request.stable_id for _, request in delivery.calls}) == 2
+
+
 @pytest.mark.asyncio
 async def test_a_failed_push_leaves_the_write_and_its_event_for_the_outbox(
     plane_app, db_uri: str
@@ -732,7 +762,7 @@ async def test_a_cancelled_write_waits_for_its_commit_and_records_its_changes(
         pushed.extend(changes)
 
     monkeypatch.setattr(ticket_routes, "_record_triggers", record)
-    monkeypatch.setattr(session_triggers, "enabled", lambda: True)
+    monkeypatch.setattr(session_triggers, "records_ticket_writes", lambda: True)
     # A bare runtime-shaped object: only the listener bookkeeping the write path touches.
     fake = SimpleNamespace(_lock=threading.Lock(), _ticket_listeners=[])
     factory = SimpleNamespace(

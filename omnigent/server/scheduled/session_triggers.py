@@ -771,13 +771,26 @@ def notify(
     return _submit(_record, event, conversation)
 
 
+def records_ticket_writes() -> bool:
+    """Whether ticket writes must record their own occurrences: triggers are on and no
+    ticket listener records them, as on the project plane."""
+    wiring = _wiring
+    return (
+        wiring is not None
+        and wiring.factory_runtime is not None
+        and wiring.unsubscribe_tickets is None
+        and enabled()
+    )
+
+
 def record_ticket_changes(changes: Sequence[TicketActivityChange]) -> None:
     """Record the automation occurrences of ticket writes a request just made.
 
     Blocking: call it through a joined worker thread from a request's background task.
-    Each change is recorded in its own workspace, as the trigger worker would.
+    Each change is recorded in its own workspace, as the trigger worker would. Where a
+    ticket listener records writes, this records nothing, so no occurrence is doubled.
     """
-    if not enabled():
+    if not records_ticket_writes():
         return
     for change in changes:
         with workspace_scope(change.workspace_id):

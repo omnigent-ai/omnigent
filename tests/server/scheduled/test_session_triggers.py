@@ -1114,6 +1114,43 @@ def test_configuring_triggers_while_off_makes_no_worker(db_uri: str) -> None:
     assert session_triggers._worker is None
 
 
+def test_ticket_writes_record_themselves_only_without_a_ticket_listener(db_uri: str) -> None:
+    # With the listener recording writes, a request recording them too would double each run.
+    from types import SimpleNamespace
+
+    stores = _Stores(db_uri)
+    listeners: list[Any] = []
+    # Only the listener subscription is read; a full runtime needs Factory's stores.
+    runtime: Any = SimpleNamespace(
+        on_ticket_events=lambda listener: listeners.append(listener) or (lambda: None)
+    )
+    try:
+        session_triggers.configure(
+            stores.tasks, stores.conversations, stores.permissions, factory_runtime=runtime
+        )
+        assert listeners and not session_triggers.records_ticket_writes()
+        session_triggers.configure(
+            stores.tasks,
+            stores.conversations,
+            stores.permissions,
+            factory_runtime=runtime,
+            listen_for_tickets=False,
+        )
+        assert session_triggers.records_ticket_writes()
+        session_triggers.configure(
+            stores.tasks,
+            stores.conversations,
+            stores.permissions,
+            factory_runtime=runtime,
+            is_enabled=lambda: False,
+            listen_for_tickets=False,
+        )
+        assert not session_triggers.records_ticket_writes()
+    finally:
+        session_triggers.configure(None)
+    assert not session_triggers.records_ticket_writes()
+
+
 def test_an_oversized_raw_collection_is_refused_before_its_items_are_validated() -> None:
     from pydantic import ValidationError
 

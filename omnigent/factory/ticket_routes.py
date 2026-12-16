@@ -236,7 +236,8 @@ async def run_write(
     *args: Any,
     **kwargs: Any,
 ) -> Any:
-    """Run a ticket write; on the project plane, push its events and record its triggers.
+    """Run a ticket write, then push its events and, without a ticket listener, record its
+    triggers.
 
     Both run after the response, in this request's background tasks. The write itself runs
     joined, so a cancelled request waits for its commit, and the changes the commit made are
@@ -250,15 +251,17 @@ async def run_write(
         except BaseException:
             # The write may have committed before the failure. An error response carries no
             # background tasks, so its triggers and push run now, bounded, before it goes out.
-            if changes and push is not None:
-                if session_triggers.enabled():
+            if changes:
+                if session_triggers.records_ticket_writes():
                     await _record_triggers(list(changes))
-                await push.after_write(list(changes))
+                if push is not None:
+                    await push.after_write(list(changes))
             raise
-    if changes and push is not None:
-        if session_triggers.enabled():
+    if changes:
+        if session_triggers.records_ticket_writes():
             background.add_task(_record_triggers, list(changes))
-        background.add_task(push.after_write, list(changes))
+        if push is not None:
+            background.add_task(push.after_write, list(changes))
     return result
 
 
