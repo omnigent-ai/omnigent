@@ -9,6 +9,7 @@ import { Markdown } from "@tiptap/markdown";
 import { StarterKit } from "@tiptap/starter-kit";
 import { LinkToolbarButton } from "./MarkdownLinkEditor";
 import { LinkFormShortcut } from "./markdownLinkEdit";
+import { applyExternalMarkdown } from "./TipTapEditorHelpers";
 import { ImageAwareLink } from "./TipTapWorkspaceImage";
 
 let editor: Editor | null = null;
@@ -66,6 +67,12 @@ describe("LinkToolbarButton", () => {
     expect(urlField()).toHaveFocus();
     // Linking selected text needs no Text field.
     expect(screen.queryByLabelText("Text")).toBeNull();
+    await user.type(urlField(), "javascript:alert(1){Enter}");
+    expect(screen.getByRole("alert")).toHaveTextContent("This kind of link isn't allowed.");
+    expect(urlField()).toHaveAttribute("aria-invalid", "true");
+    expect(ed.getMarkdown()).toBe("Read the guide today.");
+
+    await user.clear(urlField());
     await user.type(urlField(), "example.com/guide{Enter}");
 
     expect(ed.getMarkdown()).toBe("Read [the guide](https://example.com/guide) today.");
@@ -76,8 +83,11 @@ describe("LinkToolbarButton", () => {
     const user = userEvent.setup();
     const ed = renderButton("Read the guide today.");
     select(ed, "guide");
+    const shortcut = { key: "U", code: "KeyU", ctrlKey: true, shiftKey: true };
+    fireEvent.keyDown(document.body, shortcut);
+    expect(screen.queryByLabelText("URL")).toBeNull();
 
-    fireEvent.keyDown(ed.view.dom, { key: "U", code: "KeyU", ctrlKey: true, shiftKey: true });
+    fireEvent.keyDown(ed.view.dom, shortcut);
     expect(urlField()).toHaveFocus();
     await user.type(urlField(), "https://example.com{Enter}");
     expect(ed.getMarkdown()).toBe("Read the [guide](https://example.com) today.");
@@ -89,12 +99,6 @@ describe("LinkToolbarButton", () => {
     fireEvent.keyDown(ed.view.dom, { key: "u", code: "KeyU", ctrlKey: true });
     expect(screen.queryByLabelText("URL")).toBeNull();
     expect(ed.isActive("underline")).toBe(true);
-  });
-
-  it("ignores the shortcut outside its editor", () => {
-    renderButton("Read the guide today.");
-    fireEvent.keyDown(document.body, { key: "U", code: "KeyU", ctrlKey: true, shiftKey: true });
-    expect(screen.queryByLabelText("URL")).toBeNull();
   });
 
   it("inserts a new link with its text at the caret", async () => {
@@ -132,16 +136,18 @@ describe("LinkToolbarButton", () => {
     expect(screen.getByRole("button", { name: "Link" })).toBeInTheDocument();
   });
 
-  it("explains a disallowed destination and keeps the form open", async () => {
+  it("closes without editing when another writer replaces the document", async () => {
     const user = userEvent.setup();
-    const ed = renderButton("Click here.");
-    select(ed, "here");
+    const ed = renderButton("# Release notes\n\nRead the rollout guide before Friday.");
+    select(ed, "guide");
 
     await user.click(screen.getByRole("button", { name: "Link" }));
-    await user.type(urlField(), "javascript:alert(1){Enter}");
-    expect(screen.getByRole("alert")).toHaveTextContent("This kind of link isn't allowed.");
-    expect(urlField()).toHaveAttribute("aria-invalid", "true");
-    expect(ed.getMarkdown()).toBe("Click here.");
+    await user.type(urlField(), "https://example.com/guide");
+    act(() => {
+      applyExternalMarkdown(ed, "# Release notes v2\n\nRead the rollout guide before Friday.");
+    });
+    expect(screen.queryByLabelText("URL")).toBeNull();
+    expect(ed.getMarkdown()).toBe("# Release notes v2\n\nRead the rollout guide before Friday.");
   });
 
   it("leaves the document unchanged when cancelled", async () => {

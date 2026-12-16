@@ -13,6 +13,7 @@ import { cn } from "@/lib/utils";
 import {
   applyLink,
   isAllowedLinkHref,
+  isLinkTargetCurrent,
   linkTargetAt,
   type LinkTarget,
   normalizeLinkHref,
@@ -81,8 +82,25 @@ export function LinkToolbarButton({ editor }: { editor: Editor }) {
     };
   }, [editor, open]);
 
+  // Another writer's save replaces the document, so the target's positions no
+  // longer name the text the form was opened on; close rather than edit other text.
+  useEffect(() => {
+    if (!target) return;
+    const closeIfStale = () => {
+      if (!isLinkTargetCurrent(editor, target)) setTarget(null);
+    };
+    editor.on("transaction", closeIfStale);
+    return () => {
+      editor.off("transaction", closeIfStale);
+    };
+  }, [editor, target]);
+
   const submit = () => {
     if (!target) return;
+    if (!isLinkTargetCurrent(editor, target)) {
+      close();
+      return;
+    }
     const destination = normalizeLinkHref(href);
     if (!destination) {
       setError("Enter a URL or file path.");

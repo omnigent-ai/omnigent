@@ -8,12 +8,13 @@ run); each change must reach the saved Markdown through autosave.
 
 from __future__ import annotations
 
-import time
 from collections.abc import Iterator
 
 import httpx
 import pytest
 from playwright.sync_api import Locator, Page, expect
+
+from tests._helpers.polling import poll_until
 
 _VIEWPORT = {"width": 1280, "height": 800}
 # Record at the viewport size so a demo of the side-panel editor stays legible.
@@ -39,16 +40,21 @@ def _file_url(base_url: str, session_id: str) -> str:
 
 def _wait_for_saved(base_url: str, session_id: str, needle: str, absent: str = "") -> str:
     """Poll the saved file until autosave writes ``needle`` (and drops ``absent``)."""
-    deadline = time.monotonic() + 15.0
-    content = ""
-    while time.monotonic() < deadline:
+    saved = {"content": ""}
+
+    def autosaved() -> bool:
         response = httpx.get(_file_url(base_url, session_id), timeout=10.0)
         response.raise_for_status()
-        content = response.json()["content"]
-        if needle in content and not (absent and absent in content):
-            return content
-        time.sleep(0.5)
-    raise AssertionError(f"autosave never saved {needle!r}; saved content:\n{content}")
+        saved["content"] = response.json()["content"]
+        return needle in saved["content"] and not (absent and absent in saved["content"])
+
+    try:
+        poll_until(autosaved, timeout_s=15.0)
+    except AssertionError as error:
+        raise AssertionError(
+            f"autosave never saved {needle!r}; saved content:\n{saved['content']}"
+        ) from error
+    return saved["content"]
 
 
 @pytest.fixture

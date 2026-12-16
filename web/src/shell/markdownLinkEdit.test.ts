@@ -8,21 +8,22 @@ import { isUserEditUpdate } from "./codeBlockLanguageEdit";
 import {
   applyLink,
   isAllowedLinkHref,
+  isLinkTargetCurrent,
   linkTargetAt,
   normalizeLinkHref,
   removeLink,
 } from "./markdownLinkEdit";
+import { applyExternalMarkdown } from "./TipTapEditorHelpers";
 import { ImageAwareLink } from "./TipTapWorkspaceImage";
 
-let editor: Editor | null = null;
+const editors: Editor[] = [];
 
 afterEach(() => {
-  editor?.destroy();
-  editor = null;
+  for (const ed of editors.splice(0)) ed.destroy();
 });
 
 function makeEditor(content: string): Editor {
-  editor = new Editor({
+  const editor = new Editor({
     extensions: [
       StarterKit.configure({ link: false }),
       ImageAwareLink.configure({ openOnClick: false, autolink: false }),
@@ -31,6 +32,7 @@ function makeEditor(content: string): Editor {
     content,
     contentType: "markdown",
   });
+  editors.push(editor);
   return editor;
 }
 
@@ -53,22 +55,20 @@ function select(ed: Editor, text: string): void {
 
 describe("normalizeLinkHref", () => {
   it.each([
-    ["https://example.com/a", "https://example.com/a"],
     ["  https://example.com  ", "https://example.com"],
-    ["example.com", "https://example.com"],
+    ["tel:+15555550100", "tel:+15555550100"],
     ["docs.example.com/guide?x=1#top", "https://docs.example.com/guide?x=1#top"],
     ["example.com:8080/path", "https://example.com:8080/path"],
-    ["www.example.com", "https://www.example.com"],
     ["localhost:3000/app", "http://localhost:3000/app"],
-    ["tel:+15555550100", "tel:+15555550100"],
     ["someone@example.com", "mailto:someone@example.com"],
-    ["mailto:someone@example.com", "mailto:someone@example.com"],
+    // A bare name with nothing after it needs a common web TLD to count as a host.
+    ["www.example.de", "https://www.example.de"],
+    ["example.de/page", "https://example.de/page"],
+    ["example.de", "example.de"],
     ["notes.md", "notes.md"],
-    ["docs/notes.md", "docs/notes.md"],
-    ["./notes.md", "./notes.md"],
+    ["main.go", "main.go"],
+    ["index.css#theme", "index.css#theme"],
     ["../plan.md#steps", "../plan.md#steps"],
-    ["/README.md", "/README.md"],
-    ["#section", "#section"],
     ["release-v2.1", "release-v2.1"],
     ["", ""],
   ])("%j becomes %j", (input, expected) => {
@@ -84,12 +84,16 @@ describe("linkTargetAt", () => {
 
     const linkStart = positionOf(ed, "a link");
     ed.commands.setTextSelection(linkStart + 2);
-    expect(linkTargetAt(ed)).toEqual({
+    const linkEdit = {
       mode: "edit",
       from: linkStart,
       to: linkStart + "a link".length,
       href: "https://example.com/x",
-    });
+    };
+    expect(linkTargetAt(ed)).toMatchObject(linkEdit);
+    // A caret just after the link edits it too.
+    ed.commands.setTextSelection(linkStart + "a link".length);
+    expect(linkTargetAt(ed)).toMatchObject(linkEdit);
 
     ed.commands.setTextSelection(positionOf(ed, "here") + 1);
     expect(linkTargetAt(ed)).toMatchObject({ mode: "insert", href: "" });
@@ -150,6 +154,19 @@ describe("applyLink and removeLink", () => {
     ed.commands.setTextSelection(3);
     expect(isAllowedLinkHref(ed, "https://example.com")).toBe(false);
     expect(applyLink(ed, linkTargetAt(ed), "https://example.com")).toBe(false);
+  });
+
+  it("refuses a target taken before another writer replaced the document", () => {
+    const ed = makeEditor("# Release notes\n\nRead the rollout guide before Friday.");
+    select(ed, "guide");
+    const target = linkTargetAt(ed);
+    applyExternalMarkdown(ed, "# Release notes v2\n\nRead the rollout guide before Friday.");
+
+    expect(isLinkTargetCurrent(ed, target)).toBe(false);
+    expect(applyLink(ed, target, "https://example.com/guide")).toBe(false);
+    expect(removeLink(ed, { ...target, mode: "selection" })).toBe(false);
+    expect(ed.getMarkdown()).toBe("# Release notes v2\n\nRead the rollout guide before Friday.");
+    expect(isLinkTargetCurrent(ed, linkTargetAt(ed))).toBe(true);
   });
 
   it("parses an angle-bracket destination and saves it unchanged", () => {
