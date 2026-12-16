@@ -1164,6 +1164,8 @@ async def _run_fire_for_task(
             hand_off = False
 
     await recorder.check()
+    # Before this run provisions its sandbox, so the new sandbox gets quota an earlier one freed.
+    await _free_earlier_run_sandboxes(deps, task, recorder.run_id)
     try:
         start_fire_stage("session_create")
         effective = await _own_task_agent(deps, effective)
@@ -4607,3 +4609,96 @@ async def _terminate_run_sandbox(
                 clear_profile=True,
             )
     await terminate_managed_host(host, deps.host_store, deps.sandbox_config, keep_if_bound=True)
+
+
+# A new-mode managed fire frees its task's earlier sandboxes before it provisions its own.
+# The cap bounds the provider calls one fire makes. The scan window covers the newest
+# earlier runs, the ones the previous fires left behind; the budget keeps a fire from
+# waiting on provider teardown for long.
+SANDBOX_CLEANUP_MAX_TEARDOWNS = 10
+SANDBOX_CLEANUP_SCAN_RUNS = 100
+SANDBOX_CLEANUP_BUDGET_S = 5.0
+# A session updated this recently may be one a user picked up after its run; keep its sandbox.
+SANDBOX_CLEANUP_IDLE_S = 30 * 60
+_FINISHED_RUN_STATUSES = frozenset({"succeeded", "failed"})
+_LIVE_SESSION_STATUSES = frozenset({"running", "waiting"})
+_PENDING_INPUT_STATUSES = frozenset({"in_progress", "incomplete"})
+
+
+async def _free_earlier_run_sandboxes(
+    deps: FireDeps, task: ScheduledTask, current_run_id: str
+) -> None:
+    """Tear down the sandboxes of a new-mode managed task's earlier finished runs.
+
+    Every such fire provisions a sandbox bound to its own session, and the provider only
+    stops idle sandboxes, so a task that fires often accumulates stopped sandboxes that
+    still count toward the provider's quota. Freeing the earlier ones first gives this
+    fire's launch its quota. Errors are logged and swallowed, and the time budget bounds
+    the wait, so cleanup never fails or delays the fire beyond that budget.
+    """
+    if task.session_mode != "new" or task.execution_target != "managed_sandbox":
+        return
+    if deps.host_store is None or deps.conversation_store is None:
+        return
+    try:
+        await asyncio.wait_for(
+            _free_earlier_run_sandboxes_now(deps, task, current_run_id),
+            SANDBOX_CLEANUP_BUDGET_S,
+        )
+    except TimeoutError:
+        _logger.warning(
+            "scheduled fire: task %s ran out of its sandbox cleanup budget; the rest waits "
+            "for a later fire",
+            task.id,
+        )
+    except Exception:
+        _logger.exception("scheduled fire: task %s could not free earlier sandboxes", task.id)
+
+
+async def _free_earlier_run_sandboxes_now(
+    deps: FireDeps, task: ScheduledTask, current_run_id: str
+) -> None:
+    from omnigent.server.routes._sessions.common import _session_status_cache
+
+    host_store, conversation_store = deps.host_store, deps.conversation_store
+    if host_store is None or conversation_store is None:
+        return
+    # Newest first: the run the previous fire left behind is the one that still holds a sandbox.
+    runs, _ = await asyncio.to_thread(
+        deps.scheduled_task_store.list_runs, task.id, limit=SANDBOX_CLEANUP_SCAN_RUNS
+    )
+    torn_down = 0
+    for run in runs:
+        if torn_down >= SANDBOX_CLEANUP_MAX_TEARDOWNS:
+            break
+        if run.id == current_run_id or run.status not in _FINISHED_RUN_STATUSES:
+            continue
+        # A legacy run records no host, so its session's current binding names the sandbox.
+        conv = None
+        if run.conversation_id is not None:
+            conv = await asyncio.to_thread(
+                conversation_store.get_conversation, run.conversation_id
+            )
+        host_id = run.host_id or (conv.host_id if conv is not None else None)
+        if host_id is None or host_id == continued_sandbox_host_id(
+            run.scheduled_task_id, run.workspace_id
+        ):
+            continue
+        host = await asyncio.to_thread(host_store.get_host, host_id)
+        # Users' own hosts have no sandbox provider and are never torn down here.
+        if host is None or host.sandbox_provider is None or not _task_owns_host(task, host):
+            continue
+        if conv is not None:
+            # The cache is per replica and can be stale; the stored status is written by the
+            # replica running the session. Either one saying live keeps the sandbox.
+            cached = _session_status_cache.get(conv.id, conv.live_status)
+            if cached in _LIVE_SESSION_STATUSES or conv.live_status in _LIVE_SESSION_STATUSES:
+                continue
+            # Item appends bump the conversation's updated_at; label writes do not.
+            if time.time() - conv.updated_at < SANDBOX_CLEANUP_IDLE_S:
+                continue
+            pending = await asyncio.to_thread(conversation_store.list_pending_inputs, conv.id)
+            if any(item.status in _PENDING_INPUT_STATUSES for item in pending):
+                continue
+        await _terminate_run_sandbox(deps, host_id, run.conversation_id, host=host)
+        torn_down += 1
