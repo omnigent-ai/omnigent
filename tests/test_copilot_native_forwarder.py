@@ -15,11 +15,13 @@ import pytest
 
 from omnigent.harnesses.copilot_native.forwarder import (
     _CompactionStatus,
+    _deliver_forward_actions,
     _ForwardState,
     _MirrorItem,
     _read_new_forward_events,
     _read_state,
     _TerminalStatus,
+    _UsageRecord,
     _write_state,
     clear_copilot_bridge_state,
 )
@@ -128,6 +130,136 @@ def test_shutdown_is_terminal(tmp_path: Path) -> None:
     _write_lines(events_file, [_event("session.shutdown", {"shutdownType": "routine"}, "s1")])
     actions, _, _ = _read_new_forward_events(events_file, 0, set(), "a", "")
     assert isinstance(actions[0], _TerminalStatus) and actions[0].status == "idle"
+
+
+def test_tool_calls_mirrored_as_function_items(tmp_path: Path) -> None:
+    events_file = tmp_path / "events.jsonl"
+    subagent_tool = _event("tool.execution_start", {"toolCallId": "c9", "toolName": "view"}, "t9")
+    subagent_tool["agentId"] = "sub-1"
+    _write_lines(
+        events_file,
+        [
+            _event("assistant.message", {"content": "Checking."}, "a1"),
+            _event(
+                "tool.execution_start",
+                {"toolCallId": "c1", "toolName": "bash", "arguments": {"command": "ls"}},
+                "t1",
+            ),
+            _event(
+                "tool.execution_complete",
+                {"toolCallId": "c1", "success": True, "result": {"content": "README.md"}},
+                "t2",
+            ),
+            _event(
+                "tool.execution_complete",
+                {"toolCallId": "c2", "success": False, "error": {"message": "denied"}},
+                "t3",
+            ),
+            subagent_tool,
+            _event("assistant.turn_end", {"turnId": "0"}, "e1"),
+        ],
+    )
+    actions, _, _ = _read_new_forward_events(events_file, 0, set(), "agent", "")
+    items = [action for action in actions if isinstance(action, _MirrorItem)]
+    assert [(item.item_type, item.item_data) for item in items[1:]] == [
+        (
+            "function_call",
+            {"agent": "agent", "name": "bash", "arguments": '{"command": "ls"}', "call_id": "c1"},
+        ),
+        ("function_call_output", {"call_id": "c1", "output": "README.md"}),
+        ("function_call_output", {"call_id": "c2", "output": "denied"}),
+    ]
+    terminal = actions[-1]
+    assert isinstance(terminal, _TerminalStatus) and terminal.output == "Checking."
+
+
+def test_subagent_message_and_turn_end_ignored(tmp_path: Path) -> None:
+    events_file = tmp_path / "events.jsonl"
+    events = [
+        _event("assistant.message", {"content": "sub-agent notes"}, "a1"),
+        _event("assistant.turn_end", {"turnId": "0"}, "t1"),
+    ]
+    for event in events:
+        event["agentId"] = "sub-1"
+    _write_lines(events_file, events)
+    actions, _, _ = _read_new_forward_events(events_file, 0, set(), "a", "")
+    assert actions == []
+
+
+def _usage_event(event_id: str, usage: dict, agent_id: str | None = None) -> dict:
+    event = _event("session.usage_record", {"apiCallIdFromUsageId": "x", "usage": usage}, event_id)
+    if agent_id:
+        event["agentId"] = agent_id
+    return event
+
+
+class _RecordingClient:
+    def __init__(self) -> None:
+        self.posts: list[dict] = []
+
+    async def post(self, url: str, json: dict) -> object:
+        self.posts.append(json)
+
+        class _Response:
+            status_code = 200
+            headers: dict = {}
+
+            def raise_for_status(self) -> None:
+                return None
+
+        return _Response()
+
+
+async def test_usage_records_post_running_totals_and_context(tmp_path: Path) -> None:
+    events_file = tmp_path / "events.jsonl"
+    first = {
+        "model": "claude-sonnet-5.5",
+        "inputTokens": 27000,
+        "outputTokens": 50,
+        "cacheReadTokens": 20000,
+        "maxPromptTokens": 200000,
+    }
+    second = {"model": "claude-sonnet-5.5", "inputTokens": 28000, "outputTokens": 600}
+    _write_lines(
+        events_file,
+        [
+            _usage_event("u1", first),
+            _usage_event("u2", {"model": "m", "inputTokens": 999}, agent_id="sub-1"),
+            _usage_event("u3", second),
+        ],
+    )
+    actions, _, _ = _read_new_forward_events(events_file, 0, set(), "a", "")
+    assert [action.uuid for action in actions if isinstance(action, _UsageRecord)] == ["u1", "u3"]
+
+    client = _RecordingClient()
+    state = _ForwardState(offset=0, seen_uuids=[])
+    await _deliver_forward_actions(
+        client, session_id="s", bridge_dir=tmp_path, state=state, actions=actions
+    )
+    assert [post["data"] for post in client.posts] == [
+        {
+            "cumulative_input_tokens": 27000,
+            "cumulative_output_tokens": 50,
+            "cumulative_cache_read_input_tokens": 20000,
+            "context_tokens": 27050,
+            "context_window": 200000,
+            "model": "claude-sonnet-5.5",
+        },
+        {
+            "cumulative_input_tokens": 55000,
+            "cumulative_output_tokens": 650,
+            "cumulative_cache_read_input_tokens": 20000,
+            "context_tokens": 28600,
+            "model": "claude-sonnet-5.5",
+        },
+    ]
+    # Totals survive a restart through the persisted state.
+    restored = _read_state(tmp_path)
+    assert (restored.input_tokens, restored.output_tokens, restored.cache_read_tokens) == (
+        55000,
+        650,
+        20000,
+    )
 
 
 def test_session_error_posts_failed_with_message(tmp_path: Path) -> None:
