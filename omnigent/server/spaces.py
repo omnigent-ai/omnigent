@@ -852,9 +852,10 @@ def create_spaces_router(
         current = _effective_epoch(enabled)
         if current is None:
             return _uncached_decision(space_id)
-        if reset_owed[0]:
+        if enabled and reset_owed[0]:
             # Unfenced writers may have run while attestation was missing, and the epoch need not
             # change: nothing cached before it returned is served, whatever the warm-up's length.
+            # Left owed while the feature is off: the reset is for serving, which is then off.
             reset_owed[0] = False
             return _rewarming_decision(space_id)
         if enabled and resets_pending[0]:
