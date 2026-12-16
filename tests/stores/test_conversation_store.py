@@ -11020,7 +11020,10 @@ def test_session_reads_return_what_orm_row_loads_return(
     for cid in ids:
         assert store.get_conversation(cid, label_keys=label_keys) == expected[cid]
     assert store.get_conversation(missing, label_keys=label_keys) is None
-    assert store.get_conversations([*ids, ids[0], missing], label_keys=label_keys) == expected
+    with recorded_statements(engines=[store._conv_engine, store._engine]) as statements:
+        assert store.get_conversations([*ids, ids[0], missing], label_keys=label_keys) == expected
+    if label_keys == ():
+        assert not any("conversation_labels" in sql for sql in statements), statements
 
     with workspace_scope(101):
         assert store.get_conversation(ids[0], label_keys=label_keys) is None
@@ -11099,6 +11102,7 @@ def test_session_list_pages_preserve_entities_without_orm_hydration(
         ("get_conversation_without_labels", 2, 1),
         ("get_conversation_missing", 1, 1),
         ("get_conversations", 3, 2),
+        ("get_conversations_without_labels", 2, 2),
         ("get_conversations_missing", 1, 1),
         ("get_conversations_empty", 0, 0),
     ],
@@ -11122,6 +11126,9 @@ def test_session_reads_statement_and_checkout_counts(
         "get_conversation_without_labels": lambda: store.get_conversation(first, label_keys=()),
         "get_conversation_missing": lambda: store.get_conversation(missing),
         "get_conversations": lambda: store.get_conversations([first, second]),
+        "get_conversations_without_labels": lambda: store.get_conversations(
+            [first, second], label_keys=()
+        ),
         "get_conversations_missing": lambda: store.get_conversations([missing]),
         "get_conversations_empty": lambda: store.get_conversations([]),
     }
