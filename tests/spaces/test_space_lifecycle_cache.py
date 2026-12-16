@@ -127,13 +127,9 @@ def test_a_rename_to_the_cached_name_renames_what_the_store_holds(spaces: Fixtur
 def test_a_creation_whose_write_passes_its_deadline_leaves_no_space(
     spaces: Fixture, db_uri: str, monkeypatch: pytest.MonkeyPatch, operation: str
 ) -> None:
-    # The deadline passes while the third staged file of the creation is written (for a copy: the
-    # owner's head, the copy's metadata, then its settings), after the space exists. A cached
-    # reader warms that space meanwhile, and another person is granted access to it. The cleanup,
-    # through its rollback path, must leave no space and no grant behind, and the reader must not
-    # answer for it. Access is the production class over a permission store that keeps space
-    # grants; OSS has no persistent one, so the test store keeps them in memory: this shows the
-    # rollback removes them through the store's API, not that a deployment's store persists that.
+    # Expire the fence after creation becomes visible, then verify rollback removes stored and
+    # cached state and a grant made meanwhile. Grants live in the in-memory test store, since OSS
+    # has no persistent one.
     from omnigent.server.auth import LEVEL_READ
     from omnigent.spaces.access import PermissionStoreSpaceAccess
     from tests.spaces.grant_store import SpaceGrantStore

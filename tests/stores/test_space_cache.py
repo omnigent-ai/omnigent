@@ -71,11 +71,7 @@ OWNER_MUTATIONS = [
 def test_a_large_file_is_cached_as_the_bytes_it_was_read_from_never_encoded_again(
     scope: LocalSpaceFiles,
 ) -> None:
-    # A revision can hold about a megabyte of HTML. A cold fill keeps the bytes the store read
-    # and checked: it encodes nothing, since encoding a whole file holds the interpreter for
-    # every thread. The entry is charged the file's size, a hit answers the stored value, and a
-    # file the store refuses is neither answered nor cached. The stored file is valid JSON with
-    # 100 KB of whitespace, so an entry re-encoded from the value would be charged far less.
+    # Retain validated raw bytes, including whitespace, and charge their retained size.
     revision = {"html": "<main>" + "x" * 1_000_000 + "</main>", "sdk_version": 1}
     _write(scope, "state/revisions/r1.json", revision)
     stored = '{"html": ' + json.dumps(revision["html"]) + "," + " " * 100_000 + '"sdk_version": 1}'
