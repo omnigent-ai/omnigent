@@ -668,17 +668,13 @@ class FactoryRuntime:
             else self._background_enabled()
         )
 
-    def project_opted_in(self, project: Project | None) -> bool:
-        """Check the live owner flag and project settings without reading the Lead."""
-        return (
-            project is not None
-            and self._enabled_for(project.user_id)
-            and factory_enabled(project.config)
-        )
-
     def project_active(self, project: Project) -> bool:
         """Whether Factory is enabled for the owner and project, with a Lead witness."""
-        return self.project_opted_in(project) and self.settings.lead_exists(project.id)
+        return (
+            self._enabled_for(project.user_id)
+            and factory_enabled(project.config)
+            and self.settings.lead_exists(project.id)
+        )
 
     def session_active(self, conversation: Conversation, owner_id: str | None) -> bool:
         """Whether the session's project has Factory enabled for its project owner.

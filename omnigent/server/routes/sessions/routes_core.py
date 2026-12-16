@@ -204,7 +204,6 @@ from omnigent.server.routes._sessions.helpers import (
     _agent_forks_opencode_native_session,
     _announce_session_added,
     _apply_liveness_to_items,
-    _apply_native_wrapper_hint,
     _authorize_bundled_parent_and_inherit_runner,
     _codex_plan_mode_enabled,
     _create_session_worktree,
@@ -2862,13 +2861,7 @@ def register_core_routes(
             host_type=parsed_metadata.host_type,
         )
         _reject_reserved_cost_control_label_seed(parsed_metadata.labels)
-        factory = getattr(request.app.state, "factory", None)
-        reserve_wrapper = factory is not None and factory.project_opted_in(
-            project_resolution.project
-        )
-        wrapper_hint = _reject_server_reserved_label_seed(
-            parsed_metadata.labels, at_creation=True, reserve_wrapper=reserve_wrapper
-        )
+        _reject_server_reserved_label_seed(parsed_metadata.labels, at_creation=True)
         if project_resolution.launch_labels:
             parsed_metadata.labels = {
                 **(parsed_metadata.labels or {}),
@@ -2881,6 +2874,7 @@ def register_core_routes(
 
         inherited_runner_id: str | None = None
         parent_conv = None
+        factory = getattr(request.app.state, "factory", None)
         if parsed_metadata.parent_session_id is not None:
             from omnigent.factory.runtime import capture_parent_project
 
@@ -2933,11 +2927,6 @@ def register_core_routes(
             enforce_handler_allowlist=True,
             validate_policy_params=True,
         )
-
-        if wrapper_hint is not None:
-            _apply_native_wrapper_hint(
-                parsed_metadata.labels, wrapper_hint, spec.executor.harness_kind
-            )
 
         if parsed_metadata.mcp_registry_services:
             from omnigent.mcp_selection import registry_selection_labels, selected_mcp_spec
@@ -3017,7 +3006,7 @@ def register_core_routes(
 
         from omnigent.server.routes.sandbox_inference import prepare_create_inference
 
-        # Verify the wrapper in the same read that supplies inherited inference settings.
+        # Resolve the parent harness in the same read that supplies inherited inference settings.
         inference_parent = None
         parent_harness = None
         if (
@@ -5030,22 +5019,8 @@ def register_core_routes(
                     f"To fork this session instead, run: omnigent run --fork {session_id}",
                     code=ErrorCode.FORBIDDEN,
                 )
-        wrapper_factory = None
         if body.labels:
-            reserve_wrapper = False
-            if _CLAUDE_NATIVE_WRAPPER_LABEL_KEY in body.labels:
-                wrapper_factory = getattr(request.app.state, "factory", None)
-                if (
-                    pre_write_conv is not None
-                    and pre_write_conv.project_id
-                    and wrapper_factory is not None
-                    and wrapper_factory.may_be_enabled()
-                ):
-                    wrapper_project = await asyncio.to_thread(
-                        wrapper_factory.project, pre_write_conv.project_id, refresh_gate=False
-                    )
-                    reserve_wrapper = wrapper_factory.project_opted_in(wrapper_project)
-            _reject_server_reserved_label_seed(body.labels, reserve_wrapper=reserve_wrapper)
+            _reject_server_reserved_label_seed(body.labels)
             # Advisor-owned cost_control.* labels are written only by the
             # session's bound runner; gate them on runner proof BEFORE any
             # store mutation so a rejected request leaves the session untouched.
@@ -5751,9 +5726,6 @@ def register_core_routes(
                     )
                     if owned is None:
                         raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
-                    # A single PATCH can both file a session and edit its labels.
-                    if wrapper_factory is not None and wrapper_factory.project_opted_in(owned):
-                        _reject_server_reserved_label_seed(body.labels, reserve_wrapper=True)
         if set_nest:
             from omnigent.server.session_orchestration import require_owned_session
 

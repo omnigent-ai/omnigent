@@ -317,7 +317,6 @@ from omnigent.server.routes._sessions.helpers import (
     SessionLiveness,
     _antigravity_subagent_labels_from_body,
     _antigravity_subagent_title,
-    _apply_native_wrapper_hint,
     _attention_for_runner,
     _await_settled_managed_launch,
     _blocked_on_for,
@@ -14304,20 +14303,16 @@ def _factory_project_active(factory: Any, project_id: str | None) -> bool:
 def _factory_parent_harness_match(
     parent: Conversation, child_harness: str | None, *, spec_harness: str | None = None
 ) -> Literal["match", "mismatch", "needs-spec"]:
-    """A wrapper can select a parent spec to verify, but never proves the harness."""
+    """Use only the validated override or bound spec. Clients can edit presentation labels."""
     if child_harness not in ("claude-native", "codex-native"):
         return "mismatch"
-    child = native_coding_agent_for_harness(child_harness)
-    wrapper = parent.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY)
-    if child is None or (wrapper is not None and wrapper != child.wrapper_label):
-        return "mismatch"
     if not parent.harness_override:
-        if not wrapper or parent.agent_id is None or parent.sub_agent_name is not None:
+        if parent.agent_id is None or parent.sub_agent_name is not None:
             return "mismatch"
         if spec_harness is None:
             return "needs-spec"
-    native = native_coding_agent_for_harness(parent.harness_override or spec_harness)
-    return "match" if native == child else "mismatch"
+    parent_harness = canonicalize_harness(parent.harness_override or spec_harness)
+    return "match" if parent_harness == child_harness else "mismatch"
 
 
 def _factory_worker_launch_args(
@@ -14330,11 +14325,10 @@ def _factory_worker_launch_args(
     """Only matching native parents can supply a Factory automatic review default."""
     from omnigent.factory.role_launch import factory_default_launch_args, role_requires_approval
 
-    args = factory_default_launch_args(harness, source=source, headless=headless)
-    if source is None or args is None:
-        return args
-    if _factory_parent_harness_match(source, harness, spec_harness=source_harness) == "match":
-        return args
+    if source is None or (
+        _factory_parent_harness_match(source, harness, spec_harness=source_harness) == "match"
+    ):
+        return factory_default_launch_args(harness, source=source, headless=headless)
     # Without flags a headless Codex worker bypasses approval and a role selects auto.
     if harness == "codex-native" and (headless or role_requires_approval(source.labels)):
         return manual_review_launch_args(harness)
@@ -14644,10 +14638,7 @@ async def _create_session_from_existing_agent(
     assert body.agent_id is not None
 
     _reject_reserved_cost_control_label_seed(body.labels)
-    reserve_wrapper = factory is not None and factory.project_opted_in(launch_project)
-    wrapper_hint = _reject_server_reserved_label_seed(
-        body.labels, at_creation=True, reserve_wrapper=reserve_wrapper
-    )
+    _reject_server_reserved_label_seed(body.labels, at_creation=True)
     _scope_muted_label_seed(body.labels, user_id)
     from omnigent.tools.browser_agent_tools import apply_browser_agent_tools_creation_labels
 
@@ -15130,8 +15121,6 @@ async def _create_session_from_existing_agent(
             runner_id=inherited_runner_id,
         )
 
-    if wrapper_hint is not None and not _native_smart_routing:
-        _apply_native_wrapper_hint(body.labels, wrapper_hint, selected_harness)
     if approval_spec is not None:
         from omnigent.factory.agent_rules import require_spec_keeps_approval
 

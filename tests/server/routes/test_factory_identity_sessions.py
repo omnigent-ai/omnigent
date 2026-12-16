@@ -860,7 +860,6 @@ async def test_a_project_without_factory_refuses_an_identity_session_without_a_f
         FACTORY_STARTED_BY_LABEL_KEY,
         FACTORY_STOPPED_BY_LABEL_KEY,
         AUTO_COMPACT_WINDOW_LABEL_KEY,
-        WRAPPER_LABEL_KEY,
     ],
 )
 async def test_clients_cant_set_the_identity_label(
@@ -874,8 +873,7 @@ async def test_clients_cant_set_the_identity_label(
         FACTORY_STOPPED_BY_LABEL_KEY,
         AUTO_COMPACT_WINDOW_LABEL_KEY,
     )
-    seed = CLAUDE_NATIVE_CODING_AGENT.wrapper_label if label == WRAPPER_LABEL_KEY else identity_id
-    for value in (seed, "") if attribution else (seed,):
+    for value in (identity_id, "") if attribution else (identity_id,):
         seeded = await client.post(
             "/v1/sessions",
             json={"project_id": project_id, "labels": {label: value}},
@@ -894,7 +892,7 @@ async def test_clients_cant_set_the_identity_label(
     assert created.status_code == 201, created.text
     patched = await client.patch(
         f"/v1/sessions/{created.json()['id']}",
-        json={"labels": {label: seed}},
+        json={"labels": {label: identity_id}},
         headers=HEADERS,
     )
     assert patched.status_code == 400
@@ -905,73 +903,6 @@ async def test_clients_cant_set_the_identity_label(
             headers=HEADERS,
         )
         assert cleared.status_code in {400, 422}
-
-    if label == WRAPPER_LABEL_KEY:
-        from tests._helpers.session import post_session_bundle
-        from tests.server.helpers import build_agent_bundle
-
-        # Legacy clients can write presentation labels outside Factory, even on a Factory server.
-        other = await client.post("/v1/projects", json={"name": "Other"}, headers=HEADERS)
-        assert other.status_code == 200, other.text
-        legacy = await client.post(
-            "/v1/sessions",
-            json={
-                "project_id": other.json()["id"],
-                "agent_id": PROJECT_AGENT_ID,
-                "labels": {label: seed},
-            },
-            headers=HEADERS,
-        )
-        assert legacy.status_code == 201, legacy.text
-        assert legacy.json()["labels"][label] == seed
-        session_url = f"/v1/sessions/{legacy.json()['id']}"
-        edit = {"labels": {label: CODEX_NATIVE_CODING_AGENT.wrapper_label}}
-        changed = await client.patch(session_url, json=edit, headers=HEADERS)
-        assert changed.status_code == 200, changed.text
-        assert changed.json()["labels"][label] == CODEX_NATIVE_CODING_AGENT.wrapper_label
-        moved = await client.patch(
-            session_url, json={**edit, "project_id": project_id}, headers=HEADERS
-        )
-        assert moved.status_code == 400, moved.text
-        assert label in moved.text
-
-        # The web UI and CLI echo the terminal labels for the selected native harness.
-        labels = CLAUDE_NATIVE_CODING_AGENT.presentation_labels
-        for agent_id, harness, hint, expected_wrapper in (
-            (
-                NATIVE_AGENT_ID,
-                "claude-native",
-                CODEX_NATIVE_CODING_AGENT.presentation_labels,
-                seed,
-            ),
-            (NATIVE_AGENT_ID, "claude-native", labels, seed),
-            (PROJECT_AGENT_ID, "claude-sdk", labels, None),
-            (NATIVE_AGENT_ID, "claude-sdk", labels, None),
-        ):
-            from_agent = await client.post(
-                "/v1/sessions",
-                json={
-                    "project_id": project_id,
-                    "agent_id": agent_id,
-                    "harness_override": harness,
-                    "labels": hint,
-                },
-                headers=HEADERS,
-            )
-            assert from_agent.status_code == 201, from_agent.text
-            uploaded = await post_session_bundle(
-                client.post,
-                "/v1/sessions",
-                build_agent_bundle("worker", executor={"config": {"harness": harness}}),
-                metadata={"project_id": project_id, "labels": hint},
-                headers=HEADERS,
-            )
-            assert uploaded.status_code == 201, uploaded.text
-            store = SqlAlchemyConversationStore(db_uri)
-            for session_id in (from_agent.json()["id"], uploaded.json()["session_id"]):
-                saved = store.get_conversation(session_id)
-                assert saved is not None
-                assert saved.labels.get(label) == expected_wrapper, (agent_id, harness, hint)
 
 
 @pytest.mark.parametrize(
@@ -5077,6 +5008,10 @@ async def test_factory_agent_interprets_profile_arguments_for_the_targets_harnes
         ("default", "json"),
         pytest.param(None, "json", id="unlabeled"),
         ("stale-wrapper", "json"),
+        ("stale-wrapper", "bundle"),
+        ("client-wrapper", "json"),
+        ("client-wrapper", "named"),
+        ("client-wrapper", "bundle"),
         ("same-name", "json"),
         ("claude-auto", "bundle"),
         ("claude-auto", "named"),
@@ -5101,7 +5036,7 @@ async def test_factory_child_keeps_default_when_parent_mode_is_not_inherited(
     child_harness = "claude-native"
     launch_args = None
     native_parent = None
-    if mode in ("codex-wrapper", "codex-override"):
+    if mode in ("codex-wrapper", "codex-override", "client-wrapper"):
         native_parent = CODEX_NATIVE_CODING_AGENT
     elif mode in ("claude-wrapper", "claude-override", "claude-auto"):
         native_parent = CLAUDE_NATIVE_CODING_AGENT
@@ -5128,15 +5063,37 @@ async def test_factory_child_keeps_default_when_parent_mode_is_not_inherited(
         parent_agent_id = uploaded.json()["agent_id"]
     elif mode is not None:
         launch_args = PERMISSION_LAUNCH_ARGS["claude-native"][mode]
-    parent = _agent_in(db_uri, project_id, agent_id=parent_agent_id, launch_args=launch_args)[
-        ORCHESTRATION_SOURCE_HEADER
-    ]
+    if mode == "stale-wrapper":
+        created_parent = await client.post(
+            "/v1/sessions",
+            json={
+                "project_id": project_id,
+                "agent_id": parent_agent_id,
+                "labels": {WRAPPER_LABEL_KEY: CLAUDE_NATIVE_CODING_AGENT.wrapper_label},
+            },
+        )
+        assert created_parent.status_code == 201, created_parent.text
+        parent = created_parent.json()["id"]
+        assert (
+            created_parent.json()["labels"][WRAPPER_LABEL_KEY]
+            == CLAUDE_NATIVE_CODING_AGENT.wrapper_label
+        )
+    else:
+        parent = _agent_in(db_uri, project_id, agent_id=parent_agent_id, launch_args=launch_args)[
+            ORCHESTRATION_SOURCE_HEADER
+        ]
     store = SqlAlchemyConversationStore(db_uri)
     if native_parent is not None:
         store.set_labels(parent, native_parent.presentation_labels)
         if mode in ("codex-override", "claude-override"):
             store.update_conversation(parent, harness_override=native_parent.harness)
-    if mode in ("stale-wrapper", "same-name"):
+    if mode == "client-wrapper":
+        # A legacy client can advertise the child's wrapper on a Codex parent.
+        labels = {WRAPPER_LABEL_KEY: CLAUDE_NATIVE_CODING_AGENT.wrapper_label}
+        patched = await client.patch(f"/v1/sessions/{parent}", json={"labels": labels})
+        assert patched.status_code == 200, patched.text
+        assert patched.json()["labels"][WRAPPER_LABEL_KEY] == labels[WRAPPER_LABEL_KEY]
+    if mode == "same-name":
         store.set_labels(parent, CLAUDE_NATIVE_CODING_AGENT.presentation_labels)
     if mode == "plan":
         # A live switch takes precedence over the earlier automatic launch.
@@ -5152,13 +5109,16 @@ async def test_factory_child_keeps_default_when_parent_mode_is_not_inherited(
             body = {"agent_id": NATIVE_AGENT_ID, "parent_session_id": parent}
             if path == "named":
                 body.update(agent_id=parent_agent_id, sub_agent_name="worker")
-            elif native_parent is not None or mode == "same-name":
+            elif native_parent is not None or mode in ("same-name", "stale-wrapper"):
                 body.update(agent_id=parent_agent_id, harness_override=child_harness)
             created = await client.post("/v1/sessions", json=body)
     assert created.status_code == 201, created.text
     child = store.get_conversation(created.json()["session_id" if path == "bundle" else "id"])
     assert child is not None
-    if child_harness == "codex-native" and path != "json":
+    if mode is None:
+        # A matching bound spec is sufficient without a presentation label.
+        assert child.terminal_launch_args == PERMISSION_LAUNCH_ARGS[child_harness]["auto"]
+    elif child_harness == "codex-native" and path != "json":
         assert (
             child.terminal_launch_args
             == PERMISSION_LAUNCH_ARGS["codex-native"]["ask-for-approval"]
@@ -5235,7 +5195,8 @@ async def test_uploaded_child_uses_the_project_owners_factory_flag(
         store.set_labels(parent, {PROJECT_IDENTITY_LABEL_KEY: identity_id})
     harness = "claude-native" if scenario == "claude-bundle" else "codex-native"
     if scenario == "claude-bundle":
-        store.set_labels(parent, CLAUDE_NATIVE_CODING_AGENT.presentation_labels)
+        # A stale presentation label cannot veto the verified Claude harness.
+        store.set_labels(parent, CODEX_NATIVE_CODING_AGENT.presentation_labels)
     elif scenario == "approve-for-me":
         store.set_labels(parent, CODEX_NATIVE_CODING_AGENT.presentation_labels)
     elif collaborator:
