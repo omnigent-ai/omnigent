@@ -40,7 +40,7 @@ from omnigent.factory.file_routes import LinkCreate, LinkEdit
 from omnigent.factory.helper_limit import MAX_CONCURRENT_HELPERS_SETTING, max_concurrent_helpers
 from omnigent.factory.identity_routes import IdentityCreate, IdentityEdit
 from omnigent.factory.identity_sessions import replace_identity_session, start_identity_session
-from omnigent.factory.identity_store import IDENTITY_PAGE_MAX, api_identity_id
+from omnigent.factory.identity_store import IDENTITY_PAGE_MAX, api_identity_id, identity_key
 from omnigent.factory.intake import FileTicket, file_ticket
 from omnigent.factory.notifications import tool_turn
 from omnigent.factory.project_settings import factory_settings
@@ -57,6 +57,7 @@ from omnigent.factory.ticket_store import EVENT_PAGE_MAX, TICKET_PAGE_MAX
 from omnigent.factory.work_rules import WORK_RULES_SETTING, project_work_rules
 from omnigent.runtime.content_resolver import MAX_TEXT_UPLOAD_BYTES
 from omnigent.server.auth import LEVEL_READ
+from omnigent.server.project_text_refresh import refresh_after_project_text_edit
 from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
 )
@@ -296,6 +297,44 @@ def _in_thread(action: Callable[..., Any], *names: str, **fixed: Any) -> _Run:
         )
 
     return run
+
+
+_RECEIPT_TICKET_KEYS = ("id", "number", "title", "stage_id", "labels", "last_position")
+_RECEIPT_EVENT_KEYS = ("id", "position", "kind")
+
+
+def _write_receipt(result: Any) -> Any:
+    """A board write's receipt: the ticket's identity and place, and the new comment's
+    id and position. The ticket's description and state come from ``ticket_get``."""
+    if isinstance(result, dict) and "comment" in result:
+        return {
+            "ticket": {key: result["ticket"][key] for key in _RECEIPT_TICKET_KEYS},
+            "comment": {key: result["comment"][key] for key in _RECEIPT_EVENT_KEYS},
+        }
+    return {key: result[key] for key in _RECEIPT_TICKET_KEYS}
+
+
+def _receipted(action: Callable[..., Any], *names: str) -> _Run:
+    run = _in_thread(action, *names)
+
+    async def receipt(call: _Call, arguments: BaseModel) -> Any:
+        return _write_receipt(await run(call, arguments))
+
+    return receipt
+
+
+async def _update_identity(call: _Call, arguments: BaseModel) -> Any:
+    """Update an identity, then carry a changed name or persona into its running sessions."""
+    assert isinstance(arguments, _IdentityUpdate)
+    updated = await _in_thread(identities.update_identity, "identity_id")(call, arguments)
+    edited = arguments.model_fields_set
+    if call.request is not None and ("name" in edited or "instructions" in edited):
+        # The store accepts other spellings of an id; sessions carry its stored form.
+        stored_id = identity_key(arguments.identity_id) or arguments.identity_id
+        refresh_after_project_text_edit(
+            call.request.app, call.caller.project, identity_id=stored_id
+        )
+    return updated
 
 
 def _fenced_file_write(action: Callable[..., Any], *names: str) -> _Run:
@@ -584,9 +623,10 @@ TOOLS: tuple[_Tool, ...] = (
         "File a ticket; only title is needed. It starts in the first stage; labels, "
         "related tickets or a later stage need Editor. Tickets outlive sessions and "
         "can't be deleted. Optional external_ref is an HTTP or HTTPS URL saved as a ticket link. "
-        "Returns the ticket with completed_at, as ticket_get does." + _SCOPE,
+        "Returns a receipt: the ticket's id, number, title, stage_id, labels and "
+        "last_position. ticket_get reads the whole ticket." + _SCOPE,
         TicketCreate,
-        _in_thread(tickets.create_ticket),
+        _receipted(tickets.create_ticket),
     ),
     _Tool(
         "ticket_update",
@@ -594,18 +634,20 @@ TOOLS: tuple[_Tool, ...] = (
         "work opened as outputs (Editor). A sign-off needs its giver: product-ok, risk-ok "
         "and push-ok a Manager in person, owner-ok the owner in person, and approved the "
         "owner or a current project Reviewer using its own uncapped Manager authority. "
-        "The asker is recorded for audit. Returns "
-        "the ticket with completed_at, as ticket_get does." + _SCOPE,
+        "The asker is recorded for audit. Returns a receipt: the ticket's id, number, "
+        "title, stage_id, labels and last_position. ticket_get reads the whole ticket." + _SCOPE,
         _TicketUpdate,
-        _in_thread(tickets.update_ticket, "ticket_id"),
+        _receipted(tickets.update_ticket, "ticket_id"),
     ),
     _Tool(
         "ticket_comment",
         "Comment on a ticket, listing any pull requests it reports as outputs. A final "
         "update, for the human, needs Editor and a ticket in one of its end stages. "
-        "Returns the ticket, with completed_at, and the comment." + _SCOPE,
+        "Returns a receipt: the ticket's id, number, title, stage_id, labels and "
+        "last_position, and the comment's id, position and kind. ticket_get reads the whole "
+        "ticket." + _SCOPE,
         _TicketComment,
-        _in_thread(tickets.comment_on_ticket, "ticket_id"),
+        _receipted(tickets.comment_on_ticket, "ticket_id"),
     ),
     _Tool(
         "ticket_link_session",
@@ -643,10 +685,10 @@ TOOLS: tuple[_Tool, ...] = (
         "identity_update",
         "Rename an identity, or change its project-specific instructions or overrides "
         "(Manager). The Lead, the router and the reviewers are the owner's to edit, in "
-        "person. Running sessions keep the old instructions until they're "
-        "updated." + _SCOPE,
+        "person. Running sessions on runners that take updates get the new instructions; "
+        "others keep the old ones until their next launch." + _SCOPE,
         _IdentityUpdate,
-        _in_thread(identities.update_identity, "identity_id"),
+        _update_identity,
     ),
     _Tool(
         "identity_session",

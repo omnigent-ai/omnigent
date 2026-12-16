@@ -343,12 +343,7 @@ function LocationProbe() {
   return <output data-testid="location">{location.pathname}</output>;
 }
 
-function renderHome(
-  factory = true,
-  showSettings = false,
-  factoryAvailable = factory,
-  onSettingsSubmit?: () => void,
-) {
+function renderHome(factory = true, showSettings = false, factoryAvailable = factory) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   render(
     <QueryClientProvider client={client}>
@@ -367,20 +362,7 @@ function renderHome(
                 element={
                   <>
                     <ProjectHomePage />
-                    {showSettings &&
-                      (onSettingsSubmit ? (
-                        <form
-                          aria-label="Project settings"
-                          onSubmit={(event) => {
-                            event.preventDefault();
-                            onSettingsSubmit();
-                          }}
-                        >
-                          <FactoryOptInField projectId={PROJECT_ID} />
-                        </form>
-                      ) : (
-                        <FactoryOptInField projectId={PROJECT_ID} />
-                      ))}
+                    {showSettings && <FactoryOptInField projectId={PROJECT_ID} />}
                   </>
                 }
               />
@@ -618,6 +600,7 @@ describe("a role's session settings", () => {
           ...(redacted ? { model: "gpt-5" } : PLACED.session_overrides),
           ...(legacyAgent ? { agent_id: PLACED.agent_id } : {}),
         },
+        saved_permission_mode: "approve-for-me",
       };
       const recorded = serve({ owned: false, level: MANAGER, identities: [LEAD, role] });
       renderHome();
@@ -628,8 +611,10 @@ describe("a role's session settings", () => {
           (call) => call.method === "GET" && call.path.startsWith(`${PROJECT}/identities`),
         )?.path,
       ).toBe(`${PROJECT}/identities?limit=100`);
+      expect(within(dialog).getByText("Set by owner: Agent, Workspace.")).toBeInTheDocument();
+      expect(within(dialog).getByText("Saved: approve-for-me")).toBeInTheDocument();
       expect(
-        within(dialog).getByText("Set by owner: Agent, Permission mode, Workspace."),
+        within(dialog).getByText("Only the project owner can change this."),
       ).toBeInTheDocument();
       expect(dialog).not.toHaveTextContent("ag_codex");
 
@@ -777,6 +762,40 @@ describe("a role's session settings", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
     await waitFor(() => expect(writes(recorded)).toHaveLength(2));
     expect(JSON.parse(writes(recorded)[1].body!)).toMatchObject({ agent_id: null });
+  });
+
+  it("offers the owner the modes a role's harness accepts, and resets to inherit", async () => {
+    const supported = {
+      ...DESIGNER,
+      agent_id: "ag_claude",
+      session_overrides: { permission_mode: "plan", workspace: "/work/design" },
+      saved_permission_mode: "plan",
+    };
+    const recorded = serve({ owned: true, identities: [LEAD, supported] });
+    renderHome();
+    const dialog = await openTeam();
+    pick(dialog, "Designer");
+    expect(await optionsOf(dialog, "Permission mode")).toEqual([
+      "Project / agent default",
+      "Manual",
+      "Plan",
+      "Accept edits",
+      "Auto",
+    ]);
+
+    await pickOption(dialog, "Permission mode", "Accept edits");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(writes(recorded)).toHaveLength(1));
+    expect(JSON.parse(writes(recorded)[0].body!)).toEqual({
+      session_overrides: { permission_mode: "acceptEdits", workspace: "/work/design" },
+    });
+
+    await pickOption(dialog, "Permission mode", "Project / agent default");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(writes(recorded)).toHaveLength(2));
+    expect(JSON.parse(writes(recorded)[1].body!)).toEqual({
+      session_overrides: { workspace: "/work/design" },
+    });
   });
 
   it("never offers a stored mode that skips approval, even one an older server kept", async () => {
@@ -2173,21 +2192,26 @@ function OwnershipProbe() {
 }
 
 describe("Factory routing and opt-in", () => {
+  /** Opens Rules → Agent teams → Routing and returns its Reviewer setup card. */
+  async function openReviewerSetup() {
+    const editor = await openTeam();
+    pick(editor, "Routing");
+    return within(editor).findByRole("region", { name: "Reviewer setup" });
+  }
+
   it.each(["ordered", "scalar"] as const)(
-    "shows and repairs a missing reviewer in setup and Team (%s)",
+    "shows and repairs a missing reviewer in Rules → Routing (%s)",
     async (mode) => {
       const ordered = mode === "ordered";
       const recorded = serve({
         owned: true,
+        betaAvailable: true,
         ...(ordered
           ? { reviewerIds: [] }
           : { identities: [LEAD, { ...REVIEWER, reviewer: false }, DESIGNER] }),
         reviewStage: "open",
       });
-      renderHome(true, true);
-
-      const setupStatus = await screen.findByRole("region", { name: "Reviewer setup" });
-      expect(await within(setupStatus).findByText("No reviewer set")).toBeInTheDocument();
+      renderHome();
 
       // The board doesn't repeat the reviewer status; Team is marked, and its panel says why.
       fireEvent.click(await screen.findByRole("tab", { name: "Team: No reviewer set" }));
@@ -2197,17 +2221,13 @@ describe("Factory routing and opt-in", () => {
       expect(within(panel).getByRole("region", { name: "Needs attention" })).toHaveTextContent(
         "No reviewer set",
       );
-      const initialDialog = await openTeam();
-      pick(initialDialog, "Routing");
-      expect(within(initialDialog).getByText("No reviewer set")).toBeInTheDocument();
-      fireEvent.click(within(initialDialog).getByRole("button", { name: "Close" }));
 
+      const setupStatus = await openReviewerSetup();
+      expect(await within(setupStatus).findByText("No reviewer set")).toBeInTheDocument();
       fireEvent.change(within(setupStatus).getByRole("combobox", { name: "Choose reviewer" }), {
         target: { value: REVIEWER_ID },
       });
       expect(await within(setupStatus).findByText("Reviewer: Reviewer")).toBeInTheDocument();
-      expect(await screen.findByRole("tab", { name: "Team" })).toBeInTheDocument();
-      expect(within(panel).queryByRole("region", { name: "Needs attention" })).toBeNull();
       expect(writes(recorded).at(-1)).toEqual({
         method: "PUT",
         path: `${PROJECT}/factory/reviewer`,
@@ -2216,21 +2236,27 @@ describe("Factory routing and opt-in", () => {
         ),
       });
 
-      const dialog = await openTeam();
-      pick(dialog, "Routing");
-      if (ordered) expect(within(dialog).getByText("Reviewer (first)")).toBeInTheDocument();
+      // Routing's own reviewer choice follows the repair.
+      const routing = screen.getByRole("region", { name: "Routing" });
+      if (ordered) expect(within(routing).getByText("Reviewer (first)")).toBeInTheDocument();
       else
-        expect(within(dialog).getByRole("combobox", { name: "Reviews changes" })).toHaveTextContent(
-          "Reviewer",
-        );
+        expect(
+          within(routing).getByRole("combobox", { name: "Reviews changes" }),
+        ).toHaveTextContent("Reviewer");
+
+      // Opening Rules closed the Team panel; reopened, its marker and notice are gone.
+      fireEvent.click(await screen.findByRole("tab", { name: "Team" }));
+      const repairedPanel = await screen.findByRole("tabpanel", { name: "Team" });
+      await within(repairedPanel).findByRole("list", { name: "Team members" });
+      expect(within(repairedPanel).queryByRole("region", { name: "Needs attention" })).toBeNull();
     },
   );
 
   it("keeps a project without a review workflow in its manual owner-only state", async () => {
-    serve({ owned: true, reviewerIds: [], reviewStage: null });
-    renderHome(true, true);
+    serve({ owned: true, betaAvailable: true, reviewerIds: [], reviewStage: null });
+    renderHome();
 
-    const setupStatus = await screen.findByRole("region", { name: "Reviewer setup" });
+    const setupStatus = await openReviewerSetup();
     expect(await within(setupStatus).findByText("Project owner only")).toBeInTheDocument();
     expect(
       within(setupStatus).queryByText("Automatic review handoffs need a configured role."),
@@ -2238,38 +2264,39 @@ describe("Factory routing and opt-in", () => {
     expect(within(setupStatus).queryByRole("combobox")).not.toBeInTheDocument();
   });
 
-  it("keeps reviewer-status retries from submitting project settings", async () => {
-    const submit = vi.fn();
-    const recorded = serve({
-      owned: true,
+  it("shows a Manager the missing reviewer in Rules → Routing without the owner's picker", async () => {
+    serve({
+      owned: false,
+      level: MANAGER,
+      betaAvailable: true,
       reviewerIds: [],
       reviewStage: "open",
-      override: (method, path) =>
-        method === "GET" && path === `${PROJECT}/identities`
-          ? [503, { error: { message: "Temporary failure" } }]
-          : undefined,
     });
-    renderHome(true, true, true, submit);
+    renderHome();
 
-    const setupStatus = await screen.findByRole("region", { name: "Reviewer setup" });
-    const retry = await within(setupStatus).findByRole("button", { name: "Try again" });
-    const identityReadCount = () =>
-      recorded.filter(
-        ({ method, path }) => method === "GET" && path.split("?")[0] === `${PROJECT}/identities`,
-      ).length;
-    expect(retry).toHaveAttribute("type", "button");
-
-    const readsBeforeRetry = identityReadCount();
-    fireEvent.click(retry);
-    await waitFor(() => expect(identityReadCount()).toBeGreaterThan(readsBeforeRetry));
-    expect(submit).not.toHaveBeenCalled();
-    expect(writes(recorded)).toEqual([]);
+    const setupStatus = await openReviewerSetup();
+    expect(await within(setupStatus).findByText("No reviewer set")).toBeInTheDocument();
+    expect(within(setupStatus).queryByRole("combobox")).not.toBeInTheDocument();
   });
 
-  it("keeps cached reviewer details visible in setup when refresh fails", async () => {
+  it("leaves Reviewer setup out of project settings", async () => {
+    const recorded = serve({ owned: true, reviewerIds: [], reviewStage: "open" });
+    renderOptIn(true);
+
+    const toggle = await screen.findByRole("switch", { name: "Factory" });
+    await waitFor(() => expect(toggle).toBeEnabled());
+    expect(toggle).toHaveAttribute("aria-checked", "true");
+    expect(screen.queryByRole("region", { name: "Reviewer setup" })).not.toBeInTheDocument();
+    expect(recorded.filter(({ path }) => path.split("?")[0] === `${PROJECT}/identities`)).toEqual(
+      [],
+    );
+  });
+
+  it("keeps cached reviewer details visible in Rules → Routing when refresh fails", async () => {
     let failIdentityReads = false;
     const recorded = serve({
       owned: true,
+      betaAvailable: true,
       reviewerIds: [REVIEWER_ID],
       reviewStage: "open",
       override: (method, path) =>
@@ -2277,9 +2304,9 @@ describe("Factory routing and opt-in", () => {
           ? [503, { error: { message: "Temporary failure" } }]
           : undefined,
     });
-    const client = renderHome(true, true);
+    const client = renderHome();
 
-    const setupStatus = await screen.findByRole("region", { name: "Reviewer setup" });
+    const setupStatus = await openReviewerSetup();
     expect(await within(setupStatus).findByText("Reviewer: Reviewer")).toBeInTheDocument();
 
     failIdentityReads = true;
@@ -2309,6 +2336,7 @@ describe("Factory routing and opt-in", () => {
       const ordered = mode === "ordered";
       serve({
         owned: true,
+        betaAvailable: true,
         ...(ordered
           ? { reviewerIds: [] }
           : { identities: [LEAD, { ...REVIEWER, reviewer: false }, DESIGNER] }),
@@ -2318,9 +2346,9 @@ describe("Factory routing and opt-in", () => {
             ? [403, { error: { message: "Reviewer selection was rejected" } }]
             : undefined,
       });
-      renderHome(true, true);
+      renderHome();
 
-      const setupStatus = await screen.findByRole("region", { name: "Reviewer setup" });
+      const setupStatus = await openReviewerSetup();
       const picker = await within(setupStatus).findByRole("combobox", { name: "Choose reviewer" });
       fireEvent.change(picker, { target: { value: REVIEWER_ID } });
 

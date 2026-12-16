@@ -42,6 +42,15 @@ from omnigent.server_rejection import BAN_DETAIL
 from omnigent.telemetry.request_headers import client_user_agent
 from tests.native_hook_helpers import make_failing_client, make_verdict_client
 
+# Hook commands run with a pinned PATH export whose directories may contain
+# "python" in their names; interpreter checks apply to the command body.
+_PATH_EXPORT_RE = re.compile(r"PATH=(?:'[^']*'|[^;])*; export PATH; ")
+
+
+def _command_without_pinned_path(command: str) -> str:
+    """The hook command with its ``PATH=...; export PATH;`` prefixes removed."""
+    return _PATH_EXPORT_RE.sub("", command)
+
 
 @pytest.fixture(autouse=True)
 def _trust_tmp_bridge_root(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -1900,7 +1909,7 @@ def test_build_hook_settings_registers_message_display_hook(
     assert "message_deltas.jsonl" in command
     assert str(bridge_dir) in command
     # ...with no interpreter or server dependency on the per-chunk path.
-    assert "python" not in command
+    assert "python" not in _command_without_pinned_path(command)
     assert "evaluate-policy" not in command
     assert "permission-request" not in command
 
@@ -2847,6 +2856,9 @@ def test_generated_policy_command_delivers_its_verdict_through_the_fast_exit(
     still buffered there would be lost and Claude Code would run the tool.
     """
     monkeypatch.delenv(native_policy_hook.POLICY_UNAVAILABLE_ACTION_ENV, raising=False)
+    # The late-failure mode injects a fake date through PATH; the guard
+    # prefixes hook commands with the runner PATH, hiding it.
+    monkeypatch.setenv("OMNIGENT_CLAUDE_CONFIG_EDIT_GUARD_ENABLED", "0")
 
     # A late curl failure must not buy the Python fallback a fresh hook timeout.
     requests: list[str] = []
@@ -4275,3 +4287,39 @@ def test_route_turn_follows_a_clear_rotation_onto_the_new_session(
     assert _run_route_turn(bridge_dir, {"prompt": "hello"}, monkeypatch) == 0
     assert urls == ["http://127.0.0.1:54321/v1/sessions/conv_replacement/route-turn"]
     assert turn_routing_marker_session(bridge_dir) == "conv_replacement"
+
+
+@pytest.mark.parametrize("mode", ["form", "url"])
+def test_mcp_elicitation_hook_forwards_form_and_returns_verdict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], mode: str
+) -> None:
+    bridge = prepare_bridge_dir("conv_mcp", workspace=tmp_path)
+    write_active_session_id(bridge, "conv_mcp")
+    settings = build_hook_settings(bridge, ap_server_url="http://127.0.0.1:8787")
+    command = settings["hooks"]["Elicitation"][0]["hooks"][0]["command"]
+    assert "elicitation" in shlex.split(command)
+    payload = {"mode": mode, "message": "Choose", "requested_schema": {"type": "object"}}
+    if mode == "url":
+        payload["url"] = "https://example.com/authorize"
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+    seen: list[tuple[str, dict[str, object]]] = []
+    expected = {
+        "hookSpecificOutput": {
+            "hookEventName": "Elicitation",
+            "action": "accept",
+            "content": {"answer": "prod"},
+        }
+    }
+
+    def post(
+        url: str, headers: dict[str, str], body: dict[str, object], label: str, **kwargs: object
+    ) -> httpx.Response:
+        seen.append((url, body))
+        return httpx.Response(200, json=expected)
+
+    monkeypatch.setattr(claude_native_hook, "_post_hook_with_reattach", post)
+    assert claude_native_hook.main(["elicitation", "--bridge-dir", str(bridge)]) == 0
+    assert seen == [
+        ("http://127.0.0.1:8787/v1/sessions/conv_mcp/hooks/claude-elicitation", payload)
+    ]
+    assert json.loads(capsys.readouterr().out) == expected

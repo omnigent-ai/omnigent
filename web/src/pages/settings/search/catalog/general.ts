@@ -175,6 +175,17 @@ export const PULL_REQUEST_OPEN_DESTINATION_ENTRY = settingsEntry({
   choices: ["Automatic", "Omnigent", "GitHub"],
 });
 
+export const PULL_REQUEST_REFRESH_ENTRY = settingsEntry({
+  id: "pull-request-refresh",
+  available: (availability) => availability.githubReadBudget,
+  section: "general",
+  label: "Open pull request refresh",
+  description:
+    "How often an open pull request checks GitHub for changes: every 30 seconds, or every 10 seconds with Faster, which uses more of the host's GitHub API budget. Either way, it pauses while the window isn't focused and slows down while nobody uses it.",
+  keywords: ["pull requests", "refresh", "poll", "interval", "github", "api", "rate limit"],
+  choices: ["Standard", "Faster"],
+});
+
 export const ADMIN_VIEW_ENTRY = settingsEntry({
   id: "admin-view",
   available: (availability) => availability.adminView,
@@ -191,6 +202,16 @@ export const PROJECT_KANBAN_BOARD_ENTRY = settingsEntry({
   label: "Kanban board views",
   description: "Monitor a project's agents in one view and respond the moment one needs you.",
   keywords: ["kanban", "board", "projects", "agents", "view"],
+});
+
+export const PROJECT_KANBAN_NESTED_CARDS_ENTRY = settingsEntry({
+  id: "project-kanban-nested-cards",
+  section: "general",
+  available: (availability) => availability.projectKanban,
+  label: "Cards for nested sessions",
+  description:
+    "Give each nested session its own card on project boards, in the lane for its own status. Off shows one card per session family.",
+  keywords: ["kanban", "board", "projects", "nested", "family", "cards", "automations"],
 });
 
 export const BROWSER_AGENT_TOOLS_ENTRY = settingsEntry({
@@ -325,8 +346,10 @@ export const GENERAL_SETTINGS = [
   CHROME_BROWSER_PROFILE_SETUP_ENTRY,
   OPEN_IN_DESKTOP_APP_ENTRY,
   PULL_REQUEST_OPEN_DESTINATION_ENTRY,
+  PULL_REQUEST_REFRESH_ENTRY,
   ADMIN_VIEW_ENTRY,
   PROJECT_KANBAN_BOARD_ENTRY,
+  PROJECT_KANBAN_NESTED_CARDS_ENTRY,
   BROWSER_AGENT_TOOLS_ENTRY,
   TRUSTED_REMOTE_HOSTS_ENTRY,
   PROACTIVE_AGENT_ENTRY,

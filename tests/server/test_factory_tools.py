@@ -318,13 +318,55 @@ async def test_tools_call_the_board_in_process_as_the_session(
     failed, moved = await _call(
         client, agent, "ticket_update", ticket_id=ticket["id"], stage_id="done"
     )
-    assert not failed and isinstance(moved["completed_at"], int), moved
-    finished_at = moved["completed_at"]
+    assert not failed and moved["stage_id"] == "done", moved
+    failed, finished = await _call(client, agent, "ticket_get", ticket_id=ticket["id"])
+    assert not failed and isinstance(finished["completed_at"], int), finished
+    finished_at = finished["completed_at"]
     failed, page = await _call(client, agent, "ticket_list", completed_since=finished_at)
     assert not failed and [(row["id"], row["completed_at"]) for row in page["data"]] == [
         (ticket["id"], finished_at)
     ], page
-    assert sent == ["/v1/factory/mcp"] * 8
+    assert sent == ["/v1/factory/mcp"] * 9
+
+
+@pytest.mark.parametrize(
+    "tool, arguments",
+    [
+        ("ticket_create", {"title": "Receipt"}),
+        ("ticket_update", {"title": "Receipt renamed"}),
+        ("ticket_comment", {"text": "Checked the receipt."}),
+    ],
+    ids=["create", "update", "comment"],
+)
+async def test_write_tools_return_a_receipt_without_the_ticket_body(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    tool: str,
+    arguments: dict[str, Any],
+) -> None:
+    client = client_for("factory")
+    _with_tools(client, db_uri)
+    project_id, _identity = await _project_with_identity(client, db_uri, factory_on=True)
+    agent = _agent_in(db_uri, project_id)
+    body = "Receipt body marker. " * 80
+    failed, ticket = await _call(client, agent, "ticket_create", title="Receipt", description=body)
+    assert not failed, ticket
+    if tool == "ticket_create":
+        arguments = {**arguments, "description": body}
+    else:
+        arguments = {"ticket_id": ticket["id"], **arguments}
+    failed, result = await _call(client, agent, tool, **arguments)
+    assert not failed, result
+    receipt = result.get("ticket", result)
+    assert {"id", "number", "title", "stage_id", "labels", "last_position"} <= receipt.keys()
+    if tool != "ticket_create":
+        assert receipt["id"] == ticket["id"]
+    assert "description" not in receipt and "latest_update" not in receipt, receipt
+    assert "Receipt body marker" not in json.dumps(result)
+    if tool == "ticket_comment":
+        assert {"id", "position"} <= result["comment"].keys(), result
+    failed, full = await _call(client, agent, "ticket_get", ticket_id=receipt["id"])
+    assert not failed and full["description"] == body, full
 
 
 async def test_tools_use_session_authority_independently_of_the_askers_grant(

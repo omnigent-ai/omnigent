@@ -11,7 +11,7 @@ import builtins
 import json
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -284,6 +284,21 @@ class ScheduledTaskStore(ABC):
         """
         ...
 
+    @abstractmethod
+    def list_owner_page(
+        self,
+        owner_user_id: str | None,
+        *,
+        after: tuple[int, str] | None = None,
+        limit: int = 100,
+        kinds: Collection[str] | None = None,
+    ) -> tuple[builtins.list[ScheduledTask], tuple[int, str] | None, int]:
+        """Return live tasks, a raw-page cursor, and examined rows (including deleted).
+
+        A full raw page may have a continuation even when no more rows remain.
+        """
+        ...
+
     def list_inbox_failures(
         self,
         *,
@@ -537,6 +552,43 @@ class ScheduledTaskStore(ABC):
         """
         del task, now, trigger_key, host_id, max_runs_per_minute
         return "inactive"
+
+    def record_event_runs(
+        self,
+        task: ScheduledTask,
+        *,
+        events: Sequence[tuple[str, int]],
+        now: int,
+        max_runs_per_minute: int,
+    ) -> dict[str, EventRunOutcome]:
+        """Record pending runs for several events of one task together.
+
+        As :meth:`record_event_run` for each event, in one write under the task lock:
+        each event still gets its own run, keyed by its occurrence key, and the
+        per-minute cap counts the batch, so events past it are ``"rate_limited"``. Once
+        the write records a run, the task's finished event runs beyond its newest few
+        hundred are deleted. A task that is no longer active, or that changed since
+        *task* was read, records none of them (``"inactive"`` or ``"stale"`` for all).
+
+        :param task: The matched task, as listed.
+        :param events: Each event's occurrence key and the Unix epoch seconds it was
+            matched at, which becomes its run's ``scheduled_at``.
+        :param now: Unix epoch seconds the batch is recorded at, which the cap counts from.
+        :param max_runs_per_minute: The task's per-minute cap on runs.
+        :returns: Each key's outcome. This default records them one at a time.
+        """
+        from omnigent.server.scheduled.schedule import occurrence_host_id
+
+        return {
+            key: self.record_event_run(
+                task,
+                now=now,
+                trigger_key=key,
+                host_id=occurrence_host_id(task, key),
+                max_runs_per_minute=max_runs_per_minute,
+            )
+            for key, _ in events
+        }
 
     def get_default_timezone(self, user_id: str | None) -> str | None:
         """

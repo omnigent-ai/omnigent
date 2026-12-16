@@ -414,6 +414,8 @@ export interface TicketCardStatus {
     | null;
   agents_total: number | null;
   agents_total_capped: boolean | null;
+  /** The stall clock the board scanner reads, or null when the card can't stall; older servers omit it. */
+  stall?: { idle_since: number; after_s: number } | null;
 }
 
 export interface Ticket {
@@ -608,6 +610,9 @@ export interface TicketEdit {
 
 /** Query keys: a project's board, and each ticket with its activity, refresh as a whole. */
 export const factoryKeys = {
+  memoryEntries: (projectId: string) => ["factory", projectId, "memory-entries"] as const,
+  memoryEntry: (projectId: string, path: string | null) =>
+    ["factory", projectId, "memory-entry", path] as const,
   identities: (projectId: string) => ["factory", projectId, "identities"] as const,
   optIn: (projectId: string) => ["factory", projectId, "opt-in"] as const,
   settings: (projectId: string) => ["factory", projectId, "settings"] as const,
@@ -627,6 +632,8 @@ export const factoryKeys = {
   lineStats: (projectId: string) => ["factory", projectId, "line-stats"] as const,
   kpis: (projectId: string) => ["factory", projectId, "kpis"] as const,
   mandateProposals: (projectId: string) => ["factory", projectId, "mandate-proposals"] as const,
+  mandateProposalState: (projectId: string, proposalId: string) =>
+    ["factory", projectId, "mandate-proposal-state", proposalId] as const,
   kpisRefusal: (projectId: string) => ["factory", projectId, "kpis-refusal"] as const,
   board: (projectId: string) => ["factory", projectId, "board"] as const,
   ownerFilterCandidates: (projectId: string, viewer: string) =>
@@ -661,6 +668,7 @@ export const factoryKeys = {
       viewer,
     ] as const,
   slackLinks: (projectId: string) => ["factory", projectId, "slack-links"] as const,
+  connections: (projectId: string) => ["factory", projectId, "connections"] as const,
   ticket: (projectId: string, ticketId: string) =>
     ["factory", projectId, "ticket", ticketId] as const,
   ticketOwnerReload: (projectId: string, ticketId: string) =>
@@ -693,7 +701,7 @@ export interface SlackManagerRecovery {
   failed: string[];
 }
 
-/** One owner-managed Slack channel link for a Factory project. */
+/** One Slack channel link; private watcher fields are present only for the project owner. */
 export interface SlackLink {
   manager_task_id?: string;
   retiring_manager_task_id?: string;
@@ -707,7 +715,7 @@ export interface SlackLink {
   channel_id: string;
   team_id: string | null;
   channel_name: string | null;
-  linked_by: string | null;
+  linked_by?: string | null;
   linked_at: number;
 }
 
@@ -715,6 +723,20 @@ export interface SlackLinkInput {
   channel_id: string;
   team_id?: string;
   channel_name?: string;
+}
+
+export interface ProjectConnections {
+  object: "project.connections";
+  configured_count: number;
+  configured_count_more: boolean;
+  source_scan_complete: boolean;
+  sources: {
+    provider: "jira" | "linear" | "github" | "pagerduty";
+    automation_count: number;
+    states: string[];
+  }[];
+  slack_count: number;
+  slack_count_more: boolean;
 }
 
 /** A refused write, said plainly: the server stays the judge of who may do what. */
@@ -839,6 +861,38 @@ export function getFactorySpend(projectId: string, days: number): Promise<Factor
   return request(projectPath(projectId, `/factory/beta/spend${query({ days })}`));
 }
 
+export interface FactoryMemoryPage {
+  entries: { path: string; snippet: string }[];
+  next_page_token: string | null;
+}
+
+export interface FactoryMemoryEntry {
+  path: string;
+  text: string;
+}
+
+export function listFactoryMemoryEntries(
+  projectId: string,
+  pageToken: string | null,
+  signal?: AbortSignal,
+): Promise<FactoryMemoryPage> {
+  return request(
+    projectPath(
+      projectId,
+      `/memory/entries${query({ path_prefix: "/", page_size: 50, page_token: pageToken })}`,
+    ),
+    { signal },
+  );
+}
+
+export function getFactoryMemoryEntry(
+  projectId: string,
+  path: string,
+  signal?: AbortSignal,
+): Promise<FactoryMemoryEntry> {
+  return request(projectPath(projectId, `/memory/entry${query({ path })}`), { signal });
+}
+
 export function getFactoryTelemetry(projectId: string, days: number): Promise<FactoryTelemetry> {
   return request(projectPath(projectId, `/telemetry${query({ days })}`));
 }
@@ -869,8 +923,14 @@ export function listFactoryMergedPrs(
   );
 }
 
-export function rebuildFactoryMergedPrs(projectId: string): Promise<FactoryPrBuild> {
-  return request(projectPath(projectId, "/factory/beta/merged-prs/refresh"), { method: "POST" });
+export function rebuildFactoryMergedPrs(
+  projectId: string,
+  signal?: AbortSignal,
+): Promise<FactoryPrBuild> {
+  return request(projectPath(projectId, "/factory/beta/merged-prs/refresh"), {
+    method: "POST",
+    signal,
+  });
 }
 
 export function listFactoryLineStats(
@@ -933,7 +993,17 @@ export async function getFactoryOptInSettings(projectId: string): Promise<Factor
   }
 }
 
-/** One page of Slack channels linked to a Factory project (owner only). */
+/** Sanitized provider and Slack counts for any project reader. */
+export async function getProjectConnections(projectId: string): Promise<ProjectConnections | null> {
+  try {
+    return await request(projectPath(projectId, "/factory/connections"));
+  } catch (error) {
+    if (factoryFilesUnsupported(error)) return null;
+    throw error;
+  }
+}
+
+/** One page of Slack channels; watcher internals are returned only to the project owner. */
 export function listSlackLinks(
   projectId: string,
   after: string | null = null,
@@ -1315,7 +1385,7 @@ export function markTicketSeen(
 /** One page of projects shared with the caller while Factory is enabled. */
 export function listSharedFactoryProjects(
   after: string | null,
-): Promise<Page<{ id: string; name: string }>> {
+): Promise<Page<{ id: string; name: string; owner_id?: string | null }>> {
   return request(`/v1/factory/shared-projects${query({ after, limit: 200 })}`);
 }
 
@@ -1400,6 +1470,8 @@ export interface ProjectIdentity {
    * and the owner's agents see their values; everyone else gets these names only.
    */
   owner_set?: string[];
+  /** The role's own saved permission mode; null when it inherits one. */
+  saved_permission_mode?: string | null;
   retired: { retired_at: number; reason: string } | null;
 }
 
@@ -1453,6 +1525,8 @@ export interface MandateProposal {
   text: string;
   source_session_id: string | null;
   updated_at: number;
+  /** Its session has proposed again since; absent from a server that doesn’t say. */
+  replaced?: boolean;
 }
 
 /** A project's pending mandate proposals; the server keeps at most 50 per project. */
@@ -1475,6 +1549,41 @@ export function acceptMandateProposal(
   proposalId: string,
 ): Promise<{ accepted: boolean }> {
   return request(mandateProposalPath(projectId, proposalId, "accept"), { method: "POST" });
+}
+
+/**
+ * Save *text*, the person's edit of a proposal, as the mandate in its place (Manager or
+ * owner, in person). A server without edited accepts answers its unmatched route and
+ * changes nothing; `edited` says whether the text differed from the proposal.
+ */
+export function acceptEditedMandateProposal(
+  projectId: string,
+  proposalId: string,
+  text: string,
+): Promise<{ accepted: boolean; edited: boolean }> {
+  return send(mandateProposalPath(projectId, proposalId, "accept-edited"), "POST", { text });
+}
+
+/** Where a proposal stands: waiting, or how a person resolved it. */
+export type MandateProposalState = "pending" | "accepted" | "edited" | "dismissed";
+
+/** A proposal's text and state, kept 30 days after it's resolved. */
+export interface MandateProposalStatus {
+  id: string;
+  state: MandateProposalState;
+  text: string;
+  /** For a pending one: its session has proposed again since. */
+  replaced?: boolean;
+}
+
+/** One proposal by id, for its card; a 404 once it's unknown here or past those 30 days. */
+export function getMandateProposalState(
+  projectId: string,
+  proposalId: string,
+): Promise<MandateProposalStatus> {
+  return request(
+    projectPath(projectId, `/factory/mandate-proposals/${encodeURIComponent(proposalId)}`),
+  );
 }
 
 /** Drop a proposal, leaving the mandate as it is (Manager or owner, in person). */

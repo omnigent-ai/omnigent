@@ -165,24 +165,23 @@ describe("UI feature overrides", () => {
     },
   );
 
-  it("gives floating panes no override of its own", () => {
-    localStorage.setItem(key, JSON.stringify({ floating_panes: true }));
+  it("gives a server-only flag no override of its own", () => {
+    localStorage.setItem(key, JSON.stringify({ spaces: true }));
     expect(readUiFeatureOverrides()).toEqual({});
-    expect(writeUiFeatureOverride("floating_panes", true)).toBe(false);
-    const reported = info({ quick_pick_palette: true, floating_panes: false });
-    expect(isFeatureEnabled(reported, "floating_panes")).toBe(false);
+    expect(writeUiFeatureOverride("spaces", true)).toBe(false);
+    const reported = info({ quick_pick_palette: true, spaces: false });
+    expect(isFeatureEnabled(reported, "spaces")).toBe(false);
   });
 
-  it("keeps sharp corners when a browser turns on Workspace sidebar v2", () => {
-    // The server's floating_panes stands whatever the sidebar override is.
+  it("keeps a server-only flag's value when a browser turns on Workspace sidebar v2", () => {
     const reported = info({
       quick_pick_palette: true,
       workspace_sidebar_v2: false,
-      floating_panes: false,
+      spaces: false,
     });
     expect(writeUiFeatureOverride("workspace_sidebar_v2", true)).toBe(true);
     expect(isFeatureEnabled(reported, "workspace_sidebar_v2")).toBe(true);
-    expect(isFeatureEnabled(reported, "floating_panes")).toBe(false);
+    expect(isFeatureEnabled(reported, "spaces")).toBe(false);
   });
 
   it("opens pull requests in Omnigent with a browser's Pull Requests v2, as the server would", () => {
