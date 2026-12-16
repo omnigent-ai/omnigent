@@ -178,6 +178,9 @@ user-visible behavior. It then uses exactly these four H2 sections in order:
   native `!` shell mode.
 - [Chrome browser](./chrome-browser.md) covers the live view of a Chrome on
   the session's host: opening it, input, tab switching and owner-only access.
+- [Desktop viewer](./desktop-viewer.md) covers a session's Desktop view of
+  its host's VNC desktop: when it is offered, input, connection states and
+  owner-only access.
 - [Terminals](./terminals.md) covers the Chat/Terminal switcher, the agent
   terminal, shell terminals, and terminal reattachment.
 - [Native harnesses](./native-harnesses.md) is the matrix of every native
