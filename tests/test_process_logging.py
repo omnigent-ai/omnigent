@@ -1506,11 +1506,10 @@ def test_redaction_prefix_hits_follow_the_final_output(
 
 @pytest.fixture
 def background_writer(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    """Give the test its own background log writer and stop it afterwards."""
-    monkeypatch.setattr(process_logging, "_background_writer", None)
+    """Run the test on the process's background log writer and let it catch up afterwards."""
     monkeypatch.setattr(process_logging, "_write_inline", False)
     yield
-    flush_background_log_writes(timeout_s=5)
+    assert flush_background_log_writes(timeout_s=5)
 
 
 class _ArgsFormatter(logging.Formatter):
@@ -1717,7 +1716,6 @@ _EXIT_WITH_STALLED_LOG = """
 import logging, sys
 from omnigent import process_logging
 
-process_logging._BACKGROUND_LOG_EXIT_DRAIN_S = 1.0
 logger = logging.getLogger("stalled")
 logger.propagate = False
 logger.setLevel(logging.INFO)
@@ -1745,7 +1743,8 @@ def test_interpreter_exit_does_not_wait_on_a_stalled_log_disk(tmp_path: Path) ->
     finally:
         os.close(read_fd)
     assert completed.returncode == 0, completed.stderr
-    assert elapsed < 30
+    # One exit drain of _BACKGROUND_LOG_EXIT_DRAIN_S, plus interpreter start-up.
+    assert elapsed < process_logging._BACKGROUND_LOG_EXIT_DRAIN_S + 20
 
 
 _LOG_FROM_EXIT_CALLBACKS = """
@@ -1808,3 +1807,34 @@ def test_records_logged_during_a_flush_are_all_written_in_order(
         assert [line for line in lines if line.startswith(f"t{i} ")] == [
             f"t{i} {n}" for n in range(2000)
         ]
+
+
+def test_dict_config_closing_background_handlers_does_not_wait_on_the_writer(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, background_writer: None
+) -> None:
+    """``dictConfig`` closes existing handlers while holding logging's lock, as uvicorn does."""
+    import logging.config
+
+    path = tmp_path / "configured.log"
+    handler = BackgroundFileHandler(logging.FileHandler(path, encoding="utf-8"))
+    # dictConfig closes every handler in the process; leave pytest's alone.
+    monkeypatch.setattr(logging, "_handlerList", [weakref.ref(handler)])
+    monkeypatch.setattr(logging, "_handlers", {})
+    logger = logging.getLogger("tests.background_dict_config")
+    logger.propagate = False
+    logger.setLevel(logging.INFO)
+    logger.addHandler(handler)
+    try:
+        logger.info("before dictConfig")
+        started = time.monotonic()
+        logging.config.dictConfig({"version": 1, "disable_existing_loggers": False})
+        assert time.monotonic() - started < 2.0
+        logger.info("after dictConfig")
+        assert flush_background_log_writes(timeout_s=5)
+        assert path.read_text(encoding="utf-8").splitlines() == [
+            "before dictConfig",
+            "after dictConfig",
+        ]
+    finally:
+        logger.removeHandler(handler)
+        handler.close()

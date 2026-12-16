@@ -1065,13 +1065,16 @@ class _BackgroundLogWriter:
         while True:
             with self._condition:
                 self._writing = False
+                if not self._items:
+                    # Caught up: the disk is taking writes again, so drains wait again.
+                    self._gave_up = False
                 self._condition.notify_all()
                 self._condition.wait_for(lambda: bool(self._items))
                 target, record = self._items.popleft()
                 self._writing = True
             try:
                 if record is None:
-                    target.close()
+                    _close_target_stream(target)
                 else:
                     target.handle(record)
             except Exception:  # noqa: BLE001 - an escape would end the writer thread
@@ -1081,8 +1084,9 @@ class _BackgroundLogWriter:
     def drain(self, timeout_s: float) -> bool:
         """Wait up to *timeout_s* for every queued record to be written.
 
-        After one wait times out, later calls do not wait: the disk has shown it
-        is stalled, and interpreter exit must not wait on it again per handler.
+        After one wait times out, later calls do not wait until the writer catches
+        up: the disk has shown it is stalled, and interpreter exit must not wait
+        on it again per handler.
 
         :returns: ``True`` when nothing is left to write.
         """
@@ -1092,6 +1096,22 @@ class _BackgroundLogWriter:
                     lambda: not self._items and not self._writing, timeout_s
                 )
             return not self._items and not self._writing
+
+
+def _close_target_stream(target: logging.Handler) -> None:
+    """Flush *target* and close its file as its ``close()`` would, but without logging's lock.
+
+    The thread closing the :class:`BackgroundFileHandler` may hold that lock
+    (``logging.config.dictConfig`` does) while it waits for this.
+    """
+    target.acquire()
+    try:
+        target.flush()
+        if isinstance(target, logging.FileHandler) and target.stream:
+            stream, target.stream = target.stream, None  # pyrefly: ignore[bad-assignment]
+            stream.close()
+    finally:
+        target.release()
 
 
 _background_writer: _BackgroundLogWriter | None = None
@@ -1188,7 +1208,6 @@ class BackgroundFileHandler(logging.handlers.QueueHandler):
         target.setFormatter(_PREFORMATTED)
         if hasattr(target, "_omnigent_process_log_path"):
             self._omnigent_process_log_path = target._omnigent_process_log_path
-        self._target_closed = False
         _skip_at_logging_shutdown(target)
         _live_background_handlers.add(self)
 
@@ -1199,14 +1218,16 @@ class BackgroundFileHandler(logging.handlers.QueueHandler):
         _running_background_writer().put(self.target, record)
 
     def close(self) -> None:
-        if not self._target_closed:
-            self._target_closed = True
-            if _write_inline:
+        # dictConfig closes handlers and may keep using them, so each close
+        # drains; a closed FileHandler reopens its file on the next record.
+        if _write_inline:
+            self.target.close()
+        else:
+            writer = _running_background_writer()
+            writer.put(self.target, None)
+            if writer.drain(_BACKGROUND_LOG_EXIT_DRAIN_S):
+                # The writer is idle, so this does not wait on it.
                 self.target.close()
-            else:
-                writer = _running_background_writer()
-                writer.put(self.target, None)
-                writer.drain(_BACKGROUND_LOG_EXIT_DRAIN_S)
         super().close()
 
 
