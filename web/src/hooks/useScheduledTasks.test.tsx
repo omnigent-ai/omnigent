@@ -782,7 +782,8 @@ describe("useScheduledTaskRunStats", () => {
       expect(api.getScheduledTaskRunStats).toHaveBeenCalledTimes(2);
       await tick(TICK_MS);
       expect(api.getScheduledTaskRunStats).toHaveBeenCalledTimes(3);
-      await tick(0);
+      // Let the last answer's queued observer notification run.
+      await tick(1);
       expect(result.current.data).toEqual(stats(2, "2026-06-11"));
 
       // The counts end on the viewer's day again, so the clock stops asking.

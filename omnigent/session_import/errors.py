@@ -21,6 +21,9 @@ class ImportErrorCode:
 
     SESSION_TOO_LARGE = "session_too_large"
     ALREADY_IMPORTED = "already_imported"
+    # The source session's earlier import never finished, so it is neither imported
+    # nor a duplicate; only ``--force`` replaces the half-written row.
+    IMPORT_INCOMPLETE = "import_incomplete"
     HOST_OFFLINE = "host_offline"
     HOST_UNREACHABLE = "host_unreachable"
     HOST_DISCONNECTED = "host_disconnected"
@@ -46,6 +49,8 @@ class ImportErrorCode:
 _RETRYABLE: Mapping[str, bool] = {
     ImportErrorCode.SESSION_TOO_LARGE: False,
     ImportErrorCode.ALREADY_IMPORTED: False,
+    # Re-running without ``--force`` meets the same half-written row.
+    ImportErrorCode.IMPORT_INCOMPLETE: False,
     ImportErrorCode.HOST_OFFLINE: True,
     ImportErrorCode.HOST_UNREACHABLE: True,
     ImportErrorCode.HOST_DISCONNECTED: True,
@@ -80,7 +85,7 @@ class LocalImportError(OmnigentError):
     HTTP status and fault attribution); ``import_code`` is the finer-grained
     import vocabulary clients branch on. ``http_status`` overrides the code's
     default for classifications that have no global equivalent (413 for an
-    oversized session, 503 for a storage timeout). ``details`` carries extra
+    oversized session, 503 for a storage timeout). ``fields`` carries extra
     machine-readable fields (e.g. ``host_name``) and is merged into the error
     body next to ``import_code``/``retryable``.
     """
@@ -92,15 +97,15 @@ class LocalImportError(OmnigentError):
         import_code: str,
         code: str = ErrorCode.CONFLICT,
         http_status: int | None = None,
-        details: Mapping[str, object] | None = None,
+        fields: Mapping[str, object] | None = None,
     ) -> None:
         super().__init__(
             message,
             code=code,
-            details={
+            fields={
                 "import_code": import_code,
                 "retryable": import_code_is_retryable(import_code),
-                **(details or {}),
+                **(fields or {}),
             },
         )
         self.import_code = import_code

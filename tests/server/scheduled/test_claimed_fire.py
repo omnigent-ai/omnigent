@@ -407,7 +407,9 @@ async def test_prompt_logs_measure_delivery_and_locate_failures(
 
     async def dispatch(conv, task):
         if native_refusal:
-            conv = SimpleNamespace(**vars(conv), kind="default", harness_override="claude-native")
+            conv = SimpleNamespace(
+                **{**vars(conv), "kind": "default", "harness_override": "claude-native"}
+            )
             conv.labels = {**conv.labels, "omnigent.wrapper": "claude-native"}
         if post_acceptance:
             async with httpx.AsyncClient(
@@ -565,35 +567,68 @@ async def test_delivery_log_failure_does_not_fail_the_run(store, monkeypatch) ->
 # run continues the session; delivery and settlement must work the same.
 @pytest.mark.parametrize("one_time", [False, True])
 @pytest.mark.parametrize("missing_pinned", [False, True])
+@pytest.mark.parametrize("agent_present", [False, True])
 async def test_continued_session_fire_runs_on_the_claimed_run(
-    store, one_time, missing_pinned
+    store, db_uri, tmp_path, one_time, missing_pinned, agent_present
 ) -> None:
+    from omnigent.runtime import init as init_runtime
+    from omnigent.runtime.agent_cache import AgentCache
+    from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+    from omnigent.stores.artifact_store.local import LocalArtifactStore
+    from tests._helpers.statements import recorded_statements
+    from tests.server.helpers import build_agent_bundle
+
+    agents = SqlAlchemyAgentStore(db_uri)
+    artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
+    artifacts.put(f"{_AGENT_ID}/bundle", build_agent_bundle("continuation-agent"))
+    agents.create(_AGENT_ID, "continuation-agent", f"{_AGENT_ID}/bundle")
+    cache = AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "cache")
+    conversations = SqlAlchemyConversationStore(db_uri)
+    init_runtime(conversation_store=conversations, agent_store=agents, agent_cache=cache)
     claimed = _claim(store, one_time=one_time, session_mode="continue", session_id=_CONV_ID)
     if one_time:
         settled = store.get(claimed.task.id)
         assert (settled.state, settled.next_run_at) == ("completed", None)
-    conversations = _ExistingConversationStore(
-        _FakeConversation(id=_CONV_ID, agent_id=_AGENT_ID, host_id=_HOST_ID, workspace="/repo")
+    conversations.create_conversation(
+        conversation_id=_CONV_ID,
+        agent_id=_AGENT_ID,
+        host_id=_HOST_ID,
+        workspace="/repo",
+        terminal_launch_args=["--append-system-prompt=--dangerously-skip-permissions"],
     )
+    if not agent_present:
+        agents.delete(_AGENT_ID)
     seen: list[tuple[str, ScheduledTaskRun]] = []
 
     async def dispatch(conv: Any, task: ScheduledTask) -> None:
         seen.append((conv.id, store.list_runs(task.id)[0][0]))
 
     if missing_pinned:
-        conversations.existing.clear()
+        await conversations.delete_conversation(_CONV_ID)
         claimed.lease.run.trigger_key = f"manual:{uuid.uuid4().hex}:session:{_CONV_ID}"
     executor = ClaimedRunExecutor(
-        _deps(store, conversation_store=conversations), launch_dispatch=dispatch
+        FireDeps(
+            scheduled_task_store=store,
+            agent_store=agents,
+            conversation_store=conversations,
+            permission_store=None,
+            host_store=None,
+            host_registry=None,
+            agent_cache=cache,
+        ),
+        launch_dispatch=dispatch,
     )
-    await executor.fire(claimed.task, claimed.lease)
+    with recorded_statements(db_uri) as statements:
+        await executor.fire(claimed.task, claimed.lease)
 
-    assert conversations.created == []
     if missing_pinned:
         assert seen == []
         [run] = _runs(store, claimed.task)
         assert (run.status, run.error_code) == ("failed", "continued_session_missing")
         return
+    agent_reads = [sql for sql in statements if "FROM agents" in sql]
+    created_sessions = [sql for sql in statements if sql.startswith("INSERT INTO conversations")]
+    assert (len(agent_reads), created_sessions) == (1, []), agent_reads
     # The session goes on the run only once the prompt is delivered, so recovery
     # of an interrupted send fails the run instead of judging an earlier turn.
     assert [(conv_id, run.status, run.conversation_id) for conv_id, run in seen] == [
@@ -1750,7 +1785,9 @@ async def test_sandbox_that_never_registers_is_abandoned_and_torn_down(
     release_hint = threading.Event()
     event_loop_thread = threading.get_ident()
     hint_threads: list[int] = []
-    monkeypatch.setattr(managed_hosts, "PROVIDER_RECOVERY_HINT_TIMEOUT_S", 0.01)
+    # Only the deliberately blocked provider needs a shortened hint deadline.
+    if hint_outcome == "blocked":
+        monkeypatch.setattr(managed_hosts, "PROVIDER_RECOVERY_HINT_TIMEOUT_S", 0.01)
 
     def hint() -> str | None:
         hint_threads.append(threading.get_ident())
@@ -3572,10 +3609,10 @@ async def test_an_event_run_out_of_its_tasks_project_is_skipped(
     assert claimed is not None
     task, run = claimed
 
-    def out_of_scope(*_args: Any, **_kwargs: Any) -> str:
+    def out_of_scope(*_args: Any, **_kwargs: Any) -> None:
         raise session_triggers.EventOutOfScope("its project moved")
 
-    monkeypatch.setattr(session_triggers, "render_event_prompt", out_of_scope)
+    monkeypatch.setattr(session_triggers, "_check_event_scope", out_of_scope)
     dispatch = AsyncMock()
     deps = _deps(store)
     session_triggers.configure(store, deps.conversation_store, None, is_enabled=lambda: True)
@@ -3589,3 +3626,159 @@ async def test_an_event_run_out_of_its_tasks_project_is_skipped(
     dispatch.assert_not_awaited()
     [finished] = store.list_runs(task.id)[0]
     assert (finished.status, finished.error_code) == ("skipped", "event_out_of_scope")
+
+
+@pytest.mark.parametrize(
+    ("moved", "sent"),
+    [
+        # An older event moved out: the claimed run still leads the delivery.
+        ("s1", ["s2", "s3"]),
+        # The claimed run's own event moved out: another of them takes its place.
+        ("s3", ["s1", "s2"]),
+    ],
+)
+async def test_events_claimed_together_go_out_in_one_prompt(
+    store, monkeypatch: pytest.MonkeyPatch, moved: str, sent: list[str]
+) -> None:
+    from omnigent.server.scheduled import session_triggers
+    from omnigent.server.scheduled.schedule import event_trigger_key
+
+    created = store.create(
+        uuid.uuid4().hex,
+        "watcher",
+        "Review the finished sessions.",
+        session_triggers.EVENT_TRIGGER_RULE,
+        None,
+        _AGENT_ID,
+        "UTC",
+        workspace="/repo",
+        host_id=_HOST_ID,
+        trigger_config={"provider": "omnigent", "events": ["turn.completed"]},
+    )
+    keys = [event_trigger_key("omnigent", f"s{i}:turn.completed:r{i}") for i in (1, 2, 3)]
+    # Matched within one second: their order is kept all the same.
+    store.record_event_runs(
+        created, events=[(key, 1_000) for key in keys], now=1_003, max_runs_per_minute=60
+    )
+    # Claimed through the newest event; the prompt still lists them oldest first.
+    newest = next(run for run in store.list_pending_runs() if run.trigger_key == keys[2])
+    claimed = store.claim_pending_event_runs(
+        newest, now=1_004, lease_seconds=_LEASE_SECONDS, limit=50
+    )
+    assert claimed is not None
+    task, run, followers = claimed
+    check = session_triggers._check_event_scope
+
+    def one_moved(wiring: Any, task: Any, event: dict[str, Any], cache: Any) -> None:
+        if event["session_id"] == moved:
+            raise session_triggers.EventOutOfScope("its project moved")
+        check(wiring, task, event, cache)
+
+    monkeypatch.setattr(session_triggers, "_check_event_scope", one_moved)
+    prompts: list[str] = []
+
+    async def dispatch(conv: Any, fired: ScheduledTask) -> None:
+        prompts.append(fired.prompt)
+
+    deps = _deps(store)
+    session_triggers.configure(store, deps.conversation_store, None, is_enabled=lambda: True)
+    try:
+        executor = ClaimedRunExecutor(deps, launch_dispatch=dispatch)
+        await executor.fire(
+            task,
+            StartupLease(
+                store,
+                run,
+                now=FakeClock(1_004).now,
+                lease_seconds=_LEASE_SECONDS,
+                followers=followers,
+            ),
+        )
+    finally:
+        session_triggers.configure(None)
+
+    # One prompt, with the two events still in scope, oldest first.
+    [prompt] = prompts
+    lines = prompt.split("<omnigent-trigger-events>\n")[1].split("\n")
+    assert lines[0].startswith("This run was started by the following 2 Omnigent events")
+    assert [json.loads(line)["session_id"] for line in lines[1:3]] == sent
+    finished = {r.trigger_key: r for r in store.list_runs(task.id)[0]}
+    by_session = dict(zip(("s1", "s2", "s3"), keys, strict=True))
+    assert (finished[by_session[moved]].status, finished[by_session[moved]].error_code) == (
+        "skipped",
+        "event_out_of_scope",
+    )
+    # The other two share the delivery and its session.
+    delivered = [finished[by_session[session]] for session in sent]
+    assert {r.status for r in delivered} <= {"running", "succeeded"}
+    assert len({r.conversation_id for r in delivered}) == 1
+    assert delivered[0].conversation_id is not None
+    assert all(r.lease_expires_at is None for r in delivered)
+
+
+@pytest.mark.parametrize("sent", [False, True], ids=["before-send", "after-send"])
+async def test_a_crashed_group_recovers_to_at_most_one_running_run(store, sent: bool) -> None:
+    """Recovery decides each expired run alone, as every release does; see its rules in
+    ``ClaimedRunExecutor.recover``. A run claimed with another has no session until the
+    outcome, so it is never found ``running`` beside the one that has it."""
+    from omnigent.server.scheduled import session_triggers
+    from omnigent.server.scheduled.schedule import event_trigger_key
+
+    created = store.create(
+        uuid.uuid4().hex,
+        "watcher",
+        "Review the finished sessions.",
+        session_triggers.EVENT_TRIGGER_RULE,
+        None,
+        _AGENT_ID,
+        "UTC",
+        workspace="/repo",
+        host_id=_HOST_ID,
+        trigger_config={"provider": "omnigent", "events": ["turn.completed"]},
+    )
+    created = store.update(created.id, max_retries=1)
+    keys = [event_trigger_key("omnigent", f"s{i}:turn.completed:r{i}") for i in (1, 2, 3)]
+    store.record_event_runs(
+        created, events=[(key, 1_000) for key in keys], now=1_000, max_runs_per_minute=60
+    )
+    clock = FakeClock(1_001)
+    first = sorted(store.list_pending_runs(), key=lambda run: (run.scheduled_at, run.id))[0]
+    claimed = store.claim_pending_event_runs(
+        first, now=int(clock.now()), lease_seconds=_LEASE_SECONDS, limit=50
+    )
+    assert claimed is not None
+    task, run, followers = claimed
+    lease = StartupLease(
+        store, run, now=clock.now, lease_seconds=_LEASE_SECONDS, followers=followers
+    )
+    await lease.check()
+    if sent:
+        # The prompt went out and its new session was recorded; then the server died.
+        await lease.begin_dispatch()
+        await lease.attach_session(_CONV_ID)
+
+    # The session shows the prompt arrived and its turn still going.
+    conversations = _RecoveryConversationStore(
+        _FakeConversation(id=_CONV_ID, agent_id=_AGENT_ID, host_id=_HOST_ID),
+        live_status="running",
+        items=[_PROMPT, _RUNNER_STARTED],
+    )
+    executor = ClaimedRunExecutor(_deps(store, conversation_store=conversations))
+    clock.advance(_LEASE_SECONDS + 1)
+    scheduler = PersistentTaskScheduler(store, AsyncMock(), executor.recover, now=clock.now)
+    await scheduler._reconcile()
+
+    runs = {r.id: r for r in store.list_runs(task.id)[0]}
+    group = [runs[r.id] for r in (run, *followers)]
+    assert all(r.status != "starting" for r in group)
+    assert sum(r.status == "running" for r in group) <= 1
+    retries = [r for r in runs.values() if (r.trigger_key or "").startswith("retry:")]
+    if sent:
+        # The run with the session is running; the others were delivered with it but
+        # are recorded failed, and are not sent again.
+        assert [r.status for r in group] == ["running", "failed", "failed"]
+        assert retries == []
+    else:
+        # Nothing went out: every event gets a retry of its own.
+        assert [r.status for r in group] == ["failed"] * 3
+        assert len(retries) == 3

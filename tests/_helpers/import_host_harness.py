@@ -262,7 +262,8 @@ class TunnelPair:
             frame = await self.conn.outbound_queue.get()
             if frame is None:
                 return
-            text = frame.data
+            # Host tunnels queue only JSON text; binary body chunks are runner-tunnel only.
+            text = cast(str, frame.data)
             with contextlib.suppress(ValueError):
                 self.to_host.append(decode_host_frame(text))
             if self.legacy_host:
@@ -371,10 +372,10 @@ def imports_app(
 
     @app.exception_handler(OmnigentError)
     async def _handle(_request: Request, exc: OmnigentError) -> JSONResponse:
-        # Mirrors omnigent.server.app's handler: details only add fields.
+        # Mirrors omnigent.server.app's handler: fields only add to the error object.
         return JSONResponse(
             status_code=exc.http_status,
-            content={"error": {**exc.details, "code": exc.code, "message": exc.message}},
+            content={"error": {**exc.fields, "code": exc.code, "message": exc.message}},
         )
 
     return app

@@ -121,12 +121,17 @@ import {
   returnPendingInitialPrompt,
   isTempConvId,
   retryConversationLoad,
-  sendHandedOffPrompt,
   type ChatState,
   type PendingInitialPrompt,
   type PendingUserMessage,
   useChatStore,
 } from "@/store/chatStore";
+import {
+  forgetLaunchNote,
+  hasCommittedUserMessage,
+  shownLaunchNote,
+  useLaunchNoteFor,
+} from "@/store/launchNotes";
 import { trackPlanStop } from "@/store/planStops";
 import {
   registerContinuePlan,
@@ -340,8 +345,6 @@ import { RewindPicker } from "@/components/RewindPicker";
 import { isFeatureEnabled, type ServerInfo } from "@/lib/capabilities";
 import { ChatPaneBody } from "@/shell/ChatPaneBody";
 import { MainTerminalSurface } from "@/shell/MainTerminalSurface";
-import { LoneChatPaneDropPreview } from "@/shell/PaneDropPreview";
-import { useFloatingPanesShown } from "@/shell/useFloatingPanes";
 import { useChatInPanes } from "@/shell/panesViewGate";
 import { UNTITLED_CONVERSATION_LABEL } from "@/shell/sidebarNav";
 import { NewChatLandingScreen } from "@/shell/NewChatDialog";
@@ -614,6 +617,22 @@ export function ChatPage() {
   const hasPendingInitialMessage = useChatStore((s) =>
     s.pendingUserMessages.some((message) => message.initialDraft !== undefined),
   );
+  // A floating launch's note shows Working, and no Stop, until its message is in the transcript.
+  const launchNote = useLaunchNoteFor(activeConversationId);
+  // Scanned only while a note is held, so the streaming store updates don't pay for it.
+  const sessionHasCommitted = useChatStore(
+    (s) => launchNote !== undefined && hasCommittedUserMessage(s.blocks),
+  );
+  const sessionPendingCount = useChatStore((s) => s.pendingUserMessages.length);
+  const launchNoteShown =
+    shownLaunchNote(launchNote, {
+      hasCommitted: sessionHasCommitted,
+      pendingCount: sessionPendingCount,
+    }) !== null;
+  useEffect(() => {
+    if (launchNote !== undefined && sessionHasCommitted && activeConversationId)
+      forgetLaunchNote(activeConversationId);
+  }, [launchNote, sessionHasCommitted, activeConversationId]);
   const nativeInputPending = useChatStore((s) =>
     hasSentNativeInputPending(s.isNativeTerminalSession, s.pendingUserMessages),
   );
@@ -672,10 +691,6 @@ export function ChatPage() {
   const dispatchFirstMessage = useCallback(
     (prompt: PendingInitialPrompt, agent: string) => {
       if (!effectiveConvId) return;
-      if (prompt.pendingTempId !== undefined) {
-        sendHandedOffPrompt(effectiveConvId, prompt, agent);
-        return;
-      }
       const { send, sendSlashCommand } = useChatStore.getState();
       dispatchInitialPrompt(
         prompt,
@@ -792,6 +807,7 @@ export function ChatPage() {
     status,
     sessionStatus,
     hasPendingInitialMessage,
+    launchNoteShown,
     nativeInputPending,
     conversationId: sessionConvId,
   });
@@ -1147,6 +1163,9 @@ export function ChatPage() {
   // but gate submission until the temp id is promoted below.
   const sendDisabledReason = isTempConvId(effectiveConvId) ? "Starting the session…" : null;
   const readOnlyReason = readOnlyReasonForSessionLabels(activeSession, activeConv);
+  // A sub-agent has no sidebar row, so until its snapshot loads nothing says it takes input.
+  const approvalsReadOnly =
+    readOnlyReason !== null || (activeSession == null && activeConv == null);
   // Explicit host-requiring view actions (Files, Changes, Pull Requests) and typing
   // a prompt wake an asleep sandbox through Reconnect host; merely opening a session does not.
   // The snapshot's launch stage counts too: the chat store may not have loaded it yet.
@@ -1264,9 +1283,9 @@ export function ChatPage() {
       isTempConvId(effectiveConvId) &&
       activeConversationId !== null &&
       !isTempConvId(activeConversationId);
-    // A first message held on screen, such as a handed-off launch's, stays up through the load.
+    // A first message held on screen, such as a floating launch's note, stays up through the load.
     if (
-      (loadingConversation && !hasPendingInitialMessage) ||
+      (loadingConversation && !hasPendingInitialMessage && !launchNoteShown) ||
       (activeConversationId !== effectiveConvId && !promotingTempConversation)
     )
       return <HydratingPlaceholder />;
@@ -1303,6 +1322,7 @@ export function ChatPage() {
       permissionLevel={permissionLevel}
       permissionPending={permissionPending}
       readOnlyReason={readOnlyReason}
+      approvalsReadOnly={approvalsReadOnly}
       sendDisabledReason={sendDisabledReason}
       effortLevels={effortLevels}
       showEffort={showEffort}
@@ -1473,6 +1493,8 @@ interface MainAgentSurfaceProps {
   permissionPending?: boolean;
   /** Forces composer read-only with the given placeholder when non-null. See ``ComposerProps.readOnlyReason``. */
   readOnlyReason: string | null;
+  /** Hides approval verdicts: the session is structurally read-only or its labels aren't known yet. */
+  approvalsReadOnly: boolean;
   /** Keeps drafting enabled while temporarily blocking submission. */
   sendDisabledReason: string | null;
   effortLevels: readonly string[];
@@ -1648,6 +1670,7 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
   permissionLevel,
   permissionPending,
   readOnlyReason,
+  approvalsReadOnly,
   sendDisabledReason,
   effortLevels,
   showEffort,
@@ -1871,8 +1894,6 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
   // Hidden overlays retain layout so FitAddon geometry stays stable; the chat
   // surface unmounts while Terminal is shown.
   const mountTerminal = shouldMountTerminalSurface(conversationId, terminalFirst);
-  // As MainTerminalSurface reads it: floating panes leave a hidden split's tab drop preview here.
-  const floatingPanesShown = useFloatingPanesShown();
   // Non-owners attach read-only: a shared PTY can't attribute input
   // per-user, so only the owner may type. They drive the agent via the
   // composer instead. Server enforces this too.
@@ -1972,10 +1993,6 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
   return (
     <ChatPullRequestReferenceScope sessionId={isTempConvId(conversationId) ? null : conversationId}>
       {terminalSurfaces}
-      {/* A tab dragged over a chat shown alone: its panes wait hidden, so it previews here. */}
-      {floatingPanesShown && !showTerminal && !chatInPanes && conversationId && mountTerminal && (
-        <LoneChatPaneDropPreview conversationId={conversationId} />
-      )}
       {!showTerminal && (
         <ChatPaneBody sessionId={conversationId ?? ""} host={chatPaneHost} marked={chatMarked}>
           {/* The scrolling transcript column owns every streaming-hot store
@@ -1996,6 +2013,7 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
                 agentsError={agentsError}
                 sandboxLaunching={sandboxLaunching}
                 spacerMeasureRef={spacerMeasureRef}
+                readOnly={approvalsReadOnly}
               />
             </ApprovalAnswerableContext.Provider>
           </EditSentMessageContext.Provider>
@@ -5828,12 +5846,15 @@ export function useWorkingSignals({
   status,
   sessionStatus,
   hasPendingInitialMessage,
+  launchNoteShown = false,
   nativeInputPending,
   conversationId,
 }: {
   status: ChatState["status"];
   sessionStatus: SessionStatus;
   hasPendingInitialMessage: boolean;
+  /** A floating launch's note is showing: Working lights, but Stop doesn't. */
+  launchNoteShown?: boolean;
   nativeInputPending: boolean;
   conversationId: string | undefined;
 }): { isWorking: boolean; indicatorSendInFlight: boolean } {
@@ -5848,7 +5869,7 @@ export function useWorkingSignals({
   return {
     isWorking,
     indicatorSendInFlight:
-      status === "streaming" || awaitingNativePickup || hasPendingInitialMessage,
+      status === "streaming" || awaitingNativePickup || hasPendingInitialMessage || launchNoteShown,
   };
 }
 

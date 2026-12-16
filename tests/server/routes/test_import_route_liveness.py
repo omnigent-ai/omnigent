@@ -273,7 +273,7 @@ class HostLivenessTest(ImportPatchTestCase):
         )
         assert isinstance(error, OmnigentError)
         assert error.http_status == 503
-        assert error.details == {"import_code": "host_disconnected", "retryable": True}
+        assert error.fields == {"import_code": "host_disconnected", "retryable": True}
         with mock.patch.object(imports_module, "_logger"):
             report = imports_module._record_local_import_failure(error)
         assert (report.import_code, report.message, report.retryable) == (

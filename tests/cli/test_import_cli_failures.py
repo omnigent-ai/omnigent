@@ -132,6 +132,31 @@ class ImportCliFailureReportingTest(ImportCliTestCase):
         assert "Imported: 1" in result.output and "Failed: 2" in result.output
         assert "Run the same command again to retry" in result.output
 
+    def test_half_written_import_is_a_failure_that_names_the_force_command(self) -> None:
+        # A row a crashed import left has no external id, so it is neither imported nor
+        # already imported; the server's message names the command that replaces it.
+        command = f"omnigent import --harness claude --session {_IDS[1]} --force"
+        self.replies[_IDS[1]] = _response(
+            409,
+            {
+                "error": {
+                    "code": "conflict",
+                    "message": "This claude session's earlier import did not finish. "
+                    f"Run `{command}` to replace it.",
+                    "import_code": ImportErrorCode.IMPORT_INCOMPLETE,
+                    "retryable": False,
+                }
+            },
+        )
+        result = self.run_cli("--last", "3")
+        assert result.exit_code == 1, result.output
+        assert (
+            f"Failed {_IDS[1]}: Import failed (409): This claude session's earlier import "
+            "did not finish" in result.output
+        )
+        assert f"`{command}`" in result.output
+        assert "Already imported: 0" in result.output and "Failed: 1" in result.output
+
     def test_no_retry_hint_when_nothing_can_succeed_on_retry(self) -> None:
         self.replies[_IDS[2]] = _response(
             413,

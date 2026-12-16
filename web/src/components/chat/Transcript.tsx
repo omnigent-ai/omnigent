@@ -33,7 +33,8 @@ import {
   createBubbleCache,
   liveCandidateAssistantIndex,
 } from "@/lib/renderItems";
-import { sendableQueuedHead, useChatStore } from "@/store/chatStore";
+import { launchNoteBubble, sendableQueuedHead, useChatStore } from "@/store/chatStore";
+import { hasCommittedUserMessage, shownLaunchNote, useLaunchNoteFor } from "@/store/launchNotes";
 import { TranscriptScrollbar } from "@/pages/TranscriptScrollbar";
 import { TurnRail, type Turn } from "@/pages/TurnRail";
 import { FloatingBannerStack, StreamBudgetBanner } from "@/components/StreamBudgetBanner";
@@ -103,6 +104,8 @@ export interface TranscriptProps {
   sandboxLaunching: boolean;
   /** Pub/sub ref for the LatestTurnSpacer's synchronous re-measure handle. */
   spacerMeasureRef: React.RefObject<(() => void) | null>;
+  /** Hides approval verdict actions on pending elicitations (read-only sessions). */
+  readOnly?: boolean;
 }
 
 function isHiddenSubagentWakeBubble(bubble: Bubble): boolean {
@@ -254,6 +257,7 @@ function TranscriptImpl({
   agentsError,
   sandboxLaunching,
   spacerMeasureRef,
+  readOnly = false,
 }: TranscriptProps) {
   const blocks = useChatStore((s) => s.blocks);
   const loadedItemIds = useChatStore((s) => s.loadedItemIds);
@@ -271,6 +275,13 @@ function TranscriptImpl({
   const mcpStartupActive = useChatStore((s) => s.mcpStartup !== null);
   const conversationId = useChatStore((s) => s.conversationId);
   const loadingConversation = useChatStore((s) => s.loadingConversation);
+  // A floating launch's note shows in the transcript until its message is in it or on the server.
+  const launchNote = useLaunchNoteFor(conversationId);
+  const noteShown = shownLaunchNote(launchNote, {
+    hasCommitted: launchNote !== undefined && hasCommittedUserMessage(blocks),
+    pendingCount: pendingUserMessages.length,
+  });
+  const noteBubble = useMemo(() => (noteShown ? launchNoteBubble(noteShown) : null), [noteShown]);
   const tasks = useSessionTasks(conversationId ?? undefined, true);
   const tasksToolbarHost = useChatPaneTasksHost(conversationId);
   // A strip showing the preview keeps room for it as its pane narrows.
@@ -316,7 +327,7 @@ function TranscriptImpl({
     return [
       ...withUncommittedUserBubbles(
         committed,
-        pendingUserMessages,
+        noteBubble ? [noteBubble] : pendingUserMessages,
         failedInputs,
         author,
         failedUploads,
@@ -335,6 +346,7 @@ function TranscriptImpl({
     activeResponse,
     interruptedResponseIds,
     pendingUserMessages,
+    noteBubble,
     failedUploads,
     failedInputs,
     queuedMessages,
@@ -582,7 +594,10 @@ function TranscriptImpl({
                     data-message-id={item.elicitationId}
                   >
                     <MessageContent className="w-full">
-                      <ElicitationCard item={item} />
+                      {/* Pending cards render ONLY here (stripPendingElicitations
+                          lifts them out of the inline stream), so gating this one
+                          callsite covers every actionable approval. */}
+                      <ElicitationCard item={item} readOnly={readOnly} />
                     </MessageContent>
                   </Message>
                 ))}

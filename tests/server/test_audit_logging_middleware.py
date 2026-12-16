@@ -14,6 +14,8 @@ import httpx
 import pytest
 from fastapi import FastAPI
 from starlette.requests import Request
+from starlette.routing import Match, Route
+from starlette.types import Scope
 
 from omnigent import debug_logging as dl
 from omnigent.server.app import _resolve_audit_route
@@ -82,6 +84,75 @@ def test_resolve_audit_route_unmatched() -> None:
         "<unmatched>",
         None,
     )
+
+
+@pytest.mark.parametrize("root_path", ["", "/proxy"])
+@pytest.mark.parametrize("path", ["/v1/hosts", "/nope"])
+def test_resolve_audit_route_skips_impossible_standard_paths(
+    monkeypatch: pytest.MonkeyPatch, root_path: str, path: str
+) -> None:
+    app = _app()
+    matched_paths: list[str] = []
+    original_matches = Route.matches
+
+    def matches(route: Route, scope: Scope) -> tuple[Match, Scope]:
+        matched_paths.append(route.path)
+        return original_matches(route, scope)
+
+    monkeypatch.setattr(Route, "matches", matches)
+    request = _request(app, "GET", root_path + path)
+    request.scope["root_path"] = root_path
+    result = _resolve_audit_route(request)
+    if path == "/v1/hosts":
+        assert result == ("list_hosts", "/v1/hosts", None)
+        assert matched_paths == ["/v1/hosts"]
+    else:
+        assert result == ("unmatched", "<unmatched>", None)
+        assert matched_paths == []
+
+
+@pytest.mark.parametrize("method", ["GET", "POST", "DELETE"])
+def test_resolve_audit_route_preserves_method_matching(method: str) -> None:
+    app = _app()
+
+    @app.post("/v1/sessions/{session_id}")
+    def post_session(session_id: str) -> dict[str, str]:
+        return {}
+
+    result = _resolve_audit_route(_request(app, method, "/v1/sessions/abc123"))
+    if method == "DELETE":
+        assert result == ("unmatched", "<unmatched>", None)
+    else:
+        operation = "get_session" if method == "GET" else "post_session"
+        assert result == (operation, "/v1/sessions/{session_id}", "abc123")
+
+
+@pytest.mark.parametrize("raises", [False, True])
+def test_resolve_audit_route_preserves_custom_matchers(raises: bool) -> None:
+    app = _app()
+
+    class CustomRoute(Route):
+        def matches(self, scope: Scope) -> tuple[Match, Scope]:
+            if raises:
+                raise ValueError("unavailable custom matcher")
+            return Match.FULL, {"path_params": {"session_id": "custom"}}
+
+    async def endpoint(request: Request) -> None:
+        pass
+
+    app.router.routes.insert(0, CustomRoute("/other-path", endpoint, name="custom"))
+    result = _resolve_audit_route(_request(app, "GET", "/v1/hosts"))
+    assert result == (
+        ("list_hosts", "/v1/hosts", None) if raises else ("custom", "/other-path", "custom")
+    )
+
+
+def test_resolve_audit_route_preserves_mount_matching() -> None:
+    app = _app()
+    app.mount("/workspace", _app(), name="workspace")
+    request = _request(app, "GET", "/proxy/workspace/v1/sessions/abc123")
+    request.scope["root_path"] = "/proxy"
+    assert _resolve_audit_route(request) == ("workspace", "/workspace", None)
 
 
 def test_emit_audit_event_is_noop_when_sink_disabled() -> None:
@@ -471,3 +542,24 @@ async def test_rejected_runner_id_audit_is_bounded(
         assert rejected[0]["requested_runner_id"] == runner_id
     else:
         assert "requested_runner_id" not in rejected[0]
+
+
+@pytest.mark.asyncio
+async def test_offline_host_send_refusal_logs_warning_and_keeps_response(
+    app: FastAPI, client: httpx.AsyncClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    from omnigent.errors import ErrorCode, OmnigentError
+
+    async def refuse_send() -> None:
+        raise OmnigentError("The host for this session is offline.", code=ErrorCode.HOST_OFFLINE)
+
+    app.add_api_route("/v1/_probe/offline-host-send", refuse_send, methods=["POST"])
+    with caplog.at_level(logging.WARNING, logger="omnigent.server.app"):
+        response = await client.post("/v1/_probe/offline-host-send")
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "host_offline"
+    assert response.json()["error"]["message"] == "The host for this session is offline."
+    records = [record for record in caplog.records if record.name == "omnigent.server.app"]
+    assert [record.levelno for record in records] == [logging.WARNING]
+    assert records[0].getMessage().startswith("Host offline:")
+    assert records[0].exc_info is None

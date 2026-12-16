@@ -43,11 +43,13 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections import deque
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
+from urllib.parse import urlparse
 
 from packaging.version import InvalidVersion, Version
 
@@ -63,6 +65,10 @@ from omnigent.harnesses.opencode_native.client import (
 )
 from omnigent.inner import _proc
 from omnigent.inner._proc import run_isolated
+from omnigent.onboarding.codex_auth_readiness import (
+    effective_codex_model_provider,
+    effective_custom_provider_table,
+)
 from omnigent.onboarding.provider_config import ANTHROPIC_FAMILY, GEMINI_FAMILY, OPENAI_FAMILY
 
 _logger = logging.getLogger(__name__)
@@ -189,6 +195,76 @@ _HERMES_INSTALL_HINT = "curl -fsSL https://hermes-agent.nousresearch.com/install
 DEVIN_KEY = "devin"
 
 _DEVIN_INSTALL_HINT = "curl -fsSL https://cli.devin.ai/install.sh | bash"
+
+# Genie Code CLI (``genie``) signs in by running the binary itself: its
+# onboarding picks a Databricks CLI profile and writes the provider to
+# ``~/.genie/config.toml``. Ships via a shell installer; no npm package.
+GENIE_KEY = "genie"
+
+_GENIE_INSTALL_HINT = (
+    "curl -fsSL https://github.com/databricks/genie-code-cli/releases/latest/download/install.sh"
+    " | bash"
+)
+
+
+def _genie_config() -> dict[str, Any]:
+    """Read ``$GENIE_HOME/config.toml`` (default ``~/.genie``); ``{}`` when unreadable."""
+    import tomllib
+
+    home = Path(os.environ.get("GENIE_HOME") or Path.home() / ".genie")
+    try:
+        return tomllib.loads((home / "config.toml").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def genie_onboarded() -> bool:
+    """Whether Genie Code CLI's onboarding wrote a provider to its config.
+
+    Genie has no sign-in status command; onboarding records the chosen
+    workspace as ``model_provider`` in ``$GENIE_HOME/config.toml`` (default
+    ``~/.genie``), and a headless genie has no workspace to call without it.
+    Never raises.
+
+    :returns: ``True`` when the config names a model provider, directly or
+        through its active profile.
+    """
+    return effective_codex_model_provider(_genie_config()) is not None
+
+
+def genie_workspace() -> tuple[str | None, str | None]:
+    """Return the workspace host and Databricks CLI profile genie's onboarding chose.
+
+    Reads the provider the active profile selects, as genie does, and never
+    returns credentials embedded in the URL.
+
+    :returns: ``(host, profile)``, e.g. ``("https://workspace.example.com",
+        "DEFAULT")``; either is ``None`` when the config doesn't name it or
+        its URL is malformed.
+    """
+    effective = effective_custom_provider_table(_genie_config())
+    if effective is None:
+        return None, None
+    _, provider = effective
+    base_url = provider.get("base_url")
+    host = None
+    if isinstance(base_url, str):
+        try:
+            parsed = urlparse(base_url)
+        except ValueError:
+            parsed = None
+        # Drop any "user:password@" so it can't be printed.
+        netloc = parsed.netloc.rpartition("@")[2] if parsed else ""
+        host = f"{parsed.scheme}://{netloc}" if parsed and netloc else None
+    auth = provider.get("auth")
+    args = auth.get("args") if isinstance(auth, dict) else None
+    profile = None
+    if isinstance(args, list) and "--profile" in args:
+        index = args.index("--profile") + 1
+        if index < len(args) and isinstance(args[index], str):
+            profile = args[index]
+    return host, profile
+
 
 # Anthropic recommends its native installer over ``npm install -g``: it writes
 # to a user-writable ``~/.local/bin`` and self-updates, so it sidesteps the
@@ -356,6 +432,15 @@ _HARNESS_INSTALL: dict[str, HarnessInstallSpec] = {
         install_command=("bash", "-c", _DEVIN_INSTALL_HINT),
         auth_hint="run `devin auth login` (Omnigent stores no Devin credential)",
     ),
+    GENIE_KEY: HarnessInstallSpec(
+        "Genie",
+        "genie",
+        package=None,
+        login_args=(),
+        install_hint=_GENIE_INSTALL_HINT,
+        install_command=("bash", "-c", _GENIE_INSTALL_HINT),
+        auth_hint="run `genie` and finish its sign-in (Omnigent stores no Genie credential)",
+    ),
 }
 
 
@@ -427,6 +512,7 @@ _HARNESS_NAME_TO_KEY: dict[str, str] = {
     # gates on the same binary through the catalog.
     "devin-native": DEVIN_KEY,
     "native-devin": DEVIN_KEY,
+    GENIE_KEY: GENIE_KEY,
 }
 
 
@@ -977,15 +1063,15 @@ def harness_install_spec(key: str) -> HarnessInstallSpec | None:
 
 
 def harness_cli_binary(key: str) -> str | None:
-    """Resolve the CLI selected for an install key, including Pi's path override."""
+    """Resolve the CLI selected for an install key, including Pi's and Genie's path overrides."""
     spec = harness_install_spec(key)
     if spec is None:
         return None
     command = spec.binary
-    if key == PI_KEY:
+    if key in (PI_KEY, GENIE_KEY):
         from omnigent.harness_startup_config import resolve_harness_path
 
-        command = resolve_harness_path("pi") or command
+        command = resolve_harness_path("pi" if key == PI_KEY else "genie") or command
     return resolve_cli_binary(command)
 
 
@@ -1513,11 +1599,21 @@ def harness_login(key: str) -> bool:
     spec = harness_install_spec(key)
     if spec is None or spec.login_args is None:
         return False
-    binary = resolve_cli_binary(spec.binary) if key == GEMINI_FAMILY else shutil.which(spec.binary)
+    if key == GENIE_KEY:
+        binary = harness_cli_binary(key)
+    else:
+        binary = (
+            resolve_cli_binary(spec.binary) if key == GEMINI_FAMILY else shutil.which(spec.binary)
+        )
     if binary is None:
         return False
-    argv_binary = binary if key == GEMINI_FAMILY else spec.binary
-    if harness_cli_logged_in(key):
+    argv_binary = binary if key in (GEMINI_FAMILY, GENIE_KEY) else spec.binary
+
+    def _logged_in() -> bool:
+        # Genie has no status command; its onboarding writes the provider instead.
+        return genie_onboarded() if key == GENIE_KEY else harness_cli_logged_in(key)
+
+    if _logged_in():
         return True
     try:
         # Open /dev/tty explicitly so the child process sees a real TTY even
@@ -1533,19 +1629,31 @@ def harness_login(key: str) -> bool:
             except OSError:
                 tty_fd = None
         argv = [argv_binary, *spec.login_args]
+        # Genie's onboarding opens a session in its cwd and asks to trust that
+        # folder; an empty folder keeps sign-in from trusting wherever setup ran.
+        cwd_dir = tempfile.TemporaryDirectory() if key == GENIE_KEY else None
         try:
+            cwd = cwd_dir.name if cwd_dir is not None else None
             if tty_fd is not None:
                 subprocess.run(
-                    argv, check=False, timeout=600, stdin=tty_fd, stdout=tty_fd, stderr=tty_fd
+                    argv,
+                    check=False,
+                    timeout=600,
+                    stdin=tty_fd,
+                    stdout=tty_fd,
+                    stderr=tty_fd,
+                    cwd=cwd,
                 )
             else:
-                subprocess.run(argv, check=False, timeout=600)
+                subprocess.run(argv, check=False, timeout=600, cwd=cwd)
         finally:
             if tty_fd is not None:
                 os.close(tty_fd)
+            if cwd_dir is not None:
+                cwd_dir.cleanup()
     except (OSError, subprocess.TimeoutExpired):
         return False
-    return harness_cli_logged_in(key)
+    return _logged_in()
 
 
 def harness_logout(key: str) -> bool:

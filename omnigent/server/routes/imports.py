@@ -8,6 +8,7 @@ import hashlib
 import json
 import logging
 import secrets
+import shlex
 import threading
 import time
 from collections.abc import AsyncIterator, Iterator, Mapping
@@ -25,6 +26,7 @@ from omnigent.debug_logging import add_audit_attrs, debug_event
 from omnigent.entities import CompactionData, Conversation, NewConversationItem, parse_item_data
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.host.frames import HostImportLocalByIdFrame, HostImportLocalFrame, encode_host_frame
+from omnigent.inner._subprocess_lifecycle import await_joined
 from omnigent.native.native_coding_agents import native_coding_agent_for_harness
 from omnigent.server.agent_session_scope import agent_scope_enabled, require_session_scope
 from omnigent.server.auth import LEVEL_OWNER, AuthProvider
@@ -71,12 +73,12 @@ class _ImportFailureReport:
     import_code: str
     retryable: bool
     # Extra machine-readable context (host_name, processed, total, ...).
-    details: dict[str, object] = field(default_factory=dict)
+    fields: dict[str, object] = field(default_factory=dict)
 
     def body(self) -> dict[str, object]:
         """The ``error`` payload of the buffered route's HTTP body."""
         return {
-            **self.details,
+            **self.fields,
             "error_id": self.error_id,
             "message": self.message,
             "import_code": self.import_code,
@@ -86,7 +88,7 @@ class _ImportFailureReport:
     def stream_event(self) -> dict[str, object]:
         """The stream's ``{"event": "error", ...}`` line (import code as ``code``)."""
         return {
-            **self.details,
+            **self.fields,
             "event": "error",
             "error_id": self.error_id,
             "message": self.message,
@@ -111,12 +113,12 @@ def _record_local_import_failure(exc: BaseException | None = None) -> _ImportFai
             error_id,
             extra={"error_id": error_id, "import_code": exc.import_code},
         )
-        details = {
+        fields = {
             key: value
-            for key, value in exc.details.items()
+            for key, value in exc.fields.items()
             if key not in ("import_code", "retryable", "code", "message", "event")
         }
-        return _ImportFailureReport(error_id, exc.message, exc.import_code, exc.retryable, details)
+        return _ImportFailureReport(error_id, exc.message, exc.import_code, exc.retryable, fields)
     _logger.error(
         "Local session import failed; error_id=%s",
         error_id,
@@ -276,6 +278,26 @@ class LocalImportResponse(BaseModel):
     failures: list[ImportFailureRef] = Field(default_factory=list)
 
 
+class _IncompleteImportError(LocalImportError):
+    """The import's own row exists without its external id, so that import never finished.
+
+    The external id is written last, so a crash or shutdown mid-import leaves
+    such a row. It is not counted as imported; ``--force`` replaces it.
+    """
+
+    def __init__(self, source: ImportSource, external_session_id: str) -> None:
+        command = (
+            f"{cli_invocation()} import --harness {source} "
+            f"--session {shlex.quote(external_session_id)} --force"
+        )
+        super().__init__(
+            f"This {source} session's earlier import did not finish. "
+            f"Run `{command}` to replace it.",
+            import_code=ImportErrorCode.IMPORT_INCOMPLETE,
+            code=ErrorCode.CONFLICT,
+        )
+
+
 @dataclass
 class _ImportLockEntry:
     """One process-local source lock and its active/waiting user count."""
@@ -301,9 +323,12 @@ def _import_event_line(payload: dict[str, object]) -> bytes:
     return (json.dumps(payload) + "\n").encode()
 
 
-async def _serialize_source_import(body: ImportSessionRequest) -> AsyncIterator[None]:
-    """Serialize concurrent imports for one source identity in this server."""
-    key = (body.source, body.external_session_id)
+@contextlib.asynccontextmanager
+async def _hold_import_source(
+    source: ImportSource, external_session_id: str
+) -> AsyncIterator[None]:
+    """Serialize imports of one source identity in this server, cleanup included."""
+    key = (source, external_session_id)
     with _IMPORT_LOCKS_GUARD:
         entry = _IMPORT_LOCKS.setdefault(key, _ImportLockEntry(lock=asyncio.Lock()))
         entry.users += 1
@@ -315,6 +340,20 @@ async def _serialize_source_import(body: ImportSessionRequest) -> AsyncIterator[
             entry.users -= 1
             if entry.users == 0:
                 _IMPORT_LOCKS.pop(key, None)
+
+
+async def _serialize_source_import(body: ImportSessionRequest) -> AsyncIterator[None]:
+    """Serialize concurrent imports for one source identity in this server."""
+    async with _hold_import_source(body.source, body.external_session_id):
+        yield
+
+
+async def _rollback_import(conversation_store: ConversationStore, conversation_id: str) -> None:
+    """Delete a half-written import; logged, never raised over the original error."""
+    try:
+        await conversation_store.delete_conversation(conversation_id)
+    except Exception:
+        _logger.exception("Could not roll back partial import %s", conversation_id)
 
 
 # Per-frame (inter-session) timeout: the host streams one session at a time, so
@@ -375,13 +414,13 @@ def _host_offline_error(host: Host) -> LocalImportError:
     """
     label = _host_label(host)
     updated_at = getattr(host, "updated_at", None)
-    details: dict[str, object] = {}
+    fields: dict[str, object] = {}
     name = getattr(host, "name", None)
     if isinstance(name, str):
-        details["host_name"] = name
+        fields["host_name"] = name
     if isinstance(updated_at, int):
         last_seen = max(0, now_epoch() - updated_at)
-        details["last_seen_seconds"] = last_seen
+        fields["last_seen_seconds"] = last_seen
         # A host that dropped a moment ago reads better than "0 s ago".
         seen = " (last seen just now)" if last_seen < 5 else f" (last seen {_ago(last_seen)} ago)"
     else:
@@ -399,7 +438,7 @@ def _host_offline_error(host: Host) -> LocalImportError:
         message,
         import_code=ImportErrorCode.HOST_OFFLINE,
         code=ErrorCode.CONFLICT,
-        details=details,
+        fields=fields,
     )
 
 
@@ -418,7 +457,7 @@ def _host_wrong_replica_error(host: Host, absent: WrongReplicaError) -> WrongRep
         host_id=host.host_id,
         replay_safe=absent.replay_safe,
     )
-    error.details.update(
+    error.fields.update(
         import_code=ImportErrorCode.HOST_UNREACHABLE,
         retryable=import_code_is_retryable(ImportErrorCode.HOST_UNREACHABLE),
         **({"host_name": name} if has_name else {}),
@@ -460,7 +499,7 @@ async def _stream_local_sessions_from_host(
                 raise LocalImportError(
                     f"host '{host_conn.host_id}' has sent nothing for {silent_for:.0f}s",
                     import_code=ImportErrorCode.HOST_UNREACHABLE,
-                    details={"silent_seconds": int(silent_for)},
+                    fields={"silent_seconds": int(silent_for)},
                 )
     request_id = secrets.token_hex(8)
     request_frame = (
@@ -497,7 +536,7 @@ async def _stream_local_sessions_from_host(
                     f"host '{host_conn.host_id}' stalled mid-import "
                     f"(no session within {_HOST_IMPORT_TIMEOUT_S:.0f}s)",
                     import_code=ImportErrorCode.HOST_UNRESPONSIVE,
-                    details={"silent_seconds": int(_HOST_IMPORT_TIMEOUT_S)},
+                    fields={"silent_seconds": int(_HOST_IMPORT_TIMEOUT_S)},
                 ) from exc
             if kind == "disconnected":
                 # The buffered route has always answered a dropped host 500
@@ -565,7 +604,7 @@ def _interrupted_import_error(
             "import again — sessions already imported are skipped."
         )
     elif code == ImportErrorCode.HOST_UNRESPONSIVE:
-        silent = exc.details.get("silent_seconds")
+        silent = exc.fields.get("silent_seconds")
         quiet = f" (nothing for {silent} s)" if isinstance(silent, int) else ""
         message = (
             f"{label} stopped responding {progress}{quiet}. Check that the machine is "
@@ -573,7 +612,7 @@ def _interrupted_import_error(
             "already imported are skipped."
         )
     elif code == ImportErrorCode.HOST_UNREACHABLE:
-        silent = exc.details.get("silent_seconds")
+        silent = exc.fields.get("silent_seconds")
         quiet = f" (nothing heard for {_ago(silent)})" if isinstance(silent, int) else ""
         message = (
             f"{label} isn't responding{quiet}. Check that the machine is awake and "
@@ -581,19 +620,19 @@ def _interrupted_import_error(
         )
     else:
         return exc
-    details = {
-        key: value for key, value in exc.details.items() if key not in ("import_code", "retryable")
+    fields = {
+        key: value for key, value in exc.fields.items() if key not in ("import_code", "retryable")
     }
     name = getattr(host, "name", None)
     if isinstance(name, str):
-        details["host_name"] = name
-    details.update(processed=processed, imported=imported, total=total)
+        fields["host_name"] = name
+    fields.update(processed=processed, imported=imported, total=total)
     return LocalImportError(
         message,
         import_code=code,
         code=exc.code,
         http_status=exc.http_status,
-        details=details,
+        fields=fields,
     )
 
 
@@ -711,7 +750,7 @@ def _internal_session_error(exc: BaseException) -> LocalImportError:
         _SESSION_INTERNAL_ERROR_MESSAGE,
         import_code=ImportErrorCode.INTERNAL,
         code=ErrorCode.INTERNAL_ERROR,
-        details={"error_id": error_id},
+        fields={"error_id": error_id},
     )
 
 
@@ -757,7 +796,7 @@ def _store_failures_classified(
             raise
         # Anything else is `internal` with the id of its log line.
         failure = _store_failure(classified, exc)
-        error_id = failure.details.get("error_id")
+        error_id = failure.fields.get("error_id")
         add_audit_attrs(
             import_code=failure.import_code,
             error_id=error_id if isinstance(error_id, str) else None,
@@ -792,7 +831,7 @@ def _already_imported_error(message: str, session_id: str) -> LocalImportError:
         message,
         import_code=ImportErrorCode.ALREADY_IMPORTED,
         code=ErrorCode.CONFLICT,
-        details={"session_id": session_id},
+        fields={"session_id": session_id},
     )
 
 
@@ -913,31 +952,39 @@ def create_imports_router(
         resolved_host_id = resolved_create.body.host_id
         title = (native_title or "").strip() or title_from_items(items)
         conversation_id = _import_conversation_id(source, external_session_id)
-        if replace_conversation_id == conversation_id:
-            await conversation_store.delete_conversation(
-                conversation_id, preserve_host_binding=resolved_host_id
-            )
-        try:
-            conversation = await asyncio.to_thread(
-                conversation_store.create_conversation,
-                title=title,
-                agent_id=agent_id,
-                host_id=resolved_host_id,
-                workspace=workspace,
-                conversation_id=conversation_id,
-                project_id=resolved_create.project_id,
-            )
-        except ConversationAlreadyExistsError as exc:
-            # The requested id is taken, so the row that holds the import is that id.
-            raise _already_imported_error(
-                "This source session has already been imported", conversation_id
-            ) from exc
-        try:
-            await asyncio.to_thread(
-                conversation_store.set_external_session_id,
-                conversation.id,
-                external_session_id,
-            )
+        # Set once the row exists, so a rollback knows what to delete.
+        created: list[str] = []
+
+        async def _write() -> None:
+            # A forced replacement under this same id drops the prior row first,
+            # keeping its host binding; any other prior row is dropped once this
+            # import has landed (below).
+            if replace_conversation_id == conversation_id:
+                await conversation_store.delete_conversation(
+                    conversation_id, preserve_host_binding=resolved_host_id
+                )
+            try:
+                conversation = await asyncio.to_thread(
+                    conversation_store.create_conversation,
+                    title=title,
+                    agent_id=agent_id,
+                    host_id=resolved_host_id,
+                    workspace=workspace,
+                    conversation_id=conversation_id,
+                    project_id=resolved_create.project_id,
+                )
+            except ConversationAlreadyExistsError as exc:
+                # Taken by a finished import, or by one that never got its external id.
+                existing = await asyncio.to_thread(
+                    conversation_store.get_conversation, conversation_id, label_keys=()
+                )
+                if existing is not None and existing.external_session_id is None:
+                    raise _IncompleteImportError(source, external_session_id) from exc
+                # The requested id is taken, so the row that holds the import is that id.
+                raise _already_imported_error(
+                    "This source session has already been imported", conversation_id
+                ) from exc
+            created.append(conversation.id)
             await asyncio.to_thread(
                 conversation_store.append, conversation.id, _anchor_compactions(items)
             )
@@ -954,6 +1001,8 @@ def create_imports_router(
                     conversation.id,
                     archived=True,
                 )
+            # Granted after the items: the owner's session list shows the row from
+            # here, and a row it lists before its items land reads as unread.
             if permission_store is not None and user_id is not None:
                 await asyncio.to_thread(permission_store.ensure_user, user_id)
                 await asyncio.to_thread(
@@ -962,12 +1011,37 @@ def create_imports_router(
                     conversation.id,
                     LEVEL_OWNER,
                 )
+            # Last: the external id is the dedupe key, so the source session only
+            # counts as imported once everything above has landed.
+            await asyncio.to_thread(
+                conversation_store.set_external_session_id,
+                conversation.id,
+                external_session_id,
+            )
+
+        # A cancelled caller waits for the write, so cleanup runs under the source
+        # lock and no retry can see the row before it is settled.
+        write = asyncio.ensure_future(_write())
+        try:
+            await await_joined(write)
         except Exception:
-            await conversation_store.delete_conversation(conversation.id)
+            if created:
+                await await_joined(_rollback_import(conversation_store, created[0]))
             raise
-        if replace_conversation_id is not None and replace_conversation_id != conversation.id:
+        except BaseException:
+            # A write cancelled itself (server shutdown) may still be writing in its
+            # thread, so its row is left in place. A committed replacement under the
+            # same id is kept: its original is already gone.
+            if (
+                created
+                and not write.cancelled()
+                and not (write.exception() is None and replace_conversation_id == created[0])
+            ):
+                await await_joined(_rollback_import(conversation_store, created[0]))
+            raise
+        if replace_conversation_id is not None and replace_conversation_id != created[0]:
             await conversation_store.delete_conversation(replace_conversation_id)
-        return conversation.id, title
+        return created[0], title
 
     @router.post(
         "/imports",
@@ -1007,6 +1081,9 @@ def create_imports_router(
                 conversation_store,
             )
             if not body.force:
+                if existing.external_session_id is None:
+                    # Only the import's own id is found without the external id.
+                    raise _IncompleteImportError(body.source, body.external_session_id)
                 # Matches a prior import or a native run of the same session
                 # (both record the external id), so "exists", not "imported".
                 # The id lets the CLI point at it instead of failing.
@@ -1203,80 +1280,87 @@ def create_imports_router(
             # (get_args(ImportSource), which excludes "all"), so this is a
             # concrete harness — narrow off the request's ImportSource | "all".
             source = cast(ImportSource, source)
-            try:
-                existing = await asyncio.to_thread(
-                    conversation_store.find_conversation_by_external_session_id,
-                    external_session_id,
-                )
-                if existing is not None:
-                    counts["already_imported"] += 1
-                    continue
-                # Only the transcript's conversion: a storage failure deriving from
-                # ValueError must still reach the store's classifier below.
+            # Held through the save and any cleanup, so a retry of this session in
+            # this server waits for both.
+            async with _hold_import_source(source, external_session_id):
                 try:
-                    items = [ImportItemInput.model_validate(raw).to_item() for raw in raw_items]
-                except ValueError:
+                    existing = await asyncio.to_thread(
+                        conversation_store.find_conversation_by_external_session_id,
+                        external_session_id,
+                    )
+                    if existing is not None:
+                        counts["already_imported"] += 1
+                        continue
+                    # Only the transcript's conversion: a storage failure deriving from
+                    # ValueError must still reach the store's classifier below.
+                    try:
+                        items = [
+                            ImportItemInput.model_validate(raw).to_item() for raw in raw_items
+                        ]
+                    except ValueError:
+                        _fail(
+                            external_session_id,
+                            source,
+                            "This session's data could not be imported.",
+                        )
+                        continue
+                    workspace = session.get("workspace")
+                    native_title = session.get("title")
+                    session_id, title = await _persist_import(
+                        source=source,
+                        external_session_id=external_session_id,
+                        items=items,
+                        workspace=workspace if isinstance(workspace, str) else None,
+                        user_id=user_id,
+                        native_title=native_title if isinstance(native_title, str) else None,
+                        project_id=project_id,
+                        project_explicit=False,
+                        host_id=body.host_id,
+                        archived=session.get("archived") is True,
+                        request_headers=request_headers,
+                    )
+                except OmnigentError as exc:
+                    # A create that lost the dedup race collides on the deterministic
+                    # conversation id (CONFLICT). That's the same source session, so
+                    # it's already-imported, never a failure and never a duplicate.
+                    if exc.code == ErrorCode.CONFLICT and (
+                        not isinstance(exc, LocalImportError)
+                        or exc.import_code == ImportErrorCode.ALREADY_IMPORTED
+                    ):
+                        counts["already_imported"] += 1
+                        continue
+                    if isinstance(exc, LocalImportError):
+                        code = exc.import_code
+                    elif exc.code == ErrorCode.INVALID_INPUT:
+                        code = ImportErrorCode.SESSION_UNREADABLE
+                    else:
+                        code = ImportErrorCode.INTERNAL
+                    _fail(external_session_id, source, exc.message, code)
+                    continue
+                except HTTPException:
+                    # Host authorization can change during a batch. Retain the
+                    # per-session failure handling instead of aborting the batch.
                     _fail(
-                        external_session_id, source, "This session's data could not be imported."
+                        external_session_id,
+                        source,
+                        "This session's host is no longer available to you.",
+                        ImportErrorCode.INVALID_REQUEST,
                     )
                     continue
-                workspace = session.get("workspace")
-                native_title = session.get("title")
-                session_id, title = await _persist_import(
-                    source=source,
-                    external_session_id=external_session_id,
-                    items=items,
-                    workspace=workspace if isinstance(workspace, str) else None,
-                    user_id=user_id,
-                    native_title=native_title if isinstance(native_title, str) else None,
-                    project_id=project_id,
-                    project_explicit=False,
-                    host_id=body.host_id,
-                    archived=session.get("archived") is True,
-                    request_headers=request_headers,
-                )
-            except OmnigentError as exc:
-                # A create that lost the dedup race collides on the deterministic
-                # conversation id (CONFLICT). That's the same source session, so
-                # it's already-imported, never a failure and never a duplicate.
-                if exc.code == ErrorCode.CONFLICT and (
-                    not isinstance(exc, LocalImportError)
-                    or exc.import_code == ImportErrorCode.ALREADY_IMPORTED
-                ):
-                    counts["already_imported"] += 1
+                except Exception as exc:  # noqa: BLE001 - one session's failure must not end the batch
+                    # Storage errors (gRPC, DB driver, encryption) are not
+                    # OmnigentErrors. One that escapes ends the stream mid-body,
+                    # which the browser reports as a bare "network error".
+                    failure = _store_failure(_classify_store_error(conversation_store, exc), exc)
+                    error_id = failure.fields.get("error_id")
+                    _fail(
+                        external_session_id,
+                        source,
+                        failure.message,
+                        failure.import_code,
+                        error_id if isinstance(error_id, str) else None,
+                    )
                     continue
-                if isinstance(exc, LocalImportError):
-                    code = exc.import_code
-                elif exc.code == ErrorCode.INVALID_INPUT:
-                    code = ImportErrorCode.SESSION_UNREADABLE
-                else:
-                    code = ImportErrorCode.INTERNAL
-                _fail(external_session_id, source, exc.message, code)
-                continue
-            except HTTPException:
-                # Host authorization can change during a batch. Retain the
-                # per-session failure handling instead of aborting the batch.
-                _fail(
-                    external_session_id,
-                    source,
-                    "This session's host is no longer available to you.",
-                    ImportErrorCode.INVALID_REQUEST,
-                )
-                continue
-            except Exception as exc:  # noqa: BLE001 - one session's failure must not end the batch
-                # Storage errors (gRPC, DB driver, encryption) are not
-                # OmnigentErrors. One that escapes ends the stream mid-body,
-                # which the browser reports as a bare "network error".
-                failure = _store_failure(_classify_store_error(conversation_store, exc), exc)
-                error_id = failure.details.get("error_id")
-                _fail(
-                    external_session_id,
-                    source,
-                    failure.message,
-                    failure.import_code,
-                    error_id if isinstance(error_id, str) else None,
-                )
-                continue
             counts["imported"] += 1
             yield ImportedSessionRef(session_id=session_id, title=title)
         # Fold in sessions the host enumerated but couldn't read. Newer hosts send
@@ -1369,7 +1453,7 @@ def create_imports_router(
             _finish(report)
             return JSONResponse(
                 status_code=exc.http_status,
-                content={"error": {**exc.details, **report.body(), "code": exc.code}},
+                content={"error": {**exc.fields, **report.body(), "code": exc.code}},
             )
         except Exception as exc:  # noqa: BLE001 - classified body instead of a bare 500
             report = _record_local_import_failure(exc)

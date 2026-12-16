@@ -149,6 +149,13 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   default or the user's Codex config), Ask for approval, Approve for me, Full
   Access, Read Only, and Bypass approvals & sandbox; a running session offers
   Ask for approval, Approve for me, and Full Access.
+  With Smart Routing as the harness, New Chat offers Auto review (the default:
+  the routed CLI starts in its automatic-review mode) and Manual, which sends
+  `automatic_approval: false` so the server starts the routed CLI in its explicit
+  manual mode (Claude Code `--permission-mode default`, Codex Ask for approval)
+  rather than whatever the CLI's own settings default to. The pick is
+  remembered under `smart-routing`; servers without the choice show the locked
+  Default row and receive no field.
 - `permissions-command`: in Codex native sessions, `/permissions` opens the
   composer's approval-mode menu instead of Codex's own popup. Other sessions,
   including Claude Code (whose `/permissions` edits tool rules) and Devin, don't
@@ -416,8 +423,7 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   Without it, the button starts macOS Dictation in the message box on a Mac,
   which then uses its own Dictation controls, and is absent elsewhere.
 - `send-shortcut`: Enter or Mod+Enter, chosen in settings; only one gesture sends.
-  Shift+Enter and Alt/Option+Enter insert a newline in both composers. The
-  Inbox reply box follows the same shortcut.
+  Shift+Enter and Alt/Option+Enter insert a newline in both composers.
 - `blocked-start`: hovering or focusing disabled Start explains the missing
   setup. Clicking, tapping, or trying to submit pins that explanation until
   dismissed or the missing setup is completed.
@@ -453,9 +459,20 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   agent will read it after its current step. The note wraps on narrow chats
   without shifting the bubble on hover. On touch, these details stay visible
   until read. Reading the message restores full opacity and removes the note.
+- `saved-send-waiting`: a message the server accepted and saved but the agent
+  hasn't taken yet stays in place after the agent's turn ends, marked "Will be
+  delivered when the agent is ready". It shows the same way after a reload or on
+  another device, and becomes a normal message once the agent takes it. Stop
+  removes it, except in native terminal sessions.
 - `host-offline-hold`: a message sent to a native session whose host is offline
   waits in the queue as "Waiting for host", ahead of other queued messages, and
   sends once the host reconnects; no failed turn is recorded.
+- `sandbox-start-hold`: a message sent while a managed session's sandbox is
+  still starting (at create, or waking a stopped sandbox) waits in the queue as
+  "Waiting for sandbox" and is sent again on its own until the sandbox is up,
+  even after switching to another session.
+  If the sandbox fails to launch, or is still starting after 20 minutes, the
+  message stays queued with an error and a Retry; no failed turn is recorded.
 - `rate-limited-send`: a message the server refuses with a rate limit (429)
   stays in the transcript as the user's own pending message, with a spinner and
   "Rate limited, retrying in N s", and sends again by itself after the server's
@@ -479,6 +496,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   Send now interrupts the turn and compacts. During compaction, queued messages
   wait in the web queue; immediate sends are retained by the Pi integration.
 - `draft-persistence`: unsent text survives arriving messages and prompts.
+  New session's text and "@"-tags also survive a reload of the same tab or
+  window for the same signed-in user, such as the desktop app's automatic
+  refresh; attachments and picker choices do not.
 - `prompt-history`: Up starts history recall only from empty text in an existing
   session. Up/Down at the text boundaries browse recalled messages; editing one
   returns to normal caret navigation. Whitespace and queued messages recalled
@@ -602,6 +622,8 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   Claude SDK `/compact` still operates on the existing client's context.
   `/effort default` restores the harness's default. This is the in-session
   dial, distinct from the new-session composer's effort choice.
+- For a `genie` session, open configuration: it offers effort only, with no
+  model picker, because Genie Code CLI runs the model its own sign-in chose.
 - Press Ctrl+Shift+M (Ctrl on every platform) to open the model picker without
   the gear; press Ctrl+Shift+L to focus the message box.
 - In a new native session on a managed sandbox, open the model picker while it
@@ -647,6 +669,8 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   (or the last queued message). While writing a draft, Up stops at the top.
 - With a native session's host offline, send a message; it waits in the queue
   as "Waiting for host" until the host reconnects.
+- While a managed session's sandbox is still starting, send a message; it waits
+  in the queue as "Waiting for sandbox" and is sent once the sandbox is up.
 - With an unreachable session, type a message: the box accepts it, Send
   stays disabled, Enter shows "The session is offline. Reconnect it to send."
   and the draft remains; once reconnected, Send delivers it.
@@ -701,6 +725,10 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
 
 **New-session composer** (landing page, or New session):
 
+- Open the full-page New session with no project: the brand logo sits above a
+  time-of-day greeting. With Factory available, choose an idea card under
+  **Build your Agent Factory**: it replaces the draft and focuses the composer
+  without sending (`web/src/shell/NewChatDialog.linkedPrompt.test.tsx`).
 - **Add nested agent** opens this composer scoped to the source session, with
   that session's sandbox preselected. See [sibling entry points](sessions.md#how-to-get-to-it-user-pov).
   If creation is rejected, the same composer restores the prompt and attachments.
@@ -714,6 +742,10 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   deployment stays under its mount path. Browser proof:
   `tests/browser_ui/chat/test_prompt_url.py`; router and draft edge cases:
   `web/src/shell/NewChatDialog.test.tsx` (`prompt URL handoff`).
+- Type a prompt in New session, inside a project or not, and reload without
+  sending. The text and its "@"-tags come back. Browser proof:
+  `tests/browser_ui/chat/test_prompt_url.py::test_unsent_new_session_prompt_survives_page_reload`;
+  reload edge cases: `web/src/shell/NewChatDialog.linkedPrompt.test.tsx`.
 - From the Inbox, expand an Omni Advisor suggestion and click one of its action
   buttons. The New Chat composer opens with the action's prompt as an editable
   draft, through the same one-time handoff token; nothing is sent until Send.
@@ -735,7 +767,8 @@ and opens the composer with its prompt`).
 - Hover the host chip to see the selected host or sandbox and its connection.
 - Pick a harness, then open its configuration for model, effort (Codex, Claude,
   Pi, Devin), and permission mode before the session exists. Ctrl+Shift+M also
-  opens the agent/model picker here.
+  opens the agent/model picker here. Genie is under **Other…** and shows no
+  model list; like the other Agent SDK harnesses, it has no effort choice here.
 - Press Ctrl+Alt+M or Ctrl+Alt+E to cycle models or effort before launch.
   The menu previews the choice briefly while focus stays in the message box.
 - With a managed sandbox selected and no connected host, the model picker lists
@@ -1365,6 +1398,14 @@ node --test e2e/desktop_dictation_availability.e2e.js`): no mic against a
   `web/src/hooks/useReleaseHostHeldSends.test.tsx`. Manually: stop a native
   session's host, send, and expect a "Waiting for host" queue row with no
   failed turn; restart the host and expect the message to be sent once.
+- **`sandbox-start-hold`:** no browser-level coverage.
+  `tests/server/integration/test_host_session_binding.py::test_message_that_outwaits_a_sandbox_launch_is_refused_without_being_recorded`
+  and `tests/server/integration/test_managed_wake_routing.py::test_message_that_outwaits_a_wake_is_refused_without_being_recorded`
+  (plain `uv run pytest`) check that a held send is refused as
+  `sandbox_starting` with nothing recorded; the hold, resend timer and failure
+  paths have component coverage in `web/src/store/chatStore.test.ts`. Manually:
+  send to a managed session while its sandbox provisions, switch to another
+  session, and expect the message to be sent once the sandbox is up.
 - **`browser-pointer-queue`, desktop:** manually hold an agent turn open, then
   send a normal composer follow-up and two pointer instructions (Send and Enter).
   With Always steer off, all three stay queued and the popup says "Queued for
