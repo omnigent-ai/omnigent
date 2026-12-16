@@ -127,7 +127,10 @@ async def test_the_reset_hook_closes_a_tcp_viewer_with_a_reset() -> None:
     """On TCP the hook sets a zero linger before aborting, so close() drops unsent output."""
     import socket
     import struct
+    import sys
 
+    # Windows declares struct linger's fields as u_short; elsewhere they are int.
+    linger_format = "HH" if sys.platform == "win32" else "ii"
     config = uvicorn.Config(_app, **uvicorn_tunnel_kwargs())
     config.load()
     protocol = config.ws_protocol_class(config=config, server_state=ServerState(), app_state={})
@@ -144,7 +147,14 @@ async def test_the_reset_hook_closes_a_tcp_viewer_with_a_reset() -> None:
 
         def abort(self) -> None:
             lingers.append(
-                struct.unpack("ii", server_side.getsockopt(socket.SOL_SOCKET, socket.SO_LINGER, 8))
+                struct.unpack(
+                    linger_format,
+                    server_side.getsockopt(
+                        socket.SOL_SOCKET,
+                        socket.SO_LINGER,
+                        struct.calcsize(linger_format),
+                    ),
+                )
             )
             self.aborted = True
 
