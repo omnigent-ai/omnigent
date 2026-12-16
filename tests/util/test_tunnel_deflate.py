@@ -26,6 +26,8 @@ def _negotiate() -> tuple[PerMessageDeflate, PerMessageDeflate]:
     offered = client_factory.get_request_params()
     response_params, server = ServerPerMessageDeflateFactory().process_request_params(offered, [])
     client = client_factory.process_response_params(response_params, [])
+    assert isinstance(client, PerMessageDeflate)
+    assert isinstance(server, PerMessageDeflate)
     return client, server
 
 
@@ -84,14 +86,12 @@ def test_continuation_frames_follow_their_message() -> None:
     small = client.encode(frames.Frame(frames.OP_TEXT, _event(6), fin=False))
     small_end = client.encode(frames.Frame(frames.OP_CONT, _event(7), fin=True))
     assert small.rsv1
-    decoded = (
-        server.decode(raw_start, max_size=None).data + server.decode(raw_end, max_size=None).data
-    )
-    assert bytes(decoded) == first + b"tail"
-    decoded = (
-        server.decode(small, max_size=None).data + server.decode(small_end, max_size=None).data
-    )
-    assert bytes(decoded) == _event(6) + _event(7)
+
+    def receive(*parts: frames.Frame) -> bytes:
+        return b"".join(bytes(server.decode(part, max_size=None).data) for part in parts)
+
+    assert receive(raw_start, raw_end) == first + b"tail"
+    assert receive(small, small_end) == _event(6) + _event(7)
 
 
 async def test_live_connection_negotiates_deflate_and_delivers_every_message() -> None:
@@ -112,7 +112,7 @@ async def test_live_connection_negotiates_deflate_and_delivers_every_message() -
         _event(3).decode(),
     ]
     async with websockets.asyncio.server.serve(handler, "127.0.0.1", 0, max_size=None) as srv:
-        port = srv.sockets[0].getsockname()[1]
+        port = next(iter(srv.sockets)).getsockname()[1]
         async with websockets.asyncio.client.connect(
             f"ws://127.0.0.1:{port}", extensions=tunnel_client_extensions(), max_size=None
         ) as ws:

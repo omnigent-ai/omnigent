@@ -22,13 +22,17 @@ the reads; and during the reads, neither the stream nor the listing goes quiet f
 longer than the limit. The stream gap is sampled on a clock, so a freeze counts for
 as long as it lasts, not once per delta.
 
-Run: uv run --no-sync pytest tests/e2e/test_large_binary_reads_keep_session_stream_live_e2e.py -v -s
+Run:
+
+    uv run --no-sync pytest \
+        tests/e2e/test_large_binary_reads_keep_session_stream_live_e2e.py -v -s
 """
 
 from __future__ import annotations
 
 import base64
 import bisect
+import itertools
 import json
 import math
 import os
@@ -38,6 +42,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
+from typing import Any
 
 import httpx
 import yaml
@@ -165,14 +170,14 @@ def _staleness_ticks(arrivals: list[float], start: float, end: float) -> list[fl
     return ticks
 
 
-def _stream_metrics(arrivals: list[float], start: float, end: float) -> dict[str, object]:
+def _stream_metrics(arrivals: list[float], start: float, end: float) -> dict[str, Any]:
     """Stream health over ``[start, end]``: deltas received, staleness and event gaps."""
     lo = bisect.bisect_left(arrivals, start)
     hi = bisect.bisect_right(arrivals, end)
     during = arrivals[lo:hi]
     # Event-to-event gaps, including the gap from the last delta before the window.
     seq = arrivals[max(lo - 1, 0) : hi + 1]
-    event_gaps = [later - earlier for earlier, later in zip(seq, seq[1:])]
+    event_gaps = [later - earlier for earlier, later in itertools.pairwise(seq)]
     ticks = _staleness_ticks(arrivals, start, end)
     return {
         "label": "session stream during 8 MiB reads",
