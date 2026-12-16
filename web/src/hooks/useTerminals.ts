@@ -3,7 +3,9 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { authenticatedFetch } from "../lib/identity";
 import { useSessionRunnerOnline } from "@/hooks/RunnerHealthProvider";
+import { ApiError } from "@/lib/apiError";
 import { isPageHiding } from "@/lib/pageLifecycle";
+import { isLastingRefusal } from "@/lib/queryRetry";
 import { isTempConvId } from "@/lib/tempConversationId";
 import { randomUUID } from "@/lib/randomUUID";
 import {
@@ -149,33 +151,30 @@ interface UseTerminalsResult {
  * adds no steady-state polling.
  */
 export const PENDING_RECONCILE_INTERVAL_MS = 2500;
+// Reconnect triggers its own read. Keep a fallback inside the 10 s resume
+// window in case liveness lags and the terminal's created event was missed.
+const OFFLINE_RECONCILE_INTERVAL_MS = 5_000;
 
 /**
  * Decide the React Query ``refetchInterval`` for the terminals query.
  *
- * Returns :data:`PENDING_RECONCILE_INTERVAL_MS` only while the runner
- * reports the agent terminal is spinning up (*reconcileWhilePending*) and it
- * is not visible; ``false`` (no polling) the instant the agent terminal lands or
- * pending clears. A user shell does not satisfy the pending agent-terminal
- * launch and must not stop reconciliation.
- *
- * :param reconcileWhilePending: Whether the runner reports a terminal
- *     spinning up (``terminalPending``).
- * :param agentTerminalAvailable: Whether the agent terminal is in the cache.
- * :returns: Poll interval in ms, or ``false`` to disable polling.
+ * Only a known-offline runner slows the poll. A user shell does not satisfy
+ * the pending agent-terminal launch and must not stop reconciliation.
  */
 export function terminalsReconcileInterval(
   reconcileWhilePending: boolean,
   agentTerminalAvailable: boolean,
+  runnerOnline?: boolean,
 ): number | false {
-  return reconcileWhilePending && !agentTerminalAvailable ? PENDING_RECONCILE_INTERVAL_MS : false;
+  if (!reconcileWhilePending || agentTerminalAvailable) return false;
+  return runnerOnline === false ? OFFLINE_RECONCILE_INTERVAL_MS : PENDING_RECONCILE_INTERVAL_MS;
 }
 
 interface UseTerminalsOptions {
   /**
    * When ``true`` (the runner is auto-creating the agent terminal — see
-   * ``terminalPending``), poll :func:`fetchTerminals` every
-   * :data:`PENDING_RECONCILE_INTERVAL_MS` until the agent terminal appears.
+   * ``terminalPending``), poll :func:`fetchTerminals` until the agent terminal
+   * appears or access is refused.
    *
    * The query is otherwise fetch-once + live-SSE-delta driven. A single
    * missed ``session.resource.created`` delta (e.g. dropped through the
@@ -261,7 +260,9 @@ async function readTerminalList(
     { signal },
   );
   if (SOFT_TERMINAL_LIST_STATUSES.has(res.status)) return null;
-  if (!res.ok) throw new Error(`terminals fetch failed: ${res.status} ${res.statusText}`);
+  if (!res.ok) {
+    throw new ApiError(`terminals fetch failed: ${res.status} ${res.statusText}`, res.status, null);
+  }
   const json = (await res.json()) as { data?: unknown };
   const rows = Array.isArray(json.data) ? json.data : [];
   const out: TerminalInfo[] = [];
@@ -596,14 +597,15 @@ export function useTerminals(
     staleTime: Infinity,
     // One light retry covers a transient network blip during the
     // initial load without hammering an unreachable runner.
-    retry: 1,
+    retry: (failureCount, failure) => failureCount < 1 && !isLastingRefusal(failure),
     // Self-heal a missed ``session.resource.created`` while a terminal is
     // spinning up: poll the authoritative endpoint until the agent pane
     // appears, then stop. User shells are unrelated and do not satisfy it.
     refetchInterval: (query) =>
       terminalsReconcileInterval(
-        reconcileWhilePending,
+        reconcileWhilePending && !isLastingRefusal(query.state.error),
         findAgentTerminal(query.state.data ?? []) !== null,
+        runnerOnline,
       ),
   });
   // The poll corrects the SSE-driven list ONLY on runner-liveness edges — it
