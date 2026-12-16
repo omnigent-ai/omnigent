@@ -9,6 +9,7 @@ import { SANDBOX_HOST_CHOICE } from "@/lib/hostPreferences";
 import type { ProjectLaunchDefaults } from "@/lib/projectLaunchPreferences";
 import {
   initialPrefillState,
+  projectMcpRegistryServices,
   projectPrefillStep,
   projectRepository,
   withProjectLaunchDefaults,
@@ -383,6 +384,26 @@ describe("withProjectLaunchDefaults", () => {
     expect(
       withProjectLaunchDefaults({}, { hostId: "host_2", workspace: "/repos/working-dir-b" }),
     ).toEqual({ hostId: "host_2", workspace: "/repos/working-dir-b" });
+  });
+});
+
+describe("projectMcpRegistryServices", () => {
+  it.each<[string, unknown, string[] | undefined]>([
+    ["no default", undefined, undefined],
+    ["a malformed value", "tracker", undefined],
+    ["a default of none", [], []],
+    ["ids in stored order, without repeats or non-strings", ["b", "a", 3, "", "b"], ["b", "a"]],
+  ])("reads %s", (_label, value, expected) => {
+    expect(projectMcpRegistryServices(value)).toEqual(expected);
+  });
+
+  it("lets a last start's MCP services replace the stored ones", () => {
+    expect(
+      withProjectLaunchDefaults({ mcpRegistryServices: ["tracker"] }, { mcpRegistryServices: [] }),
+    ).toEqual({ mcpRegistryServices: [] });
+    expect(withProjectLaunchDefaults({ mcpRegistryServices: ["tracker"] }, {})).toEqual({
+      mcpRegistryServices: ["tracker"],
+    });
   });
 });
 

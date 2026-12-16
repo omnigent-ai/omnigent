@@ -237,6 +237,7 @@ import {
 import {
   initialPrefillState,
   prefillDone,
+  projectMcpRegistryServices,
   projectPrefillStep,
   projectRepository,
   withProjectLaunchDefaults,
@@ -246,6 +247,7 @@ import {
 import { getCliServerUrl, getOmnigentHostConfig, getOmnigentServerIdentity } from "@/lib/host";
 import { quoteShellArgument } from "@/lib/shell";
 import { readLastAgentId, writeLastAgentId } from "@/lib/agentPreferences";
+import { readLastMcpServices } from "@/lib/mcpPreferences";
 import {
   onProjectLaunchDefaultsCleared,
   readProjectLaunchDefaults,
@@ -2654,6 +2656,7 @@ function NewChatLandingContent({
           effort: c.effort,
           sandboxProvider: c.sandbox_provider,
           repository: projectRepository(c.repository),
+          mcpRegistryServices: projectMcpRegistryServices(c.mcp_registry_services),
         }
       : {};
     return withProjectLaunchDefaults(stored, projectLaunch);
@@ -3063,11 +3066,21 @@ function NewChatLandingContent({
   const mcpRegistryEnabled = info !== "loading" && !!info.enabled_connections?.includes("mcp");
   const {
     selected: mcpRegistryServices,
-    toggle: toggleMcpRegistryService,
+    toggle: rememberMcpRegistryToggle,
+    seed: seedMcpRegistryServices,
     catalog: mcpRegistryCatalog,
     selectionError: mcpSelectionError,
     servicesForLaunch: mcpServicesForLaunch,
   } = useMcpRegistrySelection(restoredDraft?.mcpRegistryServices, mcpRegistryEnabled);
+  // Whether the MCP selection changed by hand during this visit, before its project seed.
+  const mcpPickedRef = useRef(false);
+  const toggleMcpRegistryService = useCallback(
+    (id: string, next: boolean) => {
+      mcpPickedRef.current = true;
+      rememberMcpRegistryToggle(id, next);
+    },
+    [rememberMcpRegistryToggle],
+  );
   const smartRoutingEnabled = info !== "loading" && info.smart_routing_enabled;
   // Which router can answer a pick. The external AI-Gateway router only covers
   // a family the host runs through the gateway; the built-in judge covers any
@@ -3638,6 +3651,45 @@ function NewChatLandingContent({
     seededConfigSigRef.current = prefillConfigSig;
     setPrefill(initialPrefillState(projectParam));
   }, [projectParam, prefill.project, prefillConfigSig]);
+
+  // Seed the MCP picker from the project's default, or its last start, once each
+  // time a project's composer opens and again when its stored defaults change.
+  // The project of the draft this mount restored, read before this visit parks its own.
+  const restoredDraftProjectRef = useRef(landingDraft === null ? null : landingDraft.project);
+  const mcpSeedRef = useRef<
+    { project: string; signature: string | null; mounted: boolean } | undefined
+  >(undefined);
+  useEffect(() => {
+    let seeded = mcpSeedRef.current;
+    if (seeded === undefined || seeded.project !== projectParam) {
+      // Picks from here on belong to this project's visit.
+      if (seeded !== undefined) mcpPickedRef.current = false;
+      seeded = { project: projectParam, signature: null, mounted: seeded === undefined };
+      mcpSeedRef.current = seeded;
+    }
+    if (prefillConfigSig === null || seeded.signature === prefillConfigSig) return;
+    const firstSeed = seeded.signature === null;
+    seeded.signature = prefillConfigSig;
+    const services = prefillConfig?.mcpRegistryServices;
+    if (!firstSeed) {
+      // Like the reset above, a change to the stored defaults replaces a pick.
+      mcpPickedRef.current = false;
+      seedMcpRegistryServices(services ?? readLastMcpServices());
+      return;
+    }
+    // A pick made while this project's defaults loaded wins over them.
+    if (mcpPickedRef.current) return;
+    const draftProject = seeded.mounted ? restoredDraftProjectRef.current : null;
+    // A draft restored for this project keeps its own selection.
+    if (draftProject === projectParam) return;
+    if (services !== undefined) {
+      seedMcpRegistryServices(services);
+    } else if (!seeded.mounted || draftProject !== null) {
+      // An in-place switch, or a draft from another project, leaves another project's
+      // selection in the picker; without a default, fall back to the remembered one.
+      seedMcpRegistryServices(readLastMcpServices());
+    }
+  }, [projectParam, prefillConfigSig, prefillConfig, seedMcpRegistryServices]);
 
   // Record the config the machine settled from, once it's loaded and the
   // machine is done, so the reseed effect above can spot a later change to it
@@ -7289,6 +7341,10 @@ function NewChatLandingContent({
               : {}),
             hostId: sandboxSelected ? SANDBOX_HOST_CHOICE : (selectedHostId ?? undefined),
             workspace: sandboxSelected ? undefined : workspaceTrimmed,
+            // Only a selection checked against the catalog is the project's to carry.
+            ...(mcpRegistryEnabled && !mcpRegistryCatalog.loading && !mcpRegistryCatalog.error
+              ? { mcpRegistryServices: mcpServicesForLaunch }
+              : {}),
           },
           storedProjectConfig ?? {},
         );

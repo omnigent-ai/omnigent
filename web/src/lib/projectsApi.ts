@@ -73,6 +73,12 @@ export interface ProjectConfig {
    * model's ladder. Unset = the harness's own configured effort.
    */
   effort?: string;
+  /**
+   * MCP registry services new sessions in the project start with, pre-selected
+   * in the composer's MCP picker (e.g. `["tracker"]`; `[]` = none). Unset = the
+   * picker's remembered selection.
+   */
+  mcp_registry_services?: string[];
 }
 
 /** A first-class project. Mirrors the `ProjectObject` response shape. */

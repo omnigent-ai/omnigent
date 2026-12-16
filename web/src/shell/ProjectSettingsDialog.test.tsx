@@ -14,6 +14,7 @@ import {
   writeProjectLaunchDefaults,
 } from "@/lib/projectLaunchPreferences";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { registryRequest } from "@/lib/mcpRegistry";
 
 const { factoryEnabledMock, serverInfoMock } = vi.hoisted(() => ({
   factoryEnabledMock: {
@@ -25,6 +26,7 @@ const { factoryEnabledMock, serverInfoMock } = vi.hoisted(() => ({
       managed_sandboxes_enabled: false,
       sandbox_provider: null,
       features: { factory: true },
+      enabled_connections: [] as string[],
     },
   },
 }));
@@ -83,6 +85,10 @@ function pickerAgent(overrides: Record<string, unknown> = {}) {
     ...overrides,
   };
 }
+vi.mock("@/lib/mcpRegistry", () => ({
+  authorizeRegistryService: vi.fn(),
+  registryRequest: vi.fn(),
+}));
 vi.mock("@/lib/CapabilitiesContext", () => ({
   useServerInfo: () => serverInfoMock.value,
 }));
@@ -134,6 +140,7 @@ beforeEach(() => {
     managed_sandboxes_enabled: false,
     sandbox_provider: null,
     features: { factory: true },
+    enabled_connections: [],
   };
   getProjectMock.mockReset();
   updateMock.mockReset();
@@ -461,6 +468,7 @@ describe("ProjectSettingsDialog", () => {
       managed_sandboxes_enabled: false,
       sandbox_provider: null,
       features: { factory: false },
+      enabled_connections: [],
     };
     getProjectMock.mockResolvedValue({
       id: "p_1",
@@ -1052,5 +1060,99 @@ describe("ProjectSettingsDialog", () => {
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     expect(updateMock).not.toHaveBeenCalled();
     expect(readProjectLaunchDefaults("p_1", {})).toEqual(launch);
+  });
+});
+
+describe("ProjectSettingsDialog MCP services", () => {
+  beforeEach(() => {
+    serverInfoMock.value = { ...serverInfoMock.value, enabled_connections: ["mcp"] };
+    vi.mocked(registryRequest).mockReset();
+    vi.mocked(registryRequest).mockResolvedValue({
+      data: [
+        { id: "tracker", title: "Tracker", connected: true },
+        { id: "notes", title: "Notes", connected: true },
+      ],
+    });
+  });
+
+  function chooseMcpMode(name: "No default" | "Choose services") {
+    fireEvent.pointerDown(screen.getByTestId("project-settings-mcp-mode"), {
+      button: 0,
+      pointerType: "mouse",
+    });
+    fireEvent.click(screen.getByRole("option", { name }));
+  }
+
+  async function saved(): Promise<ProjectConfig> {
+    fireEvent.click(screen.getByTestId("project-settings-save"));
+    await waitFor(() => expect(updateMock).toHaveBeenCalledOnce());
+    return updateMock.mock.calls[0][1];
+  }
+
+  it("is hidden when the server offers no MCP registry, keeping a saved default", async () => {
+    serverInfoMock.value = { ...serverInfoMock.value, enabled_connections: [] };
+    const config = { use_worktree: true, mcp_registry_services: ["tracker"] };
+    getProjectMock.mockResolvedValue({ id: "p_1", name: "Work", config });
+    // A last start's selection fills the hidden field, but mustn't replace the saved one.
+    writeProjectLaunchDefaults("p_1", { mcpRegistryServices: [] }, config);
+    renderDialog();
+    await waitFor(() =>
+      expect(screen.getByTestId("project-settings-worktree")).toHaveAttribute(
+        "data-state",
+        "checked",
+      ),
+    );
+    expect(screen.queryByTestId("project-settings-mcp")).toBeNull();
+    expect((await saved()).mcp_registry_services).toEqual(["tracker"]);
+    expect(registryRequest).not.toHaveBeenCalled();
+  });
+
+  it("retries a failed catalog read without saving the settings", async () => {
+    vi.mocked(registryRequest).mockRejectedValueOnce(new Error("Registry unavailable"));
+    getProjectMock.mockResolvedValue({
+      id: "p_1",
+      name: "Work",
+      config: { mcp_registry_services: ["tracker"] },
+    });
+    renderDialog();
+    fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+    expect(await screen.findByRole("switch", { name: "Tracker" })).toBeChecked();
+    expect(updateMock).not.toHaveBeenCalled();
+  });
+
+  it("saves the chosen services for new chats", async () => {
+    getProjectMock.mockResolvedValue({
+      id: "p_1",
+      name: "Work",
+      config: { mcp_registry_services: ["tracker"] },
+    });
+    renderDialog();
+    await waitFor(() => expect(screen.getByRole("switch", { name: "Tracker" })).toBeChecked());
+    fireEvent.click(screen.getByRole("switch", { name: "Notes" }));
+    await waitFor(() => expect(screen.getByRole("switch", { name: "Notes" })).toBeChecked());
+    expect((await saved()).mcp_registry_services).toEqual(["tracker", "notes"]);
+  });
+
+  it("stores an empty default and removes it with No default", async () => {
+    getProjectMock.mockResolvedValue({ id: "p_1", name: "Work", config: {} });
+    renderDialog();
+    await waitFor(() => expect(screen.getByTestId("project-settings-mcp-mode")).toBeEnabled());
+    expect(screen.getByTestId("project-settings-mcp-mode")).toHaveTextContent("No default");
+    expect(screen.queryByTestId("project-settings-mcp-services")).toBeNull();
+    chooseMcpMode("Choose services");
+    expect(await screen.findByText("New chats start with no MCP services")).toBeVisible();
+    expect((await saved()).mcp_registry_services).toEqual([]);
+
+    cleanup();
+    updateMock.mockClear();
+    getProjectMock.mockResolvedValue({
+      id: "p_1",
+      name: "Work",
+      config: { mcp_registry_services: ["tracker"] },
+    });
+    renderDialog();
+    await waitFor(() => expect(screen.getByRole("switch", { name: "Tracker" })).toBeChecked());
+    chooseMcpMode("No default");
+    expect("mcp_registry_services" in (await saved())).toBe(false);
   });
 });
