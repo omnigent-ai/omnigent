@@ -44,7 +44,6 @@ from omnigent.onboarding.sandboxes.registry import (
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
 from omnigent.server.managed_hosts import (
-    ACA_MANAGED_TOKEN_TTL_S,
     BOXLITE_MANAGED_TOKEN_TTL_S,
     DAYTONA_MANAGED_TOKEN_TTL_S,
     ISLO_MANAGED_TOKEN_TTL_S,
@@ -1338,7 +1337,8 @@ def test_parse_aca_config_builds_a_launcher_with_the_validated_block() -> None:
     assert cfg.provider == "aca"
     assert cfg.managed_launch_supported is True
     assert cfg.stop_on_archive is True
-    assert cfg.token_ttl_s == ACA_MANAGED_TOKEN_TTL_S
+    # The registry entry declares the 7-day launch-token window.
+    assert cfg.token_ttl_s == 7 * 24 * 3600
     launcher = cfg.launcher_factory()
     assert isinstance(launcher, AcaSandboxLauncher)
     assert launcher.capabilities.resume_stopped

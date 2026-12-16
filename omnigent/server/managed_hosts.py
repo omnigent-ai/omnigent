@@ -138,21 +138,6 @@ stores into ``create_app``):
            api_token_env: GENSEE_CONTROLLER_API_TOKEN
            workspace_root: /mnt/gensee-tclone/workspaces
            env: [OPENAI_API_KEY, GIT_TOKEN]  # SERVER env var NAMES injected
-         aca:                     # optional block (provider: aca); each key
-                                  # falls back to OMNIGENT_ACA_<KEY>
-           subscription_id: 00000000-0000-0000-0000-000000000000
-           resource_group: omnigent-sandboxes
-           sandbox_group: omnigent
-           region: westus3
-           image: ghcr.io/omnigent-ai/omnigent-host:latest  # default: official
-           # disk_image_id: <id>             # skip the one-time image import
-           cpu_millicores: 2000              # default 2000
-           memory_mib: 4096                  # default 4096
-           disk_gib: 40                      # default 40
-           auto_suspend_s: 1800              # default 1800; >= 2x keepalive
-           env: [ANTHROPIC_API_KEY]          # SERVER env var NAMES injected
-           # egress_policy: {...}            # raw ACA egressPolicy object
-           # vnet_connection: my-vnet        # sandbox group VNet connection
          lambda_microvm:          # optional block (provider: lambda_microvm)
            region: us-east-1                 # AWS region (default: ambient boto3)
            image_identifier: arn:aws:lambda:us-east-1:123:microvm-image:omnigent-host
@@ -392,11 +377,6 @@ OPENSHELL_MANAGED_TOKEN_TTL_S = 7 * 24 * 3600
 # reconnects while still expiring tokens of Pods nobody deleted. A relaunch
 # mints a fresh token (and the per-Pod token Secret is replaced).
 KUBERNETES_MANAGED_TOKEN_TTL_S = 7 * 24 * 3600
-
-# Launch-token lifetime for the YAML aca path. ACA sandboxes have no lifetime
-# cap and suspend when idle, so the bound is policy: the same 7-day window as
-# Islo. A wake rotates the token.
-ACA_MANAGED_TOKEN_TTL_S = 7 * 24 * 3600
 
 # The cwsandbox launch-token TTL is NOT a constant: CW Sandbox's lifetime is
 # operator-overridable (OMNIGENT_CWSANDBOX_MAX_LIFETIME_S), so the TTL is
@@ -2464,7 +2444,7 @@ def _parse_single_provider_sandbox_config(raw: dict[str, object]) -> ManagedSand
         token_ttl_s = managed_token_ttl_s()
     elif provider == "aca":
         launcher_factory = _aca_launcher_factory(_parse_provider_section(raw, "aca"))
-        token_ttl_s = ACA_MANAGED_TOKEN_TTL_S
+        token_ttl_s = _registry_token_ttl_s(provider)
     elif provider in community:
         # A provider contributed through the `omnigent.sandbox_providers`
         # entry point group. The registry has validated it (name not shadowing
