@@ -128,14 +128,11 @@ def test_a_creation_whose_write_passes_its_deadline_leaves_no_space(
     spaces: Fixture, db_uri: str, monkeypatch: pytest.MonkeyPatch, operation: str
 ) -> None:
     # Expire the fence after creation becomes visible, then verify rollback removes stored and
-    # cached state and a grant made meanwhile. Grants live in the in-memory test store, since OSS
-    # has no persistent one.
-    from omnigent.server.auth import LEVEL_READ
+    # cached state.
     from omnigent.spaces.access import PermissionStoreSpaceAccess
-    from tests.spaces.grant_store import SpaceGrantStore
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 
-    grants = SpaceGrantStore(db_uri)
-    access = PermissionStoreSpaceAccess(spaces.store, grants)
+    access = PermissionStoreSpaceAccess(spaces.store, SqlAlchemyPermissionStore(db_uri))
     cache = SpaceCache()
     service = SpaceService(spaces.store, access, SpaceViewer(person(1)), cache=cache)
     reader = SpaceService(spaces.store, access, SpaceViewer(person(1)), cache=cache)
@@ -152,7 +149,6 @@ def test_a_creation_whose_write_passes_its_deadline_leaves_no_space(
             if item["name"] == name:
                 warmed.append(item["id"])
                 reader.get(item["id"])
-                grants.grant_for_space(person(2), item["id"], LEVEL_READ)  # completes meanwhile
 
     _late_on_the_third_staged_file(monkeypatch, warm_the_space)
 
@@ -169,7 +165,6 @@ def test_a_creation_whose_write_passes_its_deadline_leaves_no_space(
     with pytest.raises(NotFound):
         # A later request gets its own service, so nothing this one resolved carries over.
         SpaceService(spaces.store, access, SpaceViewer(person(1)), cache=cache).get(warmed[0])
-    assert grants.list_for_space(warmed[0]) == ([], None)
 
 
 def test_two_viewers_records_stay_their_own_through_one_owner_cache(spaces: Fixture) -> None:

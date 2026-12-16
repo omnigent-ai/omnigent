@@ -94,8 +94,17 @@ def store(case: SpaceStoreCase) -> SpaceStore:
 LOCAL_ONLY = pytest.mark.parametrize("case", ["local"], indirect=True)
 
 
+def _written(case: SpaceStoreCase) -> object:
+    """What shows a write: the volume's uploads, or each local file's inode, which an atomic
+    replace changes (a timestamp may not, within one clock tick)."""
+    if case.fake is not None:
+        return [call for call in case.fake.calls if call.startswith("upload:")]
+    assert case.root is not None
+    return {str(path): path.stat().st_ino for path in case.root.rglob("*") if path.is_file()}
+
+
 def test_spaces_are_created_listed_renamed_and_deleted_per_owner(
-    store: SpaceStore,
+    case: SpaceStoreCase, store: SpaceStore
 ) -> None:
     first = store.create(ALICE, "Board")
     second = store.create(ALICE, "Report")
@@ -110,6 +119,9 @@ def test_spaces_are_created_listed_renamed_and_deleted_per_owner(
     renamed = store.rename(first.id, "Launch board")
     assert renamed is not None and renamed.name == "Launch board"
     assert store.get(first.id) == renamed
+    before = _written(case)
+    assert store.rename(first.id, "Launch board") == renamed  # the stored name: nothing written
+    assert _written(case) == before
     assert store.rename("f" * 32, "Nothing") is None
 
     store.space_files(first.id).mkdirs("data/cards")

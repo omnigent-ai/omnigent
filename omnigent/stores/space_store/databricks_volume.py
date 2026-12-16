@@ -1171,6 +1171,8 @@ class DatabricksVolumeSpaceStore(SpaceStore):
             if found is None:
                 return None
             current, segment = found
+            if current.name == name:
+                return current
             renamed = Space(
                 current.id, current.owner_id, name, current.created_at, current.owner_registration
             )

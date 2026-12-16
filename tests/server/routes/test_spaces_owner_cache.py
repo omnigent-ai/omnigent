@@ -558,14 +558,7 @@ async def test_a_newly_acquired_space_is_served_uncached_until_its_grace_period_
             transport=httpx.ASGITransport(app=other_app), base_url="http://test"
         ) as other,
     ):
-        space = await _published(client)
-        base = f"/v1/spaces/{space['id']}/rpc"
-        created = await client.post(
-            base,
-            json=_rpc(space, "create", value={"title": "v1"}, operation_id="c1"),
-            headers=_as(ALICE),
-        )
-        record = created.json()["result"]
+        space, base, record = await _published_record(client)
         await client.post(
             base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
         )  # warm
@@ -574,18 +567,7 @@ async def test_a_newly_acquired_space_is_served_uncached_until_its_grace_period_
         # A read inside the grace period: it must not fill the cache, or the next read would be
         # served from it.
         await client.post(base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE))
-        replaced = await other.post(
-            base,
-            json=_rpc(
-                space,
-                "replace",
-                id=record["id"],
-                if_version=record["version"],
-                value={"title": "v2"},
-                operation_id="r2",
-            ),
-            headers=_as(ALICE),
-        )
+        replaced = await _replace(other, space, record, record["version"], "v2", "r2")
         assert replaced.status_code == 200, replaced.text
 
         # Inside the grace period the owner reads the store, not a cached copy.
@@ -1369,31 +1351,13 @@ async def test_nothing_read_during_the_flag_warm_up_is_served_once_it_is_over(
             transport=httpx.ASGITransport(app=other_app), base_url="http://test"
         ) as other,
     ):
-        space = await _published(client)
-        base = f"/v1/spaces/{space['id']}/rpc"
-        created = await client.post(
-            base,
-            json=_rpc(space, "create", value={"title": "v1"}, operation_id="c1"),
-            headers=_as(ALICE),
-        )
-        record = created.json()["result"]
+        space, base, record = await _published_record(client)
         # Read during the warm-up: must go to the store, and must leave nothing to be served later.
         during = await client.post(
             base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
         )
         assert during.json()["result"]["value"] == {"title": "v1"}
-        replaced = await other.post(
-            base,
-            json=_rpc(
-                space,
-                "replace",
-                id=record["id"],
-                if_version=record["version"],
-                value={"title": "v2"},
-                operation_id="r2",
-            ),
-            headers=_as(ALICE),
-        )
+        replaced = await _replace(other, space, record, record["version"], "v2", "r2")
         assert replaced.status_code == 200, replaced.text
 
         offset[0] += 301
@@ -1413,32 +1377,14 @@ async def test_a_cache_from_before_a_flag_off_period_is_not_served_after_it_is_o
     app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        space = await _published(client)
-        base = f"/v1/spaces/{space['id']}/rpc"
-        created = await client.post(
-            base,
-            json=_rpc(space, "create", value={"title": "v1"}, operation_id="c1"),
-            headers=_as(ALICE),
-        )
-        record = created.json()["result"]
+        space, base, record = await _published_record(client)
         await client.post(
             base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
         )  # warm
 
         app.state.feature_flags = off
         # Written while the feature is off, so the cache is not involved in this write.
-        replaced = await client.post(
-            base,
-            json=_rpc(
-                space,
-                "replace",
-                id=record["id"],
-                if_version=record["version"],
-                value={"title": "v2"},
-                operation_id="r1",
-            ),
-            headers=_as(ALICE),
-        )
+        replaced = await _replace(client, space, record, record["version"], "v2", "r1")
         assert replaced.status_code == 200, replaced.text
         app.state.feature_flags = on
         fetched = await client.post(
@@ -1476,33 +1422,47 @@ async def test_a_cache_from_before_a_flag_off_period_is_not_served_after_it_is_o
         owner.answer = True
 
 
+async def _published_record(client: httpx.AsyncClient) -> tuple[dict, str, dict]:
+    """A published space with one record, v1, created through *client*: the space, its RPC
+    path and the record."""
+    space = await _published(client)
+    base = f"/v1/spaces/{space['id']}/rpc"
+    created = await client.post(
+        base,
+        json=_rpc(space, "create", value={"title": "v1"}, operation_id="c1"),
+        headers=_as(ALICE),
+    )
+    assert created.status_code == 200, created.text
+    return space, base, created.json()["result"]
+
+
+async def _replace(
+    client: httpx.AsyncClient, space: dict, record: dict, version: str, title: str, operation: str
+) -> httpx.Response:
+    """Replace *record*, at *version*, with ``{"title": title}`` through *client*."""
+    return await client.post(
+        f"/v1/spaces/{space['id']}/rpc",
+        json=_rpc(
+            space,
+            "replace",
+            id=record["id"],
+            if_version=version,
+            value={"title": title},
+            operation_id=operation,
+        ),
+        headers=_as(ALICE),
+    )
+
+
 async def _cached_then_written_elsewhere(
     owner: httpx.AsyncClient, other: httpx.AsyncClient
 ) -> tuple[dict, str, str]:
     """Create a record through the owner, read it once so the owner may cache it, and then
     replace it through *other* (a writer that bypasses the owner). Returns the space, the
-    record ID and the value the owner's first read gave."""
-    space = await _published(owner)
-    base = f"/v1/spaces/{space['id']}/rpc"
-    created = await owner.post(
-        base,
-        json=_rpc(space, "create", value={"title": "v1"}, operation_id="c1"),
-        headers=_as(ALICE),
-    )
-    record = created.json()["result"]
+    record ID and the space's RPC path."""
+    space, base, record = await _published_record(owner)
     await owner.post(base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE))
-    await other.post(
-        base,
-        json=_rpc(
-            space,
-            "replace",
-            id=record["id"],
-            if_version=record["version"],
-            value={"title": "v2"},
-            operation_id="r2",
-        ),
-        headers=_as(ALICE),
-    )
+    await _replace(other, space, record, record["version"], "v2", "r2")
     return space, record["id"], base
 
 
@@ -1784,29 +1744,11 @@ async def test_turning_the_cache_off_keeps_fencing_writes_through_the_drain(
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
-        space = await _published(client)
-        base = f"/v1/spaces/{space['id']}/rpc"
-        created = await client.post(
-            base,
-            json=_rpc(space, "create", value={"title": "v1"}, operation_id="c1"),
-            headers=_as(ALICE),
-        )
-        record = created.json()["result"]
+        space, base, record = await _published_record(client)
         await client.post(base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE))
 
-        def replace(version, value, operation_id):  # type: ignore[no-untyped-def]
-            return client.post(
-                base,
-                json=_rpc(
-                    space,
-                    "replace",
-                    id=record["id"],
-                    if_version=version,
-                    value={"title": value},
-                    operation_id=operation_id,
-                ),
-                headers=_as(ALICE),
-            )
+        def replace(version: str, value: str, operation_id: str) -> Any:
+            return _replace(client, space, record, version, value, operation_id)
 
         app.state.feature_flags = off  # the drain starts with the first request that sees it
         await client.post(base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE))

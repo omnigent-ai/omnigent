@@ -71,10 +71,24 @@ OWNER_MUTATIONS = [
 def test_a_large_file_is_cached_as_the_bytes_it_was_read_from_never_encoded_again(
     scope: LocalSpaceFiles,
 ) -> None:
-    # Retain validated raw bytes, including whitespace, and charge their retained size.
-    revision = {"html": "<main>" + "x" * 1_000_000 + "</main>", "sdk_version": 1}
+    # Retain validated raw bytes, including whitespace, and charge their retained size. The
+    # many small containers make the decoded object far larger than its JSON, so the memory the
+    # cold fill retains, measured, shows that only the bytes are kept.
+    revision = {
+        "html": "<main>" + "x" * 1_000_000 + "</main>",
+        "items": [{} for _ in range(8000)],
+        "sdk_version": 1,
+    }
     _write(scope, "state/revisions/r1.json", revision)
-    stored = '{"html": ' + json.dumps(revision["html"]) + "," + " " * 100_000 + '"sdk_version": 1}'
+    stored = (
+        '{"html": '
+        + json.dumps(revision["html"])
+        + ', "items": '
+        + json.dumps(revision["items"])
+        + ","
+        + " " * 100_000
+        + '"sdk_version": 1}'
+    )
     _write_behind_the_cache(scope, "state/revisions/r1.json", stored)
     _write(scope, "state/revisions/r2.json", {"html": "<main>Board</main>"})
     _write_behind_the_cache(scope, "state/revisions/r2.json", '{"html": NaN}')
@@ -82,14 +96,15 @@ def test_a_large_file_is_cached_as_the_bytes_it_was_read_from_never_encoded_agai
     cache = _cache()
     files = cache.files(scope, SPACE, SHARED)
 
-    cold = files.read_json("state/revisions/r1.json")
+    retained = _retained_by(lambda: files.read_json("state/revisions/r1.json"))
     with pytest.raises(CorruptData):
         files.read_json("state/revisions/r2.json")
     filled = cache.cached_bytes()
     warm = files.read_json("state/revisions/r1.json")
 
-    assert cold == warm == revision
+    assert warm == revision
     assert size <= filled <= size + 2048  # the file's bytes, and one entry's bookkeeping
+    assert retained <= filled * 1.1, (retained, filled)
     assert cache.cached_bytes() == filled  # the hit added nothing; the refused file is not held
     with pytest.raises(CorruptData):
         files.read_json("state/revisions/r2.json")
@@ -272,31 +287,6 @@ def _retained_by(work: Callable[[], None]) -> int:
         return tracemalloc.get_traced_memory()[0] - before
     finally:
         tracemalloc.stop()
-
-
-def test_the_memory_held_stays_within_the_budget_for_deeply_nested_documents(
-    scope: LocalSpaceFiles,
-) -> None:
-    # Many small containers make a document's Python objects far larger than its JSON: the
-    # memory actually retained by the cache, measured, must stay within the budget it enforces.
-    document = {"items": [{} for _ in range(8000)]}  # about 24 KB of JSON, 8,002 nodes
-    names = [f"data/cards/{index}.json" for index in range(20)]
-    for name in names:
-        _write(scope, name, document)
-    budget = 200_000
-    cache = _cache(max_bytes=budget, per_space_bytes=budget)
-    files = cache.files(scope, SPACE, SHARED)
-
-    def read_every_document() -> None:
-        for name in names:
-            assert files.read_json(name) == document
-
-    retained = _retained_by(read_every_document)
-
-    assert retained <= budget * 1.25, retained
-    # The cache did hold documents: the newest is answered from memory, not from storage.
-    _write_behind_the_cache(scope, names[-1], {"items": []})
-    assert files.read_json(names[-1]) == document
 
 
 def test_scoped_drops_are_charged_and_past_a_bound_the_whole_space_goes(
@@ -810,7 +800,7 @@ def _hold_the_next_read_after_its_bytes(
 
     def opened(file: Any, mode: str = "r", *args: Any, **keywords: Any) -> Any:
         handle = real_open(file, mode, *args, **keywords)
-        if armed["on"] and "b" in mode and os.fspath(file).endswith(file_name):
+        if armed["on"] and "b" in mode and posix_path(file).endswith(file_name):
             return HeldRead(handle)
         return handle
 
