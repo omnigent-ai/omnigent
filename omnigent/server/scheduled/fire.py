@@ -4632,15 +4632,27 @@ async def _free_earlier_run_sandboxes(
     """
     if task.session_mode != "new" or task.execution_target != "managed_sandbox":
         return
-    flags = getattr(deps.app_state, "feature_flags", None)
-    if flags is None or not flags.enabled(Feature.SCHEDULED_RUN_SANDBOX_CLEANUP):
-        return
-    if deps.host_store is None or deps.conversation_store is None or deps.sandbox_config is None:
-        return
     try:
+        # A failing flag provider is logged and disables cleanup for this fire only.
+        if not deployment_gate_enabled(
+            lambda: _cleanup_flag_on(deps), "scheduled_run_sandbox_cleanup"
+        ):
+            return
+        if (
+            deps.host_store is None
+            or deps.conversation_store is None
+            or deps.sandbox_config is None
+        ):
+            return
         await _free_earlier_run_sandboxes_now(deps, task, current_run_id)
     except Exception:
         _logger.exception("scheduled fire: task %s could not free earlier sandboxes", task.id)
+
+
+def _cleanup_flag_on(deps: FireDeps) -> bool:
+    """Whether the cleanup feature is enabled in this server's feature snapshot."""
+    flags = getattr(deps.app_state, "feature_flags", None)
+    return flags is not None and flags.enabled(Feature.SCHEDULED_RUN_SANDBOX_CLEANUP)
 
 
 async def _free_earlier_run_sandboxes_now(

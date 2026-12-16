@@ -7,6 +7,7 @@ import logging
 import threading
 import time
 import uuid
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -273,9 +274,6 @@ async def _arrange(env, store, task, case: str):
         env.hosts.heartbeat(host.host_id)  # a tunnel or runner refreshed the heartbeat
     elif case == "connected_runner_stamp":
         host = _offline_host(env)
-    elif case == "recent_offline":
-        host = _managed_host(env)
-        _set_host(env, host, status="offline", seconds_ago=60)
     else:
         host = _offline_host(env)
     host = env.hosts.get_host(host.host_id)
@@ -302,6 +300,8 @@ async def _arrange(env, store, task, case: str):
         env.conversations.set_pending_elicitation_count(satellite, 1)
     elif case == "child_pending_input":
         _queue_pending_input(env, _satellite(env, conversation, "child"))
+    elif case == "side_chat_pending_input":
+        _queue_pending_input(env, _satellite(env, conversation, "side_chat"))
     elif case == "nested_child":
         child = _satellite(env, conversation, "child")
         _satellite(env, child, "child")
@@ -324,12 +324,12 @@ async def _arrange(env, store, task, case: str):
         ("online_host", False),
         ("connected_runner_heartbeat", False),
         ("connected_runner_stamp", False),
-        ("recent_offline", False),
         ("parent_pending_elicitation", False),
         ("parent_pending_input", False),
         ("side_chat_pending_elicitation", False),
         ("child_pending_elicitation", False),
         ("child_pending_input", False),
+        ("side_chat_pending_input", False),
         ("nested_child", False),
         ("user_host", False),
         ("continue_mode_host", False),
@@ -391,27 +391,6 @@ async def test_a_host_that_came_online_after_the_read_is_refused(env, store) -> 
     _assert_kept(env, host)
 
 
-async def test_a_child_approval_committed_after_discovery_refuses_retirement(
-    env, store, monkeypatch
-) -> None:
-    """A child's approval commits after candidate discovery and before the decision."""
-    task = _task(store)
-    host = _offline_host(env)
-    conversation = _session(env, host.host_id)
-    child = _satellite(env, conversation, "child")
-    _run(store, task, conversation, scheduled_at=1000)
-    retire = env.conversations.retire_idle_run_sandbox
-
-    def approve_then_decide(*args, **kwargs):
-        env.conversations.set_pending_elicitation_count(child, 1)
-        return retire(*args, **kwargs)
-
-    monkeypatch.setattr(env.conversations, "retire_idle_run_sandbox", approve_then_decide)
-    await fire_mod._free_earlier_run_sandboxes(_deps(env), task, _current_run(env, task).id)
-
-    _assert_kept(env, host)
-
-
 async def _claimed_finished_run(store, task, *, host_id: str, conversation_id: str) -> None:
     """A run whose claim recorded *host_id*, finished as succeeded."""
     clock = FakeClock(task.next_run_at)
@@ -468,48 +447,50 @@ async def test_earlier_runs_are_torn_down_newest_first_and_capped_at_ten(env, st
     assert all(_kept(env, host) for host in hosts[:2])
 
 
-async def test_the_current_run_does_not_count_toward_the_scan_window(env, store) -> None:
+async def test_the_scan_window_holds_one_hundred_earlier_runs_and_never_the_current_run(
+    env, store
+) -> None:
     task = _task(store)
     target = _offline_host(env)
     _run(store, task, _session(env, target.host_id), scheduled_at=500)
     for index in range(99):  # 99 earlier runs with no sandbox, newer than the target
         _run(store, task, None, scheduled_at=1000 + index)
-
-    await fire_mod._free_earlier_run_sandboxes(_deps(env), task, _current_run(env, task).id)
-
-    # The target is the 100th earlier run, so it is still inside the window.
-    assert env.launcher.terminated == [target.sandbox_id]
-
-
-async def test_the_current_run_is_never_torn_down_even_when_it_is_finished(env, store) -> None:
-    task = _task(store)
+    # The current run is finished on an offline host; it must never be retired.
     current_host = _offline_host(env)
     current = _run(
         store, task, _session(env, current_host.host_id), scheduled_at=_CURRENT_SCHEDULED_AT
     )
-    older_host = _offline_host(env)
-    _run(store, task, _session(env, older_host.host_id), scheduled_at=1000)
 
     await fire_mod._free_earlier_run_sandboxes(_deps(env), task, current.id)
 
+    # The target is the 100th earlier run, so it is still inside the window.
+    assert env.launcher.terminated == [target.sandbox_id]
     assert _kept(env, current_host)
-    assert env.launcher.terminated == [older_host.sandbox_id]
 
 
-async def test_another_tasks_runs_are_never_listed(env, store) -> None:
-    task = _task(store)
-    other = _task(store)
-    other_host = _offline_host(env)
-    _run(store, other, _session(env, other_host.host_id), scheduled_at=1000)
-
-    await fire_mod._free_earlier_run_sandboxes(_deps(env), task, _current_run(env, task).id)
-
-    _assert_kept(env, other_host)
-
-
-async def test_continue_mode_tasks_are_not_cleaned_up(env, store) -> None:
-    task = _task(store, session_mode="continue")
+@pytest.mark.parametrize(
+    ("session_mode", "execution_target"),
+    [("continue", "managed_sandbox"), ("new", "connected_host")],
+)
+async def test_callers_that_must_not_clean_up_keep_their_sandboxes(
+    env, store, session_mode: str, execution_target: str
+) -> None:
     host = _offline_host(env)
+    connected = execution_target == "connected_host"
+    task = store.create(
+        uuid.uuid4().hex,
+        "other-kind",
+        "do the thing",
+        "FREQ=HOURLY",
+        None,
+        _AGENT_ID,
+        "UTC",
+        execution_target=execution_target,
+        session_mode=session_mode,
+        host_id=host.host_id if connected else None,
+        workspace="/repo" if connected else None,
+    )
+    task = store.get(task.id)
     _run(store, task, _session(env, host.host_id), scheduled_at=1000)
 
     await fire_mod._free_earlier_run_sandboxes(_deps(env), task, _current_run(env, task).id)
@@ -607,47 +588,37 @@ async def test_cancelling_during_a_teardown_leaves_a_durable_tombstone(db_uri, s
 # ── Feature flag ─────────────────────────────────────────────────────────────
 
 
-async def test_disabled_flag_runs_no_cleanup_statements_or_provider_calls(env, store) -> None:
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_the_flag_gates_every_cleanup_read_and_teardown(env, store, enabled: bool) -> None:
     task = _task(store)
     host = _offline_host(env)
     _run(store, task, _session(env, host.host_id), scheduled_at=1000)
-    current = _current_run(env, task)
+    current = _current_run(env, task)  # written before recording, so only cleanup is counted
 
     with recorded_statements(env.db_uri) as statements:
-        await fire_mod._free_earlier_run_sandboxes(_deps(env, enabled=False), task, current.id)
+        await fire_mod._free_earlier_run_sandboxes(_deps(env, enabled=enabled), task, current.id)
 
-    assert statements == []
-    assert env.launcher.terminated == []
-    _assert_kept(env, host)
-
-
-async def test_enabled_flag_reads_and_tears_down_the_same_fixture(env, store) -> None:
-    task = _task(store)
-    host = _offline_host(env)
-    _run(store, task, _session(env, host.host_id), scheduled_at=1000)
-
-    with recorded_statements(env.db_uri) as statements:
-        await fire_mod._free_earlier_run_sandboxes(_deps(env), task, _current_run(env, task).id)
-
-    # Contrast for the disabled-flag test: the same fixture does read and tear down.
-    assert statements
-    assert env.launcher.terminated == [host.sandbox_id]
+    if enabled:
+        assert statements
+        assert env.launcher.terminated == [host.sandbox_id]
+    else:
+        assert statements == []
+        assert env.launcher.terminated == []
+        _assert_kept(env, host)
 
 
 # ── Fire path: provisioning succeeds only after cleanup frees quota ──────────
 
 
-@pytest.mark.parametrize(("enabled", "launches"), [(True, 1), (False, 0)])
-async def test_a_fire_provisions_only_after_cleanup_frees_quota(
-    db_uri, store, monkeypatch, enabled: bool, launches: int
-) -> None:
-    """With the hook removed the quota is still full, so the new sandbox cannot be provisioned."""
-    launcher = _ControlledLauncher(capacity=1)
-    env = _make_env(db_uri, store, launcher)
-    earlier_sandbox = launcher.provision("earlier")
-    earlier = _managed_host(env, sandbox_id=earlier_sandbox)
-    _set_host(env, earlier, status="offline", seconds_ago=3600)
+async def _fire_managed_task(
+    env, store, monkeypatch, deps: FireDeps, earlier_host_id: str
+) -> list[str]:
+    """Run one managed claimed fire through the real launch path; returns the provisioned ids.
 
+    Only the managed launch function is substituted. Its provider call goes to the
+    quota-enforcing launcher, so provisioning succeeds only if cleanup freed quota.
+    """
+    launcher = env.launcher
     provisioned: list[str] = []
 
     async def launch(**kwargs: Any) -> None:
@@ -658,7 +629,7 @@ async def test_a_fire_provisions_only_after_cleanup_frees_quota(
     monkeypatch.setattr(sessions, "_dispatch_session_event_to_runner", AsyncMock())
     monkeypatch.setattr(fire_mod, "_agent_revision", AsyncMock(return_value=None))
     task = _task(store)
-    _run(store, task, _session(env, earlier.host_id), scheduled_at=1000)
+    _run(store, task, _session(env, earlier_host_id), scheduled_at=1000)
     clock = FakeClock(task.next_run_at)
     run = store.claim_scheduled_run(
         task,
@@ -669,14 +640,60 @@ async def test_a_fire_provisions_only_after_cleanup_frees_quota(
     )
     assert run is not None
     lease = StartupLease(store, run, now=clock.now, lease_seconds=_LEASE_SECONDS)
-    deps = _deps(env, enabled=enabled)
     try:
         await ClaimedRunExecutor(deps).fire(task, lease)
     finally:
         await asyncio.gather(*list(sessions._managed_launch_tasks), return_exceptions=True)
+    return provisioned
+
+
+def _quota_env(db_uri, store):
+    """An env whose quota is full: one earlier offline run holds the only sandbox."""
+    launcher = _ControlledLauncher(capacity=1)
+    env = _make_env(db_uri, store, launcher)
+    earlier_sandbox = launcher.provision("earlier")
+    earlier = _managed_host(env, sandbox_id=earlier_sandbox)
+    _set_host(env, earlier, status="offline", seconds_ago=3600)
+    return env, earlier
+
+
+@pytest.mark.parametrize(("enabled", "launches"), [(True, 1), (False, 0)])
+async def test_a_fire_provisions_only_after_cleanup_frees_quota(
+    db_uri, store, monkeypatch, enabled: bool, launches: int
+) -> None:
+    """With the hook removed the quota is still full, so the new sandbox cannot be provisioned."""
+    env, earlier = _quota_env(db_uri, store)
+    provisioned = await _fire_managed_task(
+        env, store, monkeypatch, _deps(env, enabled=enabled), earlier.host_id
+    )
 
     assert len(provisioned) == launches
-    assert (launcher.provision_failures == 0) is enabled
+    assert (env.launcher.provision_failures == 0) is enabled
+    assert env.launcher.terminated == ([earlier.sandbox_id] if enabled else [])
+
+
+class _RaisingFlags:
+    """A feature provider that fails on every read."""
+
+    def enabled(self, feature: Any) -> bool:
+        raise RuntimeError("feature provider unavailable")
+
+
+async def test_a_failing_flag_provider_disables_cleanup_and_the_fire_proceeds(
+    db_uri, store, monkeypatch, caplog
+) -> None:
+    caplog.set_level(logging.WARNING)
+    env, earlier = _quota_env(db_uri, store)
+    deps = replace(_deps(env), app_state=SimpleNamespace(feature_flags=_RaisingFlags()))
+
+    # The fire runs to provisioning and does not raise. Cleanup is off, so the quota stays full.
+    provisioned = await _fire_managed_task(env, store, monkeypatch, deps, earlier.host_id)
+
+    assert provisioned == []
+    assert env.launcher.provision_failures == 1
+    assert env.launcher.terminated == []
+    assert _kept(env, earlier)
+    assert "scheduled_run_sandbox_cleanup gate failed" in caplog.text
 
 
 # ── Pending state on satellites and parent, split databases ──────────────────

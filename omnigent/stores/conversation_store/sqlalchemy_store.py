@@ -2743,6 +2743,20 @@ class SqlAlchemyConversationStore(ConversationStore):
                         )
                         .with_for_update()
                     ).one_or_none()
+                    # Side chats and children are locked by primary key, in id order, before the
+                    # pending-input checks. An append to one of them locks only its own row.
+                    if listed_ids:
+                        list(
+                            conv_session.scalars(
+                                select(SqlConversation.id)
+                                .where(
+                                    SqlConversation.workspace_id == current_workspace_id(),
+                                    SqlConversation.id.in_(sorted(listed_ids)),
+                                )
+                                .order_by(SqlConversation.id)
+                                .with_for_update()
+                            )
+                        )
                     pending = conv_session.scalar(
                         select(SqlConversationItem.id)
                         .where(
