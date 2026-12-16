@@ -135,8 +135,9 @@ CAP_CHROME_BROWSER_CONFIG = "chrome_browser_config"
 # The host bridges ``host.desktop_open`` to its local VNC server. Advertised only
 # when ``OMNIGENT_DESKTOP_VNC_ADDR`` is set, so it isn't in HOST_CAPABILITIES.
 CAP_DESKTOP_VNC = "desktop_vnc_v1"
-# Carries the single-use ticket on the host's desktop data socket upgrade.
-DESKTOP_TICKET_HEADER = "X-Omnigent-Desktop-Ticket"
+# Carries the single-use ticket on the host's desktop data socket upgrade. Named
+# *-Token so log redaction masks it where websockets logs headers at DEBUG.
+DESKTOP_TICKET_HEADER = "X-Omnigent-Desktop-Token"
 
 # Every capability THIS build supports; reported verbatim in the hello frame.
 HOST_CAPABILITIES: list[str] = [

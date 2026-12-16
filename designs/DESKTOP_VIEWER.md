@@ -115,7 +115,7 @@ capability.
 
 - When it receives `host.desktop_open`, the host dials
   `WS /v1/hosts/{host_id}/desktop/data?omnigent_slice_key={host_id}`, authenticating with its
-  existing host credential plus an `X-Omnigent-Desktop-Ticket` header.
+  existing host credential plus an `X-Omnigent-Desktop-Token` header (a name the log redactor masks).
 - After the server accepts, the host opens TCP to `OMNIGENT_DESKTOP_VNC_ADDR` with a connect
   deadline. If the connect fails, the host closes the data socket with a reason, and the
   server forwards that reason to the browser ("VNC server not reachable").
