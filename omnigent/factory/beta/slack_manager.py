@@ -50,7 +50,7 @@ from omnigent.server.routes.scheduled_task_permissions import (
 )
 
 if TYPE_CHECKING:
-    from omnigent.entities import Project, ScheduledTask
+    from omnigent.entities import Conversation, Project, ScheduledTask
     from omnigent.factory.runtime import FactoryRuntime
     from omnigent.stores.permission_store import PermissionStore
     from omnigent.stores.scheduled_task_store import ScheduledTaskStore
@@ -241,7 +241,7 @@ def manager_state(
         return "needs_repair"
     if task.session_id is None or _unbound_first_start(factory, task, saved.payload):
         return _sessionless_state(task, saved.payload, binding)
-    if _usable_manager_session(factory, task) is None:
+    if usable_private_manager_session(factory, task) is None:
         return "needs_repair"
     if task.state != binding.get("desired_state", task.state):
         return "needs_repair"
@@ -324,7 +324,7 @@ def _binding_problem(
     problem = _manager_sharing_problem(factory, task)
     if problem is not None:
         return problem
-    if task.session_id and _usable_manager_session(factory, task) is not None:
+    if task.session_id and usable_private_manager_session(factory, task) is not None:
         return None
     if _initializing_first_start(task, payload):
         return _first_start_refusal(factory, task)
@@ -469,18 +469,27 @@ def _pause_unbound_task(
     tasks.update(task.id, state="paused", guard=unchanged)
 
 
-def _usable_manager_session(factory: FactoryRuntime, task: ScheduledTask) -> str | None:
+def usable_private_manager_session(
+    factory: FactoryRuntime,
+    task: ScheduledTask,
+    *,
+    target_label: str | None = None,
+    require_target: bool = False,
+    source: Conversation | None = None,
+) -> str | None:
     """Keep a private continuation with the expected agent, origin and target label."""
     from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
     from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_LOCAL
     from omnigent.stores.conversation_store import SCHEDULED_TASK_ORIGIN_LABEL_KEY
 
     conversations = factory.conversation_store
-    source = (
-        conversations.get_conversation(task.session_id)
-        if conversations and task.session_id
-        else None
-    )
+    target_label = target_label or MANAGER_TARGET_LABEL
+    if source is None:
+        source = (
+            conversations.get_conversation(task.session_id)
+            if conversations and task.session_id
+            else None
+        )
     if (
         source is None
         or source.archived
@@ -489,8 +498,8 @@ def _usable_manager_session(factory: FactoryRuntime, task: ScheduledTask) -> str
         or source.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY) != task.id
         or source.agent_id != task.agent_id
         or (
-            source.labels.get(MANAGER_TARGET_LABEL) is not None
-            and source.labels[MANAGER_TARGET_LABEL] != ":".join(factory_target(task.prompt) or ())
+            (require_target or source.labels.get(target_label) is not None)
+            and source.labels.get(target_label) != ":".join(factory_target(task.prompt) or ())
         )
     ):
         return None
@@ -932,7 +941,7 @@ def _may_run(factory: FactoryRuntime, task: ScheduledTask, payload: dict[str, An
     if _initializing_first_start(task, payload):
         failed = _start_failure(payload, task) is not None
         return not failed and _first_start_refusal(factory, task) is None
-    return _usable_manager_session(factory, task) is not None
+    return usable_private_manager_session(factory, task) is not None
 
 
 def ensure_manager(
@@ -1187,7 +1196,7 @@ def carried_checkpoint(
         previous is None
         or previous.session_id is None
         or factory.conversation_store is None
-        or _usable_manager_session(factory, previous) is None
+        or usable_private_manager_session(factory, previous) is None
     ):
         return stored
     # Only the newest few messages are read; the manager's reply ends with its checkpoint.
@@ -1271,7 +1280,7 @@ def repair_sandbox_manager(
                 recovery = {**recovery, "older": True}
             if live:
                 assert task is not None
-                valid_session = _usable_manager_session(factory, task) is not None
+                valid_session = usable_private_manager_session(factory, task) is not None
                 if valid_session and payload.get(INITIALIZING_FIELD) == task.id:
                     _refuse_a_start_in_flight(tasks, task)
                 # The watcher still exists, so its own transcript is the newest state.

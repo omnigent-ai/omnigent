@@ -275,6 +275,7 @@ def require_orchestration_source(
     if not user_id or permissions is None:
         raise OmnigentError("Session orchestration requires ownership", code=ErrorCode.FORBIDDEN)
     request.state.factory_message_project_active = False
+    request.state.factory_intake_project_owner = None
     target_root: Conversation | None = None
     project_message = False
     ownership_cache: dict[str, Conversation | None] = {}
@@ -342,15 +343,33 @@ def require_orchestration_source(
             )
     if target_id is not None:
         from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
+        from omnigent.factory.source_intake import INTAKE_TARGET_LABEL
 
-        if source.labels.get(MANAGER_TARGET_LABEL) and not manager_alias:
+        intake = bool(source.labels.get(INTAKE_TARGET_LABEL))
+        if (source.labels.get(MANAGER_TARGET_LABEL) or intake) and not manager_alias:
             raise OmnigentError(
-                "Associated Slack managers must message lead or orchestrator",
+                "Associated intake sessions must message lead or orchestrator",
                 code=ErrorCode.FORBIDDEN,
             )
         # Resolve the manager's live router before checking a stale destination,
         # so a stopped router produces the dedicated, retryable refusal.
         peer_message_context(request.app.state, source, target_id)
+        if intake:
+            from omnigent.server.routes._auth_helpers import require_access_and_level_sync
+
+            access = require_access_and_level_sync(
+                user_id, target_id, LEVEL_EDIT, permissions, conversations
+            )
+            target = access.conversation or conversations.get_conversation(target_id)
+            if target is None or target.archived or is_session_closed(target.labels, target.title):
+                raise OmnigentError("Project intake is unavailable", code=ErrorCode.FORBIDDEN)
+            project = request.app.state.factory.project(target.project_id)
+            if project is None:
+                raise OmnigentError("Project intake is unavailable", code=ErrorCode.FORBIDDEN)
+            # Only the cap gate uses the project owner; the Manager remains the sender.
+            request.state.factory_intake_project_owner = project.user_id
+            request.state.factory_same_project_message = False
+            return source
         target = destination_root()
         if source.id == normalize_uuid(target_id):
             raise OmnigentError("Choose another session", code=ErrorCode.INVALID_INPUT)

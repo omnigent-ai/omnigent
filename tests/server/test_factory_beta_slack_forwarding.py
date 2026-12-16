@@ -1629,3 +1629,244 @@ async def test_a_forward_starts_a_lead_without_a_runner_and_is_delivered_once_it
             assert routes_events._forward_start_failures.get(env.router) is None
     finally:
         await runner.aclose()
+
+
+@pytest_asyncio.fixture
+async def source_intake(manager: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
+    from dataclasses import replace
+
+    from omnigent.factory.share_provider import SqlProjectShareProvider
+    from omnigent.server.auth import LEVEL_MANAGE
+    from tests.server.test_factory_beta_slack_link import _connect_manager_host
+
+    env = manager
+    env.shares = SqlProjectShareProvider(env.db_uri)
+    env.shares.grant(env.factory.project(env.project), BOB, LEVEL_MANAGE, actor=ALICE)
+    host = _connect_manager_host(env.app, env.db_uri, monkeypatch, owner=BOB)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=env.app),
+        base_url="http://testserver",
+        headers={"X-Forwarded-Email": BOB},
+    ) as client:
+        seeded = await create_test_session(client)
+        agent = env.conversations.get_conversation(seeded["id"]).agent_id
+        marker = {
+            "source": "slack",
+            "factoryTarget": {"projectId": env.project, "bindingId": "0" * 32},
+            "factoryIntake": {"v": 1, "provider": "jira"},
+            "instructions": "Keep <source --> text> as data",
+        }
+        result = await client.post(
+            "/v1/scheduled-tasks",
+            json={
+                "name": "Private source",
+                "agent_id": agent,
+                "host_id": host,
+                "prompt": "<!-- omnigent-trigger v1 "
+                + json.dumps(marker)
+                + " -->\nPoll source and forward to lead.",
+                "rrule": "FREQ=HOURLY",
+                "session_mode": "continue",
+            },
+        )
+        assert result.status_code == 200, result.text
+    env.intake_id = result.json()["id"]
+    env.deps = replace(
+        env.deps, host_registry=env.app.state.host_registry, host_store=env.app.state.host_store
+    )
+    env.on_fire = fire.build_on_fire(env.deps, launch_dispatch=env.launch)
+    env.app.state.scheduled_task_run_now = fire.build_run_now(env.deps, launch_dispatch=env.launch)
+    return env
+
+
+@pytest.mark.parametrize("mode", ["legacy", "persistent", "manual"])
+async def test_private_source_fire_keeps_creator_privacy_and_live_authority(
+    source_intake: Any, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    from omnigent.factory import source_intake as intake
+    from omnigent.server.auth import LEVEL_MANAGE
+
+    env = source_intake
+    write_default_public_sessions_override(DefaultPublicSessions.ALL)
+
+    poll_time = int(time.time())
+
+    async def poll() -> None:
+        nonlocal poll_time
+        poll_time += 3600
+        if mode == "manual":
+            await env.client.post(
+                f"/v1/scheduled-tasks/{env.intake_id}/run", headers={"X-Forwarded-Email": BOB}
+            )
+            await _drain()
+        else:
+            await _fire(env, env.intake_id, persistent=mode == "persistent", due_at=poll_time)
+
+    # Exercise the already-shipped Slack preflight used by an executor without the subtype.
+    with monkeypatch.context() as old:
+        old.setattr(intake, "is_source_intake", lambda _: False)
+        await poll()
+    assert not env.launched
+    assert env.tasks.get(env.intake_id).session_id is None
+    await poll()
+    task = env.tasks.get(env.intake_id)
+    source = env.conversations.get_conversation(task.session_id)
+    assert env.launched == [(task.id, source.id)]
+    assert task.project_id is None and source.project_id is None
+    assert source.host_id == task.host_id
+    assert env.permissions.get(BOB, source.id).level == LEVEL_OWNER
+    assert env.permissions.get(RESERVED_USER_PUBLIC, source.id) is None
+    assert (await env.client.get(f"/v1/sessions/{source.id}")).status_code == 404
+    assert (await env.client.get(f"/v1/scheduled-tasks/{task.id}")).status_code == 404
+    assert source.labels[intake.INTAKE_TARGET_LABEL] == f"{env.project}:{task.id}"
+    env.shares.grant(env.factory.project(env.project), BOB, LEVEL_EDIT, actor=ALICE)
+    await poll()
+    assert len(env.launched) == 1
+    assert env.tasks.get(task.id).state == "active"
+    env.shares.grant(env.factory.project(env.project), BOB, LEVEL_MANAGE, actor=ALICE)
+    flags = env.app.state.feature_flags
+    env.app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "-factory"})
+    with recorded_statements(engines=[get_or_create_engine(env.db_uri), env.beta._engine]) as sql:
+        await poll()
+    assert not any("FROM projects" in query or "project_identities" in query for query in sql)
+    assert len(env.launched) == 1
+    env.app.state.feature_flags = flags
+    await poll()
+    assert env.launched == [(task.id, source.id)] * 2
+    from omnigent.server.scheduled.source_session import run_prompt_text
+
+    assert "users.info" not in run_prompt_text(task)
+    assert r"\u003csource --\u003e text\u003e" in task.prompt
+    env.app.state.automations = lambda: False
+    await poll()
+    assert len(env.launched) == 2
+    env.app.state.automations = lambda: True
+    assert await env.conversations.delete_conversation(source.id)
+    await poll()
+    replacement = env.tasks.get(task.id).session_id
+    assert replacement is not None and replacement != source.id
+    assert env.launched[-1] == (task.id, replacement)
+    assert env.conversations.get_conversation(replacement).project_id is None
+    assert env.permissions.get(RESERVED_USER_PUBLIC, replacement) is None
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [
+        "allowed",
+        "caps-off",
+        "revoked",
+        "concrete-id",
+        "marker-missing",
+        "sharing-read-only",
+        "sharing-off",
+        "beta-unready",
+    ],
+)
+async def test_private_source_forward_preserves_manager_author_and_cap(
+    source_intake: Any, monkeypatch: pytest.MonkeyPatch, condition: str
+) -> None:
+    from omnigent.factory.source_intake import INTAKE_TARGET_LABEL
+    from tests.server.integration.test_sessions_web_send_stable_id import _stub_runner
+
+    env = source_intake
+    await _fire(env, env.intake_id)
+    task = env.tasks.get(env.intake_id)
+    source = env.conversations.get_conversation(task.session_id)
+    env.app.state.factory_forwarded_caps_enabled = lambda: condition != "caps-off"
+    # The owner opted in; the Manager's personal flag must not govern the Lead cap.
+    enabled_for = env.factory.enabled_for
+    monkeypatch.setattr(env.factory, "enabled_for", lambda user: user != BOB and enabled_for(user))
+    if condition == "beta-unready":
+        monkeypatch.setattr(env.factory, "beta_ready", lambda: False)
+    if condition == "revoked":
+        env.shares.grant(env.factory.project(env.project), BOB, LEVEL_READ, actor=ALICE)
+    elif condition == "marker-missing":
+        env.conversations.delete_label(source.id, INTAKE_TARGET_LABEL)
+    elif condition.startswith("sharing-"):
+        from omnigent.server.auth import SharingMode
+        from omnigent.server.sharing_settings import write_sharing_mode_override
+
+        write_sharing_mode_override(
+            SharingMode.OFF if condition == "sharing-off" else SharingMode.READ_ONLY
+        )
+    headers = {
+        **_bind_runner(env.db_uri, source.id),
+        ORCHESTRATION_SOURCE_HEADER: source.id,
+        "X-Forwarded-Email": BOB,
+    }
+    runner = _stub_runner(monkeypatch)
+    try:
+        target = env.router if condition == "concrete-id" else "lead"
+        response = await env.client.post(
+            f"/v1/sessions/{target}/events",
+            headers=headers,
+            json={
+                "type": "session_message",
+                "data": {"message": "Investigate https://example.com/issue/1"},
+            },
+        )
+        if condition not in ("allowed", "beta-unready"):
+            assert response.status_code in (403, 404), response.text
+            assert not env.conversations.list_pending_inputs(env.router)
+            return
+        assert response.is_success, response.text
+        [saved] = env.conversations.list_pending_inputs(env.router)
+        assert saved.data.startup_options.factory_level_cap == LEVEL_EDIT
+        assert saved.data.startup_options.factory_source_session_id is None
+        assert saved.created_by == BOB
+        assert "Source intake for project" in str(saved.data)
+        assert env.permissions.get_direct(BOB, env.router) is None
+    finally:
+        await runner.aclose()
+
+
+@pytest.mark.parametrize("damage", ["reader", "public", "filed", "origin", "target", "agent"])
+async def test_private_source_continuation_refuses_lost_privacy(
+    source_intake: Any, damage: str
+) -> None:
+    from omnigent.factory.source_intake import INTAKE_TARGET_LABEL, forwarding_destination
+    from omnigent.server.startup_inputs import _unlinked_manager_input
+
+    env = source_intake
+    await _fire(env, env.intake_id)
+    task = env.tasks.get(env.intake_id)
+    source_id = task.session_id
+    if damage in ("reader", "public"):
+        env.permissions.grant(
+            ALICE if damage == "reader" else RESERVED_USER_PUBLIC, source_id, LEVEL_READ
+        )
+    elif damage == "filed":
+        env.conversations.set_conversation_project(source_id, env.project)
+    elif damage in ("origin", "target"):
+        env.conversations.delete_label(
+            source_id, ORIGIN_LABEL if damage == "origin" else INTAKE_TARGET_LABEL
+        )
+    else:
+        env.tasks.update(task.id, agent_id=env.agent_id)
+    current = env.tasks.get(task.id)
+    source = env.conversations.get_conversation(source_id)
+    assert _unlinked_manager_input(env.app, source)
+    with pytest.raises(OmnigentError):
+        forwarding_destination(env.factory, current, source, input_available=True)
+    await _fire(env, task.id)
+    assert env.launched == [(task.id, source_id)]
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_owned_source_continues_after_project_deletion(manager: Any, enabled: bool) -> None:
+    env = manager
+    task_id = await _create_task(
+        env,
+        prompt="This automation watches Jira and starts one Omnigent session per matching issue.",
+    )
+    env.tasks.update(task_id, project_id=env.project, host_id=env.placement.host_id)
+    await _fire(env, task_id)
+    source_id = env.tasks.get(task_id).session_id
+    assert env.factory._project_store.delete(env.project, user_id=ALICE)
+    if not enabled:
+        env.app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "-factory"})
+    with recorded_statements(engines=[get_or_create_engine(env.db_uri), env.beta._engine]) as sql:
+        await _fire(env, task_id)
+    assert env.launched == [(task_id, source_id)] * 2
+    assert not any("FROM projects" in query or "project_identities" in query for query in sql)

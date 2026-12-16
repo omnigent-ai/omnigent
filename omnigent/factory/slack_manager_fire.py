@@ -27,6 +27,10 @@ def manager_poll_held(app_state: Any, task: ScheduledTask) -> bool:
     if factory_target(task.prompt) is None:
         return False
     factory = getattr(app_state, "factory", None)
+    from omnigent.factory.source_intake import is_source_intake
+
+    if is_source_intake(task.prompt):
+        return factory is None or not factory.may_be_enabled()
     return factory is None or not factory.may_be_enabled() or not factory.enabled_for(task.user_id)
 
 
@@ -69,6 +73,10 @@ async def manager_fire_problem(
     MANAGER_CHECKPOINT_CLAIM.set(None)
     MANAGER_RECOVERY.set(None)
     PREFLIGHT_MARKED.set(None)
+    from omnigent.factory.source_intake import fire_problem, is_source_intake
+
+    if is_source_intake(task.prompt):
+        return await asyncio.to_thread(fire_problem, getattr(app_state, "factory", None), task)
     target = factory_target(task.prompt)
     if target is None:
         return None
@@ -155,9 +163,12 @@ START_RETRY_ADVICE = "Use Repair to try again."
 
 def manager_factory(app_state: Any, task: ScheduledTask) -> Any | None:
     """The factory, for a Slack manager whose owner has Factory on; ``None`` costs no read."""
+    from omnigent.factory.source_intake import is_source_intake
+
     factory = getattr(app_state, "factory", None)
     if (
-        factory is None
+        is_source_intake(task.prompt)
+        or factory is None
         or factory_target(task.prompt) is None
         or not factory.may_be_enabled()
         or not factory.enabled_for(task.user_id)

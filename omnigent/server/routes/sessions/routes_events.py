@@ -2048,7 +2048,10 @@ def register_events_routes(
                     enabled,
                 )
 
-                caps_enabled = enabled(request.app, user_id)
+                intake_owner = getattr(request.state, "factory_intake_project_owner", None)
+                caps_enabled = enabled(request.app, intake_owner or user_id)
+                if intake_owner is not None and not caps_enabled:
+                    raise cap_not_preserved()
                 forwarding_cap = effective_level_cap(source.labels, forwarded=caps_enabled)
                 if context is not None and caps_enabled:
                     forwarding_cap = (

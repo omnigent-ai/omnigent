@@ -32,6 +32,7 @@ from omnigent.entities.conversation import (
 )
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
+from omnigent.factory.source_intake import INTAKE_TARGET_LABEL
 from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
 from omnigent.runtime import pending_inputs
 from omnigent.server.feature_flags import Feature, factory_may_be_enabled, resolve_feature_flags
@@ -99,7 +100,7 @@ _NEIGHBOR_ITEM_LIMIT = 20
 
 
 # The labels that name a Slack manager's session and its watcher.
-_MANAGER_LABELS = (SCHEDULED_TASK_ORIGIN_LABEL_KEY, MANAGER_TARGET_LABEL)
+_MANAGER_LABELS = (SCHEDULED_TASK_ORIGIN_LABEL_KEY, MANAGER_TARGET_LABEL, INTAKE_TARGET_LABEL)
 
 
 def _unlinked_manager_input(app: Any, conv: Any) -> bool:
@@ -108,9 +109,21 @@ def _unlinked_manager_input(app: Any, conv: Any) -> bool:
 
     task_id = conv.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY)
     tasks = getattr(app.state, "scheduled_task_store", None)
-    if not conv.labels.get(MANAGER_TARGET_LABEL) or not task_id or tasks is None:
+    marked_intake = conv.labels.get(INTAKE_TARGET_LABEL)
+    if not marked_intake and not conv.labels.get(MANAGER_TARGET_LABEL):
         return False
+    if not task_id or tasks is None:
+        return bool(marked_intake)
     task = tasks.get(task_id)
+    from omnigent.factory.source_intake import fire_problem, is_source_intake
+
+    if marked_intake or (task is not None and is_source_intake(task.prompt)):
+        return (
+            task is None
+            or task.state != "active"
+            or task.session_id != conv.id
+            or fire_problem(getattr(app.state, "factory", None), task) is not None
+        )
     # Factory switched off while the sandbox started: the prompt is failed, and the next poll
     # with Factory on replaces the session so its first start carries any saved record.
     return task is None or task.state == "deleted" or manager_factory(app.state, task) is None

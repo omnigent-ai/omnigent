@@ -38,7 +38,6 @@ import type { AvailableAgent } from "@/hooks/useAvailableAgents";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { SERVER_INFO_OFFLINE_FALLBACK } from "@/lib/bootCapabilities";
 import type { ServerInfo } from "@/lib/capabilities";
-import { ApiError } from "@/lib/sessionsApi";
 import type { AutomationSourceSession } from "@/lib/automationFromSession";
 import { MemoryRouter } from "react-router-dom";
 import {
@@ -3515,46 +3514,6 @@ describe("CreateScheduledTaskDialog project", () => {
     await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
     expect(updateMutateAsync.mock.calls[0][0].input).not.toHaveProperty("projectId");
   });
-
-  it.each([404, 403, 500, "factory-off"] as const)(
-    "preserves a missing shared project when access is unavailable (%s)",
-    async (status) => {
-      vi.mocked(projectsApi.getProject).mockClear();
-      if (status !== "factory-off") {
-        vi.mocked(projectsApi.getProject).mockRejectedValueOnce(
-          new ApiError("Unavailable", status, null),
-        );
-      }
-      render(
-        <CreateScheduledTaskDialog
-          open
-          onOpenChange={vi.fn()}
-          editingTask={scheduledTask({ projectId: "shared-project" })}
-        />,
-        {
-          info: {
-            scheduled_task_projects: true,
-            factory_available: status !== "factory-off",
-            factory_manager_connections: true,
-          },
-        },
-      );
-      if (status === "factory-off") {
-        expect(projectsApi.getProject).not.toHaveBeenCalled();
-        expect(screen.getByTestId("task-project-trigger")).not.toHaveTextContent("No project");
-      } else {
-        await waitFor(() =>
-          expect(screen.getByTestId("task-project-trigger")).toHaveTextContent(
-            "Project unavailable",
-          ),
-        );
-      }
-      fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
-      await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
-      const input = updateMutateAsync.mock.calls[0][0].input;
-      expect(input).not.toHaveProperty("projectId");
-    },
-  );
 
   it("moves an edited task to another existing project", async () => {
     renderEditingFiledTask();
@@ -9214,4 +9173,59 @@ describe("a new automation's random minute", () => {
       expect(await submittedRule()).toBe(`FREQ=DAILY;BYHOUR=${hour};BYMINUTE=${minute}`);
     },
   );
+});
+
+describe("private Manager source intake", () => {
+  it("creates and edits a private intake without filing its session or creating workers", async () => {
+    const project = { id: "a".repeat(32), name: "Shared project" };
+    const info = {
+      scheduled_task_projects: true,
+      scheduled_task_session_modes: true,
+      factory_manager_connections: true,
+    };
+    const view = render(
+      <CreateScheduledTaskDialog
+        open
+        onOpenChange={vi.fn()}
+        initialTrigger="jira"
+        initialProject={project}
+        factoryIntakePreset
+        privateFactoryIntake
+      />,
+      { info },
+    );
+    fireEvent.change(screen.getByTestId("task-trigger-scope"), { target: { value: "EX" } });
+    fireEvent.change(screen.getByTestId("task-trigger-instructions"), {
+      target: { value: "Create a ticket." },
+    });
+    expect(screen.queryByTestId("task-project-trigger")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("task-worker-settings")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("task-trigger-session-mode-field")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
+    const input = mutateAsync.mock.calls[0][0];
+    expect(input).not.toHaveProperty("projectId");
+    expect(input.sessionMode).toBe("continue");
+    expect(decodeTriggerPrompt(input.prompt)?.factoryIntake?.projectId).toBe(project.id);
+    view.unmount();
+    const bound = input.prompt.replace(
+      '"bindingId":"' + "0".repeat(32) + '"',
+      '"bindingId":"' + "b".repeat(32) + '"',
+    );
+    render(
+      <CreateScheduledTaskDialog
+        open
+        onOpenChange={vi.fn()}
+        editingTask={scheduledTask({ prompt: bound, projectId: null, sessionMode: "continue" })}
+      />,
+      { info },
+    );
+    expect(screen.queryByTestId("task-project-trigger")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("task-worker-settings")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+    await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+    const update = updateMutateAsync.mock.calls[0][0].input;
+    expect(update).not.toHaveProperty("projectId");
+    expect(decodeTriggerPrompt(update.prompt)?.factoryIntake?.bindingId).toBe("b".repeat(32));
+  });
 });

@@ -205,6 +205,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
     async def get_project_connections(request: Request, caller: reader) -> dict[str, Any]:
         """Sanitized connection metadata for anyone who can read the project."""
         from omnigent.factory.beta.slack_link import list_links
+        from omnigent.factory.source_intake import intake_target
         from omnigent.server.scheduled.schedule import PROJECT_INTAKE_SOURCES, trigger_service_name
 
         factory = factory_for(request, caller.project.user_id)
@@ -251,8 +252,25 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
                     owner_examined += page_examined
                     for task in page:
                         service = trigger_service_name(task.prompt)
+                        try:
+                            intake = intake_target(task.prompt)
+                        except OmnigentError:
+                            continue
+                        matches_intake = (
+                            intake is not None
+                            and intake.project_id == caller.project.id
+                            and intake.task_id == task.id
+                            and task.project_id is None
+                        )
+                        if matches_intake and intake is not None:
+                            service = {
+                                "jira": "Jira",
+                                "linear": "Linear",
+                                "github": "GitHub",
+                                "pagerduty": "PagerDuty",
+                            }[intake.provider]
                         if (
-                            task.project_id != caller.project.id
+                            (task.project_id != caller.project.id and not matches_intake)
                             or task.session_mode != "continue"
                             or service is None
                             or service not in PROJECT_INTAKE_SOURCES

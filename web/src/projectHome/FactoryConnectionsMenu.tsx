@@ -76,6 +76,7 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
     info !== "loading" &&
     info.scheduled_task_projects === true &&
     info.scheduled_task_session_modes === true &&
+    (props.owner || info.scheduled_task_trigger_headers === true) &&
     isFeatureEnabled(info, "session_orchestration");
   const sharedFactoryOn = useFactoryFeature();
   const factoryOn = props.owner ? isFeatureEnabled(info, "factory") : sharedFactoryOn;
@@ -173,6 +174,7 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
             open
             initialTrigger={source}
             factoryIntakePreset
+            privateFactoryIntake={!props.owner}
             initialName={preset.name}
             initialPrompt={preset.instructions}
             initialProject={{ id: props.projectId, name: props.projectName }}
@@ -349,7 +351,8 @@ function SourceConnections({
         const rows = (tasks.data ?? []).filter(
           (task) =>
             task.viewerRole !== "viewer" &&
-            task.projectId === projectId &&
+            (task.projectId === projectId ||
+              decodeTriggerPrompt(task.prompt)?.factoryIntake?.projectId === projectId) &&
             task.sessionMode === "continue" &&
             triggerPromptSource(task.prompt) === provider,
         );

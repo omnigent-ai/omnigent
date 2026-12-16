@@ -84,7 +84,6 @@ from omnigent.server.routes.scheduled_task_permissions import (
     register_scheduled_task_permissions_routes,
     request_from_agent,
     require_agent_keeps_shared_target,
-    scheduled_task_project,
     scheduled_task_shareable,
     scheduled_task_sharing_supported,
     scheduled_task_viewer_role,
@@ -1082,8 +1081,6 @@ def create_scheduled_tasks_router(
         permission_mode: str | None,
         execution_target: str = "connected_host",
         project_id: str | None = None,
-        project_prompt: str = "",
-        project_session_mode: str = "new",
         project_assigned: bool = True,
         authorized_projects: set[str],
         continues_session: bool = False,
@@ -1143,13 +1140,7 @@ def create_scheduled_tasks_router(
                 project = None
                 if project_id is not None:
                     try:
-                        project = await _automation_project(
-                            request,
-                            _project_owner(owner),
-                            project_id,
-                            prompt=project_prompt,
-                            session_mode=project_session_mode,
-                        )
+                        project = await _owned_project(_project_owner(owner), project_id)
                     except OmnigentError:
                         # A stored reference to a since-deleted project leaves the task unfiled.
                         if project_assigned:
@@ -1228,46 +1219,20 @@ def create_scheduled_tasks_router(
         # Match /v1/projects owner scoping ("local" in single-user mode).
         return None if auth_provider is None else owner
 
-    async def _automation_project(
-        request: Request,
-        project_owner: str | None,
-        project_id: str,
-        *,
-        prompt: str,
-        session_mode: str,
-    ) -> Project:
-        """A project the task owner owns or manages, without delegating their account."""
+    async def _owned_project(project_owner: str | None, project_id: str) -> Project:
+        """Return the project if it is one of the owner's projects, else a 404."""
         if project_store is None:
             raise OmnigentError(
                 "projects are not available on this server", code=ErrorCode.NOT_FOUND
             )
-        project = await asyncio.to_thread(
-            scheduled_task_project,
-            project_store,
-            None if request_from_agent(request) else getattr(request.app.state, "factory", None),
-            project_id,
-            project_owner,
-            prompt=prompt,
-            session_mode=session_mode,
-        )
+        project = await asyncio.to_thread(project_store.get, project_id, user_id=project_owner)
         if project is None:
             raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
         return project
 
-    async def _automation_project_id(
-        request: Request,
-        project_owner: str | None,
-        project_id: str,
-        *,
-        prompt: str,
-        session_mode: str,
-    ) -> str:
-        """Authorize the task's destination without changing its owner."""
-        return (
-            await _automation_project(
-                request, project_owner, project_id, prompt=prompt, session_mode=session_mode
-            )
-        ).id
+    async def _owned_project_id(project_owner: str | None, project_id: str) -> str:
+        """Return *project_id* if it is one of the owner's projects, else a 404."""
+        return (await _owned_project(project_owner, project_id)).id
 
     async def _bind_agent(agent: Agent, owner_id: str | None) -> Agent:
         """A task runs another user's agent from its owner's own copy, taken now."""
@@ -1972,6 +1937,33 @@ def create_scheduled_tasks_router(
             permission_store=permission_store,
         )
         await require_automation_scope(request, body.session_id, body.project_id, rrule=body.rrule)
+        from omnigent.factory.source_intake import authorized_project, bind_intake, intake_target
+
+        intake = intake_target(body.prompt or "")
+        if intake is not None:
+            if (
+                request_from_agent(request)
+                or body.project_id is not None
+                or body.session_id is not None
+                or body.source_session_id is not None
+                or body.session_mode != "continue"
+                or body.kind != "automation"
+                or body.workflow_id is not None
+                or body.trigger_config is not None
+            ):
+                raise OmnigentError(
+                    "Project intakes need a new private continuation", code=ErrorCode.INVALID_INPUT
+                )
+            project = await asyncio.to_thread(
+                authorized_project,
+                getattr(request.app.state, "factory", None),
+                intake,
+                _project_owner(owner),
+            )
+            if project.user_id == _project_owner(owner):
+                raise OmnigentError(
+                    "Use the owner's ordinary project intake", code=ErrorCode.INVALID_INPUT
+                )
         _reject_proactive_agent(body.agent_id)
         workflow: Workflow | None = None
         if body.workflow_id is not None:
@@ -2033,8 +2025,6 @@ def create_scheduled_tasks_router(
             permission_mode=permission_mode,
             execution_target=execution_target,
             project_id=body.project_id,
-            project_prompt=body.prompt or "",
-            project_session_mode=body.session_mode,
             authorized_projects=authorized_projects,
             continues_session=body.session_id is not None,
             joins_session_sandbox=joined_sandbox is not None,
@@ -2058,6 +2048,8 @@ def create_scheduled_tasks_router(
         registration: asyncio.Lock | None = None
         try:
             async with _allocated_task_id(owner_id, body.name) as task_id:
+                if intake is not None:
+                    prompt = bind_intake(prompt, task_id)
                 host_id = joined_sandbox or body.host_id
                 source: Conversation | None = None
                 source_up_to = ""
@@ -2122,13 +2114,7 @@ def create_scheduled_tasks_router(
                         project_id = (
                             body.project_id
                             if body.project_id in authorized_projects
-                            else await _automation_project_id(
-                                request,
-                                project_owner,
-                                body.project_id,
-                                prompt=prompt,
-                                session_mode=body.session_mode,
-                            )
+                            else await _owned_project_id(project_owner, body.project_id)
                         )
                     if source is not None:
                         source_copy = await _copy_source_session(
@@ -3107,8 +3093,6 @@ def create_scheduled_tasks_router(
                 permission_mode=None,
                 execution_target=target_execution,
                 project_id=fields.get("project_id", existing.project_id),
-                project_prompt=fields.get("prompt", existing.prompt),
-                project_session_mode=fields.get("session_mode", existing.session_mode),
                 project_assigned="project_id" in fields,
                 authorized_projects=authorized_projects,
                 continues_session=continues_session,
@@ -3233,17 +3217,39 @@ def create_scheduled_tasks_router(
                     request, fields, existing, permission_store
                 )
                 if (
-                    {"project_id", "prompt", "session_mode"}.intersection(fields)
-                    and fields.get("project_id", existing.project_id) is not None
-                    and fields.get("project_id", existing.project_id) not in authorized_projects
+                    fields.get("project_id") is not None
+                    and fields["project_id"] not in authorized_projects
                 ):
-                    fields["project_id"] = await _automation_project_id(
-                        request,
-                        project_owner,
-                        fields.get("project_id", existing.project_id),
-                        prompt=fields.get("prompt", existing.prompt),
-                        session_mode=fields.get("session_mode", existing.session_mode),
+                    fields["project_id"] = await _owned_project_id(
+                        project_owner, fields["project_id"]
                     )
+                from omnigent.factory.source_intake import intake_target, validate_task
+
+                previous_intake = intake_target(existing.prompt)
+                current_intake = intake_target(fields.get("prompt", existing.prompt))
+                if previous_intake is not None or current_intake is not None:
+                    if previous_intake != current_intake:
+                        raise OmnigentError(
+                            "Create another intake to change its destination",
+                            code=ErrorCode.INVALID_INPUT,
+                        )
+                    candidate = replace(existing, **fields)
+                    if (
+                        candidate.session_id is not None
+                        and candidate.session_id != existing.session_id
+                    ):
+                        raise OmnigentError(
+                            "Project intakes cannot attach an existing session",
+                            code=ErrorCode.INVALID_INPUT,
+                        )
+                    if request_from_agent(request):
+                        raise OmnigentError(
+                            "Project intake settings require their owner", code=ErrorCode.FORBIDDEN
+                        )
+                    if fields != {"state": "paused"}:
+                        await asyncio.to_thread(
+                            validate_task, getattr(request.app.state, "factory", None), candidate
+                        )
                 # Off the event loop: a deployment's store may call out while it writes.
                 updating = asyncio.ensure_future(
                     asyncio.to_thread(

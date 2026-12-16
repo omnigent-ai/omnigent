@@ -12646,8 +12646,9 @@ def _reject_server_reserved_label_seed(
             "Tool monitoring labels are server-owned", code=ErrorCode.INVALID_INPUT
         )
     from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
+    from omnigent.factory.source_intake import INTAKE_TARGET_LABEL
 
-    if MANAGER_TARGET_LABEL in labels:
+    if MANAGER_TARGET_LABEL in labels or INTAKE_TARGET_LABEL in labels:
         raise OmnigentError(
             "Factory manager labels are server-owned", code=ErrorCode.INVALID_INPUT
         )

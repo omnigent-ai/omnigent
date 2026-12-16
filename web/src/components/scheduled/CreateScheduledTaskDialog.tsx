@@ -281,6 +281,7 @@ function ScheduledTaskDialogContent({
   initialTrigger = null,
   initialProject,
   factoryIntakePreset = false,
+  privateFactoryIntake = false,
   initialTemplateId,
   initialSchedule,
   sessionLink = "",
@@ -302,6 +303,7 @@ function ScheduledTaskDialogContent({
   initialProject?: { id: string; name: string };
   /** A Factory preset pins its supplied name/instructions and starts source comments off. */
   factoryIntakePreset?: boolean;
+  privateFactoryIntake?: boolean;
   initialTemplateId?: AutomationTemplateId;
   /** RRULE a new automation starts from, for example from a space's link. */
   initialSchedule?: string;
@@ -403,7 +405,8 @@ function ScheduledTaskDialogContent({
     : editingTemplateTrigger
       ? readTriggerWorkerSettings(editingTask.prompt)
       : null;
-  const editingWorkerSettings = savedWorkerSettings !== null;
+  const editingWorkerSettings =
+    savedWorkerSettings !== null && !editingTriggerConfig?.factoryIntake;
   // A switch re-renders the workers, so it needs the saved worker settings to carry over.
   const editingTriggerSource =
     editingTriggerConfig?.source ??
@@ -792,7 +795,14 @@ function ScheduledTaskDialogContent({
         setTriggerFields({
           ...emptyTriggerFields(initialTrigger ?? "jira"),
           ...(factoryIntakePreset && initialTrigger && !sourceSession
-            ? { instructions: parts.userPrompt, linkBack: false, linkBackTouched: true }
+            ? {
+                instructions: parts.userPrompt,
+                linkBack: false,
+                linkBackTouched: true,
+                ...(privateFactoryIntake && initialProject
+                  ? { factoryIntake: { projectId: initialProject.id, bindingId: "0".repeat(32) } }
+                  : {}),
+              }
             : {}),
         });
         const prefilled =
@@ -830,6 +840,7 @@ function ScheduledTaskDialogContent({
     initialTrigger,
     initialProject,
     factoryIntakePreset,
+    privateFactoryIntake,
     initialSchedule,
     defaultTriggerSchedule,
     editingTask,
@@ -951,8 +962,6 @@ function ScheduledTaskDialogContent({
   const savedProjectDeleted =
     savedProjectUnresolved &&
     projectsLoaded &&
-    info !== "loading" &&
-    info.factory_manager_connections !== true &&
     (!sharedProjectLookup ||
       (sharedProject.error instanceof ApiError && sharedProject.error.status === 404));
   const unresolvedProjectLabel = unresolvedProjectText(
@@ -982,7 +991,7 @@ function ScheduledTaskDialogContent({
     setSystemPrompt(parts.systemPrompt);
   }
 
-  const creatingTriggerWorkers = !isEdit && trigger !== null;
+  const creatingTriggerWorkers = !isEdit && trigger !== null && !triggerFields.factoryIntake;
   let editedWorkerSettings: TriggerWorkerSettings | null = null;
   if (editingWorkerSettings) {
     editedWorkerSettings =
@@ -1690,6 +1699,11 @@ function ScheduledTaskDialogContent({
   // Why Save is off, in dialog order; the disabled button explains the first.
   const submitBlockers = [
     curationPending && "Loading…",
+    Boolean(triggerFields.factoryIntake) &&
+      (info === "loading" ||
+        info.factory_manager_connections !== true ||
+        !triggerHeadersSupported) &&
+      "This server cannot edit this project intake yet.",
     name.trim() === "" && "Enter a name in the field at the top.",
     scheduleInTopRow && scheduleReason,
     missingInstructions &&
@@ -1768,6 +1782,7 @@ function ScheduledTaskDialogContent({
     const nextFields = {
       ...(draft?.triggerFields ?? { ...defaults, instructions: nextPrompt }),
     };
+    if (triggerFields.factoryIntake) nextFields.factoryIntake = triggerFields.factoryIntake;
     if (factoryIntakePreset) {
       const canKeepChoice = !triggerFields.linkBack || defaults.linkBack;
       nextFields.linkBack = canKeepChoice ? triggerFields.linkBack : defaults.linkBack;
@@ -1925,13 +1940,15 @@ function ScheduledTaskDialogContent({
         ...((editingTask?.sessionMode ?? "new") !== sessionMode ? { sessionMode } : {}),
         ...scheduledWorkflowInput(),
       };
-      const projectInput = await projectChangeInput(
-        // Saving over a deleted project clears it, matching the "No project" shown.
-        effectiveProjectChoice ?? (savedProjectDeleted ? "" : null),
-        pickedProjectId,
-        savedProjectId,
-        resolveProjectId,
-      );
+      const projectInput = triggerFields.factoryIntake
+        ? {}
+        : await projectChangeInput(
+            // Saving over a deleted project clears it, matching the "No project" shown.
+            effectiveProjectChoice ?? (savedProjectDeleted ? "" : null),
+            pickedProjectId,
+            savedProjectId,
+            resolveProjectId,
+          );
       if (editingTask) {
         // Continued-session edits omit launch settings, except to clear a stored mode
         // the server refuses; new targets clear stale overrides.
@@ -2178,7 +2195,11 @@ function ScheduledTaskDialogContent({
                             }
                           }}
                           onOpenChange={handleSelectOpenChange}
-                          disabled={curationPending || mutationPending}
+                          disabled={
+                            curationPending ||
+                            mutationPending ||
+                            Boolean(triggerFields.factoryIntake)
+                          }
                           componentId="tasks.scheduled.trigger_type"
                         >
                           <Tooltip>
@@ -2535,49 +2556,51 @@ function ScheduledTaskDialogContent({
                           className="divide-y divide-border"
                           data-testid="task-top-level-controls"
                         >
-                          {trigger !== null && editingTask === null && (
-                            <div
-                              className="flex min-h-9 items-center justify-between gap-4 py-px"
-                              data-testid="task-trigger-session-mode-field"
-                            >
-                              <span className="text-ui text-muted-foreground">
-                                Session continuity
-                              </span>
-                              <DropdownMenu>
-                                <DropdownMenuTrigger asChild>
-                                  <ComposerHarnessTrigger
-                                    label="Session continuity"
-                                    model={
-                                      triggerTaskSessionMode === "new"
-                                        ? "New session for each match"
-                                        : "One task session for all matches"
-                                    }
-                                    icon={<RefreshCwIcon className="size-4 shrink-0" />}
-                                    className={AUTOMATION_ADVANCED_CONTROL_TRIGGER_CLASS_NAME}
-                                    data-testid="task-trigger-session-mode"
-                                  />
-                                </DropdownMenuTrigger>
-                                <DropdownMenuContent align="end" className="min-w-64">
-                                  <DropdownMenuRadioGroup
-                                    value={triggerTaskSessionMode}
-                                    onValueChange={(value) =>
-                                      setTriggerTaskSessionMode(value as TriggerTaskSessionMode)
-                                    }
-                                  >
-                                    <DropdownMenuRadioItem value="new">
-                                      New session for each match
-                                    </DropdownMenuRadioItem>
-                                    <DropdownMenuRadioItem
-                                      value="continue"
-                                      disabled={runsSavedWorkflow}
+                          {trigger !== null &&
+                            editingTask === null &&
+                            !triggerFields.factoryIntake && (
+                              <div
+                                className="flex min-h-9 items-center justify-between gap-4 py-px"
+                                data-testid="task-trigger-session-mode-field"
+                              >
+                                <span className="text-ui text-muted-foreground">
+                                  Session continuity
+                                </span>
+                                <DropdownMenu>
+                                  <DropdownMenuTrigger asChild>
+                                    <ComposerHarnessTrigger
+                                      label="Session continuity"
+                                      model={
+                                        triggerTaskSessionMode === "new"
+                                          ? "New session for each match"
+                                          : "One task session for all matches"
+                                      }
+                                      icon={<RefreshCwIcon className="size-4 shrink-0" />}
+                                      className={AUTOMATION_ADVANCED_CONTROL_TRIGGER_CLASS_NAME}
+                                      data-testid="task-trigger-session-mode"
+                                    />
+                                  </DropdownMenuTrigger>
+                                  <DropdownMenuContent align="end" className="min-w-64">
+                                    <DropdownMenuRadioGroup
+                                      value={triggerTaskSessionMode}
+                                      onValueChange={(value) =>
+                                        setTriggerTaskSessionMode(value as TriggerTaskSessionMode)
+                                      }
                                     >
-                                      One task session for all matches
-                                    </DropdownMenuRadioItem>
-                                  </DropdownMenuRadioGroup>
-                                </DropdownMenuContent>
-                              </DropdownMenu>
-                            </div>
-                          )}
+                                      <DropdownMenuRadioItem value="new">
+                                        New session for each match
+                                      </DropdownMenuRadioItem>
+                                      <DropdownMenuRadioItem
+                                        value="continue"
+                                        disabled={runsSavedWorkflow}
+                                      >
+                                        One task session for all matches
+                                      </DropdownMenuRadioItem>
+                                    </DropdownMenuRadioGroup>
+                                  </DropdownMenuContent>
+                                </DropdownMenu>
+                              </div>
+                            )}
                           {/* A trigger keeps one session: the mode switch stays hidden, but an edit can restart it. */}
                           {sessionModesSupported &&
                             (trigger === null || isEdit) &&
@@ -2906,7 +2929,7 @@ function ScheduledTaskDialogContent({
                               )
                             ))}
 
-                          {projectsSupported && (
+                          {projectsSupported && !triggerFields.factoryIntake && (
                             <div
                               className="flex min-h-9 items-center justify-between gap-4 py-px"
                               data-testid="task-project-field"

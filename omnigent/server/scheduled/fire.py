@@ -83,7 +83,7 @@ from starlette.datastructures import Headers
 from omnigent.db.account_authority import account_authority_scope, account_checks_enabled
 from omnigent.db.db_models import workspace_scope
 from omnigent.debug_logging import set_current_session_id
-from omnigent.entities import Agent, Conversation, Project, ScheduledTask, ScheduledTaskRun
+from omnigent.entities import Agent, Conversation, ScheduledTask, ScheduledTaskRun
 from omnigent.entities.workflow import Workflow
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.slack_manager_fire import (
@@ -1047,40 +1047,6 @@ async def _run_fire_for_task(
         )
         return
 
-    if task.project_id is not None and deps.project_store is not None:
-        from omnigent.server.routes.scheduled_task_permissions import is_project_intake
-
-        if is_project_intake(task.prompt, task.session_mode):
-            try:
-                project = await _project_for_fire(deps, task)
-            except _CannotLaunchScheduledFire as exc:
-                await recorder.finish(exc.status, error=str(exc), error_code=exc.error_code)
-                return
-            if task.continues_session and project is None:
-
-                def unchanged(current: ScheduledTask) -> None:
-                    if (current.project_id, current.prompt, current.session_id) != (
-                        task.project_id,
-                        task.prompt,
-                        task.session_id,
-                    ):
-                        raise OmnigentError(
-                            "The automation changed; retry", code=ErrorCode.CONFLICT
-                        )
-
-                await recorder.finish(
-                    "failed",
-                    error="Project intake management access is no longer available",
-                    error_code="project_access_lost",
-                )
-                await asyncio.to_thread(
-                    deps.scheduled_task_store.update,
-                    task.id,
-                    state="paused",
-                    project_id=None,
-                    guard=unchanged,
-                )
-                return
     if (
         task.continues_session
         and not is_one_time_rule(task.rrule)
@@ -1214,7 +1180,7 @@ async def _run_fire_for_task(
         log_session_created(conv.id)
     except _CannotLaunchScheduledFire as exc:
         _logger.warning("scheduled fire: task %s cannot launch: %s", task.id, exc)
-        await recorder.finish(exc.status, error=str(exc), error_code=exc.error_code)
+        await recorder.finish("failed", error=str(exc), error_code=exc.error_code)
         if exc.error_code == "workflow_missing":
             await asyncio.to_thread(deps.scheduled_task_store.update, task.id, state="paused")
         return
@@ -1509,7 +1475,9 @@ async def _release_replaceable_session(deps: FireDeps, task: ScheduledTask) -> S
         )
     if conv is not None and not retry and not await _sandbox_never_started(deps, task, conv):
         return task
-    if factory_target(task.prompt) is not None and not retry:
+    from omnigent.factory.source_intake import is_source_intake
+
+    if factory_target(task.prompt) is not None and not is_source_intake(task.prompt) and not retry:
         # A manager's session is only replaced through Repair, never silently.
         raise _CannotLaunchScheduledFire(
             "The Slack manager's session is missing; use Repair",
@@ -2187,7 +2155,11 @@ def _automations_off_for_owner(deps: FireDeps, task: ScheduledTask) -> bool:
     The gate also hides the routes that pause and delete a task, so a task its owner
     can't stop doesn't run. Proactive tasks and Factory managers have their own gates.
     """
-    if is_proactive_task(task) or factory_target(task.prompt) is not None:
+    from omnigent.factory.source_intake import is_source_intake
+
+    if is_proactive_task(task) or (
+        factory_target(task.prompt) is not None and not is_source_intake(task.prompt)
+    ):
         return False
     # The per-caller gate alone: a running scheduler already has automations on.
     gate = getattr(deps.app_state, "automations", None)
@@ -2593,30 +2565,6 @@ async def _agent_revision(deps: FireDeps, conv: Conversation) -> str | None:
     )
 
 
-async def _project_for_fire(deps: FireDeps, task: ScheduledTask) -> Project | None:
-    from omnigent.server.routes.scheduled_task_permissions import (
-        ProjectIntakeUnavailable,
-        scheduled_task_project,
-    )
-
-    assert task.project_id is not None
-    try:
-        return await asyncio.to_thread(
-            scheduled_task_project,
-            deps.project_store,
-            getattr(deps.app_state, "factory", None),
-            task.project_id,
-            task.user_id if task.user_id is not None else deps.single_user_owner,
-            prompt=task.prompt,
-            session_mode=task.session_mode,
-            raise_when_unavailable=True,
-        )
-    except ProjectIntakeUnavailable as exc:
-        raise _CannotLaunchScheduledFire(
-            str(exc), error_code="factory_unavailable", status="skipped"
-        ) from exc
-
-
 async def _fire_project_id(deps: FireDeps, task: ScheduledTask) -> str | None:
     """Return the project to file a fired session into, or ``None``.
 
@@ -2625,7 +2573,8 @@ async def _fire_project_id(deps: FireDeps, task: ScheduledTask) -> str | None:
     if task.project_id is None or deps.project_store is None:
         # Without a store the id can't be verified, so file nothing.
         return None
-    project = await _project_for_fire(deps, task)
+    owner = task.user_id if task.user_id is not None else deps.single_user_owner
+    project = await asyncio.to_thread(deps.project_store.get, task.project_id, user_id=owner)
     if project is None:
         _logger.warning(
             "scheduled fire: task %s project %s no longer exists; leaving the session unfiled",
@@ -2694,9 +2643,11 @@ def _session_labels(
         labels[REQUESTED_HOST_ID_LABEL_KEY] = managed_host_id
     if (target := factory_target(task.prompt)) is not None:
         from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
+        from omnigent.factory.source_intake import INTAKE_TARGET_LABEL, is_source_intake
 
-        # Marks a Slack manager's session from its first fire, before any forward does.
         labels[MANAGER_TARGET_LABEL] = ":".join(target)
+        if is_source_intake(task.prompt):
+            labels[INTAKE_TARGET_LABEL] = ":".join(target)
     if not task.notifications:
         labels.update(muted_labels(task.user_id))
     return labels

@@ -22,6 +22,7 @@ MANAGER_TARGET_LABEL = "omnigent.factory_slack_target"
 class ForwardingDestination:
     session_id: str
     context: str
+    source_intake: bool = False
 
 
 def forwarding_destination(
@@ -32,8 +33,10 @@ def forwarding_destination(
     input_available: bool = True,
 ) -> ForwardingDestination | None:
     """Run the beta hook only when the server has a Factory runtime."""
+    from omnigent.factory.source_intake import INTAKE_TARGET_LABEL
+
     if factory is None:
-        if source.labels.get(MANAGER_TARGET_LABEL):
+        if source.labels.get(MANAGER_TARGET_LABEL) or source.labels.get(INTAKE_TARGET_LABEL):
             raise OmnigentError("Slack forwarding is not available", code=ErrorCode.FORBIDDEN)
         return None
     from omnigent.factory.beta.slack_forwarding import forwarding_destination as destination
@@ -89,4 +92,6 @@ def came_through_link(text: str, project_id: str, binding_id: str) -> bool:
 
 def forwarded_message(context: str, message: str) -> str:
     """Fence the manager's whole message, including its claimed metadata."""
+    if context.startswith("Source intake for project "):
+        return f"{context}\n\n{fenced_data('SOURCE_INTAKE', 'Source item', message)}"
     return f"{context}\n\n{fenced_data('SLACK_REQUEST', 'Slack channel member', message)}"
