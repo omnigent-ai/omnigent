@@ -3996,15 +3996,7 @@ async def _persist_external_conversation_item_unlocked(
         if drained is not None:
             cleared_pending_id = drained.pending_id
             item = _merge_pending_file_blocks(item, drained.content)
-            # A text match preserves the sender recorded at POST time. FIFO
-            # settlement alone does not establish authorship of the mirror.
-            if (
-                drained.created_by is not None
-                and item.created_by is None
-                and match_method != "fifo_fallback"
-            ):
-                item = item.model_copy(update={"created_by": drained.created_by})
-            # A text match also keeps what sent the message, e.g. a /loop run's origin.
+            # A text match keeps what sent the message, e.g. a /loop run's origin.
             if (
                 drained.origin is not None
                 and isinstance(item.data, MessageData)
@@ -4019,10 +4011,6 @@ async def _persist_external_conversation_item_unlocked(
             # source_id from the forwarder takes precedence when both are set.
             if drained.stable_id is not None and item.stable_id is None:
                 item = item.model_copy(update={"stable_id": drained.stable_id})
-        elif item.created_by is None and created_by is not None:
-            # No pending entry — direct terminal input. Fall back to the
-            # identity authenticated on the forwarder's own request.
-            item = item.model_copy(update={"created_by": created_by})
         if agent_message_candidate:
             item = item.model_copy(
                 update={"data": item.data.model_copy(update={"user_authored": True})}
@@ -4046,6 +4034,15 @@ async def _persist_external_conversation_item_unlocked(
         drained = pending_inputs.resolve_shell_command(session_id, shell_command, hold=True)
         if drained is not None:
             cleared_pending_id = drained.pending_id
+    if (
+        drains_pending_inputs
+        and item.type in ("message", "slash_command")
+        and item.created_by is None
+    ):
+        # Use the forwarder only for direct input. FIFO settlement cannot establish authorship.
+        sender = drained.created_by if drained is not None else created_by
+        if sender is not None and match_method != "fifo_fallback":
+            item = item.model_copy(update={"created_by": sender})
     if isinstance(item.data, TerminalCommandData) and item.data.kind == "input":
         item = item.model_copy(
             update={

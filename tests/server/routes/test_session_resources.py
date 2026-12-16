@@ -13070,11 +13070,12 @@ async def test_native_send_requires_delivery_support_for_new_types(
             "the parser",
         ),
         ("/compact", "command", "compact", ""),
+        (None, "skill", "dev-productivity:simplify", "the parser"),
     ],
-    ids=["plugin-short-name", "plugin-qualified-name", "builtin"],
+    ids=["plugin-short-name", "plugin-qualified-name", "builtin", "terminal"],
 )
 async def test_claude_native_slash_command_drains_its_queued_entry_under_either_name(
-    typed: str,
+    typed: str | None,
     kind: str,
     recorded_name: str,
     arguments: str,
@@ -13092,7 +13093,10 @@ async def test_claude_native_slash_command_drains_its_queued_entry_under_either_
     conv = store.get_conversation(sid)
     assert conv is not None
     older = pending_inputs.record(sid, [{"type": "input_text", "text": "still on its way"}])
-    pending_inputs.record(sid, [{"type": "input_text", "text": typed}])
+    if typed is not None:
+        pending_inputs.record(
+            sid, [{"type": "input_text", "text": typed}], created_by="web@example.com"
+        )
     body = SessionEventInput(
         type="external_conversation_item",
         data={
@@ -13114,9 +13118,13 @@ async def test_claude_native_slash_command_drains_its_queued_entry_under_either_
             conv,
             body,
             store,  # type: ignore[arg-type]
+            created_by="host@example.com",
         )
 
         assert [item.type for item in store.appended_items] == ["slash_command"]
+        assert store.appended_items[0].created_by == (
+            "web@example.com" if typed is not None else "host@example.com"
+        )
         assert [entry["pending_id"] for entry in pending_inputs.snapshot_for(sid)] == [older]
     finally:
         pending_inputs.reset_for_tests()
