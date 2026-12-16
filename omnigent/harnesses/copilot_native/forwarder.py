@@ -29,6 +29,9 @@ Event shapes consumed (others are ignored defensively):
   this same stream, so no separate recording-tail mirror is needed.
 - ``{"type":"session.shutdown"}`` — terminal too: the TUI is exiting; post the
   final ``idle`` edge so the web session doesn't look mid-turn.
+- ``{"type":"session.error","data":{"errorType":...,"message":...}}`` — a turn
+  that died (quota, auth, model errors); posted as ``failed`` with the message.
+  Errors raised inside a sub-agent (``agentId`` set) are left to that agent.
 
 Each event carries a unique ``id``; it doubles as the dedup key + response_id
 namespace (``copilot:<id>``).
@@ -224,26 +227,47 @@ def _event_to_terminal(
     event: dict[str, object],
     last_assistant_text: str,
 ) -> _TerminalStatus | None:
-    """Convert copilot's turn boundary to a session status edge.
+    """Convert copilot's turn boundary or turn error to a session status edge.
 
     ``assistant.turn_end`` fires once per turn (tool-use cycles included — it
-    closes the whole interaction, not a single model invocation). Copilot emits
-    no per-turn error channel on this stream: a turn that dies is surfaced by
-    the runner's terminal-exit watcher instead. ``session.shutdown`` is treated
-    as terminal too so the session can't look mid-turn after the TUI exits.
+    closes the whole interaction, not a single model invocation).
+    ``session.error`` ends a turn that failed, e.g. an exhausted quota; the
+    Copilot SDK treats it as terminal too. ``session.shutdown`` is treated as
+    terminal so the session can't look mid-turn after the TUI exits.
     """
     event_type = event.get("type")
-    if event_type not in ("assistant.turn_end", "session.shutdown"):
+    if event_type not in ("assistant.turn_end", "session.shutdown", "session.error"):
         return None
     uuid = event.get("id")
     if not isinstance(uuid, str) or not uuid:
         return None
+    if event_type == "session.error":
+        if event.get("agentId"):
+            return None
+        return _TerminalStatus(
+            uuid=uuid,
+            status="failed",
+            output=_session_error_text(event.get("data")),
+            response_id=f"copilot:{uuid}",
+        )
     return _TerminalStatus(
         uuid=uuid,
         status="idle",
         output=last_assistant_text or None,
         response_id=f"copilot:{uuid}",
     )
+
+
+def _session_error_text(data: object) -> str:
+    """Return the user-facing text of a ``session.error`` payload."""
+    if isinstance(data, dict):
+        message = data.get("message")
+        if isinstance(message, str) and message.strip():
+            return message.strip()
+        error_type = data.get("errorType")
+        if isinstance(error_type, str) and error_type:
+            return f"Copilot reported a {error_type} error."
+    return "Copilot reported an error."
 
 
 def _event_to_compaction(event: dict[str, object]) -> _CompactionStatus | None:

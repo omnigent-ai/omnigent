@@ -70,6 +70,16 @@ def test_secure_bridge_dir_and_spawn_env(bridge_dir: Path) -> None:
     assert expected.is_dir()
 
 
+def test_secure_bridge_dir_creates_owner_only_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "fresh-root"
+    monkeypatch.setattr(bridge, "_BRIDGE_ROOT", root)
+    bridge.prepare_bridge_files(root / "session")
+    assert bridge._is_owner_only(root)
+    assert bridge._is_owner_only(root / "session")
+
+
 def test_secure_bridge_dir_rejects_group_access(
     bridge_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
