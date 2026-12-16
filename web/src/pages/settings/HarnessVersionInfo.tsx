@@ -12,12 +12,14 @@ import {
 } from "@/lib/harnessReport";
 
 /**
- * Header control beside the Machine selector: runs the latest-version check for
- * the selected host and says when it last ran. Icon-only below the breakpoint.
+ * Header control after the Machine selector: runs the latest-version check for the
+ * selected host. The check time goes in the tooltip and the accessible description.
  */
 export function HarnessVersionCheck({ versions }: { versions: HarnessVersions }) {
   if (!versions.enabled || versions.hidden) return null;
   const label = versions.checking ? "Checking for updates" : "Check for updates";
+  const checkedNote =
+    versions.checkedAt !== null ? `Checked ${formatCheckedTime(versions.checkedAt)}` : undefined;
   return (
     <div className="flex flex-wrap items-center gap-2">
       <Tooltip>
@@ -25,8 +27,9 @@ export function HarnessVersionCheck({ versions }: { versions: HarnessVersions })
           <Button
             variant="ghost"
             size="sm"
-            className="px-1.5 @[520px]:px-2"
+            className="h-8 px-2"
             aria-label={label}
+            aria-description={checkedNote}
             disabled={versions.checking}
             onClick={versions.checkForUpdates}
           >
@@ -34,18 +37,16 @@ export function HarnessVersionCheck({ versions }: { versions: HarnessVersions })
               className={cn("size-3.5", versions.checking && "animate-spin")}
               aria-hidden
             />
-            <span className="hidden @[520px]:inline">
-              {versions.checking ? "Checking…" : "Check for updates"}
-            </span>
+            <span className="hidden @[520px]:inline">{label}</span>
           </Button>
         </TooltipTrigger>
-        <TooltipContent>{label}</TooltipContent>
+        <TooltipContent>
+          <span className="block">{label}</span>
+          {checkedNote !== undefined ? (
+            <span className="block text-muted-foreground">{checkedNote}</span>
+          ) : null}
+        </TooltipContent>
       </Tooltip>
-      {versions.checkedAt !== null && !versions.checking ? (
-        <span className="text-xs text-muted-foreground">
-          Checked {formatCheckedTime(versions.checkedAt)}
-        </span>
-      ) : null}
       {versions.checkFailure !== null ? (
         <span role="alert" className="text-xs text-destructive">
           {versions.checkFailure}
@@ -56,73 +57,69 @@ export function HarnessVersionCheck({ versions }: { versions: HarnessVersions })
 }
 
 /**
- * Title-row slot of a harness card, before its settings icon. An attention badge
- * replaces the plain installed version; the version moves into the tooltip then.
- * Renders nothing for an uninstalled harness, so card heights stay equal.
+ * Footer row at the bottom of an installed harness's card: the installed version on
+ * the left; on the right, at most one attention badge and the Update action. The row
+ * wraps rather than overflowing. Renders nothing for an uninstalled harness.
  */
-export function HarnessVersionInfo({ version }: { version: HarnessVersionView }) {
+export function HarnessVersionFooter({ version }: { version: HarnessVersionView }) {
   const { row } = version;
   if (row.status === "missing") return null;
   const badge = harnessVersionBadge(row);
   const installed = row.installed_version;
-  if (installed === null && badge === null && !row.can_update) return null;
+  const hasNotice = version.busy !== null || version.failure !== null;
+  if (installed === null && badge === null && !row.can_update && !hasNotice) return null;
   return (
-    <div className="flex shrink-0 items-center gap-1.5">
-      {badge !== null ? (
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <Badge
-              variant={row.status === "too-old" ? "destructive" : "secondary"}
-              tabIndex={0}
-              className="max-w-44 truncate text-xs"
-            >
-              {badge}
-            </Badge>
-          </TooltipTrigger>
-          <TooltipContent>{`Installed version ${installed ?? "unknown"}`}</TooltipContent>
-        </Tooltip>
-      ) : installed !== null ? (
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <span tabIndex={0} className="text-xs tabular-nums text-muted-foreground">
-              {`v${installed}`}
-            </span>
-          </TooltipTrigger>
-          <TooltipContent>Installed version</TooltipContent>
-        </Tooltip>
-      ) : null}
-      {row.can_update ? (
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <Button
-              size="xs"
-              variant="outline"
-              className="px-1.5 @[520px]:px-2"
-              aria-label={`${version.updating ? "Updating" : "Update"} ${row.display}`}
-              disabled={version.updating}
-              onClick={runWithoutFollowingLink(version.onUpdate)}
-            >
-              <ArrowUpCircleIcon className="size-3.5" aria-hidden />
-              <span className="hidden @[520px]:inline">
-                {version.updating ? "Updating…" : "Update"}
-              </span>
-            </Button>
-          </TooltipTrigger>
-          <TooltipContent>{`Update ${row.display}`}</TooltipContent>
-        </Tooltip>
-      ) : null}
+    <div className="mt-auto flex min-w-0 flex-col gap-2 text-xs">
+      <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+        {installed !== null ? (
+          <span className="tabular-nums text-muted-foreground">{`v${installed}`}</span>
+        ) : null}
+        <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-1.5">
+          {badge !== null ? (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Badge
+                  variant={row.status === "too-old" ? "destructive" : "secondary"}
+                  tabIndex={0}
+                  className="min-w-0 max-w-full shrink text-xs"
+                >
+                  <span className="truncate">{badge}</span>
+                </Badge>
+              </TooltipTrigger>
+              <TooltipContent>{badge}</TooltipContent>
+            </Tooltip>
+          ) : null}
+          {row.can_update ? (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  size="xs"
+                  variant="outline"
+                  className="shrink-0 px-1.5 @[520px]:px-2"
+                  aria-label={`${version.updating ? "Updating" : "Update"} ${row.display}`}
+                  disabled={version.updating}
+                  onClick={runWithoutFollowingLink(version.onUpdate)}
+                >
+                  <ArrowUpCircleIcon className="size-3.5" aria-hidden />
+                  <span className="hidden @[520px]:inline">
+                    {version.updating ? "Updating…" : "Update"}
+                  </span>
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>{`Update ${row.display}`}</TooltipContent>
+            </Tooltip>
+          ) : null}
+        </div>
+      </div>
+      {hasNotice ? <HarnessVersionNotice version={version} /> : null}
     </div>
   );
 }
 
-/**
- * The line under a card's description, shown only after a refused update or a
- * failed one. Renders nothing otherwise.
- */
-export function HarnessVersionNotice({ version }: { version: HarnessVersionView }) {
-  if (version.busy === null && version.failure === null) return null;
+/** Shown in the footer only after a refused update or a failed one. */
+function HarnessVersionNotice({ version }: { version: HarnessVersionView }) {
   return (
-    <div className="flex flex-wrap items-center gap-2 text-xs">
+    <div className="flex min-w-0 flex-wrap items-center gap-2">
       {version.busy !== null ? (
         <span role="alert" className="flex flex-wrap items-center gap-2 text-muted-foreground">
           {sessionsRunningCopy(version.busy.runningSessions)}

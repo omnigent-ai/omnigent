@@ -28,11 +28,7 @@ import { isFeatureEnabled } from "@/lib/capabilities";
 import { ComposerAgentIcon } from "@/shell/NewChatDialog";
 import { useHarnessVersions } from "@/hooks/useHarnessReport";
 import type { HarnessVersionView } from "@/lib/harnessReport";
-import {
-  HarnessVersionCheck,
-  HarnessVersionInfo,
-  HarnessVersionNotice,
-} from "@/pages/settings/HarnessVersionInfo";
+import { HarnessVersionCheck, HarnessVersionFooter } from "@/pages/settings/HarnessVersionInfo";
 import {
   useHarnessStartup,
   useHosts,
@@ -261,12 +257,14 @@ export const SettingsHarnessesSection = () => {
           <SettingsItem entry={HARNESSES_GRID_ENTRY}>
             <div className="flex flex-wrap items-center justify-between gap-4 pb-6">
               <h1 className="text-2xl font-medium">Harnesses</h1>
-              <HostSelect
-                hosts={sortedHosts}
-                selected={selectedHost}
-                onSelect={setSelectedHostId}
-              />
-              <HarnessVersionCheck versions={harnessVersions} />
+              <div className="flex items-center gap-2">
+                <HostSelect
+                  hosts={sortedHosts}
+                  selected={selectedHost}
+                  onSelect={setSelectedHostId}
+                />
+                <HarnessVersionCheck versions={harnessVersions} />
+              </div>
             </div>
             <div className="mb-6 flex items-center gap-2">
               <div className="flex h-8 flex-1 items-center gap-2 rounded-lg border border-border px-2.5">
@@ -691,7 +689,6 @@ function HarnessCard({
             </div>
           </div>
         </div>
-        {version && <HarnessVersionInfo version={version} />}
         {(status.ready || (needsAttention && canFix && mode !== "install")) && (
           <Button
             size="icon-sm"
@@ -716,7 +713,7 @@ function HarnessCard({
       <p id={descriptionId} className="line-clamp-2 text-sm text-muted-foreground">
         {entry.description}
       </p>
-      {version && <HarnessVersionNotice version={version} />}
+      {version && <HarnessVersionFooter version={version} />}
     </>
   );
   const className =
