@@ -231,6 +231,7 @@ from omnigent.server.session_instructions import register_session_instructions_p
 from omnigent.server.ws_origin import WebSocketOriginMiddleware
 from omnigent.spaces.access import PermissionStoreSpaceAccess, SpaceAccess
 from omnigent.spaces.accounts import DeletedAccountSpaces
+from omnigent.spaces.ownership import SpaceOwnership
 from omnigent.stores import (
     AgentStore,
     ArtifactStore,
@@ -542,6 +543,9 @@ class ServerInfoResponse(BaseModel):
     # The server can have spaces shared with the caller at all (Shared with you); absent on
     # older servers, where space_sharing says it.
     space_shared_list: bool = False
+    # Space requests carry a routing key (and wrong_replica refusals name one) when the
+    # owner cache is on. Absent on older servers, where clients send no key.
+    space_routing_key: bool = False
     # GET/PUT /v1/settings/session-title-instructions; absent on older servers,
     # which clients treat as unsupported.
     session_title_instructions: bool = False
@@ -2533,6 +2537,8 @@ def create_app(
     memory_store: MemoryStore | None = None,
     space_store: SpaceStore | None = None,
     space_access: SpaceAccess | None = None,
+    space_ownership: SpaceOwnership | None = None,
+    owner_cache_single_process: bool = False,
     project_access_provider: ProjectAccessProvider | None = None,
     factory_sharing_allowed: Callable[[str | None], bool] | None = None,
     turn_delivery: "TurnDelivery | None" = None,
@@ -2585,6 +2591,11 @@ def create_app(
     :param memory_store: Optional long-term memory backend; mounts ``/v1/memory`` when set.
     :param space_store: Where spaces are kept; mounts ``/v1/spaces`` when set. The
         routes and the ``sys_space_*`` tools also need the ``spaces`` release feature.
+    :param space_ownership: Which spaces this process owns, for the owner cache and
+        ``wrong_replica`` refusals; ``None`` owns every space (one process).
+    :param owner_cache_single_process: With ``space_ownership`` left ``None``, attests that this
+        is the only process with access to the space storage. The owner cache serves reads only
+        under such an attestation, or under a provider's own.
     :param space_access: Who may do what with a space; ``None`` gives the owner
         everything and everyone else their space grants in ``permission_store``.
     :param project_access_provider: Project access beyond ownership (levels, shares and
@@ -5233,6 +5244,8 @@ def create_app(
                 "space_shared_listing": getattr(app.state, "space_access", None) is None
                 or app.state.space_access.lists_shared,
                 "space_drafts": bool(app.state.spaces_available()),
+                "space_routing_key": app.state.spaces_available()
+                and app.state.feature_flags.enabled(Feature.SPACE_OWNER_CACHE),
                 # Something can reach the viewer as shared: grants in the permission store, or
                 # a deployment's own access rules.
                 "space_shared_list": app.state.spaces_available()
@@ -5715,6 +5728,8 @@ def create_app(
                 conversation_store=conversation_store,
                 auth_provider=auth_provider,
                 permission_store=permission_store,
+                space_ownership=space_ownership,
+                owner_cache_single_process=owner_cache_single_process,
             ),
             prefix="/v1",
             tags=["spaces"],
