@@ -158,6 +158,7 @@ _REDACT_KEY_SUBSTRINGS = (
     "credential",
     "api_key",
     "apikey",
+    "ticket",
 )
 
 
