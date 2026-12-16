@@ -1249,13 +1249,13 @@ function agentHasAdvancedSettings(
   return (
     agent?.harness != null &&
     agent.harness in brainHarnessLabels &&
-    // A builtin ACP CLI row (Grok Build) is the vendor CLI, not a swappable SDK brain.
-    !(isAcpHarnessAgent(agent) && !agent.mine) &&
     !nativeAgentHasCapability(agent, "permissionMode") &&
     !nativeAgentHasCapability(agent, "approvalMode") &&
     !nativeAgentHasCapability(agent, "cursorMode") &&
     !nativeAgentHasCapability(agent, "skipPermissions") &&
-    !nativeAgentHasCapability(agent, "devinPermission")
+    !nativeAgentHasCapability(agent, "devinPermission") &&
+    // A builtin ACP CLI row (Grok Build) is the vendor CLI, not a swappable SDK brain.
+    !(isAcpHarnessAgent(agent) && !agent.mine)
   );
 }
 
@@ -3966,8 +3966,6 @@ function NewChatLandingContent({
   // The selected native harness persists and restores harness-specific model,
   // effort, and permission knobs.
   const selectedNativeHarness = nativeCodingAgentForAvailableAgent(selectedAgent)?.harness ?? null;
-  // Native agy and model-capable ACP rows (Grok Build) read the host's generic catalog.
-  const hostCatalogHarness = hostCatalogModelHarness(selectedAgent);
   // Probe only the selected, available harness. Older hosts without readiness
   // metadata remain eligible, matching the picker's setup warnings. A CLI that
   // missed its version check still launches, so its catalog stays loadable.
@@ -3975,6 +3973,8 @@ function NewChatLandingContent({
     const unavailableReason = harnessUnavailableReasonOnHost(harness, selectedHost);
     return unavailableReason !== null && unavailableReason !== "cli-unresponsive";
   };
+  // Native agy and model-capable ACP rows (Grok Build) read the host's generic catalog.
+  const hostCatalogHarness = hostCatalogModelHarness(selectedAgent);
   const canLoadHostModels = (harness: string) =>
     (selectedNativeHarness ?? hostCatalogHarness) === harness &&
     hostSelected &&
@@ -4424,18 +4424,16 @@ function NewChatLandingContent({
         ...routingRow,
       ];
     }
+    if (hostCatalogSummaryRows.length > 0) return hostCatalogSummaryRows;
+    // A builtin ACP CLI row has no SDK to name.
+    if (isAcpHarnessAgent(selectedAgent) && !selectedAgent?.mine) return routingRow;
     if (supportsDevinPermission) {
       const devinValue =
         DEVIN_NATIVE_PERMISSION_MODES.find((m) => m.value === devinPermissionMode)?.label ??
         devinPermissionMode;
       return [{ label: "Permission mode", value: devinValue }, ...routingRow];
     }
-    if (hostCatalogSummaryRows.length > 0) return hostCatalogSummaryRows;
-    if (
-      selectedAgent?.harness != null &&
-      selectedAgent.harness in brainHarnessLabelsAll &&
-      !(isAcpHarnessAgent(selectedAgent) && !selectedAgent.mine)
-    ) {
+    if (selectedAgent?.harness != null && selectedAgent.harness in brainHarnessLabelsAll) {
       const active = pickedHarness ?? selectedAgent.harness;
       return [{ label: "SDK", value: brainHarnessLabelsAll[active] ?? active }, ...routingRow];
     }
@@ -4987,21 +4985,21 @@ function NewChatLandingContent({
         catalogHarness !== null &&
         catalogHarness === hostCatalogHarness &&
         hostCatalogModelRows !== undefined;
+      if (!native && catalogHarness !== null) {
+        const savedModel = readRememberedHarnessOptions(catalogHarness).model;
+        const catalog = hostCatalogLoaded ? hostCatalogModelOptions : [];
+        const row = catalog.find((option) => option.id === savedModel);
+        const label =
+          row !== undefined
+            ? nativeModelLabel(row)
+            : savedModel && !hostCatalogLoaded
+              ? savedModel
+              : defaultModelLabel(catalog);
+        return [agent.id, compactModelTriggerLabel(visibleModelLabel(label))];
+      }
+      // A builtin ACP CLI row runs the vendor's own model, not an SDK brain.
+      if (!native && isAcpHarnessAgent(agent) && !agent.mine) return [agent.id, "Default"];
       if (!native) {
-        if (catalogHarness !== null) {
-          const savedModel = readRememberedHarnessOptions(catalogHarness).model;
-          const catalog = hostCatalogLoaded ? hostCatalogModelOptions : [];
-          const row = catalog.find((option) => option.id === savedModel);
-          const label =
-            row !== undefined
-              ? nativeModelLabel(row)
-              : savedModel && !hostCatalogLoaded
-                ? savedModel
-                : defaultModelLabel(catalog);
-          return [agent.id, compactModelTriggerLabel(visibleModelLabel(label))];
-        }
-        // A builtin ACP CLI row runs the vendor's own model, not an SDK brain.
-        if (isAcpHarnessAgent(agent) && !agent.mine) return [agent.id, "Default"];
         const harness = agent.id === effectiveAgentId ? pickedHarness : readLastHarness(agent.id);
         return [agent.id, brainHarnessLabelsAll[harness ?? agent.harness ?? ""] ?? "Default"];
       }
