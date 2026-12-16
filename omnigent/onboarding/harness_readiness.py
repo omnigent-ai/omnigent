@@ -72,6 +72,7 @@ from omnigent.onboarding.provider_config import (
     ANTHROPIC_FAMILY,
     BEDROCK_KIND,
     CLI_CONFIG_KIND,
+    FOUNDRY_KIND,
     GEMINI_FAMILY,
     OPENAI_FAMILY,
     PI_SURFACE,
@@ -377,12 +378,12 @@ _AUTH_AWARE_NATIVE_HARNESSES: dict[str, str] = {
 # spawn-env builder (``configure_agent_harness_with_provider`` in
 # :mod:`omnigent.runtime.workflow`) rejects a ``cli-config`` entry for
 # anything but the ``codex`` CLI harness (it pins a provider table inside
-# ``~/.codex/config.toml`` that only that CLI reads) and accepts ``bedrock``
+# ``~/.codex/config.toml`` that only that CLI reads) and accepts ``bedrock`` and ``foundry``
 # only for native ``omnigent claude``; a ``subscription`` is the CLI's own
 # login, unusable outside that CLI. Counting any of them for an SDK harness
 # would report ready for a source the launch would reject.
 _SDK_UNUSABLE_PROVIDER_KINDS: frozenset[str] = frozenset(
-    {SUBSCRIPTION_KIND, CLI_CONFIG_KIND, BEDROCK_KIND}
+    {SUBSCRIPTION_KIND, CLI_CONFIG_KIND, BEDROCK_KIND, FOUNDRY_KIND}
 )
 
 
@@ -507,7 +508,7 @@ def _family_fallback_provider_configured(harness: str) -> bool:
     so automatically detected local providers — a reachable keyless Ollama —
     count exactly as they do at launch. Provider kinds the SDK launch would
     reject (:data:`_SDK_UNUSABLE_PROVIDER_KINDS` — ``subscription``,
-    ``cli-config``, ``bedrock``) are skipped, and an entry counts only when
+    ``cli-config``, ``bedrock``, ``foundry``) are skipped, and an entry counts only when
     its credential resolves locally
     (:func:`_provider_entry_locally_credentialed`). Local config/env reads
     plus ambient detection's localhost-only probes; never raises.

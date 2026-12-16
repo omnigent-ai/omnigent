@@ -78,6 +78,7 @@ from omnigent.onboarding.provider_config import (
     BEDROCK_KIND,
     CLI_CONFIG_KIND,
     DATABRICKS_KIND,
+    FOUNDRY_KIND,
     KEY_KIND,
     OPENAI_FAMILY,
     SUBSCRIPTION_KIND,
@@ -265,6 +266,9 @@ class ResolvedModelProvider:
         ``kind="subscription"``; ``"claude"`` / ``"codex"`` for
         ``kind="cli-config"``.
     :param model_provider: Codex config.toml provider id for ``kind="cli-config"``.
+    :param models: Configured model ids for providers that cannot list their
+        models (``kind="foundry"``: deployment names), e.g.
+        ``("claude-sonnet-5-5",)``.
     :param detail: Non-secret descriptor of how the provider resolved,
         e.g. ``"provider 'openrouter'"`` — used in listing notes.
     """
@@ -277,6 +281,7 @@ class ResolvedModelProvider:
     auth_command: str | None = None
     cli: str | None = None
     model_provider: str | None = None
+    models: tuple[str, ...] = ()
     detail: str = ""
 
 
@@ -321,6 +326,11 @@ def model_configuration_source(
             source["name"] = name
     elif provider.kind == CLI_CONFIG_KIND:
         source.update(label="CLI config", name=provider.detail or provider.cli or "Codex")
+    elif provider.kind == FOUNDRY_KIND:
+        source["label"] = "Microsoft Foundry"
+        name = provider.detail.removeprefix("provider '").removesuffix("'")
+        if name:
+            source["name"] = name
     elif provider.kind == BEDROCK_KIND:
         source["label"] = "Bedrock"
         name = provider.detail.removeprefix("provider '").removesuffix("'")
@@ -1067,6 +1077,21 @@ def _provider_from_entry(entry: ProviderEntry, harness_type: str) -> ResolvedMod
                 f"{entry.model_provider!r})"
             ),
         )
+    if entry.kind == FOUNDRY_KIND:
+        # Foundry has no models API for Claude; its deployments are the
+        # entry's configured models.
+        try:
+            foundry_family = entry.family(ANTHROPIC_FAMILY)
+        except OmnigentError:
+            foundry_family = None
+        if foundry_family is not None:
+            return ResolvedModelProvider(
+                kind=FOUNDRY_KIND,
+                family=ANTHROPIC_FAMILY,
+                base_url=foundry_family.base_url,
+                models=tuple(dict.fromkeys(foundry_family.models.values())),
+                detail=f"provider {entry.name!r}",
+            )
     # Inline-family kinds: single-family harnesses get exactly their family;
     # pi and generic acp take the first whose credential resolves, anthropic
     # preferred (acp vendors own their routing, so no single key family exists).
@@ -1355,6 +1380,8 @@ def _listing_for_provider(
         return _static_subscription_listing(provider)
     if provider.kind == CLI_CONFIG_KIND:
         return _static_cli_config_listing(provider)
+    if provider.kind == FOUNDRY_KIND:
+        return _static_foundry_listing(provider)
 
     cache_key = _listing_cache_key(provider)
     with _listing_cache_lock:
@@ -1470,6 +1497,29 @@ def _static_subscription_listing(provider: ResolvedModelProvider) -> ModelListin
         note=(
             f"the {provider.cli or 'unknown'} CLI login exposes no model-listing "
             "API before launch; the live listing comes from probing the harness"
+        ),
+    )
+
+
+def _static_foundry_listing(provider: ResolvedModelProvider) -> ModelListing:
+    """List a Microsoft Foundry provider's configured deployments.
+
+    Foundry serves no models API for Claude, and listing deployments needs a
+    separate management-plane role, so the entry's ``models`` map is the list.
+
+    :param provider: A ``kind="foundry"`` provider descriptor.
+    :returns: A ``source="static"`` listing of the configured deployment names.
+    """
+    return ModelListing(
+        source="static",
+        verified=False,
+        models=tuple(
+            ModelEntry(id=model_id, family=model_family_token(model_id))
+            for model_id in provider.models
+        ),
+        note=(
+            f"{provider.detail} lists the deployments configured under its models; "
+            "Microsoft Foundry has no model-listing API for Claude"
         ),
     )
 

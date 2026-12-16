@@ -227,6 +227,19 @@ _ANTHROPIC_API_KEY_ENV = "ANTHROPIC_API_KEY"
 _ANTHROPIC_BEDROCK_BASE_URL_ENV = "ANTHROPIC_BEDROCK_BASE_URL"
 _AWS_BEARER_TOKEN_BEDROCK_ENV = "AWS_BEARER_TOKEN_BEDROCK"
 _CLAUDE_CODE_USE_BEDROCK_ENV = "CLAUDE_CODE_USE_BEDROCK"
+# Microsoft Foundry mode: Claude Code builds the endpoint from the base URL and
+# authenticates with the key, or else with the Azure default credential chain.
+_CLAUDE_CODE_USE_FOUNDRY_ENV = "CLAUDE_CODE_USE_FOUNDRY"
+_ANTHROPIC_FOUNDRY_BASE_URL_ENV = "ANTHROPIC_FOUNDRY_BASE_URL"
+_ANTHROPIC_FOUNDRY_API_KEY_ENV = "ANTHROPIC_FOUNDRY_API_KEY"
+_ANTHROPIC_FOUNDRY_AUTH_TOKEN_ENV = "ANTHROPIC_FOUNDRY_AUTH_TOKEN"
+# Inherited transports that would take precedence over a selected Foundry
+# provider, or send it to another endpoint.
+_FOUNDRY_CONFLICTING_TRANSPORT_ENV = (
+    _CLAUDE_CODE_USE_BEDROCK_ENV,
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_GATEWAY",
+)
 # Bedrock mode reads the token from the env (not an apiKeyHelper), so a
 # provider ``auth_command`` is resolved to a concrete token at launch.
 _BEDROCK_AUTH_COMMAND_TIMEOUT_S = 15.0
@@ -509,6 +522,9 @@ def _serves_canonical_anthropic_ids(claude_config: ClaudeNativeUcodeConfig) -> b
     """
     if claude_config.env.get(_ANTHROPIC_BEDROCK_BASE_URL_ENV):
         return False
+    if claude_config.env.get(_CLAUDE_CODE_USE_FOUNDRY_ENV):
+        # Foundry routes deployment names, which need not match canonical ids.
+        return False
     base_url = claude_config.env.get(_UCODE_CLAUDE_BASE_URL_ENV)
     if not base_url:
         return True
@@ -666,6 +682,9 @@ def claude_launch_endpoint_label(claude_config: ClaudeNativeUcodeConfig | None) 
         bedrock_url = claude_config.env.get(_ANTHROPIC_BEDROCK_BASE_URL_ENV)
         if bedrock_url:
             return f"the Bedrock endpoint at {_endpoint_origin(bedrock_url)}"
+        foundry_url = claude_config.env.get(_ANTHROPIC_FOUNDRY_BASE_URL_ENV)
+        if foundry_url:
+            return f"the Microsoft Foundry resource at {_endpoint_origin(foundry_url)}"
         base_url = claude_config.env.get(_UCODE_CLAUDE_BASE_URL_ENV)
         if base_url:
             return f"the gateway at {_endpoint_origin(base_url)}"
@@ -1699,6 +1718,22 @@ def native_claude_auth_env_unset(
         claude_config.api_key_helper or claude_config.subscription_auth
     ):
         return (_ANTHROPIC_API_KEY_ENV, "ANTHROPIC_AUTH_TOKEN")
+    if claude_config is not None and claude_config.env.get(_CLAUDE_CODE_USE_FOUNDRY_ENV):
+        # Foundry mode reads its own credential names; an inherited Foundry token
+        # or key would beat the selected one (or Entra ID), and an inherited
+        # transport flag would route elsewhere.
+        foundry_credentials = (
+            ()
+            if _ANTHROPIC_FOUNDRY_API_KEY_ENV in claude_config.env
+            else (_ANTHROPIC_FOUNDRY_API_KEY_ENV,)
+        )
+        return (
+            _ANTHROPIC_API_KEY_ENV,
+            "ANTHROPIC_AUTH_TOKEN",
+            _ANTHROPIC_FOUNDRY_AUTH_TOKEN_ENV,
+            *foundry_credentials,
+            *_FOUNDRY_CONFLICTING_TRANSPORT_ENV,
+        )
     return ()
 
 
@@ -3881,6 +3916,81 @@ def _bedrock_config_for_native_claude(entry: ProviderEntry) -> ClaudeNativeUcode
     )
 
 
+def _foundry_config_for_native_claude(entry: ProviderEntry) -> ClaudeNativeUcodeConfig | None:
+    """Build native Claude Code launch config for a Microsoft Foundry resource.
+
+    Runs Claude Code in its own Foundry mode (``CLAUDE_CODE_USE_FOUNDRY=1``)
+    rather than pointing ``ANTHROPIC_BASE_URL`` at the endpoint, so Claude Code
+    applies its Foundry handling (it adapts its feature set to deployments
+    hosted on Azure). The entry's ``models`` map pins each family alias to a
+    deployment name through ``ANTHROPIC_DEFAULT_<FAMILY>_MODEL``.
+
+    With an API key the key reaches Claude Code as ``ANTHROPIC_FOUNDRY_API_KEY``.
+    Without one (``auth: entra``) no credential is set: Claude Code obtains and
+    refreshes Microsoft Entra ID tokens through the Azure default credential
+    chain (Azure CLI login, managed identity, workload identity), and inherited
+    Foundry credentials are unset so they cannot take precedence.
+
+    :param entry: A resolved provider entry with ``kind="foundry"``.
+    :returns: The launch config, or ``None`` when the entry serves no
+        ``anthropic`` family.
+    """
+    from omnigent.onboarding.provider_config import ANTHROPIC_FAMILY
+
+    family = entry.family(ANTHROPIC_FAMILY)
+    if family is None:
+        _logger.warning(
+            "native-claude: foundry provider %r does not serve the anthropic surface "
+            "— falling back to Claude Code's own login.",
+            entry.name,
+        )
+        return None
+    pin_env: dict[str, str] = {}
+    for alias, env_var in ALIAS_MODEL_ENV_VARS.items():
+        pinned = family.models.get(alias)
+        if isinstance(pinned, str) and pinned.strip():
+            pin_env[env_var] = pinned.strip()
+    if family.default_model:
+        default_alias = claude_model_alias(family.default_model, env={})
+        default_env_var = ALIAS_MODEL_ENV_VARS.get((default_alias or "").partition("[")[0])
+        if default_env_var:
+            pin_env.setdefault(default_env_var, family.default_model)
+    else:
+        _logger.warning(
+            "native-claude: foundry provider %r sets no models.default — Claude Code "
+            "will pick its own Foundry default, which may not be deployed on this "
+            "resource. Set models.default to a deployment name.",
+            entry.name,
+        )
+    credential_env = {_ANTHROPIC_FOUNDRY_API_KEY_ENV: family.api_key} if family.api_key else {}
+    log_info_once(
+        _logger,
+        "native-claude routing: foundry provider %r (base_url=%s, model=%s, auth=%s)",
+        entry.name,
+        _endpoint_origin(family.base_url),
+        family.default_model,
+        "api key" if credential_env else "Entra ID",
+    )
+    return ClaudeNativeUcodeConfig(
+        env={
+            _CLAUDE_CODE_USE_FOUNDRY_ENV: "1",
+            _ANTHROPIC_FOUNDRY_BASE_URL_ENV: family.base_url,
+            **credential_env,
+            **pin_env,
+        },
+        # No apiKeyHelper: Foundry mode authenticates from its own env / Azure.
+        model=family.default_model,
+        routable_models=tuple(
+            dict.fromkeys(
+                [
+                    *pin_env.values(),
+                    *([family.default_model] if family.default_model else []),
+                ]
+            )
+        ),
+    )
+
+
 def _native_claude_config_from_entry(
     entry: ProviderEntry,
     *,
@@ -3892,6 +4002,8 @@ def _native_claude_config_from_entry(
       (:func:`_provider_config_for_native_claude`).
     - ``bedrock`` → Bedrock-style gateway config
       (:func:`_bedrock_config_for_native_claude`).
+    - ``foundry`` → Claude Code's Microsoft Foundry mode
+      (:func:`_foundry_config_for_native_claude`).
     - ``databricks`` → the existing ucode path keyed on the provider profile.
     - ``subscription`` → use the ``claude`` CLI's login without inherited API
       credentials, or defer to Claude's configured gateway/cloud transport.
@@ -3904,6 +4016,7 @@ def _native_claude_config_from_entry(
     from omnigent.onboarding.provider_config import (
         BEDROCK_KIND,
         DATABRICKS_KIND,
+        FOUNDRY_KIND,
         GATEWAY_KIND,
         KEY_KIND,
         LOCAL_KIND,
@@ -3913,6 +4026,8 @@ def _native_claude_config_from_entry(
         return _provider_config_for_native_claude(entry)
     if entry.kind == BEDROCK_KIND:
         return _bedrock_config_for_native_claude(entry)
+    if entry.kind == FOUNDRY_KIND:
+        return _foundry_config_for_native_claude(entry)
     if entry.kind == DATABRICKS_KIND:
         log_info_once(_logger, "native-claude routing: Databricks ucode profile %r", entry.profile)
         return _ucode_config_for_profile(entry.profile, refresh_models=refresh_models)
