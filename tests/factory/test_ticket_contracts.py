@@ -18,7 +18,7 @@ from omnigent.db.db_models import (
     SqlProjectTicketEvent,
     workspace_scope,
 )
-from omnigent.db.envelope import EnvelopeDecodeError, seal_envelopes
+from omnigent.db.envelope import seal_envelopes
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import ticket_store, tickets
 from omnigent.factory.access import FactoryCaller
@@ -692,7 +692,7 @@ def test_event_cap_provenance_is_private_and_unforgeable(
         )
         stored = store.list_events(project, ticket.id, limit=1, newest_first=True).items[0]
         assert stored.actor.level_cap == kept
-        assert stored.payload == {"text": "Noted"}
+        assert stored.payload == {"text": "Noted", "ticket_owner_id": ticket.owner_id}
     # A stored cap that can't be read still marks its event as capped, at no level at all.
     comment = store.latest_event(project, ticket.id, "comment")
     assert comment is not None
@@ -1054,6 +1054,43 @@ def test_missing_parent_create_stays_not_found_without_partial_writes(
     assert counts() == before == (0, 0, 0)
 
 
+def test_ticket_event_owner_context_preserves_author_and_snapshot(service: Any) -> None:
+    factory, owner = service
+    source = tickets.create_ticket(factory, owner, title="Source")
+    created = factory.tickets.list_events(owner.project.id, source["id"]).items[0]
+    assert created.payload[ticket_store.TICKET_OWNER_PAYLOAD_KEY] == owner.user_id
+    factory.tickets.edit_ticket(
+        owner.project.id,
+        source["id"],
+        actor=owner.actor,
+        edit=lambda _project, _ticket, _ask: ticket_store.TicketChange(
+            owner_id="next@example.test"
+        ),
+    )
+    actor = EventActor(
+        user_id="editor@example.test", session_id=uuid.uuid4().hex, level_cap=LEVEL_EDIT
+    )
+    factory.tickets.append_event(
+        owner.project.id,
+        source["id"],
+        kind="comment",
+        payload={
+            "text": "Follow-up needed",
+            ticket_store.TICKET_OWNER_PAYLOAD_KEY: "forged@example.test",
+        },
+        actor=actor,
+        latest_update="Follow-up needed",
+    )
+    events = factory.tickets.list_events(owner.project.id, source["id"]).items
+    assert events[0].payload == created.payload
+    assert events[-1].payload[ticket_store.TICKET_OWNER_PAYLOAD_KEY] == "next@example.test"
+    assert events[-1].actor == actor
+    assert ticket_store.public_event_payload(events[-1]) == {
+        "text": "Follow-up needed",
+        "ticket_owner_id": "next@example.test",
+    }
+
+
 @pytest.mark.parametrize("change", ["owner", "unowned", "access", "missing"])
 def test_follow_up_resolves_source_and_authority_in_write_transaction(
     service: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, change: str
@@ -1064,10 +1101,21 @@ def test_follow_up_resolves_source_and_authority_in_write_transaction(
     collaborator = "editor@example.test"
     shares = SqlProjectShareProvider(db_uri)
     shares.grant(owner.project, collaborator, LEVEL_EDIT, actor=ALICE)
-    caller = replace(owner, user_id=collaborator, level=LEVEL_EDIT)
-    create = factory.tickets.create_ticket
+    session = uuid.uuid4().hex
+    SqlAlchemyConversationStore(db_uri).create_conversation(
+        conversation_id=session, project_id=owner.project.id
+    )
+    caller = replace(owner, user_id=collaborator, level=LEVEL_EDIT, source_session_id=session)
+    monkeypatch.setattr(factory, "_session_owner", lambda _conversation: collaborator)
+    from omnigent.db.query_context import current_query_name
 
-    def changed_before_write(*args: Any, **kwargs: Any) -> Any:
+    changed = False
+
+    def changed_before_write(_connection: Any, _record: Any, _proxy: Any) -> None:
+        nonlocal changed
+        if changed or current_query_name() != "omnigent.factory.ticket_store.insert_ticket":
+            return
+        changed = True
         if change == "access":
             shares.grant(owner.project, collaborator, LEVEL_READ, actor=ALICE)
         else:
@@ -1080,49 +1128,35 @@ def test_follow_up_resolves_source_and_authority_in_write_transaction(
                     else sa.delete(SqlProjectTicket)
                 )
                 connection.execute(query.where(SqlProjectTicket.id == source["id"]))
-        return create(*args, **kwargs)
 
-    monkeypatch.setattr(factory.tickets, "create_ticket", changed_before_write)
-    if change in ("owner", "unowned"):
-        result = tickets.create_ticket(
-            factory, caller, title="Follow-up", source_ticket_id=source["id"]
-        )
-        assert (
-            result["requested_by"]
-            == result["owner_id"]
-            == (collaborator if change == "owner" else None)
-        )
-    else:
-        with pytest.raises(OmnigentError) as raised:
-            tickets.create_ticket(factory, caller, title="Refused", source_ticket_id=source["id"])
-        assert raised.value.code == (
-            ErrorCode.FORBIDDEN if change == "access" else ErrorCode.NOT_FOUND
-        )
-        page = factory.tickets.list_tickets(owner.project.id)
-        assert all(ticket.title != "Refused" for ticket in page.items)
-
-
-@pytest.mark.parametrize("payload", [[], {"source_ticket_id": "not-an-id"}])
-def test_follow_up_policy_refuses_malformed_creation_provenance(
-    service: Any, payload: Any
-) -> None:
-    factory, owner = service
-    source = tickets.create_ticket(factory, owner, title="Source")
-    follow_up = tickets.create_ticket(
-        factory, owner, title="Follow-up", source_ticket_id=source["id"]
-    )
-    with factory.tickets._engine.begin() as connection:
-        connection.execute(
-            sa.update(SqlProjectTicketEvent)
-            .where(
-                SqlProjectTicketEvent.ticket_id == follow_up["id"],
-                SqlProjectTicketEvent.position == 0,
+    sa.event.listen(factory.tickets._engine, "checkout", changed_before_write)
+    try:
+        if change in ("owner", "unowned"):
+            result = tickets.create_ticket(
+                factory,
+                caller,
+                title="Follow-up",
+                source_ticket_id=source["id"],
+                follow_up_for="source_owner",
             )
-            .values(payload=payload)
-        )
-    assert factory.tickets.get_ticket(owner.project.id, follow_up["id"]) is not None
-    with pytest.raises(EnvelopeDecodeError):
-        factory.tickets.get_ticket(owner.project.id, follow_up["id"], include_follow_up=True)
+            assert (
+                result["requested_by"]
+                == result["owner_id"]
+                == (collaborator if change == "owner" else None)
+            )
+        else:
+            with pytest.raises(OmnigentError) as raised:
+                tickets.create_ticket(
+                    factory, caller, title="Refused", source_ticket_id=source["id"]
+                )
+            assert raised.value.code == (
+                ErrorCode.FORBIDDEN if change == "access" else ErrorCode.NOT_FOUND
+            )
+            page = factory.tickets.list_tickets(owner.project.id)
+            assert all(ticket.title != "Refused" for ticket in page.items)
+    finally:
+        sa.event.remove(factory.tickets._engine, "checkout", changed_before_write)
+    assert changed
 
 
 def test_ticket_number_backfill_is_bounded_ordered_and_resumable(

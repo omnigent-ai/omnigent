@@ -32,7 +32,7 @@ from omnigent.factory.signoffs import (
     label_values,
     pending_sign_offs,
 )
-from omnigent.factory.ticket_store import FollowUp, TicketEvent
+from omnigent.factory.ticket_store import TicketEvent
 from omnigent.server.auth import LEVEL_MANAGE
 
 ASK_EVENT = "ask"
@@ -124,7 +124,6 @@ def route_ask(
     question: str | None,
     roles: Iterable[str] = (),
     settings: Mapping[str, Any] | None = None,
-    follow_up: FollowUp | None = None,
 ) -> Ask:
     """The ask a ticket with *labels* raises, routed among *members* (user to level).
 
@@ -132,9 +131,7 @@ def route_ask(
     :param question: What it asks: the comment that raises it, else the label's value.
     :param roles: The project's role names, which an ``@`` mention of names a role.
     """
-    pending = pending_sign_offs(
-        labels, requested_by=requested_by, owner=owner, settings=settings, follow_up=follow_up
-    )
+    pending = pending_sign_offs(labels, requested_by=requested_by, owner=owner, settings=settings)
     text = normalize_question(question)
     # The owner is a member at MANAGE, so leads this list too.
     managers = [user for user, level in members.items() if level >= LEVEL_MANAGE]

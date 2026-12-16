@@ -52,7 +52,6 @@ def _view(caller: FactoryCaller, ticket: Ticket) -> dict[str, Any]:
         requested_by=ticket.requested_by,
         owner=caller.project.user_id,
         settings=factory_settings(caller.project.config),
-        follow_up=ticket.follow_up,
     )
     requirements = []
     for key in pending:
@@ -94,7 +93,7 @@ def get_sign_offs(
 ) -> dict[str, Any]:
     """Report requirements and caller eligibility, independently of an open question."""
     tickets.require_level(caller, LEVEL_READ)
-    return _view(caller, tickets._found(factory, caller, ticket_id, include_follow_up=True))
+    return _view(caller, tickets._found(factory, caller, ticket_id))
 
 
 def approve_sign_off(
@@ -137,7 +136,6 @@ def approve_sign_off(
             latest_ask=latest,
             comment=None,
             explicit=False,
-            follow_up=ticket.follow_up,
         )
         payload: dict[str, Any] = {
             "changes": {"labels": settled.labels},
@@ -160,7 +158,6 @@ def approve_sign_off(
             lock_project=True,
             check_project=check_project,
             latest_kind=ASK_EVENT,
-            include_follow_up=True,
         )
     if result is None:
         raise OmnigentError("Ticket not found", code=ErrorCode.NOT_FOUND)

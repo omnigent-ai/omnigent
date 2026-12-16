@@ -101,9 +101,19 @@ class TicketCreate(BaseModel):
         default=None,
         description=(
             "Optional same-project source ticket for a follow-up (Editor required). "
-            "Its owner becomes both requester and owner; it is linked as related. "
+            "It is linked as related; follow_up_for selects requester and owner. "
             "No source labels or approvals are copied; the actual filer stays in the audit."
-            " The default product-ok rule uses the actual filer."
+        ),
+    )
+    follow_up_for: Literal["source_owner", "caller"] | None = Field(
+        default=None,
+        description=(
+            "With source_ticket_id: source_owner attributes an automatic follow-up to the "
+            "source owner; caller attributes a deliberately requested follow-up to the current "
+            "person. Defaults to source_owner for agent calls and caller for direct human calls. "
+            "Direct human calls must use caller. An agent acting on an explicit human "
+            "request must select caller (the person this session acts for). "
+            "Approval rules use the chosen requester; audit and permissions keep the caller."
         ),
     )
     external_ref: str | None = Field(

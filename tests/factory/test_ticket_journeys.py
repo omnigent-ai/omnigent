@@ -245,13 +245,15 @@ async def test_follow_up_uses_source_owner_with_fresh_approvals(board: Any, db_u
     assert events[0]["payload"]["source_ticket_id"] == source["id"]
     await call("PATCH", f"/{follow_up['id']}", add_labels=[{"key": "kind", "value": "feature"}])
     gates = await call("GET", f"/{follow_up['id']}/sign-offs")
-    assert "product-ok" not in {gate["key"] for gate in gates["pending"]}
+    assert "product-ok" in {gate["key"] for gate in gates["pending"]}
     original = await call("GET", f"/{source['id']}")
     assert original["requested_by"] == ALICE and original["owner_id"] == BOB
     assert original["labels"] == source["labels"]
     asked = await call(
         "POST",
         title="Question about the source",
+        follow_up_for="source_owner",
+        user=agent,
         source_ticket_id=source["id"],
         labels=[{"key": "needs-human", "value": "What should we do next?"}],
         external_ref="https://example.test/context",
@@ -271,15 +273,22 @@ async def test_follow_up_uses_source_owner_with_fresh_approvals(board: Any, db_u
         source_ticket_id=ordinary["id"],
         labels=[
             {"key": "kind", "value": "feature"},
+            {"key": "risk", "value": "Review the rollout"},
             {"key": "needs-human", "value": "product-ok please"},
         ],
         user=AS_BOB,
     )
-    assert owner_follow_up["requested_by"] == owner_follow_up["owner_id"] == ALICE
+    assert owner_follow_up["requested_by"] == owner_follow_up["owner_id"] == BOB
     gates = await call("GET", f"/{owner_follow_up['id']}/sign-offs")
     assert "product-ok" in {gate["key"] for gate in gates["pending"]}
     assert owner_follow_up["ask"]["reason"] == "product-ok"
-    # Related links are editable; the created event remains the attribution authority.
+    # A risk approval cannot settle the distinct product requirement.
+    partial = await call(
+        "POST", f"/{owner_follow_up['id']}/sign-offs", key="risk-ok", snapshot=gates["snapshot"]
+    )
+    assert {gate["key"] for gate in partial["pending"]} == {"product-ok"}
+    assert (await call("GET", f"/{owner_follow_up['id']}"))["ask"] is not None
+    # Related links are editable; persisted requester attribution remains unchanged.
     await call("PATCH", f"/{owner_follow_up['id']}", related_ids=[])
     gates = await call("GET", f"/{owner_follow_up['id']}/sign-offs")
     assert "product-ok" in {gate["key"] for gate in gates["pending"]}
@@ -288,6 +297,66 @@ async def test_follow_up_uses_source_owner_with_fresh_approvals(board: Any, db_u
     )
     assert approved["pending"] == []
     assert (await call("GET", f"/{owner_follow_up['id']}"))["ask"] is None
+
+    # Automatic work on an owner-owned source follows that owner, irrespective of audit actor.
+    automatic = await call(
+        "POST",
+        title="Automatic owner follow-up",
+        source_ticket_id=ordinary["id"],
+        user=_from_agent(db_uri, BOB),
+    )
+    assert automatic["requested_by"] == automatic["owner_id"] == ALICE
+    await call(
+        "PATCH",
+        f"/{automatic['id']}",
+        add_labels=[
+            {"key": "kind", "value": "feature"},
+            {"key": "risk", "value": "Review"},
+            {"key": "needs-human", "value": "risk-ok please"},
+        ],
+    )
+    automatic_gates = await call("GET", f"/{automatic['id']}/sign-offs")
+    assert {gate["key"] for gate in automatic_gates["pending"]} == {"risk-ok"}
+    audit = (await call("GET", f"/{automatic['id']}/events"))["data"][0]
+    assert audit["user_id"] == BOB and audit["session_id"] is not None
+    # The same agent explicitly filing for its human caller preserves that caller.
+    deliberate = await call(
+        "POST",
+        title="Human-directed follow-up",
+        source_ticket_id=ordinary["id"],
+        follow_up_for="caller",
+        user=_from_agent(db_uri, BOB),
+    )
+    assert deliberate["requested_by"] == deliberate["owner_id"] == BOB
+    await call("PATCH", f"/{deliberate['id']}", add_labels=[{"key": "kind", "value": "feature"}])
+    deliberate_gates = await call("GET", f"/{deliberate['id']}/sign-offs")
+    assert {gate["key"] for gate in deliberate_gates["pending"]} == {"product-ok"}
+    # Legacy policy readers need only the persisted requester and labels, not provenance.
+    from omnigent.factory.signoffs import pending_sign_offs
+
+    for item, expected in ((automatic, {"risk-ok"}), (deliberate, {"product-ok"})):
+        stored = board.factory.tickets.get_ticket(board.project, item["id"])
+        assert stored is not None
+        assert (
+            set(pending_sign_offs(stored.labels, requested_by=stored.requested_by, owner=ALICE))
+            == expected
+        )
+    await call(
+        "POST",
+        title="Invalid selection",
+        source_ticket_id=ordinary["id"],
+        follow_up_for=BOB,
+        status=422,
+    )
+    await call("POST", title="Missing source", follow_up_for="caller", status=400)
+    await call(
+        "POST",
+        title="Direct human source-owner selection",
+        source_ticket_id=ordinary["id"],
+        follow_up_for="source_owner",
+        user=AS_BOB,
+        status=400,
+    )
 
 
 async def test_ticket_owner_handoff_preserves_requester_and_rejects_stale_or_revoked_targets(
@@ -608,7 +677,7 @@ async def test_activity_resolves_visible_person_mentions_without_changing_stored
     assert posted["comment"]["payload"]["person_mentions"] == expected
 
     stored = board.factory.tickets.list_events(board.project, ticket["id"]).items[-1]
-    assert stored.payload == {"text": text, "audience": "human"}
+    assert stored.payload == {"text": text, "audience": "human", "ticket_owner_id": ALICE}
     activity = (await call("GET", f"/{ticket['id']}/events"))["data"][-1]
     assert activity["payload"]["person_mentions"] == expected
 
@@ -668,6 +737,7 @@ async def test_activity_resolves_visible_person_mentions_without_changing_stored
         assert truncated_activity["payload"] == {
             "text": "Ask @member000.",
             "audience": "human",
+            "ticket_owner_id": ALICE,
         }
 
     def fail_grants(*args: Any, **kwargs: Any) -> Any:
@@ -679,6 +749,7 @@ async def test_activity_resolves_visible_person_mentions_without_changing_stored
         assert fallback["data"][-1]["payload"] == {
             "text": "Ask @Charlie.",
             "audience": "human",
+            "ticket_owner_id": ALICE,
         }
 
 
