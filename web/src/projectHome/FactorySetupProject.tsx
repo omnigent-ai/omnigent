@@ -32,7 +32,7 @@ export function projectNeedsSetup(
 const SEND_WAIT_MS = 30_000;
 
 interface SetupRun {
-  /** The Lead session the command is going to, while it hasn't gone yet. */
+  /** The Lead session the command is going to, until its send succeeds or fails. */
   target: string | null;
   /** The command went out, so the prompt has done its job for this page session. */
   sent: boolean;
@@ -171,7 +171,8 @@ export function FactorySetupProjectSender({ projectId }: { projectId: string }) 
 /**
  * Sends `/setup-project` to *sessionId* the way its chat's composer sends typed text: a
  * skill invocation when the session offers the skill, otherwise the text itself, which a
- * native terminal reads as its own command. A session or catalog that can't be read fails.
+ * native terminal reads as its own command. A session or catalog that can't be read fails,
+ * and so does a send that fails or is denied, so the prompt offers setup again.
  */
 function SetupCommand({
   sessionId,
@@ -226,12 +227,21 @@ function SetupCommand({
     if (agentId === null || skillsStatus === "loading") return;
     dispatched.current = true;
     const chat = useChatStore.getState();
-    const options = { pinnedConversationId: sessionId };
-    void (offered
+    let failedToSend = false;
+    const fail = () => {
+      if (failedToSend) return;
+      failedToSend = true;
+      onFailed();
+    };
+    // The send reports its own failure, and a denial, instead of the Lead's transcript.
+    const options = { pinnedConversationId: sessionId, onError: fail, onDenied: fail };
+    const sending = offered
       ? chat.sendSlashCommand(SETUP_PROJECT_SKILL, "", agentId, options)
       : // Not the composer's own message, so its retry state and restored draft stay as they are.
-        chat.send(`/${SETUP_PROJECT_SKILL}`, agentId, undefined, { ...options, external: true }));
-    onSent();
+        chat.send(`/${SETUP_PROJECT_SKILL}`, agentId, undefined, { ...options, external: true });
+    void sending.then(() => {
+      if (!failedToSend) onSent();
+    }, fail);
   }, [agentId, offered, onFailed, onSent, sessionId, skillsStatus, unreadable]);
   return null;
 }

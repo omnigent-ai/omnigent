@@ -327,6 +327,38 @@ describe("chatStore — sendSlashCommand", () => {
     // And rolls back the optimistic echo — no receipt will ever pop it.
     expect(useChatStore.getState().pendingUserMessages).toEqual([]);
   });
+
+  it.each([
+    ["fails, to a caller that owns the failure", "fails", true],
+    ["fails, with no one else to tell", "fails", false],
+    ["is denied, to a caller that asked", "is denied", true],
+  ] as const)("reports a slash command that %s", async (_case, outcome, owned) => {
+    // Alongside a live turn, a failure would otherwise leave an error block in the transcript.
+    useChatStore.setState({
+      conversationId: "conv_existing",
+      abortController: new AbortController(),
+      status: "streaming",
+    });
+    fetchMock.mockImplementation((input, init) => {
+      if (String(input).endsWith("/v1/sessions/conv_existing/events"))
+        return outcome === "is denied"
+          ? mockResponse({ queued: false, denied: true })
+          : mockResponse({ error: "boom" }, { ok: false, status: 500 });
+      return defaultFetchHandler(input, init);
+    });
+    const onError = vi.fn();
+    const onDenied = vi.fn();
+
+    await useChatStore
+      .getState()
+      .sendSlashCommand("grill-me", "", "agent_xyz", owned ? { onError, onDenied } : undefined);
+
+    expect(onError).toHaveBeenCalledTimes(owned && outcome === "fails" ? 1 : 0);
+    expect(onDenied).toHaveBeenCalledTimes(owned && outcome === "is denied" ? 1 : 0);
+    const errors = useChatStore.getState().blocks.filter((block) => block.type === "error");
+    expect(errors).toHaveLength(outcome === "fails" && !owned ? 1 : 0);
+    expect(useChatStore.getState().pendingUserMessages).toEqual([]);
+  });
 });
 
 describe("chatStore — send while streaming (queueing)", () => {

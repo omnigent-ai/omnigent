@@ -5799,6 +5799,18 @@ describe("Set up my project", () => {
     useChatStore.setState({ send: chat.send, sendSlashCommand: chat.sendSlashCommand });
     conversationRegistry.clear();
   });
+  /** Closes the Lead's chat from the rail, so the prompt shows above the board again. */
+  async function closeLeadChat() {
+    fireEvent.click(screen.getByRole("button", { name: "Lead chat" }));
+    await waitFor(() => expect(screen.queryByTestId("project-session-panel")).toBeNull());
+  }
+
+  // The send goes to the Lead's session, and tells the sender of a failure or a denial.
+  const toLead = {
+    pinnedConversationId: "lead-1",
+    onError: expect.any(Function),
+    onDenied: expect.any(Function),
+  };
 
   /** The Lead's session on a host and workspace, offering *skills* to its chat. */
   function serveLeadChat(skills: string[], harness = "claude-sdk") {
@@ -5880,7 +5892,7 @@ describe("Set up my project", () => {
 
     fireEvent.click(await screen.findByRole("button", { name: "Set up my project" }));
     expect(await screen.findByRole("complementary", { name: "Lead chat" })).toBeVisible();
-    const pinned = { pinnedConversationId: "lead-1" };
+    const pinned = toLead;
     if (sent === "skill") {
       await waitFor(() =>
         expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith(
@@ -5902,7 +5914,75 @@ describe("Set up my project", () => {
       expect(sendSlashCommand).not.toHaveBeenCalled();
     }
     // The prompt has done its job, so it doesn't offer a second run.
-    expect(screen.queryByRole("region", { name: "Set up this project" })).toBeNull();
+    await waitFor(() =>
+      expect(screen.queryByRole("region", { name: "Set up this project" })).toBeNull(),
+    );
+  });
+
+  it("hides the prompt only once the send succeeds", async () => {
+    let finish = () => {};
+    sendSlashCommand.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const roster = serveRoster();
+    const leadChat = serveLeadChat(["setup-project"]);
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      betaAvailable: true,
+      override: (method, path) => roster(method, path) ?? leadChat(method, path),
+    });
+    renderHome(true);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Set up my project" }));
+    await waitFor(() => expect(sendSlashCommand).toHaveBeenCalledTimes(1));
+    // While the send is out, the prompt above the board waits on it once the chat closes.
+    await closeLeadChat();
+    expect(screen.getByRole("button", { name: /Set up my project/ })).toBeDisabled();
+    await act(async () => finish());
+    await waitFor(() =>
+      expect(screen.queryByRole("region", { name: "Set up this project" })).toBeNull(),
+    );
+  });
+
+  it.each([
+    ["the skill invocation fails", "skill", "fails"],
+    ["policy denies the skill invocation", "skill", "is denied"],
+    ["sending the text fails", "text", "fails"],
+  ] as const)("offers setup again when %s", async (_case, sent, outcome) => {
+    const error = vi.spyOn(toast, "error");
+    const failing = sent === "skill" ? sendSlashCommand : send;
+    failing.mockImplementationOnce(async (...args: unknown[]) => {
+      // Both sends report the outcome through their options, then resolve.
+      const options = args.at(-1) as { onError?: (message: string) => void; onDenied?: () => void };
+      if (outcome === "is denied") options.onDenied?.();
+      else options.onError?.("The Lead's runner is offline");
+    });
+    const roster = serveRoster();
+    const leadChat = serveLeadChat(sent === "skill" ? ["setup-project"] : []);
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      betaAvailable: true,
+      override: (method, path) => roster(method, path) ?? leadChat(method, path),
+    });
+    renderHome(true);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Set up my project" }));
+    await waitFor(() =>
+      expect(error).toHaveBeenCalledWith("Couldn’t send /setup-project to the Lead. Try again."),
+    );
+    // The prompt above the board offers it again once the chat closes.
+    await closeLeadChat();
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /Set up my project/ })).toBeEnabled(),
+    );
+    // Clicking again sends again.
+    fireEvent.click(screen.getByRole("button", { name: /Set up my project/ }));
+    await waitFor(() => expect(failing).toHaveBeenCalledTimes(2));
   });
 
   it("keeps the prompt and sends nothing when the Lead can't start", async () => {
@@ -6000,9 +6080,12 @@ describe("Set up my project", () => {
     await act(async () => finishStart!());
 
     await waitFor(() =>
-      expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith("setup-project", "", "agent-lead", {
-        pinnedConversationId: "lead-1",
-      }),
+      expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith(
+        "setup-project",
+        "",
+        "agent-lead",
+        toLead,
+      ),
     );
     // The view the viewer chose stays; the Lead's chat doesn't replace it.
     expect(screen.getByTestId("location")).toHaveTextContent("tab=summary");
@@ -6041,9 +6124,12 @@ describe("Set up my project", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Set up my project" }));
     expect(await screen.findByRole("complementary", { name: "Lead chat" })).toBeVisible();
     await waitFor(() =>
-      expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith("setup-project", "", "agent-lead", {
-        pinnedConversationId: "lead-1",
-      }),
+      expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith(
+        "setup-project",
+        "",
+        "agent-lead",
+        toLead,
+      ),
     );
     expect(starts).toBe(1);
     expect(screen.getByTestId("location")).toHaveTextContent("session=lead-1");
@@ -6071,9 +6157,12 @@ describe("Set up my project", () => {
     fireEvent.click(within(prompt).getByRole("button", { name: "Set up my project" }));
 
     await waitFor(() =>
-      expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith("setup-project", "", "agent-lead", {
-        pinnedConversationId: "lead-1",
-      }),
+      expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith(
+        "setup-project",
+        "",
+        "agent-lead",
+        toLead,
+      ),
     );
     expect(screen.queryByRole("region", { name: "Set up this project" })).toBeNull();
     // Sent once, it doesn't come back above the board when the chat closes.
@@ -6257,9 +6346,12 @@ describe("Set up my project", () => {
 
     expect(await screen.findByRole("complementary", { name: "Lead chat" })).toBeVisible();
     await waitFor(() =>
-      expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith("setup-project", "", "agent-lead", {
-        pinnedConversationId: "lead-1",
-      }),
+      expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith(
+        "setup-project",
+        "",
+        "agent-lead",
+        toLead,
+      ),
     );
   });
 });

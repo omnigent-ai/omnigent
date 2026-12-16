@@ -300,8 +300,8 @@ export interface SendOptions {
    */
   pinnedConversationId?: string;
   /**
-   * Failure handler that OWNS the send's error UX. When set, `send` reports the
-   * failure here instead of its default surfacing (no error block appended, no
+   * Failure handler that OWNS the send's error UX. When set, `send` (and `sendSlashCommand`)
+   * reports the failure here instead of its default surfacing (no error block appended, no
    * `failedSendDraft` restored) — for callers like a codex `/side` whose failure
    * belongs to their own surface (a toast + resetting the side-chat tab), not the
    * parent transcript/composer. The optimistic bubble is still rolled back and
@@ -4175,6 +4175,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         }),
       );
       if (postResult.denied) {
+        opts?.onDenied?.();
         // Denied commands publish no receipt, so nothing will pop the
         // optimistic echo — roll it back here alongside the status settle.
         // Targets the session the command posted to: a backgrounded
@@ -4225,12 +4226,14 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       if (!alreadyStreaming) {
         finalizeActive(failSet, "failed", message, null);
         failSet({ status: "idle" });
-      } else {
+      } else if (opts?.onError === undefined) {
         // Same as `send`: surface the failure without settling a turn that may
-        // still be live, so a failed command can't vanish silently.
+        // still be live, so a failed command can't vanish silently. Skipped when
+        // the caller owns the error UX.
         const { code } = describeSendFailure(err);
         failSet((s) => ({ blocks: [...s.blocks, makeClientErrorBlock(message, code)] }));
       }
+      opts?.onError?.(message);
     } finally {
       releaseSend();
     }
