@@ -59,6 +59,7 @@ from omnigent.server.routes.terminal_attach import create_terminal_attach_router
 from omnigent.terminals import TerminalRegistry
 from omnigent.terminals.ws_common import WS_CLOSE_INTERNAL_ERROR, WS_CLOSE_WRONG_REPLICA
 from omnigent.util.tunnel_limits import uvicorn_tunnel_kwargs
+from tests._helpers.polling import poll_until_async
 from tests._helpers.websocket import receive_json_before
 from tests.budgets import budget
 from tests.debug_log_helpers import capture_debug_rows
@@ -1103,8 +1104,7 @@ async def test_a_frozen_viewer_that_fell_behind_is_reset_not_closed_behind_its_b
             await asyncio.wait_for(ws.recv(), timeout=budget(10.0))
             # Then the viewer takes nothing while the pane floods, as a frozen tab does.
             runner.pour(_FALL_BEHIND_BYTES)
-            await asyncio.sleep(1.0)
-            assert runner.channel.overflowed.is_set(), "the flood never reached the bound"
+            await poll_until_async(runner.channel.overflowed.is_set, timeout_s=budget(10.0))
             # Resume without typing anything: only reading, as a woken laptop's tab does.
             resumed = time.monotonic()
             with pytest.raises(ConnectionClosed) as closed:
@@ -1143,8 +1143,7 @@ async def test_without_the_reset_hook_a_viewer_that_fell_behind_gets_a_1013_clos
             runner.pour(64 * 1024)
             await asyncio.wait_for(ws.recv(), timeout=budget(10.0))
             runner.pour(_FALL_BEHIND_BYTES)
-            await asyncio.sleep(1.0)
-            assert runner.channel.overflowed.is_set(), "the flood never reached the bound"
+            await poll_until_async(runner.channel.overflowed.is_set, timeout_s=budget(10.0))
             # The viewer reads on: the buffered output drains, then the 1013 close arrives.
             with pytest.raises(ConnectionClosed) as closed:
                 while True:
