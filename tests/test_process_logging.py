@@ -1655,12 +1655,23 @@ def test_background_file_handler_writes_inline_in_a_forked_child(
         if pid == 0:
             logger.info("child")
             os._exit(0)
-        _, status = os.waitpid(pid, 0)
-        assert os.waitstatus_to_exitcode(status) == 0
+        _wait_for_child(pid)
         assert path.read_text(encoding="utf-8").splitlines() == ["parent", "child"]
     finally:
         logger.removeHandler(handler)
         handler.close()
+
+
+def _wait_for_child(pid: int, timeout_s: float = 30) -> None:
+    """Reap forked child *pid*; kill it and fail if it hangs writing its record."""
+    deadline = time.monotonic() + timeout_s
+    while (status := os.waitpid(pid, os.WNOHANG)) == (0, 0):
+        if time.monotonic() > deadline:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+            pytest.fail("forked child hung writing its record")
+        time.sleep(0.05)
+    assert os.waitstatus_to_exitcode(status[1]) == 0
 
 
 def _read_until_eof(fd: int, into: bytearray) -> threading.Thread:
@@ -1698,13 +1709,7 @@ def test_background_file_handler_writes_in_a_child_forked_mid_write(
             os._exit(0)
         os.set_blocking(read_fd, True)
         reader = _read_until_eof(read_fd, data)
-        deadline = time.monotonic() + 30
-        while os.waitpid(pid, os.WNOHANG) == (0, 0):
-            if time.monotonic() > deadline:
-                os.kill(pid, signal.SIGKILL)
-                os.waitpid(pid, 0)
-                pytest.fail("forked child hung writing its record")
-            time.sleep(0.05)
+        _wait_for_child(pid)
         assert flush_background_log_writes(timeout_s=30)
     finally:
         logger.removeHandler(handler)
@@ -1759,6 +1764,40 @@ def test_interpreter_exit_shares_one_drain_budget_across_slow_handlers() -> None
     assert completed.returncode == 0, completed.stderr
     # Four 6 s closes take 24 s without a shared budget.
     assert elapsed < process_logging._BACKGROUND_LOG_EXIT_DRAIN_S + 8
+
+
+_EXIT_AFTER_AN_EARLIER_DRAIN_TIMEOUT = """
+import logging, sys, time
+from omnigent import process_logging
+
+
+class SlowFile(logging.FileHandler):
+    def emit(self, record):
+        time.sleep(0.01)
+        super().emit(record)
+
+
+logger = logging.getLogger("slow")
+logger.propagate = False
+logger.setLevel(logging.INFO)
+logger.addHandler(process_logging.BackgroundFileHandler(SlowFile(sys.argv[1], encoding="utf-8")))
+for n in range(300):
+    logger.info("record %d", n)
+assert not process_logging.flush_background_log_writes(timeout_s=0.1)
+"""
+
+
+def test_interpreter_exit_drains_after_an_earlier_drain_timed_out(tmp_path: Path) -> None:
+    """A timeout before exit, like dictConfig's at start-up, does not skip exit's drain."""
+    path = tmp_path / "slow.log"
+    completed = subprocess.run(
+        [sys.executable, "-c", _EXIT_AFTER_AN_EARLIER_DRAIN_TIMEOUT, str(path)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert path.read_text(encoding="utf-8").splitlines() == [f"record {n}" for n in range(300)]
 
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs os.mkfifo")

@@ -1116,6 +1116,12 @@ def _close_target_stream(target: logging.Handler) -> None:
         target.release()
 
 
+def _forget_drain_timeout(writer: _BackgroundLogWriter) -> None:
+    """Let *writer*'s drains wait again, as at exit after an earlier timeout."""
+    with writer._condition:
+        writer._gave_up = False
+
+
 _background_writer: _BackgroundLogWriter | None = None
 _background_writer_lock = threading.Lock()
 # A forked child has no writer thread and may leave through ``os._exit``, so it
@@ -1193,6 +1199,9 @@ def _drain_for_exit() -> bool:
     global _exit_drain_deadline
     if _exit_drain_deadline is None:
         _exit_drain_deadline = time.monotonic() + _BACKGROUND_LOG_EXIT_DRAIN_S
+        # A timeout before exit (e.g. dictConfig at start-up) must not skip exit's budget.
+        if (writer := _background_writer) is not None:
+            _forget_drain_timeout(writer)
     return flush_background_log_writes(max(0.0, _exit_drain_deadline - time.monotonic()))
 
 
