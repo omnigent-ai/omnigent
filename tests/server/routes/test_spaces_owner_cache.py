@@ -1369,14 +1369,20 @@ async def test_nothing_read_during_the_flag_warm_up_is_served_once_it_is_over(
 
 
 async def test_a_cache_from_before_a_flag_off_period_is_not_served_after_it_is_on_again(
-    stores: SimpleNamespace, tmp_path: Path
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     owner = _Ownership(True)
     on = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces,space_owner_cache"})
     off = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces"})
     app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
+    elsewhere_app = _app(stores, tmp_path / "elsewhere", features="spaces")
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with (
+        httpx.AsyncClient(transport=transport, base_url="http://test") as client,
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=elsewhere_app), base_url="http://test"
+        ) as elsewhere,
+    ):
         space, base, record = await _published_record(client)
         await client.post(
             base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
@@ -1420,6 +1426,43 @@ async def test_a_cache_from_before_a_flag_off_period_is_not_served_after_it_is_o
         assert unknown_write.status_code == 503, unknown_write.text
         assert unknown_write.json()["error"]["details"]["retryable"] is True
         owner.answer = True
+
+        # Re-enabled during a drain once more, with the whole-cache reset that the first request
+        # after it carries held on its worker. The warm-up is zero here, so only the pending
+        # reset keeps a concurrent read of another space from the cache from before.
+        other, other_base, other_record = await _published_record(client)
+        await client.post(
+            other_base, json=_rpc(other, "get", id=other_record["id"]), headers=_as(ALICE)
+        )  # cached
+        app.state.feature_flags = off
+        await client.post(base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE))
+        written = await _replace(
+            elsewhere, other, other_record, other_record["version"], "written meanwhile", "w1"
+        )
+        assert written.status_code == 200, written.text
+        app.state.feature_flags = on
+        cache = _owner_cache_of(app)
+        real_drop_all = cache.drop_all
+        held, release = threading.Event(), threading.Event()
+
+        def held_drop_all() -> None:
+            held.set()
+            release.wait(10)
+            real_drop_all()
+
+        monkeypatch.setattr(cache, "drop_all", held_drop_all)
+        first = asyncio.create_task(
+            client.post(base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE))
+        )
+        try:
+            assert await asyncio.to_thread(held.wait, 10)
+            concurrent = await client.post(
+                other_base, json=_rpc(other, "get", id=other_record["id"]), headers=_as(ALICE)
+            )
+        finally:
+            release.set()
+        assert (await first).status_code == 200
+        assert concurrent.json()["result"]["value"] == {"title": "written meanwhile"}
 
 
 async def _published_record(client: httpx.AsyncClient) -> tuple[dict, str, dict]:
@@ -2380,12 +2423,14 @@ async def test_a_write_admitted_before_a_reacquisition_is_refused_after_it(
     assert readback.json()["result"]["value"] == {"title": "v1"}
 
 
+@pytest.mark.parametrize("write", ["fails-on-a-stale-version", "commits"])
 async def test_repeated_cancellation_of_an_uncached_request_still_lets_cached_serving_resume(
-    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, write: str
 ) -> None:
     # An uncached write stalls in the store and is cancelled twice while it settles. Its count must
     # still be released, so once the grace period is over the owner serves from its cache again.
-    # Its version is stale, so once it settles it fails without committing anything.
+    # With a stale version it fails once it settles, committing nothing; with the current one it
+    # commits once it settles, and the owner then serves what it committed.
 
     offset = _shifted_clock(monkeypatch)
     stalled = threading.Event()
@@ -2433,8 +2478,8 @@ async def test_repeated_cancellation_of_an_uncached_request_still_lets_cached_se
                     space,
                     "replace",
                     id=record["id"],
-                    if_version="stale-version",
-                    value={"title": "never committed"},
+                    if_version="stale-version" if write != "commits" else record["version"],
+                    value={"title": "committed while cancelled"},
                     operation_id="stale",
                 ),
                 headers=_as(ALICE),
@@ -2463,26 +2508,17 @@ async def test_repeated_cancellation_of_an_uncached_request_still_lets_cached_se
         first = await client.post(
             base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
         )
-        replaced = await other.post(
-            base,
-            json=_rpc(
-                space,
-                "replace",
-                id=record["id"],
-                if_version=record["version"],
-                value={"title": "v2"},
-                operation_id="r2",
-            ),
-            headers=_as(ALICE),
-        )
+        current = first.json()["result"]
+        replaced = await _replace(other, space, record, current["version"], "v2", "r2")
         assert replaced.status_code == 200, replaced.text
         second = await client.post(
             base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
         )
 
-    assert first.json()["result"]["value"] == {"title": "v1"}
+    seen = {"title": "committed while cancelled"} if write == "commits" else {"title": "v1"}
+    assert first.json()["result"]["value"] == seen
     # Served from the owner's cache: the value written behind its back is not yet seen.
-    assert second.json()["result"]["value"] == {"title": "v1"}
+    assert second.json()["result"]["value"] == seen
 
 
 def _create(

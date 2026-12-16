@@ -111,6 +111,10 @@ MAX_VERIFIED_REVISION_BYTES = 8 * 1024 * 1024
 # The same revisions without their frontend: what a data call or a socket's authorization
 # reads, so it never parses the HTML, which can be a megabyte. Bounded the same way.
 MAX_DESCRIBED_REVISION_BYTES = 2 * 1024 * 1024
+# The data calls that write; the router's admission classifies RPCs by the same set.
+DATA_WRITE_METHODS: frozenset[str] = frozenset(
+    {"data.v1.create", "data.v1.replace", "data.v1.delete"}
+)
 MAX_NAMESPACE_ENTRIES = 1024
 MAX_COLLECTIONS = 16
 MAX_COLLECTION_IDENTITIES = 128
@@ -3218,7 +3222,7 @@ class SpaceService:
             app_id, _revision_id(revision_id), frontend=False
         )
         viewer_write = (
-            method in {"data.v1.create", "data.v1.replace", "data.v1.delete"}
+            method in DATA_WRITE_METHODS
             and isinstance(params, dict)
             and isinstance(params.get("collection"), str)
             and params["collection"] in revision.get("collection_scopes", {})
@@ -3314,7 +3318,7 @@ class SpaceService:
         if not isinstance(params, dict):
             raise InvalidInput("RPC params must be an object")
         reads = {"data.v1.get", "data.v1.list", "data.v1.changes"}
-        writes = {"data.v1.create", "data.v1.replace", "data.v1.delete"}
+        writes = DATA_WRITE_METHODS
         if method not in reads | writes:
             raise SpaceError("UNSUPPORTED", "This space operation is not supported", 400)
         _require_approved(revision, publication, "data.write" if method in writes else "data.read")
