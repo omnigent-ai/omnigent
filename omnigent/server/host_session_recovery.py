@@ -351,11 +351,14 @@ class HostSessionRecoverer:
             )
         await self.stop_connection_deliveries(connection, unclaimed_only=True)
         host = await asyncio.to_thread(self.host_store.get_host, connection.host_id)
+        if await asyncio.to_thread(self.enabled, connection.host_id):
+            return
+        # An opted-out successor must not inherit a replaced connection's queued input.
+        await self._stop_predecessor_deliveries(connection)
         if (
             not self.store.supports_session_recovery
             or host is None
             or host.user_id != connection.owner
-            or await asyncio.to_thread(self.enabled, connection.host_id)
         ):
             return
         after = None
@@ -378,6 +381,19 @@ class HostSessionRecoverer:
                 return
             after = ids[-1]
 
+    async def _stop_predecessor_deliveries(self, connection: HostConnection) -> None:
+        """Stop the unclaimed deliveries of connections this one replaced on the same host."""
+        # A stale pass must not stop the live successor's deliveries.
+        if self.hosts.get(connection.host_id) is not connection:
+            return
+        predecessors = [
+            self._deliveries[key].connection
+            for key in self._host_deliveries.get((connection.workspace_id, connection.host_id), ())
+            if key != id(connection)
+        ]
+        for predecessor in predecessors:
+            await self.stop_connection_deliveries(predecessor, unclaimed_only=True)
+
     async def recover(self, connection: HostConnection, live_runners: list[str]) -> None:
         host = await asyncio.to_thread(self.host_store.get_host, connection.host_id)
         if (
@@ -389,17 +405,8 @@ class HostSessionRecoverer:
         ):
             await self.retire_disabled(connection)
             return
-        # A stale pass must not stop the live successor's deliveries.
-        if self.hosts.get(connection.host_id) is not connection:
-            return
         # A successor takes over queued inputs; each predecessor's unsent deliveries stop first.
-        predecessors = [
-            self._deliveries[key].connection
-            for key in self._host_deliveries.get((connection.workspace_id, connection.host_id), ())
-            if key != id(connection)
-        ]
-        for predecessor in predecessors:
-            await self.stop_connection_deliveries(predecessor, unclaimed_only=True)
+        await self._stop_predecessor_deliveries(connection)
         after = None
         while self.hosts.get(connection.host_id) is connection:
             ids = await asyncio.to_thread(

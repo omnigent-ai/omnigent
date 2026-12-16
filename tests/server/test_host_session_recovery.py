@@ -1494,6 +1494,7 @@ async def test_stopping_sessions_mid_launch_leaves_the_queued_session_and_new_in
     "stop",
     [
         "retire",
+        "opted_out_successor",
         "teardown",
         "successor",
         "overlap",
@@ -1510,6 +1511,7 @@ async def test_input_waiting_for_a_slot_stays_queued_when_the_host_stops_taking_
     # Four launches are held and two wait. Retiring or tearing down the connection, a successor
     # taking over, or the gate turning off leaves the waiting input queued. A send already
     # claimed runs to its own bound through a stop, and a replaced pass starts nothing.
+    # An opted-out successor also stops the replaced connection's held launches.
     steps = LaunchSteps()
     claimed = stop in ("claimed", "claimed_flag_off")
     claim_steps = LaunchSteps() if claimed else None
@@ -1551,6 +1553,17 @@ async def test_input_waiting_for_a_slot_stays_queued_when_the_host_stops_taking_
             recovery.connection.hello.recover_interrupted_sessions = False
             await restarted.service.retire_disabled(recovery.connection)
             assert restarted.submitted == []
+        elif stop == "opted_out_successor":
+            # The replaced connection's held launch is still waiting when the opted-out successor
+            # retires, so retirement must cancel it rather than let it send after the release.
+            restarted.service.hosts.get = lambda _host_id: successor
+            recovery.connection.hello.recover_interrupted_sessions = False
+            await restarted.service.retire_disabled(successor)
+            assert delivery_tasks_alive() == 0
+            steps.set()
+            await restarted.service.wait_for_deliveries()
+            assert restarted.submitted == []
+            assert all(recovery.store.list_pending_inputs(sid) for sid in session_ids)
         elif stop == "teardown":
             # The tunnel's disconnect cleanup stops only the closing connection's unsent work.
             await restarted.service.stop_connection_deliveries(
@@ -1612,7 +1625,11 @@ async def test_input_waiting_for_a_slot_stays_queued_when_the_host_stops_taking_
         gate_on[0] = True
         recovery.connection.hello.recover_interrupted_sessions = True
         steps.set()
-        current = successor if stop in ("successor", "overlap", "stale", "late") else None
+        current = (
+            successor
+            if stop in ("successor", "overlap", "stale", "late", "opted_out_successor")
+            else None
+        )
         await recover_and_settle(restarted, current or recovery.connection)
         assert restarted.submitted == [QUEUED_TEXT] * len(session_ids)
         assert all(recovery.store.list_pending_inputs(sid) == [] for sid in session_ids)

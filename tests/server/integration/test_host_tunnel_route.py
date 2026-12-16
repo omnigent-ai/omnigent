@@ -2557,6 +2557,7 @@ async def test_host_requests_recovery_without_blocking_tunnel(
     monkeypatch.setattr("omnigent.server.routes.host_tunnel.PING_INTERVAL_S", 0.02)
     registry, store = HostRegistry(), HostStore(db_uri)
     started, cancelled = asyncio.Event(), asyncio.Event()
+    release_join, closed_event = asyncio.Event(), asyncio.Event()
     calls = []
 
     async def recover(connection, runners):
@@ -2566,11 +2567,14 @@ async def test_host_requests_recovery_without_blocking_tunnel(
             await asyncio.Event().wait()
         finally:
             cancelled.set()
+            # A joined write holds the cancelled pass until the test releases it.
+            await release_join.wait()
 
     closed = []
 
     async def connection_closed(connection):
         closed.append(connection)
+        closed_event.set()
 
     app = FastAPI()
     app.include_router(
@@ -2599,6 +2603,11 @@ async def test_host_requests_recovery_without_blocking_tunnel(
     await comm.send_input(request)
     await _receive_ping_and_pong(comm)
     await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+    try:
+        # The delivery stop runs while the cancelled recovery pass is still held in its join.
+        await asyncio.wait_for(closed_event.wait(), timeout=budget(2))
+    finally:
+        release_join.set()
     await asyncio.wait_for(_wait_deregistered(registry, _HOST_ID), timeout=budget(2))
     assert closed == [connection]
     if enabled:
