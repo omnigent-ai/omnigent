@@ -228,13 +228,22 @@ async def test_create_404_raises_omnigent_error() -> None:
 
 @pytest.mark.asyncio
 async def test_get_returns_typed_session() -> None:
+    class SnapshotResponse(httpx.Response):
+        decodes = 0
+
+        def json(self, **kwargs: Any) -> Any:
+            self.decodes += 1
+            return super().json(**kwargs)
+
+    snapshot = SnapshotResponse(
+        200,
+        json=_session_response_body(items=[{"id": "msg_1", "type": "message"}])
+        | {"sandbox_status": {"stage": "failed", "error": "Launch failed"}},
+    )
+
     def handler(request: httpx.Request) -> httpx.Response:
         assert str(request.url) == "http://srv/v1/sessions/conv_abc"
-        return httpx.Response(
-            200,
-            json=_session_response_body(items=[{"id": "msg_1", "type": "message"}])
-            | {"sandbox_status": {"stage": "failed", "error": "Launch failed"}},
-        )
+        return snapshot
 
     ns, client = _make_namespace(handler)
     try:
@@ -242,6 +251,7 @@ async def test_get_returns_typed_session() -> None:
     finally:
         await client.aclose()
 
+    assert snapshot.decodes == 1
     assert isinstance(session, Session)
     # items round-trip as raw dicts (heterogeneous, intentionally
     # un-modeled per the namespace docstring).

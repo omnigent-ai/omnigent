@@ -222,20 +222,21 @@ def response_body(resp: httpx.Response) -> dict[str, object] | str:
 
 def require_json_object(resp: httpx.Response, endpoint: str) -> dict[str, object]:
     """
-    Return a successful endpoint body as a JSON object.
+    Check the HTTP status and decode a successful response as a JSON object.
 
-    Used after :func:`raise_for_status` when an endpoint's success
-    contract is a JSON object. A non-JSON response at this point is a
-    protocol/base-URL/auth problem, so raise :class:`OmnigentError`
-    with status, content type, and a short body preview instead of
-    leaking ``JSONDecodeError``.
+    A non-JSON success response can signal a protocol, base URL or auth
+    problem. Report the status, content type and a short body preview
+    instead of leaking ``JSONDecodeError``.
 
     :param resp: HTTP response returned by httpx.
     :param endpoint: Human-readable endpoint label, e.g.
         ``"GET /v1/conversations"``.
     :returns: Parsed JSON object body.
-    :raises OmnigentError: If the body is not a JSON object.
+    :raises OmnigentError: On HTTP errors or if the body is not a JSON object.
     """
+    # Parsing an error envelope eagerly would decode large snapshots and pages twice.
+    if resp.status_code >= 400:
+        raise_for_status(resp.status_code, response_body(resp), resp.headers)
     try:
         data = resp.json()
     except ValueError as exc:

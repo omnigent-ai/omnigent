@@ -168,7 +168,6 @@ class ResponsesNamespace:
             model_override=model_override,
         )
         resp = await self._http.post(f"{self._base}/v1/responses", json=body)
-        raise_for_status(resp.status_code, response_body(resp), resp.headers)
         return Response.from_dict(require_json_object(resp, "POST /v1/responses"))
 
     async def stream(
@@ -601,7 +600,6 @@ class ResponsesNamespace:
         """
         self._deprecation_warn("get")
         resp = await self._http.get(f"{self._base}/v1/responses/{response_id}")
-        raise_for_status(resp.status_code, response_body(resp), resp.headers)
         return Response.from_dict(require_json_object(resp, "GET /v1/responses/{response_id}"))
 
     async def poll(
@@ -727,7 +725,6 @@ class ResponsesNamespace:
             json=body,
             timeout=120.0,
         )
-        raise_for_status(resp.status_code, response_body(resp), resp.headers)
         return Response.from_dict(require_json_object(resp, "POST /v1/responses"))
 
     async def cancel(self, response_id: str) -> Response:
@@ -741,7 +738,6 @@ class ResponsesNamespace:
             f"{self._base}/v1/responses/{response_id}/cancel",
             timeout=10.0,
         )
-        raise_for_status(resp.status_code, response_body(resp), resp.headers)
         return Response.from_dict(
             require_json_object(resp, "POST /v1/responses/{response_id}/cancel")
         )

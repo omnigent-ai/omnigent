@@ -69,6 +69,17 @@ def test_require_json_object_reports_empty_body_without_content_type() -> None:
     assert "<empty body>" in message
 
 
+def test_require_json_object_preserves_rate_limit_code_and_header() -> None:
+    from omnigent_client._errors import RateLimitedError
+
+    resp = httpx.Response(429, headers={"Retry-After": "7"}, json={"error": {"code": "busy"}})
+    with pytest.raises(RateLimitedError) as exc_info:
+        require_json_object(resp, "GET /v1/sessions")
+
+    assert exc_info.value.code == "busy"
+    assert exc_info.value.retry_after_s == 7
+
+
 def test_raise_for_status_429_raises_rate_limited_error() -> None:
     """HTTP 429 maps to the typed transient error, not the base class.
 
