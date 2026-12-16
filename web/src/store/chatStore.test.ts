@@ -17138,6 +17138,59 @@ describe("chatStore — background cross-session flush", () => {
     expect(backgroundPosts()).toHaveLength(2);
   });
 
+  it.each([
+    { code: "host_offline", background: false },
+    { code: "rate_limited", background: false },
+    { code: "host_offline", background: true },
+    { code: "rate_limited", background: true },
+  ])(
+    "keeps the sandbox deadline after $code (background: $background)",
+    async ({ code, background }) => {
+      vi.useFakeTimers();
+      refuseBackgroundSendsAsSandboxStarting();
+      if (background) {
+        conversationRegistry.acquire("conv_bg");
+        seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", false)]);
+        useChatStore.setState({
+          conversationId: "conv_active",
+          queuedMessages: [
+            { queueId: "q_s1", text: "hello", stableId: "s1", conversationId: "conv_bg" },
+          ],
+        });
+        useChatStore.getState().flushBackgroundQueues();
+        await vi.advanceTimersByTimeAsync(1);
+      } else {
+        seedSession("conv_bg");
+        await useChatStore.getState().switchTo("conv_bg");
+        await useChatStore.getState().send("hello", "agent_xyz");
+      }
+      const deadline = useChatStore.getState().queuedMessages[0]!.sandboxStartDeadline;
+      const stableId = useChatStore.getState().queuedMessages[0]!.stableId;
+      fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        if (/\/v1\/sessions\/conv_bg\/events$/.test(String(input)) && init?.method === "POST") {
+          return Promise.resolve(
+            new Response(JSON.stringify({ error: { code, message: "Not accepted." } }), {
+              status: code === "host_offline" ? 503 : 429,
+              headers: { "Content-Type": "application/json", "Retry-After": "1" },
+            }),
+          );
+        }
+        return defaultFetchHandler(input, init);
+      });
+
+      await vi.advanceTimersByTimeAsync(SANDBOX_HOLD_RETRY_MS);
+
+      expect(backgroundPosts()).toHaveLength(2);
+      expect(useChatStore.getState().queuedMessages).toMatchObject([
+        { stableId, sandboxStartDeadline: deadline },
+      ]);
+      // Another refusal must not extend the original sandbox wait budget.
+      vi.setSystemTime(deadline!);
+      await vi.advanceTimersByTimeAsync(SANDBOX_HOLD_RETRY_MS);
+      expect(useChatStore.getState().queuedMessages).toMatchObject([{ requiresRetry: true }]);
+    },
+  );
+
   it("keeps the open session's sandbox hold through an earlier launch's failure", async () => {
     vi.useFakeTimers();
     seedSession("conv_bg");

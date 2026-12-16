@@ -3181,6 +3181,13 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           // Host still offline: hold again and retry after HOST_HOLD_RECHECK_MS, not on the
           // flush cooldown.
           if (err instanceof ApiError && err.code === HOST_OFFLINE_CODE) {
+            if (
+              head.sandboxStartDeadline !== undefined &&
+              head.sandboxStartDeadline <= Date.now()
+            ) {
+              failSandboxHeldSend(conversationId, head, SANDBOX_HOLD_EXPIRED_MESSAGE);
+              return;
+            }
             scheduleBackgroundHostRecheck(conversationId, Date.now() + HOST_HOLD_RECHECK_MS);
             holdSendForHost(conversationId, describeSendFailure(err).message, head);
             return;
@@ -3773,14 +3780,18 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     } catch (err) {
       if (initialDraft && !initialDispatched && !initialSendPending()) return;
       const sandboxStarting = err instanceof ApiError && err.code === SANDBOX_STARTING_CODE;
-      const sandboxStartDeadline = sandboxStarting
-        ? (opts?.sandboxStartDeadline ?? Date.now() + SANDBOX_LAUNCH_MAX_WAIT_MS)
-        : undefined;
+      const sandboxStartDeadline =
+        opts?.sandboxStartDeadline ??
+        (sandboxStarting ? Date.now() + SANDBOX_LAUNCH_MAX_WAIT_MS : undefined);
       const sandboxHoldExpired =
         sandboxStartDeadline !== undefined && sandboxStartDeadline <= Date.now();
       const failure = describeSendFailure(err);
       const { code, throttled } = failure;
-      const message = sandboxHoldExpired ? SANDBOX_HOLD_EXPIRED_MESSAGE : failure.message;
+      const message =
+        sandboxHoldExpired &&
+        (sandboxStarting || (err instanceof ApiError && err.code === HOST_OFFLINE_CODE))
+          ? SANDBOX_HOLD_EXPIRED_MESSAGE
+          : failure.message;
       endProgress();
       // A stop counts only when the upload itself was aborted: a press during the cleanup of a
       // real failure must not replace that failure's reason.
@@ -3821,8 +3832,14 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       const heldForHost =
         !opts?.external &&
         err instanceof ApiError &&
-        (err.code === HOST_OFFLINE_CODE || (sandboxStarting && !sandboxHoldExpired)) &&
+        (err.code === HOST_OFFLINE_CODE || sandboxStarting) &&
+        !sandboxHoldExpired &&
         holdTarget !== null;
+      // Switching refusal reasons must not reset the sandbox's overall wait budget.
+      const priorSandboxHold =
+        opts?.sandboxStartDeadline === undefined
+          ? {}
+          : { sandboxStartDeadline: opts.sandboxStartDeadline };
       // A send refused before keeps its retries so far and its place among the refused.
       const prior = opts?.rateLimitRetries;
       const priorRateLimit =
@@ -3844,6 +3861,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       if (heldForHost) {
         if (sandboxStarting) outdateSandboxFailure(holdTarget);
         holdSendForHost(holdTarget, message, {
+          ...priorSandboxHold,
           ...priorRateLimit,
           ...(sandboxStartDeadline !== undefined ? { sandboxStartDeadline } : {}),
           text,
@@ -3869,6 +3887,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         queueSeq += 1;
         requeueRateLimited(
           {
+            ...priorSandboxHold,
             queueId: `q_${queueSeq}`,
             conversationId: holdTarget,
             text,
@@ -3887,6 +3906,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       if (waitsBehindHold) {
         queueSeq += 1;
         queueBehindHold({
+          ...priorSandboxHold,
           ...priorRateLimit,
           queueId: `q_${queueSeq}`,
           conversationId: holdTarget,
@@ -3905,6 +3925,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         queueSeq += 1;
         requeueRateLimited(
           {
+            ...priorSandboxHold,
             queueId: `q_${queueSeq}`,
             conversationId: holdTarget,
             text,
