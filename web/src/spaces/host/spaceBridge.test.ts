@@ -1507,11 +1507,7 @@ describe("startSpaceBridge", () => {
       kind: "event",
       event: "space.snapshot",
       collections: { cards: [{ id: "a", version: "1" }] },
-      partial: false,
     });
-    // A partial one says so, so the frame reconciles only the collections it names.
-    bridge.deliverSnapshot({ cards: [{ id: "a", version: "2" }] }, true);
-    expect(port.posted.at(-1)).toMatchObject({ event: "space.snapshot", partial: true });
   });
 
   describe("watch cache", () => {

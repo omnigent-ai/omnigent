@@ -161,6 +161,7 @@ async def test_a_closed_space_marks_the_cursor_evicted_and_a_new_log_has_a_new_i
             CLOSE_MOVED,
             id="close-space",
         ),
+        # A revoke on one space reaches neither another user there nor the same user elsewhere.
         pytest.param(
             lambda hub: hub.revoke_user(SPACE, "alice"), {"alice"}, None, id="revoke-on-space"
         ),

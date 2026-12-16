@@ -1988,10 +1988,7 @@ def create_spaces_router(
         """Publish ``{"revision_id", "if_version"}``; answers the space. An agent cannot publish
         a template (403): its owner does."""
         body = await _body(request)
-        # Sockets authorized under the previous publication may no longer read this one (its
-        # capability set decides): each reconnects and is re-authorized. That happens the moment
-        # the publication commits, on the writing thread, before the bookkeeping after it can
-        # stall or fail, and whether or not the request is still waiting for it.
+        # Reconnect existing sockets at publication commit so the new revision reauthorizes them.
         outcome = WriteOutcome(on_created=lambda: hub.reconnect_space(app_id))
         from_agent = request_from_agent(request)
         result = await run(

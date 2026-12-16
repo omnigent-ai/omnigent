@@ -2845,6 +2845,7 @@ _FULL = SPACE_UPDATES_MAX_SNAPSHOT_ITEMS // SPACE_UPDATES_MAX_LIMIT
     [
         # Under the character bound but over the byte one: the bound counts bytes.
         pytest.param("é" * 3000, 1009, id="over-the-byte-bound"),
+        # Each collection's limit is in range: only their sum is over the snapshot's bound.
         pytest.param(
             json.dumps(_limits(*[SPACE_UPDATES_MAX_LIMIT] * _FULL, 1)), 1009, id="one-item-over"
         ),
@@ -5002,6 +5003,7 @@ def test_a_cancelled_revoke_still_invalidates_the_sockets(
     import logging
 
     caplog.set_level(logging.WARNING, logger="omnigent.server.routes.space_permissions")
+    caplog.set_level(logging.WARNING, logger="asyncio")
     grants = SpaceGrantStore(stores.db_uri)
     grouped = SimpleNamespace(**{**vars(stores), "permissions": grants})
     entered = threading.Event()
@@ -5043,6 +5045,18 @@ def test_a_cancelled_revoke_still_invalidates_the_sockets(
                     ),
                     timeout_s=10,
                     interval_s=0.01,
+                )
+                # Nothing was revoked: the grant and the socket are as they were, and the socket
+                # still gets the next change. The task's failure was retrieved, not left unseen.
+                assert grants.resolve_space_access([BOB], space["id"]) is not None
+                created = _create(client, space, "After the failed revoke", "after")
+                pushed = receive_json_before(member, time.monotonic() + 10)
+                assert pushed["type"] == "changed"
+                assert pushed["changed"]["cards"][0]["id"] == created["id"]
+                gc.collect()
+                assert not any(
+                    "exception was never retrieved" in record.getMessage()
+                    for record in caplog.records
                 )
                 return
             # The revoke committed despite the cancelled caller; the socket is told.

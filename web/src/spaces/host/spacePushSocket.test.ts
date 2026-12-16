@@ -76,16 +76,6 @@ describe("parseSpacePushFrame", () => {
       collections: { cards: [{ id: "a", version: "1" }] },
       partial: false,
     });
-    // A reconciliation of one collection says so, so the others are left as they are.
-    expect(
-      parseSpacePushFrame(
-        JSON.stringify({
-          type: "snapshot",
-          collections: { cards: [{ id: "a", version: "1" }] },
-          partial: true,
-        }),
-      ),
-    ).toMatchObject({ kind: "snapshot", partial: true });
     expect(
       parseSpacePushFrame(
         JSON.stringify({
@@ -185,8 +175,15 @@ describe("SpacePushHub", () => {
 
     lastSocket().receive({ type: "snapshot", collections: { cards: [{ id: "a", version: "1" }] } });
     expect(log.live).toEqual([true]);
+    // A later reconciliation of one collection reaches the frames marked partial.
+    lastSocket().receive({
+      type: "snapshot",
+      collections: { cards: [{ id: "a", version: "2" }] },
+      partial: true,
+    });
     expect(log.frames).toEqual([
       { kind: "snapshot", collections: { cards: [{ id: "a", version: "1" }] }, partial: false },
+      { kind: "snapshot", collections: { cards: [{ id: "a", version: "2" }] }, partial: true },
     ]);
   });
 
