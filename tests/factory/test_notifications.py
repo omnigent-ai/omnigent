@@ -1421,12 +1421,16 @@ async def test_a_label_only_clear_of_an_ask_wakes_the_asker_and_other_edits_dige
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("scenario", ["closed", "replaced_open", "role_not_live"])
+@pytest.mark.parametrize(
+    "scenario",
+    ["closed", "replaced_open", "role_not_live", "role_deleted", "role_not_live_asker_latest"],
+)
 async def test_an_answer_to_a_closed_or_replaced_asker_reaches_its_roles_live_session(
     board: _Board, scenario: str
 ) -> None:
     """An answer goes to the asker's role's live session. When the role has none, the
-    still-open old asker is skipped and the ticket's other tiers take the answer."""
+    still-open old asker is skipped, even if it wrote the latest comment, and the ticket's
+    other tiers take the answer."""
     project = board.project()
     lead = board.lead(project)
     role = board.role(project, "Writer")
@@ -1443,12 +1447,17 @@ async def test_an_answer_to_a_closed_or_replaced_asker_reaches_its_roles_live_se
     closed = {PROJECT_IDENTITY_LABEL_KEY: role.id, CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE}
     if scenario == "closed":
         board.conversations.set_labels(asker, closed)
-    elif scenario == "role_not_live":
+    elif scenario.startswith("role_not_live"):
         board.conversations.set_labels(live, closed)
+    elif scenario == "role_deleted":
+        board.factory.identities.delete_identity(project.id, role.id, actor_user_id=OWNER)
+    if scenario == "role_not_live_asker_latest":
+        board.comment(project, ticket, "Checking the regions.", by=asker)
     board.comment(project, ticket, "Europe.")
     await board.worker.run_pass()
     answers = [turn.session_id for turn in board.sent.turns if "Europe." in turn.text]
-    assert answers == ([lead] if scenario == "role_not_live" else [live])
+    expected = [live] if scenario in ("closed", "replaced_open") else [lead]
+    assert answers == expected
 
 
 @pytest.mark.asyncio

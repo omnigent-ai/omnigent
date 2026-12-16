@@ -1540,10 +1540,11 @@ class FactoryNotifications:
         router_id = router.id if router is not None else None
         asker_id = self._asker(project, ticket, event)
         asker = self._asker_session(project, asker_id, roles)
+        # Outside review, the Reviewer's approval is rarely what a person answers.
+        skipped = {asker_id, None if in_review else reviewer_id}
         order = responder_order(
             asker=asker.id if asker is not None else None,
-            # Outside review, the Reviewer's approval is rarely what a person answers.
-            latest=next((one for one in commenters if in_review or one != reviewer_id), None),
+            latest=next((one for one in commenters if one not in skipped), None),
             assignee=self._assignee_session(project, ticket, roles),
             workers=(),
             router=None,
@@ -1576,18 +1577,24 @@ class FactoryNotifications:
     def _asker_session(
         self, project: Project, asker_id: str | None, roles: dict[str, ProjectIdentity]
     ) -> Conversation | None:
-        """The asker's role's live session, since the asker session may be closed or replaced;
-        otherwise the asker while it's open."""
+        """The asker's identity's live session, or None when it has none, since the asker
+        session may be closed, replaced or its role deleted. Only an asker with no identity
+        is answered while it's open."""
         store = self._runtime.conversation_store
         if asker_id is None or store is None:
             return None
         asked = store.get_conversation(asker_id)
         if asked is None:
             return None
-        role = roles.get((asked.labels or {}).get(PROJECT_IDENTITY_LABEL_KEY) or "")
-        if role is not None:
-            return self._runtime.live_identity_session(project, role, read_only=True)
-        return self._runtime.deliverable_session(project, asked)
+        identity_id = (asked.labels or {}).get(PROJECT_IDENTITY_LABEL_KEY)
+        if not identity_id:
+            return self._runtime.deliverable_session(project, asked)
+        identity = roles.get(identity_id) or self._runtime.identities.get_identity(
+            project.id, identity_id
+        )
+        if identity is None:
+            return None
+        return self._runtime.live_identity_session(project, identity, read_only=True)
 
     def _assignee_session(
         self, project: Project, ticket: Ticket, roles: dict[str, ProjectIdentity]
