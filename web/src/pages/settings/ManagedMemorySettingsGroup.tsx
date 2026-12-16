@@ -85,6 +85,7 @@ function MemorySettings({ server, viewer, searchAvailable }: MemorySettingsProps
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
+  const [preferenceUnknown, setPreferenceUnknown] = useState(false);
   const active = useRef(true);
   useEffect(() => {
     active.current = true;
@@ -126,6 +127,14 @@ function MemorySettings({ server, viewer, searchAvailable }: MemorySettingsProps
     onSuccess: async (saved) => {
       await client.cancelQueries({ queryKey: preferenceKey, exact: true });
       client.setQueryData(preferenceKey, saved);
+    },
+    onError: async () => {
+      setPreferenceUnknown(true);
+      await client.cancelQueries({ queryKey: preferenceKey, exact: true });
+      await client.resetQueries({ queryKey: preferenceKey, exact: true });
+      if (client.getQueryState(preferenceKey)?.status === "success") {
+        setPreferenceUnknown(false);
+      }
     },
   });
   const searching = searchAvailable && prefix !== "" && !prefix.startsWith("/");
@@ -272,7 +281,7 @@ function MemorySettings({ server, viewer, searchAvailable }: MemorySettingsProps
   return (
     <SettingsGroup title="Managed memory" testId="settings-group-managed-memory">
       <SettingsItem entry={MANAGED_MEMORY_ENTRY}>
-        {preference.isSuccess && preference.data != null && (
+        {!preferenceUnknown && preference.isSuccess && preference.data != null && (
           <div className="mb-4 flex items-start justify-between gap-6 border-b border-border pb-4">
             <div className="min-w-0 text-sm">
               <p className="font-medium">Use managed memory</p>
@@ -291,14 +300,18 @@ function MemorySettings({ server, viewer, searchAvailable }: MemorySettingsProps
             />
           </div>
         )}
-        {preference.isError && (
+        {(preference.isError || (preferenceUnknown && !preference.isFetching)) && (
           <p role="alert" className="mb-3 text-sm">
             Could not load memory setting.{" "}
             <Button
               variant="ghost"
               size="sm"
               {...settingsControlProps(MANAGED_MEMORY_ENTRY, "retryPreference")}
-              onClick={() => void preference.refetch()}
+              onClick={() =>
+                void preference.refetch().then((result) => {
+                  if (result.isSuccess) setPreferenceUnknown(false);
+                })
+              }
             >
               Retry
             </Button>
@@ -306,7 +319,7 @@ function MemorySettings({ server, viewer, searchAvailable }: MemorySettingsProps
         )}
         {savePreference.isError && (
           <p role="alert" className="mb-3 text-sm">
-            Could not save memory setting. Your saved choice is unchanged. Try again.
+            Could not confirm the memory setting change. Check the current setting and try again.
           </p>
         )}
         <SettingsLabel

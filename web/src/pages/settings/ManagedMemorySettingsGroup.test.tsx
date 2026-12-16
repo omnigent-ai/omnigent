@@ -521,11 +521,57 @@ it("retains the saved choice after a refused update and allows retry", async () 
   const toggle = await screen.findByRole("switch", { name: "Use managed memory" });
   await waitFor(() => expect(toggle.getAttribute("aria-checked")).toBe("true"));
   fireEvent.click(toggle);
-  expect(await screen.findByText(/Could not save memory setting/)).toBeTruthy();
-  expect(toggle.getAttribute("aria-checked")).toBe("true");
+  expect(await screen.findByText(/Could not confirm the memory setting change/)).toBeTruthy();
+  await waitFor(() =>
+    expect(screen.getByRole("switch", { name: "Use managed memory" })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    ),
+  );
   refuse = false;
-  fireEvent.click(toggle);
-  await waitFor(() => expect(toggle.getAttribute("aria-checked")).toBe("false"));
+  fireEvent.click(screen.getByRole("switch", { name: "Use managed memory" }));
+  await waitFor(() =>
+    expect(screen.getByRole("switch", { name: "Use managed memory" })).toHaveAttribute(
+      "aria-checked",
+      "false",
+    ),
+  );
+});
+
+it("reconciles a committed preference when its response is lost", async () => {
+  let enabled = false;
+  let reads = 0;
+  let writes = 0;
+  let finishRead!: (response: Response) => void;
+  vi.mocked(authenticatedFetch).mockImplementation(async (input, init) => {
+    if (String(input) !== "/v1/settings/managed-memory") {
+      return Response.json({ entries: [{ path: "/saved", description: "Saved note" }] });
+    }
+    if (init?.method === "PUT") {
+      writes++;
+      enabled = JSON.parse(String(init.body)).enabled;
+      throw new Error("response lost");
+    }
+    reads++;
+    if (reads === 2) {
+      return new Promise<Response>((resolve) => {
+        finishRead = resolve;
+      });
+    }
+    return Response.json({ enabled });
+  });
+  mount(true);
+  fireEvent.click(await screen.findByRole("switch", { name: "Use managed memory" }));
+  await waitFor(() => expect(finishRead).toBeDefined());
+  expect(screen.queryByRole("switch", { name: "Use managed memory" })).toBeNull();
+  expect(screen.getByText("Saved note")).toBeVisible();
+  await act(async () => finishRead(new Response(null, { status: 500 })));
+  expect(await screen.findByText(/Could not load memory setting/)).toBeVisible();
+  expect(screen.queryByRole("switch", { name: "Use managed memory" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Retry loading memory setting" }));
+  const toggle = await screen.findByRole("switch", { name: "Use managed memory" });
+  expect(toggle).toHaveAttribute("aria-checked", "true");
+  expect(writes).toBe(1);
 });
 
 it("disables an unreadable preference without blocking memory management", async () => {
