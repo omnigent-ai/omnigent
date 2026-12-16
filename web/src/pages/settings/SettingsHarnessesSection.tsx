@@ -28,7 +28,11 @@ import { isFeatureEnabled } from "@/lib/capabilities";
 import { ComposerAgentIcon } from "@/shell/NewChatDialog";
 import { useHarnessVersions } from "@/hooks/useHarnessReport";
 import type { HarnessVersionView } from "@/lib/harnessReport";
-import { HarnessVersionCheck, HarnessVersionInfo } from "@/pages/settings/HarnessVersionInfo";
+import {
+  HarnessVersionCheck,
+  HarnessVersionInfo,
+  HarnessVersionNotice,
+} from "@/pages/settings/HarnessVersionInfo";
 import {
   useHarnessStartup,
   useHosts,
@@ -262,6 +266,7 @@ export const SettingsHarnessesSection = () => {
                 selected={selectedHost}
                 onSelect={setSelectedHostId}
               />
+              <HarnessVersionCheck versions={harnessVersions} />
             </div>
             <div className="mb-6 flex items-center gap-2">
               <div className="flex h-8 flex-1 items-center gap-2 rounded-lg border border-border px-2.5">
@@ -287,7 +292,6 @@ export const SettingsHarnessesSection = () => {
                   </TabsTrigger>
                 </TabsList>
               </Tabs>
-              <HarnessVersionCheck versions={harnessVersions} />
             </div>
           </SettingsItem>
           {selectedHost && hostDiskWarning(selectedHost) && <MachineField host={selectedHost} />}
@@ -687,6 +691,7 @@ function HarnessCard({
             </div>
           </div>
         </div>
+        {version && <HarnessVersionInfo version={version} />}
         {(status.ready || (needsAttention && canFix && mode !== "install")) && (
           <Button
             size="icon-sm"
@@ -711,7 +716,7 @@ function HarnessCard({
       <p id={descriptionId} className="line-clamp-2 text-sm text-muted-foreground">
         {entry.description}
       </p>
-      {version && <HarnessVersionInfo version={version} />}
+      {version && <HarnessVersionNotice version={version} />}
     </>
   );
   const className =
