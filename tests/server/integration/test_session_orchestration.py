@@ -2899,14 +2899,15 @@ async def _codex_creator(
     auth_app.state.host_store.upsert_on_connect(host_id, "workflow-run-host", owner)
     store = SqlAlchemyConversationStore(db_uri)
     store.set_host_id(creator["session_id"], host_id, workspace="/tmp")
-    store.update_conversation(
-        creator["session_id"],
-        terminal_launch_args=PERMISSION_LAUNCH_ARGS["codex-native"][permission_mode],
-    )
-    # Codex reports its live mode on this label.
-    store.set_labels(
-        creator["session_id"], {"omnigent.codex_native.approval_mode": permission_mode}
-    )
+    if permission_mode is not None:
+        store.update_conversation(
+            creator["session_id"],
+            terminal_launch_args=PERMISSION_LAUNCH_ARGS["codex-native"][permission_mode],
+        )
+        # Codex reports its live mode on this label.
+        store.set_labels(
+            creator["session_id"], {"omnigent.codex_native.approval_mode": permission_mode}
+        )
     auth_client.headers.update(_bind_runner(db_uri, creator["session_id"]))
 
     monkeypatch.setattr(auth_app.state.host_registry, "send_text", _answer_workspace_and_launch)
@@ -3107,6 +3108,10 @@ async def test_nested_agent_in_a_factory_project_refuses_its_creators_skip_mode(
         ("child", True, "claude-native", "owner-off"),
         ("child", True, "claude-native", "explicit"),
         *[
+            (placement, False, "claude-native", "read-only")
+            for placement in ("child", "same_host", "host", "managed")
+        ],
+        *[
             (placement, True, "claude-native", "active")
             for placement in ("child", "same_host", "host", "managed")
         ],
@@ -3137,12 +3142,15 @@ async def test_factory_worker_permission_defaults_reuse_project_activity(
     client.headers["X-Forwarded-Email"] = ALICE_EMAIL
     _stub_late_runner_bind(monkeypatch)
     worker_id = await _upload_native_worker(client, harness=harness)
+    creator_mode = "read-only" if state == "read-only" else None
+    if harness == "codex-native":
+        creator_mode = "approve-for-me"
     creator = await _codex_creator(
         client,
         app,
         db_uri,
         monkeypatch,
-        "approve-for-me",
+        creator_mode,
         project_id=project_id,
         owner=ALICE_EMAIL,
     )
@@ -3195,14 +3203,14 @@ async def test_factory_worker_permission_defaults_reuse_project_activity(
     if state in ("owner-off", "explicit"):
         mode = "default"
     assert worker.terminal_launch_args == (
-        None if state == "project-off" else PERMISSION_LAUNCH_ARGS[harness][mode]
+        None if state in ("project-off", "read-only") else PERMISSION_LAUNCH_ARGS[harness][mode]
     )
     lead_reads = [
         sql
         for sql in statements
         if "select project_identities.id from project_identities" in " ".join(sql.lower().split())
     ]
-    assert len(lead_reads) == int(state == "active"), lead_reads
+    assert len(lead_reads) == int(state == "active" or placement == "managed"), lead_reads
 
 
 async def test_a_persons_own_session_can_start_in_a_mode_that_skips_approval(

@@ -1541,6 +1541,8 @@ async def test_permission_mode_becomes_terminal_launch_args(
         ("task", "default", "default"),
         ("manager", None, "auto"),
         ("role-copy", None, "auto"),
+        ("role-plan", None, "default"),
+        ("source-plan", None, None),
     ],
 )
 async def test_fresh_factory_run_permission_mode(
@@ -1554,10 +1556,13 @@ async def test_fresh_factory_run_permission_mode(
     conv_store = FakeConversationStore()
     if kind == "manager":
         task = _task(**manager_configuration(project_id, "2" * 32, "C0FORWARD"))
-    elif kind == "role-copy":
+    elif kind in ("role-copy", "role-plan", "source-plan"):
         task = replace(task, source_session_id="conv_source")
         conv_store.get_conversation = lambda conversation_id: _FakeConversation(  # type: ignore[method-assign]
-            id=conversation_id, agent_id="ag_1", labels={ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1"}
+            id=conversation_id,
+            agent_id="ag_1",
+            labels={ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1"} if kind != "source-plan" else {},
+            terminal_launch_args=["--permission-mode", "plan"] if kind != "role-copy" else None,
         )
     store = FakeScheduledTaskStore(rows={task.id: task})
     deps = _claude_agent_deps(store, conv_store, harness="claude-native")
@@ -1586,7 +1591,7 @@ async def test_fresh_factory_run_permission_mode(
         assert len(deps.project_store.lookups) == 1
     args = (
         conv_store.forked[0]["override_terminal_launch_args"]
-        if kind == "role-copy"
+        if task.source_session_id is not None
         else conv_store.created[0]["terminal_launch_args"]
     )
     assert args == (["--permission-mode", expected] if expected else None)

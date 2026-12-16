@@ -14304,7 +14304,7 @@ def _worker_factory_active(
     request: Request,
     project: Project | None,
     parent: Conversation | None,
-    owner_id: str | None,
+    caller_id: str | None,
 ) -> bool:
     """Use the resolved project or the child's existing scope, without walking ancestry."""
     factory = getattr(request.app.state, "factory", None)
@@ -14313,10 +14313,16 @@ def _worker_factory_active(
     if project is not None:
         # project_active checks the owner flag and project opt-in before the Lead.
         return factory.project_active(project)
-    if parent is None or not factory.enabled_for(owner_id):
+    if parent is None:
         return False
     project_id = parent.project_id or getattr(request.state, "child_project_id", None)
-    return _factory_project_active(factory, project_id)
+    if project_id is None:
+        return False
+    owners = getattr(request.state, "parent_project_owners", {})
+    if project_id in owners:
+        # Access through a project already checked its opt-in and Lead. Recheck the live flag.
+        return factory.enabled_for(owners[project_id])
+    return factory.enabled_for(caller_id) and _factory_project_active(factory, project_id)
 
 
 def agent_home_factory_active(request: Request) -> bool:
@@ -14722,13 +14728,16 @@ async def _create_session_from_existing_agent(
     # bindings and establish a parent-child relationship with a
     # session they don't control.
     if body.parent_session_id is not None:
-        await _require_access(
-            user_id,
-            body.parent_session_id,
-            LEVEL_READ,
-            permission_store,
-            conversation_store,
-        )
+        from omnigent.factory.runtime import capture_parent_project
+
+        with capture_parent_project(request):
+            await _require_access(
+                user_id,
+                body.parent_session_id,
+                LEVEL_READ,
+                permission_store,
+                conversation_store,
+            )
 
     from omnigent.factory.role_launch import (
         require_role_labels,
@@ -15338,7 +15347,7 @@ async def _create_session_from_existing_agent(
     ):
         from omnigent.factory.role_launch import factory_default_launch_args
 
-        default_args = factory_default_launch_args(selected_harness)
+        default_args = factory_default_launch_args(selected_harness, source=worker_source)
         if default_args and factory_active is None:
             factory_active = await asyncio.to_thread(
                 _worker_factory_active, request, launch_project, _parent_for_routing, user_id
@@ -15989,7 +15998,9 @@ def _create_session_from_bundle(
         and metadata.terminal_launch_args is None
         and _spec_leaves_permission_mode_open(spec)
     ):
-        default_args = factory_default_launch_args(_spec_harness(spec))
+        default_args = factory_default_launch_args(
+            _spec_harness(spec), source=parent, headless=True
+        )
         if default_args and _worker_factory_active(request, project, parent, created_by):
             factory_args = default_args
     if parent is not None and role_requires_approval(parent.labels):

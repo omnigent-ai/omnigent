@@ -2872,13 +2872,19 @@ def register_core_routes(
         inherited_runner_id: str | None = None
         parent_conv = None
         if parsed_metadata.parent_session_id is not None:
-            parent_conv, inherited_runner_id = await _authorize_bundled_parent_and_inherit_runner(
-                parsed_metadata.parent_session_id,
-                user_id=user_id,
-                permission_store=permission_store,
-                conversation_store=conversation_store,
-                runner_router=runner_router,
-            )
+            from omnigent.factory.runtime import capture_parent_project
+
+            with capture_parent_project(request):
+                (
+                    parent_conv,
+                    inherited_runner_id,
+                ) = await _authorize_bundled_parent_and_inherit_runner(
+                    parsed_metadata.parent_session_id,
+                    user_id=user_id,
+                    permission_store=permission_store,
+                    conversation_store=conversation_store,
+                    runner_router=runner_router,
+                )
 
         sandbox_profile = await prepare_profile(
             request,

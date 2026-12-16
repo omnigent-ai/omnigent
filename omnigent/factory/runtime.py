@@ -178,6 +178,23 @@ class IdentitySessionLive(OmnigentError):
         self.session_id = session_id
 
 
+_PARENT_PROJECT_OWNERS: contextvars.ContextVar[dict[str, str | None] | None] = (
+    contextvars.ContextVar("factory_parent_project_owners", default=None)
+)
+
+
+@contextmanager
+def capture_parent_project(request: Request) -> Iterator[None]:
+    """Reuse the active project checked for a collaborator during parent authorization."""
+    owners: dict[str, str | None] = {}
+    token = _PARENT_PROJECT_OWNERS.set(owners)
+    try:
+        yield
+    finally:
+        _PARENT_PROJECT_OWNERS.reset(token)
+    request.state.parent_project_owners = owners
+
+
 _TICKET_WRITE_CHANGES: contextvars.ContextVar[list[TicketActivityChange] | None] = (
     contextvars.ContextVar("factory_ticket_write_changes", default=None)
 )
@@ -1559,11 +1576,14 @@ class FactoryRuntime:
         ``MAX_LEVELS_BATCH`` per provider call. Levels other than READ, EDIT and
         MANAGE are dropped.
         """
-        asked = list(self._session_projects(user_id, sessions))
-        if not asked or user_id is None:
+        projects = self._session_projects(user_id, sessions)
+        if not projects or user_id is None:
             return {}
+        owners = _PARENT_PROJECT_OWNERS.get()
+        if owners is not None:
+            owners.update((project.id, project.user_id) for project in projects.values())
         levels: dict[str, int] = {}
-        for chunk in batched(asked, MAX_LEVELS_BATCH):
+        for chunk in batched(projects, MAX_LEVELS_BATCH):
             answer = self._access_provider.session_levels(user_id, chunk)
             levels.update(
                 (session_id, answer[session_id])

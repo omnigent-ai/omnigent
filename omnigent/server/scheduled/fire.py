@@ -2603,7 +2603,7 @@ async def _permission_mode_launch_options(
     if task.permission_mode is None:
         from omnigent.factory.role_launch import factory_default_launch_args
 
-        return factory_default_launch_args(harness), {}
+        return factory_default_launch_args(harness, source=source), {}
     if harness is None:
         raise _CannotLaunchScheduledFire(
             "Cannot resolve the agent's harness to apply the saved permission setting. "

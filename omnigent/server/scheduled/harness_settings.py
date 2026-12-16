@@ -172,7 +172,7 @@ async def role_source_launch_options(
         args = role_relaunch_args(harness, source.labels, source.terminal_launch_args)
     else:
         args = (
-            factory_default_launch_args(harness)
+            factory_default_launch_args(harness, source=source)
             if factory_active and permission_mode is None
             else None
         )
@@ -294,6 +294,22 @@ def session_permission_mode(session: Conversation, harness: str) -> str | None:
     ):
         return reported
     return _launch_permission_mode(session, harness)
+
+
+def source_permission_mode(source: Conversation) -> str | None:
+    """Read a source's mode even when its child cannot inherit it, without loading its agent."""
+    for key in _REPORTED_PERMISSION_MODE_LABEL_KEYS.values():
+        if reported := source.labels.get(key):
+            return reported
+    if source.labels.get(CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY) == "1":
+        return "bypass"
+    if not source.terminal_launch_args:
+        return None
+    for harness in PERMISSION_LAUNCH_ARGS:
+        if mode := _launch_permission_mode(source, harness):
+            return mode
+    # Partial or custom Codex settings still represent an explicit choice.
+    return "custom" if _codex_permission_settings(source.terminal_launch_args) != {} else None
 
 
 def session_skips_scheduled_task_review(session: Conversation, harness: str | None) -> bool:

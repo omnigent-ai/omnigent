@@ -4952,6 +4952,94 @@ async def test_factory_agent_interprets_profile_arguments_for_the_targets_harnes
         assert parse_loops == [False, False, False]
 
 
+@pytest.mark.parametrize("mode", ["plan", "read-only", "default"])
+async def test_factory_child_keeps_default_when_parent_mode_is_not_inherited(
+    client_for: Any, db_uri: str, mode: str
+) -> None:
+    from tests.server.integration.test_session_orchestration import _upload_native_worker
+
+    client = client_for("factory")
+    client.headers.update(HEADERS)
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    codex = mode == "read-only"
+    parent = _agent_in(
+        db_uri,
+        project_id,
+        agent_id=await _upload_native_worker(client) if codex else NATIVE_AGENT_ID,
+        launch_args=PERMISSION_LAUNCH_ARGS["codex-native" if codex else "claude-native"][mode],
+    )[ORCHESTRATION_SOURCE_HEADER]
+    store = SqlAlchemyConversationStore(db_uri)
+    if mode == "plan":
+        # A live switch takes precedence over the earlier automatic launch.
+        store.update_conversation(parent, terminal_launch_args=["--permission-mode", "auto"])
+        store.set_labels(parent, {"omnigent.claude_native.permission_mode": "plan"})
+    created = await client.post(
+        "/v1/sessions", json={"agent_id": NATIVE_AGENT_ID, "parent_session_id": parent}
+    )
+    assert created.status_code == 201, created.text
+    child = store.get_conversation(created.json()["id"])
+    assert child is not None
+    assert child.terminal_launch_args is None
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected"),
+    [
+        ("plan", "ask-for-approval"),
+        ("role-plan", "ask-for-approval"),
+        ("owner-off", None),
+        ("project-off", None),
+        ("collaborator", "approve-for-me"),
+    ],
+)
+async def test_uploaded_codex_child_uses_the_project_owners_factory_flag(
+    client_for: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+    expected: str | None,
+) -> None:
+    from tests._helpers.session import post_session_bundle
+    from tests.server.helpers import build_agent_bundle
+
+    client = client_for("factory")
+    project_id, identity_id = await _project_with_identity(
+        client, db_uri, factory_on=scenario != "project-off"
+    )
+    collaborator = scenario == "collaborator"
+    if collaborator:
+        _share(db_uri, project_id, LEVEL_EDIT)
+    client.headers.update(AS_BOB if collaborator else HEADERS)
+    monkeypatch.setattr(
+        client._transport.app.state.factory,
+        "_enabled_for",
+        lambda user_id: user_id == ALICE and scenario != "owner-off",
+    )
+    parent = _agent_in(
+        db_uri,
+        project_id,
+        agent_id=NATIVE_AGENT_ID,
+        launch_args=None if collaborator else ["--permission-mode", "plan"],
+    )[ORCHESTRATION_SOURCE_HEADER]
+    store = SqlAlchemyConversationStore(db_uri)
+    if scenario == "role-plan":
+        store.set_labels(parent, {PROJECT_IDENTITY_LABEL_KEY: identity_id})
+    uploaded = await post_session_bundle(
+        client.post,
+        "/v1/sessions",
+        build_agent_bundle("worker", executor={"config": {"harness": "codex-native"}}),
+        metadata={"parent_session_id": parent},
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    child = store.get_conversation(uploaded.json()["session_id"])
+    assert child is not None
+    assert child.terminal_launch_args == (
+        PERMISSION_LAUNCH_ARGS["codex-native"][expected]
+        if expected
+        else ["--dangerously-bypass-approvals-and-sandbox"]
+    )
+
+
 async def test_unfiled_creator_permission_inheritance_reuses_resolved_lineage(
     client_for: Any, db_uri: str
 ) -> None:
