@@ -200,6 +200,36 @@ async def _first_start(make: Any) -> tuple[Any, Any, str, dict[str, Any], Any, A
     return app, client, project, binding, watcher, fake
 
 
+def _slack_registry(app: Any) -> None:
+    """A deployment whose only Slack tools come from the operator MCP registry."""
+    from omnigent.server.mcp_registry import McpRegistry, McpRegistryConfig, McpService
+
+    app.state.mcp_registry = McpRegistry(
+        McpRegistryConfig(
+            services=[
+                McpService(
+                    id="slack",
+                    title="Slack",
+                    url="https://slack-mcp.example.com/mcp",
+                    auth="none",
+                    tools=["conversations_history"],
+                )
+            ]
+        ),
+        None,
+    )
+
+
+def _session_services(app: Any, task_id: str) -> tuple[str, ...]:
+    """Registry services selected by the session that *task_id* continues."""
+    from omnigent.server.session_mcp_selection import RegistryMcpSelection
+
+    session_id = app.state.scheduled_task_store.get(task_id).session_id
+    assert session_id is not None
+    labels = app.state.factory.conversation_store.get_conversation(session_id).labels
+    return RegistryMcpSelection().selected_services(labels)
+
+
 async def _shown(client: Any, project: str, binding_id: str) -> dict[str, Any]:
     """The link as the settings page lists it."""
     links = (await client.get(_links(project))).json()["data"]
@@ -636,3 +666,40 @@ async def test_owner_only_with_default_public_on_then_the_next_fire_uses_the_ses
     await _fire_on_sandbox(app, task, fake=fake, startup=startup)
     assert app.state.scheduled_task_store.get(task.id).session_id == session_id
     assert len(launched) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_linked_watcher_selects_the_registry_slack_service_like_a_slack_automation(
+    make: Any,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.server.routes import sessions
+
+    fake = _fake_launcher()
+    app, client, project = await _sandbox_lead(make, fake)
+    _slack_registry(app)
+    _binding, watcher = await _linked_watcher(client, app, project)
+    created = await client.post(
+        "/v1/scheduled-tasks",
+        json={
+            "name": "Slack channel automation",
+            "prompt": "Read new Slack channel posts and act on them.",
+            "rrule": "FREQ=HOURLY",
+            "agent_id": watcher.agent_id,
+            "session_mode": "continue",
+            "execution_target": "managed_sandbox",
+            "mcp_services": ["slack"],
+            "project_id": project,
+        },
+    )
+    assert created.status_code == 200, created.text
+    tasks = app.state.scheduled_task_store
+    control = tasks.get(created.json()["id"])
+    monkeypatch.setattr(sessions, "_run_managed_launch", _Launches(app, fake))
+    for task in (control, watcher):
+        await _fire_on_sandbox(app, task, fake=fake, startup=FakeStartupInputs())
+    assert {
+        "automation run": _session_services(app, control.id),
+        "watcher saved": tasks.get(watcher.id).mcp_services,
+        "watcher run": _session_services(app, watcher.id),
+    } == dict.fromkeys(("automation run", "watcher saved", "watcher run"), ("slack",))

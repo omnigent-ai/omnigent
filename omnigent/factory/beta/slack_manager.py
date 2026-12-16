@@ -990,8 +990,9 @@ def ensure_manager(
             and payload.get("manager_creation_pending") is True
             and not has_scheduled_task_grants(factory.slack_manager_permissions, previous_id)
         )
+        services: tuple[str, ...] = ()
         if callable(agent_id):
-            agent_id, _services = agent_id(None)
+            agent_id, services = agent_id(None)
         task_id = (
             previous_id
             if reserved
@@ -1080,6 +1081,7 @@ def ensure_manager(
                 state="active" if marked else "paused",
                 host_id=placement.host_id,
                 execution_target=placement.execution_target,
+                mcp_services=services,
             )
             if previous is not None and generated:
                 _pause_repair_snapshot(tasks, previous, (project.id, binding_id))
@@ -1217,8 +1219,7 @@ def repair_sandbox_manager(
     tasks = factory.slack_manager_tasks()
     if tasks is None:
         raise OmnigentError("Automations are unavailable", code=ErrorCode.CONFLICT)
-    if callable(agent_id):
-        agent_id, _services = agent_id(None)
+    resolved = agent_id(None) if callable(agent_id) else (agent_id, ())
     try:
         target = (project.id, binding_id)
         with manager_operation(factory.beta, project.id, binding_id) as payload:
@@ -1275,7 +1276,7 @@ def repair_sandbox_manager(
                 factory,
                 project,
                 binding_id,
-                agent_id,
+                lambda _previous: resolved,
                 placement=replace(placement, guard=None),
                 held=payload,
             )

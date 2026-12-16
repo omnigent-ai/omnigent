@@ -32,7 +32,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from omnigent.db.account_authority import current_account_user
 from omnigent.db.envelope import EnvelopeCipherUnavailableError
-from omnigent.entities import ScheduledTask
+from omnigent.entities import Agent, ScheduledTask
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.factory.beta.routes import BetaCaller, BetaGate
 from omnigent.factory.beta.slack_recovery import RECOVERY_FIELD, recovery_notice
@@ -489,7 +489,10 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
 
         return replace(placement, guard=unchanged) if placement is not None else None
 
-    async def manager_agent(request: Request, caller: BetaCaller) -> str:
+    async def manager_agent(
+        request: Request, caller: BetaCaller, placement: ManagerPlacement
+    ) -> tuple[str, tuple[str, ...]]:
+        """The watcher's agent and the MCP services its runs start with."""
         from omnigent.server.bundles import agent_for_user
         from omnigent.server.proactive_agent import reject_proactive_agent_id
         from omnigent.server.routes._session_create_validation import validate_session_agent
@@ -544,7 +547,47 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         bound = await asyncio.to_thread(
             agent_for_user, agents, state.factory.artifact_store, agent, caller.user_id
         )
-        return bound.id
+        services = await asyncio.to_thread(
+            manager_services, request, caller.project.user_id, bound, placement
+        )
+        return bound.id, services
+
+    def manager_services(
+        request: Request, owner: str | None, agent: Agent, placement: ManagerPlacement
+    ) -> tuple[str, ...]:
+        """The registry's Slack service when the watcher's runs can use it, as a Slack
+        automation would; otherwise none, leaving Slack to the harness's own tools."""
+        from omnigent.server.session_mcp_selection import mcp_selection_for, run_sandbox
+
+        state = request.app.state
+        registry = getattr(state, "mcp_registry", None)
+        cache = state.factory.agent_cache
+        service = next(
+            (
+                found
+                for found in (registry.services.values() if registry is not None else ())
+                if found.id == "slack" or found.title.lower() == "slack"
+            ),
+            None,
+        )
+        if service is None or cache is None:
+            return ()
+        try:
+            # The spec check refuses a service whose name the agent uses for its own server.
+            spec = cache.load_spec(
+                agent.id, agent.bundle_location, expand_env=agent.operator_authored
+            )
+            sandbox = run_sandbox(
+                getattr(state, "sandbox_config", None),
+                getattr(state, "host_store", None),
+                placement.execution_target,
+                placement.host_id,
+            )
+            return mcp_selection_for(sandbox).validate(
+                request, [service.id], spec=spec, user_id=owner
+            )
+        except (OmnigentError, KeyError, ValueError, OSError):
+            return ()
 
     @router.get(base + "/links")
     async def get_slack_links(
@@ -675,13 +718,13 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                         "Start the Lead, then use Repair to set up its Slack manager"
                     )
                     return found
-                agent_id = await manager_agent(request, caller)
+                resolved = await manager_agent(request, caller, placement)
                 found = await request.app.state.factory.slack_manager_executor.run(
                     ensure_manager,
                     request.app.state.factory,
                     caller.project,
                     found["id"],
-                    agent_id,
+                    lambda _previous: resolved,
                     placement=placement,
                 )
             if found.get("manager_task_id"):
@@ -868,10 +911,9 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         loop = asyncio.get_running_loop()
 
         def resolve_agent(_previous: ScheduledTask | None) -> tuple[str, tuple[str, ...]]:
-            chosen = asyncio.run_coroutine_threadsafe(
-                manager_agent(request, caller), loop
+            return asyncio.run_coroutine_threadsafe(
+                manager_agent(request, caller, placement), loop
             ).result()
-            return chosen, ()
 
         def interrupt(session_id: str) -> None:
             handler = getattr(request.app.state, "session_interrupt", None)

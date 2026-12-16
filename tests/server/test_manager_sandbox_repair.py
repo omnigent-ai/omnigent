@@ -40,7 +40,9 @@ from tests.server.test_manager_first_start import (
     _repair,
     _sandbox_id_under,
     _sandbox_lead,
+    _session_services,
     _shown,
+    _slack_registry,
     _started_watcher,
 )
 
@@ -660,3 +662,24 @@ async def test_a_resume_after_a_repairs_final_sync_is_applied_on_release(
     assert repaired.status_code == 200, repaired.text
     replacement = app.state.scheduled_task_store.get(repaired.json()["manager_task_id"])
     assert resumed and replacement.state == "active"
+
+
+@pytest.mark.asyncio
+async def test_a_repaired_watcher_selects_the_registry_slack_service(
+    make: Any,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = _fake_launcher()
+    app, client, project = await _sandbox_lead(make, fake)
+    _slack_registry(app)
+    binding, watcher = await _started_watcher(app, client, project, fake, monkeypatch)
+    _finish_runs(app, watcher.id)
+    repaired = await _repair(client, project, binding)
+    assert repaired.status_code == 200, repaired.text
+    replacement, _prompt = await _deliver(
+        app, repaired.json()["manager_task_id"], fake, monkeypatch
+    )
+    assert (replacement.mcp_services, _session_services(app, replacement.id)) == (
+        ("slack",),
+        ("slack",),
+    )

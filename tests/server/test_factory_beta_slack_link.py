@@ -801,6 +801,7 @@ def _mount_automations(app: FastAPI) -> None:
             agent_cache=app.state.factory.agent_cache,
             conversation_store=app.state.factory.conversation_store,
             permission_store=app.state.permission_store,
+            project_store=app.state.factory._project_store,
             auth_provider=(
                 UnifiedAuthProvider(source="header") if app.state.factory.authenticated else None
             ),
@@ -1141,6 +1142,40 @@ async def test_settings_owns_the_watcher_lifecycle(make: Any) -> None:
     assert (await client.put(path + "/manager", json={"task_id": task.id})).status_code == 404
     assert (await client.delete(path)).status_code == 200
     assert app.state.scheduled_task_store.get(task.id) is None and _claim(app) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("auth", "services"),
+    [("none", ("slack",)), ("github", ())],
+    ids=["owner-connected", "owner-not-connected"],
+)
+async def test_a_connected_watcher_starts_with_the_registry_slack_service_its_owner_connected(
+    make: Any, auth: str, services: tuple[str, ...]
+) -> None:
+    from omnigent.server.mcp_registry import McpRegistry, McpRegistryConfig, McpService
+    from tests.server.test_manager_first_start import _session_services
+
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    slack = McpService(
+        id="slack",
+        title="Slack",
+        url="https://slack-mcp.example.com/mcp",
+        auth=auth,
+        tools=["conversations_history"],
+    )
+    app.state.mcp_registry = McpRegistry(McpRegistryConfig(services=[slack]), None)
+    tasks = app.state.scheduled_task_store
+
+    def selected(response: httpx.Response) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        assert response.status_code == 200, response.text
+        task_id = response.json()["manager_task_id"]
+        return tasks.get(task_id).mcp_services, _session_services(app, task_id)
+
+    linked = await _link(client, project)
+    link_selection = selected(linked)
+    repaired = await client.post(f"{_links(project)}/{linked.json()['id']}/repair")
+    assert [link_selection, selected(repaired)] == [(services, services)] * 2
 
 
 @pytest.mark.asyncio
