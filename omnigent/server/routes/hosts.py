@@ -44,6 +44,7 @@ from omnigent.harness_aliases import canonicalize_harness, harness_account_key
 from omnigent.host.disk_status import DISK_STATUS_INTERVAL_S, disk_level
 from omnigent.host.frames import (
     CAP_CLONE_REPOSITORY,
+    CAP_DESKTOP_VNC,
     CAP_HARNESS_ACCOUNTS,
     CAP_HARNESS_LOGIN,
     CAP_LONG_SESSION_MESSAGES,
@@ -1037,6 +1038,18 @@ def create_hosts_router(
             update_harness_accounts(conn, result_accounts)
         return conn.hello.configured_harnesses, conn.hello.harness_accounts
 
+    def _desktop_viewer_field(request: Request, conn: HostConnection | None) -> dict[str, Any]:
+        """``desktop_viewer_supported`` while ``desktop_viewer`` is on, read live."""
+        live_flags = getattr(request.app.state, "feature_flags", flags)
+        if not live_flags.enabled(Feature.DESKTOP_VIEWER):
+            return {}
+        # False also when another replica holds the tunnel: unverified.
+        return {
+            "desktop_viewer_supported": bool(
+                conn is not None and CAP_DESKTOP_VNC in conn.hello.capabilities
+            )
+        }
+
     @router.get("/hosts", responses={200: {"model": HostListDiskStatusResponse}})
     async def list_hosts(request: Request) -> dict[str, list[dict[str, Any]]]:
         """List all hosts owned by the authenticated user.
@@ -1099,6 +1112,7 @@ def create_hosts_router(
                 "long_session_messages_supported": bool(
                     conn is not None and CAP_LONG_SESSION_MESSAGES in conn.hello.capabilities
                 ),
+                **_desktop_viewer_field(request, conn),
             }
             if (
                 harness_setup_enabled
@@ -1166,6 +1180,7 @@ def create_hosts_router(
                 conn is not None and CAP_LONG_SESSION_MESSAGES in conn.hello.capabilities
             ),
             "runners": [],
+            **_desktop_viewer_field(request, conn),
         }
         if (
             harness_setup_enabled

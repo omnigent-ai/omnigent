@@ -6942,6 +6942,7 @@ def create_app(
     # except (a hidden failure). No host_store = host support is simply
     # not enabled (host connects get 404), rather than silently broken.
     if host_store is not None:
+        from omnigent.server.routes.desktop_viewer import create_desktop_viewer_router
         from omnigent.server.routes.harness_startup import create_harness_startup_router
         from omnigent.server.routes.host_tunnel import create_host_tunnel_router
         from omnigent.server.routes.hosts import create_hosts_router
@@ -6998,6 +6999,11 @@ def create_app(
                 feature_flags=resolved_feature_flags,
                 harness_install=app.state.harness_install,
             ),
+            prefix="/v1",
+            tags=["hosts"],
+        )
+        app.include_router(
+            create_desktop_viewer_router(host_registry, host_store, auth_provider=auth_provider),
             prefix="/v1",
             tags=["hosts"],
         )
