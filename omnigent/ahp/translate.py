@@ -69,6 +69,23 @@ def status_flags(
     return int(flags)
 
 
+def file_uri(path: object) -> str | None:
+    """Return the ``file:`` URI of an absolute host path.
+
+    :param path: e.g. ``"/Users/dev/My Project"`` or ``"C:\\work\\repo"``.
+    :returns: e.g. ``"file:///Users/dev/My%20Project"``, or ``None`` when
+        *path* is not an absolute path (a repository URL, a relative path).
+    """
+    if not isinstance(path, str) or not path:
+        return None
+    if path.startswith("/"):
+        return PurePosixPath(path).as_uri()
+    windows = PureWindowsPath(path)
+    if windows.is_absolute():
+        return windows.as_uri()
+    return None
+
+
 def working_directories(workspace: object) -> list[str] | None:
     """Return the AHP ``workingDirectories`` for a session's workspace.
 
@@ -81,14 +98,8 @@ def working_directories(workspace: object) -> list[str] | None:
         ``"/Users/dev/project"``, a repository URL, or ``None``.
     :returns: e.g. ``["file:///Users/dev/project"]``, or ``None``.
     """
-    if not isinstance(workspace, str) or not workspace:
-        return None
-    if workspace.startswith("/"):
-        return [PurePosixPath(workspace).as_uri()]
-    windows = PureWindowsPath(workspace)
-    if windows.is_absolute():
-        return [windows.as_uri()]
-    return None
+    uri = file_uri(workspace)
+    return [uri] if uri is not None else None
 
 
 def session_summary(row: dict[str, Any], *, uri: str, chat: str, provider: str) -> dict[str, Any]:

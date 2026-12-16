@@ -7,7 +7,13 @@ import json
 from collections.abc import AsyncIterator, Callable
 from typing import Any
 
-from omnigent.ahp.backend import AgentEntry, ItemPage
+from omnigent.ahp.backend import (
+    AgentEntry,
+    DirectoryEntry,
+    ItemPage,
+    PathDeniedError,
+    PathNotFoundError,
+)
 from omnigent.ahp.connection import AhpConnection
 from tests._helpers.polling import poll_until_async
 
@@ -24,6 +30,16 @@ class FakeBackend:
         self.resolved: list[tuple[str, str, str]] = []
         self.created: list[tuple[str, dict[str, str], str | None]] = []
         self.closed = False
+        #: The host's home folder and its folders, as ``path -> entries``.
+        self.home = "/Users/dev"
+        self.folders: dict[str, list[DirectoryEntry]] = {
+            "/Users/dev": [
+                DirectoryEntry(name="My Project", type="directory"),
+                DirectoryEntry(name="notes.txt", type="file", size=12, modified_at=1767225600),
+            ],
+            "/Users/dev/My Project": [],
+        }
+        self.denied: set[str] = set()
         self._streams: dict[str, list[asyncio.Queue[dict[str, Any]]]] = {}
 
     def add_session(
@@ -78,6 +94,25 @@ class FakeBackend:
         self.created.append((agent_id, labels, workspace))
         self.add_session(session_id, title="New session", labels=labels, workspace=workspace)
         return dict(self.sessions[session_id])
+
+    async def default_directory(self) -> str | None:
+        return self.home
+
+    async def list_directory(self, path: str) -> list[DirectoryEntry]:
+        if path in self.denied:
+            raise PathDeniedError(f"Not allowed to browse {path}")
+        if path not in self.folders:
+            raise PathNotFoundError(f"{path} is not available on the host")
+        return list(self.folders[path])
+
+    async def stat_path(self, path: str) -> DirectoryEntry:
+        if path in self.folders:
+            return DirectoryEntry(name=path.rsplit("/", 1)[-1], type="directory")
+        parent, _, name = path.rpartition("/")
+        for entry in self.folders.get(parent, []):
+            if entry.name == name:
+                return entry
+        raise PathNotFoundError(f"{path} does not exist")
 
     async def send_message(self, session_id: str, text: str) -> None:
         self.sent.append((session_id, text))

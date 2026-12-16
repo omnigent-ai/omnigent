@@ -79,6 +79,8 @@ async def test_initialize_lists_agents_and_reconnect_asks_for_a_fresh_start(
     assert root["resource"] == "ahp-root://"
     assert [agent["provider"] for agent in root["state"]["agents"]] == ["ag_coder"]
     assert reconnect["error"]["code"] == AhpErrorCode.NOT_FOUND
+    # VS Code offers a folder picker for a remote host only with this.
+    assert result["defaultDirectory"] == "file:///Users/dev"
 
 
 async def test_unsupported_protocol_version_is_refused(
@@ -308,3 +310,68 @@ async def test_sessions_need_sign_in_when_an_authenticator_is_set(backend: FakeB
     assert len(after["result"]["items"]) == 1
     assert users == ["dev@example.com"]
     assert backend.closed
+
+
+async def test_new_session_setup_and_folder_browsing(
+    open_connection: tuple[AhpConnection, Client], backend: FakeBackend
+) -> None:
+    connection, client = open_connection
+    await _initialize(connection, client)
+    backend.denied.add("/Users/other")
+
+    config = await client.request(
+        connection,
+        "resolveSessionConfig",
+        {"channel": "ahp-root://", "provider": "ag_coder", "config": {"mode": "x"}},
+    )
+    completions = await client.request(
+        connection,
+        "sessionConfigCompletions",
+        {"channel": "ahp-root://", "property": "branch", "query": "ma"},
+    )
+    home = await client.request(
+        connection, "resourceList", {"channel": "ahp-root://", "uri": "file:///Users/dev"}
+    )
+    folder = await client.request(
+        connection,
+        "resourceResolve",
+        {"channel": "ahp-root://", "uri": "file:///Users/dev/My%20Project"},
+    )
+    file = await client.request(
+        connection,
+        "resourceResolve",
+        {"channel": "ahp-root://", "uri": "file:///Users/dev/notes.txt"},
+    )
+    missing = await client.request(
+        connection, "resourceList", {"channel": "ahp-root://", "uri": "file:///nope"}
+    )
+    denied = await client.request(
+        connection, "resourceList", {"channel": "ahp-root://", "uri": "file:///Users/other"}
+    )
+    remote = await client.request(
+        connection,
+        "resourceList",
+        {"channel": "ahp-root://", "uri": "https://github.com/example/repo"},
+    )
+
+    # VS Code asks for session options before createSession and fails the
+    # session when the host does not answer.
+    assert config["result"] == {
+        "schema": {"type": "object", "properties": {}},
+        "values": {"mode": "x"},
+    }
+    assert completions["result"] == {"items": []}
+    assert home["result"]["entries"] == [
+        {"name": "My Project", "type": "directory"},
+        {"name": "notes.txt", "type": "file"},
+    ]
+    assert folder["result"] == {"uri": "file:///Users/dev/My%20Project", "type": "directory"}
+    assert file["result"] == {
+        "uri": "file:///Users/dev/notes.txt",
+        "type": "file",
+        "size": 12,
+        "mtime": "2026-01-01T00:00:00.000Z",
+    }
+    assert missing["error"]["code"] == AhpErrorCode.NOT_FOUND
+    assert denied["error"]["code"] == AhpErrorCode.PERMISSION_DENIED
+    assert remote["error"]["code"] == AhpErrorCode.NOT_FOUND

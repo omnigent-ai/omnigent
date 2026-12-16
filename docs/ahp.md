@@ -32,6 +32,9 @@ close.
 - **Actions**: send a message, queue one while a turn runs, stop a turn, and
   approve or deny an approval prompt. Creating a session picks the user's first
   launchable host. Deleting a session from the client is refused.
+- **Folders**: sessions are grouped under their folder on the host. To start a
+  session, pick a folder on that host in VS Code's folder picker; browsing
+  starts in the host's home folder and only the host's owner can browse it.
 
 Approval prompts show as tool calls waiting for confirmation. Approving one in
 VS Code sends `accept`; denying it sends `decline`.
@@ -132,3 +135,8 @@ invites) still decide who gets in.
 - Models, modes and other per-turn settings from VS Code are ignored; the
   session's agent decides.
 - File edits show as tool calls, not as VS Code's editable diffs.
+- With Entra sign-in, VS Code asks where browsing starts before the user
+  signs in, so the host can't name the home folder. The folder picker starts
+  from an existing session's folder instead, and with no such session VS Code
+  offers no picker.
+- A session needs a folder; one started without a folder is refused.

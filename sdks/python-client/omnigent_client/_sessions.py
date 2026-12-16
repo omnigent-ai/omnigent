@@ -429,6 +429,39 @@ class LaunchHost:
     unavailable_reason: str | None = None
 
 
+@dataclass(frozen=True)
+class HostDirectoryEntry:
+    """
+    One entry of a directory on a host, from ``GET /v1/hosts/{id}/filesystem``.
+
+    :param name: Base name, e.g. ``"src"``.
+    :param path: Absolute path on the host, e.g. ``"/Users/dev/project/src"``.
+    :param type: ``"directory"``, ``"file"`` or ``"other"``, after symlinks.
+    :param bytes: Size of a regular file; ``None`` otherwise.
+    :param modified_at: Last modification, Unix epoch seconds, when known.
+    """
+
+    name: str
+    path: str
+    type: str
+    bytes: int | None = None
+    modified_at: int | None = None
+
+
+@dataclass(frozen=True)
+class HostDirectoryPage:
+    """
+    One page of a host directory listing.
+
+    :param entries: Entries in the host's order.
+    :param has_more: Whether a later page exists; pass the last entry's
+        ``path`` as ``after`` to read it.
+    """
+
+    entries: list[HostDirectoryEntry]
+    has_more: bool = False
+
+
 class SessionsNamespace:
     """
     Client namespace for ``/v1/sessions`` endpoints.
@@ -837,6 +870,63 @@ class SessionsNamespace:
                 )
             )
         return result
+
+    async def list_host_directory(
+        self,
+        host_id: str,
+        path: str = "~",
+        *,
+        limit: int = 200,
+        after: str | None = None,
+    ) -> HostDirectoryPage:
+        """
+        List a directory on one of the caller's hosts.
+
+        Only the host's owner may browse it. The host expands ``~`` to its own
+        home directory.
+
+        :param host_id: Host id, e.g. ``"host_abc123"``.
+        :param path: Absolute path on the host, e.g. ``"/Users/dev/project"``,
+            or ``"~"`` for the host's home directory.
+        :param limit: Maximum entries in the page, 1 to 1000.
+        :param after: The ``path`` of the previous page's last entry.
+        :returns: One page of entries.
+        :raises ValueError: If *host_id* is not a single path segment.
+        :raises OmnigentError: On a non-2xx status: 404 when the host or the
+            directory does not exist, 403 when the host is someone else's,
+            409 when the host is offline.
+        """
+        if not host_id or host_id in (".", "..") or "/" in host_id:
+            raise ValueError(f"invalid host id {host_id!r}")
+        url = f"{self._base}/v1/hosts/{quote(host_id, safe='')}/filesystem"
+        if path != "~":
+            # The route re-adds the leading slash of a POSIX path.
+            url += "/" + quote(path.lstrip("/"), safe="/:~")
+        params: dict[str, Any] = {"limit": limit}
+        if after is not None:
+            params["after"] = after
+        resp = await self._http.get(url, params=params)
+        raise_for_status(resp.status_code, response_body(resp), resp.headers)
+        listing = require_json_object(resp, "GET /v1/hosts/{host_id}/filesystem")
+        entries: list[HostDirectoryEntry] = []
+        data = listing.get("data")
+        for item in data if isinstance(data, builtins.list) else []:
+            if not isinstance(item, dict):
+                continue
+            name, entry_path = item.get("name"), item.get("path")
+            if not isinstance(name, str) or not isinstance(entry_path, str):
+                continue
+            size, modified = item.get("bytes"), item.get("modified_at")
+            entries.append(
+                HostDirectoryEntry(
+                    name=name,
+                    path=entry_path,
+                    type=str(item.get("type") or "other"),
+                    bytes=size if isinstance(size, int) else None,
+                    modified_at=modified if isinstance(modified, int) else None,
+                )
+            )
+        return HostDirectoryPage(entries=entries, has_more=bool(listing.get("has_more")))
 
     async def list(
         self,

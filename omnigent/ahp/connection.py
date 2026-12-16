@@ -17,6 +17,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -24,7 +25,13 @@ from dataclasses import dataclass, field
 from typing import Any, Final, Protocol
 from urllib.parse import unquote, urlparse
 
-from omnigent.ahp.backend import AgentEntry, SessionBackend
+from omnigent.ahp.backend import (
+    AgentEntry,
+    DirectoryEntry,
+    PathDeniedError,
+    PathNotFoundError,
+    SessionBackend,
+)
 from omnigent.ahp.protocol import (
     CHAT_SCHEME,
     ROOT_URI,
@@ -41,6 +48,7 @@ from omnigent.ahp.translate import (
     ELICITATION_TOOL_PREFIX,
     ChatTranslator,
     build_turns,
+    file_uri,
     iso_timestamp,
     session_summary,
     status_flags,
@@ -59,6 +67,10 @@ MAX_CHAT_SUBSCRIPTIONS: Final[int] = 25
 STREAM_RETRY_SECONDS: Final[float] = 2.0
 #: Placeholder provider shown before the client signs in.
 SIGN_IN_PROVIDER: Final[str] = "omnigent"
+#: How long ``initialize`` waits for the host's home folder before leaving it out.
+DEFAULT_DIRECTORY_TIMEOUT_SECONDS: Final[float] = 3.0
+#: A ``file:`` URI path that starts with a Windows drive, e.g. ``/c:/work``.
+_WINDOWS_DRIVE_PATH: Final[re.Pattern[str]] = re.compile(r"^/[A-Za-z]:")
 
 
 @dataclass(frozen=True)
@@ -281,6 +293,19 @@ class AhpConnection:
             return await self._create_session(params)
         if method == "fetchTurns":
             return await self._fetch_turns(str(params.get("channel") or ""), params.get("cursor"))
+        if method == "resolveSessionConfig":
+            # Omnigent agents take no per-session options; echo what was sent.
+            config = params.get("config")
+            return {
+                "schema": {"type": "object", "properties": {}},
+                "values": config if isinstance(config, dict) else {},
+            }
+        if method == "sessionConfigCompletions":
+            return {"items": []}
+        if method == "resourceList":
+            return await self._resource_list(params)
+        if method == "resourceResolve":
+            return await self._resource_resolve(params)
         if method == "disposeSession":
             raise AhpError(
                 AhpErrorCode.PERMISSION_DENIED,
@@ -308,12 +333,59 @@ class AhpConnection:
         server_info: dict[str, Any] = {"name": "omnigent"}
         if self._server_version:
             server_info["version"] = self._server_version
-        return {
+        result: dict[str, Any] = {
             "protocolVersion": version,
             "serverSeq": self._seq,
             "serverInfo": server_info,
             "snapshots": snapshots,
         }
+        # VS Code offers a folder picker for a remote host only when it knows
+        # where browsing starts (or a session already has a folder).
+        default_directory = await self._default_directory()
+        if default_directory is not None:
+            result["defaultDirectory"] = default_directory
+        return result
+
+    async def _default_directory(self) -> str | None:
+        if not self._authenticated:
+            return None
+        try:
+            folder = await asyncio.wait_for(
+                self._require_backend().default_directory(), DEFAULT_DIRECTORY_TIMEOUT_SECONDS
+            )
+        except Exception:
+            _logger.info("AHP could not find the host's home folder", exc_info=True)
+            return None
+        return file_uri(folder)
+
+    async def _resource_list(self, params: dict[str, Any]) -> dict[str, Any]:
+        path = self._host_path(params.get("uri"))
+        try:
+            entries = await self._require_backend().list_directory(path)
+        except (PathNotFoundError, PathDeniedError) as error:
+            raise _path_error(error) from error
+        return {"entries": [{"name": entry.name, "type": entry.type} for entry in entries]}
+
+    async def _resource_resolve(self, params: dict[str, Any]) -> dict[str, Any]:
+        uri = str(params.get("uri") or "")
+        path = self._host_path(uri)
+        try:
+            entry: DirectoryEntry = await self._require_backend().stat_path(path)
+        except (PathNotFoundError, PathDeniedError) as error:
+            raise _path_error(error) from error
+        result: dict[str, Any] = {"uri": uri, "type": entry.type}
+        if entry.size is not None:
+            result["size"] = entry.size
+        if entry.modified_at is not None:
+            result["mtime"] = iso_timestamp(entry.modified_at)
+        return result
+
+    @staticmethod
+    def _host_path(uri: object) -> str:
+        path = _file_path(uri)
+        if path is None:
+            raise AhpError(AhpErrorCode.NOT_FOUND, "Only file: URIs on the host can be browsed")
+        return path
 
     def _require_backend(self) -> SessionBackend:
         if not self._authenticated:
@@ -935,12 +1007,33 @@ def _working_directory(params: dict[str, Any]) -> str | None:
         if isinstance(candidates, list) and candidates
         else params.get("workingDirectory")
     )
+    return _file_path(uri)
+
+
+def _path_error(error: PathNotFoundError | PathDeniedError) -> AhpError:
+    """Map a host path error to the AHP error for ``resource*`` requests."""
+    if isinstance(error, PathDeniedError):
+        return AhpError(AhpErrorCode.PERMISSION_DENIED, str(error))
+    return AhpError(AhpErrorCode.NOT_FOUND, str(error))
+
+
+def _file_path(uri: object) -> str | None:
+    """Return the host path a ``file:`` URI names.
+
+    :param uri: e.g. ``"file:///Users/dev/My%20Project"`` or
+        ``"file:///c%3A/work"``.
+    :returns: e.g. ``"/Users/dev/My Project"`` or ``"c:/work"``; ``None``
+        for another scheme or an empty path.
+    """
     if not isinstance(uri, str):
         return None
     parsed = urlparse(uri)
     if parsed.scheme != "file" or not parsed.path:
         return None
-    return unquote(parsed.path)
+    path = unquote(parsed.path)
+    if _WINDOWS_DRIVE_PATH.match(path):
+        return path[1:]
+    return path
 
 
 def _trim_to_turn_start(

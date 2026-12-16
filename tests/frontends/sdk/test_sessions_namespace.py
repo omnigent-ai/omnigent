@@ -2372,3 +2372,46 @@ async def test_resolve_agent_validates_the_whole_matching_page() -> None:
     async with client:
         with pytest.raises(OmnigentError, match="malformed agent row"):
             await namespace.resolve_agent("good")
+
+
+@pytest.mark.asyncio
+async def test_list_host_directory_reads_one_page() -> None:
+    seen: list[httpx.URL] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url)
+        if request.url.path.endswith("/missing"):
+            return httpx.Response(404, json={"detail": "path does not exist"})
+        return httpx.Response(
+            200,
+            json={
+                "object": "list",
+                "data": [
+                    {"name": "My Project", "path": "/Users/dev/My Project", "type": "directory"},
+                    {"name": "a.txt", "path": "/Users/dev/a.txt", "type": "file", "bytes": 3},
+                    {"name": None},
+                ],
+                "has_more": True,
+            },
+        )
+
+    ns, client = _make_namespace(handler)
+    try:
+        home = await ns.list_host_directory("host_1")
+        folder = await ns.list_host_directory(
+            "host_1", "/Users/dev", limit=2, after="/Users/dev/a"
+        )
+        with pytest.raises(OmnigentError) as missing:
+            await ns.list_host_directory("host_1", "/missing")
+    finally:
+        await client.aclose()
+
+    assert seen[0].path == "/v1/hosts/host_1/filesystem"
+    assert seen[1].path == "/v1/hosts/host_1/filesystem/Users/dev"
+    assert seen[1].params["limit"] == "2"
+    assert seen[1].params["after"] == "/Users/dev/a"
+    assert [entry.name for entry in home.entries] == ["My Project", "a.txt"]
+    assert home.entries[1].bytes == 3
+    assert home.has_more is True
+    assert folder.entries[0].type == "directory"
+    assert missing.value.status_code == 404
