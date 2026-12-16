@@ -368,6 +368,10 @@ _TRANSIENT_UPSTREAM_FRAGMENTS = (
     "overloaded",
     "selected model is at capacity",
     "currently experiencing high demand, which may cause temporary errors",
+    "api error (server_error)",
+    "und_err_headers_timeout",
+    "headers timeout error",
+    "stream ended before a terminal response event",
 )
 _CLAUDE_RESPONSE_STOPPED_MESSAGE = (
     "api error: the response stopped arriving. the response above may be incomplete."
@@ -386,7 +390,7 @@ _CLIENT_UPDATE_REQUIRED = re.compile(
 # Claude Code's reply when the model's safeguards refuse a request (``stop_reason: refusal``),
 # in its current and older wordings. The request succeeded, so the text has no HTTP status.
 _CONTENT_POLICY_REFUSAL = re.compile(
-    r"\A\s*(?:API Error:\s+[^\r\n]+?(?:['’]s safeguards flagged this message\b"
+    r"\A\s*(?:API Error:\s+[^\r\n]+?(?:['’]s safeguards flagged this (?:message|session)\b"
     r"| can['’]t help with this\. Start a new session to continue\b)"
     r"|(?:API Error:\s+)?Claude Code is unable to respond to this request, "
     r"which appears to violate our Usage Policy\b)",
