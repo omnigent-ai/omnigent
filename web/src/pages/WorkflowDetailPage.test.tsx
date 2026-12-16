@@ -1301,8 +1301,8 @@ describe("WorkflowDetailPage", () => {
     });
     // Stands in for the server's PATCH. A stale expected_description keeps the description and
     // its source, and a description written without a source clears it. Each entry of
-    // `elsewhere` is a description another client writes just before the next PATCH.
-    const serveWorkflow = (initial: WorkflowDetail, elsewhere: string[] = []) => {
+    // `elsewhere` is a write another client makes just before the next PATCH.
+    const serveWorkflow = (initial: WorkflowDetail, elsewhere: Partial<WorkflowDetail>[] = []) => {
       let stored = initial;
       const patches: unknown[] = [];
       vi.mocked(authenticatedFetch).mockImplementation(async (_path, options) => {
@@ -1310,9 +1310,10 @@ describe("WorkflowDetailPage", () => {
           const body = JSON.parse(String(options.body));
           patches.push(body);
           const concurrent = elsewhere.shift();
-          if (concurrent !== undefined) {
-            stored = { ...stored, description: concurrent, description_source: null };
+          if (concurrent?.description !== undefined) {
+            stored = { ...stored, description_source: null };
           }
+          stored = { ...stored, ...concurrent };
           const describes =
             body.description !== undefined &&
             (body.expected_description === undefined ||
@@ -1329,7 +1330,13 @@ describe("WorkflowDetailPage", () => {
         }
         return new Response(JSON.stringify(stored));
       });
-      return patches;
+      return {
+        patches,
+        stored: () => stored,
+        writeElsewhere: (write: Partial<WorkflowDetail>) => {
+          stored = { ...stored, ...write };
+        },
+      };
     };
     const savedWithPlanner: WorkflowDetail = {
       ...WORKFLOW,
@@ -1357,7 +1364,7 @@ describe("WorkflowDetailPage", () => {
       const actual = await vi.importActual<typeof WorkflowHooks>("@/hooks/useWorkflow");
       vi.mocked(useWorkflow).mockImplementation(actual.useWorkflow);
       mockRuns([]);
-      const patches = serveWorkflow(savedWithPlanner);
+      const { patches } = serveWorkflow(savedWithPlanner);
       vi.mocked(useSessionJournal).mockReturnValue(
         journalOf([planEntry("proposal", 1, WORKFLOW.steps)]),
       );
@@ -1424,38 +1431,47 @@ describe("WorkflowDetailPage", () => {
     });
 
     it.each([
-      { elsewhere: ["Changed elsewhere"], setAside: true },
-      { elsewhere: ["Changed elsewhere", "Changed again"], setAside: false },
+      { descriptions: ["Changed elsewhere"], setAside: true },
+      { descriptions: ["Changed elsewhere", "Changed again"], setAside: false },
     ])(
-      "keeps a description changed elsewhere meanwhile (proposal set aside: $setAside)",
-      async ({ elsewhere, setAside }) => {
+      "keeps edits made elsewhere meanwhile (proposal set aside: $setAside)",
+      async ({ descriptions, setAside }) => {
         const actual = await vi.importActual<typeof WorkflowHooks>("@/hooks/useWorkflow");
         vi.mocked(useWorkflow).mockImplementation(actual.useWorkflow);
         mockRuns([]);
-        const patches = serveWorkflow(savedWithPlanner, [...elsewhere]);
+        const renamed = { ...WORKFLOW.steps[0]!, name: "Explore the flakes" };
+        const server = serveWorkflow(
+          savedWithPlanner,
+          descriptions.map((description) => ({ description })),
+        );
         vi.mocked(useSessionJournal).mockReturnValue(
           journalOf([planEntry("proposal", 1, WORKFLOW.steps)]),
         );
         renderPage();
+        await screen.findByRole("button", { name: "Open step: Fix the test" });
+        // Another tab renames step 1 after this page loaded.
+        server.writeElsewhere({ steps: [renamed, WORKFLOW.steps[1]!] });
         await editStepName("Fix the test", "Fix the flaky test");
 
-        // The step saves first, then the proposal is set aside over the newer description.
-        expect(patches).toHaveLength(2);
-        expect(patches[1]).toEqual({
-          steps: [WORKFLOW.steps[0], { ...WORKFLOW.steps[1], name: "Fix the flaky test" }],
+        const edited = [renamed, { ...WORKFLOW.steps[1]!, name: "Fix the flaky test" }];
+        expect(server.patches[0]).toMatchObject({ steps: edited });
+        // The proposal is then set aside over the newer description, without resending steps.
+        expect(server.patches[1]).toEqual({
           description: "Changed elsewhere",
           expected_description: "Changed elsewhere",
           description_source: "proposal",
         });
+        expect(server.patches).toHaveLength(2);
+        expect(server.stored().steps).toEqual(edited);
         await waitFor(() =>
           expect(screen.getByTestId("workflow-detail-description")).toHaveTextContent(
-            elsewhere.at(-1)!,
+            descriptions.at(-1)!,
           ),
         );
         if (setAside) {
           expect(showToast).toHaveBeenCalledWith("Step saved");
           expect(screen.getByTestId("workflow-steps-graph")).toHaveTextContent(
-            "Fix the flaky test",
+            "Explore the flakes, Fix the flaky test",
           );
           expect(screen.getByRole("status")).toHaveTextContent("Saved plan");
         } else {
@@ -1466,6 +1482,27 @@ describe("WorkflowDetailPage", () => {
         }
       },
     );
+
+    it("refuses to save a step that was changed elsewhere since it opened", async () => {
+      const actual = await vi.importActual<typeof WorkflowHooks>("@/hooks/useWorkflow");
+      vi.mocked(useWorkflow).mockImplementation(actual.useWorkflow);
+      mockRuns([]);
+      const server = serveWorkflow({ ...WORKFLOW, description_source: null, updated_at: 100 });
+      renderPage();
+      fireEvent.click(await screen.findByRole("button", { name: "Open step: Fix the test" }));
+      server.writeElsewhere({
+        steps: [WORKFLOW.steps[0]!, { ...WORKFLOW.steps[1]!, goal: "Theirs" }],
+      });
+      fireEvent.change(within(stepDialog()).getByLabelText("Name"), {
+        target: { value: "Fix the flaky test" },
+      });
+      fireEvent.click(within(stepDialog()).getByRole("button", { name: "Save step" }));
+      expect(await within(stepDialog()).findByRole("alert")).toHaveTextContent(
+        "This step was changed elsewhere.",
+      );
+      expect(server.patches).toEqual([]);
+      expect(within(stepDialog()).getByLabelText("Name")).toHaveValue("Fix the flaky test");
+    });
 
     it.each(["session", "journal"] as const)(
       "keeps a step's edit off while the planning chat's %s can't be read",

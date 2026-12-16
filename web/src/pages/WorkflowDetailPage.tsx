@@ -79,6 +79,10 @@ const UNSAVED_PROPOSAL_REASON =
   "Save the proposed plan before editing a step, or comment on it for the planning chat.";
 /** Why a step can't be edited before the planning chat's proposal, which a save sets aside, loads. */
 const PROPOSAL_LOADING_REASON = "Loading the planning chat’s proposal…";
+const STEP_REMOVED_ELSEWHERE_MESSAGE =
+  "This step was removed elsewhere. Close this to see the latest plan.";
+const STEP_CHANGED_ELSEWHERE_MESSAGE =
+  "This step was changed elsewhere. Close this and open it again to see the latest.";
 const STEP_SAVED_PROPOSAL_KEPT_MESSAGE =
   "Step saved. The description changed elsewhere, so the planning chat’s proposal is still shown. Saving it would undo this edit.";
 const PROPOSAL_UNREADABLE_REASON =
@@ -163,6 +167,8 @@ function WorkflowDetail({ workflowId }: { workflowId: string }) {
   const savePlan = useSaveWorkflowPlan(workflowId);
   // A step's own save, so its errors stay in its editor rather than under Save plan.
   const saveStep = useSaveWorkflowPlan(workflowId);
+  // Sets the proposal aside without resending steps, which could undo edits made elsewhere.
+  const setStepProposalAside = useSaveWorkflowDescription(workflowId);
   useEffect(() => {
     if (plannerFlash === 0) return;
     const timer = setTimeout(() => setPlannerFlash(0), PLANNING_CHAT_FLASH_MS);
@@ -306,24 +312,33 @@ function WorkflowDetail({ workflowId }: { workflowId: string }) {
     const sessionId = workflow.planning_session_id;
     if (sessionId && !planningSessionGone) useChatStore.getState().requestSideChatFocus(sessionId);
   };
-  // Saves one step's name and description, keeping its ID and dependencies. The planning
-  // chat's current proposal is set aside with it, so the proposal doesn't undo the edit.
-  const saveOneStep = async (stepId: string, edit: WorkflowStepEdit) => {
-    const steps = workflow.steps.map((step) =>
-      step.id === stepId ? { ...step, name: edit.name, goal: edit.goal } : step,
+  // Saves one step's name and description over the latest saved steps, keeping its ID and
+  // dependencies. The planning chat's current proposal is set aside with it, so the proposal
+  // doesn't undo the edit.
+  const saveOneStep = async (opened: WorkflowStep, edit: WorkflowStepEdit) => {
+    // Edits made elsewhere since the page loaded stay; one to this step stops the save.
+    const latest = (await refetch({ throwOnError: true })).data ?? workflow;
+    const current = latest.steps.find((step) => step.id === opened.id);
+    if (!current) throw new Error(STEP_REMOVED_ELSEWHERE_MESSAGE);
+    if (current.name !== opened.name || (current.goal ?? null) !== (opened.goal ?? null)) {
+      throw new Error(STEP_CHANGED_ELSEWHERE_MESSAGE);
+    }
+    const steps = latest.steps.map((step) =>
+      step.id === opened.id ? { ...step, name: edit.name, goal: edit.goal } : step,
     );
     const setAsideId = proposal && !proposalSetAside ? proposal.id : undefined;
     const setAside = (description: string) =>
       setAsideId
         ? { description, expected_description: description, description_source: setAsideId }
         : {};
-    let saved = await saveStep.mutateAsync({ steps, ...setAside(workflow.description) });
+    let saved = await saveStep.mutateAsync({ steps, ...setAside(latest.description) });
     // A description changed elsewhere meanwhile is kept, without setting the proposal aside.
     if (setAsideId && saved.description_source !== setAsideId) {
       try {
-        saved = await saveStep.mutateAsync({
-          steps: saved.steps,
-          ...setAside(saved.description),
+        saved = await setStepProposalAside.mutateAsync({
+          description: saved.description,
+          expected_description: saved.description,
+          description_source: setAsideId,
         });
       } catch {
         // The step is saved either way; the warning below covers the proposal.
@@ -636,7 +651,7 @@ function WorkflowDetail({ workflowId }: { workflowId: string }) {
             total={openStepPosition.total}
             editDisabledReason={stepEditDisabledReason(openStep.id)}
             onClose={() => setOpenedStep(null)}
-            onSave={(edit) => saveOneStep(openStep.id, edit)}
+            onSave={(edit) => saveOneStep(openedStep?.step ?? openStep, edit)}
             onComment={(comment) => commentOnStep(openStep, openStepPosition.number, comment)}
           />
         )}

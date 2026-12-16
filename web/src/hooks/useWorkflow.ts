@@ -171,20 +171,23 @@ export function useSaveWorkflowPlan(workflowId: string) {
 
 /**
  * Replace the workflow's description with the user's own wording. Without `description_source`,
- * the server clears the description's source.
+ * the server clears the description's source; with a stale `expected_description`, it keeps both.
  */
 export function useSaveWorkflowDescription(workflowId: string) {
   const onSuccess = useWorkflowSaved();
   return useMutation({
     mutationFn: ({
       description,
+      expected_description,
       description_source,
     }: {
       description: string;
+      expected_description?: string;
       description_source?: string;
     }) =>
       writeWorkflow(workflowPath(workflowId), "PATCH", {
         description,
+        ...(expected_description !== undefined && { expected_description }),
         ...(description_source && { description_source }),
       }),
     onSuccess,
