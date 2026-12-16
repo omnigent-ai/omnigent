@@ -46,6 +46,7 @@ from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStor
 from tests._helpers.polling import poll_until_async
 from tests._helpers.session import bundle_files
 from tests._helpers.statements import recorded_statements
+from tests.budgets import budget
 from tests.e2e.conftest import configure_mock_llm
 from tests.e2e.conftest import mock_llm_server_url as mock_llm_server_url
 from tests.server.integration.test_runner_tunnel_route import _connect_route
@@ -239,7 +240,7 @@ async def _recovery_stack(
         # Control polling must not race the mock server closing an idle socket.
         httpx.AsyncClient(
             base_url=mock_llm_server_url,
-            timeout=5,
+            timeout=budget(5),
             limits=httpx.Limits(max_keepalive_connections=0),
         ) as mock,
     ):
