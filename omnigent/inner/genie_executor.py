@@ -483,8 +483,15 @@ class GenieExecutor(CodexExecutor):
             self._no_reviewer(settings, "the admin policy disallows the reviewer")
         permitted = _within_admin_policy(settings, allowed)
         if session._containment_confirmed:
-            permitted["sandbox"] = "danger-full-access"
-            if permitted.get("approvalPolicy") == "on-request":
+            # Unless the admin policy forbids them: Genie refuses a thread/start that asks
+            # for a value its policy disallows, so the policy's choice stands.
+            sandboxes = allowed.get("sandbox")
+            if sandboxes is None or "danger-full-access" in sandboxes:
+                permitted["sandbox"] = "danger-full-access"
+            policies = allowed.get("approvalPolicy")
+            if permitted.get("approvalPolicy") == "on-request" and (
+                policies is None or "untrusted" in policies
+            ):
                 permitted["approvalPolicy"] = "untrusted"
         return permitted
 

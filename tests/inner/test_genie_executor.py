@@ -803,6 +803,32 @@ class TestModeFollowsTheAdminPolicy:
         assert params["approvalPolicy"] is None
         assert params.get("approvalsReviewer") is None
 
+    async def test_the_outer_sandbox_keeps_a_sandbox_the_policy_requires(self) -> None:
+        # Full access is Omnigent's usual choice there, but Genie refuses it under this policy.
+        params, _ = await TestPermissionModeThreadStart._thread_start_params(
+            "full-access", contained=True, requirements=_KEEPS_THE_SANDBOX
+        )
+        assert params["sandbox"] == "workspace-write"
+        assert params["approvalPolicy"] == "never"
+
+    async def test_the_outer_sandbox_still_asks_for_everything_within_the_policy(self) -> None:
+        params, _ = await TestPermissionModeThreadStart._thread_start_params(
+            "ask-for-approval", contained=True, requirements=_FORCES_APPROVAL
+        )
+        assert params["sandbox"] == "workspace-write"
+        assert params["approvalPolicy"] == "untrusted"
+
+    async def test_the_outer_sandbox_keeps_on_request_when_the_policy_forbids_untrusted(
+        self,
+    ) -> None:
+        params, _ = await TestPermissionModeThreadStart._thread_start_params(
+            "ask-for-approval",
+            contained=True,
+            requirements={"allowedApprovalPolicies": ["on-request"]},
+        )
+        assert params["approvalPolicy"] == "on-request"
+        assert params["sandbox"] == "danger-full-access"
+
     @pytest.mark.parametrize("mode", ["ask-for-approval", "approve-for-me"])
     async def test_a_mode_the_policy_allows_is_sent_as_is(self, mode: str) -> None:
         bare, _ = await TestPermissionModeThreadStart._thread_start_params(mode)
