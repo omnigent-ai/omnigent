@@ -8979,7 +8979,10 @@ async def test_each_run_lists_the_prs_it_created_or_worked_on(
         (earlier, [(first, "OPEN")]),
     ]
     assert await attribution(20) == expected
-    assert await attribution(1) == expected
+    with recorded_statements(db_uri, own_work_only=True) as statements:
+        assert await attribution(1) == expected
+    # Only the page with the user-linked PR needs the session's initial-run label.
+    assert sum("FROM conversation_labels" in sql for sql in statements) == 1
     # The session lists every PR; the runs leave out chat and the branch's PR.
     session_prs = (
         await client.get(f"/v1/sessions/{shared}/pull-requests", headers=_headers())
@@ -9115,6 +9118,42 @@ async def _run_prs(client: httpx.AsyncClient, task_id: str) -> dict[str, set[str
         await client.get(f"/v1/scheduled-tasks/{task_id}/run-pull-requests", headers=_headers())
     ).json()
     return {run["run_id"]: {pr["url"] for pr in run["pull_requests"]} for run in body["runs"]}
+
+
+async def test_run_pr_polls_refresh_only_unsynced_sessions_or_stale_prs_on_the_page(
+    workflows_client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server import session_pull_requests as server_prs
+    from omnigent.stores.conversation_store import SCHEDULED_TASK_RUN_LABEL_KEY
+
+    task_id = await _create_task(workflows_client)
+    older, newer = uuid.uuid4().hex, uuid.uuid4().hex
+    session = _automation_session(db_uri, task_id, older, serving=False)
+    _seed_run(db_uri, task_id, older, scheduled_at=1000, conversation_id=session)
+    _seed_run(db_uri, task_id, newer, scheduled_at=2000, conversation_id=session)
+    refreshed: list[str] = []
+    monkeypatch.setattr(server_prs, "request_refresh", refreshed.append)
+
+    async def refresh_pending(limit: int) -> bool:
+        response = await workflows_client.get(
+            f"/v1/scheduled-tasks/{task_id}/run-pull-requests?limit={limit}", headers=_headers()
+        )
+        assert response.status_code == 200, response.text
+        return response.json()["refresh_pending"]
+
+    # Even an empty session needs its first import, just once for both runs.
+    assert await refresh_pending(2)
+    assert refreshed == [session]
+    refreshed.clear()
+
+    _report_pr(db_uri, session, 1)  # Chat outside either run.
+    assert not await refresh_pending(2)
+    SqlAlchemyConversationStore(db_uri).set_labels(session, {SCHEDULED_TASK_RUN_LABEL_KEY: older})
+    _report_pr(db_uri, session, 2)
+    assert not await refresh_pending(1)
+    assert refreshed == []
+    assert await refresh_pending(2)
+    assert refreshed == [session]
 
 
 async def test_a_persons_message_ends_a_runs_pr_attribution_in_a_session_it_created(

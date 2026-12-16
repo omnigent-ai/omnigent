@@ -2636,16 +2636,21 @@ def create_scheduled_tasks_router(
         if pull_request_store is None or not served:
             return {**empty, "next_cursor": next_cursor}
         conversation_ids = list(dict.fromkeys(run.conversation_id or "" for run in served))
-        stored, initial_runs = await asyncio.gather(
-            asyncio.to_thread(pull_request_store.read_many, conversation_ids),
-            asyncio.to_thread(pull_request_store.initial_run_ids, conversation_ids),
+        stored = await asyncio.to_thread(pull_request_store.read_many, conversation_ids)
+        # Only user links and legacy PRs need the session's initial run. A recorded
+        # null run means the PR came from chat and belongs to no run.
+        need_initial_run = [
+            session_id
+            for session_id, prs in stored.items()
+            if any(not entry.run_recorded for entry in prs.entries)
+        ]
+        initial_runs = (
+            await asyncio.to_thread(pull_request_store.initial_run_ids, need_initial_run)
+            if need_initial_run
+            else {}
         )
         now = time.time()
-        refresh_pending = False
-        for conversation_id, prs in stored.items():
-            if server_prs.has_stale_state(prs, now=now):
-                server_prs.request_refresh(conversation_id)
-                refresh_pending = True
+        refreshing: set[str] = set()
         rows: list[dict[str, Any]] = []
         for run in served:
             conversation_id = run.conversation_id or ""
@@ -2655,6 +2660,12 @@ def create_scheduled_tasks_router(
             picked = server_prs.run_pull_requests(
                 run.id, prs, created_session=initial_runs.get(conversation_id) == run.id
             )
+            # A continued session can also hold stale PRs from chat or other pages.
+            if conversation_id not in refreshing and server_prs.has_stale_state(
+                replace(prs, entries=picked), now=now
+            ):
+                server_prs.request_refresh(conversation_id)
+                refreshing.add(conversation_id)
             if picked:
                 rows.append(
                     {
@@ -2662,7 +2673,7 @@ def create_scheduled_tasks_router(
                         "pull_requests": [server_prs.entry_payload(entry) for entry in picked],
                     }
                 )
-        return {"runs": rows, "refresh_pending": refresh_pending, "next_cursor": next_cursor}
+        return {"runs": rows, "refresh_pending": bool(refreshing), "next_cursor": next_cursor}
 
     @router.get(
         "/scheduled-tasks/{scheduled_task_id}/run-stats", response_model=ScheduledTaskRunStats
