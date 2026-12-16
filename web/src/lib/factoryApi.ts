@@ -1780,6 +1780,8 @@ export function setHomeSpace(projectId: string, spaceId: string | null): Promise
 /** Files and ticket attachments share the project's authorized content endpoint. */
 export interface ProjectFile {
   id: string;
+  /** Older servers omit the revision and only support viewing. */
+  revision?: string;
   filename: string;
   title: string;
   description: string;
@@ -1942,6 +1944,19 @@ export function deleteProjectFileComment(
 ): Promise<unknown> {
   return request(filePath(projectId, fileId, `/comments/${encodeURIComponent(commentId)}`), {
     method: "DELETE",
+  });
+}
+
+export function saveProjectFileContent(
+  projectId: string,
+  fileId: string,
+  revision: string,
+  text: string,
+): Promise<ProjectFile> {
+  return request(filePath(projectId, fileId, "/content"), {
+    method: "PUT",
+    headers: { "If-Match": `"${revision}"` },
+    body: text,
   });
 }
 

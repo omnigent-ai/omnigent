@@ -57,11 +57,12 @@ export function projectFileContentUrl(id: string): string | null {
     : null;
 }
 
-/** Decode like Blob.text(), replacing invalid UTF-8 and stripping a leading BOM. */
-export async function decodeProjectText(blob: Blob): Promise<string | null> {
+/** Preserve Source's replacement characters for preview, but never save a lossy decoding. */
+export async function decodeProjectText(blob: Blob) {
+  const bytes = await blob.arrayBuffer();
   try {
-    return new TextDecoder("utf-8").decode(await blob.arrayBuffer());
+    return { content: new TextDecoder("utf-8", { fatal: true }).decode(bytes), validUtf8: true };
   } catch {
-    return null;
+    return { content: new TextDecoder().decode(bytes), validUtf8: false };
   }
 }

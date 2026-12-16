@@ -1,4 +1,4 @@
-// Guards read-only project viewing, comment permissions and HTTP lifecycle contracts.
+// Guards project document viewing and editing, comment permissions and HTTP lifecycle contracts.
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { useState } from "react";
 import { useLocation } from "react-router-dom";
@@ -319,15 +319,16 @@ describe("Factory files", () => {
   );
 
   it.each([
-    ["notes.md", "text/markdown", false, 1],
-    ["notes.md", "text/markdown", false, 2],
-    ["notes.txt", "text/plain", false, 2],
-    ["notes.md", "text/markdown", true, 2],
+    ["notes.md", "text/markdown", false, 1, "upload"],
+    ["notes.md", "text/markdown", false, 2, "artifact"],
+    ["notes.md", "text/markdown", false, 2, "upload"],
+    ["notes.txt", "text/plain", false, 2, "upload"],
+    ["notes.md", "text/markdown", true, 2, "upload"],
   ] as const)(
-    "keeps project content read-only: %s (%s), large=%s, level=%s",
-    async (filename, mime, large, level) => {
+    "opens project content read-only until an explicit Edit: %s (%s), large=%s, level=%s, kind=%s",
+    async (filename, mime, large, level, kind) => {
       const state = await serve();
-      Object.assign(state.file, { filename, content_type: mime });
+      Object.assign(state.file, { filename, content_type: mime, kind });
       if (large) state.content = "Release checklist. ".repeat(15000);
       window.localStorage.setItem(
         "omnigent:file-view-preferences",
@@ -345,6 +346,9 @@ describe("Factory files", () => {
       await waitFor(() =>
         expect(screen.getByRole("dialog").querySelector("[data-line]")).not.toBeNull(),
       );
+      expect(!!screen.queryByRole("button", { name: "Edit" })).toBe(
+        level >= 2 && state.file.kind === "upload",
+      );
       expect(document.querySelector(".tiptap,.monaco-editor,[contenteditable=true]")).toBeNull();
       fireEvent.keyDown(screen.getByRole("dialog"), { key: "s", ctrlKey: true });
       expect(!!screen.queryByLabelText("File comment")).toBe(level >= 2);
@@ -358,6 +362,55 @@ describe("Factory files", () => {
       ).toEqual([]);
     },
   );
+
+  it("saves raw Markdown against the opened revision and keeps a conflicting draft", async () => {
+    const state = await serve();
+    state.content = "# Original notes";
+    state.onRequest = ({ method }) => {
+      if (method !== "PUT") return;
+      if (writes(state).length === 1) return json({ ...state.file, revision: "second" });
+      return json(
+        { error: { message: "The file changed; reload it before saving", revision: "third" } },
+        409,
+      );
+    };
+    const client = mount();
+    fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
+    expect(screen.getByLabelText("Document text")).toHaveValue(state.content);
+    fill("Document text", "# Revised notes");
+    click("Close");
+    fireEvent.click(await screen.findByRole("button", { name: "Keep editing" }));
+    click("Save");
+    expect(await screen.findByRole("heading", { name: "Revised notes" })).toBeVisible();
+    expect(writes(state)[0]).toMatchObject({
+      method: "PUT",
+      url: { pathname: state.file.url },
+      body: "# Revised notes",
+    });
+    expect(writes(state)[0].headers.get("If-Match")).toBe('"first"');
+    expect(client.getQueryData(key)).toMatchObject({ revision: "second" });
+
+    click("Edit");
+    fill("Document text", "My draft");
+    state.file.revision = "third";
+    state.content = "Latest version";
+    await client.invalidateQueries({ queryKey: key, exact: true });
+    click("Save");
+    await screen.findByText(/changed since you opened it/i);
+    expect(writes(state)[1].headers.get("If-Match")).toBe('"second"');
+    expect(screen.getByLabelText("Document text")).toHaveValue("My draft");
+    expect(button("Save")).toBeDisabled();
+    userEvent.setup();
+    click("Copy my text");
+    await waitFor(async () => expect(await navigator.clipboard.readText()).toBe("My draft"));
+    click("Reload latest");
+    expect(await screen.findByText("Latest version")).toBeVisible();
+    click("Edit");
+    fill("Document text", "Discard this");
+    click("Cancel");
+    expect(await screen.findByText("Latest version")).toBeVisible();
+    expect(writes(state)).toHaveLength(2);
+  });
 
   it.each(["files", "folders", "attachments", "text", "video", "move", "delete", "factory-off"])(
     "enforces the hosted permission boundary: %s",
@@ -541,6 +594,7 @@ describe("Factory files", () => {
       expect(
         await screen.findByText("Preview unavailable for this file type. Download to open it."),
       ).toBeVisible();
+      expect(screen.queryByRole("button", { name: "Edit" })).toBeNull();
       expect(document.querySelector("script,iframe[srcdoc],svg script")).toBeNull();
       expect(state.requests.some((r) => r.url.pathname.endsWith("/content"))).toBe(false);
       const downloads = captureDownloads();
@@ -585,6 +639,7 @@ describe("Factory files", () => {
           client.getQueryData<{ content: string }>([...key, "content", "viewer"])?.content,
         ).toBe(new TextDecoder().decode(state.content as Uint8Array)),
       );
+      expect(screen.queryByRole("button", { name: "Edit" })).toBeNull();
       if (filename !== "notes.txt") {
         // Source must replace the table, and Preview must bring it back.
         await waitFor(() => expect(screen.queryByRole("cell", { name: "café" })).toBeNull());
@@ -866,6 +921,8 @@ describe("Factory files", () => {
         return undefined;
       };
       mount();
+      await screen.findByRole("button", { name: "Edit link" });
+      expect(screen.queryByRole("button", { name: "Edit" })).toBeNull();
       if (refusal === "move") {
         fireEvent.pointerDown(
           await screen.findByRole("button", { name: "Actions for Design notes" }),
@@ -875,7 +932,7 @@ describe("Factory files", () => {
         fill("Move to folder", "archive");
         click("Move");
       } else {
-        fireEvent.click(await screen.findByRole("button", { name: "Edit link" }));
+        click("Edit link");
         fill("Name", "Pending edit");
         click("Save changes");
       }
