@@ -606,6 +606,78 @@ describe("useCanvasSessions", () => {
     expect(identity.authenticatedFetch).toHaveBeenCalledTimes(2);
   });
 
+  it.each([
+    { connected: true, interval: CONNECTED_STREAM_REFETCH_INTERVAL_MS },
+    { connected: false, interval: SESSION_POLL_INTERVAL_MS },
+  ])(
+    "counts a return refresh toward the next poll (connected: $connected)",
+    async ({ connected, interval }) => {
+      vi.useFakeTimers();
+      vi.mocked(sessionUpdatesSocket.isConnected).mockReturnValue(connected);
+      const latency = 500;
+      vi.mocked(identity.authenticatedFetch).mockImplementation(async () => {
+        const startedAt = Date.now();
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, latency);
+        });
+        return jsonResponse(page([session("cold", startedAt)], null, false));
+      });
+      const { result, unmount } = renderHook(() => useCanvasSessions(), {
+        wrapper: wrapper(new QueryClient()),
+      });
+      const advance = (ms: number) => act(async () => vi.advanceTimersByTimeAsync(ms));
+      await advance(latency);
+
+      // Miss the first tick, then return one second before the next full list walk.
+      const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+      try {
+        document.dispatchEvent(new Event("visibilitychange"));
+        await advance(2 * SESSION_POLL_INTERVAL_MS - latency - 1_000);
+        expect(identity.authenticatedFetch).toHaveBeenCalledTimes(1);
+        hidden.mockReturnValue(false);
+        const returnedAt = Date.now();
+        await act(async () => {
+          document.dispatchEvent(new Event("visibilitychange"));
+          window.dispatchEvent(new Event("focus"));
+        });
+        await advance(latency);
+        expect(result.current.sessions[0].updated_at).toBe(returnedAt);
+
+        await advance(interval - latency - 1);
+        expect(identity.authenticatedFetch).toHaveBeenCalledTimes(2);
+        await advance(1);
+        expect(identity.authenticatedFetch).toHaveBeenCalledTimes(3);
+        await advance(latency);
+        expect(result.current.sessions[0].updated_at).toBe(returnedAt + interval);
+        unmount();
+        await advance(interval);
+        expect(identity.authenticatedFetch).toHaveBeenCalledTimes(3);
+      } finally {
+        hidden.mockRestore();
+      }
+    },
+  );
+
+  it("keeps the scheduled poll when a manual refresh fails partway through", async () => {
+    vi.useFakeTimers();
+    vi.mocked(identity.authenticatedFetch)
+      .mockResolvedValueOnce(jsonResponse(page([session("a", 1)], null, false)))
+      .mockResolvedValueOnce(jsonResponse(page([session("a", 2)], "a", true)))
+      .mockResolvedValueOnce(jsonResponse({}, 503))
+      .mockResolvedValueOnce(jsonResponse(page([session("a", 3)], null, false)));
+    const { result } = renderHook(() => useCanvasSessions(), {
+      wrapper: wrapper(new QueryClient()),
+    });
+    await act(async () => vi.advanceTimersByTimeAsync(SESSION_POLL_INTERVAL_MS - 1_000));
+    await act(async () => result.current.refresh());
+    expect(result.current.error).toContain("503");
+    expect(result.current.sessions[0].updated_at).toBe(2);
+
+    await act(async () => vi.advanceTimersByTimeAsync(1_000));
+    expect(result.current.error).toBeNull();
+    expect(result.current.sessions[0].updated_at).toBe(3);
+  });
+
   it("reconciles a connected canvas card that the sidebar cache never covers", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     resolveViewer("me");
