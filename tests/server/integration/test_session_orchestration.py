@@ -2596,11 +2596,16 @@ async def test_same_host_first_task_waits_for_its_starting_runner(
     from omnigent.runner.identity import token_bound_runner_id
     from omnigent.server.routes import sessions as sessions_module
     from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.routes._sessions.helpers import _get_runner_client_impl
     from omnigent.server.routes.sessions import routes_events
+    from tests.server.integration.test_session_host_launch import (
+        _NoopRunnerWS,
+        _runner_hello,
+        _wait_for_runner_connect_waiter,
+    )
     from tests.server.integration.test_sessions_permissions import _register_online_host
 
     monkeypatch.setattr(sessions_module, "_HOST_BOUND_RUNNER_CONNECT_GRACE_S", 0.05)
-    monkeypatch.setattr(routes_events, "_relaunch_connect_timeout_s", lambda **_: 0.2)
     monkeypatch.setattr(routes_events, "PEER_MESSAGE_RUNNER_WAIT_S", 1.0)
     monkeypatch.setattr(routes_events, "_HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S", 0.2)
     monkeypatch.setattr(orchestration, "_EXIT_REPORT_GRACE_S", 0.05)
@@ -2638,47 +2643,56 @@ async def test_same_host_first_task_waits_for_its_starting_runner(
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(accept), base_url="http://runner"
     ) as runner:
-        if scenario == "connects_late":
+        exit_reports = []
+        wait_for_runner = sessions_module._wait_for_runner_client
 
-            async def connect_late(*_args, timeout_s, **_kwargs):
-                await asyncio.sleep(min(timeout_s, 0.5))
-                return runner if timeout_s > 0.5 else None
+        async def observe_exit_reports(*args, **kwargs):
+            exit_reports.append(kwargs.get("runner_exit_reports"))
+            return await wait_for_runner(*args, **kwargs)
 
-            monkeypatch.setattr(sessions_module, "_wait_for_runner_client", connect_late)
-            monkeypatch.setattr(sessions_module, "_ensure_runner_relay_ready", AsyncMock())
-        if scenario == "exits_while_starting":
-            monkeypatch.setattr(routes_events, "_relaunch_connect_timeout_s", lambda **_: 30.0)
-            wait_for_runner = sessions_module._wait_for_runner_client
+        async def resolve(session_id, runner_router, **kwargs):
+            routed = await _get_runner_client_impl(session_id, runner_router, **kwargs)
+            return runner if routed is not None else None
 
-            async def exit_while_starting(*args, runner_id, timeout_s, runner_exit_reports, **kw):
-                first_runner = token_bound_runner_id(launches[0].binding_token)
-                if runner_id == first_runner and timeout_s > 0.5:
-                    await asyncio.sleep(0.3)
-                    runner_exit_reports.record(runner_id, "exited with code 1", owner=None)
-                    return None
-                return await wait_for_runner(
-                    *args,
-                    runner_id=runner_id,
-                    timeout_s=timeout_s,
-                    runner_exit_reports=runner_exit_reports,
-                    **kw,
+        async def first_runner_starts():
+            while not launches:
+                await asyncio.sleep(0.01)
+            first_runner = token_bound_runner_id(launches[0].binding_token)
+            await _wait_for_runner_connect_waiter(auth_app, first_runner)
+            if scenario == "connects_late":
+                # Past the UI's 0.4 s relaunch wait, within the 1 s peer wait.
+                await asyncio.sleep(0.5)
+                auth_app.state.tunnel_registry.register(
+                    first_runner, _NoopRunnerWS(), _runner_hello()
                 )
+            elif scenario == "exits_while_starting":
+                await asyncio.sleep(0.3)
+                exit_reports[-1].record(first_runner, "exited with code 1", owner=None)
 
-            monkeypatch.setattr(sessions_module, "_wait_for_runner_client", exit_while_starting)
+        if scenario == "exits_while_starting":
+            monkeypatch.setattr(routes_events, "_HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S", 15.0)
+        monkeypatch.setattr(sessions_module, "_wait_for_runner_client", observe_exit_reports)
+        monkeypatch.setattr(sessions_module, "_get_runner_client", resolve)
+        monkeypatch.setattr(sessions_module, "_ensure_runner_relay_ready", AsyncMock())
         monkeypatch.setattr(auth_app.state.host_registry, "send_text", answer_host)
         task = "Review the deferred batch and report each finding with its file."
+        runner_start = asyncio.create_task(first_runner_starts())
         started = time.monotonic()
-        result = json.loads(
-            await execute_tool(
-                tool_name="sys_session_create",
-                arguments=json.dumps(
-                    {"agent_id": source["agent_id"], "placement": "same_host", "message": task}
-                ),
-                server_client=auth_client,
-                conversation_id=source["id"],
+        try:
+            result = json.loads(
+                await execute_tool(
+                    tool_name="sys_session_create",
+                    arguments=json.dumps(
+                        {"agent_id": source["agent_id"], "placement": "same_host", "message": task}
+                    ),
+                    server_client=auth_client,
+                    conversation_id=source["id"],
+                )
             )
-        )
-    elapsed = time.monotonic() - started
+        finally:
+            elapsed = time.monotonic() - started
+            runner_start.cancel()
+            await asyncio.gather(runner_start, return_exceptions=True)
     worker_id = result["conversation_id"]
     runner_id = store.get_conversation(worker_id).runner_id
     assert runner_id == token_bound_runner_id(launches[-1].binding_token)
