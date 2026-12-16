@@ -19,6 +19,8 @@ from omnigent.factory.asks import needs_human, open_ask
 from omnigent.factory.assignees import identity_assignee
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.runtime import FactoryRuntime
+from omnigent.factory.sign_off_config import sign_off_list
+from omnigent.factory.signoffs import GATE_LABELS, sign_off_policy
 from omnigent.factory.stages import project_stages
 from omnigent.factory.stall import (
     UNTIMED_WAIT_QUIET_SECONDS,
@@ -27,8 +29,6 @@ from omnigent.factory.stall import (
     stall_watched,
     untimed_wait_watched,
 )
-from omnigent.factory.sign_off_config import sign_off_list
-from omnigent.factory.signoffs import GATE_LABELS, sign_off_policy
 from omnigent.factory.ticket_store import CARD_AGENTS_TOTAL_MAX, CARD_SESSIONS_MAX, parse_id
 from omnigent.server.auth import LEVEL_READ, RESERVED_USER_PUBLIC, effective_admin
 from omnigent.server.permissions import project_session_levels, resolved_allows

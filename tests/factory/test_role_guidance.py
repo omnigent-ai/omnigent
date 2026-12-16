@@ -393,5 +393,6 @@ def test_configured_sign_off_guidance_replaces_fixed_authority() -> None:
     guidance = for_session(None, router_id="", settings={"sign_offs": entries})
     assert "`privacy-ok` (Privacy): owner, and named current project members" in guidance
     assert "while `privacy` is present" in guidance
+    assert "actual filer" not in guidance
     assert "Agents never give human sign-offs" in guidance
     assert "A person with Manager\naccess gives the first three" not in guidance

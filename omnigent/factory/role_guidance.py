@@ -516,12 +516,6 @@ def _configured_sign_off_lines(settings: Mapping[str, Any]) -> list[str]:
             + (", ".join(when) or "when required by work rules")
             + "."
         )
-    if has_default_landing(sign_off_policy(settings)):
-        lines.append(
-            "For follow-ups, product-ok uses the actual filer in the first created event, "
-            "not the inherited requester. Use omnigent_factory__ticket_events to read that "
-            "immutable audit; other configured gates still apply."
-        )
     lines.append(
         "Use needs-human to ask for required sign-offs. Only the owner or configured Reviewer "
         "sets technical approved, naming the exact reviewed commit."

@@ -1015,9 +1015,7 @@ def create_ticket(
             title=title,
             description=description,
             choose_stage=choose,
-            check_project=check_project
-            if guarded & {label["key"] for label in stored}
-            else None,
+            check_project=check_project if guarded & {label["key"] for label in stored} else None,
             actor=caller.actor,
             labels=stored,
             related_ids=related,

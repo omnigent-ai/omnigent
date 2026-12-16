@@ -137,9 +137,7 @@ def route_ask(
     :param roles: The project's role names, which an ``@`` mention of names a role.
     """
     settings = sign_off_policy(settings)
-    pending = pending_sign_offs(
-        labels, requested_by=requested_by, owner=owner, settings=settings
-    )
+    pending = pending_sign_offs(labels, requested_by=requested_by, owner=owner, settings=settings)
     text = normalize_question(question)
     # The owner is a member at MANAGE, so leads this list too.
     entries = {entry.id: entry for entry in sign_off_list(settings)}
