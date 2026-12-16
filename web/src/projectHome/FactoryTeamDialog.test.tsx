@@ -763,7 +763,14 @@ describe("a role's session settings", () => {
 
     pick(dialog, "Reviewer");
     expect(within(dialog).getByRole("combobox", { name: "Permission mode" })).toBeDisabled();
+    expect(within(dialog).getByRole("alert")).toHaveTextContent(
+      "This permission mode is not offered for the selected harness",
+    );
     await pickOption(dialog, "Agent", "Codex");
+    expect(dialog).not.toHaveTextContent("Harness: Unavailable");
+    expect(within(dialog).getByRole("combobox", { name: "Permission mode" })).toHaveTextContent(
+      "Project / agent default",
+    );
     expect(await optionsOf(dialog, "Permission mode")).toEqual([
       "Project / agent default",
       "Read Only",
@@ -784,6 +791,7 @@ describe("a role's session settings", () => {
     await within(dialog).findByTestId("factory-team-saved");
 
     pick(dialog, "Designer");
+    expect(dialog).toHaveTextContent("Harness: codex-native");
     expect(await optionsOf(dialog, "Permission mode")).toEqual([
       "Project / agent default",
       "Read Only",
@@ -794,6 +802,7 @@ describe("a role's session settings", () => {
 
     // Moving to Claude Code drops the Codex mode, and its list ends at Auto.
     await pickOption(dialog, "Agent", "Claude Code");
+    expect(dialog).not.toHaveTextContent("Harness: codex-native");
     expect(within(dialog).getByRole("combobox", { name: "Permission mode" })).toHaveTextContent(
       "Project / agent default",
     );

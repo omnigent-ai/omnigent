@@ -129,7 +129,6 @@ const INHERIT = "__inherit__";
 
 type IdentityPermissionView = Pick<
   ProjectIdentity,
-  | "agent_id"
   | "saved_permission_mode"
   | "effective_harness"
   | "effective_permission_mode"
@@ -142,6 +141,7 @@ export function IdentitySessionSettings({
   overrides,
   onChange,
   agentId,
+  agentChanged = false,
   onAgentChange,
   agentSelectionSupported,
   ownerSet,
@@ -154,6 +154,7 @@ export function IdentitySessionSettings({
   overrides: SessionOverrides;
   onChange: (next: SessionOverrides) => void;
   agentId: string | null;
+  agentChanged?: boolean;
   onAgentChange: (next: string | null) => void;
   agentSelectionSupported: boolean;
   ownerSet?: string[];
@@ -162,8 +163,6 @@ export function IdentitySessionSettings({
   canEdit: boolean;
   className?: string;
 }) {
-  const agentChanged =
-    savedPermission !== undefined && agentId !== (savedPermission.agent_id ?? null);
   const permission = owner && agentChanged ? undefined : savedPermission;
   const configuredByOwner = ownerSet ?? [
     ...(agentId !== null ? ["agent_id"] : []),
@@ -487,12 +486,12 @@ function OwnerSettings({
             : "Loading session defaults and agents…"}
         </p>
       )}
-      {!agentChanged && resolved && harness.endsWith("-native") && modes.length === 0 && (
+      {resolved && harness.endsWith("-native") && modes.length === 0 && (
         <p role="alert" className="text-destructive">
           This harness has no supported permission mode for Factory role sessions.
         </p>
       )}
-      {!agentChanged && (unsupportedMode || (resolved && needsExplicitMode && !mode)) && (
+      {(unsupportedMode || (resolved && needsExplicitMode && !mode)) && (
         <p role="alert" className="text-destructive">
           {unsupportedMode
             ? "This permission mode is not offered for the selected harness. New sessions may be refused until it is changed."

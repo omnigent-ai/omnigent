@@ -1115,6 +1115,7 @@ function IdentityPane({
             projectId={projectId}
             overrides={overrides}
             agentId={agentId}
+            agentChanged={agentId !== identityAgentId(identity)}
             agentSelectionSupported={agentSelectionSupported}
             ownerSet={identity.owner_set}
             permission={
