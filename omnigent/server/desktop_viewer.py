@@ -9,13 +9,20 @@ the ticket, and the server splices the two sockets byte for byte. See
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import logging
 import secrets
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections import deque
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, Final
+
+from starlette.websockets import WebSocket
+
+_logger = logging.getLogger(__name__)
 
 TICKET_TTL_S: Final = 30.0
 RECHECK_INTERVAL_S: Final = 5.0
@@ -163,3 +170,177 @@ class DesktopTicketStore:
                 if not live:
                     del self._live[pending.host_id]
             pending.live = False
+
+
+# How long a closing stream keeps sending what it already buffered for the browser.
+_FLUSH_ON_CLOSE_S: Final = 2.0
+
+
+class DesktopBufferOverflow(Exception):
+    """A peer stopped draining and its direction's buffer filled."""
+
+
+class DesktopByteBuffer:
+    """FIFO of messages bounded by total bytes; overflowing raises, never drops."""
+
+    def __init__(self, limit: int) -> None:
+        self._limit = limit
+        self._size = 0
+        self._chunks: deque[bytes] = deque()
+        self._closed = False
+        self._ready = asyncio.Event()
+
+    def put(self, data: bytes) -> None:
+        """Queue *data*; raises :class:`DesktopBufferOverflow` past the limit."""
+        if self._size + len(data) > self._limit:
+            raise DesktopBufferOverflow
+        self._chunks.append(data)
+        self._size += len(data)
+        self._ready.set()
+
+    async def get(self) -> bytes | None:
+        """Next message, or ``None`` once closed and empty."""
+        while not self._chunks:
+            if self._closed:
+                return None
+            self._ready.clear()
+            await self._ready.wait()
+        data = self._chunks.popleft()
+        self._size -= len(data)
+        return data
+
+    def close(self) -> None:
+        """End the stream after what is already queued."""
+        self._closed = True
+        self._ready.set()
+
+
+@dataclass(frozen=True)
+class SpliceEnd:
+    """How a desktop stream ended, as sent to each side."""
+
+    browser_code: int
+    browser_reason: str
+    data_code: int
+    data_reason: str
+
+
+async def pump_receive(socket: WebSocket, buffer: DesktopByteBuffer) -> tuple[int, str]:
+    """
+    Read binary messages from *socket* into *buffer* until it closes.
+
+    :returns: The peer's close ``(code, reason)``; ``(1003, ...)`` for a text message.
+    :raises DesktopBufferOverflow: When the other side stopped draining.
+    """
+    try:
+        while True:
+            message = await socket.receive()
+            if message["type"] == "websocket.disconnect":
+                return int(message.get("code") or 1000), str(message.get("reason") or "")
+            data = message.get("bytes")
+            if data is None:
+                return 1003, "binary messages only"
+            buffer.put(data)
+    finally:
+        buffer.close()
+
+
+async def _drain(buffer: DesktopByteBuffer, sink: WebSocket) -> None:
+    while (chunk := await buffer.get()) is not None:
+        await sink.send_bytes(chunk)
+
+
+async def _recheck(
+    still_allowed: Callable[[], Awaitable[tuple[int, str] | None]], interval_s: float
+) -> tuple[int, str]:
+    while True:
+        await asyncio.sleep(interval_s)
+        verdict = await still_allowed()
+        if verdict is not None:
+            return verdict
+
+
+def _browser_close_for_host(code: int, reason: str) -> tuple[int, str]:
+    if 4000 <= code <= 4999:
+        return code, reason
+    return (1000 if code in (1000, 1001) else 1011), "desktop stream ended"
+
+
+async def _close(socket: WebSocket, code: int, reason: str) -> None:
+    with contextlib.suppress(Exception):
+        await socket.close(code=code, reason=reason)
+
+
+async def splice_desktop_streams(
+    browser: WebSocket,
+    data: WebSocket,
+    *,
+    browser_reader: asyncio.Task[tuple[int, str]],
+    browser_to_host: DesktopByteBuffer,
+    buffer_bytes: int,
+    still_allowed: Callable[[], Awaitable[tuple[int, str] | None]],
+    recheck_interval_s: float = RECHECK_INTERVAL_S,
+) -> SpliceEnd:
+    """
+    Relay binary messages between *browser* and *data* until either ends.
+
+    *browser_reader* is already filling *browser_to_host*, so bytes the browser
+    sent before the data socket arrived are kept. Each direction is bounded by
+    bytes; a full buffer closes the stream rather than dropping RFB bytes.
+
+    :param still_allowed: Re-checked every *recheck_interval_s*; a returned
+        ``(code, reason)`` closes both sockets with it.
+    :returns: The close each side was sent.
+    """
+    host_to_browser = DesktopByteBuffer(buffer_bytes)
+    data_reader = asyncio.create_task(pump_receive(data, host_to_browser))
+    to_data = asyncio.create_task(_drain(browser_to_host, data))
+    to_browser = asyncio.create_task(_drain(host_to_browser, browser))
+    watchdog = asyncio.create_task(_recheck(still_allowed, recheck_interval_s))
+    tasks = {browser_reader, data_reader, to_data, to_browser, watchdog}
+    try:
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        end = await _decide_end(done, browser_reader, data_reader, to_browser, watchdog)
+    finally:
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
+            with contextlib.suppress(BaseException):
+                await task
+    await _close(data, end.data_code, end.data_reason)
+    await _close(browser, end.browser_code, end.browser_reason)
+    return end
+
+
+async def _decide_end(
+    done: set[asyncio.Task[Any]],
+    browser_reader: asyncio.Task[tuple[int, str]],
+    data_reader: asyncio.Task[tuple[int, str]],
+    to_browser: asyncio.Task[None],
+    watchdog: asyncio.Task[tuple[int, str]],
+) -> SpliceEnd:
+    def both(code: int, reason: str) -> SpliceEnd:
+        return SpliceEnd(code, reason, code, reason)
+
+    for task in done:
+        if isinstance(task.exception(), DesktopBufferOverflow):
+            return both(WS_CLOSE_DESKTOP_FELL_BEHIND, "desktop stream fell behind")
+    if watchdog in done:
+        return both(*watchdog.result())
+    if browser_reader in done:
+        if browser_reader.exception() is not None:
+            return SpliceEnd(1011, "desktop stream ended", 1000, "viewer left")
+        code, reason = browser_reader.result()
+        if code == 1003:
+            return SpliceEnd(code, reason, 1000, "viewer left")
+        return SpliceEnd(1000, "", 1000, "viewer left")
+    if data_reader in done and data_reader.exception() is None:
+        # Let what the host already sent (e.g. its last frame) reach the browser.
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(asyncio.shield(to_browser), _FLUSH_ON_CLOSE_S)
+        code, reason = _browser_close_for_host(*data_reader.result())
+        return SpliceEnd(code, reason, 1000, "")
+    if to_browser in done:
+        return SpliceEnd(1000, "", 1000, "viewer left")
+    # A send to the host failed, or an unexpected error.
+    return SpliceEnd(1011, "desktop stream ended", 1011, "desktop stream ended")
