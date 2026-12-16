@@ -738,12 +738,50 @@ describe("a role's session settings", () => {
   });
 
   it("offers the owner only their agent's modes that keep approval, Auto the most hands-off", async () => {
-    const recorded = serve({ owned: true, identities: [LEAD, PLACED] });
+    const cold = {
+      ...REVIEWER,
+      agent_id: "ag_missing",
+      session_overrides: { permission_mode: "plan" },
+      saved_permission_mode: "plan",
+      effective_harness: null,
+      effective_permission_mode: null,
+      available_permission_modes: [],
+    };
+    const codex = {
+      ...PLACED,
+      saved_permission_mode: "approve-for-me",
+      effective_harness: "codex-native",
+      effective_permission_mode: "approve-for-me",
+      available_permission_modes: ["read-only", "ask-for-approval", "approve-for-me"],
+    };
+    const recorded = serve({ owned: true, identities: [LEAD, cold, codex] });
     renderHome();
     const dialog = await openTeam();
 
     // The Lead runs the project's default agent, which the project doesn't set here.
     expect(within(dialog).getByRole("combobox", { name: "Permission mode" })).toBeDisabled();
+
+    pick(dialog, "Reviewer");
+    expect(within(dialog).getByRole("combobox", { name: "Permission mode" })).toBeDisabled();
+    await pickOption(dialog, "Agent", "Codex");
+    expect(await optionsOf(dialog, "Permission mode")).toEqual([
+      "Project / agent default",
+      "Read Only",
+      "Ask for approval",
+      "Approve for me",
+    ]);
+    expect(within(dialog).queryByRole("alert")).not.toBeInTheDocument();
+    expect(
+      within(dialog).queryByRole("button", { name: "Remove permission_mode" }),
+    ).not.toBeInTheDocument();
+    await pickOption(dialog, "Permission mode", "Read Only");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(writes(recorded)).toHaveLength(1));
+    expect(JSON.parse(writes(recorded)[0].body!)).toEqual({
+      agent_id: "ag_codex",
+      session_overrides: { permission_mode: "read-only" },
+    });
+    await within(dialog).findByTestId("factory-team-saved");
 
     pick(dialog, "Designer");
     expect(await optionsOf(dialog, "Permission mode")).toEqual([
@@ -766,12 +804,16 @@ describe("a role's session settings", () => {
       "Accept edits",
       "Auto",
     ]);
+    expect(within(dialog).queryByRole("alert")).not.toBeInTheDocument();
+    expect(
+      within(dialog).queryByRole("button", { name: "Remove permission_mode" }),
+    ).not.toBeInTheDocument();
     await pickOption(dialog, "Permission mode", "Auto");
     fireEvent.click(within(dialog).getByRole("button", { name: "Remove workspace" }));
     fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
 
-    await waitFor(() => expect(writes(recorded)).toHaveLength(1));
-    expect(JSON.parse(writes(recorded)[0].body!)).toEqual({
+    await waitFor(() => expect(writes(recorded)).toHaveLength(2));
+    expect(JSON.parse(writes(recorded)[1].body!)).toEqual({
       agent_id: "ag_claude",
       session_overrides: { permission_mode: "auto", model: "gpt-5" },
     });
@@ -780,8 +822,8 @@ describe("a role's session settings", () => {
     );
     await pickOption(dialog, "Agent", "Project default");
     fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
-    await waitFor(() => expect(writes(recorded)).toHaveLength(2));
-    expect(JSON.parse(writes(recorded)[1].body!)).toMatchObject({ agent_id: null });
+    await waitFor(() => expect(writes(recorded)).toHaveLength(3));
+    expect(JSON.parse(writes(recorded)[2].body!)).toMatchObject({ agent_id: null });
   });
 
   it("offers the owner the modes a role's harness accepts, and resets to inherit", async () => {

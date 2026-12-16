@@ -1119,8 +1119,7 @@ function IdentityPane({
             ownerSet={identity.owner_set}
             permission={
               !access.owner ||
-              (agentId === identityAgentId(identity) &&
-                overrides.harness === identity.session_overrides.harness &&
+              (overrides.harness === identity.session_overrides.harness &&
                 overrides.host_id === identity.session_overrides.host_id)
                 ? identity
                 : undefined
