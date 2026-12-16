@@ -50,6 +50,7 @@ import { useConversations } from "@/hooks/useConversations";
 import { Toaster } from "@/components/ui/sonner";
 import { toast } from "sonner";
 import { PINNED_CONVERSATION_IDS_STORAGE_KEY } from "./sidebarNav";
+import { writeSidebarOwnerFilter } from "@/lib/sessionFilterPreferences";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
 
@@ -727,7 +728,7 @@ describe("Custom session order", () => {
       "omnigent:sidebar-view",
       JSON.stringify({ grouping: "status", ordering: "created" }),
     );
-    localStorage.setItem("omnigent:session-filter", "all");
+    writeSidebarOwnerFilter("all");
     listRows(conv("conv_f", { created_at: 0, updated_at: 0, owner: "other@example.com" }));
     renderGrouping();
     expect(rowOrder()).toEqual(["conv_d", "conv_c", "conv_e", "conv_f"]);

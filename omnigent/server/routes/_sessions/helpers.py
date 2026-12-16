@@ -45,7 +45,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError, StatementError
 from starlette.datastructures import UploadFile
 
 from omnigent.codex_approval_modes import CODEX_NATIVE_PERMISSION_VALUES
-from omnigent.db.utils import generate_task_id
+from omnigent.db.utils import generate_task_id, now_epoch_us
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.debug_logging import debug_event, runner_log_scope
 from omnigent.entities import (
@@ -281,6 +281,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _pushed_model_options_cache,
     _read_explicit_unread,
     _read_last_seen,
+    _read_state_revision,
     _session_active_response_cache,
     _session_background_agents_cache,
     _session_background_task_count_cache,
@@ -663,23 +664,26 @@ def _claude_native_remember_host(tool_name: str, tool_input: Any) -> str | None:
     return host
 
 
-def _read_state_entry(user_id: str | None, session_id: str) -> tuple[int | None, bool]:
+def _read_state_entry(user_id: str | None, session_id: str) -> tuple[int | None, bool, int | None]:
     """
     Read the caller's read-state for one session, for embedding in the
     per-user ``GET /v1/sessions`` list items.
 
     :param user_id: Authenticated user id, or ``None`` in single-user mode.
     :param session_id: Session/conversation identifier.
-    :returns: ``(last_seen, unread)`` — the wall-clock baseline (or ``None``
-        when the user has never seen the session) and the explicit-unread flag.
+    :returns: ``(last_seen, unread, revision)`` — the wall-clock baseline (or
+        ``None`` when the user has never seen the session), the explicit-unread
+        flag, and the epoch-microsecond revision of the latest write (or
+        ``None`` when there is none).
     """
     key = _discovery_key(user_id)
     last_seen = _read_last_seen.get(key, {}).get(session_id)
     unread = session_id in _read_explicit_unread.get(key, set())
-    return last_seen, unread
+    revision = _read_state_revision.get(session_id, {}).get(key)
+    return last_seen, unread, revision
 
 
-def _set_read_state(user_id: str | None, session_id: str, last_seen: int, unread: bool) -> None:
+def _set_read_state(user_id: str | None, session_id: str, last_seen: int, unread: bool) -> int:
     """
     Set the caller's read-state for one session.
 
@@ -687,15 +691,21 @@ def _set_read_state(user_id: str | None, session_id: str, last_seen: int, unread
     :param session_id: Session/conversation identifier.
     :param last_seen: Wall-clock baseline in seconds.
     :param unread: Whether the session is explicitly flagged unread.
+    :returns: The epoch-microsecond revision assigned to this write, strictly
+        greater than the session's previous revision for this user.
     """
     key = _discovery_key(user_id)
     _read_last_seen.setdefault(key, {})[session_id] = last_seen
+    revisions = _read_state_revision.setdefault(session_id, {})
+    revision = max(now_epoch_us(), revisions.get(key, 0) + 1)
+    revisions[key] = revision
     if unread:
         _read_explicit_unread.setdefault(key, set()).add(session_id)
     else:
         unread_set = _read_explicit_unread.get(key)
         if unread_set is not None:
             unread_set.discard(session_id)
+    return revision
 
 
 def _prune_session_read_state(session_id: str) -> None:
@@ -716,6 +726,7 @@ def _prune_session_read_state(session_id: str) -> None:
         seen.pop(session_id, None)
     for unread in _read_explicit_unread.values():
         unread.discard(session_id)
+    _read_state_revision.pop(session_id, None)
 
 
 def _discovery_key(user_id: str | None) -> str:
@@ -2046,6 +2057,26 @@ def _targeted_elicitation_event(
     else:
         mirrored["params"] = {"target_session_id": target_session_id}
     return mirrored
+
+
+def _untargeted_elicitation_event(event: dict[str, Any]) -> dict[str, Any]:
+    """
+    Return ``event`` without an externally supplied ``params.target_session_id``.
+
+    Runner streams are not trusted to name a resolve target; only
+    :func:`_targeted_elicitation_event` sets one.
+
+    :param event: ``response.elicitation_request`` event received from
+        outside the server, e.g. from a runner stream.
+    :returns: ``event`` itself when it names no target, else a shallow
+        copy whose ``params`` omit the target.
+    """
+    params = event.get("params")
+    if not isinstance(params, dict) or params.get("target_session_id") is None:
+        return event
+    untargeted = dict(event)
+    untargeted["params"] = {k: v for k, v in params.items() if k != "target_session_id"}
+    return untargeted
 
 
 def _ancestor_session_ids(
@@ -8492,6 +8523,23 @@ async def _wait_for_managed_runner_tunnel(
     return False
 
 
+class ManagedLaunchWaitTimeoutError(OmnigentError):
+    """A wait on a managed launch ran out while the launch was still running.
+
+    A ``runner_unavailable`` error like any other rendezvous failure; its own type
+    lets a caller tell "still starting" from a launch that failed.
+
+    :param message: The user-facing reason, e.g. ``"The session's managed sandbox
+        is still provisioning; try again shortly"``.
+    :param provider_hint: The provider's recovery guidance read at the timeout, or
+        ``None`` when it offered none.
+    """
+
+    def __init__(self, message: str, *, provider_hint: str | None) -> None:
+        super().__init__(message, code=ErrorCode.RUNNER_UNAVAILABLE)
+        self.provider_hint = provider_hint
+
+
 async def _await_settled_managed_launch(launch: ManagedLaunch) -> None:
     """
     Block until a managed launch settles, raising its failure.
@@ -8505,8 +8553,9 @@ async def _await_settled_managed_launch(launch: ManagedLaunch) -> None:
     with the provider's recovery guidance when it offers some.
 
     :param launch: The session's tracker entry.
-    :raises OmnigentError: 503 when the launch failed or is still
+    :raises ManagedLaunchWaitTimeoutError: 503 when the launch is still
         running at the timeout.
+    :raises OmnigentError: 503 when the launch failed.
     """
     from omnigent.server.managed_hosts import (
         MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S,
@@ -8520,6 +8569,7 @@ async def _await_settled_managed_launch(launch: ManagedLaunch) -> None:
         )
     except TimeoutError:
         message = "The session's managed sandbox is still provisioning; try again shortly"
+        hint = None
         # The hint is bound only while a provisioned sandbox's host registers.
         if (hint_callback := launch.host_online_failure_hint) is not None:
             hint = await read_provider_recovery_hint(hint_callback)
@@ -8527,7 +8577,9 @@ async def _await_settled_managed_launch(launch: ManagedLaunch) -> None:
                 "The host in the session's managed sandbox has not connected to the server"
                 + (f" — {hint}" if hint else " yet; try again shortly")
             )
-        raise OmnigentError(message, code=ErrorCode.RUNNER_UNAVAILABLE) from None
+        # Provider advice can outlast the launch; its settled outcome takes precedence.
+        if not launch.settled.is_set():
+            raise ManagedLaunchWaitTimeoutError(message, provider_hint=hint) from None
     if launch.error is not None:
         raise OmnigentError(
             f"The session's managed sandbox failed to launch: {launch.error}",
@@ -11191,6 +11243,15 @@ def _build_actor(user_id: str | None) -> dict[str, str] | None:
     return {"run_as": user_id}
 
 
+# Tool calls whose forwarded session cwd reaches the policies, for worktree_guard.
+CWD_PLACED_TOOLS = frozenset({"apply_patch", "write_text_file"})
+
+# Tool-argument strings at or under this many characters are decoded on the request
+# path; larger ones ride through as ``{"input": ...}`` text so one C parse can't
+# hold the event loop. Free-form patch text fails decoding immediately regardless.
+_TOOL_ARGUMENT_DECODE_MAX_CHARS = 64 * 1024
+
+
 def _build_evaluation_context(
     phase: Phase,
     data: dict[str, Any] | str,
@@ -11241,10 +11302,26 @@ def _build_evaluation_context(
         raw_tool_name = structured_data.get("name")
         tool_name = raw_tool_name if isinstance(raw_tool_name, str) else ""
         raw_args = structured_data.get("arguments")
+        # String arguments are kept, so a freeform tool's input (Codex's apply_patch
+        # text) still reaches the policies, with the forwarded session cwd.
         args = raw_args if isinstance(raw_args, dict) else {}
+        if isinstance(raw_args, str) and len(raw_args) <= _TOOL_ARGUMENT_DECODE_MAX_CHARS:
+            try:
+                decoded = json.loads(raw_args)
+            except (ValueError, RecursionError):
+                decoded = None
+            args = decoded if isinstance(decoded, dict) else {"input": raw_args}
+        elif isinstance(raw_args, str):
+            args = {"input": raw_args}
+        tool_call_content: dict[str, Any] = {"name": tool_name, "arguments": args}
+        raw_cwd = structured_data.get("cwd")
+        # Only the write tools whose absolute paths worktree_guard places get it, so
+        # policies that read every event's data (the prompt classifier) see no new field.
+        if isinstance(raw_cwd, str) and raw_cwd and tool_name in CWD_PLACED_TOOLS:
+            tool_call_content["cwd"] = raw_cwd
         return EvaluationContext(
             phase=phase,
-            content={"name": tool_name, "arguments": args},
+            content=tool_call_content,
             tool_name=tool_name or None,
             actor=actor,
             model=hook_model,
@@ -14621,6 +14698,7 @@ async def _load_model_options_from_host(
 __all__ = [
     "FACTORY_FILE_CONTENT_CACHE_CONTROL",
     "FILE_CONTENT_CACHE_CONTROL",
+    "ManagedLaunchWaitTimeoutError",
     "SessionLiveness",
     "_HostLaunchAttempt",
     "_NativeTerminalEnsureOutcome",

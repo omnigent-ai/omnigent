@@ -402,11 +402,10 @@ const OMNI_ADVISOR_PROMPT: SettingsRoute = {
   url: "/v1/proactive-agent/prompt",
   body: { prompt: "Be useful.", default_prompt: "Be useful.", overridden: false },
 };
-const FLOATING_PANES_UNAVAILABLE =
-  "Shows only where sidebar v2 or floating panes is on; the web › sidebar v2 scenario checks it.";
-const APPEARANCE_HIDES = { "pane-corners": FLOATING_PANES_UNAVAILABLE };
 const PULL_REQUESTS_V2_OFF =
   "Shows only where Pull Requests v2 is on; the web › pull requests v2 scenario checks it.";
+const READ_BUDGET_OFF =
+  "Shows only where the server's github_read_budget is on; the web › GitHub read budget scenario checks it.";
 const CHROME_BROWSER_OFF =
   "Shows only where the server offers the Chrome browser; the web › Chrome browser scenario checks it.";
 const GENERAL_WEB_HIDES = {
@@ -421,8 +420,10 @@ const GENERAL_WEB_HIDES = {
   "trusted-remote-hosts": DESKTOP_ONLY,
   "admin-view": ADMIN_VIEW_NOT_LOADED,
   "project-kanban-board": PROJECT_KANBAN_OFF,
+  "project-kanban-nested-cards": PROJECT_KANBAN_OFF,
   "proactive-agent": PROACTIVE_AGENT_OFF,
   "pull-request-open-destination": PULL_REQUESTS_V2_OFF,
+  "pull-request-refresh": READ_BUDGET_OFF,
 };
 const TITLES_LOADED = "0 / 500 characters";
 const TITLES_SAVED = "16 / 500 characters";
@@ -736,6 +737,16 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     ready: [TITLES_LOADED],
     hides: Object.fromEntries(
       Object.entries(GENERAL_WEB_HIDES).filter(([id]) => id !== "pull-request-open-destination"),
+    ),
+    states: { "session-title-instructions": ["loaded"] },
+  },
+  {
+    section: "general",
+    scenario: "web › GitHub read budget",
+    info: { features: { ...SERVER_INFO.features, github_read_budget: true } },
+    ready: [TITLES_LOADED],
+    hides: Object.fromEntries(
+      Object.entries(GENERAL_WEB_HIDES).filter(([id]) => id !== "pull-request-refresh"),
     ),
     states: { "session-title-instructions": ["loaded"] },
   },
@@ -1082,7 +1093,6 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
   },
   {
     section: "appearance",
-    hides: APPEARANCE_HIDES,
     scenario: "web",
     ready: ["Settings data"],
     // Collapsing project sessions is on by default, so its page size shows.
@@ -1114,7 +1124,6 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
   },
   {
     section: "appearance",
-    hides: APPEARANCE_HIDES,
     scenario: "web › custom palette",
     setup: () => writeThemePalette("custom"),
     ready: ["Background tint"],
@@ -1134,7 +1143,6 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
   },
   {
     section: "appearance",
-    hides: APPEARANCE_HIDES,
     scenario: "web › agents failed to load",
     routes: [{ url: "/v1/agents", status: 500, body: {} }],
     ready: ["Couldn't load this server's harnesses and agents."],
@@ -1142,7 +1150,6 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
   },
   {
     section: "appearance",
-    hides: APPEARANCE_HIDES,
     scenario: "web › in a Databricks embed",
     embedded: true,
     setup: () =>
@@ -1527,6 +1534,7 @@ const LEFT_OUT_ENTRIES: Readonly<Record<string, string>> = {
   ),
   "admin-view": ADMIN_VIEW_NOT_LOADED,
   "project-kanban-board": PROJECT_KANBAN_OFF,
+  "project-kanban-nested-cards": PROJECT_KANBAN_OFF,
   "proactive-agent": PROACTIVE_AGENT_OFF,
   // A page with tabs keeps its tab list above its rows, and its MCP list and Credential card in
   // tabs, so none of its rows is audited yet.

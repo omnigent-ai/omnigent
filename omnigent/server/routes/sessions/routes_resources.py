@@ -73,7 +73,12 @@ from omnigent.server.auth import (
     LEVEL_READ,
     AuthProvider,
 )
-from omnigent.server.feature_flags import Feature, FeatureFlags, github_read_budget_stamp
+from omnigent.server.feature_flags import (
+    Feature,
+    FeatureFlags,
+    github_etag_reads_stamp,
+    github_read_budget_stamp,
+)
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.permissions import check_session_access
 from omnigent.server.pull_request_viewers import (
@@ -1767,10 +1772,14 @@ def register_resources_routes(
                 status_code=502,
                 detail="no runner available for resource access",
             )
-        # The runner reads a GitHub request's read-budget stamp from its query, for every method.
-        stamp = Feature.GITHUB_READ_BUDGET.value
-        if isinstance(body.get(stamp), bool):
-            path = f"{path}?{stamp}={'true' if body[stamp] else 'false'}"
+        # The runner reads a GitHub request's stamps from its query, for every method.
+        stamps = [
+            f"{name}={'true' if body[name] else 'false'}"
+            for name in (Feature.GITHUB_READ_BUDGET.value, Feature.GITHUB_ETAG_READS.value)
+            if isinstance(body.get(name), bool)
+        ]
+        if stamps:
+            path = f"{path}?{'&'.join(stamps)}"
         try:
             resp = await runner_client.post(
                 path,
@@ -4283,13 +4292,17 @@ def register_resources_routes(
 
     async def _github_params(session_id: str, params: dict[str, Any]) -> dict[str, Any]:
         """Vouch for the PR a GitHub request targets, so the runner or host serves it, and
-        stamp whether ``github_read_budget`` is on, so it reads GitHub sparingly.
+        stamp whether ``github_read_budget`` and ``github_etag_reads`` are on, so it reads
+        GitHub sparingly.
 
         :raises HTTPException: 400 when the request names a PR the session doesn't link.
         """
         vouched = await _vouched_github_params(session_id, params)
-        budget = github_read_budget_stamp()
-        return vouched if budget is None else {**vouched, Feature.GITHUB_READ_BUDGET.value: budget}
+        stamps = {
+            Feature.GITHUB_READ_BUDGET.value: github_read_budget_stamp(),
+            Feature.GITHUB_ETAG_READS.value: github_etag_reads_stamp(),
+        }
+        return {**vouched, **{name: on for name, on in stamps.items() if on is not None}}
 
     async def _vouched_github_params(session_id: str, params: dict[str, Any]) -> dict[str, Any]:
         if pull_request_store is None:

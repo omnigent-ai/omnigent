@@ -100,6 +100,7 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
         "automation_run_history_chart": False,
         "splittable_terminal_view_ui": False,
         "sidebar_windowed_rows": False,
+        "sidebar_owner_filter_all_default": False,
         "chat_composer_codemirror": False,
         "workflows": True,
         "session_overview": False,
@@ -111,8 +112,6 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
         "spaces": False,
         # Off by default; runners read it to offer the orchestrator skill.
         "session_triggers": False,
-        # Off: it follows workspace_sidebar_v2 while no deployment names it.
-        "floating_panes": False,
         "session_orchestration": True,
         "sibling_sessions": True,
         "codex_plan_at_launch": True,
