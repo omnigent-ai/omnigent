@@ -512,7 +512,7 @@ def test_external_frontend_changes_are_detected_before_serving(spaces: Fixture) 
 
 def _forget_verified_revisions() -> None:
     service_module._verified_revisions.clear()
-    service_module._verified_revision_bytes = 0
+    service_module._described_revisions.clear()
 
 
 def test_a_verified_revision_is_read_again_only_when_its_publication_changes(
@@ -599,7 +599,7 @@ def test_the_verified_revision_memo_stays_within_its_byte_budget(
         service_module._remember_verified_revision(
             "space", f"rev{index}", "digest", json.dumps({"id": index, "pad": "x" * 40}).encode()
         )
-    assert service_module._verified_revision_bytes <= 2 * len(content)
+    assert service_module._verified_revisions.held_bytes <= 2 * len(content)
     assert service_module._verified_revision("space", "rev0", "digest") is None
     assert service_module._verified_revision("space", "rev2", "digest") == {
         "id": 2,

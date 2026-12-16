@@ -280,14 +280,23 @@ def canonical_bytes(value: Any) -> bytes:
 
 
 class _CanonicalCache:
-    """Canonical JSON by key, least recently used first out past a byte budget. A hit parses a
-    fresh object, never a shared one. Safe from any thread."""
+    """Canonical JSON by key, least recently used first out past a byte budget, read when used.
+    A hit parses a fresh object, never a shared one. Safe from any thread."""
 
-    def __init__(self, budget: int) -> None:
+    def __init__(self, budget: Callable[[], int]) -> None:
         self._budget = budget
         self._entries: OrderedDict[tuple[str, str, str], bytes] = OrderedDict()
         self._bytes = 0
         self._lock = threading.Lock()
+
+    @property
+    def held_bytes(self) -> int:
+        return self._bytes
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._bytes = 0
 
     def get(self, key: tuple[str, str, str]) -> dict | None:
         with self._lock:
@@ -298,7 +307,8 @@ class _CanonicalCache:
         return json.loads(content)
 
     def put(self, key: tuple[str, str, str], content: bytes) -> None:
-        if len(content) > self._budget:
+        budget = self._budget()
+        if len(content) > budget:
             return
         with self._lock:
             previous = self._entries.pop(key, None)
@@ -306,15 +316,15 @@ class _CanonicalCache:
                 self._bytes -= len(previous)
             self._entries[key] = content
             self._bytes += len(content)
-            while self._bytes > self._budget:
+            while self._bytes > budget:
                 _, evicted = self._entries.popitem(last=False)
                 self._bytes -= len(evicted)
 
 
 # Each key names the space, the revision and the digest the publication names, so a republish or
 # another space never matches it.
-_verified_revisions = _CanonicalCache(MAX_VERIFIED_REVISION_BYTES)
-_described_revisions = _CanonicalCache(MAX_DESCRIBED_REVISION_BYTES)
+_verified_revisions = _CanonicalCache(lambda: MAX_VERIFIED_REVISION_BYTES)
+_described_revisions = _CanonicalCache(lambda: MAX_DESCRIBED_REVISION_BYTES)
 
 
 def _check_approved_capabilities(publication: dict) -> None:
