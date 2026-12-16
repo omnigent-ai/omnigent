@@ -173,18 +173,24 @@ def _server_tracking_fields(body: Mapping[str, Any]) -> dict[str, Any]:
 _DIFF_BINARY_SNIFF_CHARS = 8192
 
 
-def _text_diff_unavailable(text: str, max_chars: int) -> str | None:
+def _text_diff_unavailable(text: str, max_bytes: int) -> str | None:
     """Why a diff side has no text diff to show, or ``None`` when it has one.
 
     :param text: One side's content, e.g. a baseline read from ``git show``.
-    :param max_chars: Size above which the side is too large to diff, e.g. the
-        read route's 10 MiB cap.
+    :param max_bytes: Size in UTF-8 bytes above which the side is too large to
+        diff, e.g. the read route's 10 MiB cap.
     :returns: ``"binary"`` when the leading characters hold a NUL,
-        ``"too_large"`` when the text is longer than ``max_chars``, else ``None``.
+        ``"too_large"`` when the text encodes to more than ``max_bytes``, else
+        ``None``.
     """
     if "\x00" in text[:_DIFF_BINARY_SNIFF_CHARS]:
         return "binary"
-    if len(text) > max_chars:
+    # A character is at least one UTF-8 byte, so more than max_bytes characters
+    # is too large without encoding; at most max_bytes // 4 characters always fit
+    # (at most four bytes each). Only the middle range needs the byte count.
+    if len(text) > max_bytes or (
+        len(text) > max_bytes // 4 and len(text.encode("utf-8")) > max_bytes
+    ):
         return "too_large"
     return None
 

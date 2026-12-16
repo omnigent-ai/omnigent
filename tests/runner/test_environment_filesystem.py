@@ -2339,6 +2339,26 @@ async def test_text_file_past_the_read_cap_diffs_as_too_large(
 
 
 @pytest.mark.asyncio
+async def test_multibyte_baseline_past_the_read_cap_diffs_as_too_large(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A deleted baseline is capped in UTF-8 bytes: 600 two-byte characters are 1200 bytes."""
+    monkeypatch.setattr("omnigent.runner.environment_filesystem._MAX_READ_BYTES", 1024)
+    ws = tmp_path / "repo"
+    _committed_repo(ws, {"accents.txt": ("é" * 600).encode()})
+    (ws / "accents.txt").unlink()
+    base = f"/v1/sessions/conv_mb/resources/environments/{DEFAULT_ENVIRONMENT_ID}"
+
+    async with _git_runner_client(ws, "conv_mb") as client:
+        resp = await client.get(f"{base}/diff/accents.txt")
+
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["content_state"] == "too_large", body
+    assert body["before"] is None and body["after"] is None, body
+
+
+@pytest.mark.asyncio
 async def test_text_file_within_the_read_cap_still_diffs_as_text(tmp_path: Path) -> None:
     """A modified text file keeps its before and after text and gets no marker."""
     ws = tmp_path / "repo"
