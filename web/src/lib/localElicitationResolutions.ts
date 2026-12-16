@@ -18,7 +18,6 @@ interface Hold {
   readonly counts: Map<string, number>;
   /** Identifies the submission that owns the hold. */
   readonly token: number;
-  acknowledged: boolean;
   timer: ReturnType<typeof setTimeout>;
 }
 
@@ -108,7 +107,7 @@ function heldCount(sessionId: string): number | undefined {
 export function beginLocalElicitationResolution(
   elicitationId: string,
   sessionIds: readonly string[],
-  _options: { nativeDelivery: boolean },
+  _options?: { nativeDelivery: boolean },
 ): number {
   const previous = holds.get(elicitationId);
   if (previous !== undefined) clearTimeout(previous.timer);
@@ -122,7 +121,6 @@ export function beginLocalElicitationResolution(
   holds.set(elicitationId, {
     counts,
     token: lastToken,
-    acknowledged: false,
     timer: setTimeout(() => releaseHold(elicitationId), SUBMIT_TIMEOUT_MS),
   });
   publish();
@@ -136,8 +134,7 @@ export function beginLocalElicitationResolution(
  */
 export function acknowledgeLocalElicitationResolution(elicitationId: string, token: number): void {
   const hold = holds.get(elicitationId);
-  if (hold?.token !== token || hold.acknowledged) return;
-  hold.acknowledged = true;
+  if (hold?.token !== token) return;
   clearTimeout(hold.timer);
   hold.timer = setTimeout(() => releaseHold(elicitationId), ACKNOWLEDGED_HOLD_CAP_MS);
 }

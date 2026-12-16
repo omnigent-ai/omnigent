@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Conversation } from "@/hooks/useConversations";
 import {
+  ACKNOWLEDGED_HOLD_CAP_MS,
   SUBMIT_TIMEOUT_MS,
   acknowledgeLocalElicitationResolution,
   affectedSessionIds,
@@ -51,7 +52,7 @@ describe("local elicitation resolutions", () => {
 
   it("subtracts a held answer from the count of the session it belongs to", () => {
     observeSessionPendingCounts([row("sess_1", 1), row("sess_2", 1)]);
-    beginLocalElicitationResolution("elicit_a", ["sess_1"], { nativeDelivery: false });
+    beginLocalElicitationResolution("elicit_a", ["sess_1"]);
 
     expect(displayedCounts([row("sess_1", 1), row("sess_2", 1)])).toEqual({
       sess_1: 0,
@@ -227,7 +228,7 @@ describe("local elicitation resolutions", () => {
     // The count stays at 1 because the answered prompt was replaced, so no drop shows.
     observeSessionPendingCounts([row("sess_1", 1)]);
 
-    vi.advanceTimersByTime(30_000 - 1);
+    vi.advanceTimersByTime(ACKNOWLEDGED_HOLD_CAP_MS - 1);
     expect(displayedCounts([row("sess_1", 1)])).toEqual({ sess_1: 0 });
 
     vi.advanceTimersByTime(1);
@@ -267,23 +268,10 @@ describe("local elicitation resolutions", () => {
     vi.advanceTimersByTime(10_000);
     acknowledgeLocalElicitationResolution("elicit_a", token);
 
-    vi.advanceTimersByTime(30_000 - 1);
+    vi.advanceTimersByTime(ACKNOWLEDGED_HOLD_CAP_MS - 1);
     expect(displayedCounts([row("sess_1", 1)])).toEqual({ sess_1: 0 });
 
     vi.advanceTimersByTime(1);
-    expect(displayedCounts([row("sess_1", 1)])).toEqual({ sess_1: 1 });
-  });
-
-  it("does not extend the cap when the same acknowledgement is received twice", () => {
-    observeSessionPendingCounts([row("sess_1", 1)]);
-    const token = beginLocalElicitationResolution("elicit_a", ["sess_1"], {
-      nativeDelivery: false,
-    });
-    acknowledgeLocalElicitationResolution("elicit_a", token);
-    vi.advanceTimersByTime(20_000);
-    acknowledgeLocalElicitationResolution("elicit_a", token);
-    vi.advanceTimersByTime(10_000);
-
     expect(displayedCounts([row("sess_1", 1)])).toEqual({ sess_1: 1 });
   });
 

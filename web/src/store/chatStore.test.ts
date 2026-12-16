@@ -18818,8 +18818,10 @@ describe("chatStore — sidebar holds for submitted verdicts", () => {
     finishes[0]?.(mockResponse({ queued: false }, init));
     await earlier;
     vi.advanceTimersByTime(SUBMIT_TIMEOUT_MS - 1);
-
     expect(getLocalElicitationResolutions().answeredElicitationIds.has("elic_retry")).toBe(true);
+    vi.advanceTimersByTime(1);
+    expect(getLocalElicitationResolutions().answeredElicitationIds.has("elic_retry")).toBe(false);
+
     finishes[1]?.(mockResponse({ queued: false }, { ok: true, status: 202 }));
     await retry;
   });
