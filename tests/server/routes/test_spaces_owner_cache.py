@@ -3415,6 +3415,8 @@ def test_a_commit_during_a_shared_load_reaches_its_joiner_after_it(
     monkeypatch.setattr(io, "open", held_notes_open)
     from omnigent.server import spaces as spaces_routes
 
+    # Counted, and delegated unchanged: no external event marks a join, since a joiner does no
+    # I/O between its authorization and the end of the load it joined.
     joined = threading.Event()
     single_flight_calls = [0]
     original_single_flight = spaces_routes._single_flight
