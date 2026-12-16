@@ -127,22 +127,30 @@ _LABELLED_DIALOG = (
     f'<div role="dialog" aria-labelledby="title" {_DIALOG_BOX}>'
     f'<h2 id="title">Confirm</h2><button {_COUNTED_CLICK}>Confirm change</button></div>'
 )
-_SLOTTED_SHADOW = f"<button style=padding:8px {_COUNTED_CLICK}><slot></slot></button>"
 _FRAME_BOX = "border:6px solid;padding:10px;width:300px;height:220px"
+
+
+def _slotted_button(button_style: str, slot_style: str = "", host_style: str = "") -> str:
+    """A dialog whose shadow-tree button is labelled by its host's slotted text."""
+    slot = f'<slot style="{slot_style}"></slot>'
+    shadow = f'<button style="{button_style}" {_COUNTED_CLICK}>{slot}</button>'
+    return (
+        f'<div role="dialog" aria-label="Confirm" {_DIALOG_BOX}>'
+        f'<confirm-button style="{host_style}">Confirm change</confirm-button></div>'
+        "<script>customElements.define('confirm-button', class extends HTMLElement {"
+        " constructor() { super();"
+        f" this.attachShadow({{mode: 'open'}}).innerHTML = {json.dumps(shadow)}; }}"
+        " });</script>"
+    )
+
+
 _CLICK_TARGETS = {
     "open-shadow-root": (
         '<div id="host" style="width:320px;height:24px"></div>'
         "<script>document.getElementById('host').attachShadow({mode: 'open'}).innerHTML = "
         f"{json.dumps(_LABELLED_DIALOG)};</script>"
     ),
-    "slotted-label": (
-        f'<div role="dialog" aria-label="Confirm" {_DIALOG_BOX}>'
-        "<confirm-button>Confirm change</confirm-button></div>"
-        "<script>customElements.define('confirm-button', class extends HTMLElement {"
-        " constructor() { super();"
-        f" this.attachShadow({{mode: 'open'}}).innerHTML = {json.dumps(_SLOTTED_SHADOW)}; }}"
-        " });</script>"
-    ),
+    "slotted-label": _slotted_button("padding:8px"),
     "bordered-iframe": (
         f'<iframe srcdoc="{html.escape(_LABELLED_DIALOG)}" '
         'style="margin-left:40px;border:6px solid;padding:10px;width:420px;height:260px"></iframe>'
@@ -184,6 +192,36 @@ def test_trusted_click_presses_listed_button_inside_shadow_root_or_frame(
     page.mouse.click(point["x"], point["y"])
 
     assert page.evaluate("window.clicks") == 1
+
+
+_MISSED_CLICK_TARGETS = {
+    "button-ignores-pointer": _slotted_button(
+        "pointer-events:none;padding:8px", host_style="display:block;padding:20px"
+    ),
+    "point-off-the-text": _slotted_button(
+        "pointer-events:none;width:260px;height:60px;text-align:left",
+        slot_style="pointer-events:auto",
+        host_style="display:block;padding:20px",
+    ),
+}
+
+
+@pytest.mark.parametrize("target", list(_MISSED_CLICK_TARGETS))
+def test_locate_reports_host_where_click_would_miss_slotted_button(
+    page: Page, snapshot_script: str, target: str
+) -> None:
+    """Where a click would reach only the host's own box, locate reports the host covering it."""
+    page.set_viewport_size({"width": 900, "height": 520})
+    _open_fixture_page(page, _MISSED_CLICK_TARGETS[target])
+    page.get_by_role("button", name="Confirm change").wait_for()
+    snapshot = json.loads(page.evaluate(snapshot_script))
+
+    [locate] = _agent_scripts(("locate", {"pinned": True, "scroll": "center"}))
+    point = _run_on_listed(page, snapshot, 'button "Confirm change"', locate)
+    page.mouse.click(point["x"], point["y"])
+
+    assert point["covered"] and point["covered"].startswith("<confirm-button"), point
+    assert page.evaluate("window.clicks") is None
 
 
 def _in_shadow_root_and_frame(content: str) -> dict[str, str]:
@@ -252,6 +290,55 @@ def test_trusted_click_checks_listed_box_inside_shadow_root_or_frame(
     page.mouse.click(point["x"], point["y"])
 
     assert box.is_checked()
+
+
+_ITEMS = "".join(f"<p><button>Item {number}</button></p>" for number in range(30))
+_SCROLLER = "height:150px;overflow:auto"
+_SCROLL_TARGETS = {
+    "shadow-host-in-scroller": (
+        f'<div id="box" style="{_SCROLLER}"><div id="host"></div></div>'
+        "<script>document.getElementById('host').attachShadow({mode: 'open'}).innerHTML = "
+        f"{json.dumps(_ITEMS)};</script>",
+        "document.getElementById('box')",
+    ),
+    "slotted-into-shadow-scroller": (
+        f'<div id="host">{_ITEMS}</div>'
+        "<script>document.getElementById('host').attachShadow({mode: 'open'}).innerHTML = "
+        f"{json.dumps(f'<div style={_SCROLLER}><slot></slot></div>')};</script>",
+        "document.getElementById('host').shadowRoot.firstElementChild",
+    ),
+    "iframe-document": (
+        f'<iframe srcdoc="{html.escape(_ITEMS)}" style="height:150px"></iframe>',
+        "document.querySelector('iframe').contentDocument.scrollingElement",
+    ),
+}
+
+
+@pytest.mark.parametrize("target", list(_SCROLL_TARGETS))
+def test_scroll_by_listed_ref_moves_its_container_in_shadow_tree_or_frame(
+    page: Page, snapshot_script: str, target: str
+) -> None:
+    """Scrolling by a listed ref moves the container around it, by wheel or directly."""
+    body, container = _SCROLL_TARGETS[target]
+    _open_fixture_page(page, body)
+    frame = page.frame_locator("iframe") if target.startswith("iframe") else page
+    frame.get_by_role("button", name="Item 1", exact=True).wait_for()
+    snapshot = json.loads(page.evaluate(snapshot_script))
+    wheel_target, direct = _agent_scripts(
+        ("scroll_target", {"pinned": True, "direction": "down"}),
+        ("scroll", {"pinned": True, "direction": "down"}),
+    )
+
+    where = _run_on_listed(page, snapshot, 'button "Item 1"', wheel_target)
+    assert where["room"], where
+    if where["x"] is None:
+        # As the desktop does when no visible spot reaches only this container.
+        _run_on_listed(page, snapshot, 'button "Item 1"', direct)
+    else:
+        page.mouse.move(where["x"], where["y"])
+        page.mouse.wheel(0, where["delta"])
+
+    page.wait_for_function(f"{container}.scrollTop > 0", timeout=5000)
 
 
 _HIDDEN_BUTTON = "<button>Hidden action</button>"

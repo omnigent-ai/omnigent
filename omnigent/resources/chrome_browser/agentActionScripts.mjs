@@ -156,7 +156,7 @@ const FOCUSED_JS =
 
 /** In-page helper (needs WITHIN_JS): `pagePoint(node, x, y)` maps a point in the viewport of
  *  `node`'s frame to the page, then hit-tests it there through shadow roots and frames.
- *  `ownText`: the hit is a host's own text, which may show through a slot in node. */
+ *  `ownText`: the hit is a host's own text at the point, shown through a slot in node. */
 const PAGE_POINT_JS =
   `const pagePoint = (node, x, y) => { let inView = true; const path = []; ` +
   // The shadow hosts and same-origin frames node is in, outermost first, with each frame's
@@ -169,12 +169,16 @@ const PAGE_POINT_JS =
   `const sx = frame.offsetWidth ? f.width / frame.offsetWidth : 1, sy = frame.offsetHeight ? f.height / frame.offsetHeight : 1; ` +
   `const ox = f.left + (frame.clientLeft + parseFloat(s.paddingLeft)) * sx, oy = f.top + (frame.clientTop + parseFloat(s.paddingTop)) * sy; ` +
   `x = ox + x * sx; y = oy + y * sy; path.unshift([frame, ox, oy, sx, sy]); n = frame; } ` +
+  // Without hit-testable text at the point, a click there reaches only the host's own box.
+  `const textAt = (t, px, py) => { if (getComputedStyle(t.assignedSlot).pointerEvents === 'none') return false; ` +
+  `const range = t.ownerDocument.createRange(); range.selectNodeContents(t); ` +
+  `return [...range.getClientRects()].some((b) => px >= b.left && px < b.right && py >= b.top && py < b.bottom); }; ` +
   `let hit = inView ? document.elementFromPoint(x, y) : null, ownText = false; ` +
   `for (let i = 0, px = x, py = y; i < path.length && hit === path[i][0]; i++) { ` +
   `const [outer, ox, oy, sx, sy] = path[i]; px = (px - ox) / sx; py = (py - oy) / sy; ` +
   `const scope = outer.shadowRoot || outer.contentDocument; if (!scope) break; ` +
   `const inner = scope.elementFromPoint(px, py); if (!inner) break; ` +
-  `if (inner === outer) { ownText = [...outer.childNodes].some((t) => t.nodeType === 3 && within(t.assignedSlot, node)); break; } ` +
+  `if (inner === outer) { ownText = [...outer.childNodes].some((t) => t.nodeType === 3 && within(t.assignedSlot, node) && textAt(t, px, py)); break; } ` +
   `hit = inner; } ` +
   `return { x, y, inView, hit, ownText }; }; `;
 
@@ -273,12 +277,17 @@ function scrollBoxJs(args) {
     // The body is the page itself, not a container, when it is the document's
     // scroller or its overflow passes up to the viewport (the root's is visible).
     `const axis = vertical ? 'overflowY' : 'overflowX'; ` +
-    `const isPage = (n) => n === document.body && (n === document.scrollingElement || getComputedStyle(document.documentElement)[axis] === 'visible'); ` +
+    `const isPage = (n, doc = n.ownerDocument) => n === doc.body && (n === doc.scrollingElement || getComputedStyle(doc.documentElement)[axis] === 'visible'); ` +
     `const canScroll = (n) => { if (isPage(n)) return false; const o = getComputedStyle(n)[axis]; ` +
     `return /(auto|scroll|overlay)/.test(o) && (vertical ? n.scrollHeight > n.clientHeight : n.scrollWidth > n.clientWidth); }; ` +
     `let box = null; ` +
-    `for (let n = target; n && n !== document.documentElement; n = n.parentElement) { ` +
-    `if (canScroll(n)) { box = n; break; } } ` +
+    // Up through slots, shadow hosts and frames; a frame's document scrolls like the page.
+    `for (let n = target; n && n !== document.documentElement; ) { ` +
+    `if (canScroll(n)) { box = n; break; } ` +
+    `const doc = n.ownerDocument, inner = doc.scrollingElement; ` +
+    `if (n === doc.documentElement) { if (inner && (vertical ? inner.scrollHeight > inner.clientHeight : inner.scrollWidth > inner.clientWidth)) { box = inner; break; } ` +
+    `n = doc.defaultView.frameElement; continue; } ` +
+    `n = n.assignedSlot || n.parentElement || (n.parentNode && n.parentNode.host); } ` +
     `const scroller = box || document.scrollingElement || document.documentElement; ` +
     `const size = box ? (vertical ? box.clientHeight : box.clientWidth) : (vertical ? innerHeight : innerWidth); ` +
     `const amount = ${args.amount === undefined ? "Math.max(1, Math.round(size * 0.8))" : jsNumber(args.amount)}; ` +
