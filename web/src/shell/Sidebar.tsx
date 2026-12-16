@@ -297,6 +297,7 @@ import { ProjectSettingsDialog } from "./ProjectSettingsDialog";
 import { consumeProjectRename, useProjectActionStore } from "./projectCommands/projectActionStore";
 import { ProjectRowIcon } from "./ProjectPicker";
 import { EmojiPicker } from "@/components/ProjectIconPicker";
+import { Badge } from "@/components/ui/badge";
 import { SessionStateBadge } from "@/components/SessionStateBadge";
 import { useSessionRunnerOnline } from "@/hooks/RunnerHealthProvider";
 import { sessionQueryOptions, useActiveRootSessionId } from "@/hooks/useSession";
@@ -4722,7 +4723,7 @@ function ConversationList({
                                   SIDEBAR_ROW,
                                   SIDEBAR_HOVER_HIGHLIGHT,
                                   "flex items-center text-foreground",
-                                  temporarySharedProject && "w-full pr-8 mobile-app:pr-2",
+                                  temporarySharedProject && "w-full pr-28 mobile-app:pr-2",
                                   sharedProjectHomeActive(project) && SIDEBAR_ACTIVE_HIGHLIGHT,
                                 )}
                                 onClick={(event) => {
@@ -4760,25 +4761,23 @@ function ConversationList({
                                 >
                                   <Tooltip>
                                     <TooltipTrigger asChild>
-                                      <Button
-                                        type="button"
-                                        variant="ghost"
-                                        size="icon-xs"
-                                        aria-label="Show projects shared with you"
-                                        className="text-muted-foreground"
-                                        onClick={(event) => {
-                                          event.preventDefault();
-                                          event.stopPropagation();
-                                          onOwnerFilterChange("all");
-                                        }}
+                                      <Badge
+                                        asChild
+                                        className="border-transparent bg-[var(--sidebar-active)] text-[var(--sidebar-active-foreground)]"
                                       >
-                                        <UsersIcon
-                                          aria-label="Shared project"
-                                          className="size-3.5"
-                                        />
-                                      </Button>
+                                        <button
+                                          type="button"
+                                          onClick={(event) => {
+                                            event.preventDefault();
+                                            event.stopPropagation();
+                                            onOwnerFilterChange("all");
+                                          }}
+                                        >
+                                          Show shared
+                                        </button>
+                                      </Badge>
                                     </TooltipTrigger>
-                                    <TooltipContent>Show projects shared with you</TooltipContent>
+                                    <TooltipContent>Show projects shared with me</TooltipContent>
                                   </Tooltip>
                                 </div>
                               </div>
