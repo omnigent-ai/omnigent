@@ -460,16 +460,34 @@ def register_agent_routes(
             bundle_bytes = await asyncio.to_thread(
                 bundle_without_tool_groups, bundle_bytes, frozenset(unknown_groups)
             )
+        memory_available = getattr(request.app.state, "memory_available", None)
+        memory_on = memory_available is not None and memory_available()
+        settings_store = getattr(request.app.state, "user_settings_store", None)
+        use_bounded_owner = (
+            memory_on and settings_store is not None and permission_store is not None
+        )
         owner_lookup: list[str | None] = []
+        owner_error: Exception | None = None
 
         async def session_owner() -> str | None:
-            # One lookup shared by the per-user gates below.
+            nonlocal owner_error
+            if owner_error is not None:
+                raise owner_error
             if not owner_lookup:
-                owner_lookup.append(
-                    await asyncio.to_thread(
-                        session_owner_id, conversation_store, permission_store, conv
-                    )
-                )
+                try:
+                    if use_bounded_owner:
+                        owner = await asyncio.to_thread(
+                            session_memory_owner_id, conversation_store, conv
+                        )
+                    else:
+                        owner = await asyncio.to_thread(
+                            session_owner_id, conversation_store, permission_store, conv
+                        )
+                except Exception as exc:
+                    if use_bounded_owner:
+                        owner_error = exc
+                    raise
+                owner_lookup.append(owner)
             return owner_lookup[0]
 
         selection_headers = {}
@@ -507,19 +525,12 @@ def register_agent_routes(
         selection_headers[SPACES_HEADER] = (
             "1" if spaces_available is not None and spaces_available() else "0"
         )
-        memory_available = getattr(request.app.state, "memory_available", None)
-        memory_on = memory_available is not None and memory_available()
         memory_opted_out = False
         preference_on = False
-        settings_store = getattr(request.app.state, "user_settings_store", None)
         if memory_on and settings_store is not None:
             try:
                 preference_on = True
-                owner = (
-                    await asyncio.to_thread(session_memory_owner_id, conversation_store, conv)
-                    if permission_store is not None
-                    else None
-                )
+                owner = await session_owner() if permission_store is not None else None
                 memory_opted_out = (
                     permission_store is not None and owner is None
                 ) or not await asyncio.to_thread(

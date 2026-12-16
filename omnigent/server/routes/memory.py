@@ -250,6 +250,11 @@ def create_memory_router(
     async def batch_delete_entries(
         request: Request, body: MemoryBatchDeleteRequest
     ) -> MemoryBatchDeleteResponse:
+        if (request.headers.get(ORCHESTRATION_SOURCE_HEADER) or "").strip():
+            raise OmnigentError(
+                "Batch deletion is available only for memory management",
+                code=ErrorCode.FORBIDDEN,
+            )
         actor = await resolve_actor(request)
         results = await asyncio.to_thread(memory_store.delete_many, actor, body.paths)
         return MemoryBatchDeleteResponse(

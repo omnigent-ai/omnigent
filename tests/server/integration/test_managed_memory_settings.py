@@ -312,6 +312,36 @@ def test_memory_owner_scan_is_bounded_and_overflow_fails_closed(memory_settings_
     assert "ix_session_permissions_conversation_id" in details
     assert "TEMP B-TREE" not in details
 
+    inbox_owners = []
+    server.app.state.inbox_items_enabled_for = lambda owner: inbox_owners.append(owner) or True
+    with recorded_statements(server.metadata) as statements:
+        response = server.client.get(bundle)
+    assert response.headers[MEMORY_HEADER] == "0"
+    assert response.headers[MEMORY_OPT_OUT_HEADER] == "1"
+    assert inbox_owners == [_EMAIL]
+    owner_queries = [
+        statement
+        for statement in statements
+        if "FROM session_permissions" in statement and "JOIN users" in statement
+    ]
+    assert len(owner_queries) == 1
+    assert "LIMIT" in owner_queries[0]
+
+    server.gate.on = False
+    with recorded_statements(server.metadata) as statements:
+        response = server.client.get(bundle)
+    assert response.headers[MEMORY_HEADER] == "0"
+    assert response.headers[MEMORY_OPT_OUT_HEADER] == "0"
+    assert inbox_owners == [_EMAIL, _EMAIL]
+    assert not any("preferences" in statement.lower() for statement in statements)
+    owner_queries = [
+        statement
+        for statement in statements
+        if "FROM session_permissions" in statement and "JOIN users" in statement
+    ]
+    assert len(owner_queries) == 1
+    server.gate.on = True
+
     with Session(engine) as session:
         session.add(
             SqlSessionPermission(
@@ -342,7 +372,6 @@ def test_memory_owner_scan_is_bounded_and_overflow_fails_closed(memory_settings_
         ("get", "/v1/memory/entry", {"params": {"path": "/note"}}),
         ("put", "/v1/memory/entry", {"json": {"path": "/note", "content": "changed"}}),
         ("delete", "/v1/memory/entry", {"params": {"path": "/note"}}),
-        ("post", "/v1/memory/entries:batchDelete", {"json": {"paths": ["/note"]}}),
         ("post", "/v1/memory/search", {"json": {"query": "note"}}),
     ],
 )
@@ -355,6 +384,24 @@ def test_saved_opt_out_blocks_each_agent_operation(memory_settings_server, metho
         getattr(http, method)(path, headers=server.runner_headers, **kwargs)
     assert error.value.code == ErrorCode.FORBIDDEN
     assert "disabled in your settings" in str(error.value)
+
+
+def test_batch_delete_rejects_agent_calls_before_authorization_scan(memory_settings_server):
+    server = memory_settings_server
+    http = server.client
+    path = "/v1/memory/entries:batchDelete"
+    assert http.put("/v1/memory/entry", json={"path": "/note", "content": "retained"}).is_success
+    for enabled in (True, False):
+        assert http.put("/v1/settings/managed-memory", json={"enabled": enabled}).is_success
+        with recorded_statements(server.metadata) as statements:
+            with pytest.raises(OmnigentError) as error:
+                http.post(path, json={"paths": ["/note"]}, headers=server.runner_headers)
+        assert error.value.code == ErrorCode.FORBIDDEN
+        assert not any("session_permissions" in statement.lower() for statement in statements)
+        assert http.get("/v1/memory/entry", params={"path": "/note"}).is_success
+    assert http.post(path, json={"paths": ["/note"]}).json() == {
+        "results": [{"path": "/note", "status": "deleted"}]
+    }
 
 
 @pytest.mark.parametrize("memory_settings_server", ["hindsight"], indirect=True)
@@ -500,17 +547,23 @@ def test_bundle_only_advertises_usable_preferences_and_survives_errors(memory_se
     finally:
         event.remove(engine, "before_cursor_execute", fail_preference_read)
 
+    owner_attempts = []
+    server.app.state.inbox_items_enabled_for = lambda owner: True
+
     def fail_owner_read(_connection, _cursor, statement, _parameters, _context, _many):
         if "FROM session_permissions" in statement and "LIMIT" in statement:
+            owner_attempts.append(statement)
             raise RuntimeError("owner storage unavailable")
 
     event.listen(engine, "before_cursor_execute", fail_owner_read)
     try:
         with pytest.raises(RuntimeError, match="owner storage unavailable"):
             server.client.get("/v1/settings/managed-memory", headers=server.runner_headers)
+        owner_attempts.clear()
         response = server.client.get(path)
         assert response.headers[MEMORY_HEADER] == "0"
         assert response.headers[MEMORY_OPT_OUT_HEADER] == "1"
+        assert len(owner_attempts) == 1
     finally:
         event.remove(engine, "before_cursor_execute", fail_owner_read)
 
