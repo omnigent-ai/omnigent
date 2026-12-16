@@ -341,9 +341,16 @@ async def test_board_poll_burst_executes_one_store_read(
         "/v1/sessions/session/child_sessions",
         "/v1/sessions/session/descendants",
         "/v1/sessions/session/agent_costs",
+        "/v1/scheduled-tasks/task/runs",
+        "/v1/scheduled-tasks/task/run-steps",
+        "/v1/scheduled-tasks/task/run-pull-requests",
+        "/v1/scheduled-tasks/task/run-stats",
+        "/v1/workflows/workflow/runs",
+        "/v1/workflows/workflow/runs/run/descendant_runs",
     ],
 )
-async def test_liveness_and_tree_poll_bursts_share_only_in_flight_reads(path: str) -> None:
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_hot_poll_bursts_share_only_in_flight_reads(path: str, enabled: bool) -> None:
     # Hold the downstream read so both requests overlap, without replacing the coalescer.
     entered, release = asyncio.Event(), asyncio.Event()
     executions = 0
@@ -357,7 +364,7 @@ async def test_liveness_and_tree_poll_bursts_share_only_in_flight_reads(path: st
         await send({"type": "http.response.start", "status": 200, "headers": []})
         await send({"type": "http.response.body", "body": json.dumps({"read": number}).encode()})
 
-    app = PollSingleFlightMiddleware(endpoint)
+    app = PollSingleFlightMiddleware(endpoint, enabled=enabled)
     leader, follower = _Poll(app, path), _Poll(app, path)
     tasks = [asyncio.create_task(leader.run())]
     try:
@@ -366,13 +373,15 @@ async def test_liveness_and_tree_poll_bursts_share_only_in_flight_reads(path: st
         await follower.started.wait()
         release.set()
         await asyncio.wait_for(asyncio.gather(*tasks), budget(5))
-        assert leader.body() == follower.body() == {"read": 1}
-        assert executions == 1
+        expected_reads = 1 if enabled else 2
+        assert leader.body() == {"read": 1}
+        assert follower.body() == {"read": expected_reads}
+        assert executions == expected_reads
 
         later = _Poll(app, path)
         await later.run()
-        assert later.body() == {"read": 2}
-        assert executions == 2
+        assert later.body() == {"read": expected_reads + 1}
+        assert executions == expected_reads + 1
     finally:
         release.set()
         for task in tasks:

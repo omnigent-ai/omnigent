@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
+from collections import OrderedDict
 from types import SimpleNamespace
 
 import pytest
@@ -337,6 +339,49 @@ def test_keepalive_interval_caches_the_runners_provider(monkeypatch: pytest.Monk
     assert managed_host_keepalive.keepalive_interval_s("r1") == 600.0
 
 
+def test_worker_completion_does_not_reorder_throttle_timestamps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    class BlockingLauncher(_Launcher):
+        def keep_alive(self, sandbox_id: str) -> object:
+            entered.set()
+            assert release.wait(timeout=budget(5))
+            return super().keep_alive(sandbox_id)
+
+    launcher = BlockingLauncher()
+    _wire(
+        monkeypatch,
+        launcher=launcher,
+        host=SimpleNamespace(user_id="alice", sandbox_id="sbx1", sandbox_provider="modal"),
+    )
+    monkeypatch.setattr(managed_host_keepalive, "_last_kept", OrderedDict())
+    monkeypatch.setattr(managed_host_keepalive, "_inflight", set())
+    monkeypatch.setattr(managed_host_keepalive, "_runner_interval_s", {})
+    monkeypatch.setattr(managed_host_keepalive, "_reports", {})
+    now = 1000.0
+    monkeypatch.setattr(managed_host_keepalive.time, "monotonic", lambda: now)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        monkeypatch.setattr(managed_host_keepalive, "_executor", pool)
+        try:
+            assert managed_host_keepalive.touch("runner-a")
+            assert entered.wait(timeout=budget(5))
+            now += 1.0
+            assert managed_host_keepalive.touch("runner-b")
+            expected = [("runner-a", 1000.0), ("runner-b", 1001.0)]
+            assert list(managed_host_keepalive._last_kept.items()) == expected
+        finally:
+            release.set()
+        pool.shutdown(wait=True)
+    assert launcher.calls == ["sbx1", "sbx1"]
+    assert not managed_host_keepalive._inflight
+    assert list(managed_host_keepalive._last_kept.items()) == expected
+
+
 def test_owner_identity_launcher_is_bound_to_the_hosts_owner(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -388,6 +433,87 @@ def _wire_recording_executor(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     monkeypatch.setattr(managed_host_keepalive, "_inflight", set())
     monkeypatch.setattr(managed_host_keepalive, "_reports", {})
     return submitted
+
+
+def test_throttle_prunes_only_expired_runners_after_refresh(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    submitted = _wire_recording_executor(monkeypatch)
+    monkeypatch.setattr(managed_host_keepalive, "_last_kept", OrderedDict())
+    monkeypatch.setattr(managed_host_keepalive, "_runner_interval_s", {})
+    monkeypatch.setattr(managed_host_keepalive, "_THROTTLE_MAX_ENTRIES", 1)
+    monkeypatch.setattr(
+        managed_host_keepalive, "resolve_managed_keepalive_interval_s", lambda provider=None: 10.0
+    )
+    now = 1000.0
+    monkeypatch.setattr(managed_host_keepalive.time, "monotonic", lambda: now)
+    for runner_id in ("runner-a", "runner-b"):
+        managed_host_keepalive._runner_interval_s[runner_id] = 10.0
+        assert managed_host_keepalive.touch(runner_id)
+
+    now += 10.0
+    assert managed_host_keepalive.touch("runner-a")
+    now += 5.0
+    assert not managed_host_keepalive.touch("runner-a")
+
+    now = 1020.0
+    assert managed_host_keepalive.touch("runner-c")
+    assert set(managed_host_keepalive._last_kept) == {"runner-a", "runner-b", "runner-c"}
+
+    now += 0.5
+    assert managed_host_keepalive.touch("runner-d")
+    assert set(managed_host_keepalive._last_kept) == {"runner-a", "runner-c", "runner-d"}
+    assert managed_host_keepalive._runner_interval_s == {"runner-a": 10.0}
+    assert submitted == ["runner-a", "runner-b", "runner-a", "runner-c", "runner-d"]
+
+    managed_host_keepalive._prune_throttle(1041.0)
+    assert not managed_host_keepalive._last_kept
+    assert not managed_host_keepalive._runner_interval_s
+
+
+@pytest.mark.parametrize("runner_count", [64, 1024])
+def test_throttle_bookkeeping_checks_a_linear_number_of_timestamps(
+    monkeypatch: pytest.MonkeyPatch, runner_count: int
+) -> None:
+    submitted = _wire_recording_executor(monkeypatch)
+    monkeypatch.setattr(managed_host_keepalive, "_last_kept", OrderedDict())
+    monkeypatch.setattr(managed_host_keepalive, "_runner_interval_s", {})
+    monkeypatch.setattr(managed_host_keepalive, "_THROTTLE_MAX_ENTRIES", 16)
+    monkeypatch.setattr(
+        managed_host_keepalive, "resolve_managed_keepalive_interval_s", lambda provider=None: 10.0
+    )
+    expiry_checks = 0
+
+    class CountedTimestamp(float):
+        def __lt__(self, other: float) -> bool:
+            nonlocal expiry_checks
+            expiry_checks += 1
+            return float(self) < other
+
+        def __ge__(self, other: float) -> bool:
+            nonlocal expiry_checks
+            expiry_checks += 1
+            return float(self) >= other
+
+    now = CountedTimestamp(1000.0)
+    monkeypatch.setattr(managed_host_keepalive.time, "monotonic", lambda: now)
+    for index in range(runner_count):
+        assert managed_host_keepalive.touch(f"runner-{index}")
+    assert expiry_checks <= runner_count
+    assert len(managed_host_keepalive._last_kept) == runner_count
+
+    expiry_checks = 0
+    now = CountedTimestamp(now + 10.0)
+    for index in range(runner_count):
+        assert managed_host_keepalive.touch(f"runner-{index}")
+    assert expiry_checks <= runner_count
+    assert len(submitted) == 2 * runner_count
+
+    expiry_checks = 0
+    managed_host_keepalive._prune_throttle(now + 20.5)
+    assert expiry_checks == runner_count
+    assert not managed_host_keepalive._last_kept
+    assert not managed_host_keepalive._inflight
 
 
 @pytest.mark.parametrize(
