@@ -2077,8 +2077,9 @@ def _pr_json_outcome(
 _ENTITY_TAG = re.compile(r'(?:W/)?"[\x21\x23-\x7e]*"')
 _HTTP_STATUS = re.compile(r"HTTP/[0-9.]+ (\d{3})")
 _MAX_ETAG_LENGTH = 512
-# All of a read's probes run at once and share this budget, and none run when less of the
-# read's deadline is left, so slow REST answers cost the read at most this, never its own time.
+# All of a read's probes run at once within this budget, which comes out of the read's own
+# deadline; none run when less than twice it is left, so slow REST answers can delay the read
+# by up to this and leave it at least this much of its deadline.
 _PROBE_TIMEOUT_SECONDS = 3.0
 _PROBE_MIN_DEADLINE_SECONDS = 2 * _PROBE_TIMEOUT_SECONDS
 
@@ -2125,6 +2126,73 @@ def _run_probes(
         return [future.result() for future in futures]
 
 
+# Selects a list's ``total_count``; a list answer (``[...]``) has none, and jq errors on it.
+_PROBE_TOTAL_COUNT = 'if type == "object" then .total_count // empty else empty end'
+
+
+@contextmanager
+def etag_read_pass(
+    root: str,
+    reference: PullRequestRef,
+    *,
+    kind: str = "",
+    endpoints: list[str] | None = None,
+    reuse_seconds: float = github_etag_reads.REUSE_SECONDS,
+) -> Iterator[github_etag_reads.Pass | None]:
+    """Probe GitHub's REST API with the last ETags before a read, with ``github_etag_reads`` on.
+
+    Yields ``None`` when no probe runs: the flag is off, the host unknown, gh can't name the
+    account, or little of the read's deadline is left. Otherwise it yields the pass, whose
+    ``data`` is a copy of the kept read when every probe answered 304, and runs the block as
+    the account the probes asked as, so a read made in it can be kept with
+    :func:`github_etag_reads.keep`.
+
+    :param kind: Which read, for a read other than the info read; kept reads are per kind.
+    """
+    if not github_etag_reads.enabled() or not _known_github_host(reference.host):
+        yield None
+        return
+    # ETags and comment rights are one account's; pin gh's active one when none is chosen.
+    token = _pr_token(root, reference)
+    if token is None and not _in_sandbox():
+        token = _gh_active_token(root, reference.host)
+        if token is None:
+            yield None
+            return
+    # Checked after the account lookup, which spends the same deadline.
+    deadline = _gh_deadline.get()
+    now = time.monotonic()
+    if deadline is not None and deadline - now < _PROBE_MIN_DEADLINE_SECONDS:
+        yield None
+        return
+    probes_end = now + _PROBE_TIMEOUT_SECONDS
+    digest = hashlib.sha256(token.encode()).hexdigest() if token else ""
+    key = (reference.url, digest, kind) if kind else (reference.url, digest)
+    host = _host_args(root, reference)
+
+    def ask(endpoint: str, etag: str | None) -> github_etag_reads.ProbeAnswer:
+        condition = ["-H", f"If-None-Match: {etag}"] if etag else []
+        argv = ["api", *host, "--include", *condition, endpoint, "--jq", _PROBE_TOTAL_COUNT]
+        return _probe_answer(_gh(argv, cwd=root, token=token, timeout=_PROBE_TIMEOUT_SECONDS))
+
+    binding = _bound_pr_token.set((reference.url, token))
+    try:
+        # A probe cut short by this budget doesn't mark the read as timed out.
+        with _gh_deadline_scope(probes_end if deadline is None else min(deadline, probes_end)):
+            read = github_etag_reads.probe(
+                key,
+                reference.repository,
+                reference.number,
+                ask,
+                _run_probes,
+                endpoints=endpoints,
+                reuse_seconds=reuse_seconds,
+            )
+        yield read
+    finally:
+        _bound_pr_token.reset(binding)
+
+
 def _pr_json_unless_unchanged(
     root: str, reference: PullRequestRef, fields: str
 ) -> tuple[dict[str, Any] | None, PrReadOutcome]:
@@ -2135,44 +2203,20 @@ def _pr_json_unless_unchanged(
     :data:`github_etag_reads.REUSE_SECONDS` of the read they were kept with, that read
     answers. Any change, failure or rate limit reads as before. Off, it is exactly that read.
     """
-    if not github_etag_reads.enabled() or not _known_github_host(reference.host):
-        return _pr_json_outcome(root, reference, fields)
-    # ETags and comment rights are one account's; pin gh's active one when none is chosen.
-    token = _pr_token(root, reference)
-    if token is None and not _in_sandbox():
-        token = _gh_active_token(root, reference.host)
-        if token is None:
-            return _pr_json_outcome(root, reference, fields)
-    # Checked after the account lookup, which spends the same deadline.
-    deadline = _gh_deadline.get()
-    now = time.monotonic()
-    if deadline is not None and deadline - now < _PROBE_MIN_DEADLINE_SECONDS:
-        return _pr_json_outcome(root, reference, fields)
-    probes_end = now + _PROBE_TIMEOUT_SECONDS
-    key = (reference.url, hashlib.sha256(token.encode()).hexdigest() if token else "")
-    host = _host_args(root, reference)
-
-    def ask(endpoint: str, etag: str | None) -> github_etag_reads.ProbeAnswer:
-        condition = ["-H", f"If-None-Match: {etag}"] if etag else []
-        argv = ["api", *host, "--include", *condition, endpoint, "--jq", ".total_count // empty"]
-        return _probe_answer(_gh(argv, cwd=root, token=token, timeout=_PROBE_TIMEOUT_SECONDS))
-
-    binding = _bound_pr_token.set((reference.url, token))
-    try:
-        # A probe cut short by this budget doesn't mark the read as timed out.
-        with _gh_deadline_scope(probes_end if deadline is None else min(deadline, probes_end)):
-            read = github_etag_reads.probe(
-                key, reference.repository, reference.number, ask, _run_probes
-            )
-        if read.data is not None:
+    with etag_read_pass(root, reference) as read:
+        if read is not None and read.data is not None:
             return read.data, _PR_ANSWERED
         data, outcome = _pr_json_outcome(root, reference, fields)
-    finally:
-        _bound_pr_token.reset(binding)
-    if data is not None:
-        # GitHub works out mergeability after a push or a base move; read again until it has.
+    if read is not None and data is not None:
+        # GitHub works out an open PR's mergeability after a push or a base move; read again
+        # until it has. A merged or closed PR stays UNKNOWN, with nothing left to settle.
         merge_state = data.get("mergeStateStatus")
-        unknown = isinstance(merge_state, str) and merge_state.upper() == "UNKNOWN"
+        state = data.get("state")
+        unknown = (
+            isinstance(merge_state, str)
+            and merge_state.upper() == "UNKNOWN"
+            and not (isinstance(state, str) and state.upper() in ("MERGED", "CLOSED"))
+        )
         github_etag_reads.keep(
             read,
             data,

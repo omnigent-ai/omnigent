@@ -273,6 +273,10 @@ the header menu), and each place is a separate entry point.
   role's **Remove** button to keep an ordered list of up to five reviewers.
   Any selected reviewer can approve changes; tickets entering review go to the
   first listed role. Additional reviewers must be roles created by a person.
+  On a project whose Factory was first turned on since the Lead could, the Lead's
+  own session can also choose them, once, with its `reviewer_set` tool, as
+  `/setup-project` does. Any choice of reviewers, or deleting a reviewing role, ends
+  that, and on older projects the owner chooses them here.
   Removing one preserves the remaining order. With an automatic review stage,
   removing all shows **No reviewer set** because automatic handoffs need an
   explicit role; a project without that stage shows **Project owner only**.
@@ -292,7 +296,7 @@ the header menu), and each place is a separate entry point.
   with **Reviewer setup**: the configured reviewers or **No reviewer set**. When
   one is missing, it offers the owner **Choose an existing role**; selecting one
   writes immediately through the existing reviewer setting.
-  While a review project has no reviewer, the owner, who alone sets reviewers,
+  While a review project has no reviewer, the owner, who sets reviewers,
   sees a dot on the rail's **Team** tab (on phones, on the header's ⋯ menu and
   its **Team** item). For that, Board opening reads the project's roles, for the
   owner only. The Team tool then starts with a **No reviewer set** notice whose
@@ -906,8 +910,9 @@ the header menu), and each place is a separate entry point.
   them. If the proposals fail to load, the alert's **Try again** reads them again
   and lists them. Proposals still listed after an Accept are marked as predating
   it and can't be accepted (`web/src/projectHome/FactoryMandateDialog.test.tsx`).
-  One a newer proposal from the same session replaced offers only **Dismiss**, as
-  in the chat card, and the server refuses to accept it.
+  When a session proposes again, the server resolves its earlier waiting proposal as
+  replaced, so only the newest is listed and counted, and the owner has nothing to
+  dismiss. One an older server still lists as replaced is left out too.
   While proposals wait, the owner and Managers see their count on the menu's
   **Edit mandate** and on Rules → Mandate's **Edit mandate**, and a dot on ⋯; the
   count re-reads every minute and clears as each one is accepted or dismissed.
@@ -917,10 +922,11 @@ the header menu), and each place is a separate entry point.
   project, shows it rendered with **What changed** (not for a first mandate), and
   lets the owner and Managers **Accept**, **Edit** then **Save as mandate**, or
   **Dismiss**; others read it. It reads Waiting for review, Replaced by a newer
-  proposal (Dismiss only), Accepted, Accepted with edits (pointing to Edit mandate),
-  Dismissed, or No longer waiting; once resolved its text folds under **Proposed
-  text**. An edit closed because the proposal was replaced or resolved elsewhere
-  offers **Copy your edits**. Outcomes are kept 30 days. An invalid block, or an
+  proposal, Accepted, Accepted with edits (pointing to Edit mandate), Dismissed, or
+  No longer waiting; once resolved, replaced included, it offers no actions and its
+  text folds under **Proposed text**. An edit closed because the proposal was
+  replaced or resolved elsewhere offers **Copy your edits**. Outcomes are kept 30
+  days. An invalid block, or an
   id unknown to the project, stays a code block, and the `mandate_propose` call
   stays a tool row
   (`web/src/components/blocks/MandateProposalCard.test.tsx`). Resolving it in either
@@ -964,6 +970,12 @@ the header menu), and each place is a separate entry point.
   floating new-session composer with its toolbar **Close** control or Escape;
   dismissal returns to the board without starting a session. Phones use the
   existing full-screen composer.
+  Personal project boards show one card per session family by default, in its
+  most urgent member's lane with an "N nested" note. Turn on **Cards for nested
+  sessions** in Settings → General → Projects (per device, off by default) to
+  give each nested session its own card in its own lane, naming its family head;
+  open boards regroup at once (`web/src/projectHome/projectKanban.test.ts`,
+  `tests/e2e_ui/sessions/test_project_kanban_nested_cards.py`).
 
 - For an opted-in Factory project with automations on, choose **Automations** in the
   board's tool rail (`?tool=automations`), or on a phone open the project's ⋯ menu and

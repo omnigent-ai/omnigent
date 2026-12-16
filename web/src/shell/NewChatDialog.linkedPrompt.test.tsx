@@ -295,13 +295,13 @@ describe("embedded prompt link", () => {
       fireEvent.click(await screen.findByRole("button", { name: /^Build a feature/ }));
       expect(composer()).toHaveValue(
         "Build a feature. Turn an idea into working code, from the first plan to a feature ready to ship." +
-          "\n\nHelp me scope the work and make a plan before making changes.",
+          " Help me scope the work and make a plan before making changes.",
       );
       fireEvent.click(screen.getByRole("button", { name: /^Explore codebase/ }));
       const draft = (composer() as HTMLTextAreaElement).value;
       expect(draft).toBe(
         "Explore codebase. Find your way around a repo and understand how the pieces fit together." +
-          "\n\nHelp me scope the work and make a plan before making changes.",
+          " Help me scope the work and make a plan before making changes.",
       );
       expect(composer()).toHaveFocus();
       rerender(<Landing visit={2} />);

@@ -2048,6 +2048,26 @@ def _targeted_elicitation_event(
     return mirrored
 
 
+def _untargeted_elicitation_event(event: dict[str, Any]) -> dict[str, Any]:
+    """
+    Return ``event`` without an externally supplied ``params.target_session_id``.
+
+    Runner streams are not trusted to name a resolve target; only
+    :func:`_targeted_elicitation_event` sets one.
+
+    :param event: ``response.elicitation_request`` event received from
+        outside the server, e.g. from a runner stream.
+    :returns: ``event`` itself when it names no target, else a shallow
+        copy whose ``params`` omit the target.
+    """
+    params = event.get("params")
+    if not isinstance(params, dict) or params.get("target_session_id") is None:
+        return event
+    untargeted = dict(event)
+    untargeted["params"] = {k: v for k, v in params.items() if k != "target_session_id"}
+    return untargeted
+
+
 def _ancestor_session_ids(
     conv_store: ConversationStore,
     session_id: str,
@@ -11031,6 +11051,15 @@ def _build_actor(user_id: str | None) -> dict[str, str] | None:
     return {"run_as": user_id}
 
 
+# Tool calls whose forwarded session cwd reaches the policies, for worktree_guard.
+CWD_PLACED_TOOLS = frozenset({"apply_patch", "write_text_file"})
+
+# Tool-argument strings at or under this many characters are decoded on the request
+# path; larger ones ride through as ``{"input": ...}`` text so one C parse can't
+# hold the event loop. Free-form patch text fails decoding immediately regardless.
+_TOOL_ARGUMENT_DECODE_MAX_CHARS = 64 * 1024
+
+
 def _build_evaluation_context(
     phase: Phase,
     data: dict[str, Any] | str,
@@ -11081,10 +11110,26 @@ def _build_evaluation_context(
         raw_tool_name = structured_data.get("name")
         tool_name = raw_tool_name if isinstance(raw_tool_name, str) else ""
         raw_args = structured_data.get("arguments")
+        # String arguments are kept, so a freeform tool's input (Codex's apply_patch
+        # text) still reaches the policies, with the forwarded session cwd.
         args = raw_args if isinstance(raw_args, dict) else {}
+        if isinstance(raw_args, str) and len(raw_args) <= _TOOL_ARGUMENT_DECODE_MAX_CHARS:
+            try:
+                decoded = json.loads(raw_args)
+            except (ValueError, RecursionError):
+                decoded = None
+            args = decoded if isinstance(decoded, dict) else {"input": raw_args}
+        elif isinstance(raw_args, str):
+            args = {"input": raw_args}
+        tool_call_content: dict[str, Any] = {"name": tool_name, "arguments": args}
+        raw_cwd = structured_data.get("cwd")
+        # Only the write tools whose absolute paths worktree_guard places get it, so
+        # policies that read every event's data (the prompt classifier) see no new field.
+        if isinstance(raw_cwd, str) and raw_cwd and tool_name in CWD_PLACED_TOOLS:
+            tool_call_content["cwd"] = raw_cwd
         return EvaluationContext(
             phase=phase,
-            content={"name": tool_name, "arguments": args},
+            content=tool_call_content,
             tool_name=tool_name or None,
             actor=actor,
             model=hook_model,

@@ -27,7 +27,7 @@ from fastapi import (
     WebSocketException,
     status,
 )
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 from pydantic import ValidationError
 from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.requests import HTTPConnection
@@ -3517,7 +3517,7 @@ def register_core_routes(
         pinned: bool = Query(default=False),
         expand_families: bool = Query(default=False),
         visibility: str = Query(default="all", pattern="^(all|mine|shared|archived)$"),
-    ) -> dict[str, Any]:
+    ) -> Response:
         """
         List sessions with cursor-based pagination.
 
@@ -3838,13 +3838,21 @@ def register_core_routes(
             )
             items = [item for item in items if item.id not in hidden]
         result = PaginatedList(
-            data=[item.model_dump(exclude_none=True) for item in items],
+            # Preserve FastAPI's SQLAlchemy-prefix label filtering without
+            # recursively re-encoding every field of these JSON-ready rows.
+            data=[
+                item.model_dump(
+                    exclude_none=True,
+                    exclude={"labels": {key for key in item.labels if key.startswith("_sa")}},
+                )
+                for item in items
+            ],
             first_id=page.first_id,
             last_id=page.last_id,
             has_more=page.has_more,
         ).model_dump()
         result["page_boundary"] = reads.page_boundary
-        return result
+        return JSONResponse(content=result)
 
     def _comments_fingerprints_sync(
         conv_ids: list[str],

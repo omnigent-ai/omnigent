@@ -66,7 +66,7 @@ pytestmark = pytest.mark.asyncio
 #: How a native harness names a Factory tool.
 NATIVE_PREFIX = f"mcp__omnigent__{FACTORY_MCP_SERVICE}__"
 #: The owner-in-person identity actions no tool may offer.
-OWNER_IN_PERSON = ("delete", "retire", "restore", "router", "reviewer")
+OWNER_IN_PERSON = ("delete", "retire", "restore", "router")
 SHA = "0123456789abcdef0123456789abcdef01234567"
 
 
@@ -148,6 +148,8 @@ async def test_tool_names_fit_native_harnesses_and_leave_owner_actions_out() -> 
         assert re.fullmatch(r"[a-z][a-z_]*", name) and not name.startswith("sys_"), name
         assert len(NATIVE_PREFIX + name) <= 64, name
         assert not any(action in name for action in OWNER_IN_PERSON), name
+    # Choosing reviewers stays a person's too, but for the Lead's one first choice.
+    assert [name for name in names if "reviewer" in name] == ["reviewer_set"]
     for tool in TOOLS:
         if tool.name.startswith("identity_") and tool.name != "identity_session":
             text = tool.description + json.dumps(tool.arguments.model_json_schema())

@@ -15375,11 +15375,10 @@ def pane_split(direction: str | None, parent_pane: str) -> None:
         parent_pane,
     ]
     picker_cmd = " ".join(shlex.quote(p) for p in picker_argv)
-    # Resolve the parent pane's working directory and pass it via
-    # ``-c`` so the new pane inherits the same cwd. Without this,
-    # tmux's ``split-window`` / ``new-window`` defaults to the
-    # tmux server's cwd (often the user's HOME), which means
-    # relative agent paths in the parent's launch argv (e.g.
+    # Resolve the parent pane's working directory so the new pane inherits
+    # the same cwd. Without this, tmux's ``split-window`` / ``new-window``
+    # defaults to the tmux server's cwd (often the user's HOME), which
+    # means relative agent paths in the parent's launch argv (e.g.
     # ``examples/databricks_coding_agent.yaml``) don't resolve in
     # the new pane and the spawned REPL exits with "agent path
     # not found" within seconds.
@@ -15389,13 +15388,17 @@ def pane_split(direction: str | None, parent_pane: str) -> None:
         text=True,
         check=False,
     ).stdout.strip()
-    cwd_args = ["-c", parent_cwd] if parent_cwd else []
+    # Not passed as ``-c``: tmux expands formats in it, so a directory name such as ``#(cmd)``
+    # would run as a tmux job. A command client with no session gives new panes its own cwd.
+    if parent_cwd:
+        with contextlib.suppress(OSError):
+            os.chdir(parent_cwd)
     if direction == "v":
-        argv = ["tmux", "split-window", "-v", "-t", parent_pane, *cwd_args, picker_cmd]
+        argv = ["tmux", "split-window", "-v", "-t", parent_pane, picker_cmd]
     elif direction == "h":
-        argv = ["tmux", "split-window", "-h", "-t", parent_pane, *cwd_args, picker_cmd]
+        argv = ["tmux", "split-window", "-h", "-t", parent_pane, picker_cmd]
     else:  # "w"
-        argv = ["tmux", "new-window", *cwd_args, picker_cmd]
+        argv = ["tmux", "new-window", picker_cmd]
     os.execvp("tmux", argv)
 
 

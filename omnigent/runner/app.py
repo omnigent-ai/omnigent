@@ -589,6 +589,55 @@ def _version_supports_waiting_status(server_version: str) -> bool:
         return False
 
 
+async def _start_codex_relay_for_inbound_transfer(
+    session_id: str,
+    *,
+    server_client: httpx.AsyncClient | None,
+    session_labels: Mapping[str, str] | None,
+    ensure_comment_relay: Callable[..., Awaitable[None]],
+) -> None:
+    """
+    Start the tool relay of a Codex session whose terminal transfers in.
+
+    Such a session skips auto-create, which is what starts the relay. The
+    bridge then advertises the previous session's relay, which policy hooks
+    refuse, so every hook pays the direct route until a web turn arrives.
+
+    :param session_id: Newly-bound session id, e.g. ``"conv_new"``.
+    :param server_client: Omnigent client to resolve the bridge id label;
+        ``None`` without ``session_labels`` leaves the bridge unknown, so no
+        relay starts.
+    :param session_labels: Labels supplied by the initialization envelope.
+        ``None`` selects the labels callback.
+    :param ensure_comment_relay: The runner's relay starter.
+    :returns: None.
+    """
+    from omnigent.harnesses.codex_native.bridge import (
+        CODEX_NATIVE_BRIDGE_ID_LABEL_KEY,
+    )
+    from omnigent.harnesses.codex_native.bridge import (
+        bridge_dir_for_bridge_id as codex_bridge_dir_for_bridge_id,
+    )
+
+    labels = session_labels
+    if labels is None:
+        if server_client is None:
+            return
+        labels = await _session_labels_for_runner_spawn(
+            server_client=server_client,
+            session_id=session_id,
+        )
+    bridge_dir = codex_bridge_dir_for_bridge_id(
+        labels.get(CODEX_NATIVE_BRIDGE_ID_LABEL_KEY) or session_id
+    )
+    _logger.info(
+        "Starting the Codex tool relay for a session whose terminal transfers in: session=%s",
+        session_id,
+        extra={"session_id": session_id},
+    )
+    await ensure_comment_relay(session_id, explicit_bridge_dir=bridge_dir, await_notify=False)
+
+
 async def _get_server_version(server_client: httpx.AsyncClient) -> str | None:
     """
     Resolve the server's version via a one-time ``GET /api/version`` probe.
@@ -3741,6 +3790,7 @@ def create_runner_app(
             _launch_resolve_spec: (
                 Callable[[], Awaitable[AgentSpec | ResolvedSpec | None]] | None
             ) = None
+            _codex_transfer_inbound = False
 
             if harness_name == "claude-native":
 
@@ -3840,6 +3890,7 @@ def create_runner_app(
             elif harness_name == "codex-native":
 
                 async def _codex_pre_launch(has_terminal: bool) -> PreLaunchResult:
+                    nonlocal _codex_transfer_inbound
                     needs = (
                         init_context.envelope is not None
                         or await _codex_session_needs_runner_terminal(server_client, session_id)
@@ -3859,6 +3910,7 @@ def create_runner_app(
                             extra={"session_id": session_id},
                         )
                         if inbound:
+                            _codex_transfer_inbound = True
                             return PreLaunchResult(skip=True)
                     if not needs and not has_terminal:
                         _logger.info(
@@ -3992,6 +4044,31 @@ def create_runner_app(
                     _relay_task = asyncio.create_task(
                         _start_claude_relay_early(),
                         name=f"claude-comment-relay:{session_id}",
+                    )
+                _relay_task.add_done_callback(_background_tasks.discard)
+                _background_tasks.add(_relay_task)
+            elif _codex_transfer_inbound:
+
+                async def _start_codex_relay_early() -> None:
+                    try:
+                        await _start_codex_relay_for_inbound_transfer(
+                            session_id,
+                            server_client=server_client,
+                            session_labels=init_context.labels,
+                            ensure_comment_relay=_ensure_comment_relay_started,
+                        )
+                    except Exception:
+                        _logger.exception(
+                            "Failed to start the comment relay for transferred session %s",
+                            session_id,
+                            extra={"session_id": session_id},
+                        )
+
+                # In the background for the same reason as the Claude relay above.
+                with scheduled_run_scope(None, session_id=session_id):
+                    _relay_task = asyncio.create_task(
+                        _start_codex_relay_early(),
+                        name=f"codex-comment-relay:{session_id}",
                     )
                 _relay_task.add_done_callback(_background_tasks.discard)
                 _background_tasks.add(_relay_task)

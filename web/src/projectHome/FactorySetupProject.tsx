@@ -15,7 +15,7 @@ import { projectOpenLeadSearch } from "./projectHomeNavigation";
 import { useFactoryLead, useFactoryLeadSession, useFactoryLeadStart } from "./useFactoryLead";
 import { usePendingMandateProposalsState } from "./usePendingMandateProposals";
 
-/** The Lead skill that drafts a new project's mandate with its owner. */
+/** The Lead skill that drafts a new project's mandate and sets up its team with its owner. */
 export const SETUP_PROJECT_SKILL = "setup-project";
 
 /** A project still needs setup while it has no mandate and its team is just the Lead. */
@@ -141,8 +141,8 @@ export function FactorySetupProject({
         placement === "board" ? "mx-4 mb-3 px-4 py-3" : "px-3 py-2",
       )}
     >
-      <p className="min-w-0 flex-1 text-sm text-muted-foreground">
-        The Lead can draft this project’s goals, scope and review rules with you.
+      <p className="min-w-0 flex-1 text-sm text-pretty text-muted-foreground">
+        The Lead can draft this project’s goals and scope, and set up its team, with you.
       </p>
       <Button size="sm" loading={busy} onClick={() => void setUp()}>
         Set up my project
