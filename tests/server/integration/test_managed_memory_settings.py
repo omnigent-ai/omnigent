@@ -483,50 +483,6 @@ def test_feature_off_does_not_query_preferences_and_launch_headers_distinguish_o
         event.remove(engine, "before_cursor_execute", record)
 
 
-@pytest.mark.parametrize("native_setting", ["0", "1", None])
-def test_native_launch_refreshes_preference_and_preserves_inherited_native_memory(
-    memory_settings_server, monkeypatch, native_setting
-):
-    server = memory_settings_server
-    if native_setting is None:
-        monkeypatch.delenv("CLAUDE_CODE_DISABLE_AUTO_MEMORY", raising=False)
-    else:
-        monkeypatch.setenv("CLAUDE_CODE_DISABLE_AUTO_MEMORY", native_setting)
-    spec = AgentSpec(spec_version=1, memory_preference_available=True)
-
-    async def run():
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=server.app),
-            base_url="http://test",
-            headers={
-                RUNNER_TUNNEL_TOKEN_HEADER: server.runner_headers[RUNNER_TUNNEL_TOKEN_HEADER]
-            },
-        ) as client:
-            server.client.put("/v1/settings/managed-memory", json={"enabled": False})
-            opted_out = await _session_memory_opted_out(spec, client, server.session_id)
-            assert opted_out is True
-            assert await _claude_auto_memory_env(spec, client, opted_out=opted_out) == {}
-            client.headers["x-test-user"] = _OTHER_EMAIL
-            assert await _codex_own_memory_launch(spec, client, session_id=server.session_id) == (
-                [],
-                None,
-            )
-            del client.headers["x-test-user"]
-            server.client.put("/v1/settings/managed-memory", json={"enabled": True})
-            opted_out = await _session_memory_opted_out(spec, client, server.session_id)
-            assert opted_out is False
-            assert await _claude_auto_memory_env(spec, client, opted_out=opted_out) == {}
-
-    with pytest.raises(OmnigentError) as error:
-        server.client.get(
-            "/v1/settings/managed-memory",
-            headers={**server.runner_headers, RUNNER_TUNNEL_TOKEN_HEADER: "unbound"},
-        )
-    assert error.value.code == ErrorCode.FORBIDDEN
-
-    asyncio.run(run())
-
-
 def test_bundle_only_advertises_usable_preferences_and_survives_errors(memory_settings_server):
     server = memory_settings_server
     path = f"/v1/sessions/{server.session_id}/agent/contents"

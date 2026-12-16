@@ -10,11 +10,17 @@ import pytest
 from fastapi import FastAPI
 
 from omnigent.memory_availability import MEMORY_HEADER, MEMORY_SEARCH_HEADER
-from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
+from omnigent.runner.native.orchestration import (
+    _claude_auto_memory_env,
+    _codex_own_memory_launch,
+    _session_memory_opted_out,
+)
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ, UnifiedAuthProvider
 from omnigent.server.feature_flags import FEATURES_ENV_VAR, resolve_feature_flags
+from omnigent.spec.types import AgentSpec
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -80,6 +86,51 @@ async def _write(client: httpx.AsyncClient, headers: dict[str, str], path: str, 
     return await client.put(
         "/v1/memory/entry", json={"path": path, "content": content}, headers=headers
     )
+
+
+@pytest.mark.parametrize("native_setting", ["0", "1", None])
+async def test_native_launch_refreshes_preference_and_preserves_inherited_native_memory(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    native_setting: str | None,
+):
+    if native_setting is None:
+        monkeypatch.delenv("CLAUDE_CODE_DISABLE_AUTO_MEMORY", raising=False)
+    else:
+        monkeypatch.setenv("CLAUDE_CODE_DISABLE_AUTO_MEMORY", native_setting)
+    session = await _create_session_as(auth_client, "", "alice")
+    session_id = session["id"]
+    runner_headers = _bind_runner(db_uri, session_id)
+    spec = AgentSpec(spec_version=1, memory_preference_available=True)
+    response = await auth_client.get(
+        "/v1/settings/managed-memory",
+        headers={
+            ORCHESTRATION_SOURCE_HEADER: session_id,
+            RUNNER_TUNNEL_TOKEN_HEADER: "unbound",
+        },
+    )
+    assert response.status_code == 403
+
+    assert (
+        await auth_client.put(
+            "/v1/settings/managed-memory", headers=ALICE, json={"enabled": False}
+        )
+    ).status_code == 200
+    auth_client.headers.update(runner_headers)
+    opted_out = await _session_memory_opted_out(spec, auth_client, session_id)
+    assert opted_out is True
+    assert await _claude_auto_memory_env(spec, auth_client, opted_out=opted_out) == {}
+    auth_client.headers.update(BOB)
+    assert await _codex_own_memory_launch(spec, auth_client, session_id=session_id) == ([], None)
+    del auth_client.headers["X-Forwarded-Email"]
+    assert (
+        await auth_client.put("/v1/settings/managed-memory", headers=ALICE, json={"enabled": True})
+    ).status_code == 200
+    opted_out = await _session_memory_opted_out(spec, auth_client, session_id)
+    assert opted_out is False
+    expected = {} if native_setting is not None else {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
+    assert await _claude_auto_memory_env(spec, auth_client, opted_out=opted_out) == expected
 
 
 async def test_owner_writes_reads_lists_and_deletes(auth_client: httpx.AsyncClient):
