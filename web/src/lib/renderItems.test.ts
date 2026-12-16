@@ -4193,6 +4193,69 @@ describe("buildBubbles — incremental reuse cache", () => {
     expect(bubbles).toHaveLength(1);
     expect((bubbles[0] as Extract<Bubble, { kind: "assistant" }>).lifecycle).toBe("cancelled");
   });
+
+  it("reuses a cancelled turn as the next preview grows but invalidates changed interruptions", () => {
+    const cache = createBubbleCache();
+    const streaming: ActiveResponse = { responseId: "resp_2", state: "streaming", error: null };
+    const interrupted = ["resp_1"];
+    const history: AnyBlock[] = [
+      userBlock("u1", "resp_1"),
+      {
+        type: "tool_group",
+        ctx: ctx({ itemId: "tool_1", responseId: "resp_1" }),
+        executions: [mkExec("Read", "call_1")],
+        iteration: 0,
+      },
+      userBlock("u2", "resp_2"),
+    ];
+    const blocks = [...history, doneBlock("live:a2", "resp_2", "Hel")];
+    buildBubbles(blocks, streaming, cache, [], true);
+    const cancelled = buildBubbles(blocks, streaming, cache, interrupted, true);
+    expect(cancelled[1]).toMatchObject({ lifecycle: "cancelled", items: [{ state: "cancelled" }] });
+
+    const updated = [...history, doneBlock("live:a2", "resp_2", "Hello")];
+    const next = buildBubbles(updated, streaming, cache, [...interrupted], true);
+    expect(next[1]).toBe(cancelled[1]);
+    expect(next).toEqual(buildBubbles(updated, streaming, undefined, interrupted, true));
+    expect(buildBubbles(updated, streaming, cache, [], true)).toEqual(
+      buildBubbles(updated, streaming, undefined, [], true),
+    );
+  });
+
+  it("reuses interrupted history on text deltas and rebuilds it on a new interruption", () => {
+    const cache = createBubbleCache();
+    const streaming: ActiveResponse = { responseId: "resp_3", state: "streaming", error: null };
+    const blocks = [
+      doneBlock("a1", "resp_1", "stopped"),
+      userBlock("u2", "resp_2"),
+      doneBlock("a2", "resp_2", "partial"),
+      userBlock("u3", "resp_3"),
+      chunk("resp_3", "Hel"),
+    ];
+    const before = buildBubbles(blocks, streaming, cache, ["resp_1"]);
+    const more = [...blocks, chunk("resp_3", "lo")];
+    const next = buildBubbles(more, streaming, cache, ["resp_1"]);
+    expect(next[0]).toBe(before[0]);
+    expect(next).toEqual(buildBubbles(more, streaming, undefined, ["resp_1"]));
+    const changed = buildBubbles(more, streaming, cache, ["resp_2"]);
+    expect(changed[0]).toMatchObject({ lifecycle: "completed" });
+    expect(changed[2]).toMatchObject({ lifecycle: "cancelled" });
+  });
+
+  it("keeps a steered reply expanded after interruption when the next prompt arrives", () => {
+    const cache = createBubbleCache();
+    const interrupted = ["resp_1"];
+    const blocks = [
+      doneBlock("a1", "resp_1", "working"),
+      userBlock("steer", "resp_1"),
+      doneBlock("a2", "resp_1", "partial"),
+    ];
+    buildBubbles(blocks, null, cache, interrupted);
+    const next = [...blocks, userBlock("follow-up", "resp_2")];
+    expect(buildBubbles(next, null, cache, interrupted)).toEqual(
+      buildBubbles(next, null, undefined, interrupted),
+    );
+  });
 });
 
 describe("buildBubbles — workedForS turn duration", () => {
