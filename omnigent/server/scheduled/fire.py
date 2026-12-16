@@ -1835,6 +1835,25 @@ async def _ends_unreachable_streak(
         return False
 
 
+# A run's startup lease must outlast the pause by this much, so it can still record why.
+_PAUSE_LEASE_MARGIN_S = 10
+
+
+def _run_still_starting(deps: FireDeps, run_id: str) -> bool:
+    """Whether *run_id* still holds its startup, long enough to record the pause after it.
+
+    A legacy timer's run has no row until it finishes, and nothing recovers it.
+    """
+    run = deps.scheduled_task_store.get_run(run_id)
+    if run is None:
+        return True
+    if run.status != "starting":
+        return False
+    return (
+        run.lease_expires_at is None or run.lease_expires_at > time.time() + _PAUSE_LEASE_MARGIN_S
+    )
+
+
 async def _pause_for_unreachable_session(deps: FireDeps, task: ScheduledTask, run_id: str) -> bool:
     """Pause *task*, whose continued session stays unreachable; return whether it paused.
 
@@ -1843,6 +1862,8 @@ async def _pause_for_unreachable_session(deps: FireDeps, task: ScheduledTask, ru
     run dispatched is left as it is, so an owner's fix isn't undone by a stale run.
     The streak is checked again while the task is locked: a run ends only under that
     lock, so one that delivered its prompt since the first check keeps the task active.
+    So is this run's own startup lease: recovery also ends a run under that lock, so a
+    run whose lease expired or was recovered never pauses the task without recording why.
     """
     claimed_target = (task.session_mode, task.session_id, task.execution_target)
 
@@ -1855,6 +1876,10 @@ async def _pause_for_unreachable_session(deps: FireDeps, task: ScheduledTask, ru
         if not _earlier_runs_unreachable(deps, current, run_id):
             raise OmnigentError(
                 "Another run ended the automation's failures", code=ErrorCode.CONFLICT
+            )
+        if not _run_still_starting(deps, run_id):
+            raise OmnigentError(
+                "This run's startup lease expired or was recovered", code=ErrorCode.CONFLICT
             )
 
     try:

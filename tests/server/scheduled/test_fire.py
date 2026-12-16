@@ -272,6 +272,19 @@ class FakeScheduledTaskStore:
         )
         return None
 
+    def get_run(self, run_id: str) -> ScheduledTaskRun | None:
+        """A recorded run; a legacy fire's run has none until it finishes."""
+        run = next((run for run in self.runs if run["run_id"] == run_id), None)
+        if run is None:
+            return None
+        return ScheduledTaskRun(
+            id=run["run_id"],
+            scheduled_task_id=run["scheduled_task_id"],
+            status=run["status"],
+            scheduled_at=run["scheduled_at"],
+            error_code=run.get("error_code"),
+        )
+
     def list_runs(
         self, scheduled_task_id: str, *, limit: int = 100, **_: Any
     ) -> tuple[list[ScheduledTaskRun], str | None]:
@@ -4766,6 +4779,75 @@ async def test_auto_pause_rechecks_the_streak_while_the_task_is_locked(
     stored = tasks.get(task.id)
     assert stored is not None
     assert stored.state == ("active" if delivered_meanwhile else "paused")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lease", ["held", "expires_too_soon", "expired", "recovered"])
+async def test_auto_pause_needs_the_runs_startup_lease(db_uri: str, lease: str) -> None:
+    """A run whose lease expired or was recovered never pauses without recording why.
+
+    Recovery ends a run under the task's lock too, so the pause sees its outcome.
+    """
+    from sqlalchemy import update as sql_update
+
+    from omnigent.db.db_models import SqlScheduledTaskRun
+    from omnigent.db.enum_codecs import encode_scheduled_task_run_status
+    from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
+
+    session_id = uuid.uuid4().hex
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
+    task = tasks.create(
+        uuid.uuid4().hex,
+        "Keep going",
+        "continue",
+        "FREQ=HOURLY",
+        "alice@example.com",
+        uuid.uuid4().hex,
+        "UTC",
+        session_mode="continue",
+        session_id=session_id,
+    )
+    base = 1_800_000_000
+    for index in range(9):
+        tasks.create_run(
+            f"{index:032x}",
+            task.id,
+            "failed",
+            base + index,
+            conversation_id=session_id,
+            error_code="launch_failed",
+        )
+    current = f"{999:032x}"
+    tasks.create_run(current, task.id, "starting", base + 60, conversation_id=session_id)
+    now = int(time.time())
+    lease_expires_at = {
+        "held": now + 120,
+        "expires_too_soon": now + 2,
+        "expired": now - 1,
+        "recovered": now + 120,
+    }[lease]
+    with tasks._engine.begin() as connection:
+        connection.execute(
+            sql_update(SqlScheduledTaskRun)
+            .where(SqlScheduledTaskRun.id == current)
+            .values(lease_expires_at=lease_expires_at)
+        )
+    if lease == "recovered":
+        # Recovery recorded the run's outcome first.
+        with tasks._engine.begin() as connection:
+            connection.execute(
+                sql_update(SqlScheduledTaskRun)
+                .where(SqlScheduledTaskRun.id == current)
+                .values(status=encode_scheduled_task_run_status("failed"))
+            )
+    deps = SimpleNamespace(scheduled_task_store=tasks)
+
+    paused = await fire_mod._pause_for_unreachable_session(deps, task, current)  # type: ignore[arg-type]
+
+    assert paused is (lease == "held")
+    stored = tasks.get(task.id)
+    assert stored is not None
+    assert stored.state == ("paused" if lease == "held" else "active")
 
 
 @pytest.mark.asyncio
