@@ -1394,7 +1394,7 @@ describe("file path menus across chat output", () => {
     await waitFor(() => expect(copyTextMock).toHaveBeenCalledWith(`${WORKSPACE}/docs/missing.md`));
   });
 
-  it("keeps the native menu for an inline slash command with a URL argument", () => {
+  it("keeps the native menu for inline code containing a URL", () => {
     const command = "/review:post https://example.test/project/pull/123";
     renderMarkdown(`\`${command}\``);
     const code = screen.getByText(command);

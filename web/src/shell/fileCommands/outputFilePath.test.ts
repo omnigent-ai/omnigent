@@ -64,8 +64,8 @@ describe("outputFilePathAtOffset", () => {
     expect(outputFilePathAtOffset(text, text.indexOf("final"))).toBe("src/report:2024:final.ts");
   });
 
-  it("leaves a slash command and its URL argument alone at every offset", () => {
-    const text = "/review:post https://example.test/project/pull/123";
+  it("leaves a URL alone at every offset", () => {
+    const text = "https://example.test/project/pull/123";
     for (let offset = 0; offset <= text.length; offset++) {
       expect(outputFilePathAtOffset(text, offset)).toBeNull();
     }
@@ -75,8 +75,9 @@ describe("outputFilePathAtOffset", () => {
 describe("isOutputFilePath", () => {
   it.each([
     ["/review:post https://example.test/project/pull/123", false],
-    ["/review:post", false],
-    ["/review:post docs/notes.md", false],
+    ["/tmp/notes.md https://example.test/project/pull/123", false],
+    ["docs/notes.md https://example.test/project/pull/123", false],
+    ["/report:final", true],
     ["/tmp/Design Notes.md:12:4", true],
     ["/tmp/name:part.ts", true],
     ["/report:final.ts", true],
