@@ -20,6 +20,7 @@ from uvicorn.main import STARTUP_FAILURE
 
 if TYPE_CHECKING:
     import socket
+    from collections.abc import Iterator
 
 # Seconds uvicorn waits for active connections after SIGTERM before
 # force-closing them. SSE streams drain themselves in
@@ -60,6 +61,22 @@ class ShutdownSignalingServer(uvicorn.server.Server):
         # transport and connections linger past the graceful window.
         await asyncio.sleep(0)
         await super().shutdown(sockets)
+
+    @contextlib.contextmanager
+    def capture_signals(self) -> Iterator[None]:
+        """Write queued log records before uvicorn re-raises a captured signal.
+
+        A re-raised SIGTERM ends the process without ``atexit``, which would
+        drop the background writer's last records (uvicorn's final shutdown
+        lines among them).
+        """
+        from omnigent.process_logging import flush_background_log_writes
+
+        with super().capture_signals():
+            try:
+                yield
+            finally:
+                flush_background_log_writes()
 
 
 def serve(config: uvicorn.Config) -> None:
