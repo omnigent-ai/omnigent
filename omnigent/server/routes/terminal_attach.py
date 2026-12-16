@@ -81,6 +81,7 @@ from starlette import status
 from omnigent.debug_logging import debug_event, set_current_user_id
 from omnigent.errors import OmnigentError
 from omnigent.runtime import (
+    get_runner_router,
     get_runner_ws_factory,
     get_terminal_registry,
 )
@@ -99,6 +100,7 @@ from omnigent.terminals.ws_common import (
     WS_CLOSE_TERMINAL_NOT_FOUND,
     WS_CLOSE_WRONG_REPLICA,
 )
+from omnigent.util.backoff import retry_delay
 
 _logger = logging.getLogger(__name__)
 
@@ -108,8 +110,9 @@ _WS_CLOSE_WRONG_REPLICA: Final[int] = WS_CLOSE_WRONG_REPLICA
 _WS_CLOSE_TRY_AGAIN_LATER: Final[int] = 1013
 # A runner tunnel that dropped; browsers and the CLI both reconnect on it.
 _WS_CLOSE_RUNNER_DROPPED: Final[int] = 1011
-# Poll interval while an await_launch attach waits for a waking runner's tunnel.
+# A rebind or a move to another replica won't wake the original tunnel waiter.
 _RUNNER_WS_RETRY_S: Final[float] = 0.1
+_RUNNER_WS_RETRY_MAX_S: Final[float] = 1.0
 
 
 def create_terminal_attach_router(
@@ -438,20 +441,34 @@ def _log_attach_first_output(session_id: str, terminal_id: str, started_at: floa
 async def _wait_for_runner_ws(ws_factory: Callable[[str], Any], runner_path: str) -> Any:
     """Open the runner WS once its tunnel connects, for a shell create in flight.
 
-    The create may be waking the session's runner, so an unavailable tunnel
-    is retried until :data:`TERMINAL_LAUNCH_ATTACH_WAIT_S` instead of closing.
+    A registration only wakes the wait. Route again to check the current
+    binding and runtime support, even if the original runner came online.
     """
     from omnigent.entities import session_resources
 
     loop = asyncio.get_running_loop()
     deadline = loop.time() + session_resources.TERMINAL_LAUNCH_ATTACH_WAIT_S
+    router = get_runner_router()
+    attempts = 0
     while True:
         try:
             return await asyncio.to_thread(ws_factory, runner_path)
-        except RunnerUnavailableWSError:
-            if loop.time() >= deadline:
+        except RunnerUnavailableWSError as exc:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
                 raise
-            await asyncio.sleep(_RUNNER_WS_RETRY_S)
+            runner_id = exc.runner_id
+        attempts += 1
+        delay = min(
+            remaining,
+            retry_delay(
+                attempts, base_seconds=_RUNNER_WS_RETRY_S, max_seconds=_RUNNER_WS_RETRY_MAX_S
+            ),
+        )
+        if runner_id is not None and router is not None:
+            await router.wait_for_runner(runner_id, timeout_s=delay)
+        else:
+            await asyncio.sleep(delay)
 
 
 def _browser_close_code(code: int | None) -> int:
