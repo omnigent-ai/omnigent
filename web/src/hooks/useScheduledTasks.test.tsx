@@ -1188,6 +1188,55 @@ describe("useScheduledTaskRunPullRequests", () => {
     }
   });
 
+  it("refreshes only the PR pages whose runs or sessions changed", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: false });
+    try {
+      const { wrapper } = makeWrapper();
+      const settled = Array.from({ length: 100 }, (_, index) => ({
+        ...SUCCEEDED_RUN,
+        id: `run_${index}`,
+        conversationId: `session_${index}`,
+      }));
+      const active = [{ ...settled[0]!, status: RUNNING_RUN.status }, ...settled.slice(1)];
+      const list = vi.mocked(api.listScheduledTaskRunPullRequests).mockResolvedValue(page([]));
+      const { rerender } = renderHook(
+        ({ current }) => useScheduledTaskRunPullRequests("st_1", current, true),
+        { wrapper, initialProps: { current: active } },
+      );
+      await tick(0);
+      expect(list).toHaveBeenCalledTimes(5);
+      list.mockClear();
+
+      rerender({ current: settled });
+      await tick(0);
+      expect(list).toHaveBeenCalledExactlyOnceWith("st_1", { limit: 20 });
+      list.mockClear();
+
+      // Two conversations on the third page advance together.
+      const updated = settled.map((run, index) =>
+        index === 40 || index === 59 ? { ...run, conversationUpdatedAt: 1_700_000_900 } : run,
+      );
+      rerender({ current: updated });
+      rerender({ current: [...updated] });
+      await tick(0);
+      expect(list).toHaveBeenCalledExactlyOnceWith("st_1", { limit: 20, after: "run_39" });
+      list.mockClear();
+
+      // A new run shifts every page. Only the new cursors need a read.
+      rerender({ current: [{ ...settled[0]!, id: "new" }, ...updated.slice(0, -1)] });
+      await tick(0);
+      expect(list.mock.calls.map(([, { after }]) => after)).toEqual([
+        undefined,
+        "run_18",
+        "run_38",
+        "run_58",
+        "run_78",
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("keeps the PRs it has when asking again fails, and asks until the server is back", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: false });
     try {

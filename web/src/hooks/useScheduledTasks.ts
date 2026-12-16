@@ -16,7 +16,7 @@ import {
   type InfiniteData,
   type QueryClient,
 } from "@tanstack/react-query";
-import { useEffect, useRef } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import { useNowSelector } from "@/hooks/useNow";
 import { invalidateSessionGrants } from "@/hooks/usePermissions";
 import { LIST_ROW_QUERY_ROOTS } from "@/lib/sessionListCache";
@@ -387,35 +387,47 @@ export function useScheduledTaskRunPullRequests(
   runs: readonly ScheduledTaskRun[] | undefined,
   enabled: boolean,
 ): ReadonlyMap<string, ScheduledTaskRunPullRequests> {
-  const pages: ScheduledTaskRun[][] = [];
-  for (let start = 0; start < (runs?.length ?? 0); start += RUN_STEPS_PAGE) {
-    pages.push((runs ?? []).slice(start, start + RUN_STEPS_PAGE));
-  }
-  const newestUnsettled = hasUnsettledRun(pages[0]);
-  // A run's status or session activity can bring new PRs. The pages ask again
-  // without changing their keys, so a failed answer keeps the PRs already known.
-  const queryClient = useQueryClient();
-  const activity = (runs ?? [])
-    .map((run) => `${run.id}:${run.status}:${run.conversationUpdatedAt ?? ""}`)
-    .join(",");
-  const seenActivity = useRef(activity);
-  useEffect(() => {
-    if (seenActivity.current === activity) return;
-    seenActivity.current = activity;
-    if (enabled) {
-      void queryClient.invalidateQueries({ queryKey: ["scheduled-task-run-pull-requests", id] });
-    }
-  }, [activity, enabled, id, queryClient]);
-  return useQueries({
-    queries: pages.map((page, index) => {
-      const after = index === 0 ? undefined : pages[index - 1]!.at(-1)!.id;
-      return {
+  const pages = useMemo(() => {
+    const history = runs ?? [];
+    const result = [];
+    for (let start = 0; start < history.length; start += RUN_STEPS_PAGE) {
+      const page = history.slice(start, start + RUN_STEPS_PAGE);
+      const after = start === 0 ? undefined : history[start - 1]!.id;
+      result.push({
+        runs: page,
+        after,
         queryKey: [
           "scheduled-task-run-pull-requests",
           id,
           after ?? null,
           page.map((run) => run.id),
         ],
+        activity: page
+          .map((run) => `${run.id}:${run.status}:${run.conversationUpdatedAt ?? ""}`)
+          .join(","),
+      });
+    }
+    return result;
+  }, [id, runs]);
+  const newestUnsettled = hasUnsettledRun(pages[0]?.runs);
+  // Refresh only the affected pages, keeping activity out of the keys so a failed
+  // refresh leaves each page's last known PRs in the cache.
+  const queryClient = useQueryClient();
+  const seenPages = useRef(pages);
+  useEffect(() => {
+    const previous = seenPages.current;
+    seenPages.current = pages;
+    if (!enabled) return;
+    pages.forEach(({ activity, queryKey }, index) => {
+      if (previous[index]?.activity !== activity) {
+        void queryClient.invalidateQueries({ queryKey, exact: true });
+      }
+    });
+  }, [pages, enabled, queryClient]);
+  return useQueries({
+    queries: pages.map(({ runs: page, after, queryKey }, index) => {
+      return {
+        queryKey,
         queryFn: () => listScheduledTaskRunPullRequests(id, { limit: RUN_STEPS_PAGE, after }),
         enabled,
         staleTime: 30_000,
