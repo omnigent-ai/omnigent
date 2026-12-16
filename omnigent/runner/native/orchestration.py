@@ -5379,7 +5379,6 @@ async def _launch_codex_native_tui(
 ) -> _CodexNativeTuiLaunch:
     """Attach a terminal to an app-server without owning its lifecycle."""
     from omnigent.harnesses.codex_native.app_server import (
-        _MIN_BYPASS_HOOK_TRUST_CODEX_VERSION,
         _format_codex_version,
         build_codex_remote_args,
         codex_terminal_env,
@@ -5400,8 +5399,6 @@ async def _launch_codex_native_tui(
         terminal_cli = await _resolve_codex_terminal_cli(
             workspace=workspace, app_server=app_server, resume=thread_id is not None
         )
-    # A wrapper whose version probe failed keeps the app-server's hook-trust decision.
-    hook_trust_version = terminal_cli.codex_cli_version or app_server.codex_cli_version
     codex_remote_args = build_codex_remote_args(
         codex_args=tuple(launch_config.terminal_launch_args or ()),
         thread_id=thread_id,
@@ -5413,12 +5410,6 @@ async def _launch_codex_native_tui(
             "check_for_update_on_startup=false",
         ),
         codex_cli_version=terminal_cli.codex_cli_version,
-        # The runner provisions and trusts these hooks. An unknown CLI version
-        # must not strand a headless session behind an interactive trust prompt.
-        bypass_hook_trust=(
-            hook_trust_version is None
-            or hook_trust_version >= _MIN_BYPASS_HOOK_TRUST_CODEX_VERSION
-        ),
         configured_codex_args=terminal_cli.codex_args,
     )
     configured_codex_command = terminal_cli.command
@@ -6305,12 +6296,6 @@ async def _auto_create_codex_terminal(
         # creating a thread. This TUI runs detached for the web UI, so persist
         # the runner-owned acknowledgements in the private session config.
         trust_project=True,
-        # Codex ignores --dangerously-bypass-hook-trust for the startup
-        # hook-review screen on a persistent ``resume`` attach, which strands a
-        # resumed web session behind the interactive "Hooks need review" prompt.
-        # Persist trust for every merged hook so the review finds nothing to
-        # review. See trust_all_codex_hooks.
-        trust_all_hooks=True,
         # The host-global background janitor reconciles crash-leftover
         # app-servers. A targeted same-session reap remains synchronous only
         # for the resume path where an old writer can block correctness.
@@ -6579,37 +6564,43 @@ async def _auto_create_codex_terminal(
     )
     # Adopt the thread the fresh TUI creates and run the forwarder in the
     # background, so session creation never blocks on TUI startup.
+    forwarder = (
+        _codex_discover_thread_and_forward(
+            session_id=session_id,
+            bridge_dir=bridge_dir,
+            codex_ws_url=codex_ws_url,
+            codex_home=codex_home,
+            workspace=workspace,
+            event_client=event_client,
+            app_server=app_server,
+            terminal_instance=terminal_instance,
+            routing_summary=_codex_launch.summary,
+            login_required=_codex_launch.login_required,
+            thread_start_timeout_seconds=thread_start_timeout_seconds,
+            apply_plan_mode=apply_plan_mode,
+            subagent_router=_codex_router,
+            turn_router=_codex_turn_router,
+            relaunch_terminal=relaunch_terminal,
+        )
+        if launch_config.external_session_id is None
+        else _codex_forward_known_thread(
+            session_id=session_id,
+            bridge_dir=bridge_dir,
+            codex_ws_url=codex_ws_url,
+            thread_id=launch_config.external_session_id,
+            client=retained_resume_client,
+            app_server=app_server,
+            subagent_router=_codex_router,
+            turn_router=_codex_turn_router,
+            relaunch_terminal=relaunch_terminal,
+        )
+    )
     _forwarder_task = asyncio.create_task(
-        (
-            _codex_discover_thread_and_forward(
-                session_id=session_id,
-                bridge_dir=bridge_dir,
-                codex_ws_url=codex_ws_url,
-                codex_home=codex_home,
-                workspace=workspace,
-                event_client=event_client,
-                app_server=app_server,
-                terminal_instance=terminal_instance,
-                routing_summary=_codex_launch.summary,
-                login_required=_codex_launch.login_required,
-                thread_start_timeout_seconds=thread_start_timeout_seconds,
-                apply_plan_mode=apply_plan_mode,
-                subagent_router=_codex_router,
-                turn_router=_codex_turn_router,
-                relaunch_terminal=relaunch_terminal,
-            )
-            if launch_config.external_session_id is None
-            else _codex_forward_known_thread(
-                session_id=session_id,
-                bridge_dir=bridge_dir,
-                codex_ws_url=codex_ws_url,
-                thread_id=launch_config.external_session_id,
-                client=retained_resume_client,
-                app_server=app_server,
-                subagent_router=_codex_router,
-                turn_router=_codex_turn_router,
-                relaunch_terminal=relaunch_terminal,
-            )
+        _run_codex_forwarder_with_hook_review(
+            forwarder,
+            session_id=session_id,
+            server_client=server_client,
+            terminal_instance=terminal_instance,
         ),
         name=f"codex-forwarder-{session_id}",
     )
@@ -6874,6 +6865,35 @@ def _codex_forwarder_auth_headers(auth_token: str | None) -> dict[str, str]:
     if binding_token is not None:
         headers[RUNNER_TUNNEL_TOKEN_HEADER] = binding_token
     return headers
+
+
+async def _run_codex_forwarder_with_hook_review(
+    forwarder: Awaitable[None],
+    *,
+    session_id: str,
+    server_client: httpx.AsyncClient | None,
+    terminal_instance: TerminalInstance | None,
+) -> None:
+    """Keep startup hook approval mirrored for as long as the Codex forwarder runs."""
+    review_task: asyncio.Task[None] | None = None
+    if server_client is not None and terminal_instance is not None:
+        from omnigent.harnesses.codex_native.permissions import supervise_codex_hook_review_mirror
+
+        review_task = asyncio.create_task(
+            supervise_codex_hook_review_mirror(
+                client=server_client,
+                session_id=session_id,
+                terminal=terminal_instance,
+            ),
+            name=f"codex-hook-review-{session_id}",
+        )
+    try:
+        await forwarder
+    finally:
+        if review_task is not None:
+            review_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await review_task
 
 
 async def _codex_discover_thread_and_forward(
