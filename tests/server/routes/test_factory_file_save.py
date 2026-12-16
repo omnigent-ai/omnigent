@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -12,8 +13,9 @@ from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import SqlFile, current_workspace_id
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
+from omnigent.server.routes.sessions import routes_resources
 from tests._helpers.statements import recorded_statements
-from tests.server.routes.test_factory_file_routes import _created, _ok, _upload
+from tests.server.routes.test_factory_file_routes import PNG, _created, _ok, _upload
 from tests.server.routes.test_factory_file_routes import board as board
 from tests.server.routes.test_factory_routes import AS_ALICE, AS_BOB, _from_agent, _share
 from tests.server.test_factory_access import _app
@@ -128,3 +130,30 @@ async def test_two_conditional_saves_have_one_winner(board: Any) -> None:
     }
     assert _ok(await client.get(f"{url}/{saved['id']}", headers=AS_ALICE)) == winner
     assert (await client.get(saved["url"], headers=AS_ALICE)).content == b"First"
+
+
+async def test_unfinished_image_save_leaves_gate_available(
+    board: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, _, project_id = board
+    url = f"/v1/projects/{project_id}/files"
+    saved = _created(await _upload(client, url, "shot.png", PNG, "image/png"))
+    headers = {**AS_ALICE, "If-Match": f'"{saved["revision"]}"'}
+    gate = asyncio.Semaphore(1)
+    monkeypatch.setattr(routes_resources, "_image_compression_gate", gate)
+    pending, finish = asyncio.Event(), asyncio.Event()
+
+    async def body() -> AsyncIterator[bytes]:
+        yield PNG
+        pending.set()
+        await finish.wait()
+        yield b"edited"
+
+    save = asyncio.create_task(client.put(saved["url"], headers=headers, content=body()))
+    try:
+        await asyncio.wait_for(pending.wait(), timeout=5)
+        assert not gate.locked()
+    finally:
+        finish.set()
+        response = await save
+    assert _ok(response)["bytes"] == len(PNG) + len(b"edited")
