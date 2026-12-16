@@ -580,6 +580,7 @@ class TestPermissionModeThreadStart:
         contained: bool = False,
         reviewer_check: object = {"result": {"autoReviewAvailable": True}},
         os_env: OSEnvSpec | None = None,
+        requirements: object = None,
     ) -> tuple[dict[str, Any], list[str]]:
         """Run one turn on a fake app server; return its ``thread/start`` params and methods."""
         sessions: list[_CodexAppServerSession] = []
@@ -593,6 +594,7 @@ class TestPermissionModeThreadStart:
                 "thread/start": {"result": {"thread": {"id": "thread-1"}}},
                 "turn/start": {"result": {"turn": {"id": "turn-1"}}},
                 "account/databricks/runStartupCheck": reviewer_check,
+                "configRequirements/read": {"result": {"requirements": requirements}},
             }
 
             async def _request(method: str, params: dict[str, Any]) -> object:
@@ -602,6 +604,8 @@ class TestPermissionModeThreadStart:
                     raise reviewer_check
                 if method == "account/databricks/runStartupCheck" and callable(reviewer_check):
                     return await reviewer_check()
+                if method == "configRequirements/read" and isinstance(requirements, Exception):
+                    raise requirements
                 return responses[method]
 
             session._request = AsyncMock(side_effect=_request)  # type: ignore[method-assign]
@@ -763,21 +767,92 @@ class TestModeStaysWithinThePolicy:
         assert params["sandbox"] == "read-only"
 
 
+# Genie's admin policy (requirements.toml), as configRequirements/read reports it.
+_FORCES_APPROVAL = {
+    "allowedApprovalPolicies": ["on-request", "untrusted"],
+    "allowedSandboxModes": ["read-only", "workspace-write"],
+}
+_KEEPS_THE_SANDBOX = {
+    "allowedApprovalPolicies": ["on-request", "untrusted", "never"],
+    "allowedSandboxModes": ["read-only", "workspace-write"],
+}
+
+
+class TestModeFollowsTheAdminPolicy:
+    async def test_full_access_under_a_policy_that_keeps_the_sandbox_still_starts(self) -> None:
+        # Genie refuses thread/start for danger-full-access + never under this policy.
+        params, methods = await TestPermissionModeThreadStart._thread_start_params(
+            "full-access", requirements=_KEEPS_THE_SANDBOX
+        )
+        assert params["sandbox"] == "workspace-write"
+        assert params["approvalPolicy"] == "never"
+        assert "configRequirements/read" in methods
+
+    async def test_full_access_under_a_policy_that_forces_approval_leaves_approvals_to_genie(
+        self,
+    ) -> None:
+        params, _ = await TestPermissionModeThreadStart._thread_start_params(
+            "full-access", requirements=_FORCES_APPROVAL
+        )
+        # Not read-only, Genie's own fallback: the widest sandbox the policy allows.
+        assert params["sandbox"] == "workspace-write"
+        # Unset, so Genie applies its own approval settings.
+        assert params["approvalPolicy"] is None
+        assert params.get("approvalsReviewer") is None
+
+    @pytest.mark.parametrize("mode", ["ask-for-approval", "approve-for-me"])
+    async def test_a_mode_the_policy_allows_is_sent_as_is(self, mode: str) -> None:
+        bare, _ = await TestPermissionModeThreadStart._thread_start_params(mode)
+        params, _ = await TestPermissionModeThreadStart._thread_start_params(
+            mode, requirements=_FORCES_APPROVAL
+        )
+        assert params == bare
+
+    async def test_a_read_only_policy_runs_every_mode_read_only(self) -> None:
+        params, _ = await TestPermissionModeThreadStart._thread_start_params(
+            "ask-for-approval", requirements={"allowedSandboxModes": ["read-only"]}
+        )
+        assert params["sandbox"] == "read-only"
+        assert params["approvalPolicy"] == "on-request"
+
+    async def test_a_reviewer_the_policy_disallows_is_left_to_genie(self) -> None:
+        params, _ = await TestPermissionModeThreadStart._thread_start_params(
+            "approve-for-me", requirements={"allowedApprovalsReviewers": ["user"]}
+        )
+        assert params["approvalsReviewer"] is None
+        assert params["approvalPolicy"] == "on-request"
+
+    @pytest.mark.parametrize(
+        "requirements", [RuntimeError("no such method"), AssertionError("no stdin")]
+    )
+    async def test_an_unreadable_policy_sends_the_mode_as_is(self, requirements: object) -> None:
+        params, _ = await TestPermissionModeThreadStart._thread_start_params(
+            "full-access", requirements=requirements
+        )
+        assert params["sandbox"] == "danger-full-access"
+        assert params["approvalPolicy"] == "never"
+
+    async def test_a_hung_policy_read_sends_the_mode_as_is(self, monkeypatch) -> None:
+        monkeypatch.setattr("omnigent.inner.genie_executor._ADMIN_POLICY_READ_TIMEOUT_S", 0.05)
+        session = TestAutoReviewCache._session_whose_check(
+            AsyncMock(return_value={"result": {"autoReviewAvailable": True}}),
+            requirements=asyncio.Event().wait,
+        )
+        ex = _genie_executor(permission_mode="full-access")
+        params = await asyncio.wait_for(ex._thread_start_permissions(session), timeout=5)
+        assert params == {"sandbox": "danger-full-access", "approvalPolicy": "never"}
+
+
 class TestAutoReviewCache:
     async def test_a_failed_check_is_cached_for_the_app_session(self) -> None:
-        session = _CodexAppServerSession(
-            codex_path="/bin/echo", cwd=".", env={}, tool_executor=None
-        )
-        session._request = AsyncMock(  # type: ignore[method-assign]
-            side_effect=RuntimeError("no such method")
-        )
+        session = self._session_whose_check(RuntimeError("no such method"))
         ex = _genie_executor(permission_mode="approve-for-me")
 
         first = await ex._thread_start_permissions(session)
         second = await ex._thread_start_permissions(session)
 
         assert first["approvalsReviewer"] == second["approvalsReviewer"] == "user"
-        assert session._request.await_count == 1
+        assert self._checks(session) == 1
 
     async def test_a_timed_out_check_is_cached_for_the_app_session(self, monkeypatch) -> None:
         async def _never_answers(*_args: Any) -> dict[str, Any]:
@@ -785,31 +860,25 @@ class TestAutoReviewCache:
             return {}
 
         monkeypatch.setattr("omnigent.inner.genie_executor._AUTO_REVIEW_CHECK_TIMEOUT_S", 0.05)
-        session = _CodexAppServerSession(
-            codex_path="/bin/echo", cwd=".", env={}, tool_executor=None
-        )
-        session._request = AsyncMock(side_effect=_never_answers)  # type: ignore[method-assign]
+        session = self._session_whose_check(_never_answers)
         ex = _genie_executor(permission_mode="approve-for-me")
 
         first = await ex._thread_start_permissions(session)
         second = await ex._thread_start_permissions(session)
 
         assert first["approvalsReviewer"] == second["approvalsReviewer"] == "user"
-        assert session._request.await_count == 1
+        assert self._checks(session) == 1
 
     async def test_cancelling_a_waiting_thread_start_keeps_the_shared_check_running(self) -> None:
         import contextlib
 
-        session = _CodexAppServerSession(
-            codex_path="/bin/echo", cwd=".", env={}, tool_executor=None
-        )
         release = asyncio.Event()
 
         async def _answers_when_released(*_args: Any) -> dict[str, Any]:
             await release.wait()
             return {"result": {"autoReviewAvailable": True}}
 
-        session._request = AsyncMock(side_effect=_answers_when_released)  # type: ignore[method-assign]
+        session = self._session_whose_check(_answers_when_released)
         ex = _genie_executor(permission_mode="approve-for-me")
 
         waiter = asyncio.create_task(ex._thread_start_permissions(session))
@@ -824,12 +893,33 @@ class TestAutoReviewCache:
         assert await check is True
 
     @staticmethod
-    def _session_whose_check(answer: Callable[..., Any]) -> _CodexAppServerSession:
+    def _session_whose_check(
+        answer: object, *, requirements: object = None
+    ) -> _CodexAppServerSession:
+        """An app session whose reviewer check gets ``answer`` (an ``AsyncMock`` side effect).
+
+        ``configRequirements/read`` reports ``requirements``, or awaits it when it's callable.
+        """
         session = _CodexAppServerSession(
             codex_path="/bin/echo", cwd=".", env={}, tool_executor=None
         )
-        session._request = AsyncMock(side_effect=answer)  # type: ignore[method-assign]
+        check = AsyncMock(side_effect=answer)
+
+        async def _request(method: str, params: dict[str, Any]) -> object:
+            if method == "configRequirements/read":
+                if callable(requirements):
+                    return await requirements()
+                return {"result": {"requirements": requirements}}
+            return await check(method, params)
+
+        session._request = AsyncMock(side_effect=_request)  # type: ignore[method-assign]
         return session
+
+    @staticmethod
+    def _checks(session: _CodexAppServerSession) -> int:
+        """How many reviewer checks ``session`` sent."""
+        calls = session._request.await_args_list  # type: ignore[attr-defined]
+        return sum(c.args[0] == "account/databricks/runStartupCheck" for c in calls)
 
     async def test_closing_the_app_server_drops_and_cancels_a_pending_check(self) -> None:
         never_answers = asyncio.Event()
@@ -867,7 +957,7 @@ class TestAutoReviewCache:
         session.on_close(session)
         await ex._thread_start_permissions(session)
 
-        assert session._request.await_count == 2
+        assert self._checks(session) == 2
 
     async def test_an_unexpected_check_failure_falls_back_to_the_user_every_time(self) -> None:
         session = self._session_whose_check(AssertionError("no stdin"))
@@ -877,7 +967,7 @@ class TestAutoReviewCache:
         second = await ex._thread_start_permissions(session)
 
         assert first["approvalsReviewer"] == second["approvalsReviewer"] == "user"
-        assert session._request.await_count == 1
+        assert self._checks(session) == 1
 
     async def test_dropping_the_check_from_another_thread_cancels_it_on_its_own_loop(
         self,
@@ -929,11 +1019,8 @@ class TestAutoReviewCache:
         assert waiter.cancelled()
 
     async def test_the_auto_review_check_runs_once_per_app_session(self) -> None:
-        session = _CodexAppServerSession(
-            codex_path="/bin/echo", cwd=".", env={}, tool_executor=None
-        )
-        session._request = AsyncMock(  # type: ignore[method-assign]
-            return_value={"result": {"autoReviewAvailable": True}}
+        session = self._session_whose_check(
+            AsyncMock(return_value={"result": {"autoReviewAvailable": True}})
         )
         ex = _genie_executor(permission_mode="approve-for-me")
 
@@ -941,7 +1028,7 @@ class TestAutoReviewCache:
         second = await ex._thread_start_permissions(session)
 
         assert first["approvalsReviewer"] == second["approvalsReviewer"] == "auto_review"
-        assert session._request.await_count == 1
+        assert self._checks(session) == 1
 
 
 def test_every_genie_mode_has_thread_start_settings() -> None:

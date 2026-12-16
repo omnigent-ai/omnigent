@@ -3345,8 +3345,9 @@ class _CodexAppServerSession:
         self.elicitation_handler: CodexElicitationHandler | None = None
         # Extra ``thread/start`` params, e.g. Genie's picked permission mode. Awaited
         # at thread start (the app server is up by then), so it can ask the server.
+        # A ``None`` value unsets that param, leaving it to the app server's own config.
         self.thread_start_settings: (
-            Callable[[_CodexAppServerSession], Awaitable[dict[str, str]]] | None
+            Callable[[_CodexAppServerSession], Awaitable[dict[str, str | None]]] | None
         ) = None
         # The sandbox policy of the running turn, which a thread's mode can narrow but not widen.
         self.policy_sandbox: str | None = None
