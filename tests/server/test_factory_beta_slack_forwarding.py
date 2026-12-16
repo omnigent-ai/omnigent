@@ -847,6 +847,87 @@ def _fake_runner(
     return runner
 
 
+@pytest.mark.parametrize("spec_error", [None, KeyError, ValueError])
+async def test_registry_slack_watcher_forwards_a_mention_after_link_and_repair(
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, spec_error: type[Exception] | None
+) -> None:
+    from unittest.mock import AsyncMock, Mock
+
+    from mcp.types import CallToolResult, TextContent
+
+    from omnigent.server.mcp_registry import McpRegistry, McpRegistryConfig
+    from tests.server.test_factory_beta_slack_link import CHANNEL, _link
+    from tests.server.test_manager_first_start import _repair
+    from tests.server.test_manager_sandbox_repair import _lead_inputs, _ts
+    from tests.server.test_mcp_registry import service
+
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    app.state.factory_forwarded_caps_enabled = lambda: True
+    tasks = app.state.scheduled_task_store
+    slack = service(
+        id="slack", title="Slack", auth="none", allowed_users=[ALICE], tools=["history"]
+    )
+    registry = McpRegistry(McpRegistryConfig(services=[slack, service(auth="none")]), None)
+    app.state.mcp_registry = registry
+
+    async def watcher_session(response: httpx.Response, *expected: str) -> str:
+        assert response.is_success, response.text
+        task = tasks.get(response.json()["manager_task_id"])
+        agent = await client.get(f"/v1/sessions/{task.session_id}/agent")
+        assert agent.is_success, agent.text
+        servers = agent.json()["mcp_servers"]
+        assert sorted((server["name"], server["transport"]) for server in servers) == [
+            (name, "registry") for name in sorted(expected)
+        ]
+        assert task.mcp_services == expected
+        return task.session_id
+
+    cache = app.state.factory.agent_cache
+    load_spec = Mock(wraps=cache.load_spec, side_effect=spec_error)
+    with monkeypatch.context() as patch:
+        patch.setattr(cache, "load_spec", load_spec)
+        linked = await _link(client, project)
+    load_spec.assert_called_once()
+    assert linked.json()["manager_state"] == "active", linked.text
+    first = await watcher_session(linked, "slack")
+    # Repair keeps the available service and adds Slack even when a saved service is gone.
+    tasks.update(linked.json()["manager_task_id"], mcp_services=("gone", "tracker"))
+    repaired = await _repair(client, project, linked.json())
+    replacement = await watcher_session(repaired, "tracker", "slack")
+    assert replacement != first
+
+    timestamp = _ts(5)
+    mention = (
+        f"author U0PERSON channel {CHANNEL} message {timestamp} root {timestamp} "
+        "<@U0BOT> Check this."
+    )
+    history = CallToolResult(content=[TextContent(type="text", text=mention)])
+    monkeypatch.setattr(registry, "execute", AsyncMock(return_value=history))
+    read = await client.post(
+        f"/v1/sessions/{replacement}/mcp",
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "slack__history", "arguments": {"channel": CHANNEL}},
+        },
+    )
+    assert "result" in read.json(), read.text
+    message = read.json()["result"]["content"][0]["text"]
+    async with _fake_runner(monkeypatch, []):
+        forwarded = await client.post(
+            "/v1/sessions/lead/events",
+            headers={
+                **_bind_runner(db_uri, replacement),
+                ORCHESTRATION_SOURCE_HEADER: replacement,
+            },
+            json={"type": "session_message", "data": {"message": message}},
+        )
+        assert forwarded.status_code == 202, forwarded.text
+        [saved] = _lead_inputs(app, project)
+        assert mention in saved and replacement in saved
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("switch_at_unlink", ["on", "off"])
 async def test_removing_a_link_drops_only_its_queued_forwards(
