@@ -772,9 +772,13 @@ _VARIABLE_SETTING_COMMANDS: frozenset[str] = frozenset(
 )
 # Builtins that change nothing in the shell that runs them.
 _INERT_BUILTINS: frozenset[str] = frozenset({"echo", "true", "false", "pwd", "test", "[", "[["})
-# Numeric tests evaluate their operands as arithmetic, which can assign a
-# variable (ksh ``test PATH=5 -eq 5``), so a test using one is not inert.
-_ARITHMETIC_TEST_OPERATORS: frozenset[str] = frozenset({"-eq", "-ne", "-lt", "-le", "-gt", "-ge"})
+# Test operators that evaluate an operand as arithmetic, which can assign a
+# variable: ksh ``test PATH=5 -eq 5`` or ``[ -v a[PATH=0] ]``, zsh ``test -t PATH=0``.
+_ARITHMETIC_TEST_OPERATORS: frozenset[str] = frozenset(
+    {"-eq", "-ne", "-lt", "-le", "-gt", "-ge", "-t", "-v", "-R"}
+)
+# The bracket and comparison words of a test, which hold no expression.
+_TEST_SYNTAX_WORDS: frozenset[str] = frozenset({"[", "[[", "]", "]]", "=", "==", "!=", "=~"})
 # Programs, not builtins of any supported shell, so they can't change the
 # shell that runs them. A command outside these lists (or a path) may be a
 # builtin that sets ``CDPATH`` or changes directory, so the walk gives up on it.
@@ -1007,10 +1011,7 @@ def _walk_statements(
             # An assignment alone, or one a builtin could evaluate.
             or (head is None and words)
             or (head in _INERT_BUILTINS and prefix)
-            or (
-                head in _INERT_BUILTINS
-                and any(token in _ARITHMETIC_TEST_OPERATORS for token in argv)
-            )
+            or (head in ("test", "[", "[[") and _test_may_assign(argv))
         ) or (
             head is not None
             and head not in _INERT_BUILTINS
@@ -1073,6 +1074,23 @@ def _statement_words(argv: list[str]) -> tuple[int, list[str]]:
     while words[:1] == ["builtin"] and words[1:2] and words[1][:1] != "-":
         words = words[1:]
     return keywords, words
+
+
+def _test_may_assign(argv: list[str]) -> bool:
+    """
+    Whether a ``test`` / ``[`` / ``[[`` statement may assign a variable.
+
+    An arithmetic operator, or a word holding an assignment or subscript a
+    shell may evaluate, is enough.
+
+    :param argv: e.g. ``["[", "-v", "a[PATH=0]", "]"]``.
+    :returns: ``True`` for that example; ``False`` for ``["[", "-d", "a", "]"]``.
+    """
+    return any(
+        token in _ARITHMETIC_TEST_OPERATORS
+        or (token not in _TEST_SYNTAX_WORDS and ("=" in token or "[" in token))
+        for token in argv
+    )
 
 
 def _reads_no_startup_file(invocation: list[str], body: str) -> bool:

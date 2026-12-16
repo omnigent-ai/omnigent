@@ -400,6 +400,13 @@ def test_details_bound_the_delete_targets() -> None:
         # A numeric test evaluates its operands, and ksh lets that assign ``PATH``.
         ("test PATH=5 -eq 5 && rm -rf b", "/w", [DeleteTarget("b", False)]),
         ("[[ PATH=5 -eq 5 ]] && rm -rf b", "/w", [DeleteTarget("b", False)]),
+        ("[ -v a[PATH=0] ] && rm -rf b", "/w", [DeleteTarget("b", False)]),
+        ("[[ -R a[PATH=0] ]]; rm -rf b", "/w", [DeleteTarget("b", False)]),
+        ("test -t PATH=0; rm -rf b", "/w", [DeleteTarget("b", False)]),
+        ("[ x=PATH ] && rm -rf b", "/w", [DeleteTarget("b", False)]),
+        ('[ "$a" = "$b" ] && rm -rf b', "/w", [DeleteTarget("/w/b", True)]),
+        ("test -f x && rm -rf x", "/w", [DeleteTarget("/w/x", True)]),
+        ("echo a=b c[1] && rm -rf x", "/w", [DeleteTarget("/w/x", True)]),
         ("sudo -h other rm -rf x", "/w", [DeleteTarget("x", False)]),
         # zsh's directory stack and function table are assignable.
         ("pushd a && dirstack=/other && popd && rm -rf x", "/w", [DeleteTarget("x", False)]),
