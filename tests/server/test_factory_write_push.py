@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
+import threading
 from typing import Any
 
 import httpx
 import pytest
 
 from omnigent.factory.runtime import TicketActivityChange
+from omnigent.factory.ticket_store import NOTIFICATION_PENDING
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.server.auth import LEVEL_EDIT
 from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
@@ -53,6 +56,11 @@ async def _ticket(client: httpx.AsyncClient, project_id: str) -> dict[str, Any]:
 
 
 async def test_a_stage_edit_pushes_its_moved_tickets_updates(plane_app, db_uri: str) -> None:
+    """The real push plans a moved ticket's ``updated`` event before the response returns.
+
+    A push given an event without its workspace fails and leaves it pending, so this checks
+    the event's state, not only that the push was called.
+    """
     app = plane_app("all")
     project_id, _lead = _project_with_lead_session(db_uri, app.state.factory)
     async with httpx.AsyncClient(
@@ -65,8 +73,6 @@ async def test_a_stage_edit_pushes_its_moved_tickets_updates(plane_app, db_uri: 
         removed = ticket["stage_id"]
         kept = [stage for stage in stages if stage["id"] != removed]
         target = next(stage["id"] for stage in kept if not stage.get("is_complete"))
-        push = _Push()
-        app.state.factory_push = push
         edited = await client.put(
             f"/v1/projects/{project_id}/factory/stages",
             json={"stages": kept, "moves": {removed: target}},
@@ -74,9 +80,11 @@ async def test_a_stage_edit_pushes_its_moved_tickets_updates(plane_app, db_uri: 
         )
     assert edited.status_code == 200, edited.text
     # Background tasks finish before the response returns.
-    assert push.kinds(ticket["id"]) == ["updated"]
-    [change] = [change for change in push.changes if change.ticket_id == ticket["id"]]
-    assert change.events[0].payload["reason"] == "stage_removed"
+    events = app.state.factory.tickets.list_events(project_id, ticket["id"]).items
+    [moved] = [event for event in events if event.kind == "updated"]
+    assert moved.payload["reason"] == "stage_removed"
+    assert moved.workspace_id is not None
+    assert moved.notification_state != NOTIFICATION_PENDING
 
 
 async def test_a_stage_edit_that_moves_nothing_pushes_nothing(plane_app, db_uri: str) -> None:
@@ -143,3 +151,28 @@ async def test_a_factory_tool_that_writes_nothing_pushes_nothing(board: Board) -
     failed, listed = await _call(board.client, board.agent, "ticket_list")
     assert not failed, listed
     assert push.changes == []
+
+
+async def test_a_cancelled_tool_call_still_pushes_a_write_that_commits_after(
+    board: Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A tool write still in its worker when the call is cancelled is pushed once it commits."""
+    push = _Push()
+    board.client._transport.app.state.factory_push = push
+    store = board.factory.tickets
+    create = store.create_ticket_recording
+    started, release = threading.Event(), threading.Event()
+
+    def slow_create(*args: Any, **kwargs: Any) -> Any:
+        started.set()
+        assert release.wait(10)
+        return create(*args, **kwargs)
+
+    monkeypatch.setattr(store, "create_ticket_recording", slow_create)
+    call = asyncio.create_task(_call(board.client, board.agent, "ticket_create", title="Late"))
+    assert await asyncio.to_thread(started.wait, 10)
+    call.cancel()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await call
+    assert [[event.kind for event in change.events] for change in push.changes] == [["created"]]
