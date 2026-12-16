@@ -505,6 +505,27 @@ describe("mandate proposals", () => {
     ]);
   });
 
+  it("lists only waiting proposals, leaving out one an older server lists replaced", async () => {
+    const server = serve({
+      mandate: "Keep payments safe.",
+      level: LEVEL_MANAGE,
+      betaAvailable: true,
+    });
+    await propose("Keep payments fast.");
+    await propose("Keep payments fast and safe.");
+    // The same session proposed again, which this server would have resolved.
+    server.proposals[1]!.updated_at = 2;
+    renderHeader();
+    const { dialog } = await openMandateEditor();
+    const [newer, ...others] = await within(dialog).findAllByRole("group", {
+      name: "Proposed mandate",
+    });
+    expect(others).toEqual([]);
+    expect(newer).toHaveTextContent("Keep payments fast and safe.");
+    expect(within(newer!).getByRole("button", { name: "Accept" })).toBeEnabled();
+    expect(within(dialog).queryByText(/Replaced by a newer proposal/)).toBeNull();
+  });
+
   it("waits for unsaved edits before accepting a replacement", async () => {
     serve({ mandate: "Keep payments safe.", level: LEVEL_MANAGE, betaAvailable: true });
     await propose("Keep payments fast.");

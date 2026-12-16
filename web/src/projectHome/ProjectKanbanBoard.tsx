@@ -25,6 +25,7 @@ import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import {
   CheckIcon,
   CircleAlertIcon,
+  CornerDownRightIcon,
   FolderGit2Icon,
   GitBranchIcon,
   LaptopIcon,
@@ -68,6 +69,7 @@ import { useViewerId } from "@/hooks/useViewerId";
 import { isSingleUserMode } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { fetchPreviousAssistantMessage, leadingSentences } from "@/lib/lastAssistantText";
+import { useProjectKanbanNestedCardsPreference } from "@/lib/projectKanbanPreferences";
 import { Link } from "@/lib/routing";
 import { hasSessionDraft, useSessionDraftIds } from "@/lib/sessionDrafts";
 import { isSessionStoppable } from "@/lib/sessionStop";
@@ -213,7 +215,8 @@ export function ProjectKanbanBoard({
       ),
     [query.data, loaded, projectId, projectName, viewerId],
   );
-  const columns = kanbanColumns(rows, columnOf);
+  const nestedCards = useProjectKanbanNestedCardsPreference();
+  const columns = kanbanColumns(rows, columnOf, { nestedCards });
   const arrivedIds = useArrivedIds(rows, query.isSuccess);
   const { data: hosts } = useHosts({ includeSandbox: true });
   const hostsById = useMemo(
@@ -713,6 +716,18 @@ export function KanbanCardBody({
   ];
   if (nestedCount > 0) {
     metaParts.push({ key: "nested", icon: ListChevronsUpDownIcon, value: `${nestedCount} nested` });
+  }
+  if (card.familyHeadLabel !== undefined) {
+    metaParts.push({
+      key: "family-head",
+      icon: CornerDownRightIcon,
+      value: (
+        <span title={`Nested in ${card.familyHeadLabel}`}>
+          <span className="sr-only">Nested in </span>
+          {card.familyHeadLabel}
+        </span>
+      ),
+    });
   }
   const attentionLabel = nestedAttentionLabel(card);
   if (attentionLabel !== null) {

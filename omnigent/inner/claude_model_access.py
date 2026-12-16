@@ -56,6 +56,7 @@ from .model_signing import (
     _validate_headers,
     _validate_json_body,
     _validate_secret_value,
+    reject_claude_provider_side_fetches,
 )
 from .sandbox import HarnessSandboxValidationError, SandboxPolicy, protect_credential_source
 
@@ -569,10 +570,10 @@ class ClaudeModelAccess:
             raise SigningRejected("model requests require JSON")
         if len(body) > _MAX_REQUEST_BODY_BYTES:
             raise SigningRejected("model request body is too large")
-        _validate_json_body(body)
-        payload = json.loads(body)
+        payload = _validate_json_body(body)
         if not isinstance(payload, dict) or not isinstance(payload.get("model"), str):
             raise SigningRejected("model requests require a model identifier")
+        reject_claude_provider_side_fetches(payload)
         rebuilt = [
             ("Host", self.host),
             (

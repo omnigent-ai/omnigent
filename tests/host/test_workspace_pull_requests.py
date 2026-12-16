@@ -190,29 +190,43 @@ async def test_the_servers_vouch_reaches_the_read_on_its_worker_thread(
     assert provider_reads == [_PR]
 
 
+@pytest.fixture
+def gh_stamps(monkeypatch: pytest.MonkeyPatch) -> list[tuple[bool, bool]]:
+    """Each gh process the provider's real read starts: the read-budget and ETag-reads flags it
+    ran under. Only gh itself is faked, answering every call with an empty list."""
+    from omnigent.runner import github_etag_reads
+
+    seen: list[tuple[bool, bool]] = []
+
+    def run(argv: list[str], **_kwargs: Any) -> tuple[int | None, str, str]:
+        seen.append((pr_resource.github_read_budget_on(), github_etag_reads.enabled()))
+        return 0, "[]", ""
+
+    monkeypatch.setattr(github_resource, "_run", run)
+    return seen
+
+
+async def _read_files_stamped(
+    root: Path, *, read_budget: bool | None = None, etag_reads: bool | None = None
+) -> None:
+    frame = _frame(root, "ListPullRequestFiles", _files_request(), vouch=_VOUCHED)
+    frame.github_read_budget, frame.github_etag_reads = read_budget, etag_reads
+    _messages, code, message = await _answer(frame)
+    assert code is None, message
+
+
 @pytest.mark.parametrize(
     ("stamp", "on"),
     [(None, True), (True, True), (False, False)],
     ids=["older-server", "on", "off"],
 )
 async def test_the_servers_read_budget_reaches_the_read_on_its_worker_thread(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stamp: bool | None, on: bool
+    tmp_path: Path, gh_stamps: list[tuple[bool, bool]], stamp: bool | None, on: bool
 ) -> None:
-    seen: list[bool] = []
-    monkeypatch.setattr(
-        pr_resource, "_serving_facet", lambda *_a: seen.append(pr_resource.github_read_budget_on())
-    )
-    frame = _frame(
-        tmp_path,
-        "ListPullRequestFiles",
-        _files_request(),
-        vouch=PullRequestVouch(server_tracked=True),
-    )
-    frame.github_read_budget = stamp
-    _messages, code, _ = await _answer(frame)
+    await _read_files_stamped(tmp_path, read_budget=stamp)
 
-    assert code is None
-    assert seen == [on]
+    # The provider's own gh calls, on the worker thread, ran under the server's stamp.
+    assert gh_stamps and {budget for budget, _ in gh_stamps} == {on}
 
 
 @pytest.mark.parametrize(
@@ -221,25 +235,11 @@ async def test_the_servers_read_budget_reaches_the_read_on_its_worker_thread(
     ids=["older-server", "on", "off"],
 )
 async def test_the_servers_etag_reads_stamp_reaches_the_read_on_its_worker_thread(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stamp: bool | None, on: bool
+    tmp_path: Path, gh_stamps: list[tuple[bool, bool]], stamp: bool | None, on: bool
 ) -> None:
-    from omnigent.runner import github_etag_reads
+    await _read_files_stamped(tmp_path, read_budget=True, etag_reads=stamp)
 
-    seen: list[bool] = []
-    monkeypatch.setattr(
-        pr_resource, "_serving_facet", lambda *_a: seen.append(github_etag_reads.enabled())
-    )
-    frame = _frame(
-        tmp_path,
-        "ListPullRequestFiles",
-        _files_request(),
-        vouch=PullRequestVouch(server_tracked=True),
-    )
-    frame.github_etag_reads = stamp
-    _messages, code, _ = await _answer(frame)
-
-    assert code is None
-    assert seen == [on]
+    assert gh_stamps and {etag_reads for _, etag_reads in gh_stamps} == {on}
 
 
 async def test_the_servers_default_pr_is_read_when_a_call_names_none(

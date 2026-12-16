@@ -23,7 +23,6 @@ defines the full public interface.
 
 from __future__ import annotations
 
-import contextlib
 import copy
 import dataclasses
 import fnmatch
@@ -34,14 +33,9 @@ import subprocess
 import threading
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Callable, Collection, Iterator
+from collections.abc import Awaitable, Callable, Collection
 from pathlib import Path
 from typing import Any
-
-try:
-    import fcntl
-except ImportError:  # pragma: no cover - Windows has no flock.
-    fcntl = None  # type: ignore[assignment]
 
 _logger = logging.getLogger(__name__)
 
@@ -77,7 +71,13 @@ _GIT_DISCOVERY_ENV = frozenset(
 
 # Global options that keep read-only status/diff from refreshing and writing
 # the index. ``--no-optional-locks`` alone does not stop ``git diff`` doing so.
-_LOCK_FREE_GIT_READ_OPTIONS = ("--no-optional-locks", "-c", "diff.autoRefreshIndex=false")
+_LOCK_FREE_GIT_READ_OPTIONS = (
+    "--no-optional-locks",
+    "-c",
+    "diff.autoRefreshIndex=false",
+    "-c",
+    "core.fsmonitor=false",
+)
 
 
 def _anchored_git_env() -> dict[str, str]:
@@ -92,6 +92,40 @@ def _anchored_git_env() -> dict[str, str]:
         for k, v in os.environ.items()
         if k not in _GIT_DISCOVERY_ENV and not k.startswith("GIT_CONFIG_")
     }
+
+
+# Disable fetches for background reads, including on Git versions that ignore
+# GIT_NO_LAZY_FETCH.
+_NO_FETCH_GIT_ENV = {"GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""}
+
+# Operators can set this to "1" to let these reads fetch again (e.g. diffs in a blobless clone).
+_ALLOW_FETCH_ENV_VAR = "OMNIGENT_GIT_READS_ALLOW_FETCH"
+
+
+# Git's messages (under LC_ALL=C) for a read that needs an object a partial clone doesn't hold
+# locally, which these reads may not fetch.
+_MISSING_OBJECT_MARKERS = (
+    b"lazy fetching disabled",
+    b"from promisor remote",
+    b"fatal: bad object ",
+)
+
+
+def _is_missing_object_error(stderr: bytes) -> bool:
+    """Return whether a failed git read's *stderr* says a needed object isn't available locally."""
+    return any(marker in stderr for marker in _MISSING_OBJECT_MARKERS)
+
+
+def _no_fetch_git_env() -> dict[str, str]:
+    """Return the variables that stop a background git read from fetching.
+
+    The operator setting is read on each call.
+
+    :returns: :data:`_NO_FETCH_GIT_ENV`, or ``{}`` when the operator allowed fetches.
+    """
+    if os.environ.get(_ALLOW_FETCH_ENV_VAR) == "1":
+        return {}
+    return dict(_NO_FETCH_GIT_ENV)
 
 
 def _git_timeout_seconds() -> float:
@@ -112,13 +146,22 @@ def _git_timeout_seconds() -> float:
     return _DEFAULT_GIT_TIMEOUT_SECONDS
 
 
-# Git roots whose ``core.untrackedCache`` we've already enabled this process, so
-# the one-shot config write doesn't repeat.  The host fallback path builds a
-# fresh registry per fs request (unlike the runner, which caches per session),
-# so without this guard every request would re-spawn the ``git config``.
-# custom-lint: disable-next=workspace-scoped-cache -- keyed by git-root filesystem path
-_untracked_cache_enabled: set[str] = set()
-_untracked_cache_lock = threading.Lock()
+def _verbose_status_reason(returncode: int, stderr: str) -> str:
+    """Return a status failure reason; the caller logs Git's stderr."""
+    from omnigent.host.workspace_git.runner import (
+        GitOutput,
+        GitProblem,
+        _with_verbose_stderr,
+        describe_failure,
+    )
+
+    problem = describe_failure(
+        GitOutput(stdout=b"", returncode=returncode, stderr=stderr), "status"
+    ).problem
+    reason = f"git status exited {returncode}"
+    if problem is not GitProblem.FAILED:
+        reason = f"{reason}: {problem.value}"
+    return _with_verbose_stderr(reason, stderr)
 
 
 class GitStatusUnavailable(RuntimeError):
@@ -463,33 +506,6 @@ def _is_readable_git_repo(git_root: Path) -> bool:
         # ValueError: an undecodable link or a NUL in its path; RuntimeError: a
         # symlink loop while resolving it, on Python before 3.13.
         return False
-
-
-@contextlib.contextmanager
-def _untracked_cache_repo_lock(git_root: Path) -> Iterator[None]:
-    """Serialize the optional untracked-cache setup across runner processes."""
-    if fcntl is None:
-        yield
-        return
-    fd: int | None = None
-    lock_path = _git_common_dir(git_root) / "omnigent-untracked-cache.lock"
-    try:
-        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-        fcntl.flock(fd, fcntl.LOCK_EX)
-    except OSError:
-        _logger.debug("could not lock untracked-cache setup for %s", git_root, exc_info=True)
-        if fd is not None:
-            with contextlib.suppress(OSError):
-                os.close(fd)
-            fd = None
-    try:
-        yield
-    finally:
-        if fd is not None:
-            with contextlib.suppress(OSError):
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            with contextlib.suppress(OSError):
-                os.close(fd)
 
 
 def _normalize_path(path: str, cwd: Path) -> str | None:
@@ -1186,10 +1202,8 @@ class AgentEditFilesystemRegistry(FilesystemRegistry):
 class GitFilesystemRegistry(FilesystemRegistry):
     """Filesystem registry backed by ``git status`` and ``git show``.
 
-    Used when the workspace is inside a git repository. :meth:`start` launches
-    optional untracked-cache setup in a daemon thread; change queries remain
-    correct before it completes. :meth:`list_changed_files` and
-    :meth:`get_changed_file` always reflect the current working-tree state.
+    The registry does not write the repository's Git configuration. Change
+    queries reflect the current working-tree state.
 
     :param watch_path: The workspace directory, e.g.
         ``Path("/home/user/project")``.
@@ -1208,140 +1222,11 @@ class GitFilesystemRegistry(FilesystemRegistry):
         super().__init__(watch_path)
         self._git_root = git_root
         self._run_git_command = run_git
-        self._optimization_start_lock = threading.Lock()
-        self._optimization_started = False
         self._last_changes: list[str] | None = None
 
     @property
     def git_root(self) -> Path:
         return self._git_root
-
-    def start(self) -> None:
-        """Start optional Git performance setup without blocking the caller."""
-        with self._optimization_start_lock:
-            if self._optimization_started:
-                return
-            self._optimization_started = True
-        threading.Thread(
-            target=self._enable_untracked_cache,
-            name="omnigent-git-untracked-cache",
-            daemon=True,
-        ).start()
-
-    def _enable_untracked_cache(self) -> None:
-        """Best-effort ``core.untrackedCache=true`` on this repo.
-
-        The untracked cache (upstream git ≥ 2.8) records untracked file/dir
-        mtimes in the index so ``git status --untracked-files=all`` skips
-        re-stat'ing every untracked path — the dominant cost on large repos.
-        Runs at most once per git-root per process (guarded by
-        :data:`_untracked_cache_enabled`) so the host fallback path — which
-        builds a fresh registry per fs request — doesn't re-spawn the config
-        write each time.
-
-        Gated on ``git update-index --test-untracked-cache`` (git's own
-        recommended probe): on filesystems with unreliable directory mtimes the
-        cache can return stale results — a newly-untracked file could then be
-        missing from the changed-files panel.  We only enable when the probe
-        passes.  The probe can also fail on a filesystem that works, because
-        git compares directory times in whole seconds; the cache then stays off
-        until the next process probes again.  Failures anywhere (old git,
-        read-only .git, unsupported filesystem) are ignored since the setting
-        is a pure speedup with no behavioral effect.
-        """
-        root_key = str(self._git_root.resolve())
-        with _untracked_cache_lock:
-            if root_key in _untracked_cache_enabled:
-                return
-            _untracked_cache_enabled.add(root_key)
-        with _untracked_cache_repo_lock(self._git_root):
-            if self._untracked_cache_is_enabled():
-                return
-            self._probe_and_enable_untracked_cache()
-
-    def _untracked_cache_is_enabled(self) -> bool:
-        """Return whether the shared repository config already enables the cache."""
-        started_at = time.perf_counter()
-        try:
-            result = subprocess.run(
-                ["git", "config", "--bool", "--get", "core.untrackedCache"],
-                cwd=str(self._git_root),
-                capture_output=True,
-                timeout=_git_timeout_seconds(),
-            )
-        except (subprocess.TimeoutExpired, OSError):
-            _logger.info(
-                "git untracked-cache config check failed: git_root=%s elapsed_ms=%.1f",
-                self._git_root,
-                (time.perf_counter() - started_at) * 1000,
-            )
-            return False
-        enabled = result.returncode == 0 and result.stdout.strip().lower() == b"true"
-        _logger.info(
-            "git untracked-cache config checked: git_root=%s elapsed_ms=%.1f enabled=%s",
-            self._git_root,
-            (time.perf_counter() - started_at) * 1000,
-            enabled,
-        )
-        return enabled
-
-    def _probe_and_enable_untracked_cache(self) -> None:
-        """Probe filesystem support and enable the optional Git index extension."""
-        probe_started_at = time.perf_counter()
-        try:
-            probe = subprocess.run(
-                # A hook-based fsmonitor would run here with this process's
-                # privileges; the probe does not need it.
-                ["git", "-c", "core.fsmonitor=false", "update-index", "--test-untracked-cache"],
-                cwd=str(self._git_root),
-                env=_anchored_git_env(),
-                capture_output=True,
-                timeout=_git_timeout_seconds(),
-            )
-        except (subprocess.TimeoutExpired, OSError):
-            _logger.info(
-                "git untracked-cache probe failed: git_root=%s elapsed_ms=%.1f",
-                self._git_root,
-                (time.perf_counter() - probe_started_at) * 1000,
-            )
-            return
-        _logger.info(
-            "git untracked-cache probe completed: git_root=%s elapsed_ms=%.1f returncode=%d",
-            self._git_root,
-            (time.perf_counter() - probe_started_at) * 1000,
-            probe.returncode,
-        )
-        if probe.returncode != 0:
-            # The last line of git's output says which check failed.
-            reason = (probe.stderr or b"").decode(errors="replace").strip().rpartition("\n")[2]
-            _logger.info(
-                "git untracked-cache probe reported no support: git_root=%s reason=%s",
-                self._git_root,
-                reason,
-            )
-            return
-
-        config_started_at = time.perf_counter()
-        try:
-            config = subprocess.run(
-                ["git", "config", "core.untrackedCache", "true"],
-                cwd=str(self._git_root),
-                capture_output=True,
-                timeout=_git_timeout_seconds(),
-            )
-        except (subprocess.TimeoutExpired, OSError):
-            _logger.info(
-                "git untracked-cache config failed: git_root=%s elapsed_ms=%.1f",
-                self._git_root,
-                (time.perf_counter() - config_started_at) * 1000,
-            )
-            return
-        _logger.info(
-            "git untracked-cache config completed: git_root=%s elapsed_ms=%.1f returncode=%d",
-            self._git_root,
-            (time.perf_counter() - config_started_at) * 1000,
-            config.returncode,
-        )
 
     def list_tracked_files(self, subdir: str = "") -> list[str] | None:
         """Return every path in git's index under *subdir*, relative to it.
@@ -1355,8 +1240,8 @@ class GitFilesystemRegistry(FilesystemRegistry):
         repository nested under the workspace (``sub/.git``, which a sandboxed
         agent can create) is then never discovered, so its config cannot name
         commands for this unsandboxed process to run. The fsmonitor hook is
-        disabled and repository-redirecting ``GIT_*`` variables are dropped
-        for the same reason.
+        disabled, repository-redirecting ``GIT_*`` variables are dropped, and
+        nothing is fetched (:func:`_no_fetch_git_env`) for the same reason.
 
         :param subdir: Directory relative to the workspace root, e.g.
             ``"src/app"``; ``""`` for the whole workspace.
@@ -1378,7 +1263,7 @@ class GitFilesystemRegistry(FilesystemRegistry):
                 argv,
                 capture_output=True,
                 timeout=_git_timeout_seconds(),
-                env=_anchored_git_env(),
+                env={**_anchored_git_env(), **_no_fetch_git_env()},
             )
         except (subprocess.TimeoutExpired, OSError) as exc:
             _logger.warning("GitFilesystemRegistry.list_tracked_files: %r failed: %s", argv, exc)
@@ -1529,6 +1414,10 @@ class GitFilesystemRegistry(FilesystemRegistry):
                 f"fatal: path '{git_path}' exists on disk, but not in 'HEAD'\n".encode(),
                 b"fatal: invalid object name 'HEAD'.\n",
             )
+            # A submodule gitlink can report a missing object without a missing baseline.
+            if _is_missing_object_error(result.stderr) and not self._is_head_gitlink(git_path):
+                # Reporting the file as new would show its whole content as added.
+                raise GitStatusUnavailable("the HEAD baseline is not available locally")
             if self._run_git_command is not None and result.stderr not in missing:
                 raise GitStatusUnavailable("git show could not read the HEAD baseline")
         except GitStatusUnavailable:
@@ -1545,6 +1434,70 @@ class GitFilesystemRegistry(FilesystemRegistry):
 
     # ── Internals ─────────────────────────────────────────────────
 
+    def _run_git_status(self, argv: list[str]) -> subprocess.CompletedProcess[bytes]:
+        """Run a ``git status`` *argv*, without rename detection if it needs a missing object.
+
+        Rename detection reads the HEAD blob of a changed file; when a partial clone doesn't hold
+        it, the retry lists the rename as a delete and an add instead of failing every change.
+
+        :param argv: ``["git", "status", ...]``.
+        :returns: The completed process of the last run.
+        """
+        result = self._run_git(argv)
+        if result.returncode != 0 and _is_missing_object_error(result.stderr):
+            result = self._run_git([*argv[:2], "--no-renames", *argv[2:]])
+        return result
+
+    def _is_head_gitlink(self, git_path: str) -> bool:
+        """Return whether HEAD records *git_path* as a submodule (a gitlink, mode 160000).
+
+        Uses ``git status`` rather than ``ls-tree`` because the sandbox helper behind
+        session-backed readers runs only ``status``, ``diff`` and ``show``. A diff is only asked
+        for a path status lists as changed, so a clean submodule needs no answer here.
+        """
+        argv = [
+            "git",
+            "status",
+            "--porcelain=v2",
+            "-z",
+            "--no-renames",
+            "--",
+            f":(literal){git_path}",
+        ]
+        try:
+            result = self._run_git(argv)
+        except (subprocess.TimeoutExpired, OSError):
+            # Unknown: keep reporting the missing baseline rather than an empty one.
+            _logger.warning(
+                "GitFilesystemRegistry._is_head_gitlink: %r in %s failed",
+                argv,
+                self._git_root,
+                exc_info=True,
+            )
+            return False
+        if result.returncode != 0:
+            _logger.warning(
+                "GitFilesystemRegistry._is_head_gitlink: %r in %s exited %d: %s",
+                argv,
+                self._git_root,
+                result.returncode,
+                result.stderr.decode("utf-8", errors="replace").strip(),
+            )
+            return False
+        # Changed entries are "1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>"; mH is the HEAD mode.
+        # A literal pathspec also lists entries beneath a directory, so the path must be git_path.
+        path = os.fsencode(git_path)
+        for record in result.stdout.split(b"\0"):
+            fields = record.split(b" ", 8)
+            if (
+                len(fields) == 9
+                and fields[0] == b"1"
+                and fields[3] == b"160000"
+                and fields[8] == path
+            ):
+                return True
+        return False
+
     def _run_git(self, argv: list[str]) -> subprocess.CompletedProcess[bytes]:
         if self._run_git_command is not None:
             return self._run_git_command(argv[1:], self._git_root, _git_timeout_seconds())
@@ -1552,7 +1505,12 @@ class GitFilesystemRegistry(FilesystemRegistry):
         # `git add`/`git commit` fails while a slow status is running.
         argv = [argv[0], *_LOCK_FREE_GIT_READ_OPTIONS, *argv[1:]]
         return subprocess.run(
-            argv, cwd=str(self._git_root), capture_output=True, timeout=_git_timeout_seconds()
+            argv,
+            cwd=str(self._git_root),
+            capture_output=True,
+            timeout=_git_timeout_seconds(),
+            # The C locale keeps the stderr _is_missing_object_error matches in English.
+            env={**os.environ, "LC_ALL": "C", **_no_fetch_git_env()},
         )
 
     def _in_root_skip_dir(self, git_path: str) -> bool:
@@ -1594,7 +1552,7 @@ class GitFilesystemRegistry(FilesystemRegistry):
         """
         started = time.monotonic()
         try:
-            result = self._run_git(argv)
+            result = self._run_git_status(argv)
         except subprocess.TimeoutExpired as exc:
             elapsed = time.monotonic() - started
             _logger.warning(
@@ -1629,9 +1587,7 @@ class GitFilesystemRegistry(FilesystemRegistry):
                 elapsed,
                 stderr,
             )
-            raise _GitStatusFailed(
-                f"git status exited {result.returncode}" + (f": {stderr}" if stderr else "")
-            )
+            raise _GitStatusFailed(_verbose_status_reason(result.returncode, stderr))
         return result.stdout.decode("utf-8", errors="replace").splitlines()
 
     def _expand_untracked_directories(self, lines: list[str]) -> list[str]:

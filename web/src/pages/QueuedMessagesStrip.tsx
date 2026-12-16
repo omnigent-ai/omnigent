@@ -230,7 +230,9 @@ function QueuedRow({
         <span className="shrink-0 text-xs text-destructive">Send failed</span>
       )}
       {message.waitingForHost && !message.requiresRetry && (
-        <span className="shrink-0 text-xs text-muted-foreground">Waiting for host</span>
+        <span className="shrink-0 text-xs text-muted-foreground">
+          {message.sandboxStartDeadline !== undefined ? "Waiting for sandbox" : "Waiting for host"}
+        </span>
       )}
       {/* Always visible (not hover-gated) so the actions are discoverable;
           they brighten on hover/focus. */}

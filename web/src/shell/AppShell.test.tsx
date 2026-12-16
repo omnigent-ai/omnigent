@@ -179,6 +179,8 @@ vi.mock("@/lib/sessionsApi", async (importOriginal) => {
     ...actual,
     forkSession: vi.fn(),
     getSessionSlim: vi.fn(actual.getSessionSlim),
+    // The approval POST; the store's own submission logic runs for real.
+    approve: vi.fn(),
   };
 });
 
@@ -437,7 +439,8 @@ const useHostsMock = vi.mocked(useHosts);
 
 import { useSessionAgent } from "@/hooks/useAgents";
 import type { Agent } from "@/hooks/useAgents";
-import { forkSession, getSessionSlim } from "@/lib/sessionsApi";
+import { approve, forkSession, getSessionSlim } from "@/lib/sessionsApi";
+import type { AnyBlock } from "@/lib/blocks";
 import type { Session, SessionStatus } from "@/lib/types";
 import type { Conversation } from "@/hooks/useConversations";
 import { toast } from "sonner";
@@ -3126,6 +3129,8 @@ describe("space full screen contract", () => {
       expect(sidebar()).toHaveAttribute("data-open", String(open));
 
       fireEvent.click(screen.getByRole("button", { name: "open space" }));
+      // The tabs sidebar renders no Workspace region until its lazy host loads.
+      await act(() => vi.dynamicImportSettled());
 
       await expectSpaceFullScreen();
       expect(sidebar()).toHaveAttribute("data-open", String(open));
@@ -8527,5 +8532,105 @@ describe("desktop recent-session switcher", () => {
       expect.stringContaining("Newer session"),
       expect.stringContaining("Older session"),
     ]);
+  });
+});
+
+describe("AppShell approve hotkey", () => {
+  const sessions: Record<string, Session> = {
+    conv_hotkey: sessionSnapshot({ id: "conv_hotkey" }),
+    conv_claude_child: sessionSnapshot({
+      id: "conv_claude_child",
+      labels: { "omnigent.wrapper": "claude-code-native-ui-subagent" },
+    }),
+    conv_closed_child: sessionSnapshot({
+      id: "conv_closed_child",
+      labels: { "omnigent.closed": "true" },
+    }),
+    conv_read_grant: sessionSnapshot({ id: "conv_read_grant", permissionLevel: 1 }),
+  };
+
+  /** The chat store as a chat page leaves it: bound to the session, with its prompt pending. */
+  function openChatWithPendingPrompt(sessionId: string) {
+    vi.mocked(approve).mockClear();
+    onTestFinished(() => {
+      useChatStore.setState({ conversationId: null, blocks: [] });
+    });
+    mockConversations([]);
+    useSessionMock.mockImplementation((id) => ({
+      session: (id && sessions[id]) || null,
+      isLoading: false,
+      error: null,
+    }));
+    act(() => {
+      useChatStore.setState({
+        conversationId: sessionId,
+        blocks: [
+          {
+            type: "elicitation",
+            elicitationId: "elic_hotkey",
+            status: "pending",
+            requestedSchema: {},
+          },
+        ] as unknown as AnyBlock[],
+      });
+    });
+  }
+
+  it.each([
+    ["an editor's session", true, "conv_hotkey"],
+    ["a Claude Code sub-agent", false, "conv_claude_child"],
+    ["a closed sub-agent", false, "conv_closed_child"],
+    ["a read-only grant", false, "conv_read_grant"],
+  ])("Ctrl+Enter in %s answers the pending approval: %s", (_case, answers, sessionId) => {
+    // WHY: the shell decides whether the hotkey may answer the open session's prompt.
+    openChatWithPendingPrompt(sessionId);
+    renderShell(`/c/${sessionId}`);
+
+    fireEvent.keyDown(document.body, { key: "Enter", ctrlKey: true });
+
+    if (answers)
+      expect(approve).toHaveBeenCalledWith(sessionId, "elic_hotkey", { action: "accept" });
+    else expect(approve).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["takes input", "conv_hotkey", true],
+    ["is a Claude Code sub-agent", "conv_claude_child", false],
+  ])(
+    "Ctrl+Enter waits for a session without a sidebar row to load, then answers if it %s",
+    (_case, sessionId, answersOnceLoaded) => {
+      // WHY: a sub-agent has no sidebar row, so until its snapshot loads nothing says it takes input.
+      openChatWithPendingPrompt(sessionId);
+      useSessionMock.mockImplementation(() => ({ session: null, isLoading: true, error: null }));
+      renderShell(`/c/${sessionId}`, undefined, { rerenderable: true });
+
+      fireEvent.keyDown(document.body, { key: "Enter", ctrlKey: true });
+      expect(approve).not.toHaveBeenCalled();
+
+      useSessionMock.mockImplementation((id) => ({
+        session: (id && sessions[id]) || null,
+        isLoading: false,
+        error: null,
+      }));
+      fireEvent.click(screen.getByTestId("rerender-shell"));
+      fireEvent.keyDown(document.body, { key: "Enter", ctrlKey: true });
+
+      if (answersOnceLoaded)
+        expect(approve).toHaveBeenCalledWith(sessionId, "elic_hotkey", { action: "accept" });
+      else expect(approve).not.toHaveBeenCalled();
+    },
+  );
+
+  it("answers nothing on Inbox after leaving a read-only chat with a pending prompt", () => {
+    // WHY: the store keeps the left chat's prompt, and Inbox has no session to check it against.
+    openChatWithPendingPrompt("conv_claude_child");
+    renderShell("/c/conv_claude_child", undefined, { sessionNavTo: "/inbox" });
+    fireEvent.click(screen.getByTestId("nav-session"));
+    expect(screen.getByTestId("url-pathname")).toHaveTextContent("/inbox");
+
+    fireEvent.keyDown(document.body, { key: "Enter", ctrlKey: true });
+
+    expect(approve).not.toHaveBeenCalled();
+    expect(useChatStore.getState().blocks).toMatchObject([{ status: "pending" }]);
   });
 });

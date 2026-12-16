@@ -9,6 +9,7 @@ import { LEVEL_EDIT, LEVEL_MANAGE } from "./permissionsApi";
 import { ApiError, apiErrorFromResponse } from "./sessionsApi";
 import type { Comment } from "@/hooks/useComments";
 import { observeFactoryRoleResource } from "./factoryRoleAccess";
+import { partitionProposals } from "./mandateProposals";
 
 /**
  * Whether the caller's `permission_level` may file, edit, comment on and move tickets:
@@ -1525,15 +1526,28 @@ export interface MandateProposal {
   text: string;
   source_session_id: string | null;
   updated_at: number;
-  /** Its session has proposed again since; absent from a server that doesn’t say. */
+  /** From an older server, which keeps one listed: its session has proposed again since. */
   replaced?: boolean;
 }
 
-/** A project's pending mandate proposals; the server keeps at most 50 per project. */
-export function listMandateProposals(
-  projectId: string,
-): Promise<{ items: MandateProposal[]; next_cursor: string | null }> {
-  return request(projectPath(projectId, "/factory/mandate-proposals"));
+/** A page of a project's waiting mandate proposals. */
+export interface MandateProposalsPage {
+  items: MandateProposal[];
+  next_cursor: string | null;
+  /** Those an older server listed though their session replaced them, left out of `items`. */
+  replaced?: MandateProposal[];
+}
+
+/**
+ * A project's waiting mandate proposals; the server keeps at most 50 per project. The server
+ * resolves one its session replaced, and those an older server still lists are set apart.
+ */
+export async function listMandateProposals(projectId: string): Promise<MandateProposalsPage> {
+  const page = await request<MandateProposalsPage>(
+    projectPath(projectId, "/factory/mandate-proposals"),
+  );
+  const { waiting, replaced } = partitionProposals(page.items);
+  return { items: waiting, next_cursor: page.next_cursor, replaced };
 }
 
 function mandateProposalPath(projectId: string, proposalId: string, action: string): string {
@@ -1564,15 +1578,18 @@ export function acceptEditedMandateProposal(
   return send(mandateProposalPath(projectId, proposalId, "accept-edited"), "POST", { text });
 }
 
-/** Where a proposal stands: waiting, or how a person resolved it. */
-export type MandateProposalState = "pending" | "accepted" | "edited" | "dismissed";
+/** Where a proposal stands: waiting, how a person resolved it, or resolved as replaced. */
+export type MandateProposalState = "pending" | "accepted" | "edited" | "dismissed" | "replaced";
 
 /** A proposal's text and state, kept 30 days after it's resolved. */
 export interface MandateProposalStatus {
   id: string;
   state: MandateProposalState;
   text: string;
-  /** For a pending one: its session has proposed again since. */
+  /**
+   * For a pending one still stored: a newer proposal from its session replaced it, so it can't
+   * be accepted. An older server can't say.
+   */
   replaced?: boolean;
 }
 

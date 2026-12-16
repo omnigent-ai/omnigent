@@ -525,7 +525,13 @@ def test_read_contained_file_windows_boundary(
     )
     realpath = Mock(side_effect=[resolved_root, resolved_candidate])
     windows_os = SimpleNamespace(
-        path=SimpleNamespace(realpath=realpath, join=ntpath.join), sep=ntpath.sep
+        path=SimpleNamespace(
+            realpath=realpath,
+            join=ntpath.join,
+            islink=lambda _path: False,
+            dirname=ntpath.dirname,
+        ),
+        sep=ntpath.sep,
     )
     candidate = Mock(spec=Path)
     candidate.is_file.return_value = True
