@@ -1311,16 +1311,44 @@ async def test_forward_pane_signals_reports_the_logged_text_of_a_cut_rejected_re
     assert sent_keys[0][-1] == "Escape"
 
 
+@pytest.mark.parametrize(
+    ("second_row", "expected_error", "expected_source", "expected_status"),
+    [
+        pytest.param(
+            _CUT_BUDGET_RETRY_ROW, _BUDGET_RETRY_ERROR, "claude_debug_log", 403, id="same-retry"
+        ),
+        pytest.param(
+            "✻ 403 Budget… · Retrying in 2s · attempt 4/10",
+            "403 Budget…",
+            "pane_retry_row",
+            403,
+            id="changed-attempt",
+        ),
+        pytest.param(
+            "✻ 401 Budget… · Retrying in 2s · attempt 3/10",
+            "401 Budget…",
+            "pane_retry_row",
+            401,
+            id="changed-status",
+        ),
+    ],
+)
 @pytest.mark.asyncio
 async def test_forward_pane_signals_keeps_the_logged_text_until_its_failed_post_lands(
+    second_row: str,
+    expected_error: str,
+    expected_source: str,
+    expected_status: int,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     """
-    A failed status post does not lose the logged text of a cut rejected retry.
+    A failed status post keeps the logged text only for the retry row it came from.
 
     The lookup consumes its record, so the selected text is kept on the dedupe
-    state and reported by the next capture once the post succeeds.
+    state and reported by the next capture once the post succeeds. A capture
+    showing a different attempt or status is a different retry: it must not
+    inherit that text, and falls back to its own pane row.
     """
     from omnigent.harnesses.claude_native import bridge, diagnostics
     from omnigent.process_logging import HARNESS_STDERR_ENABLED_ENV_VAR
@@ -1335,7 +1363,6 @@ async def test_forward_pane_signals_keeps_the_logged_text_until_its_failed_post_
     debug_file.write_text(
         f"{logged_at} [ERROR] API error (attempt 3/11): 403 {_BUDGET_RETRY_ERROR}\n"
     )
-    panes.append(_claude_pane(_CUT_BUDGET_RETRY_ROW))
     posted: list[dict[str, Any]] = []
     failures_left = [1]
 
@@ -1354,21 +1381,39 @@ async def test_forward_pane_signals_keeps_the_logged_text_until_its_failed_post_
         forwarder._forward_claude_diagnostics(bridge_dir, "conv1", 60) as claude_diagnostics,
         httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="http://ap") as client,
     ):
-        for _ in range(2):
-            dedupe.pane_next_read = 0.0
-            await forwarder._forward_pane_signals(
-                client,
-                session_id="conv1",
-                bridge_dir=bridge_dir,
-                dedupe=dedupe,
-                response_id="resp_1",
-                rejected_api_error=claude_diagnostics.rejected_api_error,
-            )
+        # The first capture's failed post is what leaves the cached text behind.
+        panes.append(_claude_pane(_CUT_BUDGET_RETRY_ROW))
+        dedupe.pane_next_read = 0.0
+        await forwarder._forward_pane_signals(
+            client,
+            session_id="conv1",
+            bridge_dir=bridge_dir,
+            dedupe=dedupe,
+            response_id="resp_1",
+            rejected_api_error=claude_diagnostics.rejected_api_error,
+        )
+        assert posted == []
+        assert sent_keys == []
+
+        panes.append(_claude_pane(second_row))
+        dedupe.pane_next_read = 0.0
+        await forwarder._forward_pane_signals(
+            client,
+            session_id="conv1",
+            bridge_dir=bridge_dir,
+            dedupe=dedupe,
+            response_id="resp_1",
+            rejected_api_error=claude_diagnostics.rejected_api_error,
+        )
 
     (failed,) = posted
-    assert failed["failure_detail"].startswith(f"API Error: {_BUDGET_RETRY_ERROR}\n")
-    assert failed["failure_context"]["inference_detail_source"] == "claude_debug_log"
+    assert failed["status"] == "failed"
+    assert failed["failure_detail"].startswith(f"API Error: {expected_error}\n")
+    assert failed["failure_context"]["http_status"] == expected_status
+    assert failed["failure_context"]["native_error_message"] == expected_error
+    assert failed["failure_context"]["inference_detail_source"] == expected_source
     assert len(sent_keys) == 1
+    assert sent_keys[0][-1] == "Escape"
 
 
 @pytest.mark.parametrize(

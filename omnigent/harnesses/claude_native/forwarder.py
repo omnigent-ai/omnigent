@@ -984,6 +984,14 @@ class DeltaForwardState:
     byte_offset: int = 0
 
 
+@dataclass(frozen=True)
+class _LoggedApiRetryError:
+    """Claude's logged text for one visible retry row, bound to that row's identity."""
+
+    retry: ApiRetry
+    text: str
+
+
 @dataclass
 class _ForwardDedupeState:
     """
@@ -1124,8 +1132,9 @@ class _ForwardDedupeState:
     api_retry_prompt_cursor: int | None = None
     api_retry_observed_hooks: HookForwardState | None = None
     # Claude's logged text for that row, kept until its failed post lands: the lookup
-    # consumes the log record, so a retried post could not select it again.
-    api_retry_full_error: str | None = None
+    # consumes the log record, so a retried post could not select it again. It applies
+    # only while the pane still shows the same row; a different attempt or status looks up afresh.
+    api_retry_full_error: _LoggedApiRetryError | None = None
     # Session already logged as moved off this runner, so the notice is not
     # repeated for every item dropped afterwards.
     session_not_bound_logged_for: str | None = None
@@ -7256,15 +7265,17 @@ async def _stop_rejected_api_retry(
             observed_hooks=dedupe.api_retry_observed_hooks,
         ):
             return
-        if (
-            dedupe.api_retry_full_error is None
-            and rejected_api_error is not None
-            and dedupe.prompt_submitted_at is not None
-        ):
-            dedupe.api_retry_full_error = await asyncio.to_thread(
-                rejected_api_error, retry, dedupe.prompt_submitted_at
-            )
-        full_error = dedupe.api_retry_full_error
+        logged = dedupe.api_retry_full_error
+        if logged is None or logged.retry != retry:
+            logged = None
+            if rejected_api_error is not None and dedupe.prompt_submitted_at is not None:
+                text = await asyncio.to_thread(
+                    rejected_api_error, retry, dedupe.prompt_submitted_at
+                )
+                if text is not None:
+                    logged = _LoggedApiRetryError(retry=retry, text=text)
+            dedupe.api_retry_full_error = logged
+        full_error = logged.text if logged is not None else None
         error = full_error or retry.error
         detail = _display_text(
             f"API Error: {error}\n\nOmnigent stopped Claude Code from retrying this "
