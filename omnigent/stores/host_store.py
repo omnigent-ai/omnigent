@@ -27,6 +27,8 @@ from sqlalchemy.orm import Session, load_only
 
 from omnigent.db.account_authority import require_active_account, session_account_owner_query
 from omnigent.db.db_models import (
+    SqlConversation,
+    SqlConversationItem,
     SqlConversationMetadata,
     SqlHost,
     SqlPreference,
@@ -34,7 +36,11 @@ from omnigent.db.db_models import (
     SqlSessionPermission,
     current_workspace_id,
 )
-from omnigent.db.enum_codecs import decode_host_status, encode_host_status
+from omnigent.db.enum_codecs import (
+    decode_host_status,
+    encode_host_status,
+    encode_session_live_status,
+)
 from omnigent.db.keyset import keyset_after
 from omnigent.db.utils import (
     SchemaPolicy,
@@ -316,8 +322,13 @@ def delete_unused_host_in_session(session: Session, row: SqlHost) -> Host | None
     return delete_host_in_session(session, row)
 
 
-def host_has_bindings_in_session(session: Session, row: SqlHost) -> bool:
-    """Check session and retained-task bindings while holding the host lock."""
+def host_has_bindings_in_session(
+    session: Session, row: SqlHost, *, except_conversation_id: str | None = None
+) -> bool:
+    """Check session and retained-task bindings while holding the host lock.
+
+    :param except_conversation_id: A session to ignore, e.g. the one being detached now.
+    """
     from omnigent.db.enum_codecs import encode_scheduled_task_state
 
     # Current reads see admissions committed after a MySQL REPEATABLE READ snapshot.
@@ -336,14 +347,14 @@ def host_has_bindings_in_session(session: Session, row: SqlHost) -> bool:
         )
         if task is not None and task.state != encode_scheduled_task_state("deleted"):
             return True
+    bound_filters = [
+        SqlConversationMetadata.workspace_id == current_workspace_id(),
+        SqlConversationMetadata.host_id == row.host_id,
+    ]
+    if except_conversation_id is not None:
+        bound_filters.append(SqlConversationMetadata.id != except_conversation_id)
     bound = session.scalar(
-        select(SqlConversationMetadata.id)
-        .where(
-            SqlConversationMetadata.workspace_id == current_workspace_id(),
-            SqlConversationMetadata.host_id == row.host_id,
-        )
-        .limit(1)
-        .with_for_update()
+        select(SqlConversationMetadata.id).where(*bound_filters).limit(1).with_for_update()
     )
     return bound is not None
 
@@ -1708,6 +1719,103 @@ class HostStore:
                 )
 
         run_write_transaction(self._lifecycle_session, "admit_runner_launch", write)
+
+    def retire_idle_sandbox(
+        self,
+        host_id: str,
+        *,
+        expected_host: Host,
+        conversation_id: str | None,
+        observed_updated_at: int | None,
+        idle_before: int,
+    ) -> Host | None:
+        """
+        Tombstone a managed sandbox host and unbind its session, only if the session is idle.
+
+        One transaction. It locks the host row and the session row, then checks:
+
+        - the host is still the same sandbox generation and not already tombstoned;
+        - when the session is still bound to this host, its ``updated_at`` equals
+          *observed_updated_at*, is at most *idle_before*, its stored live status is
+          neither running nor waiting, and it has no pending input;
+        - no other session or retained task is bound to the host.
+
+        Admission appends items under the same session row lock and bumps
+        ``updated_at``, so admission either commits first, which fails the check here,
+        or waits, and then finds the host unbound and gets no sandbox.
+
+        The tombstone records the sandbox ids for provider cleanup in the same
+        transaction that unbinds the session, so teardown responsibility is durable
+        before the binding is gone.
+
+        :param expected_host: The host snapshot the caller read; refuses a replaced generation.
+        :param conversation_id: The run's session, or ``None`` when it has none.
+        :param observed_updated_at: The session's ``updated_at`` when the caller read it.
+        :param idle_before: Epoch seconds; a session updated after this is kept.
+        :returns: The tombstone to terminate, or ``None`` when a condition failed.
+        """
+        from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
+
+        live_codes = {
+            encode_session_live_status("running"),
+            encode_session_live_status("waiting"),
+        }
+
+        def write(session: Session) -> Host | None:
+            row = session.execute(
+                select(SqlHost)
+                .where(SqlHost.workspace_id == current_workspace_id(), SqlHost.host_id == host_id)
+                .with_for_update()
+            ).scalar_one_or_none()
+            if row is None or row.deleted_at is not None or row.sandbox_provider is None:
+                return None
+            if (
+                row.sandbox_provider != expected_host.sandbox_provider
+                or row.sandbox_id != expected_host.sandbox_id
+            ):
+                return None
+            if conversation_id is not None:
+                meta = session.execute(
+                    select(SqlConversationMetadata.host_id, SqlConversationMetadata.live_status)
+                    .where(
+                        SqlConversationMetadata.workspace_id == current_workspace_id(),
+                        SqlConversationMetadata.id == conversation_id,
+                    )
+                    .with_for_update()
+                ).one_or_none()
+                if meta is not None and meta.host_id == host_id:
+                    conv = session.execute(
+                        select(SqlConversation.updated_at)
+                        .where(
+                            SqlConversation.workspace_id == current_workspace_id(),
+                            SqlConversation.id == conversation_id,
+                        )
+                        .with_for_update()
+                    ).one_or_none()
+                    if (
+                        conv is None
+                        or observed_updated_at is None
+                        or conv.updated_at != observed_updated_at
+                        or conv.updated_at > idle_before
+                        or meta.live_status in live_codes
+                    ):
+                        return None
+                    pending = session.scalar(
+                        select(SqlConversationItem.id)
+                        .where(
+                            SqlConversationItem.workspace_id == current_workspace_id(),
+                            SqlConversationItem.conversation_id == conversation_id,
+                            SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
+                        )
+                        .limit(1)
+                    )
+                    if pending is not None:
+                        return None
+            if host_has_bindings_in_session(session, row, except_conversation_id=conversation_id):
+                return None
+            return delete_host_in_session(session, row)
+
+        return run_write_transaction(self._session_immediate, "retire_idle_sandbox", write)
 
     def delete_host(
         self, host_id: str, *, keep_if_bound: bool = False, expected_host: Host | None = None

@@ -101,6 +101,7 @@ class Feature(StrEnum):
     SERVING_CAPACITY = "serving_capacity"
     SAVED_MESSAGE_DELIVERY = "saved_message_delivery"
     TRANSIENT_ERROR_RETRIES = "transient_error_retries"
+    SCHEDULED_RUN_SANDBOX_CLEANUP = "scheduled_run_sandbox_cleanup"
 
 
 class FeatureIntent(StrEnum):
@@ -689,6 +690,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="server",
         review_by_release="0.32.0",
         frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.SCHEDULED_RUN_SANDBOX_CLEANUP,
+        description=(
+            "Before a new-session managed scheduled run provisions its sandbox, tear down the "
+            "sandboxes of the task's earlier idle runs, within a bounded per-fire budget"
+        ),
+        owner="server",
+        review_by_release="0.28.0",
+        frontend_visible=False,
+        default_enabled=False,
     ),
     FeatureDefinition(
         feature=Feature.TRANSIENT_ERROR_RETRIES,

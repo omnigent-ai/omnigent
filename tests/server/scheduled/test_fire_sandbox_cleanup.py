@@ -1,140 +1,118 @@
-"""Freeing earlier runs' sandboxes before a new-mode managed fire provisions its own.
+"""Freeing earlier idle sandboxes before a new-session managed fire provisions its own.
 
-The claimed path uses the real scheduled-task store, so run listing and claims are the
-production queries. The legacy path lists runs through a small store subclass.
+Hosts, sessions, runs, the scheduled-task store, and the conversation store are real.
+The only fake is the sandbox provider (``FakeSandboxLauncher``), which records provider
+calls and can hold or fail a teardown.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import time
 import uuid
-from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
 
 import pytest
+from sqlalchemy import update
 
+from omnigent.db.db_models import SqlConversation
+from omnigent.db.utils import get_or_create_engine
 from omnigent.entities import ScheduledTaskRun
-from omnigent.server import managed_hosts
-from omnigent.server.managed_hosts import ManagedLaunchTracker
-from omnigent.server.routes import sessions
-from omnigent.server.routes._sessions.common import _session_status_cache
+from omnigent.entities.conversation import MessageData, NewConversationItem
+from omnigent.server.feature_flags import resolve_feature_flags
+from omnigent.server.managed_hosts import (
+    ManagedSandboxConfig,
+    ManagedSandboxDeployment,
+    terminate_managed_host,
+)
+from omnigent.server.routes._sessions import common as session_common
 from omnigent.server.scheduled import fire as fire_mod
 from omnigent.server.scheduled.dispatch_scheduler import StartupLease
-from omnigent.server.scheduled.fire import ClaimedRunExecutor, FireDeps, build_on_fire
+from omnigent.server.scheduled.fire import FireDeps
 from omnigent.server.scheduled.schedule import continued_sandbox_host_id
+from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.host_store import HostStore
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
-from tests.server.scheduled.test_claimed_fire import (
-    _AGENT_ID,
-    _LEASE_SECONDS,
-    _ConversationStore,
-)
-from tests.server.scheduled.test_fire import (
-    FakeAgentStore,
-    FakeHostStore,
-    FakePermissionStore,
-    FakeScheduledTaskStore,
-    FakeStartupInputs,
-    _drain,
-    _FakeAgent,
-    _FakeConversation,
-    _FakeHost,
-    _FakeSandboxConfig,
-    _managed_sandbox_config,
-    _task,
-)
+from tests._helpers.statements import recorded_statements
+from tests.server.helpers import FakeSandboxLauncher
 from tests.server.scheduled.test_scheduler import FakeClock
 
+_AGENT_ID = uuid.uuid5(uuid.NAMESPACE_DNS, "sandbox-cleanup-agent").hex
+_LEASE_SECONDS = 120
+_FLAG_ON = {"OMNIGENT_FEATURES": "scheduled_run_sandbox_cleanup"}
+# Newer than every seeded earlier run, so it is the task's newest run.
+_CURRENT_SCHEDULED_AT = 2_000_000_000
 
-def _cid(name: str) -> str:
-    """A conversation id in the store's 32-char hex form, derived from a readable name."""
-    return uuid.uuid5(uuid.NAMESPACE_DNS, name).hex
+
+class _ControlledLauncher(FakeSandboxLauncher):
+    """A provider whose teardown can be held, and can fail for chosen sandboxes."""
+
+    def __init__(self, *, held: bool = False) -> None:
+        super().__init__()
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        if not held:
+            self.release.set()
+        self.fail_ids: set[str] = set()
+
+    def terminate(self, sandbox_id: str) -> None:
+        self.entered.set()
+        self.release.wait(10)
+        if sandbox_id in self.fail_ids:
+            raise RuntimeError("provider refused the teardown")
+        super().terminate(sandbox_id)
 
 
 @pytest.fixture
 def store(db_uri: str) -> SqlAlchemyScheduledTaskStore:
-    store = SqlAlchemyScheduledTaskStore(db_uri)
-    store.configure_dispatch(True)
-    return store
+    scheduled = SqlAlchemyScheduledTaskStore(db_uri)
+    scheduled.configure_dispatch(True)
+    return scheduled
 
 
-@dataclass
-class _ActiveConversation(_FakeConversation):
-    """A fake session that also carries the ``updated_at`` the recency check reads."""
-
-    updated_at: int = 0
-
-
-class _Conversations(_ConversationStore):
-    """Session bindings, live status, activity, and pending inputs for the cleanup to read."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.bound: dict[str, str | None] = {}
-        self.live: dict[str, str] = {}
-        self.updated_at: dict[str, int] = {}
-        self.pending: dict[str, list[Any]] = {}
-        self.cleared: list[str] = []
-
-    def bind(self, name: str, host_id: str | None) -> None:
-        self.bound[_cid(name)] = host_id
-        # Idle for hours unless a test says otherwise.
-        self.updated_at.setdefault(_cid(name), int(time.time()) - 4 * 3600)
-
-    def get_conversation(self, conversation_id: str) -> Any:
-        if conversation_id in self.bound:
-            return _ActiveConversation(
-                id=conversation_id,
-                agent_id=_AGENT_ID,
-                host_id=self.bound[conversation_id],
-                live_status=self.live.get(conversation_id),
-                updated_at=self.updated_at[conversation_id],
-            )
-        return super().get_conversation(conversation_id)
-
-    def clear_host_binding(self, conversation_id: str, **kwargs: Any) -> None:
-        if conversation_id in self.bound and self.bound[conversation_id] == kwargs.get(
-            "expected_host_id"
-        ):
-            self.bound[conversation_id] = None
-            self.cleared.append(conversation_id)
-
-    def list_pending_inputs(self, conversation_id: str) -> list[Any]:
-        return self.pending.get(conversation_id, [])
-
-
-def _pending(status: str) -> Any:
-    return SimpleNamespace(status=status)
-
-
-def _sandbox_host(host_id: str, *, user_id: str | None = None) -> _FakeHost:
-    return _FakeHost(
-        host_id, user_id, sandbox_provider="agent_sandbox", sandbox_id=f"sb-{host_id}"
+def _make_env(db_uri: str, store: SqlAlchemyScheduledTaskStore, launcher: _ControlledLauncher):
+    config = ManagedSandboxDeployment.single(
+        ManagedSandboxConfig(
+            server_url="https://test.example.com",
+            launcher_factory=lambda: launcher,
+            token_ttl_s=3600,
+            provider="modal",
+        )
+    )
+    return SimpleNamespace(
+        db_uri=db_uri,
+        store=store,
+        hosts=HostStore(db_uri),
+        conversations=SqlAlchemyConversationStore(db_uri),
+        launcher=launcher,
+        config=config,
     )
 
 
-def _deps(
-    store: Any, conversations: Any, hosts: dict[str, _FakeHost], **overrides: Any
-) -> FireDeps:
+@pytest.fixture
+def env(db_uri: str, store: SqlAlchemyScheduledTaskStore):
+    return _make_env(db_uri, store, _ControlledLauncher())
+
+
+def _deps(env: Any, *, enabled: bool = True) -> FireDeps:
+    flags = resolve_feature_flags(_FLAG_ON if enabled else {})
     return FireDeps(
-        scheduled_task_store=store,
-        agent_store=FakeAgentStore({_AGENT_ID: _FakeAgent(_AGENT_ID)}),
-        conversation_store=conversations,
-        permission_store=FakePermissionStore(),
-        host_store=FakeHostStore(hosts),
+        scheduled_task_store=env.store,
+        agent_store=None,
+        conversation_store=env.conversations,
+        permission_store=None,
+        host_store=env.hosts,
         host_registry=None,
-        sandbox_config=_managed_sandbox_config(),
-        managed_launches=ManagedLaunchTracker(),
-        startup_inputs=overrides.get("startup_inputs", FakeStartupInputs()),
-        project_store=None,
-        app_state=None,
+        sandbox_config=env.config,
+        app_state=SimpleNamespace(feature_flags=flags),
     )
 
 
-def _create_managed_task(store: SqlAlchemyScheduledTaskStore, *, session_mode: str = "new") -> Any:
+def _task(store: SqlAlchemyScheduledTaskStore, *, session_mode: str = "new") -> Any:
     kwargs: dict[str, Any] = {"execution_target": "managed_sandbox", "host_id": None}
     kwargs["workspace"] = None
     if session_mode == "continue":
@@ -152,17 +130,62 @@ def _create_managed_task(store: SqlAlchemyScheduledTaskStore, *, session_mode: s
     return store.get(created.id)
 
 
-async def _finish_claimed_run(
+def _managed_host(env: Any, host_id: str | None = None):
+    host_id = host_id or uuid.uuid4().hex
+    return env.hosts.register_managed_host(
+        host_id=host_id,
+        name=f"box-{host_id[:12]}",
+        user_id="local",
+        token="test-token",
+        provider="modal",
+        sandbox_id=f"sb-{host_id[:12]}",
+        token_expires_at=int(time.time()) + 3600,
+    )
+
+
+def _age(env: Any, conversation_id: str, seconds: int) -> None:
+    """Set a session's ``updated_at`` *seconds* in the past, as an idle session has it."""
+    with get_or_create_engine(env.db_uri).begin() as connection:
+        connection.execute(
+            update(SqlConversation)
+            .where(SqlConversation.id == conversation_id)
+            .values(updated_at=int(time.time()) - seconds)
+        )
+
+
+def _session(env: Any, host_id: str | None, *, idle: bool = True) -> str:
+    """A session bound to *host_id*; idle sessions are an hour old, recent ones are not aged."""
+    conversation = env.conversations.create_conversation(host_id=host_id, workspace="/workspace")
+    if idle:
+        _age(env, conversation.id, 3600)
+    return conversation.id
+
+
+def _run(
     store: SqlAlchemyScheduledTaskStore,
-    task_id: str,
+    task: Any,
+    conversation_id: str | None,
     *,
-    host_id: str | None,
-    conversation_id: str,
+    scheduled_at: int,
+    status: str = "succeeded",
 ) -> ScheduledTaskRun:
+    """A legacy-shaped run row: it records a session but no host."""
+    return store.create_run(
+        uuid.uuid4().hex,
+        task.id,
+        status,
+        scheduled_at,
+        conversation_id=conversation_id,
+        fired_at=scheduled_at,
+        finished_at=scheduled_at if status == "succeeded" else None,
+    )
+
+
+async def _claimed_run(env: Any, task_id: str, host_id: str, conversation_id: str) -> None:
     """Claim the task's next occurrence on *host_id* and finish it as a succeeded run."""
-    task = store.get(task_id)
+    task = env.store.get(task_id)
     clock = FakeClock(task.next_run_at)
-    run = store.claim_scheduled_run(
+    run = env.store.claim_scheduled_run(
         task,
         now=task.next_run_at,
         next_run_at=task.next_run_at + 3600,
@@ -170,438 +193,332 @@ async def _finish_claimed_run(
         lease_seconds=_LEASE_SECONDS,
     )
     assert run is not None
-    lease = StartupLease(store, run, now=clock.now, lease_seconds=_LEASE_SECONDS)
-    await lease.attach_session(_cid(conversation_id))
-    await lease.finish("running", conversation_id=_cid(conversation_id))
-    store.update_run(run.id, status="succeeded", finished_at=int(clock.now()))
-    return run
+    lease = StartupLease(env.store, run, now=clock.now, lease_seconds=_LEASE_SECONDS)
+    await lease.attach_session(conversation_id)
+    await lease.finish("running", conversation_id=conversation_id)
+    env.store.update_run(run.id, status="succeeded", finished_at=int(clock.now()))
 
 
-def _claim_current(store: SqlAlchemyScheduledTaskStore, task_id: str) -> tuple[Any, StartupLease]:
-    """Claim the task's next occurrence as the run that fires now."""
-    task = store.get(task_id)
-    clock = FakeClock(task.next_run_at)
-    run = store.claim_scheduled_run(
-        task,
-        now=task.next_run_at,
-        next_run_at=task.next_run_at + 3600,
-        host_id=None,
-        lease_seconds=_LEASE_SECONDS,
-    )
-    assert run is not None
-    return task, StartupLease(store, run, now=clock.now, lease_seconds=_LEASE_SECONDS)
+def _current_run(env: Any, task: Any) -> ScheduledTaskRun:
+    return _run(env.store, task, None, scheduled_at=_CURRENT_SCHEDULED_AT, status="running")
 
 
-@pytest.fixture
-def terminated(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
-    """Records each sandbox teardown the fire starts, in order."""
-    calls: list[dict[str, Any]] = []
-
-    async def terminate(host: Any, host_store: Any, config: Any, **kwargs: Any) -> None:
-        calls.append({"host_id": host.host_id, **kwargs})
-
-    monkeypatch.setattr(managed_hosts, "terminate_managed_host", terminate)
-    return calls
-
-
-@pytest.fixture
-def managed_sessions(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
-    """Stubs the session-side managed launch, recording when the new sandbox starts."""
-    events: dict[str, Any] = {"launches": []}
-
-    async def launch(**kwargs: Any) -> None:
-        events["launches"].append(kwargs["host_id"])
-
-    monkeypatch.setattr(sessions, "_run_managed_launch", AsyncMock(side_effect=launch))
-    monkeypatch.setattr(sessions, "_ensure_runner_session_initialized", AsyncMock())
-    monkeypatch.setattr(sessions, "_dispatch_session_event_to_runner", AsyncMock())
-    monkeypatch.setattr(fire_mod, "_agent_revision", AsyncMock(return_value=None))
-    return events
-
-
-async def _fire_claimed(store, deps: FireDeps, task_id: str) -> tuple[Any, StartupLease]:
-    task, lease = _claim_current(store, task_id)
-    try:
-        await ClaimedRunExecutor(deps).fire(task, lease)
-    finally:
-        await asyncio.gather(*list(sessions._managed_launch_tasks), return_exceptions=True)
-    return task, lease
-
-
-# ── Claimed path ─────────────────────────────────────────────────────────────
-
-
-async def test_earlier_finished_sandboxes_are_freed_newest_first_before_the_new_launch(
-    store, terminated, managed_sessions
-) -> None:
-    conversations = _Conversations()
-    hosts = {}
-    task = _create_managed_task(store)
-    host_ids = [uuid.uuid4().hex for _ in range(3)]
-    for index, host_id in enumerate(host_ids):
-        conv_id = f"earlier-{index}"
-        hosts[host_id] = _sandbox_host(host_id)
-        conversations.bind(conv_id, host_id)
-        await _finish_claimed_run(store, task.id, host_id=host_id, conversation_id=conv_id)
-
-    deps = _deps(store, conversations, hosts)
-    await _fire_claimed(store, deps, task.id)
-
-    # Newest earlier run first, and every teardown before the new sandbox is launched.
-    assert [call["host_id"] for call in terminated] == list(reversed(host_ids))
-    assert all(call["keep_if_bound"] is True for call in terminated)
-    assert len(managed_sessions["launches"]) == 1
-    assert managed_sessions["launches"][0] not in host_ids
-    assert sorted(conversations.cleared) == sorted(
-        _cid(n) for n in ["earlier-0", "earlier-1", "earlier-2"]
+def _admit_user_turn(env: Any, conversation_id: str) -> None:
+    """Admission as a message send does it: an item append that bumps ``updated_at``."""
+    env.conversations.append(
+        conversation_id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id=f"turn_{uuid.uuid4().hex}",
+                data=MessageData(role="user", content=[{"type": "input_text", "text": "hello"}]),
+            )
+        ],
     )
 
 
-async def test_the_cap_limits_each_fire_to_ten_teardowns(
-    store, terminated, managed_sessions
-) -> None:
-    conversations = _Conversations()
-    hosts = {}
-    task = _create_managed_task(store)
-    host_ids = [uuid.uuid4().hex for _ in range(12)]
-    for index, host_id in enumerate(host_ids):
-        hosts[host_id] = _sandbox_host(host_id)
-        conversations.bind(f"c-{index}", host_id)
-        await _finish_claimed_run(store, task.id, host_id=host_id, conversation_id=f"c-{index}")
-
-    await _fire_claimed(store, _deps(store, conversations, hosts), task.id)
-
-    assert len(terminated) == fire_mod.SANDBOX_CLEANUP_MAX_TEARDOWNS == 10
-    # The newest ten go first; the two oldest wait for later fires.
-    assert [call["host_id"] for call in terminated] == list(reversed(host_ids))[:10]
-
-
-async def test_runs_that_must_keep_their_sandbox_are_left_alone(
-    store, terminated, managed_sessions
-) -> None:
-    conversations = _Conversations()
-    hosts = {}
-    task = _create_managed_task(store)
-
-    def keep(run_id: str, conv_id: str, host_id: str, provider: bool = True) -> None:
-        hosts[host_id] = _sandbox_host(host_id) if provider else _FakeHost(host_id, None)
-        conversations.bind(conv_id, host_id)
-
-    # Live: the session is running now.
-    live_host = uuid.uuid4().hex
-    keep("live", "conv-live", live_host)
-    conversations.live[_cid("conv-live")] = "running"
-    await _finish_claimed_run(store, task.id, host_id=live_host, conversation_id="conv-live")
-    # Waiting on an approval or question counts as live too.
-    waiting_host = uuid.uuid4().hex
-    keep("waiting", "conv-waiting", waiting_host)
-    conversations.live[_cid("conv-waiting")] = "waiting"
-    await _finish_claimed_run(store, task.id, host_id=waiting_host, conversation_id="conv-waiting")
-    # Pending input that has not been delivered.
-    pending_host = uuid.uuid4().hex
-    keep("pending", "conv-pending", pending_host)
-    conversations.pending[_cid("conv-pending")] = [_pending("incomplete")]
-    await _finish_claimed_run(store, task.id, host_id=pending_host, conversation_id="conv-pending")
-    # A user's own host has no sandbox provider.
-    user_host = uuid.uuid4().hex
-    keep("user", "conv-user", user_host, provider=False)
-    await _finish_claimed_run(store, task.id, host_id=user_host, conversation_id="conv-user")
-    # The task's continue-mode sandbox is shared by every run of that task.
-    continue_host = continued_sandbox_host_id(task.id, task.workspace_id)
-    keep("continue", "conv-continue", continue_host)
-    await _finish_claimed_run(
-        store, task.id, host_id=continue_host, conversation_id="conv-continue"
+def _queue_pending_input(env: Any, conversation_id: str) -> None:
+    """A message a user queued while the session was busy: a pending startup input."""
+    env.conversations.append(
+        conversation_id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id=PENDING_INPUT_RESPONSE_ID,
+                stable_id=uuid.uuid4().hex,
+                data=MessageData(role="user", content=[{"type": "input_text", "text": "next"}]),
+            )
+        ],
     )
-    # A run still in progress is not finished.
-    unfinished_host = uuid.uuid4().hex
-    keep("unfinished", "conv-unfinished", unfinished_host)
-    task_now, lease = _claim_current(store, task.id)
-    await lease.attach_session(_cid("conv-unfinished"))
-    await lease.finish("running", conversation_id=_cid("conv-unfinished"))
-    # Another task's run is never listed for this task.
-    other = _create_managed_task(store)
-    other_host = uuid.uuid4().hex
-    hosts[other_host] = _sandbox_host(other_host)
-    conversations.bind("conv-other", other_host)
-    await _finish_claimed_run(store, other.id, host_id=other_host, conversation_id="conv-other")
-    # A finished run whose sandbox is the one being used now is not a candidate.
-    # A plain finished run is torn down, which proves the scan ran.
-    freed_host = uuid.uuid4().hex
-    hosts[freed_host] = _sandbox_host(freed_host)
-    conversations.bind("conv-freed", freed_host)
-    await _finish_claimed_run(store, task.id, host_id=freed_host, conversation_id="conv-freed")
-
-    deps = _deps(store, conversations, hosts)
-    await asyncio.gather(fire_mod._free_earlier_run_sandboxes(deps, task_now, lease.run.id))
-
-    assert [call["host_id"] for call in terminated] == [freed_host]
-    assert conversations.bound[_cid("conv-live")] == live_host
-    assert conversations.bound[_cid("conv-waiting")] == waiting_host
-    assert conversations.bound[_cid("conv-pending")] == pending_host
-    assert conversations.bound[_cid("conv-user")] == user_host
-    assert conversations.bound[_cid("conv-other")] == other_host
 
 
-async def test_the_current_run_and_continue_mode_tasks_are_never_torn_down(
-    store, terminated, managed_sessions
-) -> None:
-    conversations = _Conversations()
-    hosts = {}
-    continue_task = _create_managed_task(store, session_mode="continue")
-    host_id = uuid.uuid4().hex
-    hosts[host_id] = _sandbox_host(host_id)
-    conversations.bind("conv-c", host_id)
-    await _finish_claimed_run(store, continue_task.id, host_id=host_id, conversation_id="conv-c")
-
-    deps = _deps(store, conversations, hosts)
-    await fire_mod._free_earlier_run_sandboxes(deps, store.get(continue_task.id), "some-run")
-    assert terminated == []
-
-    # A new-mode task's current run is excluded even when it is finished.
-    new_task = _create_managed_task(store)
-    run = await _finish_claimed_run(store, new_task.id, host_id=host_id, conversation_id="conv-c")
-    await fire_mod._free_earlier_run_sandboxes(deps, store.get(new_task.id), run.id)
-    assert terminated == []
+def _kept(env: Any, host: Any) -> bool:
+    return env.hosts.get_host(host.host_id) is not None
 
 
-async def test_a_cleanup_failure_does_not_fail_the_fire(
-    store, terminated, managed_sessions, monkeypatch, caplog
-) -> None:
-    caplog.set_level(logging.ERROR)
-    conversations = _Conversations()
-    hosts = {}
-    task = _create_managed_task(store)
-    host_ids = [uuid.uuid4().hex, uuid.uuid4().hex]
-    for index, host_id in enumerate(host_ids):
-        hosts[host_id] = _sandbox_host(host_id)
-        conversations.bind(f"f-{index}", host_id)
-        await _finish_claimed_run(store, task.id, host_id=host_id, conversation_id=f"f-{index}")
-
-    async def failing_terminate(host: Any, host_store: Any, config: Any, **kwargs: Any) -> None:
-        raise RuntimeError("provider refused the teardown")
-
-    monkeypatch.setattr(managed_hosts, "terminate_managed_host", failing_terminate)
-    _task_now, lease = await _fire_claimed(store, _deps(store, conversations, hosts), task.id)
-
-    assert len(managed_sessions["launches"]) == 1
-    # The stub launch never binds a host, so the run fails for that reason, not the teardown.
-    assert "provider refused" not in (store.get_run(lease.run.id).error or "")
-    assert "could not free earlier sandboxes" in caplog.text
+# ── Eligibility, through the real stores ─────────────────────────────────────
 
 
-async def test_the_cleanup_budget_bounds_how_long_a_fire_waits(
-    store, terminated, managed_sessions, monkeypatch, caplog
+@pytest.mark.parametrize(
+    ("case", "torn"),
+    [
+        ("idle_legacy_run", True),
+        ("idle_claimed_run", True),
+        ("recent_activity", False),
+        ("stored_running", False),
+        ("stored_waiting", False),
+        ("stale_idle_cache_stored_running", False),
+        ("pending_input", False),
+        ("unfinished_run", False),
+        ("user_host", False),
+        ("continue_mode_host", False),
+        ("bound_to_another_session", False),
+    ],
+)
+async def test_eligibility_grid(env, store, monkeypatch, case: str, torn: bool) -> None:
+    task = _task(store)
+    if case == "continue_mode_host":
+        host = _managed_host(env, continued_sandbox_host_id(task.id, task.workspace_id))
+    elif case == "user_host":
+        host = env.hosts.upsert_on_connect(uuid.uuid4().hex, "laptop", "local")
+    else:
+        host = _managed_host(env)
+    conversation = _session(env, host.host_id, idle=case != "recent_activity")
+    if case == "idle_claimed_run":
+        await _claimed_run(env, task.id, host.host_id, conversation)
+    elif case == "unfinished_run":
+        _run(store, task, conversation, scheduled_at=1000, status="running")
+    else:
+        _run(store, task, conversation, scheduled_at=1000)
+    if case == "stored_running":
+        env.conversations.set_session_live_status(conversation, "running")
+    elif case == "stored_waiting":
+        env.conversations.set_session_live_status(conversation, "waiting")
+    elif case == "stale_idle_cache_stored_running":
+        env.conversations.set_session_live_status(conversation, "running")
+        monkeypatch.setitem(session_common._session_status_cache, conversation, "idle")
+    elif case == "pending_input":
+        _queue_pending_input(env, conversation)
+    elif case == "bound_to_another_session":
+        _session(env, host.host_id)  # a peer session still uses the sandbox
+
+    await fire_mod._free_earlier_run_sandboxes(_deps(env), task, _current_run(env, task).id)
+
+    if torn:
+        assert env.hosts.get_host(host.host_id) is None
+        assert env.launcher.terminated == [host.sandbox_id]
+        assert env.conversations.get_conversation(conversation, label_keys=()).host_id is None
+    else:
+        assert _kept(env, host)
+        assert env.launcher.terminated == []
+        assert (
+            env.conversations.get_conversation(conversation, label_keys=()).host_id == host.host_id
+        )
+
+
+# ── Ordering, cap, window, and budget ────────────────────────────────────────
+
+
+async def test_earlier_runs_are_torn_down_newest_first_and_capped_at_ten(env, store) -> None:
+    task = _task(store)
+    hosts = []
+    for index in range(12):
+        host = _managed_host(env)
+        hosts.append(host)
+        _run(store, task, _session(env, host.host_id), scheduled_at=1000 + index)
+
+    await fire_mod._free_earlier_run_sandboxes(_deps(env), task, _current_run(env, task).id)
+
+    newest_ten = list(reversed(hosts))[:10]
+    assert env.launcher.terminated == [host.sandbox_id for host in newest_ten]
+    assert all(env.hosts.get_host(host.host_id) is None for host in newest_ten)
+    assert all(_kept(env, host) for host in hosts[:2])
+
+
+async def test_the_current_run_does_not_count_toward_the_scan_window(env, store) -> None:
+    task = _task(store)
+    target = _managed_host(env)
+    _run(store, task, _session(env, target.host_id), scheduled_at=500)
+    for index in range(99):  # 99 earlier runs with no sandbox, newer than the target
+        _run(store, task, None, scheduled_at=1000 + index)
+
+    await fire_mod._free_earlier_run_sandboxes(_deps(env), task, _current_run(env, task).id)
+
+    # The target is the 100th earlier run, so it is still inside the window.
+    assert env.launcher.terminated == [target.sandbox_id]
+
+
+async def test_the_current_run_is_never_torn_down_even_when_it_is_finished(env, store) -> None:
+    task = _task(store)
+    current_host = _managed_host(env)
+    current = _run(
+        store, task, _session(env, current_host.host_id), scheduled_at=_CURRENT_SCHEDULED_AT
+    )
+    older_host = _managed_host(env)
+    _run(store, task, _session(env, older_host.host_id), scheduled_at=1000)
+
+    await fire_mod._free_earlier_run_sandboxes(_deps(env), task, current.id)
+
+    assert _kept(env, current_host)
+    assert env.launcher.terminated == [older_host.sandbox_id]
+
+
+async def test_another_tasks_runs_are_never_listed(env, store) -> None:
+    task = _task(store)
+    other = _task(store)
+    other_host = _managed_host(env)
+    _run(store, other, _session(env, other_host.host_id), scheduled_at=1000)
+
+    await fire_mod._free_earlier_run_sandboxes(_deps(env), task, _current_run(env, task).id)
+
+    assert _kept(env, other_host)
+    assert env.launcher.terminated == []
+
+
+async def test_continue_mode_tasks_are_not_cleaned_up(env, store) -> None:
+    task = _task(store, session_mode="continue")
+    host = _managed_host(env)
+    _run(store, task, _session(env, host.host_id), scheduled_at=1000)
+
+    await fire_mod._free_earlier_run_sandboxes(_deps(env), task, _current_run(env, task).id)
+
+    assert _kept(env, host)
+    assert env.launcher.terminated == []
+
+
+async def test_a_failed_teardown_does_not_stop_the_rest_or_fail_the_fire(db_uri, store) -> None:
+    launcher = _ControlledLauncher()
+    env = _make_env(db_uri, store, launcher)
+    task = _task(store)
+    failing = _managed_host(env)
+    healthy = _managed_host(env)
+    _run(store, task, _session(env, failing.host_id), scheduled_at=1000)
+    _run(store, task, _session(env, healthy.host_id), scheduled_at=1001)
+    launcher.fail_ids.add(failing.sandbox_id)
+
+    await fire_mod._free_earlier_run_sandboxes(_deps(env), task, _current_run(env, task).id)
+
+    # Provider errors are best-effort in teardown: the healthy run is still torn down, and the
+    # failing one stays a tombstone with its sandbox id for a later retry.
+    assert launcher.terminated == [healthy.sandbox_id]
+    assert env.hosts.get_host(failing.host_id) is None
+    tombstone = env.hosts.get_host(failing.host_id, include_deleted=True)
+    assert tombstone is not None and tombstone.sandbox_id == failing.sandbox_id
+
+
+async def test_budget_exhausted_before_any_teardown_starts_none(
+    env, store, monkeypatch, caplog
 ) -> None:
     caplog.set_level(logging.WARNING)
-    monkeypatch.setattr(fire_mod, "SANDBOX_CLEANUP_BUDGET_S", 0.05)
-    conversations = _Conversations()
-    hosts = {}
-    task = _create_managed_task(store)
-    host_ids = [uuid.uuid4().hex for _ in range(3)]
-    for index, host_id in enumerate(host_ids):
-        hosts[host_id] = _sandbox_host(host_id)
-        conversations.bind(f"b-{index}", host_id)
-        await _finish_claimed_run(store, task.id, host_id=host_id, conversation_id=f"b-{index}")
+    monkeypatch.setattr(fire_mod, "SANDBOX_CLEANUP_BUDGET_S", 0.0)
+    task = _task(store)
+    host = _managed_host(env)
+    _run(store, task, _session(env, host.host_id), scheduled_at=1000)
 
-    async def slow_terminate(host: Any, host_store: Any, config: Any, **kwargs: Any) -> None:
-        await asyncio.sleep(10)
+    await fire_mod._free_earlier_run_sandboxes(_deps(env), task, _current_run(env, task).id)
 
-    monkeypatch.setattr(managed_hosts, "terminate_managed_host", slow_terminate)
-    await asyncio.wait_for(_fire_claimed(store, _deps(store, conversations, hosts), task.id), 5)
-
-    assert len(managed_sessions["launches"]) == 1
-    assert "ran out of its sandbox cleanup budget" in caplog.text
+    assert _kept(env, host)
+    assert env.launcher.terminated == []
+    assert "cleanup budget" in caplog.text
 
 
-# ── Legacy timer path ────────────────────────────────────────────────────────
+# ── Admission races, deterministic, real stores ──────────────────────────────
 
 
-class _ListingStore(FakeScheduledTaskStore):
-    """Lists the runs a test seeds, newest first, as the real store does."""
+async def test_a_resume_admitted_before_retirement_keeps_the_sandbox(env, store) -> None:
+    host = _managed_host(env)
+    conversation = _session(env, host.host_id)
+    observed = env.conversations.get_conversation(conversation, label_keys=()).updated_at
 
-    def __init__(self, rows: dict[str, Any], runs: list[ScheduledTaskRun]) -> None:
-        super().__init__(rows=rows)
-        self.listed = sorted(runs, key=lambda run: run.scheduled_at, reverse=True)
-
-    def list_runs(self, scheduled_task_id: str, *, limit: int = 100, **_: Any) -> Any:
-        return self.listed[:limit], None
-
-
-class _LegacyConversations(_Conversations):
-    def create_conversation(self, **kwargs: Any) -> _FakeConversation:
-        conv_id = uuid.uuid4().hex
-        self.bound[conv_id] = None
-        return _FakeConversation(id=conv_id, agent_id=_AGENT_ID)
-
-
-def _run(run_id: str, scheduled_at: int, conversation_id: str | None, status: str = "succeeded"):
-    return ScheduledTaskRun(
-        id=run_id,
-        scheduled_task_id="task_1",
-        status=status,
-        scheduled_at=scheduled_at,
-        conversation_id=_cid(conversation_id) if conversation_id else None,
+    _admit_user_turn(env, conversation)  # the user resumes after the candidate was read
+    tombstone = env.hosts.retire_idle_sandbox(
+        host.host_id,
+        expected_host=host,
+        conversation_id=conversation,
+        observed_updated_at=observed,
+        idle_before=int(time.time()) - fire_mod.SANDBOX_CLEANUP_IDLE_S,
     )
 
+    assert tombstone is None
+    assert _kept(env, host)
+    assert env.conversations.get_conversation(conversation, label_keys=()).host_id == host.host_id
+    assert env.launcher.terminated == []
 
-async def test_legacy_fire_frees_earlier_sandboxes_through_their_session_binding(
-    terminated, monkeypatch
+
+async def test_a_retirement_committed_before_a_resume_leaves_the_resume_unbound(
+    env, store
 ) -> None:
-    conversations = _LegacyConversations()
-    hosts = {}
-    runs = []
-    expected = []
-    for index in range(3):
-        host_id = f"legacy-host-{index}"
-        hosts[host_id] = _sandbox_host(host_id)
-        conversations.bind(f"legacy-conv-{index}", host_id)
-        runs.append(_run(f"run-{index}", 1_000 + index, f"legacy-conv-{index}"))
-        expected.append(host_id)
-    # A user's own host bound to an earlier session is never touched.
-    hosts["user-laptop"] = _FakeHost("user-laptop", None)
-    conversations.bind("legacy-conv-laptop", "user-laptop")
-    runs.append(_run("run-laptop", 1_010, "legacy-conv-laptop"))
-    # A run that is still running is not finished.
-    hosts["still-running"] = _sandbox_host("still-running")
-    conversations.bind("legacy-conv-running", "still-running")
-    runs.append(_run("run-running", 1_011, "legacy-conv-running", status="running"))
+    host = _managed_host(env)
+    conversation = _session(env, host.host_id)
+    observed = env.conversations.get_conversation(conversation, label_keys=()).updated_at
 
-    store = _ListingStore(
-        rows={
-            "task_1": _task(
-                execution_target="managed_sandbox",
-                host_id=None,
-                workspace=None,
-                agent_id=_AGENT_ID,
-            )
-        },
-        runs=runs,
+    tombstone = env.hosts.retire_idle_sandbox(
+        host.host_id,
+        expected_host=host,
+        conversation_id=conversation,
+        observed_updated_at=observed,
+        idle_before=int(time.time()) - fire_mod.SANDBOX_CLEANUP_IDLE_S,
     )
-    launched: list[Any] = []
+    assert tombstone is not None
+    _admit_user_turn(env, conversation)  # admission after the unbind finds no host
+    await terminate_managed_host(tombstone, env.hosts, env.config, keep_if_bound=True)
 
-    async def _launch(conv: Any, task: Any) -> None:
-        launched.append(conv.id)
-
-    deps = _deps(store, conversations, hosts)
-    deps = FireDeps(**{**deps.__dict__, "sandbox_config": _FakeSandboxConfig()})
-    on_fire = build_on_fire(deps, launch_dispatch=_launch)
-    await on_fire(0, "task_1")
-    await _drain()
-
-    assert [call["host_id"] for call in terminated] == list(reversed(expected))
-    assert launched and len(launched) == 1
-    assert store.runs[0]["status"] == "running"
+    assert env.conversations.get_conversation(conversation, label_keys=()).host_id is None
+    assert env.hosts.get_host(host.host_id) is None
+    assert env.launcher.terminated == [host.sandbox_id]
 
 
-async def test_legacy_fire_leaves_a_session_with_a_live_run_alone(terminated) -> None:
-    conversations = _LegacyConversations()
-    hosts = {"busy-host": _sandbox_host("busy-host")}
-    conversations.bind("busy-conv", "busy-host")
-    conversations.live[_cid("busy-conv")] = "running"
-    store = _ListingStore(
-        rows={
-            "task_1": _task(
-                execution_target="managed_sandbox",
-                host_id=None,
-                workspace=None,
-                agent_id=_AGENT_ID,
-            )
-        },
-        runs=[_run("run-busy", 1_000, "busy-conv")],
+async def test_a_session_with_a_live_status_written_after_the_read_is_kept(env, store) -> None:
+    host = _managed_host(env)
+    conversation = _session(env, host.host_id)
+    observed = env.conversations.get_conversation(conversation, label_keys=()).updated_at
+    env.conversations.set_session_live_status(conversation, "running")
+
+    tombstone = env.hosts.retire_idle_sandbox(
+        host.host_id,
+        expected_host=host,
+        conversation_id=conversation,
+        observed_updated_at=observed,
+        idle_before=int(time.time()) - fire_mod.SANDBOX_CLEANUP_IDLE_S,
     )
 
-    async def _launch(conv: Any, task: Any) -> None:
-        return None
+    assert tombstone is None
+    assert _kept(env, host)
 
-    deps = FireDeps(
-        **{
-            **_deps(store, conversations, hosts).__dict__,
-            "sandbox_config": _FakeSandboxConfig(),
-        }
+
+# ── Cancellation and durable state ───────────────────────────────────────────
+
+
+async def test_cancelling_during_a_teardown_leaves_a_durable_tombstone(db_uri, store) -> None:
+    launcher = _ControlledLauncher(held=True)
+    env = _make_env(db_uri, store, launcher)
+    task = _task(store)
+    host = _managed_host(env)
+    conversation = _session(env, host.host_id)
+    _run(store, task, conversation, scheduled_at=1000)
+
+    cleanup = asyncio.create_task(
+        fire_mod._free_earlier_run_sandboxes(_deps(env), task, _current_run(env, task).id)
     )
-    await build_on_fire(deps, launch_dispatch=_launch)(0, "task_1")
-    await _drain()
+    assert await asyncio.to_thread(launcher.entered.wait, 10)
+    cleanup.cancel()
+    launcher.release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await cleanup
 
-    assert terminated == []
-    assert conversations.bound[_cid("busy-conv")] == "busy-host"
-
-
-async def test_legacy_cleanup_failure_still_fires(monkeypatch, caplog) -> None:
-    caplog.set_level(logging.ERROR)
-    conversations = _LegacyConversations()
-    hosts = {"legacy-err": _sandbox_host("legacy-err")}
-    conversations.bind("legacy-err-conv", "legacy-err")
-    store = _ListingStore(
-        rows={
-            "task_1": _task(
-                execution_target="managed_sandbox",
-                host_id=None,
-                workspace=None,
-                agent_id=_AGENT_ID,
-            )
-        },
-        runs=[_run("run-err", 1_000, "legacy-err-conv")],
-    )
-
-    async def failing_terminate(host: Any, host_store: Any, config: Any, **kwargs: Any) -> None:
-        raise RuntimeError("provider refused the teardown")
-
-    monkeypatch.setattr(managed_hosts, "terminate_managed_host", failing_terminate)
-    launched: list[Any] = []
-
-    async def _launch(conv: Any, task: Any) -> None:
-        launched.append(conv.id)
-
-    deps = FireDeps(
-        **{
-            **_deps(store, conversations, hosts).__dict__,
-            "sandbox_config": _FakeSandboxConfig(),
-        }
-    )
-    await build_on_fire(deps, launch_dispatch=_launch)(0, "task_1")
-    await _drain()
-
-    assert len(launched) == 1
-    assert "could not free earlier sandboxes" in caplog.text
+    # The binding and the sandbox ids were committed before the provider call started.
+    tombstone = env.hosts.get_host(host.host_id, include_deleted=True)
+    assert tombstone is not None
+    assert tombstone.sandbox_id == host.sandbox_id
+    assert env.hosts.get_host(host.host_id) is None
+    assert env.conversations.get_conversation(conversation, label_keys=()).host_id is None
 
 
-# ── Live and recent-activity checks ──────────────────────────────────────────
+# ── Feature flag ─────────────────────────────────────────────────────────────
 
 
-async def test_a_session_updated_within_the_grace_window_keeps_its_sandbox(
-    store, terminated, managed_sessions
-) -> None:
-    conversations = _Conversations()
-    task = _create_managed_task(store)
-    recent_host, idle_host = uuid.uuid4().hex, uuid.uuid4().hex
-    hosts = {recent_host: _sandbox_host(recent_host), idle_host: _sandbox_host(idle_host)}
-    conversations.bind("recent", recent_host)
-    conversations.updated_at[_cid("recent")] = int(time.time()) - 60
-    conversations.bind("idle", idle_host)
-    conversations.updated_at[_cid("idle")] = int(time.time()) - 3600
-    await _finish_claimed_run(store, task.id, host_id=recent_host, conversation_id="recent")
-    await _finish_claimed_run(store, task.id, host_id=idle_host, conversation_id="idle")
+async def test_disabled_flag_runs_no_cleanup_statements_or_provider_calls(env, store) -> None:
+    task = _task(store)
+    host = _managed_host(env)
+    _run(store, task, _session(env, host.host_id), scheduled_at=1000)
+    current = _current_run(env, task)
 
-    await _fire_claimed(store, _deps(store, conversations, hosts), task.id)
+    with recorded_statements(env.db_uri) as statements:
+        await fire_mod._free_earlier_run_sandboxes(_deps(env, enabled=False), task, current.id)
 
-    # Only the session idle past the grace window is torn down.
-    assert [call["host_id"] for call in terminated] == [idle_host]
-    assert conversations.bound[_cid("recent")] == recent_host
+    assert statements == []
+    assert env.launcher.terminated == []
+    assert _kept(env, host)
 
 
-async def test_a_stale_idle_cache_does_not_hide_a_stored_running_status(
-    store, terminated, managed_sessions, monkeypatch
-) -> None:
-    conversations = _Conversations()
-    task = _create_managed_task(store)
-    host_id = uuid.uuid4().hex
-    hosts = {host_id: _sandbox_host(host_id)}
-    conversations.bind("replica-stale", host_id)
-    conversations.live[_cid("replica-stale")] = "running"
-    monkeypatch.setitem(_session_status_cache, _cid("replica-stale"), "idle")
-    await _finish_claimed_run(store, task.id, host_id=host_id, conversation_id="replica-stale")
+async def test_enabled_flag_reads_and_tears_down_the_same_fixture(env, store) -> None:
+    task = _task(store)
+    host = _managed_host(env)
+    _run(store, task, _session(env, host.host_id), scheduled_at=1000)
 
-    await _fire_claimed(store, _deps(store, conversations, hosts), task.id)
+    with recorded_statements(env.db_uri) as statements:
+        await fire_mod._free_earlier_run_sandboxes(_deps(env), task, _current_run(env, task).id)
 
-    assert terminated == []
-    assert conversations.bound[_cid("replica-stale")] == host_id
+    # Contrast for the disabled-flag test: the same fixture does read and tear down.
+    assert statements
+    assert env.launcher.terminated == [host.sandbox_id]
