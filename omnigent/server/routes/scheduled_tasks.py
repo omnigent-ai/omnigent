@@ -93,6 +93,7 @@ from omnigent.server.scheduled import session_triggers
 from omnigent.server.scheduled.harness_settings import (
     role_source_launch_options,
     scheduled_agent_harness,
+    scheduled_launch_harness,
     validate_scheduled_permission_mode,
     validate_scheduled_permission_support,
 )
@@ -1078,19 +1079,13 @@ def create_scheduled_tasks_router(
         workspace: str | None,
         model_override: str | None,
         reasoning_effort: str | None,
-        permission_mode: str | None,
         execution_target: str = "connected_host",
-        project_id: str | None = None,
-        project_assigned: bool = True,
-        authorized_projects: set[str],
-        continues_session: bool = False,
+        project: Project | None,
         joins_session_sandbox: bool = False,
     ) -> tuple[Agent, str | None, str | None, str | None]:
         """Validate inputs that scheduled tasks persist into future sessions.
 
-        A task that continues a session (*continues_session*) and selects no
-        permission mode wakes it in the session's own mode, even one that skips
-        approval. A reminder that *joins_session_sandbox* starts no sandbox, so
+        A reminder that *joins_session_sandbox* starts no sandbox, so
         the checks for starting one are skipped.
 
         Workspace is always optional. When it is unset the canonical workspace
@@ -1118,13 +1113,6 @@ def create_scheduled_tasks_router(
             model_override=model_override,
             reasoning_effort=reasoning_effort,
         )
-        # Each harness has its own permission vocabulary and launch flags.
-        await validate_scheduled_permission_support(
-            permission_mode=permission_mode,
-            agent=agent,
-            agent_cache=agent_cache,
-            continues_session=continues_session,
-        )
         if joins_session_sandbox:
             return agent, None, validated_model, validated_effort
         if execution_target == "managed_sandbox":
@@ -1137,17 +1125,7 @@ def create_scheduled_tasks_router(
             target = sandbox_config.default
             if sandbox_config.factory_allowed_providers is not None:
                 factory_active = False
-                project = None
-                if project_id is not None:
-                    try:
-                        project = await _owned_project(_project_owner(owner), project_id)
-                    except OmnigentError:
-                        # A stored reference to a since-deleted project leaves the task unfiled.
-                        if project_assigned:
-                            raise
-                    project_id = project.id if project is not None else None
                 if project is not None:
-                    authorized_projects.add(project.id)
                     factory = getattr(request.app.state, "factory", None)
                     factory_active = (
                         factory is not None
@@ -1158,7 +1136,7 @@ def create_scheduled_tasks_router(
                     sandbox_config.factory_provider,
                     None,
                     owner,
-                    project_id,
+                    project.id if project else None,
                     factory_active=factory_active,
                     catalog=getattr(request.app.state, "sandbox_profiles", None),
                 )
@@ -1219,20 +1197,24 @@ def create_scheduled_tasks_router(
         # Match /v1/projects owner scoping ("local" in single-user mode).
         return None if auth_provider is None else owner
 
-    async def _owned_project(project_owner: str | None, project_id: str) -> Project:
-        """Return the project if it is one of the owner's projects, else a 404."""
+    async def _launch_project(
+        owner: str, project_id: str | None, *, assigned: bool = True
+    ) -> Project | None:
+        """Authorize an assigned project. A deleted stored project leaves the run unfiled."""
+        if project_id is None:
+            return None
         if project_store is None:
+            if not assigned:
+                return None
             raise OmnigentError(
                 "projects are not available on this server", code=ErrorCode.NOT_FOUND
             )
-        project = await asyncio.to_thread(project_store.get, project_id, user_id=project_owner)
-        if project is None:
+        project = await asyncio.to_thread(
+            project_store.get, project_id, user_id=_project_owner(owner)
+        )
+        if project is None and assigned:
             raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
         return project
-
-    async def _owned_project_id(project_owner: str | None, project_id: str) -> str:
-        """Return *project_id* if it is one of the owner's projects, else a 404."""
-        return (await _owned_project(project_owner, project_id)).id
 
     async def _bind_agent(agent: Agent, owner_id: str | None) -> Agent:
         """A task runs another user's agent from its owner's own copy, taken now."""
@@ -1486,49 +1468,48 @@ def create_scheduled_tasks_router(
             )
         return conv, up_to
 
-    async def _require_openable_attachments(
-        session_id: str, agent: Agent, up_to_response_id: str | None = None
+    async def _validate_task_harness(
+        agent: Agent,
+        permission_mode: str | None,
+        project: Project | None,
+        *,
+        continues_session: bool = False,
+        source: Conversation | None = None,
+        up_to_response_id: str | None = None,
     ) -> None:
-        """Reject an agent that can't open the files the copied history refers to."""
+        """Check permissions and copied history against the same launch target."""
+        harness = await validate_scheduled_permission_support(
+            permission_mode=permission_mode,
+            agent=agent,
+            agent_cache=agent_cache,
+            continues_session=continues_session,
+            project=project,
+            source=source,
+        )
+        if source is None:
+            return
+
         from omnigent.server.routes.sessions.routes_core import (
             _require_attachment_compatible_history,
         )
+        from omnigent.server.scheduled.source_session import (
+            SourceHistoryUnsupportedError,
+            carries_native_history,
+        )
 
+        try:
+            carries_native_history(harness)
+        except SourceHistoryUnsupportedError as exc:
+            raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
         await asyncio.to_thread(
             _require_attachment_compatible_history,
-            session_id,
+            source.id,
             agent,
             conversation_store,
             file_store,
             up_to_response_id=up_to_response_id,
+            target_harness=harness,
         )
-
-    async def _source_history_carry(agent: Agent) -> bool:
-        from omnigent.server.scheduled.source_session import (
-            SourceHistoryUnsupportedError,
-            carries_native_history,
-        )
-
-        try:
-            return await asyncio.to_thread(carries_native_history, agent)
-        except SourceHistoryUnsupportedError as exc:
-            raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
-
-    async def _copy_history_carry(source: Conversation) -> bool:
-        """Whether the copy, which keeps the session's own agent, rebuilds a native transcript."""
-        from omnigent.server.scheduled.source_session import (
-            SourceHistoryUnsupportedError,
-            carries_native_history,
-        )
-
-        assert source.agent_id is not None  # _require_source_session rejects agentless sessions
-        source_agent = await asyncio.to_thread(agent_store.get, source.agent_id)
-        if source_agent is None:
-            return False
-        try:
-            return await asyncio.to_thread(carries_native_history, source_agent)
-        except SourceHistoryUnsupportedError:
-            return False
 
     async def _copy_source_session(
         source: Conversation,
@@ -1538,7 +1519,6 @@ def create_scheduled_tasks_router(
         name: str,
         owner: str,
         project_id: str | None,
-        carry: bool,
         browser_labels: dict[str, str],
     ) -> Conversation:
         """Copy *source*, through its last finished reply, for the task's runs to start from."""
@@ -1551,7 +1531,6 @@ def create_scheduled_tasks_router(
                 name=name,
                 owner=owner,
                 project_id=project_id,
-                carry=carry,
                 browser_labels=browser_labels,
             )
         )
@@ -1578,12 +1557,13 @@ def create_scheduled_tasks_router(
         name: str,
         owner: str,
         project_id: str | None,
-        carry: bool,
         browser_labels: dict[str, str],
     ) -> Conversation:
         """Copy *source* and grant its owner the copy, deleting the copy if either fails."""
         from omnigent.server.scheduled.source_session import (
             SourceCopyIncompleteError,
+            SourceHistoryUnsupportedError,
+            carries_native_history,
             copy_session,
             source_copy_title,
         )
@@ -1592,12 +1572,20 @@ def create_scheduled_tasks_router(
         # _require_source_session rejects a session without an agent.
         assert source.agent_id is not None
         source_agent = await asyncio.to_thread(agent_store.get, source.agent_id)
+        # The snapshot keeps the source's agent and override, independent of future runs.
+        source_harness, _ = await scheduled_launch_harness(
+            source_agent, agent_cache, project=None, source=source, require_spec=False
+        )
+        try:
+            carry = carries_native_history(source_harness)
+        except SourceHistoryUnsupportedError:
+            carry = False
         role_options = await role_source_launch_options(
             source,
             source_agent,
             None,
             agent_cache,
-            harness_override=source.harness_override,
+            harness_override=source_harness,
             preserve_source_permissions=True,
         )
         try:
@@ -1986,7 +1974,7 @@ def create_scheduled_tasks_router(
         # A reminder runs where its session does, so one in a sandbox wakes that sandbox.
         joined_sandbox = await _reminder_session_sandbox(request, body, owner)
         execution_target = "managed_sandbox" if joined_sandbox else body.execution_target
-        authorized_projects: set[str] = set()
+        project = await _launch_project(owner, body.project_id)
         agent, workspace, model_override, reasoning_effort = await _validate_launch_inputs(
             request,
             owner=owner,
@@ -1995,13 +1983,14 @@ def create_scheduled_tasks_router(
             workspace=body.workspace,
             model_override=body.model_override,
             reasoning_effort=body.reasoning_effort,
-            permission_mode=permission_mode,
             execution_target=execution_target,
-            project_id=body.project_id,
-            authorized_projects=authorized_projects,
-            continues_session=body.session_id is not None,
+            project=project,
             joins_session_sandbox=joined_sandbox is not None,
         )
+        if body.source_session_id is None:
+            await _validate_task_harness(
+                agent, permission_mode, project, continues_session=body.session_id is not None
+            )
         if workflow is not None:
             prompt = await _workflow_run_message(agent, workflow, body.workflow_details or "")
             workflow_id: str | None = workflow.id
@@ -2009,7 +1998,6 @@ def create_scheduled_tasks_router(
             prompt = body.prompt or ""
             # A client that writes the run message itself saves the workflow it names.
             workflow_id = await asyncio.to_thread(saved_workflow_id, prompt)
-        project_owner = _project_owner(owner)
         # Known before the task exists, since a sandbox session must run on the
         # sandbox host derived from it.
         # The task's registration lock spans the save's allocation context: it
@@ -2022,12 +2010,25 @@ def create_scheduled_tasks_router(
         try:
             async with _allocated_task_id(owner_id, body.name) as task_id:
                 host_id = joined_sandbox or body.host_id
-                source: Conversation | None = None
-                source_up_to = ""
-                carry = False
                 mcp_services = await _validated_mcp_services(
                     request, body.mcp_services, agent, owner, execution_target, joined_sandbox
                 )
+                source = None
+                source_up_to = ""
+                if body.source_session_id is not None:
+                    await require_session_scope(request, body.source_session_id, "read")
+                    source, source_up_to = await _require_source_session(
+                        body.source_session_id,
+                        owner,
+                        cloned_task_id=cloned_from.id if cloned_from is not None else None,
+                    )
+                    await _validate_task_harness(
+                        agent,
+                        permission_mode,
+                        project,
+                        source=source,
+                        up_to_response_id=source_up_to,
+                    )
                 if body.session_id is not None:
                     # A picked session keeps the agent it runs, so the task takes no copy.
                     bound = agent
@@ -2057,23 +2058,8 @@ def create_scheduled_tasks_router(
                     if host_id is None and execution_target != "managed_sandbox":
                         host_id = picked.host_id
                 else:
-                    if body.source_session_id is not None:
-                        await require_session_scope(request, body.source_session_id, "read")
-                        source, source_up_to = await _require_source_session(
-                            body.source_session_id,
-                            owner,
-                            cloned_task_id=cloned_from.id if cloned_from is not None else None,
-                        )
-                        await role_source_launch_options(
-                            source, agent, permission_mode, agent_cache
-                        )
-                        # Runs rebuild the copied history in the task's agent, so it
-                        # must carry one, and open the files it refers to.
-                        await _source_history_carry(agent)
-                        await _require_openable_attachments(source.id, agent, source_up_to)
-                        carry = await _copy_history_carry(source)
                     bound = await _bind_agent(agent, owner_id)
-                project_id: str | None = None
+                project_id = project.id if project else None
                 source_copy: Conversation | None = None
                 # Acquired before the save, so the commit and the registration
                 # below are one critical section for this task.
@@ -2081,12 +2067,6 @@ def create_scheduled_tasks_router(
                 await lock.acquire()
                 registration = lock
                 try:
-                    if body.project_id is not None:
-                        project_id = (
-                            body.project_id
-                            if body.project_id in authorized_projects
-                            else await _owned_project_id(project_owner, body.project_id)
-                        )
                     if source is not None:
                         source_copy = await _copy_source_session(
                             source,
@@ -2095,7 +2075,6 @@ def create_scheduled_tasks_router(
                             name=body.name,
                             owner=owner,
                             project_id=project_id,
-                            carry=carry,
                             browser_labels=browser_agent_tools_creation_labels(request.headers),
                         )
                     task, cancellation = await _save_allocated_task(
@@ -2935,37 +2914,6 @@ def create_scheduled_tasks_router(
                     new_mode,
                 )
             fields["permission_mode"] = new_mode
-            # Gate the mode on the agent's harness. Clearing to null falls back to the
-            # agent's own default, which must not skip approval unless the task continues
-            # a session; an agent switch revalidates that default with the launch inputs.
-            if new_mode is not None or not agent_changed:
-                agent = await validate_session_agent(
-                    user_id=owner_id,
-                    agent_id=target_agent_id,
-                    agent_store=agent_store,
-                    permission_store=permission_store,
-                    conversation_store=conversation_store,
-                )
-                await validate_scheduled_permission_support(
-                    permission_mode=new_mode,
-                    agent=agent,
-                    agent_cache=agent_cache,
-                    continues_session=continues_session,
-                )
-        if existing.source_session_id is not None and (
-            agent_changed or "permission_mode" in fields
-        ):
-            source = await asyncio.to_thread(
-                conversation_store.get_conversation, existing.source_session_id
-            )
-            if source is not None:
-                target_agent = await asyncio.to_thread(agent_store.get, target_agent_id)
-                await role_source_launch_options(
-                    source,
-                    target_agent,
-                    fields.get("permission_mode", existing.permission_mode),
-                    agent_cache,
-                )
         if "mcp_services" in fields or (
             existing.mcp_services
             and (
@@ -3039,46 +2987,62 @@ def create_scheduled_tasks_router(
             )
         except ValueError as exc:
             raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
-        authorized_projects: set[str] = set()
-        if (
+        validate_placement = (
             agent_changed
-            or {"workspace", "host_id", "execution_target"}.intersection(fields)
+            or bool({"workspace", "host_id", "execution_target"}.intersection(fields))
             or (
                 "project_id" in fields
                 and target_execution == "managed_sandbox"
                 and (deployment := getattr(request.app.state, "sandbox_config", None)) is not None
                 and deployment.factory_allowed_providers is not None
             )
-        ):
-            # Revalidate placement against the selected agent and execution target.
-            agent, workspace, _, _ = await _validate_launch_inputs(
-                request,
-                owner=owner,
-                agent_id=target_agent_id,
-                host_id=None if switching_to_managed else fields.get("host_id", existing.host_id),
-                workspace=(
-                    fields.get("workspace", None if target_changed else existing.workspace)
-                ),
-                model_override=fields.get("model_override", existing.model_override),
-                reasoning_effort=fields.get("reasoning_effort", existing.reasoning_effort),
-                permission_mode=None,
-                execution_target=target_execution,
-                project_id=fields.get("project_id", existing.project_id),
-                project_assigned="project_id" in fields,
-                authorized_projects=authorized_projects,
-                continues_session=continues_session,
-                joins_session_sandbox=keeps_session_sandbox,
+        )
+        mode = fields.get("permission_mode", existing.permission_mode)
+        validate_harness = "permission_mode" in fields or (
+            "project_id" in fields and (mode is not None or existing.source_session_id is not None)
+        )
+        project = None
+        if "project_id" in fields or validate_placement or validate_harness:
+            project = await _launch_project(
+                owner,
+                fields.get("project_id", existing.project_id),
+                assigned="project_id" in fields,
             )
-            if agent_changed and existing.source_session_id is not None:
-                # Runs rebuild the copied history in the new agent, so it must carry one
-                # and open the files it refers to.
-                await _source_history_carry(agent)
-                await _require_openable_attachments(existing.source_session_id, agent)
-            if switching_to_managed and not keeps_session_sandbox:
-                # A sandbox has no pinned host; its workspace is a repository URL.
-                fields["host_id"] = None
-            if "workspace" in fields or target_changed:
-                fields["workspace"] = workspace
+            if "project_id" in fields and project is not None:
+                fields["project_id"] = project.id
+        if validate_placement or validate_harness:
+            if validate_placement:
+                agent, workspace, _, _ = await _validate_launch_inputs(
+                    request,
+                    owner=owner,
+                    agent_id=target_agent_id,
+                    host_id=None
+                    if switching_to_managed
+                    else fields.get("host_id", existing.host_id),
+                    workspace=(
+                        fields.get("workspace", None if target_changed else existing.workspace)
+                    ),
+                    model_override=fields.get("model_override", existing.model_override),
+                    reasoning_effort=fields.get("reasoning_effort", existing.reasoning_effort),
+                    execution_target=target_execution,
+                    project=project,
+                    joins_session_sandbox=keeps_session_sandbox,
+                )
+                if switching_to_managed and not keeps_session_sandbox:
+                    # A sandbox has no pinned host; its workspace is a repository URL.
+                    fields["host_id"] = None
+                if "workspace" in fields or target_changed:
+                    fields["workspace"] = workspace
+            else:
+                agent = await _target_agent(existing, fields, owner)
+            source = None
+            if existing.source_session_id is not None:
+                source = await asyncio.to_thread(
+                    conversation_store.get_conversation, existing.source_session_id
+                )
+            await _validate_task_harness(
+                agent, mode, project, source=source, continues_session=continues_session
+            )
             # A picked session keeps the agent it runs, so the task takes no copy.
             if agent_changed and fields.get("session_id") is None:
                 bound = await _bind_agent(agent, owner_id)
@@ -3122,7 +3086,6 @@ def create_scheduled_tasks_router(
                 fields["host_id"] = picked.host_id
         elif "permission_mode" in fields and continuing.continues_session:
             await _require_mode_fits_session(request, continuing)
-        project_owner = _project_owner(owner)
         cancellation: asyncio.CancelledError | None = None
         # Rechecked under the task's lock, so a grant made meanwhile counts.
         shared_target_guard = agent_shared_target_guard(request, fields, permission_store)
@@ -3187,13 +3150,6 @@ def create_scheduled_tasks_router(
                 await require_agent_keeps_shared_target(
                     request, fields, existing, permission_store
                 )
-                if (
-                    fields.get("project_id") is not None
-                    and fields["project_id"] not in authorized_projects
-                ):
-                    fields["project_id"] = await _owned_project_id(
-                        project_owner, fields["project_id"]
-                    )
                 # Off the event loop: a deployment's store may call out while it writes.
                 updating = asyncio.ensure_future(
                     asyncio.to_thread(

@@ -964,18 +964,12 @@ async def test_an_agent_resending_a_mode_a_person_cleared_conflicts_and_saves_no
     real_permission_check = scheduled_tasks_routes.validate_scheduled_permission_support
     cleared: list[bool] = []
 
-    async def clear_after_the_agent_reads(
-        *, permission_mode: str | None, agent: object, agent_cache: object, continues_session: bool
-    ) -> None:
-        await real_permission_check(
-            permission_mode=permission_mode,
-            agent=agent,
-            agent_cache=agent_cache,
-            continues_session=continues_session,
-        )
+    async def clear_after_the_agent_reads(**kwargs: Any) -> str | None:
+        harness = await real_permission_check(**kwargs)
         if not cleared:
             cleared.append(True)
             store.update(task_id, permission_mode=None)
+        return harness
 
     monkeypatch.setattr(
         scheduled_tasks_routes,
@@ -2062,10 +2056,28 @@ async def test_create_rejects_invalid_reasoning_effort(
 
 
 @pytest.mark.parametrize(
-    ("agent_name", "mode"),
-    [(CLAUDE_NATIVE_AGENT_NAME, "acceptEdits")]
+    ("agent_name", "mode", "project_harness", "source_harness"),
+    [
+        (CLAUDE_NATIVE_AGENT_NAME, "acceptEdits", None, None),
+        pytest.param(
+            CLAUDE_NATIVE_AGENT_NAME, "acceptEdits", "codex-native", None, id="project-refused"
+        ),
+        pytest.param(
+            CLAUDE_NATIVE_AGENT_NAME, "read-only", "codex-native", None, id="project-accepted"
+        ),
+        pytest.param(
+            CLAUDE_NATIVE_AGENT_NAME,
+            "acceptEdits",
+            "claude-native",
+            "codex-native",
+            id="source-refused",
+        ),
+        pytest.param(
+            CLAUDE_NATIVE_AGENT_NAME, "default", "claude-native", "codex-native", id="source-wins"
+        ),
+    ]
     + [
-        (CODEX_NATIVE_AGENT_NAME, mode)
+        (CODEX_NATIVE_AGENT_NAME, mode, None, None)
         for mode in (
             "default",
             "ask-for-approval",
@@ -2077,15 +2089,36 @@ async def test_create_rejects_invalid_reasoning_effort(
     ],
 )
 async def test_create_persists_permission_mode(
-    auth_client: httpx.AsyncClient, db_uri: str, agent_name: str, mode: str
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    tmp_path: Path,
+    agent_name: str,
+    mode: str,
+    project_harness: str | None,
+    source_harness: str | None,
 ) -> None:
-    """A valid permission mode round-trips on create, read, and update."""
+    """Save and fire agree on which harness interprets a task's permission mode."""
+    from omnigent.server.scheduled import fire
+
     _make_user(db_uri)
-    resp = await auth_client.post(
-        "/v1/scheduled-tasks",
-        json=_create_body(agent_id=builtin_agent_id(agent_name), permission_mode=mode),
-        headers=_headers(),
-    )
+    projects = SqlAlchemyProjectStore(db_uri)
+    body = _create_body(agent_id=builtin_agent_id(agent_name), permission_mode=mode)
+    if project_harness:
+        body["project_id"] = projects.create(
+            uuid.uuid4().hex,
+            "Automation",
+            "alice@example.com",
+            config={"harness": project_harness},
+        ).id
+    if source_harness:
+        body["source_session_id"] = _session_with_history(db_uri, harness_override=source_harness)
+    resp = await auth_client.post("/v1/scheduled-tasks", json=body, headers=_headers())
+    if project_harness and mode == "acceptEdits":
+        assert resp.status_code == 400, resp.text
+        assert "codex-native" in resp.text
+        assert auth_app.state.scheduled_task_store.list() == []
+        return
     assert resp.status_code == 200, resp.text
     created = resp.json()
     assert created["permission_mode"] == mode
@@ -2094,6 +2127,45 @@ async def test_create_persists_permission_mode(
     got = await auth_client.get(f"/v1/scheduled-tasks/{task_id}", headers=_headers())
     assert got.status_code == 200
     assert got.json()["permission_mode"] == mode
+    if project_harness:
+        conversations = SqlAlchemyConversationStore(db_uri)
+        artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
+        deps = fire.FireDeps(
+            scheduled_task_store=auth_app.state.scheduled_task_store,
+            agent_store=auth_app.state.agent_store,
+            conversation_store=conversations,
+            permission_store=auth_app.state.permission_store,
+            host_store=auth_app.state.host_store,
+            host_registry=auth_app.state.host_registry,
+            project_store=projects,
+            agent_cache=AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "cache"),
+            file_store=SqlAlchemyFileStore(db_uri),
+            artifact_store=artifacts,
+        )
+        launch = AsyncMock()
+        await fire._run_fire(deps, 0, task_id, fire._build_fire_dispatch(deps, launch))
+        launch.assert_awaited_once()
+        session = conversations.get_conversation(launch.await_args.args[0].id)
+        assert session is not None
+        assert session.harness_override == "codex-native"
+        assert session.labels["omnigent.wrapper"] == "codex-native-ui"
+        assert session.terminal_launch_args == (
+            ["--sandbox", "read-only", "--ask-for-approval", "on-request"]
+            if mode == "read-only"
+            else None
+        )
+        for updated_mode, status in (("acceptEdits", 400), ("read-only", 200)):
+            updated = await auth_client.patch(
+                f"/v1/scheduled-tasks/{task_id}",
+                json={"permission_mode": updated_mode},
+                headers=_headers(),
+            )
+            assert updated.status_code == status, updated.text
+        if not source_harness:
+            unfiled = await auth_client.patch(
+                f"/v1/scheduled-tasks/{task_id}", json={"project_id": None}, headers=_headers()
+            )
+            assert unfiled.status_code == 400 and "claude-native" in unfiled.text
     if mode == "full-access":
         # Patch out of and back into modes that skip approval; read-backs prove each saved.
         for patched_mode in ("read-only", "bypass"):
@@ -6324,7 +6396,9 @@ async def test_the_copy_carries_history_for_its_own_agent_not_the_tasks(
 
     claude = builtin_agent_id(CLAUDE_NATIVE_AGENT_NAME)
     # Only the session's agent rebuilds a copied transcript; the task's doesn't.
-    monkeypatch.setattr(source_session, "carries_native_history", lambda agent: agent.id == claude)
+    monkeypatch.setattr(
+        source_session, "carries_native_history", lambda harness: harness == "claude-native"
+    )
     created = await auth_client.post(
         "/v1/scheduled-tasks",
         json=_create_body(

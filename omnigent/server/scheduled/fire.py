@@ -115,7 +115,6 @@ from omnigent.server.auth import (
 from omnigent.server.bundles import agent_for_user
 from omnigent.server.feature_flags import Feature, deployment_gate_enabled
 from omnigent.server.host_registry import host_owner_scope
-from omnigent.server.launch_resolver import resolve_launch_harness
 from omnigent.server.managed_hosts import (
     is_repo_workspace,
     managed_repo_labels,
@@ -150,6 +149,7 @@ from omnigent.server.scheduled.harness_settings import (
     note_unrecorded_legacy_run_session,
     permission_mode_launch_options,
     role_source_launch_options,
+    scheduled_launch_harness,
     validate_scheduled_permission_mode,
 )
 from omnigent.server.scheduled.rrule import is_one_time_rule
@@ -2406,62 +2406,16 @@ async def _resolve_default_workspace(deps: FireDeps, host_id: str) -> str:
     return canonical
 
 
-async def _scheduled_launch_harness(
-    deps: FireDeps,
-    task: ScheduledTask,
-    agent: Agent | None,
-    *,
-    project_harness: str | None = None,
-    source: Conversation | None = None,
-) -> tuple[str | None, str | None]:
-    """Return the selected harness and validated override for the fire's own agent."""
-    if agent is None:
-        return None, None
-    override = project_harness
-    if source is not None and source.harness_override is not None:
-        override = source.harness_override
-    from omnigent.server.routes._sessions.helpers import _validated_harness_override
-
-    try:
-        override = await asyncio.to_thread(
-            _validated_harness_override, override, agent, agent_cache=deps.agent_cache
-        )
-    except OmnigentError:
-        _logger.warning(
-            "scheduled fire: task %s override is invalid for agent %s; using agent default",
-            task.id,
-            agent.id,
-            exc_info=True,
-        )
-        override = None
-    spec = None
-    if deps.agent_cache is not None and agent.bundle_location is not None:
-        try:
-            spec = (
-                await asyncio.to_thread(
-                    deps.agent_cache.load,
-                    agent.id,
-                    agent.bundle_location,
-                    expand_env=agent.operator_authored,
-                )
-            ).spec
-        except Exception:
-            _logger.exception("scheduled fire: agent %s failed to load", agent.id)
-    return resolve_launch_harness(agent, override, spec), override
-
-
 async def _permission_mode_launch_options(
     deps: FireDeps,
     task: ScheduledTask,
     *,
-    harness: str | None = None,
+    agent: Agent | None,
+    harness: str | None,
     source: Conversation | None = None,
 ) -> tuple[list[str] | None, dict[str, str]]:
     """Translate a saved mode, failing if its harness or launch options cannot be resolved."""
     if source is not None:
-        agent = await asyncio.to_thread(deps.agent_store.get, task.agent_id)
-        if harness is None:
-            harness, _ = await _scheduled_launch_harness(deps, task, agent, source=source)
         try:
             role_options = await role_source_launch_options(
                 source,
@@ -2478,9 +2432,6 @@ async def _permission_mode_launch_options(
             return role_options
     if task.permission_mode is None:
         return None, {}
-    agent = await asyncio.to_thread(deps.agent_store.get, task.agent_id)
-    if harness is None:
-        harness, _ = await _scheduled_launch_harness(deps, task, agent, source=source)
     if harness is None:
         raise _CannotLaunchScheduledFire(
             "Cannot resolve the agent's harness to apply the saved permission setting. "
@@ -2527,7 +2478,7 @@ async def _spec_reasoning_effort(deps: FireDeps, task: ScheduledTask) -> str | N
 
 
 async def _presentation_labels(
-    deps: FireDeps, task: ScheduledTask, *, harness: str | None = None
+    deps: FireDeps, task: ScheduledTask, *, agent: Agent | None, harness: str | None
 ) -> dict[str, str]:
     """Resolve the terminal-first presentation labels for a fired session.
 
@@ -2552,11 +2503,8 @@ async def _presentation_labels(
     from omnigent.server.routes.sessions import _repl_terminal_ui_labels
 
     try:
-        agent = await asyncio.to_thread(deps.agent_store.get, task.agent_id)
         if agent is None:
             return {}
-        if harness is None:
-            harness, _ = await _scheduled_launch_harness(deps, task, agent)
         native_agent = native_coding_agent_for_harness(harness)
         if native_agent is not None:
             return dict(native_agent.presentation_labels)
@@ -2758,15 +2706,15 @@ async def _create_session_resources(
         if task.source_session_id is not None
         else None
     )
-    harness, harness_override = await _scheduled_launch_harness(
-        deps,
-        task,
+    harness, harness_override = await scheduled_launch_harness(
         agent,
-        project_harness=project.config.get("harness") if project else None,
+        deps.agent_cache,
+        project=project,
         source=source,
+        require_spec=task.permission_mode is not None,
     )
     launch_args, permission_labels = await _permission_mode_launch_options(
-        deps, task, harness=harness, source=source
+        deps, task, agent=agent, harness=harness, source=source
     )
     workspace = task.workspace
     labels = {**labels, **permission_labels}
@@ -2803,6 +2751,9 @@ async def _create_session_resources(
             conv = await _copy_source_session_for_run(
                 deps,
                 task,
+                agent=agent,
+                source=source,
+                harness=harness,
                 labels=labels,
                 launch_args=launch_args,
                 workspace=workspace,
@@ -2847,7 +2798,7 @@ async def _create_session_resources(
                 )
         # Mirror the interactive path's terminal labels after reloading overrides
         # so the returned conversation carries the Chat/Terminal presentation.
-        labels = await _presentation_labels(deps, task, harness=harness)
+        labels = await _presentation_labels(deps, task, agent=agent, harness=harness)
         if labels:
             await asyncio.to_thread(deps.conversation_store.set_labels, conv.id, labels)
             conv.labels.update(labels)
@@ -2878,6 +2829,9 @@ async def _copy_source_session_for_run(
     deps: FireDeps,
     task: ScheduledTask,
     *,
+    agent: Agent | None,
+    source: Conversation | None,
+    harness: str | None,
     labels: dict[str, str],
     launch_args: list[str] | None,
     workspace: str | None,
@@ -2892,20 +2846,16 @@ async def _copy_source_session_for_run(
     until its managed launch binds one.
     """
     assert task.source_session_id is not None  # guarded by the caller
-    agent = await asyncio.to_thread(deps.agent_store.get, task.agent_id)
     if agent is None:
         raise _CannotLaunchScheduledFire(
             "the automation's agent no longer exists", error_code="source_session_incompatible"
         )
     try:
-        carry = await asyncio.to_thread(carries_native_history, agent)
+        carry = carries_native_history(harness)
     except SourceHistoryUnsupportedError as exc:
         raise _CannotLaunchScheduledFire(
             str(exc), error_code="source_session_incompatible"
         ) from exc
-    source = await asyncio.to_thread(
-        deps.conversation_store.get_conversation, task.source_session_id
-    )
     # Its owner can chat in the source too; a turn still running stays out of the run.
     running = (
         source is not None
@@ -2934,6 +2884,7 @@ async def _copy_source_session_for_run(
             deps.conversation_store,
             deps.file_store,
             up_to_response_id=up_to,
+            target_harness=harness,
         )
     except OmnigentError as exc:
         raise _CannotLaunchScheduledFire(

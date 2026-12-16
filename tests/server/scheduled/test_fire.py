@@ -1344,7 +1344,13 @@ async def test_permission_mode_launch_options(
     task = _task(permission_mode=mode)
     deps = _claude_agent_deps(FakeScheduledTaskStore(), FakeConversationStore(), harness=harness)
 
-    launch_args, labels = await fire_mod._permission_mode_launch_options(deps, task)
+    agent = deps.agent_store.get(task.agent_id)
+    selected, _ = await fire_mod.scheduled_launch_harness(
+        agent, deps.agent_cache, project=None, source=None, require_spec=True
+    )
+    launch_args, labels = await fire_mod._permission_mode_launch_options(
+        deps, task, agent=agent, harness=selected
+    )
 
     assert launch_args == args
     assert labels == ({CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY: "1"} if bypass else {})
@@ -5282,17 +5288,23 @@ def test_a_run_from_a_session_sends_its_instructions_or_the_opener_when_empty() 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("role", "mode", "harness", "spec_mode", "refused"),
+    ("role", "mode", "harness", "spec_mode", "refused", "override"),
     [
-        (False, None, "claude-native", None, False),
-        (False, "bypassPermissions", "claude-native", None, False),
-        (True, None, "claude-native", None, False),
-        (True, "default", "claude-native", None, False),
-        (True, "bypassPermissions", "claude-native", None, True),
-        (True, "default", "claude-native", "bypassPermissions", True),
-        (True, None, "cursor-native", None, True),
-        (True, "ask", "cursor-native", None, False),
-        (True, "read-only", "codex-native", None, False),
+        (False, None, "claude-native", None, False, None),
+        (False, "bypassPermissions", "claude-native", None, False, None),
+        (True, None, "claude-native", None, False, None),
+        (True, "default", "claude-native", None, False, None),
+        (True, "bypassPermissions", "claude-native", None, True, None),
+        (True, "default", "claude-native", "bypassPermissions", True, None),
+        (True, None, "cursor-native", None, True, None),
+        (True, "ask", "cursor-native", None, False, None),
+        (True, "read-only", "codex-native", None, False, None),
+        pytest.param(
+            False, "read-only", "claude-sdk", None, False, "codex-native", id="sdk-to-codex"
+        ),
+        pytest.param(
+            False, None, "claude-sdk", None, True, "kiro-native", id="unsupported-native"
+        ),
     ],
 )
 async def test_a_run_starts_from_a_copy_of_the_source_session(
@@ -5301,6 +5313,7 @@ async def test_a_run_starts_from_a_copy_of_the_source_session(
     harness: str,
     spec_mode: str | None,
     refused: bool,
+    override: str | None,
 ) -> None:
     from omnigent.factory.role_launch import role_permission_args
     from omnigent.stores.conversation_store import ROLE_APPROVAL_REQUIRED_LABEL_KEY
@@ -5308,7 +5321,7 @@ async def test_a_run_starts_from_a_copy_of_the_source_session(
     conv_store = FakeConversationStore()
     labels = {ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1"} if role else {}
     conv_store.get_conversation = lambda conversation_id: _FakeConversation(  # type: ignore[method-assign]
-        id=conversation_id, agent_id="ag_1", labels=labels
+        id=conversation_id, agent_id="ag_1", labels=labels, harness_override=override
     )
     store = FakeScheduledTaskStore(
         rows={"task_1": _task(source_session_id="conv_source", permission_mode=mode)}
@@ -5323,7 +5336,9 @@ async def test_a_run_starts_from_a_copy_of_the_source_session(
             store,
             conversation_store=conv_store,
             agent_store=FakeAgentStore({"ag_1": _FakeAgent("ag_1", bundle_location="ag_1/hash")}),
-            agent_cache=FakeAgentCache(harness, permission_mode=spec_mode),
+            agent_cache=FakeAgentCache(
+                harness, permission_mode=spec_mode, executor_type="omnigent"
+            ),
         ),
         launch_dispatch=_launch,
     )
@@ -5334,7 +5349,10 @@ async def test_a_run_starts_from_a_copy_of_the_source_session(
     if refused:
         assert conv_store.forked == [] and conv_store.host_bindings == [] and launched == []
         assert [(run["status"], run["error_code"]) for run in store.runs] == [
-            ("failed", "permission_mode_not_allowed")
+            (
+                "failed",
+                "source_session_incompatible" if override else "permission_mode_not_allowed",
+            )
         ]
         return
     (fork,) = conv_store.forked
@@ -5345,6 +5363,7 @@ async def test_a_run_starts_from_a_copy_of_the_source_session(
     assert fork["title"].startswith("nightly (")
     # The run rebuilds its native transcript from its own copy, never another session's file.
     assert fork["resume_source_native_session"] is False
+    assert fork["carry_history_into_native"] is True
     # It plans its own work: the source's journal stays behind.
     assert fork["copy_journal"] is False
     assert {

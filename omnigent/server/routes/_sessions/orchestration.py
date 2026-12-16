@@ -15191,7 +15191,11 @@ async def _create_session_from_existing_agent(
 
     await prepare_git_worktree()
 
+    wrapper = native_coding_agent_for_agent_name(agent.name)
     native_agent = native_coding_agent_for_harness(selected_harness)
+    # Legacy wrappers can declare an SDK executor but still own native startup input.
+    if native_agent is None and harness_override is None and not body.sub_agent_name:
+        native_agent = wrapper
     initial_labels = dict(body.labels) if body.labels else {}
     # Server-set after the reserved-label check: the HTTP resolution's and a role's launch window.
     initial_labels.update(project_resolution.launch_labels)
@@ -15234,7 +15238,7 @@ async def _create_session_from_existing_agent(
 
         initial_labels[WORKTREE_ROOT_LABEL_KEY] = worktree_root_fingerprint(created_worktree_path)
     if native_agent is not None:
-        if body.sub_agent_name or native_coding_agent_for_agent_name(agent.name) is not None:
+        if body.sub_agent_name or wrapper is not None:
             initial_labels.update(native_agent.presentation_labels)
         else:
             initial_labels[_CLAUDE_NATIVE_UI_LABEL_KEY] = _CLAUDE_NATIVE_UI_LABEL_VALUE
