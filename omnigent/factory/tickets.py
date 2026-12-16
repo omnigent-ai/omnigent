@@ -823,8 +823,14 @@ def _settle(
         ask = replace(ask, question=normalize_question(stored_question))
         return _Settled(after, raised=ask, previous=current)
     acted = current is not None and answers(caller, current)
-    if explicit or not acted:
-        return _Settled(after, previous=current, acted=acted)
+    if not acted:
+        return _Settled(after, previous=current, acted=False)
+    if explicit:
+        # A person's bare removal of needs-human answers the ask as "label".
+        removes_ask = needs_human(before) is not None and needs_human(after) is None
+        if removes_ask and comment is None and caller.source_session_id is None:
+            return _Settled(after, cleared_by="label", previous=current, acted=True)
+        return _Settled(after, previous=current, acted=True)
     signed = [key for key in given if key in GATE_LABELS]
     if comment is not None:
         cleared_by = "comment"

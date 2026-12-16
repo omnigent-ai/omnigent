@@ -1368,11 +1368,13 @@ async def test_comments_default_to_the_human_from_the_router_and_answering_worke
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("clear", ["sign_off", "removal"])
 async def test_a_label_only_clear_of_an_ask_wakes_the_asker_and_other_edits_digest(
-    board: _Board,
+    board: _Board, clear: str
 ) -> None:
-    """A person clearing an agent's needs-human ask without a comment wakes that agent;
-    a label-only edit that clears no ask stays in the digest."""
+    """A person clearing an agent's needs-human ask without a comment wakes that agent, by a
+    sign-off or by removing the label; a clear with no agent asker and other label-only
+    edits stay in the digest."""
     project = board.project()
     board.lead(project)
     asker = board.session(project)
@@ -1389,13 +1391,33 @@ async def test_a_label_only_clear_of_an_ask_wakes_the_asker_and_other_edits_dige
         ticket,
         add_labels=[{"key": "needs-human", "value": "Which region?"}],
     )
-    tickets.update_ticket(
-        board.factory, board.person(project), ticket, add_labels=[{"key": "product-ok"}]
-    )
+    if clear == "sign_off":
+        tickets.update_ticket(
+            board.factory, board.person(project), ticket, add_labels=[{"key": "product-ok"}]
+        )
+    else:
+        tickets.update_ticket(
+            board.factory, board.person(project), ticket, remove_labels=["needs-human"]
+        )
     await board.worker.run_pass()
     cleared = [turn for turn in board.sent.turns if "cleared the needs-human" in turn.text]
     assert [turn.session_id for turn in cleared] == [asker]
     assert "without a comment" in cleared[0].text
+    # A teammate's ask, cleared by the owner, has no agent asker, so the clear stays in the digest.
+    teammate = FactoryCaller("teammate@example.com", project, LEVEL_MANAGE)
+    tickets.update_ticket(
+        board.factory,
+        teammate,
+        ticket,
+        add_labels=[{"key": "needs-human", "value": "Who owns this?"}],
+    )
+    tickets.update_ticket(
+        board.factory, board.person(project), ticket, remove_labels=["needs-human"]
+    )
+    await board.worker.run_pass()
+    cleared = [turn for turn in board.sent.turns if "cleared the needs-human" in turn.text]
+    assert [turn.session_id for turn in cleared] == [asker]
+    assert board.states(project, ticket, "updated")[-1] == NOTIFICATION_DIGEST_PENDING
 
 
 @pytest.mark.asyncio

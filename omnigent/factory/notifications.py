@@ -1441,9 +1441,12 @@ class FactoryNotifications:
         ticket = self._runtime.tickets.get_ticket(project.id, event.ticket_id)
         if ticket is None:
             return NOTIFICATION_SKIPPED
-        person_answers = event.kind == "comment" or _clears_ask_alone(event)
-        if person_answers and event.actor.session_id is None:
-            return self._person_comment(project, ticket, event)
+        if event.actor.session_id is None:
+            if event.kind == "comment":
+                return self._person_comment(project, ticket, event)
+            # A clear with no agent asker stays in the digest, as a label-only edit does.
+            if _clears_ask_alone(event) and self._asker(project, ticket, event) is not None:
+                return self._person_comment(project, ticket, event)
         load_roles = load_roles or self._pass_roles_for(project)
         plan = self._review(project, ticket, event, load_roles)
         if (
