@@ -183,7 +183,10 @@ export function ProjectFilesView({
           Files are not available on this server.
         </p>
       ) : (
-        <div ref={scrollRoot} className="flex min-h-0 flex-1 flex-col gap-4 overflow-auto p-4">
+        <div
+          ref={scrollRoot}
+          className="flex min-h-0 flex-1 flex-col gap-4 overflow-auto p-4 [overflow-anchor:none]"
+        >
           <nav aria-label="Folder path" className="flex flex-wrap items-center gap-1 text-sm">
             <FolderIcon className="mr-1 size-4 text-muted-foreground" />
             <Button variant="ghost" size="sm" onClick={() => changeFolder("")}>

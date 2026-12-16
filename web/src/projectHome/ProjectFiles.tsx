@@ -1,5 +1,5 @@
 import { ExternalLinkIcon, LinkIcon, MoreHorizontalIcon, UploadIcon } from "lucide-react";
-import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useRef, useState, type RefObject } from "react";
 import {
   useMutation,
   useQueryClient,
@@ -118,6 +118,12 @@ export function FilePages<T>({
   );
 }
 
+function filePagingLabel(label: string, isError: boolean, hasNextPage: boolean) {
+  if (isError) return `Retry ${label}`;
+  if (!hasNextPage) return `All ${label} loaded`;
+  return `Load more ${label}`;
+}
+
 /** Automatically loads one page per scroll toward the end of the file list. */
 export function AutoFilePages<T>({
   query,
@@ -135,7 +141,6 @@ export function AutoFilePages<T>({
   const budget = useRef<AutoLoadBudget>({ scope: scopeKey, count: 0 });
   const [scrollEpoch, setScrollEpoch] = useState(0);
   const [controlFocused, setControlFocused] = useState(false);
-  const [nonScrollable, setNonScrollable] = useState(false);
   const paused = accessLost || query.isError;
   const { sentinelRef, load } = useLoadMoreWhenVisible<HTMLDivElement>({
     hasMore: query.hasNextPage,
@@ -162,25 +167,12 @@ export function AutoFilePages<T>({
     root.addEventListener("scroll", resumeAutomaticLoading, { passive: true });
     return () => root.removeEventListener("scroll", resumeAutomaticLoading);
   }, [budget, paused, query.hasNextPage, scrollRoot]);
-  useLayoutEffect(() => {
-    const root = scrollRoot.current;
-    const measure = () =>
-      setNonScrollable(
-        !!root &&
-          !paused &&
-          !query.isFetching &&
-          query.hasNextPage &&
-          budget.current.count > 0 &&
-          root.scrollHeight <= root.clientHeight,
-      );
-    measure();
-    if (!root || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(measure);
-    observer.observe(root);
-    return () => observer.disconnect();
-  }, [budget, paused, query.data, query.hasNextPage, query.isFetching, scrollRoot]);
-  const actionAvailable = !accessLost && !query.isFetching && (query.isError || query.hasNextPage);
-  const showControl = controlFocused || (!accessLost && (query.isError || query.hasNextPage));
+  const actionAvailable =
+    !query.isFetching && (query.isError || (!accessLost && query.hasNextPage));
+  const visibleFallback =
+    query.isError ||
+    (!accessLost && query.hasNextPage && !query.isFetching && budget.current.count > 0);
+  const showControl = controlFocused || query.isError || (!accessLost && query.hasNextPage);
   const activate = () => {
     if (!actionAvailable) return;
     if (query.isError && !query.isFetchNextPageError) {
@@ -202,20 +194,14 @@ export function AutoFilePages<T>({
       {showControl && (
         <button
           type="button"
-          className={`${(query.isError && !accessLost) || nonScrollable ? "underline underline-offset-2 " : "sr-only "}rounded-sm text-sm text-muted-foreground focus-visible:not-sr-only focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring`}
+          className={`${visibleFallback ? "underline underline-offset-2 " : "sr-only "}rounded-sm text-sm text-muted-foreground focus-visible:not-sr-only focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring`}
           aria-disabled={!actionAvailable}
           aria-busy={query.isFetching}
           onFocus={() => setControlFocused(true)}
           onBlur={() => setControlFocused(false)}
           onClick={activate}
         >
-          {accessLost
-            ? "Files unavailable"
-            : !query.hasNextPage && !query.isError
-              ? `All ${label} loaded`
-              : query.isError
-                ? `Retry ${label}`
-                : `Load more ${label}`}
+          {filePagingLabel(label, query.isError, query.hasNextPage)}
         </button>
       )}
     </>
