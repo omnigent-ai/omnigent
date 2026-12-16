@@ -9,6 +9,7 @@ import json
 import logging
 import shutil
 import threading
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -428,6 +429,253 @@ async def test_run_turn_cancels_a_full_disk_hold_without_failing(
     await turn.aclose()
 
     injected.assert_not_called()
+
+
+class _HoldClock:
+    """
+    The event-loop clock a full-disk hold's deadline reads; each test moves it.
+
+    The hold waits one poll at a time, so simulated time advances between polls
+    instead of the test sleeping for minutes.
+    """
+
+    def __init__(self) -> None:
+        self.now = 1_000.0
+
+    def time(self) -> float:
+        return self.now
+
+
+def _controlled_hold_clock(monkeypatch: pytest.MonkeyPatch) -> _HoldClock:
+    """Drive the running loop's clock, which the hold's deadline is computed from."""
+    clock = _HoldClock()
+    monkeypatch.setattr(asyncio.get_running_loop(), "time", clock.time)
+    monkeypatch.setattr(claude_native_executor, "_HOST_DISK_POLL_S", 0.0)
+    return clock
+
+
+@pytest.fixture
+def host_disk_full(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Report the bridge filesystem as out of space at the OS boundary, not in the predicate."""
+    monkeypatch.setattr(
+        shutil,
+        "disk_usage",
+        lambda _path: SimpleNamespace(total=1 << 40, used=1 << 40, free=0),
+    )
+
+
+_SIMULATED_POLL_S = 60.0
+
+
+async def _run_full_disk_hold(
+    turn: Any,
+    clock: _HoldClock,
+    *,
+    until_s: float,
+    on_wait: Callable[[float], None] = lambda _elapsed: None,
+) -> list[tuple[float, Any]]:
+    """
+    Run a full-disk turn, one simulated poll per wait, until it fails or reaches *until_s*.
+
+    :param turn: The ``run_turn`` async generator.
+    :param clock: The controlled clock the turn's deadline reads.
+    :param until_s: Seconds since the hold began after which collection stops.
+    :param on_wait: Called with the elapsed seconds before each wait's poll.
+    :returns: Each event with the seconds since the hold began when it was yielded.
+    """
+    started = clock.now
+    seen: list[tuple[float, Any]] = []
+    try:
+        async for event in turn:
+            elapsed = clock.now - started
+            seen.append((elapsed, event))
+            if isinstance(event, ExecutorError) or elapsed >= until_s:
+                break
+            if isinstance(event, ExecutorWait):
+                on_wait(elapsed)
+                clock.now += _SIMULATED_POLL_S
+    finally:
+        await turn.aclose()
+    return seen
+
+
+def _hold_turn(tmp_path: Path) -> Any:
+    """Start a message whose delivery the full disk holds."""
+    return ClaudeNativeExecutor(tmp_path).run_turn(
+        messages=[{"role": "user", "content": "hello from web"}],
+        tools=[],
+        system_prompt="ignored",
+    )
+
+
+@pytest.mark.asyncio
+async def test_full_disk_hold_fails_at_the_deadline_when_flag_is_on(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    host_disk_full: None,
+) -> None:
+    """
+    With the deadline flag on, a disk that stays full fails the turn at five minutes.
+
+    Without the bound the message waits until the harness's absolute turn ceiling,
+    which surfaces as an unclassified runtime error. The hold must not fail earlier.
+    """
+    monkeypatch.setenv("OMNIGENT_FEATURES", "claude_native_host_disk_hold_deadline")
+    injected = Mock()
+    monkeypatch.setattr(claude_native_executor, "inject_user_message", injected)
+    controlled_hold_clock = _controlled_hold_clock(monkeypatch)
+
+    seen = await _run_full_disk_hold(_hold_turn(tmp_path), controlled_hold_clock, until_s=900.0)
+
+    assert isinstance(seen[0][1], TextChunk)
+    waits = [elapsed for elapsed, event in seen[1:-1] if isinstance(event, ExecutorWait)]
+    assert waits and max(waits) < 300.0
+    failed_at, failure = seen[-1]
+    assert isinstance(failure, ExecutorError)
+    assert failed_at == 300.0
+    assert failure.code == "host_disk_full"
+    assert "host's disk is full" in failure.message
+    assert failure.undelivered is True
+    injected.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_full_disk_hold_keeps_waiting_past_the_deadline_when_flag_is_off(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    host_disk_full: None,
+) -> None:
+    """With the flag off (default), a full disk keeps holding and never fails the turn."""
+    monkeypatch.delenv("OMNIGENT_FEATURES", raising=False)
+    injected = Mock()
+    monkeypatch.setattr(claude_native_executor, "inject_user_message", injected)
+    controlled_hold_clock = _controlled_hold_clock(monkeypatch)
+
+    seen = await _run_full_disk_hold(_hold_turn(tmp_path), controlled_hold_clock, until_s=600.0)
+
+    assert not any(isinstance(event, ExecutorError) for _, event in seen)
+    assert seen[-1][0] >= 600.0
+    assert all(isinstance(event, ExecutorWait) for _, event in seen[1:])
+    injected.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_full_disk_hold_fails_when_the_flag_turns_on_mid_hold(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    host_disk_full: None,
+) -> None:
+    """
+    Turning the flag on during a hold applies at the next poll, against the original deadline.
+
+    The deadline is set when the hold begins, so a flag that arrives two minutes in
+    fails the turn at five minutes, not seven.
+    """
+    monkeypatch.delenv("OMNIGENT_FEATURES", raising=False)
+    injected = Mock()
+    monkeypatch.setattr(claude_native_executor, "inject_user_message", injected)
+    controlled_hold_clock = _controlled_hold_clock(monkeypatch)
+
+    def turn_on_at_two_minutes(elapsed: float) -> None:
+        if elapsed >= 120.0:
+            monkeypatch.setenv("OMNIGENT_FEATURES", "claude_native_host_disk_hold_deadline")
+
+    seen = await _run_full_disk_hold(
+        _hold_turn(tmp_path),
+        controlled_hold_clock,
+        until_s=900.0,
+        on_wait=turn_on_at_two_minutes,
+    )
+
+    failed_at, failure = seen[-1]
+    assert isinstance(failure, ExecutorError)
+    assert failure.code == "host_disk_full"
+    assert failed_at == 300.0
+    assert all(isinstance(event, ExecutorWait) for _, event in seen[1:-1])
+    injected.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_full_disk_hold_stops_failing_when_the_flag_turns_off_mid_hold(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    host_disk_full: None,
+) -> None:
+    """Turning the flag off during a hold stops the deadline at the next poll, not the turn."""
+    monkeypatch.setenv("OMNIGENT_FEATURES", "claude_native_host_disk_hold_deadline")
+    injected = Mock()
+    monkeypatch.setattr(claude_native_executor, "inject_user_message", injected)
+    controlled_hold_clock = _controlled_hold_clock(monkeypatch)
+
+    def turn_off_at_two_minutes(elapsed: float) -> None:
+        if elapsed >= 120.0:
+            monkeypatch.delenv("OMNIGENT_FEATURES", raising=False)
+
+    seen = await _run_full_disk_hold(
+        _hold_turn(tmp_path),
+        controlled_hold_clock,
+        until_s=900.0,
+        on_wait=turn_off_at_two_minutes,
+    )
+
+    assert not any(isinstance(event, ExecutorError) for _, event in seen)
+    assert seen[-1][0] >= 900.0
+    injected.assert_not_called()
+
+
+async def _drain_disk_hold(turn: Any, limit: int = 200) -> list[Any]:
+    """
+    Collect up to *limit* events of a full-disk turn, closing it if it never ends.
+
+    :param turn: The ``run_turn`` async generator.
+    :param limit: Events to collect before giving up on a turn that keeps holding.
+    :returns: The events collected, in order.
+    """
+    events: list[Any] = []
+    try:
+        async for event in turn:
+            events.append(event)
+            if len(events) >= limit:
+                break
+    finally:
+        await turn.aclose()
+    return events
+
+
+@pytest.mark.asyncio
+async def test_full_disk_hold_delivers_when_space_returns_before_the_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """With the flag on, space freed inside the deadline still delivers the message."""
+    monkeypatch.setenv("OMNIGENT_FEATURES", "claude_native_host_disk_hold_deadline")
+    full_states = iter([True, True, False])
+    monkeypatch.setattr(
+        claude_native_executor,
+        "_delivery_disk_full",
+        Mock(side_effect=lambda _bridge_dir: next(full_states, False)),
+    )
+    monkeypatch.setattr(claude_native_executor, "_HOST_DISK_POLL_S", 0.0)
+    monkeypatch.setattr(claude_native_executor, "_HOST_DISK_HOLD_S", 60.0, raising=False)
+    typed: list[str] = []
+    monkeypatch.setattr(
+        claude_native_executor,
+        "inject_user_message",
+        lambda _bridge_dir, *, content, timeout_s=30.0: typed.append(content),
+    )
+
+    executor = ClaudeNativeExecutor(tmp_path)
+    events = await _drain_disk_hold(
+        executor.run_turn(
+            messages=[{"role": "user", "content": "hello from web"}],
+            tools=[],
+            system_prompt="ignored",
+        )
+    )
+
+    assert not any(isinstance(event, ExecutorError) for event in events)
+    assert events[-1] == TurnComplete(response=None)
+    assert typed == ["hello from web"]
 
 
 @pytest.mark.asyncio
