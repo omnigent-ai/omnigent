@@ -3,6 +3,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { WorkflowStepDialog, type WorkflowStepDialogProps } from "./WorkflowStepDialog";
 
+// Covers the step dialog's edit and comment tabs: saving, discarding and the disabled reasons.
+
 const STEP = { id: "fix", name: "Fix the test", goal: "The suite passes", depends_on: ["explore"] };
 
 function renderDialog(props: Partial<WorkflowStepDialogProps> = {}) {
@@ -58,7 +60,9 @@ describe("WorkflowStepDialog", () => {
 
   it("asks before discarding an unsaved edit", () => {
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
-    const { onClose } = renderDialog();
+    // A stored name with stray spaces isn't an edit.
+    const { onClose } = renderDialog({ step: { ...STEP, name: " Fix the test " } });
+    expect(save()).toBeDisabled();
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     expect(confirm).not.toHaveBeenCalled();
     expect(onClose).toHaveBeenCalledOnce();
@@ -70,5 +74,22 @@ describe("WorkflowStepDialog", () => {
     confirm.mockReturnValue(true);
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     expect(onClose).toHaveBeenCalledTimes(2);
+  });
+
+  it("asks before a sent comment drops an unsaved edit", () => {
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    const { onComment, onClose } = renderDialog();
+    fireEvent.change(name(), { target: { value: "Fix it" } });
+    fireEvent.mouseDown(screen.getByRole("tab", { name: "Comment" }));
+    const comment = screen.getByTestId("workflow-step-comment");
+    fireEvent.change(comment, { target: { value: "Rerun it first" } });
+    fireEvent.click(screen.getByTestId("workflow-step-send-comment"));
+    expect(confirm).toHaveBeenCalledOnce();
+    expect(onComment).not.toHaveBeenCalled();
+
+    confirm.mockReturnValue(true);
+    fireEvent.click(screen.getByTestId("workflow-step-send-comment"));
+    expect(onComment).toHaveBeenCalledExactlyOnceWith("Rerun it first");
+    expect(onClose).toHaveBeenCalledOnce();
   });
 });

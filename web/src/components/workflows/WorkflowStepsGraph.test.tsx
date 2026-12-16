@@ -213,6 +213,23 @@ describe("WorkflowStepsGraph", () => {
     expect(onStepClick).toHaveBeenCalledTimes(2);
   });
 
+  it("keeps a step's card closed once it is opened, until the pointer comes back", async () => {
+    renderWithQueries(
+      <WorkflowStepsGraph steps={STEPS} title="Triage flaky tests" onStepClick={vi.fn()} />,
+    );
+    const fix = screen.getByRole("button", { name: "Open step 2: Fix the test" });
+    await userEvent.hover(fix);
+    await userEvent.click(fix);
+    await new Promise((resolve) => {
+      setTimeout(resolve, HOVER_CARD_OPEN_DELAY_MS + 100);
+    });
+    expect(screen.queryByTestId("workflow-step-card")).toBeNull();
+
+    await userEvent.unhover(fix);
+    await userEvent.hover(fix);
+    expect(await screen.findByTestId("workflow-step-card")).toHaveTextContent("Fix the test");
+  });
+
   it("leaves full screen to open a step clicked there", async () => {
     const onStepClick = vi.fn();
     render(
@@ -323,21 +340,26 @@ describe("WorkflowGraphOverlay", () => {
   it("offers each step's action in its ⋯ menu, and an open menu takes the first Escape", async () => {
     const onTaskAction = vi.fn();
     const onClose = vi.fn();
+    const onStepClick = vi.fn();
     render(
       <WorkflowGraphOverlay
         title="Triage flaky tests"
         steps={STEPS}
         progress={progress("done", "failed")}
         menuActionFor={(item) => taskMenuAction(item, onTaskAction, undefined)}
+        onStepClick={onStepClick}
         onClose={onClose}
       />,
     );
     const [explore, fix] = screen.getAllByTestId("workflow-step-node");
     // A done step has nothing to offer.
     expect(within(explore!).queryByTestId("workflow-step-node-menu")).toBeNull();
+    fireEvent.click(within(fix!).getByTestId("workflow-step-node-menu"));
     fireEvent.pointerDown(within(fix!).getByTestId("workflow-step-node-menu"), { button: 0 });
     fireEvent.click(screen.getByTestId("workflow-step-node-retry"));
     expect(onTaskAction).toHaveBeenCalledWith("retry", "Fix the test");
+    // Neither the menu's button nor its items open the step.
+    expect(onStepClick).not.toHaveBeenCalled();
 
     fireEvent.pointerDown(within(fix!).getByTestId("workflow-step-node-menu"), { button: 0 });
     const retry = await screen.findByTestId("workflow-step-node-retry");

@@ -35,10 +35,14 @@ def _saved_workflow(client: httpx.Client, planning_session_id: str) -> dict[str,
         },
     )
     response.raise_for_status()
+    workflow_id = response.json()["id"]
     response = client.patch(
-        f"/v1/workflows/{response.json()['id']}",
+        f"/v1/workflows/{workflow_id}",
         json={"planning_session_id": planning_session_id},
     )
+    if response.is_error:
+        # The caller deletes only the workflow this returns.
+        client.delete(f"/v1/workflows/{workflow_id}")
     response.raise_for_status()
     return response.json()
 

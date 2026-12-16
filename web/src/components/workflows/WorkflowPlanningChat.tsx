@@ -5,6 +5,7 @@ import {
   Minimize2Icon,
   XIcon,
 } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 
 import { FullSessionChat } from "@/components/chat/FullSessionChat";
@@ -14,20 +15,45 @@ import { useSession } from "@/hooks/useSession";
 import { type WorkflowDetail, useSetWorkflowPlanningSession } from "@/hooks/useWorkflow";
 import { Link } from "@/lib/routing";
 import { ApiError } from "@/lib/sessionsApi";
+import type { Session } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { useChatStore } from "@/store/chatStore";
+
+/** A message for the planning chat to send, such as a comment on one step. */
+export interface PlanningChatComment {
+  id: number;
+  text: string;
+}
+
+/** Adds `texts` to the session's unsent draft, which its chat sends once its agent is known. */
+function appendToDraft(sessionId: string, texts: readonly string[]) {
+  useChatStore.setState((state) => ({
+    sideChatDrafts: {
+      ...state.sideChatDrafts,
+      [sessionId]: [state.sideChatDrafts[sessionId], ...texts].filter(Boolean).join("\n\n"),
+    },
+  }));
+}
+
+const NO_COMMENTS: readonly PlanningChatComment[] = [];
 
 /** A real session attached to a workflow, with its own scoped composer and stream. */
 export function WorkflowPlanningChat({
   workflow,
-  firstRequest,
+  comments = NO_COMMENTS,
+  onCommentsSent,
   onClose,
   expanded = false,
   onExpandedChange,
 }: {
   workflow: WorkflowDetail;
-  /** A request, such as a step comment, for the first message when the chat starts. */
-  firstRequest?: string;
+  /**
+   * Messages to send, oldest first: once the session is known to be live, or with the first
+   * message of one the chat starts.
+   */
+  comments?: readonly PlanningChatComment[];
+  /** Called with the IDs of the comments the chat has taken. */
+  onCommentsSent?: (ids: readonly number[]) => void;
   onClose: () => void;
   /** Whether the page shows the panel enlarged in place; the toggle needs `onExpandedChange`. */
   expanded?: boolean;
@@ -39,6 +65,19 @@ export function WorkflowPlanningChat({
   const attach = useSetWorkflowPlanningSession(workflow.id);
   const needsSession =
     !sessionId || (error instanceof ApiError && error.status === 404) || !!session?.archived;
+  const liveSessionId = sessionId && session && !needsSession ? sessionId : null;
+  // Sending again as the effect reruns, e.g. in development's double mount, would repeat them.
+  const sent = useRef(new Set<number>());
+  useEffect(() => {
+    const unsent = comments.filter((comment) => !sent.current.has(comment.id));
+    if (!liveSessionId || unsent.length === 0) return;
+    for (const comment of unsent) sent.current.add(comment.id);
+    appendToDraft(
+      liveSessionId,
+      unsent.map((comment) => comment.text),
+    );
+    onCommentsSent?.(unsent.map((comment) => comment.id));
+  }, [liveSessionId, comments, onCommentsSent]);
 
   return (
     <div className="flex h-full min-h-0 flex-col" data-testid="workflow-planning-chat">
@@ -77,18 +116,25 @@ export function WorkflowPlanningChat({
             expanded && "mx-auto w-full max-w-xl",
           )}
         >
-          <WorkflowSessionForm
-            // A new request rewrites the first message.
-            key={firstRequest ?? ""}
-            request={{ kind: "plan", workflow, firstRequest }}
+          <PlanningChatSetup
+            workflow={workflow}
+            comments={comments}
             onClose={onClose}
-            onStarted={async (created, initialPrompt) => {
+            onStarted={async (created, initialPrompt, included) => {
+              // The first message carries these, so the live chat mustn't send them again.
+              for (const id of included) sent.current.add(id);
               await attach.mutateAsync(created.id);
               if (initialPrompt) {
+                // It goes before any comment the live chat has queued since.
+                const queued = useChatStore.getState().sideChatDrafts[created.id];
                 useChatStore.setState((state) => ({
-                  sideChatDrafts: { ...state.sideChatDrafts, [created.id]: initialPrompt },
+                  sideChatDrafts: {
+                    ...state.sideChatDrafts,
+                    [created.id]: [initialPrompt, queued].filter(Boolean).join("\n\n"),
+                  },
                 }));
               }
+              onCommentsSent?.(included);
               useChatStore.getState().requestSideChatFocus(created.id);
             }}
           />
@@ -110,5 +156,51 @@ export function WorkflowPlanningChat({
         <FullSessionChat key={sessionId} sessionId={sessionId} />
       )}
     </div>
+  );
+}
+
+/**
+ * The form that starts the planning chat. The comments pending as it opens begin its first
+ * message; it isn't rewritten for later ones, which the chat sends once it starts.
+ */
+function PlanningChatSetup({
+  workflow,
+  comments,
+  onClose,
+  onStarted,
+}: {
+  workflow: WorkflowDetail;
+  comments: readonly PlanningChatComment[];
+  onClose: () => void;
+  onStarted: (
+    created: Session,
+    initialPrompt: string | null,
+    included: readonly number[],
+  ) => Promise<void>;
+}) {
+  const [included] = useState(() => comments);
+  const later = comments.filter((comment) => !included.includes(comment)).length;
+  const firstRequest = included.map((comment) => comment.text).join("\n\n");
+  return (
+    <>
+      <WorkflowSessionForm
+        request={{ kind: "plan", workflow, firstRequest: firstRequest || undefined }}
+        onClose={onClose}
+        onStarted={(created, initialPrompt) =>
+          onStarted(
+            created,
+            initialPrompt,
+            included.map((comment) => comment.id),
+          )
+        }
+      />
+      {later > 0 && (
+        <p role="status" className="text-xs text-muted-foreground">
+          {later === 1
+            ? "Your step comment follows once the chat starts."
+            : `Your ${later} step comments follow once the chat starts.`}
+        </p>
+      )}
+    </>
   );
 }

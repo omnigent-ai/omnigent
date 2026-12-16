@@ -229,6 +229,16 @@ describe("editWorkflowPlanPrompt", () => {
     expect(prompt).not.toContain("wait for my answer");
     expect(prompt).not.toContain("Draft a useful first proposal now");
   });
+
+  it("drafts a first proposal from the first request when nothing is saved yet", () => {
+    const prompt = editWorkflowPlanPrompt({ ...workflow, steps: [] }, "Add a review step.");
+    expect(prompt).not.toContain("Read the saved plan");
+    expect(
+      prompt.endsWith(
+        "Draft a first proposal from this request, explain assumptions briefly, and iterate with me here.\n\nAdd a review step.",
+      ),
+    ).toBe(true);
+  });
 });
 
 describe("stepCommentMessage", () => {

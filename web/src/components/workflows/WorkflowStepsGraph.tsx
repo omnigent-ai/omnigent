@@ -1,6 +1,8 @@
 import {
   createContext,
+  type FocusEvent as ReactFocusEvent,
   type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
   type ReactNode,
   useContext,
   useEffect,
@@ -105,10 +107,14 @@ function StepNode({ id, data }: NodeProps<Node<StepNodeData>>) {
   const [cardOpen, setCardOpen] = useState(false);
   // The card steps aside while the node's menu is open.
   const [menuOpen, setMenuOpen] = useState(false);
+  // Once the step is opened, the card stays closed, including when focus returns from its
+  // dialog, until the pointer comes back or focus moves on.
+  const [cardSuppressed, setCardSuppressed] = useState(false);
   const goalPreview = data.goal ? markdownPreviewText(data.goal) : "";
   const openStep = graph.openStep;
   const open = () => {
     setCardOpen(false);
+    setCardSuppressed(true);
     openStep?.(id);
   };
   return (
@@ -116,7 +122,7 @@ function StepNode({ id, data }: NodeProps<Node<StepNodeData>>) {
       <Handle type="target" position={Position.Top} className={HANDLE_CLASS} />
       <HoverCard
         open={cardOpen && !menuOpen}
-        onOpenChange={setCardOpen}
+        onOpenChange={(next) => setCardOpen(next && !cardSuppressed)}
         openDelay={HOVER_CARD_OPEN_DELAY_MS}
         closeDelay={100}
       >
@@ -136,7 +142,20 @@ function StepNode({ id, data }: NodeProps<Node<StepNodeData>>) {
               tabIndex: 0,
               "aria-haspopup": "dialog" as const,
               "aria-label": `Open step ${data.number}: ${data.name}`,
-              onClick: open,
+              onClick: (event: ReactMouseEvent) => {
+                // The ⋯ menu's button and its items, portaled out, bubble here too.
+                const target = event.target;
+                if (!(target instanceof Element) || !event.currentTarget.contains(target)) return;
+                if (target.closest("button")) return;
+                open();
+              },
+              onPointerEnter: () => setCardSuppressed(false),
+              onBlur: (event: ReactFocusEvent) => {
+                const next = event.relatedTarget;
+                if (!(next instanceof Element && next.closest('[role="dialog"]'))) {
+                  setCardSuppressed(false);
+                }
+              },
               onKeyDown: (event: ReactKeyboardEvent) => {
                 if (event.target !== event.currentTarget) return;
                 if (event.key === "Enter" || event.key === " ") {

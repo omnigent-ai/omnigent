@@ -186,12 +186,24 @@ export function editWorkflowPlanPrompt(
     "Write each step's goal for me first, in plain language and short Markdown bullets, as the save-workflow skill's Step descriptions section shows: **Inputs:** (what it reads and from where, such as a Slack channel, a PR or another MCP server), **What it does:** (a few bullets) and **Outputs:** (what it produces, such as a PR link or a report). Put the exact commands, paths and flags a run needs after them, under **Details:**. A run works from the same goal, so keep those details.",
     "Set description on every plan you publish. Keep the current description's wording: change only what the proposed steps make inaccurate, add only what a run needs that it leaves out, and repeat it unchanged when it still fits. I review a changed description before Save plan applies it.",
     "The workflow already exists. Do not call sys_workflow_save or create another workflow. I will use Save plan on the workflow page to apply the proposal.",
-    firstRequest?.trim()
-      ? `Read the saved plan and use it as the starting point. Preserve steps I haven't asked to change, and iterate with me on my requested edits, starting with this one.\n\n${firstRequest.trim()}`
-      : hasSavedPlan
-        ? "Read the saved plan and use it as the starting point. Ask what edits I want and wait for my answer before proposing or publishing changes. Preserve steps I haven't asked to change, and iterate with me on my requested edits."
-        : "Draft a useful first proposal now, explain assumptions briefly, and iterate with me here.",
+    planStart(hasSavedPlan, firstRequest?.trim()),
   ].join("\n\n");
+}
+
+/** How the planning chat starts: from the saved plan or from scratch, with the user's first request if any. */
+function planStart(hasSavedPlan: boolean, firstRequest: string | undefined): string {
+  const fromSaved =
+    "Read the saved plan and use it as the starting point. Preserve steps I haven't asked to change, and iterate with me on my requested edits";
+  if (firstRequest) {
+    const start = hasSavedPlan
+      ? `${fromSaved}, starting with this one.`
+      : "Draft a first proposal from this request, explain assumptions briefly, and iterate with me here.";
+    return `${start}\n\n${firstRequest}`;
+  }
+  if (hasSavedPlan) {
+    return "Read the saved plan and use it as the starting point. Ask what edits I want and wait for my answer before proposing or publishing changes. Preserve steps I haven't asked to change, and iterate with me on my requested edits.";
+  }
+  return "Draft a useful first proposal now, explain assumptions briefly, and iterate with me here.";
 }
 
 /**

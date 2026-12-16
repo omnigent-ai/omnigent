@@ -169,12 +169,24 @@ export function useSaveWorkflowPlan(workflowId: string) {
   });
 }
 
-/** Replace the workflow's description with the user's own wording. */
+/**
+ * Replace the workflow's description with the user's own wording. Without `description_source`,
+ * the server clears the description's source.
+ */
 export function useSaveWorkflowDescription(workflowId: string) {
   const onSuccess = useWorkflowSaved();
   return useMutation({
-    mutationFn: (description: string) =>
-      writeWorkflow(workflowPath(workflowId), "PATCH", { description }),
+    mutationFn: ({
+      description,
+      description_source,
+    }: {
+      description: string;
+      description_source?: string;
+    }) =>
+      writeWorkflow(workflowPath(workflowId), "PATCH", {
+        description,
+        ...(description_source && { description_source }),
+      }),
     onSuccess,
   });
 }

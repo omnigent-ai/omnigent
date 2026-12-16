@@ -67,14 +67,15 @@ export function WorkflowStepDialog({
   const reasonId = useId();
 
   const edit: WorkflowStepEdit = { name: name.trim(), goal: goal.trim() || null };
-  const edited = edit.name !== step.name || edit.goal !== (step.goal?.trim() || null);
+  const edited = edit.name !== step.name.trim() || edit.goal !== (step.goal?.trim() || null);
   const canSave = !editDisabledReason && edited && edit.name !== "" && !saving;
   const canComment = comment.trim() !== "" && !saving;
 
+  const confirmDiscard = () => window.confirm("Discard your changes to this step?");
   const close = () => {
     if (saving) return;
     const unsaved = edited || comment.trim() !== "";
-    if (unsaved && !window.confirm("Discard your changes to this step?")) return;
+    if (unsaved && !confirmDiscard()) return;
     onClose();
   };
   const save = async (event: FormEvent | KeyboardEvent) => {
@@ -93,6 +94,8 @@ export function WorkflowStepDialog({
   const send = (event: FormEvent | KeyboardEvent) => {
     event.preventDefault();
     if (!canComment) return;
+    // Sending closes the dialog, which would drop an unsaved edit.
+    if (edited && !confirmDiscard()) return;
     onComment(comment.trim());
     onClose();
   };
