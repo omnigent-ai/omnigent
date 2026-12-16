@@ -118,10 +118,13 @@ def pending_prompt(monkeypatch: pytest.MonkeyPatch) -> dict[str, bool]:
 
 
 @pytest.mark.asyncio
-async def test_question_buffers_messages_and_resumes_fifo(
+async def test_question_buffers_messages_and_resumes_people_first(
     monkeypatch: pytest.MonkeyPatch, pending_prompt: dict[str, bool], tmp_path: Path
 ) -> None:
-    """An inactive delivery turn does not permit typing over a pending question."""
+    """An inactive delivery turn does not permit typing over a pending question.
+
+    Once answered, a person's message goes before an automation's that arrived first.
+    """
     app, harness = _build_app()
     sid = uuid.uuid4().hex
     inspected_dirs: list[Path] = []
@@ -198,12 +201,12 @@ async def test_question_buffers_messages_and_resumes_fifo(
         claude_native_bridge.bridge_dir_for_bridge_id("label-owned-bridge")
     }
     first_body, second_body = harness.posted_bodies
-    assert first_body["content"][-1]["content"][0]["text"] == "first"
-    assert second_body["content"][-1]["content"][0]["text"] == "second"
+    assert first_body["content"][-1]["content"][0]["text"] == "second"
+    assert second_body["content"][-1]["content"][0]["text"] == "first"
 
     dispatches = [row for row in rows if row["message"] == "dispatch after question"]
-    assert [row["attributes"].get("run_id") for row in dispatches] == [queued_run.run_id, None]
-    assert [row["attributes"].get("task_id") for row in dispatches] == [queued_run.task_id, None]
+    assert [row["attributes"].get("run_id") for row in dispatches] == [None, queued_run.run_id]
+    assert [row["attributes"].get("task_id") for row in dispatches] == [None, queued_run.task_id]
     assert all(row["session_id"] == sid for row in dispatches)
 
 
@@ -393,7 +396,7 @@ async def test_buffered_turn_restores_its_own_occurrence(
     harness_name,
     runs,
 ):
-    """Attribution preserves native FIFO and SDK coalescing, including mixed input contexts."""
+    """Attribution follows native queue order and SDK coalescing, with mixed input contexts."""
     pending_prompt["pending"] = False
     app, harness = _build_app(harness_name)
     sid = uuid.uuid4().hex
@@ -455,8 +458,11 @@ async def test_buffered_turn_restores_its_own_occurrence(
                 )
             )
     probes = [row for row in rows if row["message"] == "executing queued input"]
+    # Native sends one buffered message per turn, a person's ahead of an automation's.
+    people_first = runs[0] is None and runs[1] is not None
+    buffered = [runs[0], runs[1]] if people_first else [runs[1], runs[0]]
     expected_runs = (
-        [runs[0], runs[1], runs[0]]
+        [runs[0], *buffered]
         if harness_name == "claude-native"
         else [runs[0], runs[0] if runs[0] == runs[1] else None]
     )

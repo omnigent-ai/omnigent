@@ -246,6 +246,7 @@ import {
 } from "@/components/chat/chatBubbleParts";
 import { useReportConversationShown } from "@/hooks/useReportConversationShown";
 import { useSession } from "@/hooks/useSession";
+import { useIsMainSession } from "@/hooks/useMainSession";
 import { useOpenGithubTab } from "@/shell/FileViewerContext";
 import { useTabsSidebar } from "@/shell/useTabsSidebar";
 import { useSessionHostOnline, useSessionRunnerOnline } from "@/hooks/RunnerHealthProvider";
@@ -537,6 +538,8 @@ export function ChatPage() {
   const rebasePath = useRebasePath();
   const effectiveConvId = useWarmSwitchConversationId(urlConvId);
   const warmSwitchPending = effectiveConvId !== urlConvId;
+  // Main steers every mid-turn message in, whatever this device's Always steer preference.
+  const isMainSession = useIsMainSession(effectiveConvId);
   const [sessionUi, setSessionUi] = useState({ conversationId: effectiveConvId, key: 0 });
   if (sessionUi.conversationId !== effectiveConvId) {
     // Session creation promotes the same draft; every other switch starts fresh local UI.
@@ -1091,7 +1094,7 @@ export function ChatPage() {
           chat.status,
           chat.sessionStatus,
           chat.queuedMessages,
-          readAlwaysSteer() && options?.queue !== true,
+          (isMainSession || readAlwaysSteer()) && options?.queue !== true,
           opensSideChat,
           holdsInitialDraft(chat),
         )
@@ -1114,6 +1117,7 @@ export function ChatPage() {
     [
       agentId,
       effectiveConvId,
+      isMainSession,
       runnerOnline,
       routesToResumePicker,
       isUnreachable,
@@ -2851,6 +2855,7 @@ function ComposerImpl(
   // No server session behind a temp id — gate goal/workspace fetches on it so
   // the create window issues no `/v1/sessions/temp:*` requests.
   const composerSessionId = isTempConvId(conversationId) ? null : conversationId;
+  const steersMidTurn = useIsMainSession(composerSessionId);
   const prewarmSandboxForTyping = useSandboxPrewarmOnTyping(composerSessionId, fullText);
   // Over a full screen space the pickers show only in its Open session menu: a shortcut or
   // command opens that menu first, then the picker once the menu offers its slot.
@@ -3864,7 +3869,7 @@ function ComposerImpl(
             chat.status,
             chat.sessionStatus,
             chat.queuedMessages,
-            readAlwaysSteer(),
+            steersMidTurn || readAlwaysSteer(),
           )
         ) {
           toast.error("Compact is disabled while a chat is in progress", { richColors: true });
@@ -4940,7 +4945,7 @@ function ComposerImpl(
     if (conversationId !== null && !hasPendingElicitation && shouldSteerAllFromKeyboard) {
       e.preventDefault();
       // An empty composer has nothing to queue, so it still steers the backlog.
-      if (hasDraft && isWorking && readAlwaysSteer()) {
+      if (hasDraft && isWorking && (steersMidTurn || readAlwaysSteer())) {
         if (!mentionListingPending) submit({ queue: true });
         return;
       }

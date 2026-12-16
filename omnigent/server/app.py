@@ -177,6 +177,7 @@ from omnigent.server.routes.extensions import create_extensions_router
 from omnigent.server.routes.harnesses import create_harnesses_router
 from omnigent.server.routes.imports import create_imports_router
 from omnigent.server.routes.inbox_items import create_inbox_items_router
+from omnigent.server.routes.main_session import create_main_session_router
 from omnigent.server.routes.memory import create_memory_router
 from omnigent.server.routes.policy_registry import create_policy_registry_router
 from omnigent.server.routes.preferences import create_preferences_router
@@ -2528,6 +2529,7 @@ def create_app(
     sidebar_owner_filter_all_default: DeploymentGate | None = None,
     user_inbox: DeploymentGate | None = None,
     proactive_agent: DeploymentGate | None = None,
+    main_session: DeploymentGate | None = None,
     host_session_recovery: DeploymentGate = False,
     proactive_agent_settings_store: ProactiveAgentSettingsStore | None = None,
     memory_store: MemoryStore | None = None,
@@ -2634,6 +2636,11 @@ def create_app(
         request; ``None`` follows the ``proactive_agent`` release feature (off by
         default). When off, ``/v1/proactive-agent/settings`` returns 404 and
         ``GET /v1/info`` reports ``proactive_agent_available`` false.
+    :param main_session: Whether the deployment offers each user a Main session.
+        A static bool or a zero-arg callable resolved per request; ``None``
+        follows the ``main_session`` release feature (off by default). When
+        off, ``/v1/main-session`` returns 404 and ``GET /v1/info`` reports the
+        ``main_session`` feature false.
     :param proactive_agent_settings_store: The workspace and per-user on/off
         settings. Where the deployment offers the agent, a user gets it only when
         both are on, evaluated in the user's request when ``POST /v1/sessions``
@@ -3703,6 +3710,18 @@ def create_app(
         else proactive_agent
     )
 
+    main_session_gate: DeploymentGate = (
+        (lambda: app.state.feature_flags.enabled(Feature.MAIN_SESSION))
+        if main_session is None
+        else main_session
+    )
+
+    def main_session_available() -> bool:
+        """Whether the deployment offers this request's caller a Main session."""
+        return user_settings_store is not None and deployment_gate_enabled(
+            main_session_gate, "main_session"
+        )
+
     def inbox_items_available() -> bool:
         """Whether agents can post to this request's caller's Inbox."""
         return inbox_item_store is not None and deployment_gate_enabled(
@@ -3837,6 +3856,7 @@ def create_app(
     for inputs in {id(queue): queue for queue in queues if queue is not None}.values():
         inputs.session_access = app.state.factory
     app.state.proactive_agent_available = proactive_agent_available
+    app.state.main_session_available = main_session_available
     app.state.proactive_agent_enabled_for = proactive_agent_enabled_for
 
     app.state.spaces_available = lambda: (
@@ -5119,6 +5139,7 @@ def create_app(
             frontend_features[owner_feature] = deployment_gate_enabled(owner_gate, owner_feature)
         # The flag alone doesn't mount the space routes; the web reads this to show spaces.
         frontend_features[Feature.SPACES.value] = app.state.spaces_available()
+        frontend_features[Feature.MAIN_SESSION.value] = app.state.main_session_available()
         # installable_harnesses: the exact harness ids the install route accepts
         # (bare ids + native spellings resolving to an npm-installable family),
         # so the SPA offers setup only where it will succeed and never has to
@@ -5781,6 +5802,17 @@ def create_app(
             create_user_settings_router(user_settings_store, auth_provider),
             prefix="/v1",
             tags=["settings"],
+        )
+        app.include_router(
+            create_main_session_router(
+                user_settings_store,
+                conversation_store,
+                offered=main_session_available,
+                auth_provider=auth_provider,
+                permission_store=permission_store,
+            ),
+            prefix="/v1",
+            tags=["main_session"],
         )
 
     if preference_store is not None:

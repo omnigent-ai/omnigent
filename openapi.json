@@ -5456,6 +5456,45 @@
         "title": "MCPServerSummary",
         "type": "object"
       },
+      "MainSessionChoice": {
+        "additionalProperties": false,
+        "description": "Body naming the caller's new Main session.",
+        "properties": {
+          "session_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Session Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "title": "MainSessionChoice",
+        "type": "object"
+      },
+      "MainSessionState": {
+        "description": "The caller's Main session.",
+        "properties": {
+          "session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The caller's Main session, or `None` when they have none: never created, archived, or deleted.",
+            "title": "Session Id"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "title": "MainSessionState",
+        "type": "object"
+      },
       "MarkAllReadRequest": {
         "additionalProperties": false,
         "description": "Body for `POST /v1/inbox/items/mark-read`.\n\n`agent_id` limits the mark to one posting agent's items, as the web\nInbox does on that agent's tab. Each call marks one bounded batch; pass the\nreply's `next_cursor` as `after` until it is `null`.",
@@ -21661,6 +21700,66 @@
         "summary": "Info",
         "tags": [
           "system"
+        ]
+      }
+    },
+    "/v1/main-session": {
+      "get": {
+        "operationId": "read_main_session_v1_main_session_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MainSessionState"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Read Main Session",
+        "tags": [
+          "main_session"
+        ]
+      },
+      "put": {
+        "operationId": "choose_main_session_v1_main_session_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MainSessionChoice"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MainSessionState"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Choose Main Session",
+        "tags": [
+          "main_session"
         ]
       }
     },

@@ -99,6 +99,7 @@ from omnigent.runner.app_support import (
     SpecResolver,
     _client_safe_error_detail,
     _CommentRelayBinding,
+    _queue_ahead_of_automations,
     _require_full_native_lock_coverage,
     _resolve_forwarded_message_content,
     _shared_scheduled_run,
@@ -8932,10 +8933,16 @@ def create_runner_app(
                         _awaiting_approval,
                         extra={"session_id": conversation_id},
                     )
-                    _session_message_buffers.setdefault(
-                        conversation_id,
-                        [],
-                    ).append(message_body)
+                    _buffer = _session_message_buffers.setdefault(conversation_id, [])
+                    if _native:
+                        # Native turns drain one message at a time, so order decides who waits.
+                        _queue_ahead_of_automations(
+                            _buffer,
+                            message_body,
+                            keep_first=_message_held_for_sign_in(conversation_id),
+                        )
+                    else:
+                        _buffer.append(message_body)
                     _remember_taken_input(conversation_id, message_body)
                     if _can_forward and process_manager is not None:
                         try:
@@ -8991,8 +8998,10 @@ def create_runner_app(
                                 conversation_id,
                                 drop_item_id=message_body.get("persisted_item_id"),
                             )
-                        _session_message_buffers.setdefault(conversation_id, []).append(
-                            message_body
+                        _queue_ahead_of_automations(
+                            _session_message_buffers.setdefault(conversation_id, []),
+                            message_body,
+                            keep_first=_message_held_for_sign_in(conversation_id),
                         )
                         _remember_taken_input(conversation_id, message_body)
                         _start_claude_prompt_waiter(conversation_id, pending_bridge_dir)

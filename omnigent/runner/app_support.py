@@ -50,6 +50,23 @@ def _message_scheduled_run(body: Mapping[str, Any] | None) -> ScheduledRunLogCon
     return body.scheduled_run if isinstance(body, _TurnMessage) else None
 
 
+def _queue_ahead_of_automations(
+    buffer: list[Any], body: Mapping[str, Any], *, keep_first: bool = False
+) -> None:
+    """
+    Buffer *body*: a person's message goes ahead of automations' messages, in arrival order.
+
+    :param keep_first: The first buffered message keeps its place, such as one a sign-in
+        refused, which was already being sent.
+    """
+    if _message_scheduled_run(body) is None:
+        for index in range(1 if keep_first else 0, len(buffer)):
+            if _message_scheduled_run(buffer[index]) is not None:
+                buffer.insert(index, body)
+                return
+    buffer.append(body)
+
+
 def _shared_scheduled_run(
     bodies: Sequence[Mapping[str, Any]],
 ) -> ScheduledRunLogContext | None:

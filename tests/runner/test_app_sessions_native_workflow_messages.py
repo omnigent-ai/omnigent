@@ -764,9 +764,27 @@ async def test_refused_steer_is_delivered_as_fresh_continuation_turn() -> None:
     assert "injection_id" not in continuation, continuation
 
 
+_PERSON = False
+_AUTOMATION = True
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("buffered", "expected"),
+    [
+        ((("2", _PERSON), ("3", _PERSON), ("4", _PERSON)), ["2", "3", "4"]),
+        # A person's message never waits behind an automation's: it goes first, in order.
+        (
+            (("t1", _AUTOMATION), ("u1", _PERSON), ("t2", _AUTOMATION), ("u2", _PERSON)),
+            ["u1", "u2", "t1", "t2"],
+        ),
+    ],
+    ids=["people", "people-before-automations"],
+)
 async def test_native_buffered_messages_each_delivered_once_in_order(
     monkeypatch: pytest.MonkeyPatch,
+    buffered: tuple[tuple[str, bool], ...],
+    expected: list[str],
 ) -> None:
     """claude-native: every buffered message is delivered once, in order.
 
@@ -807,8 +825,17 @@ async def test_native_buffered_messages_each_delivered_once_in_order(
     gate = _aio.Event()
     app, _pm, hc = _build_native_app(gate)
 
-    async def _post(text: str) -> httpx.Response:
+    async def _post(text: str, from_automation: bool = False) -> httpx.Response:
         """POST one user message carrying an agent_id (drives spec resolve)."""
+        run = ScheduledRunLogContext(
+            task_id="task-" + text,
+            run_id="run-" + text,
+            task_workspace_id=7,
+            scheduled_at=1000,
+            trigger_key="session_event:" + text,
+            target="connected_host",
+            session_mode="continue",
+        )
         return await client.post(
             "/v1/sessions/11b4a5755857531509b492c3f9a7a1a6/events",
             json={
@@ -818,6 +845,7 @@ async def test_native_buffered_messages_each_delivered_once_in_order(
                 "agent_id": "0c5de81a62eeb73d54466214cf37e5db",
                 "content": [{"type": "input_text", "text": text}],
             },
+            headers={SCHEDULED_RUN_HEADER: run.model_dump_json()} if from_automation else {},
         )
 
     async with _runner_client(app) as client:
@@ -832,8 +860,8 @@ async def test_native_buffered_messages_each_delivered_once_in_order(
             await _aio.sleep(0.01)
 
         # 2, 3, 4 arrive while turn 0 is active → buffered (native: no forward).
-        for text in ("2", "3", "4"):
-            resp = await _post(text)
+        for text, from_automation in buffered:
+            resp = await _post(text, from_automation)
             assert resp.status_code == 202, f"{text!r}: {resp.status_code} {resp.text}"
             assert resp.json()["status"] == "buffered"
 
@@ -841,7 +869,7 @@ async def test_native_buffered_messages_each_delivered_once_in_order(
         # turn completes immediately, re-entering the drain for the next.
         gate.set()
         for _ in range(300):
-            if len(hc.posted_bodies) >= 4:
+            if len(hc.posted_bodies) >= 1 + len(buffered):
                 break
             await _aio.sleep(0.01)
 
@@ -855,9 +883,9 @@ async def test_native_buffered_messages_each_delivered_once_in_order(
     # turn_latest_texts). Collapse (the bug) would yield a single
     # continuation whose latest text is "4", dropping 2 and 3.
     continuation_latest = hc.turn_latest_texts[1:]
-    assert continuation_latest == ["2", "3", "4"], (
+    assert continuation_latest == expected, (
         f"expected one continuation turn per buffered message delivering "
-        f"2, 3, 4 in order; got {continuation_latest}. A collapsed ['4'] "
+        f"{expected} in order; got {continuation_latest}. A collapsed ['4'] "
         f"means intermediate messages were dropped from the terminal.\n"
         f"turn_latest_texts={hc.turn_latest_texts}"
     )
