@@ -156,6 +156,44 @@ def build_copilot_launch(
     return NativeCopilotLaunch(executable=executable, argv=[executable, *copilot_args])
 
 
+def _has_option(args: Sequence[str], names: Sequence[str]) -> bool:
+    return any(arg in names or arg.startswith(tuple(f"{name}=" for name in names)) for arg in args)
+
+
+def copilot_model_effort_args(
+    launch_args: Sequence[str],
+    *,
+    model: str | None,
+    reasoning_effort: str | None,
+) -> list[str]:
+    """
+    Return the ``--model`` / ``--reasoning-effort`` flags a launch should add.
+
+    The session's picked model and effort are defaults: a value the user
+    already passed in ``launch_args`` (either spelling, split or ``=`` form)
+    wins, so the CLI never sees the option twice.
+
+    :param launch_args: The user's pass-through copilot args.
+    :param model: Picked model id, e.g. ``"claude-opus-5"``; ``None`` keeps
+        Copilot's own default.
+    :param reasoning_effort: Picked effort, e.g. ``"high"``; ``None`` keeps
+        the model's default. A value outside the CLI's ladder is dropped.
+    :returns: Flags to append, possibly empty.
+    """
+    from omnigent.util.reasoning_effort import COPILOT_NATIVE_EFFORTS
+
+    extra: list[str] = []
+    if model and not _has_option(launch_args, ("--model",)):
+        extra.extend(("--model", model))
+    if (
+        reasoning_effort is not None
+        and reasoning_effort in COPILOT_NATIVE_EFFORTS
+        and not _has_option(launch_args, ("--reasoning-effort", "--effort"))
+    ):
+        extra.extend(("--reasoning-effort", reasoning_effort))
+    return extra
+
+
 def run_copilot_native(
     *,
     server: str | None,

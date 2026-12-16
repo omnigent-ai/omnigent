@@ -5506,9 +5506,10 @@ class HostProcess:
                 ),
                 routable_models=[model.id for model in listing.models],
             )
-        if harness == "copilot":
+        if harness in ("copilot", "copilot-native"):
             # The Copilot SDK lists the signed-in account's models; without it
-            # the picker offers only "Default".
+            # the picker offers only "Default". The CLI behind copilot-native
+            # serves the same account, so both harnesses share the listing.
             from omnigent.inner.copilot_models import copilot_model_listing
 
             copilot_rows, copilot_error = await copilot_model_listing()

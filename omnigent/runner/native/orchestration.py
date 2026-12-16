@@ -5228,11 +5228,19 @@ async def _auto_create_copilot_terminal(
             mcp_args = ["--additional-mcp-config", f"@{mcp_config}"]
 
     # Any user ``terminal_launch_args`` (e.g. ``--model <id>``,
-    # ``--reasoning-effort high``) precede the bridge flags. Approval stays the
-    # default in-terminal prompt (the embedded pane shows it) — Omnigent-side
-    # gating is a follow-up.
+    # ``--reasoning-effort high``) precede the bridge flags and win over the
+    # model and effort picked for the session. Approval stays the default
+    # in-terminal prompt (the embedded pane shows it).
+    from omnigent.harnesses.copilot_native.main import copilot_model_effort_args
+
+    user_launch_args = launch_config.terminal_launch_args or []
     copilot_args = [
-        *(launch_config.terminal_launch_args or []),
+        *user_launch_args,
+        *copilot_model_effort_args(
+            user_launch_args,
+            model=launch_config.model_override,
+            reasoning_effort=launch_config.reasoning_effort,
+        ),
         *resume_args,
         *mcp_args,
     ]

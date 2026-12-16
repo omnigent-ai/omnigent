@@ -147,6 +147,16 @@ async def test_handler_serves_copilot_rows_and_fails_without_a_listing(
     _cleanup_host(host)
 
 
+async def test_handler_serves_the_same_rows_for_copilot_native() -> None:
+    host = _make_host_process()
+    native = await host._handle_model_options(
+        HostModelOptionsFrame(request_id="r1", harness="copilot-native")
+    )
+    assert native.status == "ok"
+    assert [row["id"] for row in native.models] == ["gpt-5-mini", "claude-sonnet-4.5"]
+    _cleanup_host(host)
+
+
 async def test_rejected_credential_fails_with_the_reason(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -212,3 +222,28 @@ def test_auto_is_marked_as_the_default_model() -> None:
 
     assert rows[0] == {"id": "auto", "model": "auto", "displayName": "Auto", "isDefault": True}
     assert "isDefault" not in rows[1]
+
+
+def test_rows_carry_each_models_supported_efforts() -> None:
+    # The launch picker offers only the efforts the selected model accepts.
+    models = [
+        SimpleNamespace(
+            id="claude-opus-5",
+            name="Claude Opus 5",
+            supported_reasoning_efforts=["low", "medium", "high", "max"],
+            default_reasoning_effort="high",
+        ),
+        SimpleNamespace(id="gpt-5-mini", name="GPT-5 mini", supported_reasoning_efforts=None),
+    ]
+
+    rows = copilot_models._rows(models)
+
+    assert rows[0]["supportedReasoningEfforts"] == [
+        {"reasoningEffort": "low"},
+        {"reasoningEffort": "medium"},
+        {"reasoningEffort": "high"},
+        {"reasoningEffort": "max"},
+    ]
+    assert rows[0]["defaultReasoningEffort"] == "high"
+    assert "supportedReasoningEfforts" not in rows[1]
+    assert "defaultReasoningEffort" not in rows[1]

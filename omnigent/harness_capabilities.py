@@ -61,6 +61,9 @@ class EffortFamily(str, Enum):
     # The real codex process is the per-model authority on reasoning levels
     # (Sol reaches ``ultra``); the SDK codex wire caps at ``xhigh``.
     CODEX_NATIVE = "codex-native"
+    # The Copilot CLI's ``--reasoning-effort`` ladder; which levels a model
+    # accepts comes from the account's model list.
+    COPILOT_NATIVE = "copilot-native"
 
 
 class ModelFamily(str, Enum):

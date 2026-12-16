@@ -35,6 +35,9 @@ ANTIGRAVITY_EFFORTS = GEMINI_EFFORTS
 # exactly these levels (``copilot.session.ReasoningEffort`` literal); per-model
 # support is gated by the Copilot backend (``list_models()``).
 COPILOT_EFFORTS = frozenset({"low", "medium", "high", "xhigh"})
+# The Copilot CLI's ``--reasoning-effort`` values; the account's model list
+# says which of them each model supports.
+COPILOT_NATIVE_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh", "max"})
 # pi's ``--thinking`` ladder is ``off|minimal|low|medium|high|xhigh|max``. Its
 # ``off`` is omnigent's ``none`` — ``off`` is reserved here as a
 # clear-to-default sentinel — so :func:`to_pi_thinking_level` translates.
@@ -141,6 +144,7 @@ def efforts_for_harness(harness: str | None) -> frozenset[str] | None:
         EffortFamily.COPILOT: COPILOT_EFFORTS,
         EffortFamily.PI: PI_EFFORTS,
         EffortFamily.CODEX_NATIVE: CODEX_NATIVE_EFFORTS,
+        EffortFamily.COPILOT_NATIVE: COPILOT_NATIVE_EFFORTS,
     }.get(capabilities.effort, frozenset())
 
 

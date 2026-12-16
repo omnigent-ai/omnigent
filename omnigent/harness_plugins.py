@@ -511,7 +511,7 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         _IM.NATIVE_TUI,
         _EL.NONE,
         _RS.WARM_REATTACH,
-        _EF.NONE,
+        _EF.COPILOT_NATIVE,
         _MF.MULTI,
         _AU.OWN_AUTH,
         subagents=False,

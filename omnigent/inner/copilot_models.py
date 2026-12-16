@@ -79,6 +79,14 @@ def _rows(models: list[Any]) -> list[dict[str, object]]:
         # A session without a pinned model gets "auto"; the picker labels the default from this.
         if model_id == _COPILOT_DEFAULT_MODEL:
             row["isDefault"] = True
+        # Per-model effort levels, in the shared native-catalog shape the picker reads.
+        efforts = getattr(model, "supported_reasoning_efforts", None) or []
+        supported = [effort for effort in efforts if isinstance(effort, str) and effort]
+        if supported:
+            row["supportedReasoningEfforts"] = [{"reasoningEffort": e} for e in supported]
+        default_effort = getattr(model, "default_reasoning_effort", None)
+        if isinstance(default_effort, str) and default_effort in supported:
+            row["defaultReasoningEffort"] = default_effort
         rows.append(row)
     return rows
 

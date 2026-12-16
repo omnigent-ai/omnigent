@@ -582,3 +582,28 @@ async def test_prepare_terminal_patch_failure(
             host_id="h-1",
             workspace="/ws",
         )
+
+
+def test_model_effort_args_add_the_sessions_picks() -> None:
+    assert main.copilot_model_effort_args(
+        ["--yolo"], model="claude-opus-5", reasoning_effort="max"
+    ) == ["--model", "claude-opus-5", "--reasoning-effort", "max"]
+    assert main.copilot_model_effort_args([], model=None, reasoning_effort=None) == []
+
+
+@pytest.mark.parametrize(
+    "launch_args",
+    [
+        ["--model", "gpt-5-mini", "--effort", "low"],
+        ["--model=gpt-5-mini", "--reasoning-effort=low"],
+    ],
+)
+def test_model_effort_args_defer_to_the_users_own_flags(launch_args: list[str]) -> None:
+    assert (
+        main.copilot_model_effort_args(launch_args, model="claude-opus-5", reasoning_effort="high")
+        == []
+    )
+
+
+def test_model_effort_args_drop_an_effort_the_cli_rejects() -> None:
+    assert main.copilot_model_effort_args([], model=None, reasoning_effort="ultra") == []
