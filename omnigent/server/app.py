@@ -166,6 +166,7 @@ from omnigent.server.permissions import ProjectSessionAccessMiddleware, session_
 from omnigent.server.preference_requests import DEFAULT_PREFERENCE_POLICY, PreferencePolicy
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_NAME, ProactiveProvisioner
 from omnigent.server.routes._host_launch import routed_slice_key
+from omnigent.server.routes.ahp import create_ahp_router
 from omnigent.server.routes.builtin_agents import create_builtin_agents_router
 from omnigent.server.routes.chrome_browser_attach import create_chrome_browser_attach_router
 from omnigent.server.routes.chrome_browser_setup import create_chrome_browser_setup_router
@@ -5541,6 +5542,13 @@ def create_app(
         create_dictation_router(auth_provider=auth_provider),
         prefix="/v1",
         tags=["dictation"],
+    )
+    # Agent Host Protocol for VS Code (omnigent/ahp). The route refuses
+    # connections unless the ahp_host feature is on, read per connection.
+    app.include_router(
+        create_ahp_router(auth_provider=auth_provider, permission_store=permission_store),
+        prefix="/v1",
+        tags=["ahp"],
     )
     app.include_router(
         create_terminal_attach_router(

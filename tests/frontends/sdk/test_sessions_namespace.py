@@ -346,6 +346,29 @@ async def test_get_agent_name_defaults_to_none_when_omitted() -> None:
     assert session.agent_name is None
 
 
+@pytest.mark.asyncio
+async def test_get_parses_pending_elicitations() -> None:
+    prompt = {
+        "type": "response.elicitation_request",
+        "elicitation_id": "elicit_1",
+        "params": {"message": "Run deploy.sh?"},
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = _session_response_body() | {"pending_elicitations": [prompt, "malformed"]}
+        return httpx.Response(200, json=body)
+
+    ns, client = _make_namespace(handler)
+    try:
+        session = await ns.get("conv_abc")
+    finally:
+        await client.aclose()
+
+    # The AHP host shows these as tool calls awaiting confirmation when a
+    # client opens a session that is waiting on an approval.
+    assert session.pending_elicitations == [prompt]
+
+
 # ── bind_runner() ────────────────────────────────────────────────────
 
 

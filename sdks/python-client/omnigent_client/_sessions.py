@@ -226,6 +226,10 @@ class Session:
     :param usage_included: ``False`` when the snapshot was fetched with
         ``include_usage=false``, so ``total_cost_usd`` and
         ``usage_by_model`` are unknown rather than zero.
+    :param pending_elicitations: Approval prompts still waiting on the user,
+        as the original ``response.elicitation_request`` event dicts, e.g.
+        ``[{"elicitation_id": "elicit_1", "params": {...}}]``. Empty when
+        none are outstanding or the server predates the field.
     """
 
     id: str
@@ -256,6 +260,7 @@ class Session:
     total_cost_usd: float | None = None
     usage_by_model: dict[str, dict[str, Any]] | None = None
     usage_included: bool = True
+    pending_elicitations: list[dict[str, Any]] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> Session:
@@ -303,6 +308,11 @@ class Session:
             usage_included=bool(raw.get("usage_included", True)),
             host_id=raw.get("host_id"),
             sandbox_status=raw.get("sandbox_status"),
+            pending_elicitations=[
+                prompt
+                for prompt in raw.get("pending_elicitations") or []
+                if isinstance(prompt, dict)
+            ],
         )
 
 

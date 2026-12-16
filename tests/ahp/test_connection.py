@@ -1,0 +1,298 @@
+"""One AHP connection over an in-memory session backend."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from typing import Any
+
+import pytest
+
+from omnigent.ahp.connection import AhpConnection, AuthGrant
+from omnigent.ahp.protocol import AhpError, AhpErrorCode
+from tests._helpers.polling import poll_until_async
+from tests.ahp._fakes import Client, FakeBackend
+
+SESSION = "ahp-session:/conv_1"
+CHAT = "ahp-chat:/conv_1"
+RESOURCE = {"resource": "api://omnigent-test", "scopes_supported": ["api://omnigent-test/x"]}
+
+
+def _user(item_id: str, text: str) -> dict[str, Any]:
+    return {
+        "id": item_id,
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": text}],
+        "created_at": 1767225600,
+    }
+
+
+class _Authenticator:
+    def __init__(self) -> None:
+        self.tokens: list[str] = []
+
+    def protected_resources(self) -> list[dict[str, Any]]:
+        return [RESOURCE]
+
+    async def authenticate(self, resource: str, token: str) -> AuthGrant:
+        self.tokens.append(token)
+        if token != "good-token":
+            raise AhpError(AhpErrorCode.AUTH_REQUIRED, "Invalid or expired token")
+        return AuthGrant(user_id="dev@example.com", expires_at=None)
+
+
+@pytest.fixture
+def backend() -> FakeBackend:
+    backend = FakeBackend()
+    backend.add_session("conv_1", items=[_user("msg_u1", "hello"), _user("msg_u2", "again")])
+    return backend
+
+
+@pytest.fixture
+async def open_connection(backend: FakeBackend) -> AsyncIterator[tuple[AhpConnection, Client]]:
+    client = Client()
+    connection = AhpConnection(client.send, backend_factory=lambda _user_id: backend)
+    yield connection, client
+    await connection.close()
+
+
+async def _initialize(connection: AhpConnection, client: Client, **params: Any) -> dict[str, Any]:
+    response = await client.request(
+        connection,
+        "initialize",
+        {"protocolVersions": ["1.0.0", "0.10.0"], "clientId": "vscode-1", **params},
+    )
+    assert "result" in response, response
+    return response["result"]
+
+
+async def test_initialize_lists_agents_and_reconnect_asks_for_a_fresh_start(
+    open_connection: tuple[AhpConnection, Client],
+) -> None:
+    connection, client = open_connection
+
+    result = await _initialize(connection, client)
+    reconnect = await client.request(connection, "reconnect", {"lastSeenServerSeq": 1})
+
+    assert result["protocolVersion"] == "1.0.0"
+    root = result["snapshots"][0]
+    assert root["resource"] == "ahp-root://"
+    assert [agent["provider"] for agent in root["state"]["agents"]] == ["ag_coder"]
+    assert reconnect["error"]["code"] == AhpErrorCode.NOT_FOUND
+
+
+async def test_unsupported_protocol_version_is_refused(
+    open_connection: tuple[AhpConnection, Client],
+) -> None:
+    connection, client = open_connection
+
+    response = await client.request(connection, "initialize", {"protocolVersions": ["0.1.0"]})
+
+    assert response["error"]["code"] == AhpErrorCode.UNSUPPORTED_PROTOCOL_VERSION
+
+
+async def test_open_session_send_message_and_stream_reply(
+    open_connection: tuple[AhpConnection, Client], backend: FakeBackend
+) -> None:
+    connection, client = open_connection
+    await _initialize(connection, client)
+
+    listed = await client.request(connection, "listSessions")
+    chat = await client.request(connection, "subscribe", {"channel": CHAT})
+    await client.dispatch(
+        connection,
+        CHAT,
+        {
+            "type": "chat/turnStarted",
+            "turnId": "turn_c1",
+            "message": {"text": "Run the tests", "origin": {"kind": "user"}},
+        },
+    )
+    await poll_until_async(lambda: backend.sent == [("conv_1", "Run the tests")])
+    backend.publish(
+        "conv_1", {"type": "response.output_item.done", "item": _user("msg_u3", "Run the tests")}
+    )
+    backend.publish(
+        "conv_1",
+        {"type": "response.output_text.delta", "message_id": "msg_a3", "delta": "All "},
+    )
+    backend.publish(
+        "conv_1",
+        {"type": "response.output_text.delta", "message_id": "msg_a3", "delta": "green."},
+    )
+    backend.publish("conv_1", {"type": "session.status", "status": "idle"})
+    complete = await client.wait_for_action(CHAT, "chat/turnComplete")
+
+    summaries = listed["result"]["items"]
+    assert [(item["resource"], item["title"]) for item in summaries] == [
+        (SESSION, "Fix the build")
+    ]
+    state = chat["result"]["snapshot"]["state"]
+    assert [turn["id"] for turn in state["turns"]] == ["msg_u1", "msg_u2"]
+    echo = client.actions(CHAT)[0]
+    assert echo["action"]["type"] == "chat/turnStarted"
+    assert echo["origin"] == {"clientId": "vscode-1", "clientSeq": 1}
+    assert client.action_types(CHAT) == [
+        "chat/turnStarted",
+        "chat/responsePart",
+        "chat/delta",
+        "chat/turnComplete",
+    ]
+    assert complete["action"]["turnId"] == "turn_c1"
+    assert complete["origin"] is None
+    sequence = [envelope["serverSeq"] for envelope in client.actions()]
+    assert sequence == sorted(sequence)
+    assert len(set(sequence)) == len(sequence)
+
+
+async def test_second_turn_while_running_is_rejected(
+    open_connection: tuple[AhpConnection, Client], backend: FakeBackend
+) -> None:
+    connection, client = open_connection
+    await _initialize(connection, client)
+    await client.request(connection, "subscribe", {"channel": CHAT})
+    first = {"type": "chat/turnStarted", "turnId": "t1", "message": {"text": "one"}}
+    second = {"type": "chat/turnStarted", "turnId": "t2", "message": {"text": "two"}}
+
+    await client.dispatch(connection, CHAT, first)
+    await client.dispatch(connection, CHAT, second)
+    await poll_until_async(lambda: len(client.actions(CHAT)) == 2)
+
+    echoes = client.actions(CHAT)
+    assert "rejectionReason" not in echoes[0]
+    assert echoes[1]["rejectionReason"] == "A turn is already running"
+    await poll_until_async(lambda: backend.sent == [("conv_1", "one")])
+
+
+async def test_approval_answered_in_the_client_resolves_the_prompt(
+    open_connection: tuple[AhpConnection, Client], backend: FakeBackend
+) -> None:
+    connection, client = open_connection
+    prompt = {
+        "type": "response.elicitation_request",
+        "elicitation_id": "el_1",
+        "params": {"message": "Run deploy.sh?", "policy_name": "shell"},
+    }
+    backend.add_session(
+        "conv_2",
+        status="waiting",
+        items=[_user("msg_u1", "deploy")],
+        pending_elicitations=[prompt],
+    )
+    await _initialize(connection, client)
+    await client.request(connection, "subscribe", {"channel": "ahp-session:/conv_2"})
+    chat = await client.request(connection, "subscribe", {"channel": "ahp-chat:/conv_2"})
+
+    await client.dispatch(
+        connection,
+        "ahp-chat:/conv_2",
+        {
+            "type": "chat/toolCallConfirmed",
+            "turnId": "msg_u1",
+            "toolCallId": "elicitation:el_1",
+            "approved": True,
+            "confirmed": "user-action",
+        },
+    )
+    await poll_until_async(lambda: backend.resolved == [("conv_2", "el_1", "accept")])
+
+    active = chat["result"]["snapshot"]["state"]["activeTurn"]
+    assert active["responseParts"][-1]["toolCall"]["status"] == "pending-confirmation"
+    assert client.action_types("ahp-session:/conv_2") == [
+        "session/inputNeededRemoved",
+        "session/chatUpdated",
+    ]
+
+
+async def test_cancel_interrupts_the_session(
+    open_connection: tuple[AhpConnection, Client], backend: FakeBackend
+) -> None:
+    connection, client = open_connection
+    backend.add_session("conv_3", status="running", items=[_user("msg_u1", "long job")])
+    await _initialize(connection, client)
+    await client.request(connection, "subscribe", {"channel": "ahp-chat:/conv_3"})
+
+    await client.dispatch(
+        connection, "ahp-chat:/conv_3", {"type": "chat/turnCancelled", "turnId": "msg_u1"}
+    )
+    await poll_until_async(lambda: backend.interrupted == ["conv_3"])
+
+    assert client.action_types("ahp-chat:/conv_3") == ["chat/turnCancelled"]
+    assert "rejectionReason" not in client.actions("ahp-chat:/conv_3")[0]
+
+
+async def test_create_session_keeps_the_client_uri(
+    open_connection: tuple[AhpConnection, Client], backend: FakeBackend
+) -> None:
+    connection, client = open_connection
+    uri = "ahp-session:/6f1c2b9e-0000-4000-8000-000000000001"
+    await _initialize(connection, client)
+
+    created = await client.request(
+        connection, "createSession", {"channel": uri, "provider": "ag_coder"}
+    )
+    added = await client.wait_for(lambda frame: frame.get("method") == "root/sessionAdded")
+    listed = await client.request(connection, "listSessions")
+    unknown = await client.request(
+        connection,
+        "createSession",
+        {"channel": "ahp-session:/other", "provider": "ag_missing"},
+    )
+
+    assert created["result"] is None
+    assert backend.created == [("ag_coder", {"ahp_session_uri": uri})]
+    assert added["params"]["summary"]["resource"] == uri
+    assert uri in [item["resource"] for item in listed["result"]["items"]]
+    assert unknown["error"]["code"] == AhpErrorCode.PROVIDER_NOT_FOUND
+
+
+async def test_session_stream_stops_when_the_chat_is_unsubscribed(
+    open_connection: tuple[AhpConnection, Client], backend: FakeBackend
+) -> None:
+    connection, client = open_connection
+    await _initialize(connection, client)
+    await client.request(connection, "subscribe", {"channel": CHAT})
+    await poll_until_async(lambda: backend.stream_count("conv_1") == 1)
+
+    await connection.handle_text(
+        '{"jsonrpc": "2.0", "method": "unsubscribe", "params": {"channel": "ahp-chat:/conv_1"}}'
+    )
+
+    await poll_until_async(lambda: backend.stream_count("conv_1") == 0)
+
+
+async def test_sessions_need_sign_in_when_an_authenticator_is_set(backend: FakeBackend) -> None:
+    client = Client()
+    authenticator = _Authenticator()
+    users: list[str | None] = []
+
+    def factory(user_id: str | None) -> FakeBackend:
+        users.append(user_id)
+        return backend
+
+    connection = AhpConnection(client.send, backend_factory=factory, authenticator=authenticator)
+    try:
+        result = await _initialize(connection, client, initialSubscriptions=[CHAT])
+        before = await client.request(connection, "listSessions")
+        rejected = await client.request(
+            connection, "authenticate", {"resource": RESOURCE["resource"], "token": "bad"}
+        )
+        accepted = await client.request(
+            connection, "authenticate", {"resource": RESOURCE["resource"], "token": "good-token"}
+        )
+        changed = await client.wait_for_action("ahp-root://", "root/agentsChanged")
+        after = await client.request(connection, "listSessions")
+    finally:
+        await connection.close()
+
+    placeholder = result["snapshots"][0]["state"]["agents"]
+    assert [agent["protectedResources"] for agent in placeholder] == [[RESOURCE]]
+    assert len(result["snapshots"]) == 1
+    assert before["error"]["code"] == AhpErrorCode.AUTH_REQUIRED
+    assert before["error"]["data"] == {"resources": [RESOURCE]}
+    assert rejected["error"]["code"] == AhpErrorCode.AUTH_REQUIRED
+    assert accepted["result"] == {}
+    assert [agent["provider"] for agent in changed["action"]["agents"]] == ["ag_coder"]
+    assert len(after["result"]["items"]) == 1
+    assert users == ["dev@example.com"]
+    assert backend.closed
