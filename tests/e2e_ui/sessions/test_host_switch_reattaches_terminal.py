@@ -238,7 +238,6 @@ def test_switching_host_reattaches_the_web_terminal(
 
     # The switch is done: the terminal strip must show host B's shell and drop
     # host A's. On the buggy build it stays on host A -> tab_b never appears.
-    open_session_tool(page, "Shell")
     tab_b = rail.locator(f'[role="button"][title="{_LABEL_HOST_B}"]')
     expect(tab_b).to_be_visible(timeout=15_000)
     expect(rail.locator(f'[role="button"][title="{_LABEL_HOST_A}"]')).to_have_count(0)
