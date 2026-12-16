@@ -24,7 +24,11 @@ from omnigent.host.frames import (
     decode_host_frame,
 )
 from omnigent.runner.identity import token_bound_runner_id
-from omnigent.server.host_session_recovery import HostSessionRecoverer, record_turn
+from omnigent.server.host_session_recovery import (
+    HOST_RESUME_PENDING_LIMIT,
+    HostSessionRecoverer,
+    record_turn,
+)
 from omnigent.server.managed_hosts import ManagedSandboxConfig, ManagedSandboxDeployment
 from omnigent.server.routes._sessions.helpers import _launch_runner_on_host_impl
 from omnigent.server.startup_inputs import ManagedStartupInputs
@@ -1278,27 +1282,38 @@ async def test_queued_sessions_resume_up_to_the_host_cap_and_are_each_sent_once(
     # Launch answers are released one at a time over 40 queued sessions, more than a store page.
     # A session scanned after one finishes must still wait for a slot: the cap belongs to the
     # connection, not to a pass or to a finish, and no more than four delivery tasks are alive.
+    # The pass holds at most the pending limit in memory and waits for room to read on.
     steps = LaunchSteps()
     queue_input(recovery.store, recovery.conv.id)
     session_ids = [recovery.conv.id, *(add_session_with_queued_input(recovery) for _ in range(39))]
     restarted = restart_after_outage(recovery, launch_gate=steps)
+    service = restarted.service
+    spawn = service._spawn_consumer
+    most_pending = [0]
+
+    def record_pending(state: Any, inputs: Any) -> None:
+        most_pending[0] = max(most_pending[0], len(state.pending))
+        spawn(state, inputs)
+
+    service._spawn_consumer = record_pending
     try:
-        await asyncio.wait_for(restarted.service.recover(recovery.connection, []), timeout=5)
+        recovering = asyncio.create_task(service.recover(recovery.connection, []))
         await wait_until(lambda: len(restarted.launches) >= 4)
-        # Spawns happen inside recover(), so an extra task is already alive by now.
+        await wait_until(lambda: most_pending[0] == HOST_RESUME_PENDING_LIMIT)
         assert delivery_tasks_alive() <= 4
         await asyncio.sleep(0.2)
         # Every unanswered launch is in flight, so a launch past the fourth breaks the cap.
         assert restarted.launches[4:] == []
+        assert not recovering.done()
         steps.step()
         await wait_until(lambda: len(restarted.launches) >= 5)
-        session_ids.append(add_session_with_queued_input(recovery))
-        await asyncio.wait_for(restarted.service.recover(recovery.connection, []), timeout=5)
         assert delivery_tasks_alive() <= 4
         await asyncio.sleep(0.2)
         assert restarted.launches[5:] == []
         steps.set()
-        await recover_and_settle(restarted, recovery.connection)
+        await asyncio.wait_for(recovering, timeout=5)
+        await service.wait_for_deliveries()
+        assert most_pending[0] == HOST_RESUME_PENDING_LIMIT
         assert restarted.submitted == [QUEUED_TEXT] * len(session_ids)
         assert sorted(restarted.launches) == sorted(session_ids)
         assert all(recovery.store.list_pending_inputs(sid) == [] for sid in session_ids)
@@ -1368,6 +1383,38 @@ async def test_input_queued_while_cancelled_consumers_wind_down_is_still_deliver
         assert not service._deliveries
     finally:
         await service.shutdown()
+        await restarted.inputs.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_stopping_sessions_mid_launch_leaves_the_queued_session_and_new_input(
+    recovery: Any,
+) -> None:
+    # A Stop cancels one session's delivery, not the queue: the fifth session still goes out,
+    # and a message saved later on a stopped session is delivered as new work.
+    steps = LaunchSteps()
+    queue_input(recovery.store, recovery.conv.id)
+    session_ids = [recovery.conv.id, *(add_session_with_queued_input(recovery) for _ in range(4))]
+    restarted = restart_after_outage(recovery, launch_gate=steps)
+    try:
+        await asyncio.wait_for(restarted.service.recover(recovery.connection, []), timeout=5)
+        await wait_until(lambda: len(restarted.launches) >= 4)
+        stopped = restarted.launches[:4]
+        for session_id in stopped:
+            restarted.service.stop_recovery(recovery.store.get_conversation(session_id))
+            await asyncio.wait_for(restarted.inputs.cancel(session_id), timeout=5)
+        steps.set()
+        [waiting] = set(session_ids) - set(stopped)
+        await wait_until(lambda: waiting in restarted.launches)
+        await restarted.service.wait_for_deliveries()
+        assert restarted.submitted == [QUEUED_TEXT]
+        queue_input(recovery.store, stopped[0])
+        await recover_and_settle(restarted, recovery.connection)
+        assert restarted.launches.count(stopped[0]) == 2
+        assert restarted.submitted == [QUEUED_TEXT] * 2
+    finally:
+        steps.set()
+        await restarted.service.shutdown()
         await restarted.inputs.shutdown()
 
 

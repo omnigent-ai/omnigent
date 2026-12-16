@@ -41,6 +41,8 @@ _Scope = tuple[int, str]
 
 # Queued-input consumers per host connection; each delivers one session at a time.
 HOST_RESUME_CONCURRENCY = 4
+# Sessions waiting for a consumer per connection; a recovery pass waits for room past this.
+HOST_RESUME_PENDING_LIMIT = 2 * HOST_RESUME_CONCURRENCY
 
 
 @dataclass(eq=False)
@@ -50,6 +52,8 @@ class _HostDeliveries:
     connection: HostConnection
     pending: deque[tuple[_Scope, str, ConversationItem]] = field(default_factory=deque)
     consumers: set[asyncio.Task[None]] = field(default_factory=set)
+    # Set when a consumer takes a pending session or pending input is dropped.
+    room: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 def record_turn(
@@ -220,6 +224,8 @@ class HostSessionRecoverer:
         self._queued: set[_Scope] = set()
         # Keyed by id(connection); each entry holds its connection, so the id stays unique.
         self._deliveries: dict[int, _HostDeliveries] = {}
+        # Delivery keys per (workspace, host), so a pass finds its predecessors directly.
+        self._host_deliveries: dict[_Scope, set[int]] = {}
         self._validate_prompt(recovery_prompt)
         for config in sandbox_config.configs if sandbox_config is not None else ():
             settings = (config.host_config or {}).get("host", {})
@@ -380,11 +386,9 @@ class HostSessionRecoverer:
             return
         # A successor takes over queued inputs; each predecessor's unsent deliveries stop first.
         predecessors = [
-            state.connection
-            for state in list(self._deliveries.values())
-            if state.connection is not connection
-            and state.connection.host_id == connection.host_id
-            and state.connection.workspace_id == connection.workspace_id
+            self._deliveries[key].connection
+            for key in self._host_deliveries.get((connection.workspace_id, connection.host_id), ())
+            if key != id(connection)
         ]
         for predecessor in predecessors:
             await self.stop_connection_deliveries(predecessor, unclaimed_only=True)
@@ -616,6 +620,7 @@ class HostSessionRecoverer:
         while state.pending:
             key, _, _ = state.pending.popleft()
             self._queued.discard(key)
+        state.room.set()
 
     async def wait_for_deliveries(self) -> None:
         """Wait until the queued deliveries started so far have finished; failures are logged."""
@@ -635,6 +640,7 @@ class HostSessionRecoverer:
 
         A connection runs at most HOST_RESUME_CONCURRENCY consumer tasks, each delivering one
         queued session at a time, so a host with many sessions holds a bounded set of tasks.
+        Past HOST_RESUME_PENDING_LIMIT waiting sessions, the pass waits for a consumer.
         A refused launch fails the input there, so later passes skip it. A submitted head
         waits for its receipt and is never sent again.
         """
@@ -654,14 +660,25 @@ class HostSessionRecoverer:
             return
         if conv.runner_id in live_runners or runner_seen_is_fresh(conv.runner_last_seen):
             return
+        # Backpressure: the pass reads no further pages until a consumer takes a session.
+        while (state := self._deliveries.get(id(connection))) is not None and len(
+            state.pending
+        ) >= HOST_RESUME_PENDING_LIMIT:
+            state.room.clear()
+            await state.room.wait()
+            if connection.hello.recover_interrupted_sessions is not True or not (
+                deployment_gate_enabled(self.deployment_gate, "host_session_recovery")
+            ):
+                return
         # No await from here to the enqueue: a successor that connected during the reads above
         # has already stopped this connection's deliveries, so this one must not queue.
         if self.hosts.get(connection.host_id) is not connection:
             return
-        state = self._deliveries.get(id(connection))
         if state is None:
             state = _HostDeliveries(connection)
             self._deliveries[id(connection)] = state
+            host_key = (connection.workspace_id, connection.host_id)
+            self._host_deliveries.setdefault(host_key, set()).add(id(connection))
         state.pending.append((key, conv.id, head))
         self._queued.add(key)
         self._spawn_consumer(state, startup)
@@ -701,6 +718,11 @@ class HostSessionRecoverer:
             self._drop_pending(state)
         if not state.consumers and self._deliveries.get(id(connection)) is state:
             del self._deliveries[id(connection)]
+            host_key = (connection.workspace_id, connection.host_id)
+            keys = self._host_deliveries.get(host_key, set())
+            keys.discard(id(connection))
+            if not keys:
+                self._host_deliveries.pop(host_key, None)
 
     async def _consume(self, state: _HostDeliveries, startup: ManagedStartupInputs) -> None:
         """Deliver this connection's queued sessions one at a time until none are left."""
@@ -708,6 +730,7 @@ class HostSessionRecoverer:
         try:
             while state.pending:
                 key, session_id, item = state.pending.popleft()
+                state.room.set()
                 try:
                     # Re-checked for every session: input from a retired connection or a closed
                     # gate stays queued, and the rest of the pending sessions are dropped too.
