@@ -118,7 +118,7 @@ import { isEditorLevel } from "@/lib/permissionsApi";
 import { randomUUID } from "@/lib/randomUUID";
 import { relativeTime } from "@/lib/relativeTime";
 import { describeSendFailure } from "@/lib/sendFailure";
-import { ApiError, HOST_OFFLINE_CODE, postEvent } from "@/lib/sessionsApi";
+import { ApiError, HOST_OFFLINE_CODE, SANDBOX_STARTING_CODE, postEvent } from "@/lib/sessionsApi";
 import { Link, useNavigate } from "@/lib/routing";
 import { useOmnigentAnalytics } from "@/lib/analytics";
 import { userColor, userInitials } from "@/lib/userBadge";
@@ -131,6 +131,9 @@ import { InboxPaletteCommands } from "./inboxPaletteCommands";
 // The server's hold message promises a resend the Inbox doesn't do.
 const HOST_OFFLINE_RESUME_MESSAGE =
   "The host for this session is still offline, so the run can’t resume yet. Try again once it reconnects.";
+// The Inbox doesn't resend a send refused while the sandbox starts, either.
+const SANDBOX_STARTING_RESUME_MESSAGE =
+  "The session's sandbox is still starting, so the run can’t resume yet. Try again shortly.";
 const INTERRUPTED_RUN_PREVIEW = "The host disconnected before the agent finished.";
 const INTERRUPTED_RUN_DETAIL =
   "The host disconnected while the agent was working, so the run stopped before it finished. Resume asks the agent to continue from where it left off.";
@@ -497,10 +500,13 @@ export function InboxPage() {
         showToast(`Resumed ${title}`);
       },
       (error: unknown) => {
+        const code = error instanceof ApiError ? error.code : null;
         const message =
-          error instanceof ApiError && error.code === HOST_OFFLINE_CODE
+          code === HOST_OFFLINE_CODE
             ? HOST_OFFLINE_RESUME_MESSAGE
-            : describeSendFailure(error).message;
+            : code === SANDBOX_STARTING_CODE
+              ? SANDBOX_STARTING_RESUME_MESSAGE
+              : describeSendFailure(error).message;
         setResumeStatuses((prev) => ({
           ...prev,
           [statusKey]: { state: "failed", message, retryStableId: stableId },

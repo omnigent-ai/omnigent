@@ -318,9 +318,10 @@ export interface Conversation {
    * `runner_online: false`, `host_online: true`. `null` when the session
    * has no `host_id` (not host-bound). Emitted alongside `runner_online`
    * by `GET /v1/sessions`, `GET /v1/sessions/{id}`, the
-   * `WS /v1/sessions/updates` stream, and `GET /health`. Used only by the
+   * `WS /v1/sessions/updates` stream, and `GET /health`. Used by the
    * open-session view to pick the right message when `runner_online` is
-   * false (host up vs. host down); absent (`undefined`) on older servers.
+   * false (host up vs. host down), and by the background queue flush to
+   * release sends held for an offline host; absent (`undefined`) on older servers.
    */
   host_online?: boolean | null;
   /**

@@ -8363,6 +8363,23 @@ async def _wait_for_managed_runner_tunnel(
     return False
 
 
+class ManagedLaunchWaitTimeoutError(OmnigentError):
+    """A wait on a managed launch ran out while the launch was still running.
+
+    A ``runner_unavailable`` error like any other rendezvous failure; its own type
+    lets a caller tell "still starting" from a launch that failed.
+
+    :param message: The user-facing reason, e.g. ``"The session's managed sandbox
+        is still provisioning; try again shortly"``.
+    :param provider_hint: The provider's recovery guidance read at the timeout, or
+        ``None`` when it offered none.
+    """
+
+    def __init__(self, message: str, *, provider_hint: str | None) -> None:
+        super().__init__(message, code=ErrorCode.RUNNER_UNAVAILABLE)
+        self.provider_hint = provider_hint
+
+
 async def _await_settled_managed_launch(launch: ManagedLaunch) -> None:
     """
     Block until a managed launch settles, raising its failure.
@@ -8376,8 +8393,9 @@ async def _await_settled_managed_launch(launch: ManagedLaunch) -> None:
     with the provider's recovery guidance when it offers some.
 
     :param launch: The session's tracker entry.
-    :raises OmnigentError: 503 when the launch failed or is still
+    :raises ManagedLaunchWaitTimeoutError: 503 when the launch is still
         running at the timeout.
+    :raises OmnigentError: 503 when the launch failed.
     """
     from omnigent.server.managed_hosts import (
         MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S,
@@ -8391,6 +8409,7 @@ async def _await_settled_managed_launch(launch: ManagedLaunch) -> None:
         )
     except TimeoutError:
         message = "The session's managed sandbox is still provisioning; try again shortly"
+        hint = None
         # The hint is bound only while a provisioned sandbox's host registers.
         if (hint_callback := launch.host_online_failure_hint) is not None:
             hint = await read_provider_recovery_hint(hint_callback)
@@ -8398,7 +8417,9 @@ async def _await_settled_managed_launch(launch: ManagedLaunch) -> None:
                 "The host in the session's managed sandbox has not connected to the server"
                 + (f" — {hint}" if hint else " yet; try again shortly")
             )
-        raise OmnigentError(message, code=ErrorCode.RUNNER_UNAVAILABLE) from None
+        # Provider advice can outlast the launch; its settled outcome takes precedence.
+        if not launch.settled.is_set():
+            raise ManagedLaunchWaitTimeoutError(message, provider_hint=hint) from None
     if launch.error is not None:
         raise OmnigentError(
             f"The session's managed sandbox failed to launch: {launch.error}",
@@ -14517,6 +14538,7 @@ async def _load_model_options_from_host(
 __all__ = [
     "FACTORY_FILE_CONTENT_CACHE_CONTROL",
     "FILE_CONTENT_CACHE_CONTROL",
+    "ManagedLaunchWaitTimeoutError",
     "SessionLiveness",
     "_HostLaunchAttempt",
     "_NativeTerminalEnsureOutcome",

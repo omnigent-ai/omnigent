@@ -1873,10 +1873,15 @@ function isNestedSessionItem(item: SessionItem): item is NestedSessionItem {
 
 /** The server's ErrorCode.HOST_OFFLINE: a held send whose host is offline. */
 export const HOST_OFFLINE_CODE = "host_offline";
+/** The server's ErrorCode.SANDBOX_STARTING: a held send that waited out its sandbox's launch. */
+export const SANDBOX_STARTING_CODE = "sandbox_starting";
 /** A request answered by a sign-in page instead of the API. */
 export const SIGN_IN_EXPIRED_CODE = "sign_in_expired";
 
-/** Tells the server this client resends a message once its offline host reconnects. */
+/**
+ * Tells the server this client keeps a refused send (host offline, sandbox starting) and
+ * resends it.
+ */
 const HOST_OFFLINE_HOLD_HEADER = "x-omnigent-hold-when-host-offline";
 
 /**

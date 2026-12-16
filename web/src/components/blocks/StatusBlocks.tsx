@@ -132,6 +132,8 @@ const RETRYABLE_ERROR_CODES = new Set([
   "runner_failed_to_start",
   "runner_process_crash",
   "runner_unavailable",
+  // A send refused while the sandbox started: Retry once it is up, like runner_unavailable.
+  "sandbox_starting",
   "rate_limit_exceeded",
   "transient_upstream_error",
   "connection_error",
@@ -395,7 +397,12 @@ export function ErrorBanner({
   const actionableError = [
     { itemId, message, source, code, level, title, cause, remediation },
     ...relatedErrors,
-  ].find((error) => RETRYABLE_ERROR_CODES.has(error.code));
+  ].find(
+    (error) =>
+      RETRYABLE_ERROR_CODES.has(error.code) &&
+      // The chat's own "Waiting for sandbox" notice is a hold the queue resends, not a failure.
+      !(error.code === "sandbox_starting" && error.level === "info"),
+  );
   const retryable = !workspaceMissing && onRetry !== undefined && actionableError !== undefined;
   const retryLabel =
     actionableError && CONTINUE_TURN_ERROR_CODES.has(actionableError.code)
