@@ -6206,13 +6206,17 @@ async def _forward_available_items(
         if retry_tracker.draining and posted_this_pass:
             # Pace the backlog in this same pass, so cursor, turn and hook order stay as is.
             await _drain_pause(_DRAIN_ITEM_INTERVAL_S)
+        mirrored = item
+        if item.source_id in dedupe.images_left_out:
+            mirrored = await _reference_user_images(
+                client, session_id=session_id, item=item, leave_images_out=True
+            )
         try:
             await _post_external_conversation_item(
                 client,
                 session_id=session_id,
-                item=item,
+                item=mirrored,
                 input_boundaries=dedupe.input_boundaries,
-                leave_images_out=item.source_id in dedupe.images_left_out,
             )
         except httpx.HTTPError as exc:
             decision = retry_tracker.record_failure(retry_key, exc, session_id=session_id)
@@ -6767,7 +6771,9 @@ async def _server_attaches_claude_images(client: httpx.AsyncClient) -> bool:
     if off_at is not None and time.monotonic() - off_at < _SERVER_IMAGE_FLAG_OFF_TTL_S:
         return False
     try:
-        response = await client.get("/v1/info", timeout=5.0)
+        response = await client.get(  # custom-lint: disable=server-call-retry -- fails fast
+            "/v1/info", timeout=5.0
+        )
         response.raise_for_status()
         info = response.json()
     except (httpx.HTTPError, ValueError):
@@ -6856,7 +6862,6 @@ async def _post_external_conversation_item(
     session_id: str,
     item: ClaudeTranscriptItem,
     input_boundaries: ClaudeInputBoundaries | None = None,
-    leave_images_out: bool = False,
 ) -> None:
     """
     Post one mirrored transcript item to the Sessions API.
@@ -6864,16 +6869,13 @@ async def _post_external_conversation_item(
     :param client: Omnigent HTTP client.
     :param session_id: Omnigent session/conversation id.
     :param item: Transcript-derived conversation item.
-    :param leave_images_out: Post a user message without its images, as with the flag off.
     :returns: None.
     :raises httpx.HTTPError: If the Omnigent request fails or is rejected.
     """
     from omnigent.runtime import telemetry
 
     _log_transcript_failure(session_id, item)
-    item = await _reference_user_images(
-        client, session_id=session_id, item=item, leave_images_out=leave_images_out
-    )
+    item = await _reference_user_images(client, session_id=session_id, item=item)
     item_data = item.data
     receipt = None
     if (
