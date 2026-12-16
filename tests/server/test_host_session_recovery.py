@@ -1491,7 +1491,18 @@ async def test_stopping_sessions_mid_launch_leaves_the_queued_session_and_new_in
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "stop", ["retire", "teardown", "successor", "overlap", "flag_off", "claimed", "stale", "late"]
+    "stop",
+    [
+        "retire",
+        "teardown",
+        "successor",
+        "overlap",
+        "flag_off",
+        "claimed",
+        "claimed_flag_off",
+        "stale",
+        "late",
+    ],
 )
 async def test_input_waiting_for_a_slot_stays_queued_when_the_host_stops_taking_it(
     recovery: Any, stop: str
@@ -1500,12 +1511,13 @@ async def test_input_waiting_for_a_slot_stays_queued_when_the_host_stops_taking_
     # taking over, or the gate turning off leaves the waiting input queued. A send already
     # claimed runs to its own bound through a stop, and a replaced pass starts nothing.
     steps = LaunchSteps()
-    claim_steps = LaunchSteps() if stop == "claimed" else None
+    claimed = stop in ("claimed", "claimed_flag_off")
+    claim_steps = LaunchSteps() if claimed else None
     gate_on = [True]
     queue_input(recovery.store, recovery.conv.id)
     session_ids = [recovery.conv.id, *(add_session_with_queued_input(recovery) for _ in range(5))]
     restarted = restart_after_outage(
-        recovery, launch_gate=None if stop == "claimed" else steps, claim_gate=claim_steps
+        recovery, launch_gate=None if claimed else steps, claim_gate=claim_steps
     )
     restarted.service.deployment_gate = lambda: gate_on[0]
     successor = copy.copy(recovery.connection)
@@ -1575,6 +1587,16 @@ async def test_input_waiting_for_a_slot_stays_queued_when_the_host_stops_taking_
             claim_steps.set()
             await restarted.service.wait_for_deliveries()
             assert restarted.finished == [QUEUED_TEXT] * 4
+        elif stop == "claimed_flag_off":
+            # The runner has not yet accepted the four claimed sends when the gate turns off.
+            await wait_until(lambda: len(restarted.submitted) == 4)
+            gate_on[0] = False
+            await restarted.service.retire_disabled(recovery.connection)
+            claim_steps.set()
+            await restarted.service.wait_for_deliveries()
+            # Each claimed send finishes once, and the freed slots start nothing new.
+            assert restarted.finished == [QUEUED_TEXT] * 4
+            assert len(restarted.submitted) == len(restarted.launches) == 4
         elif stop == "stale":
             # A pass from the replaced connection returns before it stops the successor's sends.
             await asyncio.wait_for(restarted.service.recover(recovery.connection, []), timeout=5)

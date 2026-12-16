@@ -600,7 +600,7 @@ class ManagedStartupInputs:
         ] = {}
         self._runner_workers: dict[tuple[int, str], tuple[Any, asyncio.Task[None]]] = {}
         self._deliveries: dict[tuple[int, str], asyncio.Task[Any]] = {}
-        # Each delivery task's send context, so a host connection can tell an accepted send.
+        # Each delivery task's send context, so a host connection can tell a claimed send.
         self._delivery_contexts: dict[asyncio.Task[Any], StartupInputContext] = {}
         self._receipt_watches: dict[tuple[int, str, str], asyncio.Task[None]] = {}
         # When each submitted input still awaiting its echo was sent, for its hold.
@@ -1738,7 +1738,7 @@ class ManagedStartupInputs:
                 self._closed_retries.pop(key, None)
 
     def delivery_accepted(self, task: asyncio.Task[Any]) -> bool:
-        """Whether the runner accepted this delivery task's input, which must then finish."""
+        """Whether this delivery task's input is claimed, so its send must then finish."""
         context = self._delivery_contexts.get(task)
         return context is not None and context.submitted
 

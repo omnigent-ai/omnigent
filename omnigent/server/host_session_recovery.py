@@ -334,8 +334,8 @@ class HostSessionRecoverer:
     ) -> None:
         """Cancel and join one connection's queued deliveries; its successor's are untouched.
 
-        With ``unclaimed_only``, a send the runner already accepted keeps running; cancelling it
-        mid-dispatch would leave the message unconfirmed.
+        With ``unclaimed_only``, a send whose input is already claimed keeps running; cancelling
+        it mid-dispatch would leave the message unconfirmed.
         """
         await asyncio.gather(
             *self._cancel_deliveries(connection, unclaimed_only=unclaimed_only),
@@ -345,9 +345,12 @@ class HostSessionRecoverer:
     async def retire_disabled(self, connection: HostConnection) -> None:
         """Opting out closes existing episodes without storing a host preference."""
         if not deployment_gate_enabled(self.deployment_gate, "host_session_recovery"):
-            # The gate is read live: a pass or connect that finds it off stops every delivery.
-            await asyncio.gather(*self._cancel_deliveries(), return_exceptions=True)
-        await self.stop_connection_deliveries(connection)
+            # The gate is read live: a pass or connect that finds it off stops every unsent
+            # delivery; a claimed send finishes within its own bounds.
+            await asyncio.gather(
+                *self._cancel_deliveries(unclaimed_only=True), return_exceptions=True
+            )
+        await self.stop_connection_deliveries(connection, unclaimed_only=True)
         host = await asyncio.to_thread(self.host_store.get_host, connection.host_id)
         if (
             not self.store.supports_session_recovery
