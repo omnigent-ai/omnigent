@@ -56,11 +56,12 @@ default. The host then:
 - starts headless Chrome on `about:blank` with its own profile in
   `<data dir>/chrome-browser/profile` (`~/.omnigent/chrome-browser/profile` by
   default), readable only by you, and never your everyday Chrome profile;
-- keeps the key that encrypts that profile's cookies and sign-ins in the profile
-  (`--use-mock-keychain`, `--password-store=basic`), not in the macOS Keychain
-  or a Linux keyring, so its Chrome doesn't ask for your login password. A
-  profile an older host kept in the Keychain or a keyring loses its saved
-  sign-ins once after the update: sign in again, or reset the browser;
+- encrypts that profile's cookies and sign-ins with Chrome's fixed fallback key
+  (`--use-mock-keychain`, `--password-store=basic`) instead of a key in the
+  macOS Keychain or a Linux keyring, so its Chrome doesn't ask for your login
+  password. On disk, only the profile folder's owner-only permissions protect
+  them. A profile an older host encrypted with the Keychain or a keyring loses
+  its saved sign-ins once after the update: sign in again, or reset the browser;
 - picks a free loopback port once, saves it in
   `<data dir>/chrome-browser/state.json` and reuses it on every launch, so
   sessions keep the same address when Chrome restarts;
@@ -413,7 +414,8 @@ agents to use, and never a whole provider's domain you didn't mean to share.
 The host's Chrome serves the DevTools protocol on a loopback port with no
 password. So any program, and any other user, on the host computer can read
 every cookie in it, the copied ones included, with `Storage.getCookies`. In your
-everyday Chrome those cookies were protected by the Keychain; here they aren't.
+everyday Chrome those cookies were protected by the Keychain; here they aren't,
+and on disk only the profile folder's permissions protect them.
 Only copy into a host whose other programs and users you trust with those
 sites.
 
