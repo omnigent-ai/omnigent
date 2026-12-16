@@ -2011,6 +2011,12 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
                 isMobileViewport={isMobileViewport}
                 showsWorking={showsWorking}
                 agentsError={agentsError}
+                canGreetOwner={
+                  !disabled &&
+                  !composerReadOnly &&
+                  !permissionPending &&
+                  isOwnerLevel(permissionLevel)
+                }
                 sandboxLaunching={sandboxLaunching}
                 spacerMeasureRef={spacerMeasureRef}
                 readOnly={approvalsReadOnly}

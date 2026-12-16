@@ -100,6 +100,7 @@ export interface TranscriptProps {
   /** Display-only "Working…" gate (edge-driven, from the parent). */
   showsWorking: boolean;
   agentsError: unknown;
+  canGreetOwner?: boolean;
   /** True while a managed-sandbox launch is in flight (cold-launch spinner). */
   sandboxLaunching: boolean;
   /** Pub/sub ref for the LatestTurnSpacer's synchronous re-measure handle. */
@@ -255,6 +256,7 @@ function TranscriptImpl({
   isMobileViewport,
   showsWorking,
   agentsError,
+  canGreetOwner,
   sandboxLaunching,
   spacerMeasureRef,
   readOnly = false,
@@ -497,6 +499,20 @@ function TranscriptImpl({
   const showWorkingIndicator =
     !sandboxFailed && shouldShowWorkingIndicator(display.showsWorking, display.bubbles);
   const hasPinnedBanner = display.hasTasks;
+  const empty = display.bubbles.length === 0 && !showWorkingIndicator && !display.mcpStartupActive;
+  const emptyState =
+    empty && !sandboxLaunching && !sandboxFailed ? (
+      <ConversationEmptyState>
+        <div className="space-y-1.5">
+          <h3 className="text-2xl font-medium tracking-[-0.02em]">What should we work on?</h3>
+          <p className="text-muted-foreground text-ui">
+            {agentsError
+              ? `Failed to load agents: ${agentsError instanceof Error ? agentsError.message : String(agentsError)}`
+              : "Send a message to get started."}
+          </p>
+        </div>
+      </ConversationEmptyState>
+    ) : null;
   return (
     <TaskMarkersProvider value={taskMarkers}>
       {/* Task preview pinned above the thread, or in the chat card's own toolbar row when it
@@ -545,26 +561,17 @@ function TranscriptImpl({
               scrollElement={scroller?.el ?? null}
               rowCount={display.streamBubbles.length}
             />
-            {!hasMoreHistory && !loadingConversation && conversationId && (
-              <FactorySessionIdentity sessionId={conversationId} />
+            {!hasMoreHistory && !loadingConversation && conversationId ? (
+              <FactorySessionIdentity sessionId={conversationId} canGreetOwner={canGreetOwner}>
+                {emptyState}
+              </FactorySessionIdentity>
+            ) : (
+              emptyState
             )}
-            {display.bubbles.length === 0 && !showWorkingIndicator && !display.mcpStartupActive ? (
+            {empty ? (
               sandboxLaunching || sandboxFailed ? (
                 <RunnerStartingIndicator variant="hero" />
-              ) : (
-                <ConversationEmptyState>
-                  <div className="space-y-1.5">
-                    <h3 className="text-2xl font-medium tracking-[-0.02em]">
-                      What should we work on?
-                    </h3>
-                    <p className="text-muted-foreground text-ui">
-                      {agentsError
-                        ? `Failed to load agents: ${agentsError instanceof Error ? agentsError.message : String(agentsError)}`
-                        : "Send a message to get started."}
-                    </p>
-                  </div>
-                </ConversationEmptyState>
-              )
+              ) : null
             ) : (
               <>
                 {/* Older pages prepend here while their request is in flight. */}
