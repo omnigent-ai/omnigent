@@ -22,7 +22,7 @@ import type { DraftTerminal, TerminalScreen } from "@/lib/claudeTerminalDraft";
 import { type CodeFont, codeFontFamilyForEditor, readCodeFont } from "@/lib/codeFontPreferences";
 import { parseHttpUrl } from "@/lib/openLinkInApp";
 import { fixedTerminalSurfaceColors, type TerminalSurfaceColors } from "@/lib/terminalPalette";
-import { splitWorkspaceFileCitation } from "@/components/ai-elements/streamdown-security";
+import { splitFileCitation } from "@/lib/fileReferences";
 import { resolveChatFilePath } from "@/hooks/useWorkspaceChangedFiles";
 import { CodexTerminalPalette, codexTerminalTheme } from "./CodexTerminalPalette";
 import { TerminalLinkProvider } from "./TerminalLinkProvider";
@@ -131,7 +131,7 @@ export function resolveTerminalWorkspaceFileLink(
   } catch {
     return null;
   }
-  const citation = splitWorkspaceFileCitation(`${decodedPath}${url.hash}`);
+  const citation = splitFileCitation(`${decodedPath}${url.hash}`);
   if (url.hash && !citation.hasPosition) return null;
   const path = resolveChatFilePath(citation.path, root, home)?.path ?? null;
   if (path === null || path.startsWith("/")) return null;

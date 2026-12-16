@@ -5,11 +5,10 @@
 // FileViewer renderer and which are still left to harden untouched.
 
 import { describe, expect, it } from "vitest";
+import { shortFileCitationLabel, splitFileCitation } from "@/lib/fileReferences";
 import {
   markWorkspaceFileLinks,
   rewriteFileUriLinks,
-  shortFileCitationLabel,
-  splitWorkspaceFileCitation,
   WORKSPACE_FILE_LINK_ATTR,
 } from "./streamdown-security";
 
@@ -198,14 +197,14 @@ describe("markWorkspaceFileLinks", () => {
   });
 });
 
-describe("splitWorkspaceFileCitation", () => {
+describe("splitFileCitation", () => {
   it.each([
     ["src/Main.scala:68-72", "src/Main.scala", 68, 72],
     ["src/Main.scala#L68-L72", "src/Main.scala", 68, 72],
     ["src/Main.scala#L68-72", "src/Main.scala", 68, 72],
     ["src/Main.scala#L68C3-L72C9", "src/Main.scala", 68, 72],
   ])("reads the range in %s", (text, path, line, endLine) => {
-    expect(splitWorkspaceFileCitation(text)).toMatchObject({ path, line, endLine });
+    expect(splitFileCitation(text)).toMatchObject({ path, line, endLine });
   });
 
   it.each([
@@ -214,17 +213,17 @@ describe("splitWorkspaceFileCitation", () => {
     "src/Main.scala:72-68",
     "src/Main.scala#L5-L5",
   ])("reports no range for %s", (text) => {
-    const citation = splitWorkspaceFileCitation(text);
+    const citation = splitFileCitation(text);
     expect(citation.path).toBe("src/Main.scala");
     expect(citation).not.toHaveProperty("endLine");
   });
 
   it("does not read a colon range with columns, which only the hash form supports", () => {
-    expect(splitWorkspaceFileCitation("src/Main.scala:12:3-15:2")).not.toHaveProperty("endLine");
+    expect(splitFileCitation("src/Main.scala:12:3-15:2")).not.toHaveProperty("endLine");
   });
 
   it("drops the range of an invalid zero start line", () => {
-    expect(splitWorkspaceFileCitation("src/Main.scala:0-5")).toEqual({
+    expect(splitFileCitation("src/Main.scala:0-5")).toEqual({
       path: "src/Main.scala",
       line: null,
       hasPosition: true,

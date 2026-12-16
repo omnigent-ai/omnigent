@@ -517,6 +517,7 @@ describe("cited positions", () => {
     ["absolute hash line", `${WORKSPACE}/docs/notes.md#L23`, "docs/notes.md", 23],
     ["home-relative line+column", "~/ws/docs/notes.md:24:9", "docs/notes.md", 24, 9],
     ["file URI hash line", `file://${WORKSPACE}/docs/notes.md#L25`, "docs/notes.md", 25],
+    ["dot-slash relative", "./docs/notes.md:26", "docs/notes.md", 26],
   ])(
     "opens a markdown %s citation at its first line",
     (_label, href, path, line, column?: number) => {
@@ -563,6 +564,7 @@ describe("cited line ranges", () => {
     ["colon", `${SCALA}:68-72`],
     ["hash", `${SCALA}#L68-L72`],
     ["absolute colon", `${WORKSPACE}/${SCALA}:68-72`],
+    ["en dash", `${SCALA}:68–72`],
   ])("opens an inline-code %s range with its first and last line", (_label, citation) => {
     renderMarkdown(`see \`${citation}\``, [SCALA]);
 
@@ -1065,19 +1067,42 @@ describe("links to folders", () => {
     expect(document.querySelectorAll("video")).toHaveLength(0);
   });
 
-  it("keeps an inline-code folder path as plain code", async () => {
+  it.each([
+    ["without a trailing slash", "experimental/data/mobile-touch-targets"],
+    ["with a trailing slash", "experimental/data/mobile-touch-targets/"],
+    ["absolute", `${FOLDER}/`],
+  ])("opens an inline-code folder path %s in the Files tree", async (_label, folder) => {
+    fetchMock.mockResolvedValue(folderListing());
+    renderMarkdown(`\`experimental/data/summary.md\` and \`${folder}\``, [], FOLDER_VIEWER);
+
+    fireEvent.click(await screen.findByRole("button", { name: "experimental/data/summary.md" }));
+    expect(openFile).toHaveBeenCalledWith("experimental/data/summary.md");
+    fireEvent.click(await screen.findByRole("button", { name: folder }));
+    expect(openFolder).toHaveBeenCalledWith(FOLDER);
+    expect(toastMock).not.toHaveBeenCalled();
+  });
+
+  it("opens a trailing-slash folder link in the Files tree", async () => {
+    fetchMock.mockResolvedValue(folderListing());
+    renderMarkdown("[targets](experimental/data/mobile-touch-targets/)", [], FOLDER_VIEWER);
+
+    fireEvent.click(await screen.findByRole("button", { name: "targets" }));
+    expect(openFolder).toHaveBeenCalledWith(FOLDER);
+    expect(toastMock).not.toHaveBeenCalled();
+  });
+
+  it("keeps a trailing-slash inline-code path that names a file as plain code", async () => {
     fetchMock.mockResolvedValue(folderListing());
     renderMarkdown(
-      "`experimental/data/summary.md` and `experimental/data/mobile-touch-targets`",
+      "`experimental/data/summary.md/` and `experimental/data/summary.md`",
       [],
       FOLDER_VIEWER,
     );
 
-    fireEvent.click(await screen.findByRole("button", { name: "experimental/data/summary.md" }));
-    expect(openFile).toHaveBeenCalledWith("experimental/data/summary.md");
-    expect(screen.getByText("experimental/data/mobile-touch-targets").tagName).toBe("CODE");
-    expect(openFolder).not.toHaveBeenCalled();
-    expect(toastMock).not.toHaveBeenCalled();
+    // The sibling shares the parent listing, so once it links the listing has answered.
+    await screen.findByRole("button", { name: "experimental/data/summary.md" });
+    expect(screen.getByText("experimental/data/summary.md/").tagName).toBe("CODE");
+    expect(screen.getAllByRole("button")).toHaveLength(1);
   });
 });
 
@@ -1269,4 +1294,156 @@ describe("a file link's menu with the tabs sidebar", () => {
     await screen.findByRole("menuitem", { name: "Copy path" });
     expect(menuItems()).toEqual(["Copy path"]);
   });
+});
+
+// Forms agents write around a path: a line note after inline code, an
+// angle-bracketed link target, a diff prefix, or a climb above the working folder.
+describe("file references in other written forms", () => {
+  function listing(paths: string[]): Response {
+    return jsonResponse({
+      object: "list",
+      data: paths.map((path) => ({ name: path.split("/").pop(), path, type: "file", bytes: 5 })),
+      has_more: false,
+    });
+  }
+
+  it("opens inline code at the lines cited in a note right after it", () => {
+    renderMarkdown("`session_import/openui.py` (lines 104–106)", ["session_import/openui.py"]);
+
+    fireEvent.click(screen.getByRole("button", { name: "session_import/openui.py" }));
+    expect(openFile).toHaveBeenCalledWith("session_import/openui.py", { line: 104, endLine: 106 });
+  });
+
+  it.each([".gitignore", "Jenkinsfile"])("links a changed bare file name: %s", (name) => {
+    renderMarkdown(`\`${name}\``, [name]);
+
+    fireEvent.click(screen.getByRole("button", { name }));
+    expect(openFile).toHaveBeenCalledWith(name);
+  });
+
+  it("lists nothing for an unchanged bare name or a spaced slash-ended command", async () => {
+    fetchMock.mockResolvedValue(listing(["docs/notes.md"]));
+    renderMarkdown(
+      "`.gitignore`, `mypy omnigent/server/`, `foo bar/` and `docs/notes.md`",
+      [],
+      FILE_VIEWER_WITH_SESSION,
+    );
+
+    // The one path worth checking links once its listing answers.
+    await screen.findByRole("button", { name: "docs/notes.md" });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(String(fetchMock.mock.calls[0][0])).toContain("/filesystem/docs?");
+    expect(screen.getAllByRole("button")).toHaveLength(1);
+  });
+
+  it("labels a quoted inline-code path by its file name and position", () => {
+    renderMarkdown('`"src/a.ts:3"`', ["src/a.ts"]);
+
+    const link = screen.getByRole("button", { name: '"src/a.ts:3"' });
+    expect(link).toHaveTextContent(/^a\.ts:3$/);
+    fireEvent.click(link);
+    expect(openFile).toHaveBeenCalledWith("src/a.ts", { line: 3 });
+  });
+
+  it("opens a Codex angle-bracketed link to a path with spaces at its line", () => {
+    renderMarkdown(`[My Report.md](<${WORKSPACE}/My Project/My Report.md:3>)`, [
+      "My Project/My Report.md",
+    ]);
+
+    fireEvent.click(screen.getByRole("button", { name: "My Report.md" }));
+    expect(openFile).toHaveBeenCalledWith("My Project/My Report.md", { line: 3 });
+  });
+
+  it("opens a diff-prefixed path's changed file once the literal path is absent", async () => {
+    fetchMock.mockResolvedValue(listing([]));
+    renderMarkdown("`b/server/index.js#L10`", ["server/index.js"], FILE_VIEWER_WITH_SESSION);
+
+    fireEvent.click(await screen.findByRole("button", { name: "b/server/index.js#L10" }));
+    expect(openFile).toHaveBeenCalledWith("server/index.js", { line: 10 });
+    // Only the literal path's folder is listed; the changed-files list vouches for the other.
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps a diff-prefixed path on the literal file that exists, never linking elsewhere first", async () => {
+    fetchMock.mockResolvedValue(listing(["a/notes.md"]));
+    renderMarkdown("`a/notes.md`", ["notes.md"], FILE_VIEWER_WITH_SESSION);
+
+    expect(screen.queryByRole("button")).toBeNull();
+    fireEvent.click(await screen.findByRole("button", { name: "a/notes.md" }));
+    expect(openFile).toHaveBeenCalledWith("a/notes.md");
+    expect(openFile).not.toHaveBeenCalledWith("notes.md");
+  });
+
+  it("links a diff-prefixed path only after the sandbox wakes, at its final target", async () => {
+    workspaceHealth.runnerOnline = false;
+    workspaceHealth.hostOnline = false;
+    changedPaths = ["src/app.ts"];
+    openFile.mockClear();
+    fetchMock.mockResolvedValue(listing([]));
+    const asleep = { ...FILE_VIEWER_WITH_SESSION, sandboxResumable: true };
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const tree = (viewer: typeof asleep) => (
+      <QueryClientProvider client={client}>
+        <FileViewerContext.Provider value={viewer}>
+          <FilePathAwareMessageResponse>{"`b/src/app.ts`"}</FilePathAwareMessageResponse>
+        </FileViewerContext.Provider>
+      </QueryClientProvider>
+    );
+    const { rerender } = render(tree(asleep));
+    expect(screen.queryByRole("button")).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    workspaceHealth.runnerOnline = true;
+    // A new context value re-renders the message, as a liveness change does in the app.
+    rerender(tree({ ...asleep }));
+    fireEvent.click(await screen.findByRole("button", { name: "b/src/app.ts" }));
+    expect(openFile).toHaveBeenCalledWith("src/app.ts");
+    expect(requestSandboxWakeMock).not.toHaveBeenCalled();
+  });
+
+  it("opens a path relative to the working folder's parent host-absolute", async () => {
+    fetchMock.mockResolvedValue(dirListing(["/home/u/other/notes.md"]));
+    renderMarkdown("`../other/notes.md`", [], FILE_VIEWER_WITH_SESSION);
+
+    fireEvent.click(await screen.findByRole("button", { name: "../other/notes.md" }));
+    expect(openFile).toHaveBeenCalledWith("/home/u/other/notes.md");
+    const url = fetchMock.mock.calls[0][0] as string;
+    expect(url).toContain("/filesystem/home/u/other?");
+    expect(url).toContain("base=host");
+  });
+
+  it("climbs from the bound workspace while the environment hasn't answered", async () => {
+    fetchMock.mockResolvedValue(dirListing(["/home/u/other/notes.md"]));
+    const pendingRootViewer = {
+      ...FILE_VIEWER_WITH_SESSION,
+      workspaceRoot: null,
+      pendingWorkspaceRoot: WORKSPACE,
+    };
+    renderMarkdown("[notes](../other/notes.md)", [], pendingRootViewer);
+
+    fireEvent.click(await screen.findByRole("button", { name: "notes" }));
+    expect(openFile).toHaveBeenCalledWith("/home/u/other/notes.md");
+  });
+
+  it("keeps a climbing link pending, not dead, while the workspace root is unknown", () => {
+    renderMarkdown("[up](../other/notes.md)", [], {
+      ...FILE_VIEWER_WITH_SESSION,
+      workspaceRoot: null,
+    });
+
+    expect(screen.queryByRole("button", { name: "up" })).toBeNull();
+    expect(screen.getByText("up")).toBeInTheDocument();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each(["../../../../notes.md", "../docs/../../secret.md"])(
+    "explains a link that climbs past what resolves, without listing anything: %s",
+    async (href) => {
+      renderMarkdown(`[up](${href})`, [], FILE_VIEWER_WITH_SESSION);
+
+      fireEvent.click(await screen.findByRole("button", { name: "up" }));
+      expect(String(toastMock.mock.calls[0][0])).toContain("doesn't resolve");
+      expect(fetchMock).not.toHaveBeenCalled();
+    },
+  );
 });

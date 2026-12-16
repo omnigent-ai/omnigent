@@ -41,12 +41,18 @@ import {
   type PullRequestRef,
 } from "@/components/ai-elements/pullRequestRefs";
 import {
+  INLINE_CODE_LINE_NOTE_ATTR,
   sameServerSessionPath,
-  shortFileCitationLabel,
-  splitWorkspaceFileCitation,
   WORKSPACE_FILE_LINK_ATTR,
   WORKSPACE_IMAGE_ATTR,
 } from "@/components/ai-elements/streamdown-security";
+import {
+  type FileCitation,
+  inlineCodePathText,
+  parseFileReference,
+  shortFileCitationLabel,
+  splitFileCitation,
+} from "@/lib/fileReferences";
 import { WorkspaceMarkdownImage } from "./WorkspaceMarkdownImage";
 import { ConversationScopeContext } from "@/components/chat/conversationScope";
 import { ZoomableImage } from "@/components/ImageLightbox";
@@ -90,6 +96,7 @@ import {
   useChatLinkWorkspacePaths,
 } from "@/shell/FileViewerContext";
 import {
+  climbFromWorkspaceRoot,
   looksLikeWorkspaceFilePath,
   resolveChatFilePath,
   useWorkspaceFileExists,
@@ -164,7 +171,12 @@ interface WorkspaceFileOpener {
  * it in the FileViewer plus the openability verdict. Shared by the
  * inline-code and link renderers so both judge a path the same way.
  */
-function useWorkspaceFileOpener(text: string, explicitLink = false): WorkspaceFileOpener {
+function useWorkspaceFileOpener(
+  text: string,
+  explicitLink = false,
+  // A position cited outside the path text, e.g. `(lines 10–12)` after inline code.
+  notedPosition: FileCitation | null = null,
+): WorkspaceFileOpener {
   const openFile = useFileViewer();
   const openFolder = useFolderOpener();
   const isChangedPath = useIsChangedPath();
@@ -178,32 +190,57 @@ function useWorkspaceFileOpener(text: string, explicitLink = false): WorkspaceFi
   // in the changed-files list or on disk; drop it before resolving, but keep
   // the line so the viewer can land on the cited change. The link shows the file
   // name and position; the full citation stays its accessible name.
-  const citation = splitWorkspaceFileCitation(text);
-  const cited = citation.path;
-  const citedLine = citation.line;
-  // Collapse absolute / "~"-relative forms onto a workspace-relative path
-  // (matching the changed-files list and relative filesystem routes), or keep
-  // an outside-workspace path host-absolute — the FileViewer opens both.
-  // null = unresolvable (the root itself, traversal segments, "~" with no
-  // home, …) → never a link.
-  const resolution = cited ? resolveChatFilePath(cited, root, home) : null;
+  const reference = parseFileReference(text, explicitLink ? "link" : "code");
+  const citation = reference?.citation ?? splitFileCitation(text);
+  const position = citation.hasPosition ? citation : notedPosition;
+  const citedLine = position?.line ?? null;
+  // A trailing slash (`docs/`) can only name a folder, never a changed or listed file.
+  const folderHint = reference?.folderHint ?? false;
+  // A diff-prefixed path (`b/src/app.ts`) may also mean its unprefixed form.
+  const [literal = citation.path, unprefixed] = reference?.candidates ?? [];
+  // Collapse absolute / "~"-relative / "../" forms onto a workspace-relative
+  // path (matching the changed-files list and relative filesystem routes), or
+  // keep an outside-workspace path host-absolute — the FileViewer opens both.
+  // null = unresolvable (not a path, the root itself, interior traversal, "~"
+  // with no home, …) → never a link.
+  const resolve = (path: string | undefined) => {
+    const climbed = reference && path ? climbFromWorkspaceRoot(path, root) : null;
+    return climbed ? resolveChatFilePath(climbed, root, home) : null;
+  };
+  // Only relative paths can be in the changed-files list (it speaks
+  // workspace-relative); an outside-workspace absolute is never a change.
+  const isChangedFile = (path: string | undefined) =>
+    !folderHint && !!path && !path.startsWith("/") && isChangedPath(path);
+
+  const literalResolution = resolve(literal);
+  const literalChanged = isChangedFile(literalResolution?.path);
+  // A slash-ended folder name earns a listing; with a space it is a command (`mypy src/`).
+  const folderShaped = folderHint && !/\s/.test(literal);
+  const { exists, isDirectory, settled } = useWorkspaceFileExists(
+    conversationId,
+    openFile && literalResolution && !literalChanged ? literalResolution.path : null,
+    explicitLink || folderShaped || (literalResolution?.trusted ?? false) || isVideoFile(literal),
+  );
+  // The unprefixed form is taken only from the changed-files list, once the
+  // literal path is known absent, so a shown link never changes its target.
+  const unprefixedResolution =
+    !literalChanged && settled && !exists && !isDirectory ? resolve(unprefixed) : null;
+  const unprefixedChanged = isChangedFile(unprefixedResolution?.path);
+  const resolution = unprefixedChanged ? unprefixedResolution : literalResolution;
+  const cited = unprefixedChanged && unprefixed ? unprefixed : literal;
+  const isChanged = literalChanged || unprefixedChanged;
   const linkPath = resolution?.path ?? null;
   const copyPath = linkPath === null ? cited : (absoluteWorkspacePath(linkPath, root) ?? linkPath);
   // Only paths accepted by the resolver get shared file actions.
   const targetPath = linkPath;
 
-  // Only relative paths can be in the changed-files list (it speaks
-  // workspace-relative); an outside-workspace absolute is never a change.
-  const isChanged = !!linkPath && !linkPath.startsWith("/") && isChangedPath(linkPath);
-  const { exists, isDirectory, settled } = useWorkspaceFileExists(
-    conversationId,
-    openFile && linkPath && !isChanged ? linkPath : null,
-    explicitLink || (resolution?.trusted ?? false) || isVideoFile(cited),
-  );
   // Keep recognized paths actionable while verification is pending or the
   // resumable sandbox cannot serve them; request a wake only on activation.
+  // A folder or a diff-prefixed path waits for verification instead.
   const canOpenWithoutVerifiedListing =
     !!linkPath &&
+    !folderHint &&
+    !unprefixed &&
     sandboxResumable &&
     (!settled || serveable !== true) &&
     (explicitLink ||
@@ -211,8 +248,8 @@ function useWorkspaceFileOpener(text: string, explicitLink = false): WorkspaceFi
       looksLikeWorkspaceFilePath(cited) ||
       isVideoFile(cited));
 
-  // Only explicit links open folders; the Files tree navigates by host-absolute path.
-  if (openFolder && explicitLink && isDirectory && linkPath && copyPath.startsWith("/")) {
+  // The Files tree navigates by host-absolute path.
+  if (openFolder && isDirectory && linkPath && copyPath.startsWith("/")) {
     return {
       open: () => openFolder(copyPath),
       unopenable: false,
@@ -224,11 +261,15 @@ function useWorkspaceFileOpener(text: string, explicitLink = false): WorkspaceFi
     };
   }
 
-  if (!openFile || !linkPath || !(isChanged || exists || canOpenWithoutVerifiedListing)) {
-    // An absolute / "~"-relative citation is unjudgeable until the workspace
-    // root is known — resolution returning null then means "not yet", not
-    // "never"; it self-resolves once the environment metadata loads.
-    const rootPending = root === null && (cited.startsWith("/") || cited.startsWith("~"));
+  if (
+    !openFile ||
+    !linkPath ||
+    !(isChanged || (exists && !folderHint) || canOpenWithoutVerifiedListing)
+  ) {
+    // An absolute / "~"- / "../"-relative citation is unjudgeable until the
+    // workspace root is known — resolution returning null then means "not
+    // yet", not "never"; it self-resolves once the environment metadata loads.
+    const rootPending = root === null && /^(?:\/|~|\.\.\/)/.test(cited);
     return {
       open: null,
       // Without a FileViewer nothing could ever open, so "unopenable" would
@@ -254,8 +295,8 @@ function useWorkspaceFileOpener(text: string, explicitLink = false): WorkspaceFi
       } else {
         openFile(linkPath, {
           line: citedLine,
-          ...(citation.column ? { column: citation.column } : {}),
-          ...(citation.endLine ? { endLine: citation.endLine } : {}),
+          ...(position?.column ? { column: position.column } : {}),
+          ...(position?.endLine ? { endLine: position.endLine } : {}),
         });
       }
     },
@@ -264,7 +305,7 @@ function useWorkspaceFileOpener(text: string, explicitLink = false): WorkspaceFi
     copyPath,
     isFolder: false,
     targetPath,
-    verified: isChanged || exists,
+    verified: isChanged || (exists && !folderHint),
   };
 }
 
@@ -295,16 +336,20 @@ function WorkspacePathInlineCode({
   children: codeChildren,
   className,
   node: _node,
+  [INLINE_CODE_LINE_NOTE_ATTR]: lineNote,
   ...codeProps
-}: WithHastNode<React.ComponentPropsWithoutRef<"code">>) {
+}: WithHastNode<React.ComponentPropsWithoutRef<"code">> & {
+  [INLINE_CODE_LINE_NOTE_ATTR]?: string;
+}) {
   const text = typeof codeChildren === "string" ? codeChildren : "";
+  const notedPosition = lineNote ? splitFileCitation(lineNote) : null;
   // A backtick span is prose by default (`git status`, `useState`), so a
   // non-openable one just stays styled inline code — only an explicit
   // markdown link (WorkspaceFileLink) earns dead-path feedback.
-  const { open: openWorkspaceFile, verified } = useWorkspaceFileOpener(text);
+  const { open: openWorkspaceFile, verified } = useWorkspaceFileOpener(text, false, notedPosition);
 
   if (openWorkspaceFile) {
-    const shortLabel = shortFileCitationLabel(text);
+    const shortLabel = shortFileCitationLabel(inlineCodePathText(text));
     // Rendered as an inline <code> (not a <button>): a button is laid out as
     // an atomic inline-block, so a long path can't break across lines and
     // drops below the list marker as a whole unit. An inline <code> flows and
@@ -1044,8 +1089,8 @@ function citesSamePlace(
   root: string | null,
   home: string | null,
 ): boolean {
-  const cited = splitWorkspaceFileCitation(text);
-  const linked = splitWorkspaceFileCitation(target);
+  const cited = splitFileCitation(text);
+  const linked = splitFileCitation(target);
   return (
     resolveChatFilePath(cited.path, root, home)?.path === resolvedTarget &&
     (!cited.hasPosition ||

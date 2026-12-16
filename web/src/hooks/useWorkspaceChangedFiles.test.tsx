@@ -34,6 +34,7 @@ import {
   RunnerOfflineError,
   browseLocationBase,
   browseLocationSegment,
+  climbFromWorkspaceRoot,
   finderQueryPrefix,
   isRunnerNotConnected,
   isRunnerUnavailable503,
@@ -2055,6 +2056,21 @@ describe("resolveChatFilePath", () => {
     // home "/" + "/ws/foo.md" must not become "//ws/foo.md" (which wouldn't
     // match root "/ws"). Guards the trailing-slash strip on home expansion.
     expect(resolveChatFilePath("~/ws/foo.md", "/ws", "/")).toEqual(abs("foo.md"));
+  });
+});
+
+describe("climbFromWorkspaceRoot", () => {
+  it.each([
+    ["../other/notes.md", "/home/u/ws", "/home/u/other/notes.md"],
+    ["../../../etc/hosts", "/home/u/ws/", "/etc/hosts"],
+    // Interior traversal is left for resolveChatFilePath to reject.
+    ["../a/../b.md", "/home/u/ws", "/home/u/a/../b.md"],
+    ["../../../../x.md", "/home/u/ws", null],
+    ["../x.md", "/", null],
+    ["../x.md", null, null],
+    ["docs/../x.md", null, "docs/../x.md"],
+  ])("%s from %s → %s", (path, root, expected) => {
+    expect(climbFromWorkspaceRoot(path, root)).toBe(expected);
   });
 });
 

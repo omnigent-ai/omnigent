@@ -1106,6 +1106,25 @@ export function resolveChatFilePath(
 }
 
 /**
+ * Rewrites a path that climbs out of the working folder (``../notes.md``) as
+ * the host-absolute path it names, for {@link resolveChatFilePath} to judge
+ * like any other absolute path, which still rejects interior traversal. Other
+ * paths pass through; null while the root is unknown or past ``/``.
+ */
+export function climbFromWorkspaceRoot(path: string, root: string | null): string | null {
+  if (!path.startsWith("../")) return path;
+  if (!root) return null;
+  const folders = root.replace(/\/+$/, "").split("/");
+  let rest = path;
+  while (rest.startsWith("../")) {
+    if (folders.length < 2) return null;
+    folders.pop();
+    rest = rest.slice(3);
+  }
+  return `${folders.join("/")}/${rest}`;
+}
+
+/**
  * True when a relative path has any empty, ``.``, or ``..`` segment — i.e. it
  * is non-canonical and could traverse outside its base once resolved.
  */

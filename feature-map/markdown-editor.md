@@ -51,7 +51,9 @@ and the recording protocol for comparing revisions.
   over SSH. "Not now" keeps reading through the server.
 - `chat-link`: follow a Markdown file link in a message; a line citation opens
   Source at that line, rather than the rich editor, and a range (`:12-18`,
-  `#L12-L18`) highlights every cited line. Right-clicking or long-pressing the
+  `#L12-L18`) highlights every cited line. Inline-code paths open the same way,
+  also with a `(lines 12–18)` note after them, a `b/` diff prefix or a `../`
+  climb; a folder opens the Files tree. Right-clicking or long-pressing the
   link opens its menu. Where the window's file action host runs (the tabs
   sidebar), a path the resolver accepts gets the shared file actions: Open file
   at the cited line (only once the file is found), Copy path, Copy relative path,
