@@ -450,6 +450,35 @@ def test_one_report_stores_every_fetched_state_each_ordered_on_its_own(
     assert stored.get(B).title == "Abandoned"  # type: ignore[union-attr]
 
 
+def test_a_batch_of_fetched_states_matches_links_in_linear_work(
+    store: SessionPullRequestStore,
+) -> None:
+    comparisons = 0
+
+    class CountingUrl(str):
+        def __eq__(self, other: object) -> bool:
+            nonlocal comparisons
+            comparisons += 1
+            return super().__eq__(other)
+
+        def __ne__(self, other: object) -> bool:
+            return not self.__eq__(other)
+
+        __hash__ = str.__hash__
+
+    urls = [f"https://github.com/example/one/pull/{n}" for n in range(1, 33)]
+    store.apply_report(SESSION, [_report(url) for url in urls])
+    fetched = [_fetch(CountingUrl(url), "MERGED", title=url) for url in reversed(urls)]
+    stored = store.apply_report(SESSION, [], fetched=fetched, requested_at=1_000.0)
+
+    # Leave room for both the initial read and the locked re-read.
+    assert comparisons <= 4 * len(urls)
+    assert stored is not None
+    assert [(entry.url, entry.title) for entry in stored.entries] == [
+        (url, url) for url in sorted(urls)
+    ]
+
+
 @pytest.mark.parametrize("strict", [False, True])
 def test_read_many_reads_each_session_in_one_query(
     store: SessionPullRequestStore, db_uri: str, strict: bool
