@@ -252,6 +252,8 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled, isSingleUserMode, SHARING_OFF_REASON } from "@/lib/capabilities";
 import { useProjectKanbanEnabled } from "@/lib/projectKanbanPreferences";
 import { useBranding } from "@/lib/branding";
+import { MainSessionStatusBadge } from "@/shell/MainSessionStatusBadge";
+import { useMainSessionLink } from "@/shell/useMainSessionLink";
 import { relativeTime } from "@/lib/relativeTime";
 import { showToast } from "@/components/ui/toast";
 import { getShareableAppLink, getShareableSessionLink } from "@/lib/shareLink";
@@ -768,6 +770,8 @@ function useActiveNavItem(): {
   // /space (list), /space/new and /space/:spaceId.
   const isSpacePage = !isExtensionRoute && (leaf === "space" || segments.at(-2) === "space");
   const isUsagePage = !isExtensionRoute && leaf === "usage";
+  // The Main page isn't New session, though it has no conversation id either.
+  const isMainSessionPage = location.pathname === rebasePath("/main");
   const activeExtensionPageId =
     resolveExtensionPageFromPath(extensions, location.pathname)?.page.id ?? null;
   const projectKanban = useProjectKanbanEnabled();
@@ -786,6 +790,7 @@ function useActiveNavItem(): {
     !isWorkflowsPage &&
     !isSpacePage &&
     !isUsagePage &&
+    !isMainSessionPage &&
     !isExtensionRoute;
   const searchParams = new URLSearchParams(location.search);
   const requestedProject = isNewSessionRoute ? searchParams.get("project") : null;
@@ -976,6 +981,7 @@ function SidebarImpl({
 }: SidebarProps) {
   const sidebarData = useSidebarData();
   const branding = useBranding();
+  const mainSessionLink = useMainSessionLink();
   const serverInfo = useServerInfo();
   // Canvas and Usage: the same gates and destinations for the nav links and ⌘K.
   const navDestinations = useSidebarNavDestinations();
@@ -1848,32 +1854,33 @@ function SidebarImpl({
           keep the standard single row. */}
             {/* Mobile Search shares the floating chat controls' 16px edge inset. */}
             <div className="sidebar-header-row flex shrink-0 items-center justify-between p-4 md:h-12 md:py-0 md:pr-3">
-              {/* Brand mark doubles as the "home" affordance: clicking it
-            returns to `/`, the new-session composer. Without this there
-            is no way back to the landing composer once you're inside a
-            session. Reuses onNavClick so a plain primary click closes
-            the sidebar on mobile (where it's a full-screen overlay) but
-            modifier/middle clicks still open `/` in a new tab. */}
-              <Link
-                to="/"
-                onClick={onNavClick}
-                data-testid="sidebar-brand"
-                componentId="sidebar.home"
-                className="sidebar-brand rounded-none transition-opacity duration-200 ease-[var(--ease-otto)] hover:opacity-70"
-              >
-                {branding.app_name ? (
-                  <span className="text-[15px] font-semibold tracking-tight">
-                    {branding.app_name}
-                  </span>
-                ) : (
-                  <img
-                    src={omnigentWordmark}
-                    alt="Omnigent"
-                    data-testid="sidebar-wordmark"
-                    className="h-[15px] w-auto shrink-0 translate-y-px max-md:h-[18px] dark:invert"
-                  />
-                )}
-              </Link>
+              {/* Opens Main where offered, else New session; onNavClick keeps the
+            mobile close and modified-click behavior. Main's state sits beside it. */}
+              <span className="flex min-w-0 items-center gap-2">
+                <Link
+                  to={mainSessionLink?.to ?? "/"}
+                  onClick={onNavClick}
+                  data-testid="sidebar-brand"
+                  componentId={mainSessionLink ? "sidebar.main_session" : "sidebar.home"}
+                  aria-label={mainSessionLink ? "Main session" : undefined}
+                  title={mainSessionLink ? "Main session" : undefined}
+                  className="sidebar-brand rounded-none transition-opacity duration-200 ease-[var(--ease-otto)] hover:opacity-70"
+                >
+                  {branding.app_name ? (
+                    <span className="text-[15px] font-semibold tracking-tight">
+                      {branding.app_name}
+                    </span>
+                  ) : (
+                    <img
+                      src={omnigentWordmark}
+                      alt="Omnigent"
+                      data-testid="sidebar-wordmark"
+                      className="h-[15px] w-auto shrink-0 translate-y-px max-md:h-[18px] dark:invert"
+                    />
+                  )}
+                </Link>
+                {mainSessionLink && <MainSessionStatusBadge />}
+              </span>
               {isMacElectronShell() && (
                 <SidebarSearchButton
                   onOpenSearch={onOpenSearch}
