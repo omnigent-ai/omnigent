@@ -710,6 +710,28 @@ async def test_start_pins_reasoning_effort_in_config(
     assert (real_codex_home / "config.toml").read_text(encoding="utf-8") == original
 
 
+def test_build_codex_native_server_missing_cli_raises_harness_not_configured(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Missing codex CLI raises ``HARNESS_NOT_CONFIGURED`` instead of generic ``ImportError``."""
+    from omnigent.errors import ErrorCode, OmnigentError
+
+    monkeypatch.setattr("omnigent.harnesses.codex_native.app_server._find_codex_cli", lambda: None)
+
+    with pytest.raises(OmnigentError) as exc_info:
+        build_codex_native_server(
+            socket_path=tmp_path / "codex.sock",
+            codex_home=tmp_path / "codex-home",
+            cwd=tmp_path / "workspace",
+            model=None,
+            profile=None,
+            bridge_dir=tmp_path / "bridge",
+        )
+
+    assert exc_info.value.code == ErrorCode.HARNESS_NOT_CONFIGURED
+    assert "OMNIGENT_CODEX_PATH" in exc_info.value.message
+
+
 def test_build_codex_native_server_owns_add_dir_roots(tmp_path: Path) -> None:
     """``--add-dir`` roots resolve against the workspace, as Codex resolves them."""
     app_server = build_codex_native_server(
