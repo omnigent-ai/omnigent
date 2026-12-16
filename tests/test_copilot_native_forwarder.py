@@ -130,6 +130,38 @@ def test_shutdown_is_terminal(tmp_path: Path) -> None:
     assert isinstance(actions[0], _TerminalStatus) and actions[0].status == "idle"
 
 
+def test_session_error_posts_failed_with_message(tmp_path: Path) -> None:
+    events_file = tmp_path / "events.jsonl"
+    quota = {
+        "errorType": "quota",
+        "statusCode": 402,
+        "message": "You have exceeded your monthly quota",
+    }
+    _write_lines(
+        events_file,
+        [
+            _event("user.message", {"content": "reply with OK"}, "u1"),
+            _event("session.error", quota, "e1"),
+            _event("session.error", {"errorType": "rate_limit"}, "e2"),
+        ],
+    )
+    actions, _, _ = _read_new_forward_events(events_file, 0, set(), "a", "")
+    failed = [action for action in actions if isinstance(action, _TerminalStatus)]
+    assert [(action.status, action.output) for action in failed] == [
+        ("failed", "You have exceeded your monthly quota"),
+        ("failed", "Copilot reported a rate_limit error."),
+    ]
+
+
+def test_subagent_session_error_ignored(tmp_path: Path) -> None:
+    events_file = tmp_path / "events.jsonl"
+    error = _event("session.error", {"errorType": "model", "message": "boom"}, "e1")
+    error["agentId"] = "sub-1"
+    _write_lines(events_file, [error])
+    actions, _, _ = _read_new_forward_events(events_file, 0, set(), "a", "")
+    assert actions == []
+
+
 @pytest.mark.parametrize(
     ("data", "expected"),
     [
