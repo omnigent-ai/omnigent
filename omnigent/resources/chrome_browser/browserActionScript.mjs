@@ -182,7 +182,8 @@ const SNAPSHOT_JS = `(() => {
       if (labelledBy && depth === 0) {
         // What each referenced node shows: its rendered text (not hidden descendants'), or an
         // image's alt.
-        const named = labelledBy.split(/\\s+/).map((id) => document.getElementById(id))
+        const scope = el.getRootNode();
+        const named = labelledBy.split(/\\s+/).map((id) => scope.getElementById(id))
           .filter(Boolean).map((node) => node.getAttribute('aria-label') || (typeof node.innerText === 'string' ? node.innerText : node.textContent) || node.getAttribute('alt') || '')
           .join(' ').trim().replace(/\\s+/g, ' ');
         if (named) return named.slice(0, 80);
@@ -198,7 +199,9 @@ const SNAPSHOT_JS = `(() => {
     // A button-like input is named by its value; a field's value is its state (below).
     if (tag === 'input' && el.value && /^(submit|button|reset)$/i.test(el.type)) return String(el.value).slice(0, 80);
     let text = '';
-    for (const node of el.childNodes) {
+    // A slot reads as what it's given, as it shows that (or, given nothing, its own).
+    const nodes = el.localName === 'slot' && el.assignedNodes().length ? el.assignedNodes() : el.childNodes;
+    for (const node of nodes) {
       if (node.nodeType === 3) text += node.textContent;
       else if (node.nodeType === 1) {
         const childTag = node.tagName && node.tagName.toLowerCase();
@@ -259,14 +262,6 @@ const SNAPSHOT_JS = `(() => {
     return clear(style.color) || clear(style.getPropertyValue('-webkit-text-fill-color'));
   }
 
-  function isVisible(el, style) {
-    if (!el.getBoundingClientRect) return false;
-    if (style.display === 'none' || style.visibility === 'hidden') return false;
-    if (style.opacity === '0') return false;
-    const rect = el.getBoundingClientRect();
-    return rect.width > 0 && rect.height > 0;
-  }
-
   // Roles with no line of their own (their children still have theirs): a plain container,
   // or one the page marks as presentation only (a carousel's track, a layout table).
   const UNLISTED = new Set(['generic', 'presentation', 'none']);
@@ -274,29 +269,41 @@ const SNAPSHOT_JS = `(() => {
   // The part of the page on screen, by which each line says whether it's out of view.
   const viewWidth = window.innerWidth;
   const viewHeight = window.innerHeight;
-  // Which side of the screen an element is off, where it's entirely off it; '' when any
-  // of it shows, or it has no box of its own (display: contents).
-  function sideOf(el, contents) {
-    if (contents) return '';
-    const r = el.getBoundingClientRect();
+  // Which side of its frame's view a box r is entirely off; else (or with no box of its own,
+  // display: contents) the side the frame itself is off, '' for the page.
+  function sideOf(r, contents, frame) {
+    if (contents) return frame.side;
     if (r.bottom <= 0) return 'above';
-    if (r.top >= viewHeight) return 'below';
+    if (r.top >= frame.height) return 'below';
     if (r.right <= 0) return 'left';
-    if (r.left >= viewWidth) return 'right';
-    return '';
+    if (r.left >= frame.width) return 'right';
+    return frame.side;
+  }
+
+  // What shows inside an element: an open shadow root's content, what a slot is given (its
+  // own children when given nothing), else its children.
+  function childrenOf(el) {
+    if (el.shadowRoot) return el.shadowRoot.children;
+    if (el.localName === 'slot' && el.assignedNodes().length) return el.assignedElements();
+    return el.children;
   }
 
   // Every element with a line, in page order, with the index of the nearest one above it
   // (-1 for none). Lines and refs are given once it's known which fit (see below).
   const entries = [];
-  function walk(el, depth, parent, namedAbove) {
-    if (!(el instanceof Element)) return;
+  function walk(el, depth, parent, namedAbove, frame) {
+    if (el.nodeType !== 1) return;
     const style = window.getComputedStyle(el);
     // A display: contents box has no box of its own (a 0x0 rect); its children still show,
     // and it keeps its role (a link styled so is still a link).
     const contents = style.display === 'contents';
-    if (!contents && !isVisible(el, style)) return;
-    const role = getRole(el);
+    const rect = el.getBoundingClientRect();
+    // A zero-size box that doesn't clip its overflow (a portal wrapper, a 0x0 anchor) and a
+    // visibility: hidden one can still show children: walk them, but give the box no line.
+    if (!contents && (style.display === 'none' || style.opacity === '0' ||
+      (!rect.width && style.overflowX !== 'visible') || (!rect.height && style.overflowY !== 'visible'))) return;
+    const shown = contents || (rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden');
+    const role = shown ? getRole(el) : null;
     const listed = role !== null && !UNLISTED.has(role);
     const name = listed ? nameOf(el, role) : '';
     // Left out though they have a role: a live region with nothing in it now (pages keep
@@ -309,16 +316,23 @@ const SNAPSHOT_JS = `(() => {
       let line = '  '.repeat(depth) + '- ' + role;
       if (name) line += ' ' + JSON.stringify(name);
       line += getState(el, role);
-      const side = sideOf(el, contents);
+      const side = sideOf(rect, contents, frame);
       if (side) line += ' [' + side + ']';
       entries.push({ el, line, parent, side });
     }
     const childDepth = picked ? depth + 1 : depth;
     const childNamed = picked ? !!name : namedAbove;
-    for (const child of el.children) walk(child, childDepth, index, childNamed);
+    for (const child of childrenOf(el)) walk(child, childDepth, index, childNamed, frame);
+    // A same-origin frame's page shows in it (another origin's can't be read).
+    const page = shown && el.contentDocument;
+    if (page && page.body) {
+      const view = page.defaultView;
+      const inner = { width: view.innerWidth, height: view.innerHeight, side: sideOf(rect, false, frame) };
+      walk(page.body, childDepth, index, childNamed, inner);
+    }
   }
 
-  if (document.body) walk(document.body, 0, -1, false);
+  if (document.body) walk(document.body, 0, -1, false, { width: viewWidth, height: viewHeight, side: '' });
 
   // At most this much tree. On a bigger page, what's on screen goes first, then the rest
   // in page order while it fits, each with the lines above it, so the tree keeps its

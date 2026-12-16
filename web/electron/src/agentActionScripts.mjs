@@ -79,8 +79,9 @@ function targetJs(args, { connected = true } = {}) {
         : "")
     );
   }
+  // A node in a same-origin frame is that frame's Node.
   return (
-    `const el = this; if (!(el instanceof Node)) throw new Error(${JSON.stringify(DETACHED_TARGET_ERROR)}); ` +
+    `const el = this; if (!(el instanceof ((el && el.ownerDocument && el.ownerDocument.defaultView) || window).Node)) throw new Error(${JSON.stringify(DETACHED_TARGET_ERROR)}); ` +
     (connected
       ? `if (!el.isConnected) throw new Error(${JSON.stringify(DETACHED_TARGET_ERROR)}); `
       : "")
@@ -155,11 +156,28 @@ function locateJs(args) {
     scroll +
     `const r = el.getBoundingClientRect(); ` +
     `if (!r.width || !r.height) throw new Error('element has no visible size — call browser_snapshot again'); ` +
-    `const x = r.left + r.width / 2, y = r.top + r.height / 2; ` +
-    `const inView = x >= 0 && y >= 0 && x < innerWidth && y < innerHeight; ` +
-    `const hit = inView ? document.elementFromPoint(x, y) : null; ` +
+    `let x = r.left + r.width / 2, y = r.top + r.height / 2, inView = true; ` +
+    // The shadow hosts and same-origin frames el is in, outermost first, with each frame's content
+    // offset: x, y become page coordinates, in view only if in view in every frame.
+    `const path = []; for (let n = el; ;) { const root = n.getRootNode(); ` +
+    `if (root.host) { path.unshift([root.host, 0, 0]); n = root.host; continue; } ` +
+    `const view = root.defaultView; inView = inView && x >= 0 && y >= 0 && x < view.innerWidth && y < view.innerHeight; ` +
+    `const frame = view.frameElement; if (!frame) break; ` +
+    `const f = frame.getBoundingClientRect(), s = getComputedStyle(frame); ` +
+    `const dx = f.left + frame.clientLeft + parseFloat(s.paddingLeft), dy = f.top + frame.clientTop + parseFloat(s.paddingTop); ` +
+    `x += dx; y += dy; path.unshift([frame, dx, dy]); n = frame; } ` +
+    // Whether n is el or shows inside it (through slots and shadow roots).
+    `const within = (n) => { for (; n; n = n.assignedSlot || n.parentNode || n.host) if (n === el) return true; return false; }; ` +
+    `let hit = inView ? document.elementFromPoint(x, y) : null, ownText = false; ` +
+    `for (let i = 0, px = x, py = y; i < path.length && hit === path[i][0]; i++) { ` +
+    `const [outer, dx, dy] = path[i]; px -= dx; py -= dy; ` +
+    `const scope = outer.shadowRoot || outer.contentDocument; if (!scope) break; ` +
+    `const inner = scope.elementFromPoint(px, py); ` +
+    // A host's own text there, which may show through a slot in el.
+    `if (inner === outer) { ownText = [...outer.childNodes].some((t) => t.nodeType === 3 && within(t.assignedSlot)); break; } ` +
+    `hit = inner; } ` +
     `const label = hit && hit.closest && hit.closest('label'); ` +
-    `const reachable = !!hit && (hit === el || el.contains(hit) || (label && label.control === el)); ` +
+    `const reachable = !!hit && (ownText || within(hit) || (label && label.control === el)); ` +
     // What a click there would open: the control hit, or the one its label is for.
     `const ctl = hit ? (hit.closest('select') || (hit.tagName === 'INPUT' ? hit : null) || (label && label.control) || null) : null; ` +
     `return JSON.stringify({ x, y, inView, covered: inView && !reachable ? describe(hit) : null, ` +
