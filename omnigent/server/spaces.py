@@ -316,9 +316,6 @@ class _SpaceRoute(APIRoute):
             token = request_cleanup_state.set({"drained": False})
             try:
                 decision = self._owner_gate(request, space_id)
-                # An RPC's method is in its body: its handler refuses the writes among them.
-                if decision.unknown and _may_commit(request):
-                    raise _ownership_unknown()
                 cache_for_request = decision.cache
                 if decision.catch_up is not None and space_id is not None:
                     # The loop retires the reservation when the worker reports, even if cancelled.
@@ -340,8 +337,12 @@ class _SpaceRoute(APIRoute):
                         )
                         _reserve(request, decision.track, space_id)
                 if decision.drop is not None and space_id is not None:
-                    # Off the loop: the drop waits for the cache lock, which workers hold.
+                    # Off the loop: the drop waits for the cache lock, which workers hold. Run
+                    # before any refusal, so a reset the decision carries is never skipped.
                     await asyncio.to_thread(decision.drop, space_id)
+                # An RPC's method is in its body: its handler refuses the writes among them.
+                if decision.unknown and _may_commit(request):
+                    raise _ownership_unknown()
                 if decision.routing_key is not None:
                     raise SpaceError(
                         "wrong_replica",
