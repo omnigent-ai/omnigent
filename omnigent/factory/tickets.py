@@ -839,13 +839,15 @@ def _settle(
     acted = current is not None and answers(caller, current)
     if not acted:
         return _Settled(after, previous=current, acted=False)
+    signed = [key for key in given if key in GATE_LABELS]
     if explicit:
-        # A person's bare removal of needs-human answers the ask as "label".
+        # A person's removal of needs-human answers the ask as "label", or as the gate it signs.
         removes_ask = needs_human(before) is not None and needs_human(after) is None
         if removes_ask and comment is None and caller.source_session_id is None:
-            return _Settled(after, cleared_by="label", previous=current, acted=True)
+            return _Settled(
+                after, cleared_by=signed[-1] if signed else "label", previous=current, acted=True
+            )
         return _Settled(after, previous=current, acted=True)
-    signed = [key for key in given if key in GATE_LABELS]
     if comment is not None:
         cleared_by = "comment"
     elif signed and not pending_sign_offs(

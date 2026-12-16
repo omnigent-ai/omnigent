@@ -1383,6 +1383,8 @@ async def test_comments_default_to_the_human_from_the_router_and_answering_worke
         "stage",
         "label_added",
         "label_removed",
+        "removal_with_gate",
+        "removal_with_two_gates",
     ],
 )
 async def test_a_label_only_clear_of_an_ask_wakes_the_asker_and_other_edits_digest(
@@ -1394,7 +1396,7 @@ async def test_a_label_only_clear_of_an_ask_wakes_the_asker_and_other_edits_dige
     asker, takes the ordinary digest path, so the router gets it after the window."""
     from omnigent.factory.assignees import identity_assignee
 
-    clear_only = clear in ("sign_off", "removal")
+    clear_only = clear in ("sign_off", "removal", "removal_with_gate")
     project = board.project()
     router = board.lead(project)
     reviewer = None
@@ -1423,6 +1425,22 @@ async def test_a_label_only_clear_of_an_ask_wakes_the_asker_and_other_edits_dige
     if clear == "sign_off":
         tickets.update_ticket(
             board.factory, board.person(project), ticket, add_labels=[{"key": "product-ok"}]
+        )
+    elif clear == "removal_with_gate":
+        tickets.update_ticket(
+            board.factory,
+            board.person(project),
+            ticket,
+            add_labels=[{"key": "product-ok"}],
+            remove_labels=["needs-human"],
+        )
+    elif clear == "removal_with_two_gates":
+        tickets.update_ticket(
+            board.factory,
+            board.person(project),
+            ticket,
+            add_labels=[{"key": "product-ok"}, {"key": "risk-ok"}],
+            remove_labels=["needs-human"],
         )
     elif clear == "review_move":
         tickets.update_ticket(

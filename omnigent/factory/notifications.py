@@ -194,11 +194,11 @@ PUSH_TIMEOUT_SECONDS = 5.0
 PUSH_DELIVERY_TIMEOUT_SECONDS = 4.0
 #: Pushes admitted at once, waiting or running; beyond this a push is skipped.
 PUSH_QUEUE_MAX = 8
-#: The network deadline for deliveries started in the current context; a push sets it.
 # Live sessions read by the events one pass or one push batch plans; None outside a scope.
 _PASS_SESSIONS: contextvars.ContextVar[dict[str, Conversation | None] | None] = (
     contextvars.ContextVar("factory_pass_sessions", default=None)
 )
+#: The network deadline for deliveries started in the current context; a push sets it.
 _DELIVERY_DEADLINE: contextvars.ContextVar[float | None] = contextvars.ContextVar(
     "factory_delivery_deadline", default=None
 )
