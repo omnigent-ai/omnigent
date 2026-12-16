@@ -1,5 +1,5 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { focusManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
@@ -41,7 +41,10 @@ beforeEach(() => {
   useChatStore.setState({ conversationId: "conv_root" });
 });
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  focusManager.setFocused(undefined);
+});
 
 describe("SessionOverviewSubagents", () => {
   it("lists each direct sub-agent with its cost, leaving an unknown cost empty", async () => {
@@ -74,7 +77,7 @@ describe("SessionOverviewSubagents", () => {
     expect(screen.getByTestId("session-overview-subagent-conv_c")).toHaveTextContent("scan~$0.25");
   });
 
-  it("stays hidden without sub-agents", async () => {
+  it("waits for the first sub-agent and a visible tab before reading costs", async () => {
     route(new Response('{"data":[]}'), []);
     const { client, container } = renderSection();
 
@@ -82,6 +85,23 @@ describe("SessionOverviewSubagents", () => {
       expect(client.getQueryState(childSessionsQueryKey("conv_root"))?.status).toBe("success"),
     );
     expect(container).toBeEmptyDOMElement();
+    expect(authenticatedFetch).toHaveBeenCalledTimes(1);
+
+    act(() => focusManager.setFocused(false));
+    route(Response.json({ data: [child("conv_a", "codex:review")] }), [
+      { id: "conv_a", cost_usd: 0.5 },
+    ]);
+    await act(() => client.invalidateQueries({ queryKey: childSessionsQueryKey("conv_root") }));
+    await screen.findByTestId("session-overview-subagent-conv_a");
+    expect(authenticatedFetch).toHaveBeenCalledTimes(2);
+
+    act(() => focusManager.setFocused(true));
+    await waitFor(() =>
+      expect(screen.getByTestId("session-overview-subagent-conv_a")).toHaveTextContent(
+        "review$0.50",
+      ),
+    );
+    expect(authenticatedFetch).toHaveBeenCalledTimes(3);
   });
 
   it("shows a failed sub-agent list as unavailable rather than none", async () => {
@@ -91,5 +111,6 @@ describe("SessionOverviewSubagents", () => {
     expect(await screen.findByRole("region", { name: "Sub-agents" })).toHaveTextContent(
       "Unavailable",
     );
+    expect(authenticatedFetch).toHaveBeenCalledTimes(1);
   });
 });

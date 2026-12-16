@@ -10,7 +10,7 @@ import { childPrimaryLabel } from "./subagentLabel";
 export function SessionOverviewSubagents() {
   const sessionId = useChatStore((s) => s.conversationId);
   const { children, error } = useChildSessions(sessionId);
-  const costs = useAgentCosts(sessionId);
+  const costs = useAgentCosts(children.length > 0 ? sessionId : null);
   // A failed list is not "no sub-agents", so it keeps the section.
   if (children.length === 0 && error === null) return null;
   return (
