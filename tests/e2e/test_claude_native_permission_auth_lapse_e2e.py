@@ -589,6 +589,11 @@ def test_host_launched_permission_prompt_reaches_web_after_login_bearer_lapse(
                 return candidate if all((candidate / name).exists() for name in files) else None
 
             bridge_dir = _wait(launched_bridge, "the host-launched Claude pane", timeout=120)
+            # Read before the runner's first snapshot refresh can replace the host's login bearer.
+            launch_bearer = _hook_bearer(bridge_dir)
+            assert _jwt_exp(launch_bearer) - time.time() <= _LOGIN_TTL_S, (
+                "Hook lacks the login bearer"
+            )
             pane = json.loads((bridge_dir / "tmux.json").read_text())
             tmux = ["tmux", "-S", pane["socket_path"]]
             target = pane["tmux_target"]
@@ -600,7 +605,6 @@ def test_host_launched_permission_prompt_reaches_web_after_login_bearer_lapse(
                 )
 
             _wait(lambda: "❯" in screen(), "Claude composer", timeout=90)
-            launch_bearer = _hook_bearer(bridge_dir)
             # Like a managed host, leave Claude's hook no stored login to fall back on.
             (host_home / ".omnigent" / "auth_tokens.json").unlink()
 
