@@ -1631,8 +1631,9 @@ def _switch_app(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("with_mcp", [False, True])
 async def test_native_relay_follows_launch_memory_preference(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_mcp: bool
 ) -> None:
     import omnigent.runner.app as runner_app
 
@@ -1645,7 +1646,11 @@ async def test_native_relay_follows_launch_memory_preference(
 
     monkeypatch.setattr(runner_app, "register_resource_routes", capture)
     agent_id = "ag_memory"
-    spec = AgentSpec(spec_version=1, tool_groups=ToolGroupsConfig(memory=True))
+    spec = AgentSpec(
+        spec_version=1,
+        tool_groups=ToolGroupsConfig(memory=True),
+        mcp_servers=[MCPServerConfig(name="alpha", transport="registry")] if with_mcp else [],
+    )
     app = _switch_app(tmp_path, _SwitchableServerClient(agent_id), {agent_id: spec})
     session_id = f"conv_{uuid.uuid4().hex[:12]}"
     bridge_dir = prepare_bridge_dir(session_id, workspace=tmp_path)
@@ -1657,6 +1662,8 @@ async def test_native_relay_follows_launch_memory_preference(
             transport=httpx.ASGITransport(app=app), base_url="http://runner"
         ) as client:
             try:
+                await ensure(session_id, explicit_bridge_dir=bridge_dir, memory_suppressed=False)
+                assert _relay_tool_names(relay_file) & MEMORY_TOOL_NAMES
                 await ensure(session_id, explicit_bridge_dir=bridge_dir, memory_suppressed=True)
                 assert not (_relay_tool_names(relay_file) & MEMORY_TOOL_NAMES)
                 await ensure(session_id, explicit_bridge_dir=bridge_dir)

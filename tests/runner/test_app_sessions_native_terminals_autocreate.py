@@ -2856,6 +2856,8 @@ async def test_claude_launch_opt_out_matches_feature_off(
     preset: str | None,
     feature_off: bool,
 ) -> None:
+    from omnigent.spec.skill_sources import FRAMEWORK_SKILLS_DIR
+
     monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "root")
     monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
@@ -2868,6 +2870,10 @@ async def test_claude_launch_opt_out_matches_feature_off(
     note = tmp_path / "claude-config" / "projects" / "project" / "memory" / "note.md"
     note.parent.mkdir(parents=True)
     note.write_text("A local note")
+    bundle = tmp_path / "bundle"
+    stale_skill = bundle / "skills" / "import-memory"
+    stale_skill.parent.mkdir(parents=True)
+    stale_skill.symlink_to(FRAMEWORK_SKILLS_DIR / "import-memory", target_is_directory=True)
     monkeypatch.setattr(
         "omnigent.harnesses.claude_native.forwarder.supervise_forwarder", _no_op_forwarder
     )
@@ -2898,6 +2904,7 @@ async def test_claude_launch_opt_out_matches_feature_off(
             memory_preference_available=not feature_off,
             tool_groups=ToolGroupsConfig(memory=not feature_off),
         ),
+        bundle_dir=bundle,
         ensure_comment_relay=ensure,
     )
     assert "CLAUDE_CODE_DISABLE_AUTO_MEMORY" not in captured["spec"].env
@@ -2905,6 +2912,7 @@ async def test_claude_launch_opt_out_matches_feature_off(
     assert "## Long-term memory" not in prompt
     assert "Claude Code's own memory" not in prompt
     assert "/v1/memory/entries" not in paths
+    assert not stale_skill.exists()
     if feature_off:
         assert relay == []
     else:

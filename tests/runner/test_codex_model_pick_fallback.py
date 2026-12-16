@@ -100,7 +100,7 @@ class _LaunchHarness:
         monkeypatch.setattr(codex_app.CodexNativeAppServer, "start", AsyncMock())
         monkeypatch.setattr(codex_app.CodexNativeAppServer, "close", AsyncMock())
 
-    async def launch(self) -> SessionResourceView:
+    async def launch(self, *, bundle_dir: Path | None = None) -> SessionResourceView:
         """Run the production launch path, including snapshot and catalog reads."""
         return await runner_native._auto_create_codex_terminal(
             _SESSION_ID,
@@ -108,6 +108,7 @@ class _LaunchHarness:
             lambda _sid, _event: None,
             agent_spec=self.agent_spec,
             server_client=self.server_client,
+            bundle_dir=bundle_dir,
         )
 
     def catalog_shape(self, *, ambient: bool = False) -> codex_app.NativeCodexLaunch:
@@ -369,6 +370,8 @@ async def test_codex_launch_opt_out_matches_feature_off(
     native_setting: bool | None,
     feature_off: bool,
 ) -> None:
+    from omnigent.spec.skill_sources import FRAMEWORK_SKILLS_DIR
+
     harness = codex_launch_harness
     monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
     home = tmp_path / "codex-home"
@@ -381,6 +384,10 @@ async def test_codex_launch_opt_out_matches_feature_off(
     notes = home / "memories" / "MEMORY.md"
     notes.parent.mkdir(parents=True)
     notes.write_text("A local note")
+    bundle = tmp_path / "bundle"
+    stale_skill = bundle / "skills" / "import-memory"
+    stale_skill.parent.mkdir(parents=True)
+    stale_skill.symlink_to(FRAMEWORK_SKILLS_DIR / "import-memory", target_is_directory=True)
     harness.agent_spec = AgentSpec(
         spec_version=1,
         executor=ExecutorSpec(config={"harness": "codex-native"}),
@@ -403,13 +410,14 @@ async def test_codex_launch_opt_out_matches_feature_off(
         transport=httpx.MockTransport(request), base_url="http://runner.test"
     ) as memory_server:
         harness.server_client = memory_server
-        await harness.launch()
+        await harness.launch(bundle_dir=bundle)
 
     assert "features.memories=false" not in harness.builds[0]["extra_config_overrides"]
     instructions = harness.builds[0]["developer_instructions"]
     assert "## Long-term memory" not in instructions
     assert "## Codex's own memory" not in instructions
     assert "/v1/memory/entries" not in paths
+    assert not stale_skill.exists()
     assert config.read_text() == contents
 
 

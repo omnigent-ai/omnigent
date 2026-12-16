@@ -6225,10 +6225,11 @@ async def _auto_create_codex_terminal(
             codex_path=_codex_cli_path,
             terminal_launch_args=launch_config.terminal_launch_args,
         )
+    memory_preference = await _session_memory_opted_out(agent_spec, server_client, session_id)
     await _link_codex_framework_skills(
         session_id,
         bundle_dir=bundle_dir,
-        agent_spec=agent_spec,
+        agent_spec=_memory_skill_spec(agent_spec, memory_preference),
         server_client=server_client,
         codex_home=codex_home,
         skills_filter=skills_filter,
@@ -6280,7 +6281,6 @@ async def _auto_create_codex_terminal(
 
         _codex_routing_note = smart_routing_spawn_note("codex-native")
     # Decided before the instructions are composed, since the offer goes into them.
-    memory_preference = await _session_memory_opted_out(agent_spec, server_client, session_id)
     _codex_memory_overrides, _codex_memory_import = await _codex_own_memory_launch(
         agent_spec,
         server_client,
@@ -8522,6 +8522,18 @@ async def _session_memory_opted_out(
                 )
         return None
     return snapshot
+
+
+def _memory_skill_spec(
+    agent_spec: AgentSpec | ResolvedSpec | None, opted_out: bool | None
+) -> AgentSpec | ResolvedSpec | None:
+    """Suppress framework memory skills when the launch cannot use managed memory."""
+    spec = _unwrap_resolved_spec(agent_spec)
+    if opted_out is False or spec is None:
+        return agent_spec
+    from omnigent.memory_availability import without_memory_tools
+
+    return without_memory_tools(spec)
 
 
 async def _codex_own_memory_launch(
@@ -10862,11 +10874,12 @@ async def _auto_create_claude_terminal(
         # Its dead-owner cleanup also reclaims these generated skill links.
         bundle_dir = bridge_dir / "skill-bundle"
     spec = _unwrap_resolved_spec(agent_spec)
+    memory_opted_out = await _session_memory_opted_out(agent_spec, server_client, session_id)
     # Every fresh launch, a re-ensure after its pane exited included, links the
     # framework skills the server enables now and removes the ones it turned off.
     _ensure_orchestrator_skills_in_bundle(
         bundle_dir,
-        agent_spec,
+        _memory_skill_spec(agent_spec, memory_opted_out),
         workflows_enabled=(
             isinstance(spec, AgentSpec)
             and spec.tool_groups.journal
@@ -10879,7 +10892,6 @@ async def _auto_create_claude_terminal(
         ),
         session_skills=latest_session_skills(session_id),
     )
-    memory_opted_out = await _session_memory_opted_out(agent_spec, server_client, session_id)
     claude_auto_memory_env = await _claude_auto_memory_env(
         agent_spec, server_client, opted_out=memory_opted_out
     )

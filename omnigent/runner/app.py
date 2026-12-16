@@ -6511,6 +6511,7 @@ def create_runner_app(
                 and current.workflows_enabled == workflows_enabled
                 and current.routing_available == routing_stamp()
                 and current.host_chrome == host_chrome
+                and current.memory_suppressed == memory_suppressed
                 and current.bridge_dir == bridge_dir
             ):
                 return
