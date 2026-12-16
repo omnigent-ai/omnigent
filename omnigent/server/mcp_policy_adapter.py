@@ -284,6 +284,7 @@ class McpPolicyAdapter:
                 "link_update",
                 "file_comments",
                 "session_interrupt",
+                "reviewer_set",
                 "slack_thread_reply_slot",
                 "slack_thread_reply_record",
                 "line_stats_record",

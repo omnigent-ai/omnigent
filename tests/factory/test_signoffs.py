@@ -349,7 +349,8 @@ def test_reviewer_approval_rechecks_authority_before_write(
     )
     before = factory.tickets.list_tickets(project).items
     events = factory.tickets.list_events(project, ticket).items if ticket else []
-    method = "create_ticket" if operation == "create" else "edit_ticket"
+    # The service creates through the store's recording entry point, which the patch must wrap.
+    method = "create_ticket_recording" if operation == "create" else "edit_ticket"
     write = getattr(factory.tickets, method)
 
     def change_before_write(*args, **kwargs):

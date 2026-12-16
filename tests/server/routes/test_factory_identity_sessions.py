@@ -150,6 +150,7 @@ async def client_for(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIt
         authenticated: bool = True,
         auth_provider: UnifiedAuthProvider | None = None,
         account_store: Any = None,
+        mount_factory_gateway: bool = False,
     ) -> httpx.AsyncClient:
         """A server with *features*. Without *authenticated*, it has no sign-in, like a
         local server for one person."""
@@ -181,6 +182,7 @@ async def client_for(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIt
             account_store=account_store,
             feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}),
             plane=plane,
+            mount_factory_gateway=mount_factory_gateway,
         )
         client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
         clients.append(client)
@@ -5673,7 +5675,7 @@ async def test_role_sessions_stay_in_their_project_on_single_family_and_bulk_mov
         moved = await move(off, solo_role, other_id)
     assert moved.status_code == 200, moved.text
     # An exact real-route SQL budget: the off path reads no session owner.
-    assert len(statements) == 72, statements
+    assert len(statements) == 70, statements
     unfiled = await move(off, plain, "")
     assert unfiled.status_code == 200, unfiled.text
     assert {m.project_id for m in conversations.get_session_family(plain)} == {None}

@@ -20,6 +20,7 @@ import { InboxPage } from "./InboxPage";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { APP_QUERY_DEFAULTS } from "@/lib/queryRetry";
+import { LEVEL_EDIT, LEVEL_READ } from "@/lib/permissionsApi";
 import type * as approvalCard from "@/components/blocks/ApprovalCard";
 import type * as InboxPaletteCommandsModule from "./inboxPaletteCommands";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
@@ -63,9 +64,23 @@ vi.mock("@/components/blocks/ApprovalCard", async (importActual) => {
     ApprovalCard: (props: ComponentProps<typeof actual.ApprovalCard>) => {
       if (props.nativeDelivery || props.permissionDirectories || props.askUserQuestion || props.cwd)
         return <actual.ApprovalCard {...props} />;
-      const { elicitationId, message, status, allowAutoMode, onSubmit, requester } = props;
+      const {
+        elicitationId,
+        message,
+        status,
+        allowAutoMode,
+        onSubmit,
+        readOnly,
+        answerable,
+        requester,
+      } = props;
       return (
-        <div data-testid="approval-card" data-status={status}>
+        <div
+          data-testid="approval-card"
+          data-status={status}
+          data-read-only={readOnly}
+          data-answerable={answerable}
+        >
           <span>{message}</span>
           {requester && (
             <span data-testid="approval-card-requester">
@@ -275,6 +290,7 @@ beforeEach(() => {
   vi.mocked(commentInboxHook.useCommentInbox).mockReturnValue(commentInboxStub());
   vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
     pendingElicitations: [],
+    labels: {},
   } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>);
   vi.mocked(sessionsApi.approve).mockResolvedValue(
     {} as Awaited<ReturnType<typeof sessionsApi.approve>>,
@@ -561,8 +577,11 @@ describe("InboxPage approval items", () => {
         }),
       ],
     } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>);
-    renderPage();
+    renderPage(undefined, false, { inbox_subagent_read_only: true });
 
+    await waitFor(() =>
+      expect(screen.getByTestId("approval-card")).toHaveAttribute("data-read-only", "false"),
+    );
     fireEvent.click(await screen.findByRole("button", { name: "Stub Auto Mode" }));
     await waitFor(() =>
       expect(sessionsApi.approve).toHaveBeenCalledWith("child", "eli_auto", {
@@ -767,16 +786,27 @@ describe("InboxPage approval items", () => {
 
   it("routes the verdict to the child session when the prompt is mirrored", async () => {
     // WHY: a mirrored child prompt carries target_session_id; the resolve POST
-    // must target that session, not the row it surfaced under.
-    const row = conversation({ id: "parent" });
+    // must target that session, not the row it surfaced under. The server
+    // authorizes it through the parent, so the viewer's direct read grant on
+    // the child must not hide an answer their parent edit access allows.
+    const row = conversation({ id: "parent", permission_level: LEVEL_EDIT });
     vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
-      pendingElicitations: [
-        rawElicitation("eli_child", "Child approval?", { target_session_id: "child" }),
-      ],
-    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>);
-    renderPage();
+    vi.mocked(sessionsApi.getSessionSlim).mockImplementation(
+      async (sessionId) =>
+        ({
+          pendingElicitations:
+            sessionId === "parent"
+              ? [rawElicitation("eli_child", "Child approval?", { target_session_id: "child" })]
+              : [],
+          labels: {},
+          permissionLevel: sessionId === "child" ? LEVEL_READ : LEVEL_EDIT,
+        }) as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>,
+    );
+    renderPage(undefined, false, { inbox_subagent_read_only: true });
 
+    await waitFor(() =>
+      expect(screen.getByTestId("approval-card")).toHaveAttribute("data-read-only", "false"),
+    );
     fireEvent.click(await screen.findByRole("button", { name: "Stub Accept" }));
     await waitFor(() =>
       expect(sessionsApi.approve).toHaveBeenCalledWith("child", "eli_child", { action: "accept" }),
@@ -798,6 +828,70 @@ describe("InboxPage approval items", () => {
     expect(await screen.findByRole("button", { name: "Stub Accept" })).toBeInTheDocument();
     expect(screen.queryByTestId("approval-card-requester")).toBeNull();
   });
+
+  it("keeps a mirrored Claude subagent approval visible but non-actionable", async () => {
+    const row = conversation({ id: "parent" });
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
+    vi.mocked(sessionsApi.getSessionSlim).mockImplementation(
+      async (sessionId) =>
+        ({
+          pendingElicitations:
+            sessionId === "parent"
+              ? [rawElicitation("eli_child", "Child approval?", { target_session_id: "child" })]
+              : [],
+          labels:
+            sessionId === "child" ? { "omnigent.wrapper": "claude-code-native-ui-subagent" } : {},
+        }) as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>,
+    );
+    renderPage(undefined, false, { inbox_subagent_read_only: true });
+
+    const card = await screen.findByTestId("approval-card");
+    await waitFor(() => expect(card).toHaveAttribute("data-read-only", "true"));
+    fireEvent.click(screen.getByRole("button", { name: "Stub Accept" }));
+    expect(sessionsApi.approve).not.toHaveBeenCalled();
+    expect(card).toHaveAttribute("data-status", "pending");
+  });
+
+  it.each([
+    ["off", false, 0, "false"],
+    ["on", true, 1, "true"],
+  ])(
+    "reads a mirrored sub-agent's session only with the check %s",
+    async (_state, checks, reads, readOnly) => {
+      // WHY: the check costs one session read per sub-agent, so off it must read none.
+      const actual = await vi.importActual<typeof sessionsApi>("@/lib/sessionsApi");
+      vi.mocked(sessionsApi.getSessionSlim).mockImplementation(actual.getSessionSlim);
+      const fetchMock = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) =>
+        String(input).includes("/v1/sessions/parent?")
+          ? Response.json({
+              id: "parent",
+              items: [],
+              pending_elicitations: [
+                rawElicitation("eli_child_1", "First?", { target_session_id: "child" }),
+                rawElicitation("eli_child_2", "Second?", { target_session_id: "child" }),
+              ],
+            })
+          : new Response("{}", { status: 404 }),
+      );
+      vi.stubGlobal("fetch", fetchMock);
+      onTestFinished(() => {
+        vi.unstubAllGlobals();
+      });
+      const row = conversation({ id: "parent", pending_elicitations_count: 2 });
+      vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
+      renderPage(undefined, false, { inbox_subagent_read_only: checks });
+
+      // Both prompts are listed; only the newest card is expanded.
+      await waitFor(() => expect(screen.getAllByTestId("inbox-item")).toHaveLength(2));
+      const childReads = () =>
+        fetchMock.mock.calls.filter(([input]) => /\/v1\/sessions\/child\?/.test(String(input)));
+      await waitFor(() => expect(childReads()).toHaveLength(reads));
+      expect(sessionsApi.getSessionSlim).toHaveBeenCalledTimes(1 + reads);
+      for (const card of screen.getAllByTestId("approval-card")) {
+        expect(card).toHaveAttribute("data-read-only", readOnly);
+      }
+    },
+  );
 });
 
 describe("InboxPage comments and errors", () => {
@@ -1198,20 +1292,28 @@ describe("interrupted runs", () => {
     expect(toasts).toContain("Resumed Migrate tables");
   });
 
-  it("keeps the card and explains when the host is still offline, retrying under the same id", async () => {
+  it.each([
+    {
+      code: sessionsApi.HOST_OFFLINE_CODE,
+      message: "The host for this session is still offline, so the run can’t resume yet.",
+    },
+    {
+      code: sessionsApi.SANDBOX_STARTING_CODE,
+      message:
+        "The session's sandbox is still starting, so the run can’t resume yet. Try again shortly.",
+    },
+  ])("keeps a refused $code card and retries under the same id", async ({ code, message }) => {
     const row = interruptedConversation("sess_interrupted_offline", { host_online: false });
     vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
     vi.mocked(sessionsApi.postEvent).mockRejectedValueOnce(
-      new sessionsApi.ApiError("The host is offline.", 503, sessionsApi.HOST_OFFLINE_CODE),
+      new sessionsApi.ApiError("Not accepted yet.", 503, code),
     );
     renderPage();
 
     const item = await screen.findByTestId("inbox-interrupted");
     expect(within(item).getByText(/The host is still offline/)).toBeInTheDocument();
     fireEvent.click(within(item).getByRole("button", { name: "Resume" }));
-    expect(await within(item).findByRole("alert")).toHaveTextContent(
-      "The host for this session is still offline, so the run can’t resume yet.",
-    );
+    expect(await within(item).findByRole("alert")).toHaveTextContent(message);
     expect(screen.getByTestId("inbox-interrupted")).toBeInTheDocument();
 
     fireEvent.click(within(item).getByRole("button", { name: "Resume" }));

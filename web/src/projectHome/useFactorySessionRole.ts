@@ -20,10 +20,12 @@ export function useFactorySessionRole({
   sessionId,
   projectId,
   labels,
+  cacheOnly = false,
 }: {
   sessionId: string | null | undefined;
   projectId: string | null | undefined;
   labels?: Record<string, string> | null;
+  cacheOnly?: boolean;
 }) {
   const featureOn = useFactoryFeature();
   const identityId = labels?.["omnigent.project_identity_id"];
@@ -47,7 +49,7 @@ export function useFactorySessionRole({
   const settings = useQuery({
     queryKey: factoryKeys.settings(projectId ?? ""),
     queryFn: () => readFactorySettings(projectId!),
-    enabled,
+    enabled: enabled && !cacheOnly,
     staleTime: 30_000,
     retry: false,
     notifyOnChangeProps: ["data", "error", "fetchStatus", "failureCount"],
@@ -56,7 +58,7 @@ export function useFactorySessionRole({
   const identities = useQuery({
     queryKey: factoryKeys.identities(projectId ?? ""),
     queryFn: ({ signal }) => listIdentities(projectId!, { signal }),
-    enabled: projectEnabled,
+    enabled: projectEnabled && !cacheOnly,
     staleTime: 30_000,
     retry: false,
     notifyOnChangeProps: ["data", "error", "fetchStatus", "failureCount"],

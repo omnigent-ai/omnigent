@@ -2788,6 +2788,9 @@ class SessionResourceRegistry:
                 self._active_session_turns.discard(source_session_id)
                 self._session_turn_generation.pop(source_session_id, None)
                 if role == CLAUDE_NATIVE_TERMINAL_ROLE:
+                    from omnigent.runner.session_instructions import transfer_session_instructions
+
+                    transfer_session_instructions(source_session_id, target_session_id)
                     # The watcher restart below rebuilds the poller under the
                     # target, so drop the source's entry rather than leaving a
                     # retired poller to be re-armed on every later reconnect.

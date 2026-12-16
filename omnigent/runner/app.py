@@ -76,6 +76,7 @@ from omnigent.harness_plugins import (
     model_env_keys,
     spawn_env_builders,
 )
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.inner.databricks_executor import DatabricksAuthError
 from omnigent.inner.executor import NativeTurnAcceptance
 from omnigent.llms.errors import detect_request_size_overflow
@@ -191,10 +192,17 @@ from omnigent.runner.session_init_protocol import (
     parse_runner_session_init_envelope,
 )
 from omnigent.runner.session_instructions import (
+    claim_instructions_publication,
+    deliver_in_claim_order,
     forget_session_instructions,
+    latest_session_instructions,
     latest_session_skills,
+    mark_delivery_unresolved,
+    remember_given_instructions,
+    remember_pending_instructions,
     remember_session_instructions,
     remember_session_skills,
+    session_instructions_update,
 )
 from omnigent.runner.sign_in_watch import build_sign_in_watch
 from omnigent.runner.subagent_recovery import build_subagent_recovery
@@ -587,6 +595,55 @@ def _version_supports_waiting_status(server_version: str) -> bool:
             extra={"session_id": runner_primary_session_id()},
         )
         return False
+
+
+async def _start_codex_relay_for_inbound_transfer(
+    session_id: str,
+    *,
+    server_client: httpx.AsyncClient | None,
+    session_labels: Mapping[str, str] | None,
+    ensure_comment_relay: Callable[..., Awaitable[None]],
+) -> None:
+    """
+    Start the tool relay of a Codex session whose terminal transfers in.
+
+    Such a session skips auto-create, which is what starts the relay. The
+    bridge then advertises the previous session's relay, which policy hooks
+    refuse, so every hook pays the direct route until a web turn arrives.
+
+    :param session_id: Newly-bound session id, e.g. ``"conv_new"``.
+    :param server_client: Omnigent client to resolve the bridge id label;
+        ``None`` without ``session_labels`` leaves the bridge unknown, so no
+        relay starts.
+    :param session_labels: Labels supplied by the initialization envelope.
+        ``None`` selects the labels callback.
+    :param ensure_comment_relay: The runner's relay starter.
+    :returns: None.
+    """
+    from omnigent.harnesses.codex_native.bridge import (
+        CODEX_NATIVE_BRIDGE_ID_LABEL_KEY,
+    )
+    from omnigent.harnesses.codex_native.bridge import (
+        bridge_dir_for_bridge_id as codex_bridge_dir_for_bridge_id,
+    )
+
+    labels = session_labels
+    if labels is None:
+        if server_client is None:
+            return
+        labels = await _session_labels_for_runner_spawn(
+            server_client=server_client,
+            session_id=session_id,
+        )
+    bridge_dir = codex_bridge_dir_for_bridge_id(
+        labels.get(CODEX_NATIVE_BRIDGE_ID_LABEL_KEY) or session_id
+    )
+    _logger.info(
+        "Starting the Codex tool relay for a session whose terminal transfers in: session=%s",
+        session_id,
+        extra={"session_id": session_id},
+    )
+    await ensure_comment_relay(session_id, explicit_bridge_dir=bridge_dir, await_notify=False)
 
 
 async def _get_server_version(server_client: httpx.AsyncClient) -> str | None:
@@ -3741,6 +3798,7 @@ def create_runner_app(
             _launch_resolve_spec: (
                 Callable[[], Awaitable[AgentSpec | ResolvedSpec | None]] | None
             ) = None
+            _codex_transfer_inbound = False
 
             if harness_name == "claude-native":
 
@@ -3840,6 +3898,7 @@ def create_runner_app(
             elif harness_name == "codex-native":
 
                 async def _codex_pre_launch(has_terminal: bool) -> PreLaunchResult:
+                    nonlocal _codex_transfer_inbound
                     needs = (
                         init_context.envelope is not None
                         or await _codex_session_needs_runner_terminal(server_client, session_id)
@@ -3859,6 +3918,7 @@ def create_runner_app(
                             extra={"session_id": session_id},
                         )
                         if inbound:
+                            _codex_transfer_inbound = True
                             return PreLaunchResult(skip=True)
                     if not needs and not has_terminal:
                         _logger.info(
@@ -3992,6 +4052,31 @@ def create_runner_app(
                     _relay_task = asyncio.create_task(
                         _start_claude_relay_early(),
                         name=f"claude-comment-relay:{session_id}",
+                    )
+                _relay_task.add_done_callback(_background_tasks.discard)
+                _background_tasks.add(_relay_task)
+            elif _codex_transfer_inbound:
+
+                async def _start_codex_relay_early() -> None:
+                    try:
+                        await _start_codex_relay_for_inbound_transfer(
+                            session_id,
+                            server_client=server_client,
+                            session_labels=init_context.labels,
+                            ensure_comment_relay=_ensure_comment_relay_started,
+                        )
+                    except Exception:
+                        _logger.exception(
+                            "Failed to start the comment relay for transferred session %s",
+                            session_id,
+                            extra={"session_id": session_id},
+                        )
+
+                # In the background for the same reason as the Claude relay above.
+                with scheduled_run_scope(None, session_id=session_id):
+                    _relay_task = asyncio.create_task(
+                        _start_codex_relay_early(),
+                        name=f"codex-comment-relay:{session_id}",
                     )
                 _relay_task.add_done_callback(_background_tasks.discard)
                 _background_tasks.add(_relay_task)
@@ -7703,6 +7788,51 @@ def create_runner_app(
             if not _owns_live_turn():
                 return
             event_body = _wrap_as_message_event(_instr_body)
+            instructions_update = None
+            given_instructions = None
+            if harness_name == "claude-native" and body.get("role", "user") == "user":
+                given_instructions = latest_session_instructions(conv_id)
+                instructions_update = session_instructions_update(conv_id)
+                if instructions_update:
+                    from omnigent.harnesses.claude_native.bridge import (
+                        BRIDGE_DIR_ENV_VAR,
+                        bridge_dir_for_bridge_id,
+                    )
+
+                    bridge_dir = Path(
+                        (spawn_env or {}).get(BRIDGE_DIR_ENV_VAR)
+                        or bridge_dir_for_bridge_id(conv_id)
+                    )
+                    # Unresolved until the write returns, so a cancelled or failed write retries.
+                    mark_delivery_unresolved(conv_id)
+                    publication = claim_instructions_publication()
+                    try:
+                        # Joined, so a cancelled turn keeps its slot until the write lands.
+                        await to_thread_joined(
+                            deliver_in_claim_order,
+                            bridge_dir,
+                            given_instructions,
+                            publication=publication,
+                        )
+                    except asyncio.CancelledError:
+                        # Nothing reached the harness, so no finalizer will settle this turn.
+                        if _owns_live_turn():
+                            _on_proxy_stream_end(
+                                conv_id, owner_response_id=_response_id, cancelled=True
+                            )
+                        raise
+                    except OSError:
+                        _logger.warning(
+                            "Could not deliver changed project instructions for session=%s",
+                            conv_id,
+                            exc_info=True,
+                            extra={"session_id": conv_id},
+                        )
+                        instructions_update = None
+                    else:
+                        remember_pending_instructions(conv_id, given_instructions)
+            if not _owns_live_turn():
+                return
             _inject_mcp_schemas(event_body, _mcp_schemas)
             _response_data: _JsonObject = {}
             _terminal_response_type: str | None = None
@@ -7771,6 +7901,14 @@ def create_runner_app(
                     _held_refusal = None
                 if lifecycle_event is not None:
                     _publish_event(conv_id, lifecycle_event)
+                if (
+                    instructions_update
+                    and _terminal_response_type == "response.completed"
+                    and not cancelled
+                    and lifecycle_error is None
+                    and _stream_failed_error is None
+                ):
+                    remember_given_instructions(conv_id, given_instructions)
                 _on_proxy_stream_end(
                     conv_id,
                     error=lifecycle_error

@@ -53,9 +53,9 @@ from omnigent.server.routes._host_worktree import (
     worktree_root_fingerprint,
 )
 from omnigent.server.scheduled import fire as fire_mod
+from omnigent.server.scheduled.dispatch_scheduler import TRIGGER_POLL_SECONDS
 from omnigent.server.scheduled.fire import (
     BUSY_QUIET_SECONDS,
-    BUSY_RECHECK_SECONDS,
     BUSY_SKIP_MAX_SECONDS,
     CONTEXT_FULL_ERROR_CODE,
     FireDeps,
@@ -6227,13 +6227,15 @@ def _busy_until_check(
     )
     sched_store = Mock(list_runs=Mock(return_value=(runs, None)))
     conversation_store = Mock(get_session_activity=Mock(return_value=activity))
-    return build_busy_until(_deps(sched_store, conversation_store=conversation_store))
+    check = build_busy_until(_deps(sched_store, conversation_store=conversation_store))
+    # The scheduler passes the trigger's poll delay; these cases use its default.
+    return lambda task, now: check(task, now, TRIGGER_POLL_SECONDS)
 
 
 @pytest.mark.parametrize(
     ("session_mode", "live_status", "minutes_since_last_run", "wait_seconds"),
     [
-        pytest.param("continue", "running", 2, BUSY_RECHECK_SECONDS, id="turn-in-progress"),
+        pytest.param("continue", "running", 2, TRIGGER_POLL_SECONDS, id="turn-in-progress"),
         # Never later than ten minutes after the latest poll.
         pytest.param("continue", "waiting", 9, 60, id="waiting-on-approval-until-backstop"),
         pytest.param(
@@ -6308,7 +6310,7 @@ async def test_a_late_poll_counts_the_ten_minutes_from_the_current_time() -> Non
     # A Run now went out five minutes before this poll was due.
     check = _busy_until_check("running", due - 5 * 60)
     task = _task(session_mode="continue", session_id="sess_busy_check", next_run_at=due)
-    assert await check(task, due) == due + BUSY_RECHECK_SECONDS
+    assert await check(task, due) == due + TRIGGER_POLL_SECONDS
     # Dispatched half an hour late, the poll is sent even though the session looks busy.
     assert await check(task, due + 30 * 60) is None
 
@@ -6318,7 +6320,7 @@ async def test_the_ten_minutes_count_from_when_the_latest_poll_went_out() -> Non
     # The latest poll was due half an hour ago but only went out two minutes ago.
     check = _busy_until_check("running", due - 30 * 60, fired_at=due - 2 * 60)
     task = _task(session_mode="continue", session_id="sess_busy_check", next_run_at=due)
-    assert await check(task, due) == due + BUSY_RECHECK_SECONDS
+    assert await check(task, due) == due + TRIGGER_POLL_SECONDS
 
 
 async def test_the_ten_minutes_count_from_the_tasks_latest_firing() -> None:
@@ -6332,7 +6334,7 @@ async def test_the_ten_minutes_count_from_the_tasks_latest_firing() -> None:
         next_run_at=due,
         last_run_at=due - 2 * 60,
     )
-    assert await check(task, due) == due + BUSY_RECHECK_SECONDS
+    assert await check(task, due) == due + TRIGGER_POLL_SECONDS
 
 
 @pytest.mark.parametrize("status", ["scheduled", "starting"])
@@ -6341,13 +6343,13 @@ async def test_a_poll_still_being_delivered_counts_as_busy(status) -> None:
     # The session looks quiet, but the previous poll is still on its way, e.g. in a sandbox.
     check = _busy_until_check("idle", due - 60, fired_at=due - 60, status=status)
     task = _task(session_mode="continue", session_id="sess_busy_check", next_run_at=due)
-    assert await check(task, due) == due + BUSY_RECHECK_SECONDS
+    assert await check(task, due) == due + TRIGGER_POLL_SECONDS
 
 
 @pytest.mark.parametrize(
     ("pending", "wait_seconds"),
     [
-        pytest.param(1, BUSY_RECHECK_SECONDS, id="approval-pending"),
+        pytest.param(1, TRIGGER_POLL_SECONDS, id="approval-pending"),
         pytest.param(0, None, id="nothing-pending"),
     ],
 )
