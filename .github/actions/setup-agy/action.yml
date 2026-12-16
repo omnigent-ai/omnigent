@@ -10,9 +10,9 @@ runs:
     - uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@75d817057138bd2cf5cd5af1cd954fdaca12e03d
       with:
         harness: agy
-    # AGY_CLI_DISABLE_AUTO_UPDATE does not cover every agy launch: on Dec 16 the
-    # background updater replaced this binary with agy 1.5.32 mid-job, and later
-    # tests ran the unpinned build. A read-only install keeps every launch on the pin.
+    # The env var reaches only launches that keep it (`omnigent host --background`
+    # drops unlisted variables), and agy's background updater replaces this binary
+    # in place. A read-only install keeps every launch in the job on the pin.
     - name: Keep the pinned agy read-only
       shell: bash
       run: |
