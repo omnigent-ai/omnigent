@@ -282,15 +282,18 @@ class _TunneledWSConn:
             )
         return self
 
+    @property
+    def backlog_bounded(self) -> bool:
+        """Whether this channel bounds the viewer's backlog (terminal attaches only)."""
+        return self._max_buffered_bytes is not None
+
     async def wait_backlog_overflow(self) -> None:
         """Return once the viewer has fallen too far behind and its backlog was dropped.
 
-        Only bounded (terminal) channels ever return; the relay uses it to end an
-        attach whose send to a frozen viewer is still blocked.
+        Only a bounded channel overflows, so an unbounded one never returns. The relay
+        uses it to end an attach whose send to a frozen viewer is still blocked.
         """
         assert self._state is not None, "wait_backlog_overflow() called before __aenter__"
-        if self._max_buffered_bytes is None:
-            await asyncio.Event().wait()
         await self._state.overflowed.wait()
 
     async def _end_overflowed_channel(self, state: WSChannelState) -> None:

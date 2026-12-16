@@ -579,7 +579,8 @@ async def _shuttle_ws_frames(
         asyncio.create_task(_runner_to_browser()): "runner-to-client",
     }
     wait_backlog_overflow = getattr(runner_ws, "wait_backlog_overflow", None)
-    if callable(wait_backlog_overflow):
+    # Only a bounded (terminal) channel can overflow; an unbounded one gets no waiter.
+    if callable(wait_backlog_overflow) and getattr(runner_ws, "backlog_bounded", True):
         wait = cast(Callable[[], Awaitable[None]], wait_backlog_overflow)
         tasks[asyncio.create_task(_viewer_fell_behind(wait))] = "runner-to-client"
     try:
