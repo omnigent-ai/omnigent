@@ -218,24 +218,46 @@ describe("side-chat soft tabs", () => {
     expect(readSideChatNames("user_a", "session-a")).toEqual({});
   });
 
-  it("rekeying onto an open tab moves the name only if that tab has none", () => {
-    vi.spyOn(identity, "getCurrentUserId").mockReturnValue("user_a");
-    writeSessionWorkspaceState("session-a", { openSideChats: ["conv_unnamed", "conv_named"] });
-    const { result } = renderHook(() => useSideChats("session-a"));
-    act(() => result.current.rename("conv_named", "Kept"));
-    const pendingIds: string[] = [];
-    act(() => {
-      pendingIds.push(result.current.openPending(), result.current.openPending());
-    });
-    act(() => result.current.rename(pendingIds[0], "Moved"));
-    act(() => result.current.rename(pendingIds[1], "Dropped"));
+  it.each(["unchanged", "cleared", "closed", "renamed", "destination closed"])(
+    "rekeying onto an open tab moves the name only if that tab has none (%s)",
+    (otherWindowChange) => {
+      vi.spyOn(identity, "getCurrentUserId").mockReturnValue("user_a");
+      writeSessionWorkspaceState("session-a", { openSideChats: ["conv_unnamed", "conv_named"] });
+      const { result } = renderHook(() => useSideChats("session-a"));
+      act(() => result.current.rename("conv_named", "Kept"));
+      const pendingIds: string[] = [];
+      act(() => {
+        pendingIds.push(result.current.openPending(), result.current.openPending());
+      });
+      act(() => result.current.rename(pendingIds[0], "Moved"));
+      act(() => result.current.rename(pendingIds[1], "Dropped"));
+      const other = renderHook(() => useSideChats("session-a")).result;
+      for (const pendingId of pendingIds) {
+        if (otherWindowChange === "cleared") act(() => other.current.rename(pendingId, ""));
+        if (otherWindowChange === "closed") act(() => other.current.close(pendingId));
+        if (otherWindowChange === "renamed") act(() => other.current.rename(pendingId, "Fresh"));
+      }
+      if (otherWindowChange === "destination closed") {
+        act(() => other.current.close("conv_unnamed"));
+        act(() => other.current.close("conv_named"));
+      }
 
-    act(() => result.current.rekey(pendingIds[0], "conv_unnamed"));
-    act(() => result.current.rekey(pendingIds[1], "conv_named"));
-    expect(result.current.tabs).toEqual(["conv_unnamed", "conv_named"]);
-    expect(result.current.names).toEqual({ conv_unnamed: "Moved", conv_named: "Kept" });
-    expect(readSideChatNames("user_a", "session-a")).toEqual(result.current.names);
-  });
+      act(() => result.current.rekey(pendingIds[0], "conv_unnamed"));
+      act(() => result.current.rekey(pendingIds[1], "conv_named"));
+      const expectedNames =
+        otherWindowChange === "cleared" || otherWindowChange === "closed"
+          ? { conv_named: "Kept" }
+          : otherWindowChange === "destination closed"
+            ? { conv_unnamed: "Moved", conv_named: "Dropped" }
+            : {
+                conv_unnamed: otherWindowChange === "renamed" ? "Fresh" : "Moved",
+                conv_named: "Kept",
+              };
+      expect(result.current.tabs).toEqual(["conv_unnamed", "conv_named"]);
+      expect(result.current.names).toEqual(expectedNames);
+      expect(readSideChatNames("user_a", "session-a")).toEqual(expectedNames);
+    },
+  );
 
   it("refreshes names without remounting when accounts change or sign out", () => {
     const userId = vi.spyOn(identity, "getCurrentUserId").mockReturnValue("user_a");
@@ -462,6 +484,80 @@ describe("side-chat tabs when storage writes fail", () => {
     expect(readSideChatNames("user_a", "session-a")).toEqual(result.current.names);
   });
 
+  it.each(["cleared", "partial retry"])(
+    "recovers a fully failed rekey using only persisted transfer evidence (%s)",
+    (retry) => {
+      vi.spyOn(identity, "getCurrentUserId").mockReturnValue("user_a");
+      const { result } = renderHook(() => useSideChats("session-a"));
+      act(() => result.current.open("conv_real"));
+      let pendingId = "";
+      act(() => {
+        pendingId = result.current.openPending();
+      });
+      act(() => result.current.rename(pendingId, "Research"));
+      const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+        throw new DOMException("Quota exceeded", "QuotaExceededError");
+      });
+      act(() => result.current.rekey(pendingId, "conv_real"));
+      setItem.mockRestore();
+      if (retry === "partial retry") {
+        const write = Storage.prototype.setItem;
+        const nameWrite = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (
+          this: Storage,
+          key,
+          value,
+        ) {
+          if (key === sideChatNamesKey("user_a"))
+            throw new DOMException("Quota exceeded", "QuotaExceededError");
+          write.call(this, key, value);
+        });
+        act(() => result.current.open("conv_other"));
+        nameWrite.mockRestore();
+        act(() => result.current.select("conv_real"));
+      } else {
+        const other = renderHook(() => useSideChats("session-a")).result;
+        act(() => other.current.rename(pendingId, ""));
+        act(() => result.current.open("conv_other"));
+      }
+      const expectedNames = retry === "partial retry" ? { conv_real: "Research" } : {};
+      expect(result.current.names).toEqual(expectedNames);
+      expect(readSideChatNames("user_a", "session-a")).toEqual(expectedNames);
+      expect(result.current.tabs).toEqual(["conv_real", "conv_other"]);
+    },
+  );
+
+  it.each([SESSION_WORKSPACE_STATE_KEY, sideChatNamesKey("user_a")])(
+    "does not replay a rekey onto a destination another window closed (%s)",
+    (failedKey) => {
+      vi.spyOn(identity, "getCurrentUserId").mockReturnValue("user_a");
+      const { result } = renderHook(() => useSideChats("session-a"));
+      act(() => result.current.open("conv_real"));
+      let pendingId = "";
+      act(() => {
+        pendingId = result.current.openPending();
+      });
+      act(() => result.current.rename(pendingId, "Research"));
+      const write = Storage.prototype.setItem;
+      const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (
+        this: Storage,
+        key,
+        value,
+      ) {
+        if (key === failedKey) throw new DOMException("Quota exceeded", "QuotaExceededError");
+        write.call(this, key, value);
+      });
+      act(() => result.current.rekey(pendingId, "conv_real"));
+      setItem.mockRestore();
+      const other = renderHook(() => useSideChats("session-a")).result;
+      act(() => other.current.close("conv_real"));
+      act(() => result.current.open("conv_other"));
+      expect(result.current.tabs).not.toContain("conv_real");
+      expect(result.current.names).toEqual({});
+      expect(readSideChatNames("user_a", "session-a")).toEqual({});
+      expect(readSessionWorkspaceState("session-a").closedSideChats).toContain("conv_real");
+    },
+  );
+
   it.each([SESSION_WORKSPACE_STATE_KEY, sideChatNamesKey("user_a")])(
     "keep a pending tab's name when only %s refuses a rekey write",
     (failedKey) => {
@@ -483,16 +579,29 @@ describe("side-chat tabs when storage writes fail", () => {
       });
       act(() => result.current.rekey(pendingId, "conv_real"));
       expect(result.current.names).toEqual({ conv_real: "Research" });
+      setItem.mockImplementation(() => {
+        throw new DOMException("Quota exceeded", "QuotaExceededError");
+      });
+      act(() => result.current.select("conv_real"));
+      expect(result.current.names).toEqual({ conv_real: "Research" });
       setItem.mockRestore();
 
       const other = renderHook(() => useSideChats("session-a"));
       act(() => other.result.current.open("conv_other"));
       act(() => other.result.current.rename("conv_other", "Notes"));
       act(() => result.current.select("conv_real"));
-      unmount();
       const reloaded = renderHook(() => useSideChats("session-a"));
       expect(reloaded.result.current.names).toEqual({ conv_real: "Research", conv_other: "Notes" });
       expect(reloaded.result.current.tabs).toEqual(["conv_real", "conv_other"]);
+      act(() => other.result.current.rename("conv_real", "Fresh"));
+      act(() => result.current.select("conv_other"));
+      expect(result.current.names).toEqual({ conv_real: "Fresh", conv_other: "Notes" });
+      act(() => other.result.current.close("conv_real"));
+      act(() => result.current.select("conv_other"));
+      expect(result.current.tabs).toEqual(["conv_other"]);
+      expect(result.current.names).toEqual({ conv_other: "Notes" });
+      expect(readSideChatNames("user_a", "session-a")).toEqual({ conv_other: "Notes" });
+      unmount();
     },
   );
 

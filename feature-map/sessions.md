@@ -2072,9 +2072,10 @@ feature overrides cannot enable unavailable ticket routes.
   double-tap on a phone. `web/src/hooks/useSideChats.test.tsx` checks blank
   names, same-mount identity changes, an older client's store rewrite,
   pending-tab creation (including onto an already-open tab, named or not),
-  delayed creation across identity changes or navigation, recovery when only
-  one storage write succeeds, reload and close; `web/src/lib/sideChatNames.test.ts`
-  checks the stored format. To see it in the
+  another window clearing, closing or renaming tabs, and delayed creation across
+  identity changes or navigation. Storage-failure cases cover both partial-write
+  directions, fully failed writes, later destination closure and successful retry;
+  `web/src/lib/sideChatNames.test.ts` checks the stored format. To see it in the
   app, start two side chats, rename one by double-click and the other from its
   tab menu, reload, and expect both names.
 - **`side-chat-quotes`, desktop Ask in side chat and Reply:**

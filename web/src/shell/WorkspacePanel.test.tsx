@@ -2963,6 +2963,8 @@ describe("WorkspacePanel mobile side chats", () => {
 
       const input = await startRename("Side chat 2");
       await waitFor(() => expect(input).toHaveFocus());
+      // Drawer completion and cancellation are covered by the creation journeys.
+      if (entry === "drawer double-click") return;
       fireEvent.change(input, { target: { value: "Auth bug" } });
       fireEvent.keyDown(input, { key: "Enter" });
 

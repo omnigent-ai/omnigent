@@ -24,7 +24,9 @@ interface SideChatTabsState {
   names: Record<string, string>;
 }
 
-type TabsChange = (current: SideChatTabsState, viewerId: string | null) => SideChatTabsState;
+type TabsChange = ((current: SideChatTabsState, viewerId: string | null) => SideChatTabsState) & {
+  afterSave?: (savedTabs: boolean, savedNames: boolean) => void;
+};
 
 const MAX_UNSAVED_CHANGES = 50;
 
@@ -84,8 +86,8 @@ export function useSideChats(conversationId: string) {
     if (renaming) renamingTab.current = tabId;
     else if (renamingTab.current === tabId) renamingTab.current = null;
   }, []);
-  const openState = useRef({ conversationId, viewerId, state });
-  openState.current = { conversationId, viewerId, state };
+  const openConversationId = useRef(conversationId);
+  openConversationId.current = conversationId;
   useEffect(() => {
     unsaved.current = null;
   }, [conversationId]);
@@ -111,6 +113,7 @@ export function useSideChats(conversationId: string) {
         currentViewerId === null ||
         saveSideChatNames(currentViewerId, conversationId, namesForTabs(next.names, next.tabs));
       const saved = savedTabs && savedNames;
+      for (const change of changes) change.afterSave?.(savedTabs, savedNames);
       // Past the cap, keep only the result so a long storage outage can't grow the replay.
       const kept: TabsChange[] =
         changes.length > MAX_UNSAVED_CHANGES
@@ -121,7 +124,7 @@ export function useSideChats(conversationId: string) {
               }),
             ]
           : changes;
-      if (openState.current.conversationId === conversationId) {
+      if (openConversationId.current === conversationId) {
         unsaved.current = saved ? null : { conversationId, changes: kept };
         setState(next);
       }
@@ -194,37 +197,45 @@ export function useSideChats(conversationId: string) {
    *  already a tab, the pending one is just dropped. */
   const rekey = useCallback(
     (oldId: string, newId: string) => {
-      const namingViewerId = getCurrentUserId();
-      const context = openState.current;
-      const openTabsState =
-        context.conversationId === conversationId
-          ? context.state
-          : readSideChatTabsState(conversationId, namingViewerId);
-      const pendingEditor = renamingTab.current === oldId;
-      if (
-        context.conversationId === conversationId &&
-        openTabsState.tabs.includes(oldId) &&
-        (!openTabsState.tabs.includes(newId) || pendingEditor)
-      ) {
-        // A live pending editor takes precedence over an already-open destination.
-        tabKeys.current.set(newId, tabKeys.current.get(oldId) ?? oldId);
-        if (pendingEditor) renamingTab.current = newId;
-      }
-      // Keep the name in the replay closure if only one storage write succeeds.
-      const openNames =
-        context.viewerId === namingViewerId
-          ? openTabsState.names
-          : readSideChatNames(namingViewerId, conversationId);
-      const pendingName = openTabsState.tabs.includes(oldId) ? openNames[oldId] : undefined;
-      update((current, accountId) => {
-        const fallbackName = accountId === namingViewerId ? pendingName : undefined;
+      // Only a partial save can justify replaying a name absent from fresh storage.
+      let partialSave = false;
+      let replay:
+        | { accountId: string | null; name: string | undefined; destinationClosed: boolean }
+        | null
+        | undefined;
+      const change: TabsChange = (current, accountId) => {
+        if (replay === null) return current;
+        const destinationClosed = current.closed.includes(newId);
+        // A newer close wins over retrying creation while the old ID is still stored.
+        if (replay !== undefined && !replay.destinationClosed && destinationClosed) {
+          replay = null;
+          return current;
+        }
+        const fallbackName =
+          partialSave && replay?.accountId === accountId ? replay.name : undefined;
         const index = current.tabs.indexOf(oldId);
         if (index === -1 && (fallbackName === undefined || !current.tabs.includes(newId))) {
+          replay = null;
           return current;
+        }
+        const pendingEditor = renamingTab.current === oldId;
+        if (
+          index !== -1 &&
+          openConversationId.current === conversationId &&
+          (!current.tabs.includes(newId) || pendingEditor)
+        ) {
+          // A live pending editor takes precedence over an already-open destination.
+          tabKeys.current.set(newId, tabKeys.current.get(oldId) ?? oldId);
+          if (pendingEditor) renamingTab.current = newId;
         }
         const selected = current.selected === oldId ? newId : current.selected;
         // A name given to the pending tab follows it to the real child.
         const oldName = current.names[oldId] ?? fallbackName;
+        replay = {
+          accountId,
+          name: current.names[newId] === undefined ? oldName : undefined,
+          destinationClosed,
+        };
         const names =
           oldName === undefined || current.names[newId] !== undefined
             ? withoutName(current.names, oldId)
@@ -235,7 +246,11 @@ export function useSideChats(conversationId: string) {
         const tabs = [...current.tabs];
         tabs[index] = newId;
         return { ...current, tabs, selected, names };
-      });
+      };
+      change.afterSave = (savedTabs, savedNames) => {
+        partialSave ||= savedTabs !== savedNames;
+      };
+      update(change);
     },
     [conversationId, update],
   );
