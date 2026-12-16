@@ -906,8 +906,9 @@ the header menu), and each place is a separate entry point.
   them. If the proposals fail to load, the alert's **Try again** reads them again
   and lists them. Proposals still listed after an Accept are marked as predating
   it and can't be accepted (`web/src/projectHome/FactoryMandateDialog.test.tsx`).
-  One a newer proposal from the same session replaced offers only **Dismiss**, as
-  in the chat card, and the server refuses to accept it.
+  When a session proposes again, the server resolves its earlier waiting proposal as
+  replaced, so only the newest is listed and counted, and the owner has nothing to
+  dismiss. One an older server still lists as replaced is left out too.
   While proposals wait, the owner and Managers see their count on the menu's
   **Edit mandate** and on Rules → Mandate's **Edit mandate**, and a dot on ⋯; the
   count re-reads every minute and clears as each one is accepted or dismissed.
@@ -917,10 +918,11 @@ the header menu), and each place is a separate entry point.
   project, shows it rendered with **What changed** (not for a first mandate), and
   lets the owner and Managers **Accept**, **Edit** then **Save as mandate**, or
   **Dismiss**; others read it. It reads Waiting for review, Replaced by a newer
-  proposal (Dismiss only), Accepted, Accepted with edits (pointing to Edit mandate),
-  Dismissed, or No longer waiting; once resolved its text folds under **Proposed
-  text**. An edit closed because the proposal was replaced or resolved elsewhere
-  offers **Copy your edits**. Outcomes are kept 30 days. An invalid block, or an
+  proposal, Accepted, Accepted with edits (pointing to Edit mandate), Dismissed, or
+  No longer waiting; once resolved, replaced included, it offers no actions and its
+  text folds under **Proposed text**. An edit closed because the proposal was
+  replaced or resolved elsewhere offers **Copy your edits**. Outcomes are kept 30
+  days. An invalid block, or an
   id unknown to the project, stays a code block, and the `mandate_propose` call
   stays a tool row
   (`web/src/components/blocks/MandateProposalCard.test.tsx`). Resolving it in either
