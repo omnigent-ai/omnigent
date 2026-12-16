@@ -1433,6 +1433,60 @@ def _latest_message_items_query(
     )
 
 
+# Side chats and children a sandbox retirement reads per run; more refuses (fails closed).
+_SATELLITE_LIMIT = 100
+
+
+def _active_satellite(
+    main: Session,
+    conv_session: Session,
+    satellite_ids: list[str],
+    idle_before: int,
+    live_codes: list[int],
+) -> bool:
+    """Whether a side chat or child in *satellite_ids* is live, recent, or has pending input.
+
+    Stored live status is read from the main database, and ``updated_at`` and pending input
+    from the conversation database, where those rows live in a split deployment. Each query
+    is bounded by the id list and uses the primary key.
+    """
+    if not satellite_ids:
+        return False
+    workspace = current_workspace_id()
+    live = main.scalar(
+        select(SqlConversationMetadata.id)
+        .where(
+            SqlConversationMetadata.workspace_id == workspace,
+            SqlConversationMetadata.id.in_(satellite_ids),
+            SqlConversationMetadata.live_status.in_(live_codes),
+        )
+        .limit(1)
+    )
+    if live is not None:
+        return True
+    recent = conv_session.scalar(
+        select(SqlConversation.id)
+        .where(
+            SqlConversation.workspace_id == workspace,
+            SqlConversation.id.in_(satellite_ids),
+            SqlConversation.updated_at > idle_before,
+        )
+        .limit(1)
+    )
+    if recent is not None:
+        return True
+    pending = conv_session.scalar(
+        select(SqlConversationItem.conversation_id)
+        .where(
+            SqlConversationItem.workspace_id == workspace,
+            SqlConversationItem.conversation_id.in_(satellite_ids),
+            SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
+        )
+        .limit(1)
+    )
+    return pending is not None
+
+
 class SqlAlchemyConversationStore(ConversationStore):
     """
     SQLAlchemy-backed implementation of :class:`ConversationStore`.
@@ -2596,10 +2650,11 @@ class SqlAlchemyConversationStore(ConversationStore):
         Returns ``None`` (nothing changed) unless the host still has the same sandbox
         generation and is not already a tombstone, and, when the session is still bound to
         it: its ``updated_at`` equals *observed_updated_at* and is at most *idle_before*; its
-        stored live status is neither running nor waiting; and it has no pending input. In
-        either case it also refuses when a side chat, a sub-agent child, another session, or
-        a retained task still uses the host. Children and side chats run on the parent's
-        runner without a host binding, so only these checks see them.
+        stored live status is neither running nor waiting; and it has no pending input. It
+        also refuses when another session or a retained task still uses the host, or when a
+        side chat or sub-agent child of the session is live, was updated after *idle_before*,
+        or has pending input. Side chats and children run on the parent's runner without a
+        host binding, so only these checks see them. An idle one does not block.
 
         The tombstone keeps the sandbox ids and clears every host binding in the same
         commit, so teardown responsibility is recorded before any provider call.
@@ -2612,10 +2667,10 @@ class SqlAlchemyConversationStore(ConversationStore):
         :returns: The tombstone to terminate, or ``None``.
         """
         same_engine = self._conv_engine is self._engine
-        live_codes = {
+        live_codes = [
             encode_session_live_status("running"),
             encode_session_live_status("waiting"),
-        }
+        ]
         with self._session_immediate("retire_idle_run_sandbox") as main:
             host = main.execute(
                 select(SqlHost)
@@ -2648,16 +2703,20 @@ class SqlAlchemyConversationStore(ConversationStore):
                 observed_updated_at is None or meta is None or meta.live_status in live_codes
             ):
                 return None
+            # Side chat ids come from the main database; their rows are read below.
+            side_chat_ids: list[str] = []
             if conversation_id is not None:
-                side_chat = main.scalar(
-                    select(SqlConversationMetadata.id)
-                    .where(
-                        SqlConversationMetadata.workspace_id == current_workspace_id(),
-                        SqlConversationMetadata.side_chat_parent_id == conversation_id,
+                side_chat_ids = list(
+                    main.scalars(
+                        select(SqlConversationMetadata.id)
+                        .where(
+                            SqlConversationMetadata.workspace_id == current_workspace_id(),
+                            SqlConversationMetadata.side_chat_parent_id == conversation_id,
+                        )
+                        .limit(_SATELLITE_LIMIT + 1)
                     )
-                    .limit(1)
                 )
-                if side_chat is not None:
+                if len(side_chat_ids) > _SATELLITE_LIMIT:
                     return None
             conversation_context = (
                 nullcontext(main)
@@ -2692,15 +2751,23 @@ class SqlAlchemyConversationStore(ConversationStore):
                         )
                         if pending is not None:
                             return None
-                    child = conv_session.scalar(
-                        select(SqlConversation.id)
-                        .where(
-                            SqlConversation.workspace_id == current_workspace_id(),
-                            SqlConversation.parent_conversation_id == conversation_id,
+                    if _active_satellite(
+                        main, conv_session, side_chat_ids, idle_before, live_codes
+                    ):
+                        return None
+                    child_ids = list(
+                        conv_session.scalars(
+                            select(SqlConversation.id)
+                            .where(
+                                SqlConversation.workspace_id == current_workspace_id(),
+                                SqlConversation.parent_conversation_id == conversation_id,
+                            )
+                            .limit(_SATELLITE_LIMIT + 1)
                         )
-                        .limit(1)
                     )
-                    if child is not None:
+                    if len(child_ids) > _SATELLITE_LIMIT:
+                        return None
+                    if _active_satellite(main, conv_session, child_ids, idle_before, live_codes):
                         return None
                 if host_has_bindings_in_session(
                     main, host, except_conversation_id=conversation_id

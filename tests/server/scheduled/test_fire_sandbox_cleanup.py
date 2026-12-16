@@ -532,32 +532,55 @@ async def test_enabled_flag_reads_and_tears_down_the_same_fixture(env, store) ->
 # ── Indirect sandbox users and split databases ───────────────────────────────
 
 
-async def test_a_host_less_side_chat_keeps_the_sandbox(env, store) -> None:
+def _satellite(env: Any, conversation: str, kind: str, state: str) -> str:
+    """A side chat or sub-agent child of *conversation*, in the given activity *state*.
+
+    Children and side chats have no host binding; they run on the parent's runner.
+    """
+    if kind == "side_chat":
+        satellite = env.conversations.create_conversation(side_chat_parent_id=conversation).id
+    else:
+        satellite = env.conversations.create_conversation(
+            parent_conversation_id=conversation, title="child"
+        ).id
+    if state == "live":
+        env.conversations.set_session_live_status(satellite, "running")
+    if state == "pending":
+        _queue_pending_input(env, satellite)
+    if state != "recent":
+        _age(env, satellite, 3600)  # queuing input advances updated_at, so age it after
+    return satellite
+
+
+@pytest.mark.parametrize(
+    ("kind", "state", "blocks"),
+    [
+        ("side_chat", "idle", False),
+        ("child", "idle", False),
+        ("side_chat", "live", True),
+        ("child", "live", True),
+        ("child", "recent", True),
+        ("child", "pending", True),
+    ],
+)
+async def test_a_side_chat_or_child_blocks_only_while_it_is_active(
+    env, store, kind: str, state: str, blocks: bool
+) -> None:
     task = _task(store)
     host = _managed_host(env)
     conversation = _session(env, host.host_id)
     _run(store, task, conversation, scheduled_at=1000)
-    # A side chat runs on the parent's runner and has no host binding of its own.
-    env.conversations.create_conversation(side_chat_parent_id=conversation)
+    _satellite(env, conversation, kind, state)
 
     await fire_mod._free_earlier_run_sandboxes(_deps(env), task, _current_run(env, task).id)
 
-    assert _kept(env, host)
-    assert env.launcher.terminated == []
-
-
-async def test_an_active_child_keeps_the_sandbox(env, store) -> None:
-    task = _task(store)
-    host = _managed_host(env)
-    conversation = _session(env, host.host_id)
-    _run(store, task, conversation, scheduled_at=1000)
-    # A sub-agent child shares the parent's runner and has no host binding of its own.
-    env.conversations.create_conversation(parent_conversation_id=conversation, title="child")
-
-    await fire_mod._free_earlier_run_sandboxes(_deps(env), task, _current_run(env, task).id)
-
-    assert _kept(env, host)
-    assert env.launcher.terminated == []
+    if blocks:
+        assert _kept(env, host)
+        assert env.launcher.terminated == []
+    else:
+        # An idle side chat or child runs on the parent's runner, so a later message to it gets
+        # the same no-fresh-sandbox outcome as the parent. The run is torn down like an idle one.
+        assert env.launcher.terminated == [host.sandbox_id]
 
 
 async def test_split_databases_retire_an_idle_run_and_keep_a_recent_one(
@@ -576,3 +599,21 @@ async def test_split_databases_retire_an_idle_run_and_keep_a_recent_one(
 
     assert env.launcher.terminated == [idle_host.sandbox_id]
     assert _kept(env, recent_host)
+
+
+async def test_split_databases_keep_the_sandbox_for_a_recently_updated_child(
+    db_uri, store, tmp_path
+) -> None:
+    """A child's ``updated_at`` lives in the conversation database; the check reads it there."""
+    conversation_db_uri = f"sqlite:///{tmp_path / 'conversations.db'}"
+    env = _make_env(db_uri, store, _ControlledLauncher(), conversation_db_uri=conversation_db_uri)
+    task = _task(store)
+    host = _managed_host(env)
+    conversation = _session(env, host.host_id)
+    _run(store, task, conversation, scheduled_at=1000)
+    _satellite(env, conversation, "child", "recent")
+
+    await fire_mod._free_earlier_run_sandboxes(_deps(env), task, _current_run(env, task).id)
+
+    assert _kept(env, host)
+    assert env.launcher.terminated == []
