@@ -275,7 +275,7 @@ the header menu), and each place is a separate entry point.
   first listed role. Additional reviewers must be roles created by a person.
   The Lead's own session can also choose them, once, with its `reviewer_set`
   tool while no one has chosen them, as `/setup-project` does. Once a person has
-  set or cleared them, changing them stays with the owner.
+  set or cleared them, or deleted a reviewing role, changing them stays with the owner.
   Removing one preserves the remaining order. With an automatic review stage,
   removing all shows **No reviewer set** because automatic handoffs need an
   explicit role; a project without that stage shows **Project owner only**.

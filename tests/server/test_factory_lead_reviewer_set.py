@@ -117,6 +117,31 @@ async def test_a_choice_the_owner_made_stays_theirs_even_once_cleared(
     assert _reviewer(client, project) is None
 
 
+async def test_the_owner_deleting_the_reviewer_the_lead_chose_keeps_the_choice_theirs(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+) -> None:
+    """Only a person deletes a role. Deleting the reviewer the Lead chose leaves none set,
+    and the Lead may not choose again."""
+    client, project, role, lead = await _team(client_for, db_uri)
+    failed, created = await _call(
+        client, lead, "identity_create", name="Code Reviewer", instructions="Review changes."
+    )
+    assert not failed, created
+    failed, chosen = await _call(client, lead, "reviewer_set", identity_ids=[created["id"]])
+    assert not failed, chosen
+    deleted = await client.delete(
+        f"/v1/projects/{project}/identities/{created['id']}", headers=HEADERS
+    )
+    assert deleted.status_code == 200, deleted.text
+    assert _reviewer(client, project) is None
+    failed, message = await _call(
+        client, lead, "reviewer_set", identity_ids=[api_identity_id(role)], parse_json=False
+    )
+    assert failed and "already been chosen" in message, message
+    assert _reviewer(client, project) is None
+
+
 async def test_the_router_check_reuses_the_session_it_read(
     client_for: Any,  # noqa: F811
     db_uri: str,

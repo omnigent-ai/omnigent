@@ -481,6 +481,8 @@ def _forget_identity(session: Session, project: SqlProject, identity_id: str) ->
                 settings.pop(key, None)
             else:
                 settings[key] = value
+        # Only a person deletes a role, so dropping a reviewer is a person's choice too.
+        settings[REVIEWERS_CHOSEN_SETTING] = True
         named = True
     if named or normalized:
         config[FACTORY_CONFIG_KEY] = settings
