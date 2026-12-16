@@ -349,7 +349,15 @@ def test_more_check_runs_than_it_probes_always_reads(github: FakeGitHub) -> None
 
     github.check_runs = 501
     github.change(_checks(github.head))
-    assert [_read()["read"] for _ in range(3)] == [4, 5, 6]
+    assert _read()["read"] == 4
+    # Too many to probe for this head: each poll reads, and sends no REST request it pays for.
+    github.calls.clear()
+    assert [_read()["read"] for _ in range(3)] == [5, 6, 7]
+    assert github.probes() == []
+    # A push brings a head whose check runs may fit again: it's probed from then on.
+    github.head = "c" * 40
+    github.check_runs = 3
+    assert [_read()["read"] for _ in range(3)] == [8, 9, 9]
 
 
 @pytest.mark.parametrize(
@@ -420,3 +428,21 @@ def test_all_probes_share_one_budget_and_run_at_once(
         # The read keeps its own deadline, and a probe's cut doesn't mark it timed out.
         assert github_resource._gh_deadline.get() is not None
         assert not github_resource._gh_timed_out.get()
+
+
+def test_a_polled_head_with_too_many_check_runs_stays_recent(
+    github: FakeGitHub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    github.check_runs = 501
+    _warm(github)
+    assert github_etag_reads._kept[next(iter(github_etag_reads._kept))].too_many_check_runs
+    monkeypatch.setattr(github_etag_reads, "_KEPT_LIMIT", 2)
+    # Another PR's read is kept after the mark; polling the marked PR again makes it recent.
+    other = github_etag_reads.Pass(("other", ""), github_etag_reads.generation(), None, {}, None)
+    github_etag_reads.keep(other, {"number": 8}, "b" * 40)
+    _read()
+    third = github_etag_reads.Pass(("third", ""), github_etag_reads.generation(), None, {}, None)
+    github_etag_reads.keep(third, {"number": 9}, "b" * 40)
+
+    # The idle entry goes first, not the mark polled a moment ago.
+    assert [key[0] for key in github_etag_reads._kept] == [_URL, "third"]

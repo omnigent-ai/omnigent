@@ -2077,8 +2077,9 @@ def _pr_json_outcome(
 _ENTITY_TAG = re.compile(r'(?:W/)?"[\x21\x23-\x7e]*"')
 _HTTP_STATUS = re.compile(r"HTTP/[0-9.]+ (\d{3})")
 _MAX_ETAG_LENGTH = 512
-# All of a read's probes run at once and share this budget, and none run when less of the
-# read's deadline is left, so slow REST answers cost the read at most this, never its own time.
+# All of a read's probes run at once within this budget, which comes out of the read's own
+# deadline; none run when less than twice it is left, so slow REST answers can delay the read
+# by up to this and leave it at least this much of its deadline.
 _PROBE_TIMEOUT_SECONDS = 3.0
 _PROBE_MIN_DEADLINE_SECONDS = 2 * _PROBE_TIMEOUT_SECONDS
 
