@@ -1492,6 +1492,35 @@ describe("host model check answers", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
+  it("drops a re-ask that a retry cancels while it waits out the rate-limit window", async () => {
+    vi.spyOn(Math, "random").mockReturnValue(0.5);
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    fetchMock.mockResolvedValueOnce(failed(5)).mockResolvedValue(checking(5));
+    const { result } = renderHook(
+      () => ({
+        options: useHostModelOptions("host_1", "claude-native"),
+        retry: useRetryHostModelCheck("host_1", "claude-native"),
+      }),
+      { wrapper },
+    );
+    await waitFor(() =>
+      expect(result.current.options.error).toBeInstanceOf(HostModelCatalogUnavailable),
+    );
+    noteRateLimited(30_000);
+    // The ordinary re-ask comes due inside the window and waits there.
+    await act(async () => vi.advanceTimersByTimeAsync(10_000));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    act(() => result.current.retry());
+    await act(async () => vi.advanceTimersByTimeAsync(21_000));
+    // Once the window ends, only the retry's own request goes out.
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    await act(async () => vi.advanceTimersByTimeAsync(1_000));
+    expect(fetchMock.mock.calls.map((call) => call[0])).toEqual([
+      CATALOG_URL,
+      `${CATALOG_URL}?refresh=true`,
+    ]);
+  });
+
   it("keeps asking for the check when the server turns the retry away with 429", async () => {
     vi.spyOn(Math, "random").mockReturnValue(0.5);
     vi.useFakeTimers({ shouldAdvanceTime: true });

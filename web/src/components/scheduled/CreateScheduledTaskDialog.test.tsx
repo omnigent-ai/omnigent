@@ -80,7 +80,8 @@ vi.mock("@/lib/mcpRegistry", () => ({
 // useHostModelOptions is consumed by the ModelEffortFields sub-form (model
 // dropdown source). Returning no data makes it fall back to the static Claude
 // alias list, which is what a no-host-pinned scheduled task uses anyway.
-vi.mock("@/hooks/useHosts", () => ({
+vi.mock("@/hooks/useHosts", async (original) => ({
+  isHostModelCheckPending: (await original<typeof hostsHook>()).isHostModelCheckPending,
   useHosts: vi.fn(),
   useHostModelOptions: vi.fn(() => ({ data: undefined })),
 }));

@@ -57,7 +57,12 @@ import { partitionAgentsByKind } from "@/lib/agentGrouping";
 import { useSessionAgent } from "@/hooks/useAgents";
 import { useSession } from "@/hooks/useSession";
 import type { NativeModelOption, Session } from "@/lib/types";
-import { useHosts, useHostModelOptions, type Host } from "@/hooks/useHosts";
+import {
+  isHostModelCheckPending,
+  useHosts,
+  useHostModelOptions,
+  type Host,
+} from "@/hooks/useHosts";
 import {
   newSandboxModelOptions,
   noReachableModelsMessage,
@@ -326,7 +331,8 @@ export function useForkRunConfig({
     showModel && selectedHostId !== null && modelCatalog === undefined,
   );
   const catalogOptions = modelCatalog?.options ?? hostCatalog.data;
-  const modelsLoading = modelCatalog?.loading ?? hostCatalog.isLoading;
+  const modelsLoading =
+    modelCatalog?.loading ?? (hostCatalog.isLoading || isHostModelCheckPending(hostCatalog.error));
   const modelOptions = useMemo(
     () =>
       (catalogOptions ?? []).map((option) => ({

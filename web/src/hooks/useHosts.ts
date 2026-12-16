@@ -266,6 +266,11 @@ const HOST_MODEL_CATALOG_MESSAGES: Record<HostModelCatalogStatus, string> = {
   unsupported: "Uses the default model.",
 };
 
+/** Whether *error* says the host is still checking: show it as loading, not a failure. */
+export function isHostModelCheckPending(error: unknown): boolean {
+  return error instanceof HostModelCatalogUnavailable && error.status === "pending";
+}
+
 /**
  * When to ask a host again after it answered without a catalog.
  *
@@ -291,24 +296,25 @@ export function hostModelCheckRecheckMs(
 }
 
 /** Wait until the page's rate-limit window ends, including extensions made meanwhile. */
-async function waitOutRateLimitWindow(): Promise<void> {
+async function waitOutRateLimitWindow(signal?: AbortSignal): Promise<void> {
   const throttledMs = rateLimitWaitMs();
-  if (throttledMs <= 0) return;
-  await waitUnlessAborted(throttledMs, []);
-  return waitOutRateLimitWindow();
+  if (throttledMs <= 0 || signal?.aborted) return;
+  await waitUnlessAborted(throttledMs, [signal]);
+  return waitOutRateLimitWindow(signal);
 }
 
 async function fetchHostModelOptions(
   hostId: string,
   harness: string,
-  { refresh = false }: { refresh?: boolean } = {},
+  { refresh = false, signal }: { refresh?: boolean; signal?: AbortSignal } = {},
 ): Promise<NativeModelOption[]> {
-  // Never ask inside the page's rate-limit window.
-  if (rateLimitWaitMs() > 0) await waitOutRateLimitWindow();
+  // Never ask inside the page's rate-limit window, nor once the lookup is cancelled.
+  if (rateLimitWaitMs() > 0) await waitOutRateLimitWindow(signal);
+  signal?.throwIfAborted();
   const res = await authenticatedFetch(
     `/v1/hosts/${encodeURIComponent(hostId)}/harnesses/${encodeURIComponent(harness)}/model-options${refresh ? "?refresh=true" : ""}`,
     // This hook re-asks after "still checking"; without the header the server waits.
-    { headers: { "X-Omnigent-Accepts-Pending": "1" } },
+    { headers: { "X-Omnigent-Accepts-Pending": "1" }, signal },
   );
   if (!res.ok) {
     let detail = `${res.status} ${res.statusText}`;
@@ -360,6 +366,18 @@ function lastModelCatalogErrorsFor(queryClient: QueryClient): Map<string, Error>
   return errors;
 }
 
+// The lookup running for each host and harness, so a retry can stop the one it replaces.
+const modelLookups = new WeakMap<QueryClient, Map<string, AbortController>>();
+
+function modelLookupsFor(queryClient: QueryClient): Map<string, AbortController> {
+  let lookups = modelLookups.get(queryClient);
+  if (!lookups) {
+    lookups = new Map();
+    modelLookups.set(queryClient, lookups);
+  }
+  return lookups;
+}
+
 function forcedModelChecksFor(queryClient: QueryClient): Set<string> {
   let forced = forcedModelChecks.get(queryClient);
   if (!forced) {
@@ -389,7 +407,9 @@ export function useRetryHostModelCheck(hostId: string | null, harness: string): 
     if (forced.has(forcedKey)) return;
     forced.add(forcedKey);
     // A catalog-less query joins a poll in flight rather than restarting it, so
-    // drop that poll first; the retry's own request then goes out right away.
+    // drop that poll first, even one still waiting out a rate limit; the retry's
+    // own request then goes out right away.
+    modelLookupsFor(queryClient).get(forcedKey)?.abort();
     void queryClient
       .cancelQueries({ queryKey, exact: true })
       .then(() => queryClient.refetchQueries({ queryKey, exact: true }));
@@ -435,17 +455,28 @@ export function useHostModelOptions(
     queryFn: async () => {
       const forced = forcedModelChecksFor(queryClient);
       const refresh = forced.has(forcedKey);
+      const lookups = modelLookupsFor(queryClient);
+      const lookup = new AbortController();
+      const { signal } = lookup;
+      lookups.set(forcedKey, lookup);
       let delivered = true;
       try {
-        const models = await fetchHostModelOptions(hostId as string, harness, { refresh });
+        const models = await fetchHostModelOptions(hostId as string, harness, { refresh, signal });
+        signal.throwIfAborted();
         lastModelCatalogErrorsFor(queryClient).delete(forcedKey);
         return models;
       } catch (error) {
+        // A lookup a retry replaced leaves the shared bookkeeping to the retry.
+        if (signal.aborted) {
+          delivered = false;
+          throw error;
+        }
         if (error instanceof Error) lastModelCatalogErrorsFor(queryClient).set(forcedKey, error);
         // A 429 never reached the host, so the retry still has to ask for the check.
         delivered = !(error instanceof ApiError && error.status === 429);
         throw error;
       } finally {
+        if (lookups.get(forcedKey) === lookup) lookups.delete(forcedKey);
         // One forced request per retry; the polls after it observe the check it started.
         if (refresh && delivered) forced.delete(forcedKey);
       }
@@ -459,9 +490,7 @@ export function useHostModelOptions(
     refetchInterval: (catalogQuery) => {
       const { error } = catalogQuery.state;
       // Every enabled lookup follows "still checking" to its outcome, polling or not.
-      const stillChecking =
-        error instanceof HostModelCatalogUnavailable && error.status === "pending";
-      if (enabled && hostId !== null && stillChecking) {
+      if (enabled && hostId !== null && isHostModelCheckPending(error)) {
         return hostModelCheckRecheckMs(error) as number;
       }
       if (!canRefresh) return false;
