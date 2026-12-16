@@ -9,11 +9,21 @@ import { QUERY_QUICK_RETRIES, readTransientReadRetriesFrom, shouldRetryQuery } f
 import { noteRateLimited, resetRateLimitWindowForTests } from "./throttleWindow";
 import { startTransientReadRecovery } from "./transientReadRecovery";
 
-const flag = vi.hoisted(() => ({ on: true }));
+const flag = vi.hoisted(() => ({ on: true, listeners: new Set<() => void>() }));
 vi.mock("./capabilities", async (importOriginal) => ({
   ...(await importOriginal<typeof CapabilitiesModule>()),
   transientReadRetriesEnabled: () => flag.on,
+  subscribeServerInfo: (listener: () => void) => {
+    flag.listeners.add(listener);
+    return () => flag.listeners.delete(listener);
+  },
 }));
+
+/** Turn the flag on or off the way new server info does. */
+function setFlag(on: boolean) {
+  flag.on = on;
+  for (const listener of flag.listeners) listener();
+}
 
 // A pass comes after the budget's capped wait: 30 s, jittered to 15–45 s (30 s here).
 const PASS_MS = 30_000;
@@ -30,6 +40,7 @@ beforeEach(() => {
   vi.useFakeTimers();
   vi.spyOn(Math, "random").mockReturnValue(0.5);
   flag.on = true;
+  flag.listeners.clear();
   // The queries' own retries keep the quick count, so a read gives up after GAVE_UP tries.
   readTransientReadRetriesFrom(() => false);
   client = new QueryClient({
@@ -155,10 +166,10 @@ describe("startTransientReadRecovery", () => {
     const b = onScreen("b", badGateway);
     await settle(GIVE_UP_MS);
     // Hold the first pass, so both reads are due at the next one.
-    flag.on = false;
+    setFlag(false);
     await settle(PASS_MS);
-    flag.on = true;
     gone = true;
+    setFlag(true);
     await settle(PASS_MS);
     expect(a).toHaveBeenCalledTimes(GAVE_UP + 1);
     expect(b).toHaveBeenCalledTimes(GAVE_UP);
@@ -277,17 +288,32 @@ describe("startTransientReadRecovery", () => {
     });
     await settle(3 * PASS_MS);
     expect(read).toHaveBeenCalledTimes(GAVE_UP);
-    flag.on = true;
     up = true;
+    setFlag(true);
     await settle(PASS_MS);
     expect(client.getQueryData(["list"])).toBe("data");
   });
 
-  it("does nothing with transient_read_retries off", async () => {
+  it("does nothing with transient_read_retries off, and keeps no timer", async () => {
     flag.on = false;
+    const scans = vi.spyOn(client.getQueryCache(), "findAll");
     const read = onScreen("list", badGateway);
     await settle(3 * PASS_MS);
     expect(read).toHaveBeenCalledTimes(GAVE_UP);
     expect(client.getQueryState(["list"])?.status).toBe("error");
+    // No pass was scheduled: nothing scanned the cache for reads that gave up.
+    expect(scans).not.toHaveBeenCalled();
+  });
+
+  it("drops a pending pass when the flag turns off", async () => {
+    const read = onScreen("list", badGateway);
+    await settle(GIVE_UP_MS);
+    const pending = vi.getTimerCount();
+    setFlag(false);
+    expect(vi.getTimerCount()).toBe(pending - 1);
+    const scans = vi.spyOn(client.getQueryCache(), "findAll");
+    await settle(3 * PASS_MS);
+    expect(read).toHaveBeenCalledTimes(GAVE_UP);
+    expect(scans).not.toHaveBeenCalled();
   });
 });

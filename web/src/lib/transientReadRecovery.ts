@@ -1,6 +1,6 @@
 import type { Query, QueryClient } from "@tanstack/react-query";
 import { ApiError } from "@/lib/apiError";
-import { transientReadRetriesEnabled } from "@/lib/capabilities";
+import { subscribeServerInfo, transientReadRetriesEnabled } from "@/lib/capabilities";
 import {
   isTransientRequestError,
   QUERY_READ_BUDGET_RETRIES,
@@ -24,8 +24,10 @@ const MIN_PASS_GAP_MS = 1_000;
  * first that fails again or when the page is rate limited: during an outage that's
  * one request per pass for the whole page, and the next pass waits a whole backoff.
  * Passes stop once nothing on screen is failed that way. With the flag off (or its
- * server info still loading) a pass sends nothing and looks again later. Reads that
- * failed for another reason (a 4xx, a 500) are left to their own Retry.
+ * server info still loading) nothing is scheduled: no timer, no cache scan. Turning
+ * it off drops a pending pass; server info that turns it on starts one for the reads
+ * that gave up meanwhile. Reads that failed for another reason (a 4xx, a 500) are
+ * left to their own Retry.
  *
  * @param queryClient - The app's query client.
  * @returns Stop, for unmount.
@@ -68,7 +70,7 @@ export function startTransientReadRecovery(queryClient: QueryClient): () => void
   // page is rate limited), so the next waits a whole backoff, keeping it to one
   // request per pass; otherwise the next comes when the first read is due.
   const schedule = (paced: boolean): void => {
-    if (stopped || running || timer !== undefined) return;
+    if (stopped || running || timer !== undefined || !transientReadRetriesEnabled()) return;
     const reads = failedReads();
     if (reads.length === 0) return;
     const firstReady = Math.min(...reads.map((query) => readyAt.get(query) ?? 0));
@@ -83,8 +85,8 @@ export function startTransientReadRecovery(queryClient: QueryClient): () => void
   const pass = async (): Promise<void> => {
     if (stopped) return;
     let paced = true;
-    // The flag may still be loading, e.g. when the page opened during the outage:
-    // send nothing now and look again at the next wait's end.
+    // Turned off since this pass was scheduled: send nothing, and schedule nothing
+    // until server info turns it on again.
     if (transientReadRetriesEnabled()) {
       running = true;
       paced = false;
@@ -105,6 +107,7 @@ export function startTransientReadRecovery(queryClient: QueryClient): () => void
             await queryClient.fetchQuery({
               ...query.options,
               queryKey: query.queryKey,
+              // custom-lint: disable-next=web-transient-retry -- this pass is the read's retry, paced by queryRetryDelay; one try per pass
               retry: false,
               staleTime: 0,
             });
@@ -128,9 +131,20 @@ export function startTransientReadRecovery(queryClient: QueryClient): () => void
     noteFailure(event.query, event.query.state.error);
     schedule(false);
   });
+  // The flag is read from server info: drop a pending pass when it turns off, and
+  // look for reads that gave up while it was off (or loading) when it turns on.
+  const unsubscribeInfo = subscribeServerInfo(() => {
+    if (transientReadRetriesEnabled()) {
+      schedule(false);
+    } else {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+  });
   return () => {
     stopped = true;
     clearTimeout(timer);
     unsubscribe();
+    unsubscribeInfo();
   };
 }
