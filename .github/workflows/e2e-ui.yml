@@ -471,6 +471,20 @@ jobs:
             -m "$MARKER" \
             || { rc=$?; [ "$rc" -eq 5 ] && [ "$UI_SCOPE" == "full" ] && echo "::notice::No tests collected in this shard; treating as a pass." || exit "$rc"; }
 
+      - name: "[probe] agy binary before/after tests"
+        if: always()
+        shell: bash
+        run: |
+          agy_path="$(command -v agy || true)"
+          echo "agy on PATH: ${agy_path}"
+          [ -n "$agy_path" ] && readlink -f "$agy_path" && ls -la "$(dirname "$(readlink -f "$agy_path")")"
+          [ -n "$agy_path" ] && sha512sum "$(readlink -f "$agy_path")"
+          [ -n "$agy_path" ] && AGY_CLI_DISABLE_AUTO_UPDATE=true timeout 20 agy --version || true
+          ls -la "$HOME/.local/bin" 2>/dev/null || true
+          find "$HOME/.gemini" /tmp -maxdepth 6 -iname '*update*' 2>/dev/null | head -20 || true
+          grep -rh "Language server version" /tmp/pytest-of-*/ 2>/dev/null | sort | uniq -c | head -20 || true
+          grep -rh "auto_updater" /tmp/pytest-of-*/ 2>/dev/null | cut -c1-300 | sort | uniq -c | head -20 || true
+
       - name: Upload UI test timings and shard assignment
         if: always()
         continue-on-error: true
