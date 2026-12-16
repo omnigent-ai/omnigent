@@ -13,7 +13,6 @@ import contextlib
 import dataclasses
 import errno
 import functools
-import json
 import logging
 import math
 import os
@@ -2169,19 +2168,29 @@ async def _auto_create_opencode_terminal(
         from omnigent.harnesses.claude_native.bridge import _TOOL_RELAY_FILE
 
         policy_env["OMNIGENT_RELAY_FILE"] = str(bridge_dir / _TOOL_RELAY_FILE)
-        # Fallback routing headers for calls made before the relay starts.
+        # Fallback routing headers for calls made before the relay starts. The
+        # headers carry a bearer, so they go in a 0600 file and only its path is
+        # exported. Environment variables are inherited by the agent's shell and
+        # can be printed into transcripts.
+        from omnigent.harnesses.opencode_native.bridge import write_opencode_policy_headers
         from omnigent.runner._entry import _make_auth_token_factory
 
         _policy_factory = await asyncio.to_thread(_make_auth_token_factory)
         _policy_token = (
             await asyncio.to_thread(_policy_factory) if _policy_factory is not None else None
         )
+        _policy_headers: dict[str, str] | None = None
         if _policy_token:
             from omnigent.cli_auth import databricks_request_headers
 
-            policy_env["OMNIGENT_POLICY_HEADERS"] = json.dumps(
-                databricks_request_headers(runner_server_url, bearer_token=_policy_token)
+            _policy_headers = databricks_request_headers(
+                runner_server_url, bearer_token=_policy_token
             )
+        headers_file = write_opencode_policy_headers(bridge_dir, _policy_headers)
+        # Export the path only when headers exist: the plugin fails closed on a
+        # provisioned file it cannot read, so an unset path must mean "no credentials".
+        if _policy_headers:
+            policy_env["OMNIGENT_POLICY_HEADERS_FILE"] = str(headers_file)
 
     # opencode 2.0 ignores config ``instructions``; the per-session global AGENTS.md is read.
     agents_md = _opencode_session_instructions_from_spec(agent_spec)
@@ -3841,7 +3850,11 @@ async def _auto_create_goose_terminal(
     # re-creating, so old and new tasks can't both mirror (double-posting), and
     # drop the prior terminal's stale forward cursor.
     await _cancel_auto_forwarder_task(session_id)
-    from omnigent.harnesses.goose_native.bridge import bridge_dir_for_session_id, write_tmux_target
+    from omnigent.harnesses.goose_native.bridge import (
+        bridge_dir_for_session_id,
+        goose_status_hook_env,
+        write_tmux_target,
+    )
     from omnigent.harnesses.goose_native.forwarder import clear_goose_bridge_state
 
     bridge_dir = bridge_dir_for_session_id(session_id)
@@ -3865,6 +3878,9 @@ async def _auto_create_goose_terminal(
         "GOOSE_TELEMETRY_OFF": "1",
         "GOOSE_MODE": "smart_approve",
     }
+    # Goose runs GOOSE_STATUS_HOOK from its own env, and this terminal is the only
+    # process that runs Goose, so the web-message guard's status hook is set here.
+    goose_env.update(goose_status_hook_env(bridge_dir))
     # Launch-unique Goose session name. `goose session --name X` (without
     # --resume) creates a NEW sessions row each launch (verified, Goose 1.38),
     # so a per-launch-unique name lets the forwarder bind to EXACTLY this
@@ -7496,7 +7512,10 @@ async def _auto_create_antigravity_terminal(
         write_mcp_config,
         write_tmux_target,
     )
-    from omnigent.harnesses.antigravity_native.launch import build_agy_launch
+    from omnigent.harnesses.antigravity_native.launch import (
+        build_agy_launch,
+        check_argv_token_exposure,
+    )
     from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec, TerminalEnvSpec
 
     if server_client is None:
@@ -7551,6 +7570,10 @@ async def _auto_create_antigravity_terminal(
         if isinstance(_bid, str) and _bid:
             bridge_id = _bid
 
+    # Refuse before the teardown below: a refused launch must leave the surviving
+    # reader and bridge state in place. The probe can block on another process's
+    # /proc entry, so it stays off the event loop.
+    await asyncio.to_thread(check_argv_token_exposure)
     # Cancel any surviving reader BEFORE clearing its conversation state, else it
     # keeps mirroring with stale state alongside the one spawned below (mirrors the
     # claude/codex auto-create teardown ordering).
@@ -7579,6 +7602,7 @@ async def _auto_create_antigravity_terminal(
         headless=False,
         extra_args=terminal_launch_args,
         log_dir=bridge_dir,
+        check_exposure=False,
     )
 
     # Wire the Omnigent MCP relay so the wrapped agy gets the sys_* tools
@@ -9263,11 +9287,22 @@ def _native_terminal_start_error_payload(
             configuration_message,
             extra=extra,
         )
-        return {
+        payload = {
             "code": ErrorCode.HARNESS_NOT_CONFIGURED,
             "error_id": error_id,
             "message": f"{configuration_message} Error ID: {error_id}.",
         }
+        # The CLI keys on this title to tell the exposure refusal from other
+        # harness_not_configured failures on the same session. Kept local so the
+        # antigravity launch module loads only on this startup-failure path.
+        from omnigent.harnesses.antigravity_native.launch import (
+            ARGV_TOKEN_REFUSAL_TITLE,
+            ArgvTokenExposureRefused,
+        )
+
+        if isinstance(exc, ArgvTokenExposureRefused):
+            payload["title"] = ARGV_TOKEN_REFUSAL_TITLE
+        return payload
     if lifecycle_code is not None:
         # Expected session-lifecycle condition: a required session resource was
         # removed. Log it without a stack and surface a distinct code plus a

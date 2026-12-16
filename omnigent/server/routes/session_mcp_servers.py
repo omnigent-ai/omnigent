@@ -32,6 +32,7 @@ from omnigent.server.auth import (
 )
 from omnigent.server.bundles import bundle_location, validate_agent_bundle
 from omnigent.server.routes._auth_helpers import (
+    can_mutate_session_agent,
     get_user_id,
     require_access,
     require_agent_owner,
@@ -44,6 +45,7 @@ from omnigent.server.schemas import (
     SessionAgentChangedEvent,
     SessionLiveMCPServers,
     UpsertMCPServerRequest,
+    mcp_server_summary,
 )
 from omnigent.spec import AgentSpec, extract_safe
 from omnigent.spec.types import MCPServerConfig
@@ -175,10 +177,21 @@ def create_session_mcp_servers_router(
         )
         conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
         assert conv is not None
+        # READ is enough to list servers, but full endpoints and args carry the
+        # author's credentials: only a caller who may edit this agent sees them.
+        reveal_endpoint = not agent.operator_authored and await asyncio.to_thread(
+            can_mutate_session_agent,
+            get_user_id(request, auth_provider),
+            session_id,
+            agent,
+            permission_store,
+            conversation_store,
+            conversation=conv,
+        )
         return {
             "object": "list",
             "data": [
-                _summary_from_config(server).model_dump()
+                _summary_from_config(server, reveal_endpoint=reveal_endpoint).model_dump()
                 for server in selected_mcp_spec(loaded.spec, conv.labels).mcp_servers
             ],
         }
@@ -313,7 +326,7 @@ def create_session_mcp_servers_router(
         await _reset_runner_session_agent_cache(session_id, agent.id, runner_router)
         _publish_agent_changed(session_id, agent)
         add_audit_attrs(server_name=body.name)
-        return _summary_from_spec(spec, body.name)
+        return _summary_from_spec(spec, body.name, reveal_endpoint=True)
 
     @router.put("/sessions/{session_id}/agent/mcp-servers/{server_name}")
     async def update_mcp_server(
@@ -341,7 +354,7 @@ def create_session_mcp_servers_router(
         await _reset_runner_session_agent_cache(session_id, agent.id, runner_router)
         _publish_agent_changed(session_id, agent)
         add_audit_attrs(server_name=server_name)
-        return _summary_from_spec(spec, body.name)
+        return _summary_from_spec(spec, body.name, reveal_endpoint=True)
 
     @router.delete(
         "/sessions/{session_id}/agent/mcp-servers/{server_name}",
@@ -438,7 +451,11 @@ def create_session_mcp_servers_router(
         await _reset_runner_session_agent_cache(session_id, agent.id, runner_router)
         _publish_agent_changed(session_id, agent)
         add_audit_attrs(server_name=body.name)
-        return _summary_from_spec(next_spec, body.name)
+        return _summary_from_spec(
+            next_spec,
+            body.name,
+            reveal_endpoint=agent.session_id is not None and not agent.operator_authored,
+        )
 
     async def _require_registry_runtime(request: Request, session_id: str, service: str) -> None:
         from omnigent.runner.routing import routing_host_id
@@ -714,24 +731,16 @@ def _publish_agent_changed(session_id: str, agent: Agent) -> None:
     session_stream.publish(session_id, event.model_dump())
 
 
-def _summary_from_config(server: MCPServerConfig) -> MCPServerSummary:
+def _summary_from_config(server: MCPServerConfig, *, reveal_endpoint: bool) -> MCPServerSummary:
     """Return the safe API summary for an MCP server config."""
-    return MCPServerSummary(
-        name=server.name,
-        transport=server.transport,
-        description=server.description,
-        url=server.url,
-        headers=dict.fromkeys(server.headers, "[REDACTED]") if server.headers else {},
-        command=server.command,
-        args=server.args,
-    )
+    return mcp_server_summary(server, reveal_endpoint=reveal_endpoint)
 
 
-def _summary_from_spec(spec: AgentSpec, name: str) -> MCPServerSummary:
+def _summary_from_spec(spec: AgentSpec, name: str, *, reveal_endpoint: bool) -> MCPServerSummary:
     """Find a saved server in a parsed spec and return its summary."""
     for server in spec.mcp_servers:
         if server.name == name:
-            return _summary_from_config(server)
+            return _summary_from_config(server, reveal_endpoint=reveal_endpoint)
     raise OmnigentError("MCP server was not saved", code=ErrorCode.INTERNAL_ERROR)
 
 
