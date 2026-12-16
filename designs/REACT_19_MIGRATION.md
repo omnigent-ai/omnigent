@@ -1,6 +1,6 @@
 # React 19 migration
 
-- Status: step 0 (prototype) passed on 2026-12-15 (F9, F10). PRs 1–5 are next.
+- Status: step 0 passed on 2026-12-15 (F9, F10); PRs 1–4 merged, PR 5 dropped, PR 6 in progress.
 - Scope: OSS web app (`web/`), the embed build consumed by the managed host, and
   the Electron/iOS/Android shells that load the served SPA.
 - Line numbers below are as of `ad752576f4`. Prefer the named symbol when a line
@@ -22,7 +22,7 @@ Each decision is final unless a later PR revises this doc.
 | D8 | **The embed has no OSS-side toggle.** The host decides which React the embed runs on. | The embed imports bare `react*` (externals), which the host resolves through its own shims. |
 | D9 | **While 18 is the runtime default, lint bans 19-only APIs.** | No unit test runs on 18 after PR 6. |
 | D10 | **An escape hatch back to 18 that does not depend on the app working**: `?react=18`, and a "Reload on React 18" action in the top-level error boundary. | If the app crashes on 19, the ⌘K toggle is unreachable. |
-| D11 | **Pin 19 exactly** (`19.2.9`). | `^19.2.0` resolved to 19.3.1 in a fresh install. |
+| D11 | **Pin 19 exactly** (`19.3.1`). | Matches the managed host's aliases: one React 19 across OSS tests and the host runtime. |
 | D12 | Removing 18 is a separate, later PR. PR 8 names the target removal version in a deprecation note. | Repo deprecation rule. |
 | D13 | Step 0 prototype first, in a throwaway worktree. PRs 6–8 start only after its acceptance criteria pass. | PRs 6–7 rested on mechanics that had not been demonstrated. Passed 2026-12-15. |
 | D14 | **Hold the app back in `index.html`, not in a lazily loaded `main`.** `main.tsx` stays the Vite entry. React 19 is its own build input (`react19Entry.ts`). A post-build `transformIndexHtml` step replaces the entry `<script>` with a small inline loader. On 18 it imports the entry at once; on 19 it imports the React 19 entry first. | An async entry (`await setup(); await import("./main")`) re-split the app: +44 startup JS files, and +328 ms p50 to transcript visible at 50 ms latency (F9). The HTML hold keeps today's 365 startup files and shows no measurable change. |
@@ -37,7 +37,7 @@ Each decision is final unless a later PR revises this doc.
 - `@types/react` / `@types/react-dom` are already 19.2.x. TypeScript uses the `react-jsx` transform. Build: Vite 8 (rolldown) with `@vitejs/plugin-react` 6. No React Compiler.
 - Legacy APIs: none. No `ReactDOM.render`, `findDOMNode`, `defaultProps`, `propTypes`, string refs, legacy context, `react-dom/test-utils` or `react-test-renderer`. The root uses `createRoot` (`web/src/main.tsx`).
 - The ~45 `forwardRef` calls and `<Ctx.Provider>` usages are valid on 18 and 19; keep them while 18 is supported. `web/src/components/ui/button.tsx` and `input.tsx` document why `forwardRef` is needed on 18.
-- React-coupled deps: every upstream peer range allows 19, except `@emoji-mart/react@1.1.1` (`^16.8 || ^17 || ^18`, no newer release). `@lobehub/icons` / `@lobehub/fluent-emoji` declare 19 only and run on 18 today; the global override hides this.
+- React-coupled deps: every upstream peer range allows 19, except `@emoji-mart/react@1.1.1` (`^16.8 || ^17 || ^18`, no newer release). Its code is 19-safe, and it also remains transitively via `@lobehub/icons` → `@lobehub/ui` (not bundled; the app imports deep icon paths). `@lobehub/icons` / `@lobehub/fluent-emoji` declare 19 only and run on 18 today; the global override hides this.
 - Shells: Electron's main window and the iOS (`WKWebView`) and Android (`WebView`) apps load the served SPA, so they follow its toggle.
   - Electron's update-overlay and server-selector pages are separate builds (`web/vite.update-overlay.config.ts`, `web/vite.server-selector-v2.config.ts`). They use the installed React (18) and get no toggle.
 - Embed: `web/vite.embed.config.ts` `SHARED_EXTERNALS` (`:344`) is `react`, `react-dom`, `react/jsx-runtime`, `react-router`, `react-router-dom`.
@@ -56,7 +56,7 @@ Each decision is final unless a later PR revises this doc.
 - Consequence: never let the 19 DOM package resolve `react` through `node_modules`.
   - In bundles, the shim aliases intercept `react-dom-19`'s internal `require("react")`.
   - In tests, the Node resolve hook does (PR 6).
-  - A parent-scoped override (`"react-dom@19>react": "19.2.9"`) is untested.
+  - Tried in PR 6 (19.3.1): a parent-scoped override `'react-dom@19>react'` only rewrites react-dom-19's peer range; the peer still resolves to the importer's React 18. `packageExtensions` adding `react` as a dependency of `react-dom@19` is relinked to 18 by the global override too. So react-dom-19 always links React 18 in `node_modules`, and loading it outside the redirect fails; the test hook (PR 6) and the 19-internal proxies (D16, PR 7) cover every load.
 - Catalog entries with `npm:` aliases are accepted.
 
 ### F2: The embed bundles `react-dom/client` (a live managed bug when the host runs 19)
@@ -229,7 +229,7 @@ Passed on 2026-12-15. Evidence is in F9 and F10. Every item below was demonstrat
 
 ## PR plan
 
-All of PRs 1–5 must stay green on 18 (CI). Their Test Plans include a local full-suite run on 19: a throwaway worktree with the catalog set to `19.2.9`.
+All of PRs 1–4 must stay green on 18 (CI). Their Test Plans include a local full-suite run on 19: a throwaway worktree with the catalog set to `19.3.1`.
 
 ### PR 1: test fixes (test-only)
 
@@ -266,37 +266,38 @@ All of PRs 1–5 must stay green on 18 (CI). Their Test Plans include a local fu
 - Check: the built `dist-embed` inlines no `react-dom/client` code, and its import of `react-dom/client` is bare.
 - Host side: it already aliases `react-dom/client` to its shim, so nothing else is needed after sync.
 
-### PR 5: drop `@emoji-mart/react`
+### PR 5: dropped
 
-- `web/src/components/ProjectIconPicker.tsx` (`lazy(() => import("@emoji-mart/react"))`): replace it with a ref-mounted `Picker` from `emoji-mart` (already a direct dependency, `web/package.json:86`), which is what the wrapper does.
-- Remove `@emoji-mart/react` from `web/package.json` and the lockfile. Adjust the mock in `ProjectIconPicker.test.tsx`.
-- Fallback if the replacement isn't trivial: keep the package and document the unsupported peer.
+- `@emoji-mart/react` is React-19-safe: the wrapper only uses `useRef`, `useEffect` and `createElement`. Only its declared peer range excludes 19.
+- It stays in the graph transitively through `@lobehub/icons` → `@lobehub/ui` (not bundled: the app imports deep icon paths), so removing the direct dependency would not clear the peer mismatch.
 
 ### PR 6: `react-19` alias, tests on 19 only
 
-- `web/package.json` devDependencies: `"react-19": "npm:react@19.2.9"`, `"react-dom-19": "npm:react-dom@19.2.9"`, unless PR 7 already added them. Tests don't need the `react-is` aliases. The installed `react`/`react-dom` stay `catalog:` 18.
-- Raise the Node floor to ≥ 22.15 (D18) wherever the repo states it (`package.json` `engines`, if present, and the contributor docs).
+- `web/package.json` devDependencies: `"react-19": "npm:react@19.3.1"`, `"react-dom-19": "npm:react-dom@19.3.1"`, unless PR 7 already added them. Tests don't need the `react-is` aliases. The installed `react`/`react-dom` stay `catalog:` 18.
+- Node ≥ 22.15 (D18) for running the unit tests: stated in `CONTRIBUTING.md`. CI's `node-version: "22"` already resolves to a newer 22.x. The build and source-install floor (`setup.py`, 22.13) is unchanged; only the test hook needs 22.15.
 - Run `dev/lint/lint_pnpm_override_consistency.py`; follow `CONTRIBUTING.md` dependency notes.
-- New `web/test/react19-hooks.mjs` (~70 lines in step 0), using `module.registerHooks({ resolve })`:
-  - Map `^react(?=/|$)` → `react-19` and `^react-dom(?=/|$)` → `react-dom-19`, resolved from the hook file, returning the realpath. `react-router*`, `react-is` and `react-markdown` must not match.
+- New `web/test/react19-hooks.mjs`, using `module.registerHooks({ resolve })`:
+  - Map `^react(-dom)?(?=/|$)` → `react$1-19`, resolved from the hook file, returning the realpath. `react-router*`, `react-is` and `react-markdown` must not match.
   - If a resolved URL is under the realpath of the **installed** `react`/`react-dom` (the Node 22 `require.resolve` gap, F7): when it's a top-level entry file that also exists in the 19 package, remap it to that file; otherwise throw, naming the parent URL.
-  - At startup, throw if the CJS cache already holds installed React 18 (it was loaded before the hook).
-- `web/vite.config.ts` `test` block (`:361`):
+  - Throw a clear error when `module.registerHooks` is missing (Node < 22.15). A named import would fail at link time with no explanation.
+  - No check for React 18 already in the CJS cache: the setup check below catches every case where it matters.
+- `web/vite.config.ts` `test` block (`:361`), in every Vitest mode (only Vitest reads it):
   - `execArgv: ["--import", path.resolve(__dirname, "./test/react19-hooks.mjs")]`;
-  - `alias: [{ find: /^react(?=\/|$)/, replacement: "react-19" }, { find: /^react-dom(?=\/|$)/, replacement: "react-dom-19" }]`.
-  - Test mode only.
-- `web/src/test-setup.ts`:
+  - `alias: [{ find: /^react(-dom)?(?=\/|$)/, replacement: "react$1-19" }]`. The hook alone also passes; the alias sends transformed modules straight to 19 instead of through the remap.
+  - `setupFiles`: the new `./src/test/react19Setup.ts` first, then the unchanged `./src/test-setup.ts`.
+- `web/src/test/react19Setup.ts` (runs before `test-setup.ts` imports Testing Library):
   - assert `React.version` and `ReactDOM.version` start with `19.`;
-  - assert that `createRequire(require.resolve("@testing-library/react"))("react")` is the same instance as the test's `React`;
-  - assert that `require(require.resolve("react"))` and `require(require.resolve("react-dom/client"))` return the same 19 instances;
-  - render and unmount a `useState` component through RTL;
-  - do all of this before importing `@testing-library/react`'s `cleanup`/`configure`.
-- `web/.oxlintrc.json` `no-restricted-imports`:
-  - `react`: `use`, `useActionState`, `useOptimistic`;
-  - `react-dom`: `useFormStatus`, `requestFormReset`, `preconnect`, `prefetchDNS`, `preinit`, `preinitModule`, `preload`, `preloadModule`.
-  - Ref-as-prop and `<Context>` used as a provider can't be linted; reviews and E2E (runtime 18) cover them.
+  - assert that `require(require.resolve("react"))` and Testing Library's `require("react")` are the test's `React`;
+  - only then import `react-dom/client` (without the redirect, loading it crashes with no message), and assert the same for its `createRoot`;
+  - render and unmount a `useState` component through RTL, which proves react-dom-19's own `react` import was redirected (F1).
+- `web/.oxlintrc.json`: the React 19 exports missing from 18, from `react-19`/`react-dom-19` vs the installed packages.
+  - `no-restricted-imports` (named and namespace imports, types allowed): `react`: `Activity`, `ViewTransition`, `addTransitionType`, `cache`, `cacheSignal`, `captureOwnerStack`, `unstable_useCacheRefresh`, `use`, `useActionState`, `useEffectEvent`, `useOptimistic`; `react-dom`: `preconnect`, `prefetchDNS`, `preinit`, `preinitModule`, `preload`, `preloadModule`, `requestFormReset`, `useFormState`, `useFormStatus`.
+  - The same rule bans importing `react-19` / `react-dom-19` (and subpaths) from app code, which would bundle a second React.
+  - `no-restricted-properties`: the same names as `React.<name>` / `ReactDOM.<name>`, for default imports.
+  - `src/lib/routing.tsx`, `identity.ts` and `capabilities.ts` turn `no-restricted-imports` off for one unrelated import. A later override restores the React entries for them. `typescript/no-restricted-imports` is the same rule in oxlint, so it can't hold a second list.
+  - Can't be linted: ref as a prop, `<Context>` used as a provider, ref callbacks that return a cleanup (18 ignores it), and `<title>`/`<meta>`/`<link>` hoisting and stylesheet `precedence`. Reviews and E2E (runtime 18) cover them. New subpaths such as `react-dom/static` fail the build, because the installed 18 lacks them.
 - CI commands are unchanged; the suite now runs on 19.
-- Test Plan: full suite green on 19. Removing the hook locally fails the setup assertion.
+- Test Plan: full suite green on 19. Removing the hook, or only its remap, fails setup before collection.
 
 ### PR 7: shims + HTML-held loader (runtime still always 18)
 
@@ -402,7 +403,7 @@ All of PRs 1–5 must stay green on 18 (CI). Their Test Plans include a local fu
 ```text
 step 0 (done) ─┐
 PR 4 (urgent, independent)
-PR 1, PR 2, PR 3, PR 5 (any order)
+PR 1, PR 2, PR 3 (any order); PR 5 dropped
         └─> PR 6, PR 7 (either order) ─> PR 8 ─> … PR 9 ─> PR 10
 ```
 
