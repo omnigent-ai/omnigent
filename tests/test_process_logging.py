@@ -1597,6 +1597,8 @@ def test_background_writes_move_the_process_file_handlers_off_the_logging_thread
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, background_writer: None
 ) -> None:
     """The process log and a file handler set up earlier (the CLI log) both move."""
+    # Keep pytest's own root file handler out of the move.
+    monkeypatch.setattr(logging.getLogger(), "handlers", [])
     monkeypatch.setattr("omnigent.process_logging._current_process_log_path", None)
     monkeypatch.delenv(PROCESS_LOG_FILE_ENV_VAR, raising=False)
     logger_name = "omnigent.test_background_writes"
@@ -1658,4 +1660,151 @@ def test_background_file_handler_writes_inline_in_a_forked_child(
         assert path.read_text(encoding="utf-8").splitlines() == ["parent", "child"]
     finally:
         logger.removeHandler(handler)
-        handler.target.close()
+        handler.close()
+
+
+def _read_until_eof(fd: int, into: bytearray) -> threading.Thread:
+    def read() -> None:
+        while chunk := os.read(fd, 65536):
+            into.extend(chunk)
+
+    thread = threading.Thread(target=read, daemon=True)
+    thread.start()
+    return thread
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+def test_background_file_handler_writes_in_a_child_forked_mid_write(
+    tmp_path: Path, background_writer: None
+) -> None:
+    """The child gets its own stream; the parent's writer holds the old one's lock."""
+    fifo = tmp_path / "stalled.fifo"
+    os.mkfifo(fifo)
+    read_fd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+    handler = BackgroundFileHandler(logging.FileHandler(fifo, encoding="utf-8"))
+    logger = logging.getLogger("tests.background_fork_mid_write")
+    logger.propagate = False
+    logger.setLevel(logging.INFO)
+    logger.addHandler(handler)
+    data = bytearray()
+    try:
+        line = "p" * 1000
+        for _ in range(500):  # far past the pipe buffer, so the writer blocks mid-write
+            logger.info(line)
+        time.sleep(0.5)
+        pid = os.fork()
+        if pid == 0:
+            logger.info("child")
+            os._exit(0)
+        os.set_blocking(read_fd, True)
+        reader = _read_until_eof(read_fd, data)
+        deadline = time.monotonic() + 30
+        while os.waitpid(pid, os.WNOHANG) == (0, 0):
+            assert time.monotonic() < deadline, "forked child hung writing its record"
+            time.sleep(0.05)
+        assert flush_background_log_writes(timeout_s=30)
+    finally:
+        logger.removeHandler(handler)
+        handler.close()
+    reader.join(30)
+    os.close(read_fd)
+    lines = data.decode("utf-8").splitlines()
+    assert lines.count(line) == 500
+    assert "child" in lines
+
+
+_EXIT_WITH_STALLED_LOG = """
+import logging, sys
+from omnigent import process_logging
+
+process_logging._BACKGROUND_LOG_EXIT_DRAIN_S = 1.0
+logger = logging.getLogger("stalled")
+logger.propagate = False
+logger.setLevel(logging.INFO)
+logger.addHandler(process_logging.background_file_handler(sys.argv[1], encoding="utf-8"))
+for _ in range(500):
+    logger.info("s" * 1000)
+"""
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs os.mkfifo")
+def test_interpreter_exit_does_not_wait_on_a_stalled_log_disk(tmp_path: Path) -> None:
+    """Exit gives up on records the disk never takes; ``logging.shutdown`` does not hang."""
+    fifo = tmp_path / "stalled.fifo"
+    os.mkfifo(fifo)
+    read_fd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)  # never read: a wedged disk
+    try:
+        started = time.monotonic()
+        completed = subprocess.run(
+            [sys.executable, "-c", _EXIT_WITH_STALLED_LOG, str(fifo)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        elapsed = time.monotonic() - started
+    finally:
+        os.close(read_fd)
+    assert completed.returncode == 0, completed.stderr
+    assert elapsed < 30
+
+
+_LOG_FROM_EXIT_CALLBACKS = """
+import atexit, logging, sys
+from omnigent import process_logging
+
+logger = logging.getLogger("exit")
+logger.propagate = False
+logger.setLevel(logging.INFO)
+atexit.register(logger.info, "from an earlier exit callback")
+logger.addHandler(process_logging.background_file_handler(sys.argv[1], encoding="utf-8"))
+logger.info("before exit")
+atexit.register(logger.info, "from a later exit callback")
+"""
+
+
+def test_records_logged_by_exit_callbacks_are_written(tmp_path: Path) -> None:
+    path = tmp_path / "exit.log"
+    completed = subprocess.run(
+        [sys.executable, "-c", _LOG_FROM_EXIT_CALLBACKS, str(path)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert path.read_text(encoding="utf-8").splitlines() == [
+        "before exit",
+        "from a later exit callback",
+        "from an earlier exit callback",
+    ]
+
+
+def test_records_logged_during_a_flush_are_all_written_in_order(
+    background_writer: None,
+) -> None:
+    stream = io.StringIO()
+    handler = BackgroundFileHandler(logging.StreamHandler(stream))
+    logger = logging.getLogger("tests.background_concurrent_flush")
+    logger.propagate = False
+    logger.setLevel(logging.INFO)
+    logger.addHandler(handler)
+
+    def log(name: str) -> None:
+        for n in range(2000):
+            logger.info("%s %d", name, n)
+
+    threads = [threading.Thread(target=log, args=(f"t{i}",)) for i in range(4)]
+    try:
+        for thread in threads:
+            thread.start()
+        while any(thread.is_alive() for thread in threads):
+            flush_background_log_writes(timeout_s=5)
+        for thread in threads:
+            thread.join()
+        assert flush_background_log_writes(timeout_s=5)
+    finally:
+        logger.removeHandler(handler)
+    lines = stream.getvalue().splitlines()
+    for i in range(4):
+        assert [line for line in lines if line.startswith(f"t{i} ")] == [
+            f"t{i} {n}" for n in range(2000)
+        ]
