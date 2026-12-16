@@ -1677,8 +1677,8 @@ async def test_list_card_query_budget_is_constant(
         return [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
 
     extra = len(selects(observed)) - len(selects(baseline))
-    assert extra == {"direct": 11, "project": 15, "restricted": 18}[access_mode], selects(observed)
-    assert len(selects(observed)) == {"direct": 15, "project": 21, "restricted": 24}[access_mode]
+    assert extra == {"direct": 11, "project": 15, "restricted": 17}[access_mode], selects(observed)
+    assert len(selects(observed)) == {"direct": 15, "project": 21, "restricted": 23}[access_mode]
     assert len(listed["data"]) == count
     assert all(row["card_status"]["agents_total"] == 4 for row in listed["data"])
     assert all(len(row["card_status"]["agents"]) == 3 for row in listed["data"])

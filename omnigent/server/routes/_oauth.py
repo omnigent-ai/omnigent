@@ -14,6 +14,7 @@ than once per module::
 from __future__ import annotations
 
 from collections.abc import Mapping
+from heapq import heappop, heappush
 from types import MappingProxyType
 
 from starlette.responses import JSONResponse
@@ -121,7 +122,10 @@ class SlidingWindowRateLimiter:
             self._sweep(cutoff)
             if len(self._hits) >= self._max_keys:
                 return True
-        hits = [t for t in self._hits.get(key, ()) if t > cutoff]
+        hits = self._hits.get(key, [])
+        # A heap expires only old hits and remains ordered across clock rollbacks.
+        while hits and hits[0] <= cutoff:
+            heappop(hits)
         # Opportunistically bound memory: drop keys that fully aged out.
         if not hits:
             self._hits.pop(key, None)
@@ -130,6 +134,6 @@ class SlidingWindowRateLimiter:
         if len(hits) >= self._max:
             self._hits[key] = hits
             return False
-        hits.append(now)
+        heappush(hits, now)
         self._hits[key] = hits
         return True

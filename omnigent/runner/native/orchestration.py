@@ -5858,6 +5858,7 @@ async def _auto_create_codex_terminal(
         from omnigent.models.codex_model_vocabulary import (
             codex_reachable_model_slug,
             codex_spawn_model,
+            qualified_codex_namesake,
         )
         from omnigent.models.model_catalog_store import default_row
 
@@ -5898,6 +5899,16 @@ async def _auto_create_codex_terminal(
                     pick,
                     session_id,
                     extra={"session_id": session_id},
+                )
+            elif reachable is None and (
+                namesake := qualified_codex_namesake(pick, _launch_models.rows)
+            ):
+                _logger.info("Mapping Codex pick %r to qualified namesake %r", pick, namesake)
+                _codex_launch = await asyncio.to_thread(
+                    resolve_native_codex_launch,
+                    model=namesake,
+                    spec=_launch_spec,
+                    terminal_launch_args=_codex_terminal_args,
                 )
             elif reachable is None:
                 # Re-resolve so provider overrides cannot retain the old model.
@@ -10436,6 +10447,7 @@ async def _auto_create_claude_terminal(
             claude_launch_endpoint_label,
             claude_reprobed_launch_catalog,
         )
+        from omnigent.models.claude_model_vocabulary import qualified_claude_namesake
         from omnigent.models.model_catalog_store import default_row
 
         launch_catalog_was_stale = False
@@ -10482,7 +10494,18 @@ async def _auto_create_claude_terminal(
                     rows, pick
                 ) or claude_catalog_launch_spelling(rows, resolved_request)
 
+            def _namesake_pick(rows: list[dict[str, object]]) -> str | None:
+                """
+                The launch spelling of the rows' unique namesake of the pick, if any.
+                """
+                return qualified_claude_namesake(pick, rows) or qualified_claude_namesake(
+                    resolved_request, rows
+                )
+
             folded_spelling = _fold_pick(launch_catalog)
+            # A namesake is an inference across namespaces, not a mechanical
+            # fold, so it is consulted only on fresh rows (see below).
+            namesake_spelling: str | None = None
             # Only rows that are fresh may retire the pick: a stale entry may
             # predate a provider change, so it is re-probed first, and a
             # failed probe leaves no fresh rows at all. A foldable pin counts
@@ -10499,8 +10522,24 @@ async def _auto_create_claude_terminal(
                     launch_catalog = fresh_rows
                     launch_catalog_was_stale = False
                     folded_spelling = _fold_pick(launch_catalog)
+            if (
+                not _serves_pick(launch_catalog)
+                and folded_spelling is None
+                and not launch_catalog_was_stale
+            ):
+                namesake_spelling = _namesake_pick(launch_catalog)
             if not _serves_pick(launch_catalog):
-                if folded_spelling is not None:
+                if namesake_spelling is not None:
+                    _logger.info(
+                        "claude launch gate mapped the pinned model %r to the listed "
+                        "qualified namesake %r for session=%s",
+                        pick,
+                        namesake_spelling,
+                        session_id,
+                        extra={"session_id": session_id},
+                    )
+                    launch_model = namesake_spelling
+                elif folded_spelling is not None:
                     _logger.info(
                         "claude launch gate folded the pinned model %r onto the catalog "
                         "spelling %r for session=%s",
