@@ -107,6 +107,51 @@ describe("useSandboxModelOptions", () => {
     await Promise.resolve();
     expect(fetchMock).not.toHaveBeenCalled();
   });
+
+  it("refreshes a usable selected preview every five minutes instead of every 15 seconds", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    fetchMock.mockImplementation(async () => new Response(JSON.stringify(catalog)));
+    try {
+      const { result, rerender } = renderHook(
+        ({ enabled }) =>
+          useSandboxModelOptions("kubernetes", "claude-native", "ag_1", "alice", enabled),
+        { initialProps: { enabled: true }, wrapper: wrapper() },
+      );
+      await waitFor(() => expect(result.current.data).toEqual(catalog));
+
+      await act(() => vi.advanceTimersByTimeAsync(15_000));
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      await act(() => vi.advanceTimersByTimeAsync(285_000));
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+
+      rerender({ enabled: false });
+      await act(() => vi.advanceTimersByTimeAsync(300_000));
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["empty", "unavailable", "unconfigured", "unsupported", "ready"])(
+    "keeps retrying a %s preview without models every 15 seconds",
+    async (status) => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      const empty = { ...catalog, status, models: [] };
+      fetchMock.mockImplementation(async () => new Response(JSON.stringify(empty)));
+      try {
+        const { result } = renderHook(
+          () => useSandboxModelOptions("kubernetes", "claude-native", "ag_1", "alice", true),
+          { wrapper: wrapper() },
+        );
+        await waitFor(() => expect(result.current.data).toEqual(empty));
+
+        await act(() => vi.advanceTimersByTimeAsync(15_000));
+        await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
 });
 
 describe("useSandboxUnsupportedAgents", () => {
@@ -403,17 +448,25 @@ describe("useSandboxLaunchModelOptions", () => {
     }
   });
 
-  it("keeps the last good rows when a refresh fails", async () => {
+  it("keeps the last good rows and retries promptly when a slow refresh fails", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     try {
       serve();
       const { result } = render();
       await waitFor(() => expect(result.current).toEqual(previewRows));
       fetchMock.mockResolvedValue(new Response("{}", { status: 503 }));
-      await act(() => vi.advanceTimersByTimeAsync(15_000));
+      await act(() => vi.advanceTimersByTimeAsync(300_000));
       await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
       await settle();
       expect(result.current).toEqual(previewRows);
+
+      serve();
+      await act(() => vi.advanceTimersByTimeAsync(15_000));
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
+      await settle();
+      expect(result.current).toEqual(previewRows);
+      await act(() => vi.advanceTimersByTimeAsync(15_000));
+      expect(fetchMock).toHaveBeenCalledTimes(3);
     } finally {
       vi.useRealTimers();
     }
