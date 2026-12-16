@@ -6410,8 +6410,8 @@ class HostProcess:
                 user_agent_header=user_agent,
                 max_size=100 * 1024 * 1024,
                 ssl=ssl_ctx,
-                # Deflate as websockets does by default, but send large messages
-                # raw instead of compressing them on the host's loop.
+                # Deflate as websockets does by default, but send large messages that
+                # wouldn't compress raw instead of deflating them on the host's loop.
                 extensions=tunnel_client_extensions(),
                 open_timeout=open_timeout,
                 # Align the host->server tunnel's protocol keepalive to the same

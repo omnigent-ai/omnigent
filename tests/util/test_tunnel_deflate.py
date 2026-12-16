@@ -1,9 +1,11 @@
-"""Runner and host tunnel clients: large messages go out uncompressed, small ones deflated."""
+"""Runner and host tunnel clients: large incompressible messages go out raw, the rest deflated."""
 
 from __future__ import annotations
 
 import base64
+import json
 import os
+from pathlib import Path
 
 import websockets.asyncio.client
 import websockets.asyncio.server
@@ -14,10 +16,13 @@ from websockets.extensions.permessage_deflate import (
 )
 
 from omnigent.util.tunnel_deflate import (
-    TUNNEL_CLIENT_DEFLATE_MAX_MESSAGE_BYTES,
-    LargeMessagesUncompressedDeflate,
+    TUNNEL_CLIENT_DEFLATE_PROBE_MIN_BYTES,
+    IncompressibleMessagesRawDeflate,
+    looks_incompressible,
     tunnel_client_extensions,
 )
+
+_REPO = Path(__file__).resolve().parents[2]
 
 
 def _negotiate() -> tuple[PerMessageDeflate, PerMessageDeflate]:
@@ -46,39 +51,83 @@ def _event(seq: int) -> bytes:
     )
 
 
-def test_large_messages_go_out_raw_and_small_ones_compressed() -> None:
+def _source_text(size: int) -> bytes:
+    """*size* bytes of this repo's Python source, as a text file read returns it."""
+    parts: list[bytes] = []
+    total = 0
+    for path in sorted((_REPO / "omnigent").rglob("*.py")):
+        parts.append(path.read_bytes())
+        total += len(parts[-1])
+        if total >= size:
+            break
+    content = b"".join(parts)[:size].decode(errors="replace")
+    return json.dumps({"encoding": "utf-8", "content": content}).encode()
+
+
+def _history(items: int) -> bytes:
+    """A conversation-history-shaped JSON payload of tool calls and their outputs."""
+    rows = [
+        {
+            "type": "function_call_output",
+            "call_id": f"call_{i:06d}",
+            "output": f"line {i}: def handler_{i}(request):\n    return request.body\n" * 8,
+        }
+        for i in range(items)
+    ]
+    return json.dumps({"input": rows}).encode()
+
+
+def test_large_binary_goes_out_raw_and_text_stays_compressed() -> None:
     client, server = _negotiate()
-    assert isinstance(client, LargeMessagesUncompressedDeflate)
+    assert isinstance(client, IncompressibleMessagesRawDeflate)
 
     large_binary = _envelope(os.urandom(3 << 20))
-    large_text = (b'{"line": "def handler(request): return request.body"}\n' * 4096)[
-        : TUNNEL_CLIENT_DEFLATE_MAX_MESSAGE_BYTES + 1
+    large_source = _source_text(2 << 20)
+    large_history = _history(5000)
+    assert len(large_source) > TUNNEL_CLIENT_DEFLATE_PROBE_MIN_BYTES
+    assert len(large_history) > TUNNEL_CLIENT_DEFLATE_PROBE_MIN_BYTES
+    # Interleave so each compressed message's back-references span the raw one.
+    sends = [
+        (_event(1), True),
+        (large_binary, False),
+        (_event(2), True),
+        (large_source, True),
+        (large_binary, False),
+        (large_history, True),
+        (_event(3) * 200, True),
     ]
-    # Interleave so each small message's back-references span the large ones.
-    payloads = [_event(1), large_binary, _event(2), large_text, _event(3), _event(4) * 200]
-    for payload in payloads:
+    for payload, compressed in sends:
         frame = client.encode(frames.Frame(frames.OP_TEXT, payload))
-        if len(payload) > TUNNEL_CLIENT_DEFLATE_MAX_MESSAGE_BYTES:
-            assert not frame.rsv1
-            assert bytes(frame.data) == payload
-        else:
+        if compressed:
             assert frame.rsv1
             if len(payload) > 1024:
-                assert len(frame.data) < len(payload) // 4
+                assert len(frame.data) < len(payload) // 2
+        else:
+            assert not frame.rsv1
+            assert bytes(frame.data) == payload
         assert bytes(server.decode(frame, max_size=None).data) == payload
 
 
-def test_message_at_the_cap_is_still_compressed() -> None:
+def test_probe_judges_only_large_messages() -> None:
+    # Incompressible but small: always compressed, as before.
+    assert not looks_incompressible(os.urandom(TUNNEL_CLIENT_DEFLATE_PROBE_MIN_BYTES))
+    assert looks_incompressible(os.urandom(TUNNEL_CLIENT_DEFLATE_PROBE_MIN_BYTES + 1))
+    # A download chunk: 64 KiB of binary as base64 in a frame is just over the minimum.
+    assert looks_incompressible(_envelope(os.urandom(64 * 1024)))
+    assert not looks_incompressible(_source_text(TUNNEL_CLIENT_DEFLATE_PROBE_MIN_BYTES * 4))
+
+
+def test_small_incompressible_message_is_still_compressed() -> None:
     client, server = _negotiate()
-    payload = (_event(5) * 2000)[:TUNNEL_CLIENT_DEFLATE_MAX_MESSAGE_BYTES]
-    frame = client.encode(frames.Frame(frames.OP_TEXT, payload))
+    payload = os.urandom(TUNNEL_CLIENT_DEFLATE_PROBE_MIN_BYTES)
+    frame = client.encode(frames.Frame(frames.OP_BINARY, payload))
     assert frame.rsv1
     assert bytes(server.decode(frame, max_size=None).data) == payload
 
 
 def test_continuation_frames_follow_their_message() -> None:
     client, server = _negotiate()
-    first = os.urandom(TUNNEL_CLIENT_DEFLATE_MAX_MESSAGE_BYTES + 1)
+    first = os.urandom(TUNNEL_CLIENT_DEFLATE_PROBE_MIN_BYTES + 1)
     raw_start = client.encode(frames.Frame(frames.OP_BINARY, first, fin=False))
     raw_end = client.encode(frames.Frame(frames.OP_CONT, b"tail", fin=True))
     assert not raw_start.rsv1 and not raw_end.rsv1
@@ -117,7 +166,7 @@ async def test_live_connection_negotiates_deflate_and_delivers_every_message() -
             f"ws://127.0.0.1:{port}", extensions=tunnel_client_extensions(), max_size=None
         ) as ws:
             [extension] = ws.protocol.extensions
-            assert isinstance(extension, LargeMessagesUncompressedDeflate)
+            assert isinstance(extension, IncompressibleMessagesRawDeflate)
             for payload in payloads:
                 await ws.send(payload)
                 assert await ws.recv() == "ack"
