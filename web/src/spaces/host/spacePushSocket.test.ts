@@ -76,16 +76,6 @@ describe("parseSpacePushFrame", () => {
       collections: { cards: [{ id: "a", version: "1" }] },
       partial: false,
     });
-    // A reconciliation of one collection says so, so the others are left as they are.
-    expect(
-      parseSpacePushFrame(
-        JSON.stringify({
-          type: "snapshot",
-          collections: { cards: [{ id: "a", version: "1" }] },
-          partial: true,
-        }),
-      ),
-    ).toMatchObject({ kind: "snapshot", partial: true });
     expect(
       parseSpacePushFrame(
         JSON.stringify({

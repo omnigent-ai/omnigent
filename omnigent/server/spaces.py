@@ -2833,10 +2833,8 @@ def create_spaces_router(
                         # snapshot supersedes this one.
                         break
                     if name not in answer:
-                        # The collection could not be re-read within the snapshot's bounds. A
-                        # partial snapshot without it would leave its watches as they are, so
-                        # the socket reconnects: the full snapshot then names the collection as
-                        # failed, and the client re-reads it itself.
+                        # Reconnect when reconciliation exceeds its bounds, so the next full
+                        # snapshot reports the failure.
                         raise _Close(CLOSE_MOVED)
                     await reauthorize()
                     # The cursor retreats to the reconciliation's own frontier, so changes

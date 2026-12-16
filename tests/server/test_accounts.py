@@ -1152,11 +1152,15 @@ def test_ending_a_user_s_account_or_sessions_closes_their_space_sockets(
     that account's space push sockets on this process, with revocation semantics. Another
     viewer's socket stays connected, and so does the socket of the account with the same
     username in another workspace, which is someone else."""
+    import time
+
     from starlette.websockets import WebSocketDisconnect
 
-    from omnigent.server import spaces as spaces_routes
+    from tests._helpers.websocket import receive_json_before
 
-    monkeypatch.setattr(spaces_routes, "SPACE_OWNER_FLAG_WARMUP_SECONDS", 0.0)
+    def next_frame(socket: Any) -> dict:
+        return receive_json_before(socket, time.monotonic() + 10)
+
     monkeypatch.setenv("OMNIGENT_FEATURES", "spaces,space_owner_cache")
     built = _build_accounts_app(
         tmp_path,
@@ -1232,7 +1236,7 @@ def test_ending_a_user_s_account_or_sessions_closes_their_space_sockets(
                     )
                 )
                 socket.send_json(subscribe(spaces[who]))
-                assert socket.receive_json()["type"] == "snapshot"
+                assert next_frame(socket)["type"] == "snapshot"
                 sockets[who] = socket
 
             if ending == "delete":
@@ -1247,15 +1251,15 @@ def test_ending_a_user_s_account_or_sessions_closes_their_space_sockets(
                 )
             assert ended.status_code in (200, 204), ended.text
 
-            assert sockets["bob"].receive_json()["type"] == "revoked"
+            assert next_frame(sockets["bob"])["type"] == "revoked"
             with pytest.raises(WebSocketDisconnect) as closed:
-                sockets["bob"].receive_json()
+                next_frame(sockets["bob"])
             assert closed.value.code == 4403
             # The other viewers' sockets are untouched and still push, the other workspace's
             # bob included.
             for who in ("alice", "other_bob"):
                 create(who, f"after-{who}")
-                assert sockets[who].receive_json()["type"] == "changed"
+                assert next_frame(sockets[who])["type"] == "changed"
     finally:
         built.close()
 

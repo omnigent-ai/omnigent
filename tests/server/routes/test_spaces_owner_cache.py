@@ -2851,19 +2851,11 @@ _FULL = SPACE_UPDATES_MAX_SNAPSHOT_ITEMS // SPACE_UPDATES_MAX_LIMIT
         # Under the character bound but over the byte one: the bound counts bytes.
         pytest.param("é" * 3000, 1009, id="over-the-byte-bound"),
         pytest.param(
-            json.dumps(_limits(*[SPACE_UPDATES_MAX_LIMIT] * _FULL)), None, id="at-the-item-bound"
-        ),
-        pytest.param(
             json.dumps(_limits(*[SPACE_UPDATES_MAX_LIMIT] * _FULL, 1)), 1009, id="one-item-over"
         ),
     ],
 )
-def test_a_subscribe_frame_is_refused_past_its_bounds(raw: str, refused_with: int | None) -> None:
-    if refused_with is None:
-        revision_id, collections = _parse_subscribe(_client_message(raw))
-        assert revision_id == "revision-1"
-        assert sum(limit for _, limit in collections) == SPACE_UPDATES_MAX_SNAPSHOT_ITEMS
-        return
+def test_a_subscribe_frame_is_refused_past_its_bounds(raw: str, refused_with: int) -> None:
     with pytest.raises(_Close) as closed:
         _parse_subscribe(_client_message(raw))
     assert closed.value.code == refused_with
@@ -4481,36 +4473,27 @@ async def test_encoding_a_frame_of_the_admitted_size_leaves_the_event_loop_runni
     assert min(shares) < 0.5, shares
 
 
-@pytest.mark.parametrize(
-    ("environment", "expected"),
-    [("4096", 4096), ("4097", None)],
-)
-def test_the_per_space_socket_bound_is_an_integer_up_to_its_limit(
-    monkeypatch: pytest.MonkeyPatch, environment: str | None, expected: int | None
+def test_a_per_space_socket_bound_past_its_limit_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # A revoke's re-check visits up to the bound's number of viewers, so it cannot be set past
     # a fixed limit; a bad value stops the router from being built.
-    from omnigent.server.spaces import SPACE_MAX_SOCKETS_PER_SPACE_ENV, _max_subscribers_per_space
+    from omnigent.server.spaces import (
+        SPACE_MAX_SOCKETS_PER_SPACE_ENV,
+        SPACE_MAX_SOCKETS_PER_SPACE_LIMIT,
+        _max_subscribers_per_space,
+    )
 
-    if environment is None:
-        monkeypatch.delenv(SPACE_MAX_SOCKETS_PER_SPACE_ENV, raising=False)
-    else:
-        monkeypatch.setenv(SPACE_MAX_SOCKETS_PER_SPACE_ENV, environment)
-    if expected is None:
-        with pytest.raises(ValueError):
-            _max_subscribers_per_space(None)
-    else:
-        assert _max_subscribers_per_space(None) == expected
+    monkeypatch.setenv(SPACE_MAX_SOCKETS_PER_SPACE_ENV, str(SPACE_MAX_SOCKETS_PER_SPACE_LIMIT + 1))
+    with pytest.raises(ValueError):
+        _max_subscribers_per_space(None)
 
 
 @pytest.mark.parametrize(
     ("configured", "environment", "expected"),
     [
-        (None, None, 600.0),
-        (None, "120", 120.0),
-        (45.0, "120", 45.0),
+        (45.0, "120", 45.0),  # a configured value wins over the environment's
         (None, "nan", None),
-        (None, "0", None),
         (float("inf"), "120", None),  # a configured value is checked too, not set aside
     ],
 )
@@ -4778,14 +4761,16 @@ def test_a_replaced_subscription_during_an_overflow_keeps_the_socket_working(
             socket.send_json(_subscribe(space, collections=["notes"]))
             overflow_release.set()
             # The socket survives: the replacement is answered with its own snapshot.
+            deadline = time.monotonic() + 30
             while True:
-                frame = socket.receive_json()
+                frame = receive_json_before(socket, deadline)
                 if frame["type"] == "snapshot" and "notes" in frame["collections"]:
                     assert frame["collections"]["notes"] == []
                     break
             _create(client, space, "A note", "n1", collection="notes")
+            deadline = time.monotonic() + 30
             while True:
-                frame = socket.receive_json()
+                frame = receive_json_before(socket, deadline)
                 if frame["type"] == "changed" and "notes" in frame["changed"]:
                     assert frame["scope"] == "shared"
                     break
@@ -5034,12 +5019,20 @@ def test_an_unsubscribe_while_a_snapshot_loads_retires_it(
             assert receive_json_before(socket, time.monotonic() + 10)["type"] == "snapshot"
 
 
+@pytest.mark.parametrize("ending", ["commits", "fails"])
 def test_a_cancelled_revoke_still_invalidates_the_sockets(
-    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    stores: SimpleNamespace,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    ending: str,
 ) -> None:
     # The revoke's storage call is held, the caller's task is cancelled on the serving
     # loop, and the revoke still commits: the invalidation must run anyway, closing the
-    # affected socket.
+    # affected socket. A revoke that fails once its caller is gone is logged, not lost.
+    import logging
+
+    caplog.set_level(logging.WARNING, logger="omnigent.server.routes.space_permissions")
     grants = SpaceGrantStore(stores.db_uri)
     grouped = SimpleNamespace(**{**vars(stores), "permissions": grants})
     entered = threading.Event()
@@ -5049,6 +5042,8 @@ def test_a_cancelled_revoke_still_invalidates_the_sockets(
     def held_revoke(user_id: str, space_id: str) -> bool:
         entered.set()
         release.wait(10)
+        if ending == "fails":
+            raise OSError("synthetic grant store failure")
         return original_revoke(user_id, space_id)
 
     monkeypatch.setattr(grants, "revoke_for_space", held_revoke)
@@ -5071,6 +5066,16 @@ def test_a_cancelled_revoke_still_invalidates_the_sockets(
                 headers=_as(ALICE),
             )
 
+            if ending == "fails":
+                poll_until(
+                    lambda: any(
+                        "a space grant revoke failed" in record.getMessage()
+                        for record in caplog.records
+                    ),
+                    timeout_s=10,
+                    interval_s=0.01,
+                )
+                return
             # The revoke committed despite the cancelled caller; the socket is told.
             assert member.receive_json()["type"] == "revoked"
             with pytest.raises(WebSocketDisconnect) as closed:

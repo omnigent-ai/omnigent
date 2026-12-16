@@ -48,6 +48,11 @@ from omnigent.stores.space_store import NotFound, Space, SpaceStore, is_space_id
 _logger = logging.getLogger(__name__)
 
 
+def _log_revoke_failure(task: asyncio.Future[None]) -> None:
+    if not task.cancelled() and task.exception() is not None:
+        _logger.warning("a space grant revoke failed", exc_info=task.exception())
+
+
 class SpacePermissionObject(BaseModel):
     """
     One grant on a space.
@@ -321,5 +326,8 @@ def register_space_permissions_routes(
             if on_access_revoked is not None:
                 on_access_revoked(request, space.id)
 
-        await asyncio.shield(asyncio.ensure_future(revoke_and_invalidate()))
+        revoking = asyncio.ensure_future(revoke_and_invalidate())
+        # A cancelled request leaves the task running; its failure is still logged.
+        revoking.add_done_callback(_log_revoke_failure)
+        await asyncio.shield(revoking)
         return Response(status_code=204)
