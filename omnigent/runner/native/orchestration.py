@@ -454,6 +454,26 @@ def _register_auto_forwarder_task(session_id: str, task: asyncio.Task[object]) -
 # A parked permission hook re-reads this snapshot when its token lapses, and
 # runner bearers refresh minutes before expiry, so a minute keeps it current.
 _PERMISSION_HOOK_AUTH_REFRESH_INTERVAL_S = 60.0
+# A host's bootstrap bearer is kept until a runner request is rejected, so the
+# loop renews it itself once it is this close to expiry.
+_PERMISSION_HOOK_AUTH_RENEWAL_LEAD_S = 300.0
+
+
+def _bearer_expires_within(token: str, seconds: float) -> bool:
+    """Whether ``token`` is a JWT whose ``exp`` claim falls within ``seconds``.
+
+    :param token: Bearer to inspect; its signature is not verified.
+    :param seconds: Remaining lifetime below which the bearer needs renewal.
+    :returns: ``False`` for opaque bearers and JWTs without an expiry.
+    """
+    import jwt
+
+    try:
+        claims = jwt.decode(token, options={"verify_signature": False})
+    except jwt.PyJWTError:
+        return False
+    expires_at = claims.get("exp")
+    return isinstance(expires_at, (int, float)) and expires_at - time.time() < seconds
 
 
 async def _refresh_claude_permission_hook_auth(
@@ -477,11 +497,18 @@ async def _refresh_claude_permission_hook_auth(
     from omnigent.cli_auth import databricks_request_headers
     from omnigent.harnesses.claude_native.bridge import update_permission_hook_auth_headers
 
+    refresh: Callable[[], str | None] | None = getattr(auth_token_factory, "refresh", None)
     last_token: str | None = None
     while True:
         await asyncio.sleep(refresh_interval_s)
         try:
             token = await asyncio.to_thread(auth_token_factory)
+            if (
+                token
+                and callable(refresh)
+                and _bearer_expires_within(token, _PERMISSION_HOOK_AUTH_RENEWAL_LEAD_S)
+            ):
+                token = await asyncio.to_thread(refresh) or token
             if token and token != last_token:
                 headers = databricks_request_headers(server_url, bearer_token=token)
                 if update_permission_hook_auth_headers(bridge_dir, headers):
