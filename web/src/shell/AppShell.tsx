@@ -1400,6 +1400,11 @@ function AppShellImpl() {
   const agentCount = childSessions.length + 1;
 
   const hasNativeTasks = useChatStore((s) => s.todos.length > 0);
+  const conversationSnapshotPending = useChatStore(
+    (state) =>
+      serverConversationId !== undefined &&
+      (state.conversationId !== serverConversationId || state.loadingConversation),
+  );
   // Per-tab availability for the right workspace rail — the single source
   // of truth shared by the tab-fallback effect below, the rail's mount
   // gate, and the header's collapse toggle, so they can never disagree.
@@ -1903,10 +1908,18 @@ function AppShellImpl() {
       if (tab === "sidechat" || tab === "space") return tab;
       if (tab === "content-search" && serverInfo === "loading") return tab;
       if (tab === "chrome-browser" && serverInfo === "loading") return tab;
+      if (tab === "tasks" && (serverInfo === "loading" || conversationSnapshotPending)) return tab;
       if (railTabsAvailable[tab]) return tab;
       return fallbackTab;
     });
-  }, [railTabsAvailable, rightRailTab, openPanels, fallbackWorkspaceTab, serverInfo]);
+  }, [
+    railTabsAvailable,
+    rightRailTab,
+    openPanels,
+    fallbackWorkspaceTab,
+    serverInfo,
+    conversationSnapshotPending,
+  ]);
 
   // Closing a file must not reveal an unpinned scope that was never opened.
   useEffect(() => {

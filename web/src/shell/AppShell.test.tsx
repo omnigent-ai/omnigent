@@ -4203,6 +4203,59 @@ describe("Right workspace card visibility", () => {
     },
   );
 
+  it("retains restored Tasks while server capabilities load", () => {
+    const id = "conv_restore_tasks_caps";
+    mockConversations([{ id, permission_level: null }]);
+    bindConversationForTest(id, { todos: [], loadingConversation: false });
+    onTestFinished(() => {
+      bindConversationForTest(null);
+    });
+    writePinnedWorkspaceTabs(["files", "tasks"]);
+    writeSessionWorkspaceState(id, { open: true, rightRailTab: "tasks" });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const tree = (info: ServerInfo | "loading") => (
+      <CapabilitiesProvider info={info}>
+        {sessionShellTree(client, `/c/${id}`)}
+      </CapabilitiesProvider>
+    );
+
+    const { rerender } = render(tree("loading"));
+    expect(readSessionWorkspaceState(id).rightRailTab).toBe("tasks");
+    rerender(tree(serverInfo({ session_journal: true, features: { workflows: true } })));
+
+    expect(screen.getByRole("tab", { name: "Tasks" })).toHaveAttribute("aria-selected", "true");
+    expect(readSessionWorkspaceState(id).rightRailTab).toBe("tasks");
+  });
+
+  it.each([true, false])(
+    "waits for the restored session's task snapshot (has tasks=%s)",
+    (hasTasks) => {
+      const id = "conv_restore_tasks_snapshot";
+      mockConversations([{ id, permission_level: null }]);
+      const { set } = bindConversationForTest(id, { todos: [], loadingConversation: true });
+      onTestFinished(() => {
+        bindConversationForTest(null);
+      });
+      writePinnedWorkspaceTabs(["files", "tasks"]);
+      writeSessionWorkspaceState(id, { open: true, rightRailTab: "tasks" });
+
+      renderShell(`/c/${id}`, serverInfo({ session_journal: false }));
+      expect(readSessionWorkspaceState(id).rightRailTab).toBe("tasks");
+      act(() =>
+        set({
+          loadingConversation: false,
+          todos: hasTasks ? [{ content: "Only item", status: "pending", activeForm: "" }] : [],
+        }),
+      );
+
+      expect(screen.getByRole("tab", { name: hasTasks ? "Tasks" : "Files" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
+      expect(readSessionWorkspaceState(id).rightRailTab).toBe(hasTasks ? "tasks" : "files");
+    },
+  );
+
   function bindSessionWithTasks({ phone = false } = {}) {
     const viewport: Record<string, boolean> = {
       "(min-width: 1181px)": !phone,
