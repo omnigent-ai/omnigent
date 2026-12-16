@@ -4985,6 +4985,8 @@ async def test_factory_child_keeps_default_when_parent_mode_is_not_inherited(
 @pytest.mark.parametrize(
     ("scenario", "expected"),
     [
+        ("auto", "approve-for-me"),
+        ("approve-for-me", "approve-for-me"),
         ("plan", "ask-for-approval"),
         ("role-plan", "ask-for-approval"),
         ("owner-off", None),
@@ -5001,6 +5003,7 @@ async def test_uploaded_codex_child_uses_the_project_owners_factory_flag(
 ) -> None:
     from tests._helpers.session import post_session_bundle
     from tests.server.helpers import build_agent_bundle
+    from tests.server.integration.test_session_orchestration import _upload_native_worker
 
     client = client_for("factory")
     project_id, identity_id = await _project_with_identity(
@@ -5015,12 +5018,16 @@ async def test_uploaded_codex_child_uses_the_project_owners_factory_flag(
         "_enabled_for",
         lambda user_id: user_id == ALICE and scenario != "owner-off",
     )
-    parent = _agent_in(
-        db_uri,
-        project_id,
-        agent_id=NATIVE_AGENT_ID,
-        launch_args=None if collaborator else ["--permission-mode", "plan"],
-    )[ORCHESTRATION_SOURCE_HEADER]
+    agent_id = NATIVE_AGENT_ID
+    parent_args = None if collaborator else ["--permission-mode", "plan"]
+    if scenario == "auto":
+        parent_args = PERMISSION_LAUNCH_ARGS["claude-native"]["auto"]
+    elif scenario == "approve-for-me":
+        agent_id = await _upload_native_worker(client)
+        parent_args = PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"]
+    parent = _agent_in(db_uri, project_id, agent_id=agent_id, launch_args=parent_args)[
+        ORCHESTRATION_SOURCE_HEADER
+    ]
     store = SqlAlchemyConversationStore(db_uri)
     if scenario == "role-plan":
         store.set_labels(parent, {PROJECT_IDENTITY_LABEL_KEY: identity_id})

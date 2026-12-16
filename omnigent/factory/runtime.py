@@ -393,7 +393,7 @@ class FactoryRuntime:
             Callable[[str | None, str | None, str, str], Awaitable[ManagerPlacement | None]] | None
         ) = None
         self.slack_manager_create_session: (
-            Callable[[ScheduledTask, dict[str, str]], PreparedManagerSession] | None
+            Callable[[ScheduledTask, Project], PreparedManagerSession] | None
         ) = None
         # Terminates the sandbox under a watcher's own automation host; refuses any other host.
         self.slack_manager_teardown: Callable[[ScheduledTask], None] | None = None

@@ -1187,11 +1187,11 @@ async def _run_fire_for_task(
     # against the agent's cwd boundary. A new sandbox has no workspace yet.
     validate_workspace = preflight is not None and effective.workspace is not None
     start_fire_stage("input_validation")
-    validation_error = await _validate_fire_session_inputs(
+    validation = await _validate_fire_session_inputs(
         deps, effective, validate_workspace=validate_workspace
     )
-    if validation_error is not None:
-        error, error_code = validation_error
+    if isinstance(validation, tuple):
+        error, error_code = validation
         _logger.warning("scheduled fire: task %s failed validation: %s", task.id, error)
         await recorder.finish("failed", error=error, error_code=error_code)
         return
@@ -2058,8 +2058,12 @@ def check_continued_session(
     if conv.agent_id != task.agent_id:
         return "the session runs a different agent", "continued_session_incompatible"
     # A task without a mode wakes the session in whatever mode it is in.
-    session_mode = session_approval_skipping_mode(conv, agents_by_id=agents_by_id)
-    if session_mode is not None and _asks_for_approval(task):
+    session_mode = (
+        session_approval_skipping_mode(conv, agents_by_id=agents_by_id)
+        if _asks_for_approval(task)
+        else None
+    )
+    if session_mode is not None:
         return (
             f"the session is in permission mode {session_mode!r}, which skips approval, but the "
             f"automation selects {task.permission_mode!r}, which asks for it; switch the session "
@@ -2832,6 +2836,7 @@ async def _create_session(
     labels: dict[str, str],
     workflow: Workflow | None,
     manager_project: Project | None = None,
+    manager_project_active: bool = False,
     agent: Agent | None = None,
 ) -> Conversation:
     # Host operations and database threads can commit after caller cancellation.
@@ -2842,6 +2847,7 @@ async def _create_session(
             labels=labels,
             workflow=workflow,
             manager_project=manager_project,
+            manager_project_active=manager_project_active,
             agent=agent,
         )
     )
@@ -2872,6 +2878,7 @@ async def _create_session_resources(
     labels: dict[str, str],
     workflow: Workflow | None,
     manager_project: Project | None = None,
+    manager_project_active: bool = False,
     agent: Agent | None = None,
 ) -> Conversation:
     """Create a conversation bound to the task's agent, carrying the stored spec.
@@ -2909,12 +2916,15 @@ async def _create_session_resources(
         and factory.may_be_enabled()
         and factory.enabled_for(owner)
     )
-    # Private managers stay unfiled and reuse the target from this fire's preflight.
+    # Link and Repair already checked the unfiled manager's target in the route.
     target = project if task.project_id is not None else manager_project
     factory_active = (
         check_factory
         and target is not None
-        and await asyncio.to_thread(factory.project_active, target)
+        and (
+            (manager_project_active and task.project_id is None)
+            or await asyncio.to_thread(factory.project_active, target)
+        )
     )
     launch_args, permission_labels = await _permission_mode_launch_options(
         deps, task, agent=agent, harness=harness, source=source, factory_active=factory_active
@@ -3348,8 +3358,8 @@ async def _validate_fire_session_inputs(
     task: ScheduledTask,
     *,
     validate_workspace: bool,
-) -> tuple[str, str] | None:
-    """Validate stored task fields before creating a conversation."""
+) -> Agent | tuple[str, str]:
+    """Return the validated agent or a failure reason and code."""
     try:
         owner = task.user_id
         agent = await validate_session_agent(
@@ -3389,7 +3399,7 @@ async def _validate_fire_session_inputs(
     except Exception:
         _logger.exception("scheduled fire: unexpected validation failure for task %s", task.id)
         return "scheduled task validation failed", ErrorCode.INTERNAL_ERROR
-    return None
+    return agent
 
 
 def _validate_connected_host_inputs(task: ScheduledTask) -> tuple[str, str] | None:
