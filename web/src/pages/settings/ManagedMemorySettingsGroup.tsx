@@ -339,12 +339,14 @@ function MemorySettings({ server, viewer, searchAvailable }: MemorySettingsProps
               className="rounded border border-input bg-background px-2 py-1"
               value={prefixInput}
               onChange={(event) => {
-                setPrefixInput(event.target.value);
-                if (searchAvailable) {
+                const value = event.target.value;
+                setPrefixInput(value);
+                if (searchAvailable || !value.trim()) {
                   setTokens([null]);
                   setPageIndex(0);
                   setViewed(null);
                 }
+                if (!value.trim()) setPrefix("");
               }}
               placeholder={searchAvailable ? "Search or enter /path" : "/projects"}
               maxLength={searchAvailable ? 1000 : undefined}

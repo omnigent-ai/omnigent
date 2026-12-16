@@ -150,9 +150,15 @@ it("filters by path prefix, resets pagination, and keeps selections", async () =
     if (url.pathname === "/v1/settings/managed-memory") return Response.json({ enabled: true });
     requests.push(url);
     const prefix = url.searchParams.get("prefix");
+    const nextPage = url.searchParams.has("page_token");
     return Response.json({
-      entries: [{ path: prefix ? "/projects/note" : "/other", description: null }],
-      next_page_token: prefix || url.searchParams.has("page_token") ? null : "next",
+      entries: [
+        {
+          path: prefix ? (nextPage ? "/projects/next" : "/projects/note") : "/other",
+          description: null,
+        },
+      ],
+      next_page_token: nextPage ? null : "next",
     });
   });
   mount(true);
@@ -166,10 +172,16 @@ it("filters by path prefix, resets pagination, and keeps selections", async () =
   expect(requests.at(-1)?.searchParams.get("prefix")).toBe("/projects");
   expect(requests.at(-1)?.searchParams.has("page_token")).toBe(false);
   expect(screen.getByText("1 selected across pages")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Next page" }));
+  await screen.findByText("/projects/next");
   fireEvent.change(screen.getByLabelText("Path prefix"), { target: { value: "" } });
-  fireEvent.click(screen.getByRole("button", { name: "Filter" }));
   await screen.findByText("/other");
   expect(screen.getByRole("checkbox", { name: "Select /other" })).toBeChecked();
+  expect(screen.getByRole("button", { name: "Previous page" })).toBeDisabled();
+  await waitFor(() => {
+    expect(requests.at(-1)?.searchParams.has("prefix")).toBe(false);
+    expect(requests.at(-1)?.searchParams.has("page_token")).toBe(false);
+  });
 });
 
 it("debounces search, discards stale results, and returns to paged browsing", async () => {
@@ -227,6 +239,7 @@ it("debounces search, discards stale results, and returns to paged browsing", as
   expect(await screen.findByText("/projects/next")).toBeVisible();
   fireEvent.change(input, { target: { value: "" } });
   expect(await screen.findByText("/browse")).toBeVisible();
+  expect(screen.getByRole("button", { name: "Previous page" })).toBeDisabled();
   expect(requests).toEqual(["old", "new"]);
 });
 
