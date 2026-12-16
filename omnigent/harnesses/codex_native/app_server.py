@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import copy
+import errno
 import hashlib
 import json
 import logging
@@ -145,6 +146,7 @@ CodexParams: TypeAlias = _JsonObject
 CodexRequestFn = Callable[[str, CodexParams], Awaitable[CodexMessage]]
 
 _CONNECT_RETRY_DELAY_SECONDS = 0.05
+_APP_SERVER_SPAWN_RETRY_DELAYS_S = (0.15, 0.3)
 _EFFORT_CATALOG_TIMEOUT_SECONDS = 2.0
 _EFFORT_REPAIR_WRITE_TIMEOUT_SECONDS = 2.0
 _EFFORT_CONNECT_TIMEOUT_SECONDS = 2.0
@@ -2767,22 +2769,43 @@ class CodexNativeAppServer:
             {**self.env, "CODEX_HOME": str(self.codex_home)}
         )
         self.process_owner_lock = acquire_codex_native_process_owner_lock()
+        transient_spawn_errnos = (
+            errno.EAGAIN,
+            errno.EWOULDBLOCK,
+            errno.ENOMEM,
+            errno.EMFILE,
+            errno.ENFILE,
+        )
         try:
-            self.proc = await asyncio.create_subprocess_exec(
-                *argv,
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.PIPE,
-                env=proc_env,
-                cwd=str(self.cwd),
-                executable=executable,
-                **_proc.spawn_kwargs(),
-            )
+            for retry_delay_s in (*_APP_SERVER_SPAWN_RETRY_DELAYS_S, None):
+                try:
+                    self.proc = await asyncio.create_subprocess_exec(
+                        *argv,
+                        stdin=asyncio.subprocess.DEVNULL,
+                        stdout=asyncio.subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.PIPE,
+                        env=proc_env,
+                        cwd=str(self.cwd),
+                        executable=executable,
+                        **_proc.spawn_kwargs(),
+                    )
+                    break
+                except OSError as exc:
+                    if retry_delay_s is None or exc.errno not in transient_spawn_errnos:
+                        raise
+                    _logger.warning(
+                        "Codex app-server spawn hit transient %s (errno=%s); retrying in %.2fs",
+                        type(exc).__name__,
+                        exc.errno,
+                        retry_delay_s,
+                    )
+                    await asyncio.sleep(retry_delay_s)
         except BaseException:
             if self.process_owner_lock is not None:
                 self.process_owner_lock.close()
                 self.process_owner_lock = None
             raise
+        assert self.proc is not None
         if self.process_owner_lock is not None:
             register_codex_native_process(
                 pid=self.proc.pid,
