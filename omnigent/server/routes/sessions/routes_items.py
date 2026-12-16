@@ -18,6 +18,7 @@ from omnigent.entities import Conversation, ConversationItem
 from omnigent.entities.conversation import ITEM_TYPE_TO_DATA_CLS
 from omnigent.entities.pagination import PagedList
 from omnigent.errors import StaleCursorError
+from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
 from omnigent.server._elicitation_registry import (
     _harness_elicitation_owners,
@@ -37,6 +38,7 @@ from omnigent.server.auth import (
     LEVEL_READ,
     AuthProvider,
 )
+from omnigent.server.message_sender import add_history_agent_content, session_sender_context
 from omnigent.server.permissions import check_session_access
 from omnigent.server.routes._auth_helpers import SessionAccess, require_access_and_level_sync
 from omnigent.server.routes._auth_helpers import (
@@ -58,7 +60,7 @@ from omnigent.server.routes._sessions.common import (
     get_server_runner_router,
     set_server_runner_router,
 )
-from omnigent.server.routes._sessions.helpers import SessionLiveness
+from omnigent.server.routes._sessions.helpers import SessionLiveness, _resolve_harness
 from omnigent.server.routes._sessions.orchestration import (
     _agent_costs,
     _child_session_summaries_from_conversations,
@@ -72,7 +74,7 @@ from omnigent.server.schemas import (
     SideChatList,
     SideChatSummary,
 )
-from omnigent.stores import ConversationStore
+from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.conversation_store import SPAWN_TREE_READ_CAP, runner_seen_is_fresh
 from omnigent.stores.permission_store import PermissionStore
 
@@ -106,6 +108,8 @@ def register_items_routes(
     router: APIRouter,
     *,
     conversation_store: ConversationStore,
+    agent_store: AgentStore,
+    agent_cache: AgentCache | None = None,
     auth_provider: AuthProvider | None = None,
     permission_store: PermissionStore | None = None,
     liveness_lookup: Callable[[list[str]], dict[str, SessionLiveness]] | None = None,
@@ -242,8 +246,13 @@ def register_items_routes(
                     type=type,
                 )
 
-        _conv, page = await asyncio.to_thread(_read_page)
+        conv, page = await asyncio.to_thread(_read_page)
         data = [m.to_api_dict() for m in page.data]
+        if await session_sender_context(request.app, conv):
+            harness = await asyncio.to_thread(
+                _resolve_harness, conv, agent_store=agent_store, agent_cache=agent_cache
+            )
+            add_history_agent_content(data, harness)
         # Serialize in pydantic's core: returned as a model, a response_model=None
         # route runs FastAPI's jsonable_encoder, a Python walk of every node on the
         # event loop. by_alias matches jsonable_encoder's field names.

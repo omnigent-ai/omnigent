@@ -83,6 +83,7 @@ from omnigent.runner.launch_failure import (
     turn_error_display_message,
 )
 from omnigent.runner.routing import ROUTING_LABEL_KEYS, RunnerRouter, routing_host_id
+from omnigent.runner.subagent_routing import AUTO_HARNESS_LABEL_KEY
 from omnigent.runner.transports.ws_tunnel.frames import (
     EventAckFrame,
     EventBatchFrame,
@@ -1385,7 +1386,7 @@ def register_events_routes(
         body: Any,
         conversation_store: ConversationStore,
     ) -> tuple[str | None, Conversation | None]:
-        """Return the sender note identity and its verified parent for dispatch.
+        """Return the sender note identity and the stored parent for routing.
 
         A runner post is named only when it claims a parent, the claim matches the
         child's stored parent, and the posting runner is bound to that parent. Anything
@@ -1395,31 +1396,37 @@ def register_events_routes(
         # A person's own post, with no parent claim, is named as its owner.
         if not body.from_session_id and not _has_runner_created_by_authority(request, conv):
             return (NO_SENDER_NOTE if _reporting_runner_id(request) is not None else None), None
-        parent = await _verified_parent(request, conv, body, conversation_store)
-        return (NO_SENDER_NOTE if parent is None else parent_session_sender(parent)), parent
+        parent, verified = await _claimed_parent(
+            request,
+            conv,
+            body,
+            conversation_store,
+            label_keys=(*parent_sender_label_keys(), AUTO_HARNESS_LABEL_KEY),
+        )
+        if parent is None or not verified:
+            return NO_SENDER_NOTE, parent
+        return parent_session_sender(parent), parent
 
-    async def _verified_parent(
+    async def _claimed_parent(
         request: Request | _RunnerEventContext | StartupInputContext,
         conv: Any,
         body: Any,
         conversation_store: ConversationStore,
         *,
-        label_keys: tuple[str, ...] | None = None,
-    ) -> Conversation | None:
-        """The stored parent that a runner post claims and its runner is bound to, or None."""
+        label_keys: tuple[str, ...],
+    ) -> tuple[Conversation | None, bool]:
+        """Routing can reuse the stored parent even if the runner cannot speak for it."""
         claimed = body.from_session_id
         if not claimed or claimed != conv.parent_conversation_id:
-            return None
+            return None, False
         if not _has_runner_created_by_authority(request, conv):
-            return None
+            return None, False
         parent = await asyncio.to_thread(
             conversation_store.get_conversation,
             claimed,
             label_keys=label_keys,
         )
-        if parent is None or not _has_bound_runner_authority(request, parent):
-            return None
-        return parent
+        return parent, parent is not None and _has_bound_runner_authority(request, parent)
 
     async def _admitted_sender_session_id(
         request: Request | _RunnerEventContext | StartupInputContext,
@@ -1434,8 +1441,10 @@ def register_events_routes(
         """
         if peer_source is not None:
             return peer_source.id
-        parent = await _verified_parent(request, conv, body, conversation_store, label_keys=())
-        return parent.id if parent is not None else None
+        parent, verified = await _claimed_parent(
+            request, conv, body, conversation_store, label_keys=()
+        )
+        return parent.id if parent is not None and verified else None
 
     def _has_runner_created_by_authority(
         request: Request | _RunnerEventContext | StartupInputContext, conv: Any
@@ -5071,7 +5080,7 @@ def register_events_routes(
                 "queued": True,
                 "pending_id": pending_inputs.make_pending_id(session_id, saved.id),
             }
-        runner_sender, verified_parent = (
+        runner_sender, routing_parent = (
             await _runner_sender_context(request, conv, body, conversation_store)
             if peer_source is None and not isinstance(request, StartupInputContext)
             else (None, None)
@@ -5126,7 +5135,7 @@ def register_events_routes(
             sender_context=True,
             notice_sender=notice_sender,
             notice_harness=notice_harness,
-            parent_conversation=verified_parent,
+            parent_conversation=routing_parent,
         )
         if pending_background_title is not None:
             pending_background_title.schedule(expected_seed_title=conv.title)

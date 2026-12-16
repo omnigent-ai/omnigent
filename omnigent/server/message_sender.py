@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from omnigent.harness_aliases import canonicalize_harness
+from omnigent.harness_aliases import canonicalize_harness, is_native_harness
 from omnigent.inner.native_attachments import framework_text_notice_block
 from omnigent.runtime.prompt import sender_context_enabled, sender_notice
 
@@ -94,6 +94,29 @@ def runner_message_content(
     if harness not in _NOTICE_HARNESSES or not sender or _is_harness_command(content, harness):
         return content
     return [*content, framework_text_notice_block(sender_notice(sender))]
+
+
+def add_history_agent_content(items: list[dict[str, Any]], harness: str | None) -> None:
+    """Keep the SDK replay field on eligible user messages without inferring a sender."""
+    harness = _notice_harness(harness)
+    if harness not in _NOTICE_HARNESSES or is_native_harness(harness):
+        return
+    for item in items:
+        if item.get("type") != "message" or item.get("role") != "user":
+            continue
+        content = item.get("content", [])
+        if _is_harness_command(content, harness):
+            continue
+        if item.get("created_by") is None:
+            text = "".join(
+                block["text"]
+                for block in content
+                if block.get("type") in {"input_text", "text"}
+                and isinstance(block.get("text"), str)
+            )
+            if text.lstrip().startswith("[System:"):
+                continue
+        item["agent_content"] = content
 
 
 async def session_sender_context(app: Any, conversation: Any) -> bool:

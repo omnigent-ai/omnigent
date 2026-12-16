@@ -124,6 +124,7 @@ from omnigent.runner.mcp_execution_registry import (
 from omnigent.runner.routing import RunnerRouter, routing_host_id
 from omnigent.runner.session_init_protocol import build_runner_session_init_payload
 from omnigent.runner.subagent_routing import (
+    AUTO_HARNESS_LABEL_KEY,
     ROUTING_DECISION_LABEL_KEY,
     auto_harness_session,
     harness_family,
@@ -9471,7 +9472,7 @@ async def _forward_event_to_runner(
         _parent_conv = parent_conversation
         if _parent_conv is None or _parent_conv.id != conv.parent_conversation_id:
             _parent_conv = await asyncio.to_thread(
-                conversation_store.get_conversation, conv.parent_conversation_id
+                conversation_store.get_conversation, conv.parent_conversation_id, label_keys=()
             )
         _parent_routing_on = _parent_conv is not None and subagent_routing_enabled(
             _parent_conv.subagent_routing_override
@@ -10417,7 +10418,9 @@ async def _dispatch_session_event_to_runner_impl(
                 or _native_parent_conv.id != conv.parent_conversation_id
             ):
                 _native_parent_conv = await asyncio.to_thread(
-                    conversation_store.get_conversation, conv.parent_conversation_id
+                    conversation_store.get_conversation,
+                    conv.parent_conversation_id,
+                    label_keys=(AUTO_HARNESS_LABEL_KEY,),
                 )
             _native_parent_routing_on = (
                 _native_parent_conv is not None
@@ -15384,8 +15387,6 @@ async def _create_session_from_existing_agent(
             initial_labels.update(repl_labels)
 
     if harness_override == "auto" or _native_smart_routing:
-        from omnigent.runner.subagent_routing import AUTO_HARNESS_LABEL_KEY
-
         initial_labels[AUTO_HARNESS_LABEL_KEY] = "1"
     # A managed create's chosen sandbox host id is born with the row: the caller
     # routes the session by it until the host binds, and a sidebar list read
