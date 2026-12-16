@@ -1431,11 +1431,10 @@ function AppShellImpl() {
   } = useResizableInlinePanel(
     railWidthSessionId,
     inlinePanelMinWidth,
-    (sidebarOpen ? sidebarWidth : 0) +
-      (canvasMode ? canvasReservedWidth : 0) +
-      (showSessionToolStrip ? SESSION_TOOL_STRIP_WIDTH : 0),
+    (sidebarOpen ? sidebarWidth : 0) + (canvasMode ? canvasReservedWidth : 0),
     rootSessionResolved && !warmRailSessionId,
     canvasMode ? CANVAS_CONVERSATION_MIN_WIDTH : undefined,
+    showSessionToolStrip ? SESSION_TOOL_STRIP_WIDTH : 0,
   );
   // How many children are actively working — surfaced in the tab badge so
   // "something's happening" is visible without opening the panel.
