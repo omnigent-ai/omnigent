@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import atexit
 import contextlib
+import io
 import logging
 import logging.handlers
 import os
@@ -1141,17 +1142,27 @@ def _after_fork_in_child() -> None:
         _reopen_stream_after_fork(handler.target)
 
 
+class _DiscardingStream(io.TextIOBase):
+    """Stands in for a stream a forked child cannot reopen."""
+
+    def write(self, text: str) -> int:
+        return len(text)
+
+
 def _reopen_stream_after_fork(target: logging.Handler) -> None:
     """Give *target* a dup of its fd; the parent's writer may hold the old stream's lock."""
     stream = getattr(target, "stream", None)
     if stream is None:
         return
+    reopened: TextIO
     try:
         reopened = os.fdopen(
             os.dup(stream.fileno()), "w", encoding=stream.encoding, errors=stream.errors
         )
     except (AttributeError, OSError, ValueError):
-        return
+        # Writing to the inherited stream could wait on that lock forever, so
+        # the child's records to this target are dropped instead.
+        reopened = cast(TextIO, _DiscardingStream())
     # Freeing the old stream would flush it, which waits on that lock.
     _streams_replaced_at_fork.append(stream)
     cast(logging.StreamHandler, target).stream = reopened
@@ -1179,7 +1190,12 @@ def flush_background_log_writes(timeout_s: float = _BACKGROUND_LOG_EXIT_DRAIN_S)
     :returns: ``True`` when nothing is left to write.
     """
     writer = _background_writer
-    return writer is None or writer.drain(timeout_s)
+    if writer is None:
+        return True
+    if not _exiting:
+        # An explicit flush gets its own budget, even after an earlier timeout.
+        _forget_drain_timeout(writer)
+    return writer.drain(timeout_s)
 
 
 _exiting = False

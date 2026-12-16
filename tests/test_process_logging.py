@@ -1686,10 +1686,14 @@ def _read_until_eof(fd: int, into: bytearray) -> threading.Thread:
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+@pytest.mark.parametrize("dup_fails", [False, True], ids=["reopened", "reopen-fails"])
 def test_background_file_handler_writes_in_a_child_forked_mid_write(
-    tmp_path: Path, background_writer: None
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, background_writer: None, dup_fails: bool
 ) -> None:
-    """The child gets its own stream; the parent's writer holds the old one's lock."""
+    """The child gets its own stream; the parent's writer holds the old one's lock.
+
+    If the child cannot reopen the fd, it drops its records rather than hang.
+    """
     fifo = tmp_path / "stalled.fifo"
     os.mkfifo(fifo)
     read_fd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
@@ -1706,7 +1710,10 @@ def test_background_file_handler_writes_in_a_child_forked_mid_write(
         time.sleep(0.5)
         writer = process_logging._background_writer
         assert writer is not None and writer._writing and writer._items, "writer is not blocked"
-        pid = os.fork()
+        with monkeypatch.context() as patch:
+            if dup_fails:
+                patch.setattr(os, "dup", _fail_dup)  # the child's fork hook sees this
+            pid = os.fork()
         if pid == 0:
             logger.info("child")
             os._exit(0)
@@ -1721,7 +1728,11 @@ def test_background_file_handler_writes_in_a_child_forked_mid_write(
     os.close(read_fd)
     lines = data.decode("utf-8").splitlines()
     assert lines.count(line) == 500
-    assert "child" in lines
+    assert lines.count("child") == (0 if dup_fails else 1)
+
+
+def _fail_dup(fd: int) -> int:
+    raise OSError(24, "Too many open files")
 
 
 _EXIT_WITH_STALLED_LOG = """
