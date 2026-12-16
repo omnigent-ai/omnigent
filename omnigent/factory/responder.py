@@ -89,6 +89,15 @@ def comment_turn(ticket: Ticket, author: str | None, text: str, why: str) -> str
     )
 
 
+def cleared_turn(ticket: Ticket, author: str | None, why: str) -> str:
+    """The turn a session gets when a person clears its needs-human ask without a comment."""
+    person = author or "The project owner"
+    return (
+        f"{person} cleared the needs-human ask on ticket `{ticket.id}` without a comment. "
+        f"{why}\n\nRead the ticket with omnigent_factory__ticket_get and continue the work."
+    )
+
+
 # web/src/lib/ticketUpdateMessage.ts parses this text into chat ticket cards; change both together.
 def review_turn(ticket: Ticket, stage_name: str) -> str:
     """The turn the Reviewer gets when a ticket moves into the review stage."""

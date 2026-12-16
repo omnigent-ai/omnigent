@@ -71,6 +71,7 @@ from omnigent.factory.responder import (
     MENTIONED_AWAY,
     ROUTER,
     WORKER,
+    cleared_turn,
     comment_turn,
     relay_turn,
     responder_order,
@@ -321,6 +322,11 @@ def _commenters(comments: Sequence[TicketEvent]) -> list[str]:
 def _agent_authored(event: TicketEvent) -> bool:
     """Whether an agent session, not a person or the board scanner, wrote *event*."""
     return event.actor.session_id is not None and event.actor.agent_id != SYSTEM_ACTOR
+
+
+def _clears_ask_alone(event: TicketEvent) -> bool:
+    """Whether a label-only edit cleared needs-human; a comment's clear is its comment's."""
+    return event.kind == "updated" and event.payload.get("cleared_by") not in (None, "comment")
 
 
 def _routine_stage(settings: Mapping[str, Any], stage_id: object) -> bool:
@@ -1435,7 +1441,8 @@ class FactoryNotifications:
         ticket = self._runtime.tickets.get_ticket(project.id, event.ticket_id)
         if ticket is None:
             return NOTIFICATION_SKIPPED
-        if event.kind == "comment" and event.actor.session_id is None:
+        person_answers = event.kind == "comment" or _clears_ask_alone(event)
+        if person_answers and event.actor.session_id is None:
             return self._person_comment(project, ticket, event)
         load_roles = load_roles or self._pass_roles_for(project)
         plan = self._review(project, ticket, event, load_roles)
@@ -1505,9 +1512,12 @@ class FactoryNotifications:
         router = self._role_session(project, router_role)
         text = str(event.payload.get("text") or "")
         author = event.actor.user_id
+        cleared = event.kind == "updated"
 
         def delivery(session: Conversation, why: str) -> _Delivery:
             worker = router is None or session.id != router.id
+            if cleared:
+                return _Delivery(session, cleared_turn(ticket, author, why), worker)
             return _Delivery(session, comment_turn(ticket, author, text, why), worker)
 
         mentioned = mentioned_roles(text, {role.id: role.name for role in roles.values()})
@@ -1525,21 +1535,24 @@ class FactoryNotifications:
         commenters = _commenters(comments)
         reviewer_id = reviewer.id if reviewer is not None else None
         router_id = router.id if router is not None else None
+        asker_id = self._asker(project, ticket, event)
+        asker = self._asker_session(project, asker_id, roles)
         order = responder_order(
-            asker=self._asker(project, ticket, event),
+            asker=asker.id if asker is not None else None,
             # Outside review, the Reviewer's approval is rarely what a person answers.
             latest=next((one for one in commenters if in_review or one != reviewer_id), None),
             assignee=self._assignee_session(project, ticket, roles),
             workers=(),
             router=None,
         )
+        loaded = {session.id: session for session in (router, asker) if session is not None}
         tiers = []
         for session_id, why in order:
-            session = router if router is not None and session_id == router.id else None
-            session = session or self._runtime.project_session(project, session_id)
+            session = loaded.get(session_id) or self._runtime.project_session(project, session_id)
             if session is not None:
                 tiers.append([delivery(session, why)])
-        excluded = {router_id, reviewer_id, *(session_id for session_id, _ in order)}
+        # A replaced asker session stays out of the worker tiers even while it is open.
+        excluded = {router_id, reviewer_id, asker_id, *(session_id for session_id, _ in order)}
         workers = self._worker_tiers(
             project, ticket, event, commenters, excluded, lambda session: delivery(session, WORKER)
         )
@@ -1549,12 +1562,31 @@ class FactoryNotifications:
     def _asker(self, project: Project, ticket: Ticket, event: TicketEvent) -> str | None:
         """The agent session whose ask the comment answers, while it's open or the
         comment just answered it."""
-        if needs_human(ticket.labels) is None and not event.payload.get("cleared_needs_human"):
+        cleared = event.payload.get("cleared_needs_human") or event.payload.get("cleared_by")
+        if needs_human(ticket.labels) is None and not cleared:
             return None
         asks = self._runtime.tickets.recent_events(
             project.id, ticket.id, ASK_EVENT, before=event.position, limit=1
         )
         return asks[0].actor.session_id if asks else None
+
+    def _asker_session(
+        self, project: Project, asker_id: str | None, roles: dict[str, ProjectIdentity]
+    ) -> Conversation | None:
+        """The asker's role's live session, since the asker session may be closed or replaced;
+        otherwise the asker while it's open."""
+        store = self._runtime.conversation_store
+        if asker_id is None or store is None:
+            return None
+        asked = store.get_conversation(asker_id)
+        if asked is None:
+            return None
+        role = roles.get((asked.labels or {}).get(PROJECT_IDENTITY_LABEL_KEY) or "")
+        if role is not None:
+            live = self._runtime.live_identity_session(project, role, read_only=True)
+            if live is not None:
+                return live
+        return self._runtime.deliverable_session(project, asked)
 
     def _assignee_session(
         self, project: Project, ticket: Ticket, roles: dict[str, ProjectIdentity]

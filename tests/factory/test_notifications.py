@@ -84,6 +84,7 @@ from omnigent.server.startup_inputs import ManagedStartupInputs
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
 from tests._helpers.statements import recorded_statements
 from tests.db.test_envelope import _XorCipher
 from tests.factory._beta_helpers import FakeClock
@@ -1364,6 +1365,67 @@ async def test_comments_default_to_the_human_from_the_router_and_answering_worke
     assert board.states(project, ticket)[-2] == NOTIFICATION_QUEUED
     assert not board.factory.tickets.awaiting_worker(project.id, ticket)
     assert audience(worker) == "agents"
+
+
+@pytest.mark.asyncio
+async def test_a_label_only_clear_of_an_ask_wakes_the_asker_and_other_edits_digest(
+    board: _Board,
+) -> None:
+    """A person clearing an agent's needs-human ask without a comment wakes that agent;
+    a label-only edit that clears no ask stays in the digest."""
+    project = board.project()
+    board.lead(project)
+    asker = board.session(project)
+    ticket = board.ticket(project)
+    tickets.update_ticket(
+        board.factory, board.person(project), ticket, add_labels=[{"key": "kind", "value": "bug"}]
+    )
+    await board.worker.run_pass()
+    assert asker not in board.sent.to()
+    assert board.states(project, ticket, "updated")[-1] == NOTIFICATION_DIGEST_PENDING
+    tickets.update_ticket(
+        board.factory,
+        board.agent(project, asker),
+        ticket,
+        add_labels=[{"key": "needs-human", "value": "Which region?"}],
+    )
+    tickets.update_ticket(
+        board.factory, board.person(project), ticket, add_labels=[{"key": "product-ok"}]
+    )
+    await board.worker.run_pass()
+    cleared = [turn for turn in board.sent.turns if "cleared the needs-human" in turn.text]
+    assert [turn.session_id for turn in cleared] == [asker]
+    assert "without a comment" in cleared[0].text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replaced_but_open", [False, True], ids=["closed", "replaced_open"])
+async def test_an_answer_to_a_closed_or_replaced_asker_reaches_its_roles_live_session(
+    board: _Board, replaced_but_open: bool
+) -> None:
+    """An asker session that is closed or no longer its role's session hands the answer to
+    the role's live session, whether or not the old session is still open."""
+    project = board.project()
+    board.lead(project)
+    role = board.role(project, "Writer")
+    asker = role.active_session_id
+    assert asker is not None
+    ticket = board.ticket(project)
+    tickets.update_ticket(
+        board.factory,
+        board.agent(project, asker),
+        ticket,
+        add_labels=[{"key": "needs-human", "value": "Which region?"}],
+    )
+    live = board.session(project, role)
+    if not replaced_but_open:
+        board.conversations.set_labels(
+            asker, {PROJECT_IDENTITY_LABEL_KEY: role.id, CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE}
+        )
+    board.comment(project, ticket, "Europe.")
+    await board.worker.run_pass()
+    answers = [turn.session_id for turn in board.sent.turns if "Europe." in turn.text]
+    assert answers == [live]
 
 
 @pytest.mark.asyncio
