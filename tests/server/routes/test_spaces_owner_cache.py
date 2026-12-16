@@ -3765,6 +3765,78 @@ def test_a_snapshot_waits_out_the_flag_warm_up(
     assert time.monotonic() - started >= 0.9
 
 
+def test_a_socket_resuming_from_its_epoch_drop_leaves_a_drain_started_meanwhile_alone(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A socket's decision moves the cache to a new epoch, and that drop waits for the held cache
+    # lock. Meanwhile the feature turns off and a request starts the drain. Resuming, the socket
+    # finds the feature off and closes with 4404; the drain is left as it was and ends when due,
+    # so an unknown owner's write is then accepted rather than fenced by a drain restarted later.
+    offset = _shifted_clock(monkeypatch)
+    off = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces"})
+    owner = _Ownership(True)
+    answers: list[Any] = []
+    with _one_loop_client(
+        stores, tmp_path, features="spaces,space_owner_cache", ownership=owner
+    ) as client:
+        space = _published_sync(client)
+        record = _create(client, space, "Ship", "c1")
+        rpc = f"/v1/spaces/{space['id']}/rpc"
+        client.post(rpc, json=_rpc(space, "list"), headers=_as(ALICE))  # epoch 1, cached
+        owner.epoch = 2
+        holder, release = _hold_lock(_owner_cache_of(client.app))
+        starter = threading.Thread(
+            target=lambda: answers.append(
+                client.post(rpc, json=_rpc(space, "list"), headers=_as(ALICE))
+            )
+        )
+        try:
+            before = owner.asked.count(space["id"])
+            with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
+                socket.send_json(_subscribe(space))
+                # The handshake's check, the wait's own and its decision's: its drop now waits.
+                poll_until(
+                    lambda: owner.asked.count(space["id"]) >= before + 3,
+                    timeout_s=5,
+                    interval_s=0.01,
+                )
+                client.app.state.feature_flags = off
+                deciding = owner.asked.count(space["id"])
+                starter.start()
+                # The request's decision starts the drain and asks for the space's owner.
+                poll_until(
+                    lambda: owner.asked.count(space["id"]) > deciding,
+                    timeout_s=5,
+                    interval_s=0.01,
+                )
+                release.set()
+                with pytest.raises(WebSocketDisconnect) as closed:
+                    receive_json_before(socket, time.monotonic() + 5)
+        finally:
+            release.set()
+            holder.join(10)
+            if starter.ident is not None:  # started
+                starter.join(10)
+        offset[0] += 301  # past the end of the drain the request started
+        owner.answer = None
+        after = client.post(
+            rpc,
+            json=_rpc(
+                space,
+                "replace",
+                id=record["id"],
+                if_version=record["version"],
+                value={"title": "After the drain"},
+                operation_id="r1",
+            ),
+            headers=_as(ALICE),
+        )
+
+    assert closed.value.code == 4404
+    assert answers[0].status_code == 200, answers[0].text
+    assert after.status_code == 200, after.text
+
+
 def test_a_snapshot_waits_out_a_whole_cache_reset_and_starts_once_it_reports(
     stores: SimpleNamespace, tmp_path: Path
 ) -> None:

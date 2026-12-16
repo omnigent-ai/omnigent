@@ -2391,17 +2391,12 @@ def create_spaces_router(
     async def _until_warm(
         app_id: str, feature_on: Callable[[], bool], tick: asyncio.Event
     ) -> SpaceCache | None:
-        """Waits until this process may snapshot the space for a stream, then returns its cache.
+        """Wait until ownership, grace, warm-up and unpublished writes allow a snapshot.
 
-        A snapshot needs ownership known and held, and the acquisition grace over — for a
-        provider without a cache epoch too, since a former owner's in-flight write may commit
-        after an earlier snapshot and reach only its own hub. The flag warm-up and a pending
-        catch-up are waited out as well. Nothing polls: a wait ends when the space's ownership
-        or catch-up changes, its last uncached request ends, a known deadline (the grace's or
-        the warm-up's end) passes, or the socket's heartbeat *tick*s, which also covers changes
-        no event reports (a provider's answer, the flag). The feature is checked at each step.
-        Writes in flight are waited for only when they carry no publisher; with only writes that
-        push their commits left, it returns ``None``: the snapshot reads the store.
+        Returns the cache to read through, or ``None`` when writes that push their commits remain.
+
+        Nothing polls: a wait ends on a change event, a known deadline, or the socket's heartbeat
+        *tick*, which covers what no event reports (a provider's answer, the flag).
         """
         _socket_entered_loop(app_id)
 
@@ -2447,11 +2442,9 @@ def create_spaces_router(
                 raise _Close(CLOSE_MOVED)
             if decision.drop is not None:
                 # Run the epoch transition here too, or a fresh process never leaves warm-up.
-                # Once per decision: the decision is taken again, and waited on below if needed.
+                # Then decide again from the top: the flag or ownership may have changed meanwhile.
                 await asyncio.to_thread(decision.drop, app_id)
-                decision = _decide(True, app_id)
-                if decision.routing_key is not None:
-                    raise _Close(CLOSE_MOVED)
+                continue
             if decision.catch_up is not None:
                 # Awaited as the HTTP catch-up is: the worker reports to the loop even if
                 # this socket is cancelled first, so the reservation is never stranded.
