@@ -45,7 +45,7 @@ CYBER_REFUSAL = (
 OTHER_REJECTION = "API Error: 400 messages.3.content.0.marks: Extra inputs are not permitted"
 
 _STANDIN_TUI = r"""
-import datetime, json, os, subprocess, sys, termios, tty, uuid
+import datetime, json, os, subprocess, sys, termios, time, tty, uuid
 
 ERROR_DETAILS = %(details)r
 args = sys.argv[1:]
@@ -110,6 +110,9 @@ try:
             run_hooks("UserPromptSubmit", {"prompt": prompt})
             # Claude Code 2.1.3xx reports an API refusal it cannot classify as "unknown".
             run_hooks("StopFailure", {"error": "unknown", "error_details": ERROR_DETAILS})
+            # Hold the failed turn on screen before the prompt returns: the pane going
+            # idle ends the failed state within a poll interval, so the test can't see it.
+            time.sleep(3)
             render(["❯ " + prompt, "", "  ⎿  " + ERROR_DETAILS[:60], RULE, "❯ ", RULE])
             continue
         if byte < 0x20:
