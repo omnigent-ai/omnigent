@@ -1368,15 +1368,24 @@ async def test_comments_default_to_the_human_from_the_router_and_answering_worke
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("clear", ["sign_off", "removal"])
+@pytest.mark.parametrize("clear", ["sign_off", "removal", "review_move"])
 async def test_a_label_only_clear_of_an_ask_wakes_the_asker_and_other_edits_digest(
     board: _Board, clear: str
 ) -> None:
     """A person clearing an agent's needs-human ask without a comment wakes that agent, by a
-    sign-off or by removing the label; a clear with no agent asker and other label-only
-    edits stay in the digest."""
+    sign-off or by removing the label, and a ticket moved into review by that edit still
+    reaches the Reviewer; a clear with no agent asker and other label-only edits stay in the
+    digest."""
     project = board.project()
     board.lead(project)
+    reviewer = None
+    if clear == "review_move":
+        reviewer = board.role(project, "Reviewer")
+        board.factory.settings.update(
+            project.id, actor_user_id=OWNER, changes={REVIEWER_SETTING: reviewer.id}
+        )
+        project = board.factory.project(project.id)
+        assert project is not None
     asker = board.session(project)
     ticket = board.ticket(project)
     tickets.update_ticket(
@@ -1395,6 +1404,14 @@ async def test_a_label_only_clear_of_an_ask_wakes_the_asker_and_other_edits_dige
         tickets.update_ticket(
             board.factory, board.person(project), ticket, add_labels=[{"key": "product-ok"}]
         )
+    elif clear == "review_move":
+        tickets.update_ticket(
+            board.factory,
+            board.person(project),
+            ticket,
+            stage_id="review",
+            remove_labels=["needs-human"],
+        )
     else:
         tickets.update_ticket(
             board.factory, board.person(project), ticket, remove_labels=["needs-human"]
@@ -1403,6 +1420,9 @@ async def test_a_label_only_clear_of_an_ask_wakes_the_asker_and_other_edits_dige
     cleared = [turn for turn in board.sent.turns if "cleared the needs-human" in turn.text]
     assert [turn.session_id for turn in cleared] == [asker]
     assert "without a comment" in cleared[0].text
+    if reviewer is not None:
+        [handoff] = [turn for turn in board.sent.turns if turn.automatic == "ticket_update"]
+        assert handoff.session_id == reviewer.active_session_id
     # A teammate's ask, cleared by the owner, has no agent asker, so the clear stays in the digest.
     teammate = FactoryCaller("teammate@example.com", project, LEVEL_MANAGE)
     tickets.update_ticket(
@@ -1418,6 +1438,37 @@ async def test_a_label_only_clear_of_an_ask_wakes_the_asker_and_other_edits_dige
     cleared = [turn for turn in board.sent.turns if "cleared the needs-human" in turn.text]
     assert [turn.session_id for turn in cleared] == [asker]
     assert board.states(project, ticket, "updated")[-1] == NOTIFICATION_DIGEST_PENDING
+
+
+@pytest.mark.asyncio
+async def test_a_clear_reads_the_asker_and_its_ticket_events_once(board: _Board) -> None:
+    """Planning a clear loads the asker's session and the ticket's ask once each, the
+    asker's live check reusing the session it loaded."""
+    project = board.project()
+    board.lead(project)
+    role = board.role(project, "Writer")
+    asker = role.active_session_id
+    assert asker is not None
+    ticket = board.ticket(project)
+    tickets.update_ticket(
+        board.factory,
+        board.agent(project, asker),
+        ticket,
+        add_labels=[{"key": "needs-human", "value": "Which region?"}],
+    )
+    tickets.update_ticket(
+        board.factory, board.person(project), ticket, remove_labels=["needs-human"]
+    )
+    with recorded_statements(engines=[sa.Engine]) as statements:
+        await board.worker.run_pass()
+    # The router's session and the asker's are each read once; the event count pins this
+    # path's ticket reads, so a repeated ask lookup fails it.
+    conversation_reads = [sql for sql in statements if sql.startswith("SELECT conversations.")]
+    event_reads = [sql for sql in statements if sql.startswith("SELECT project_ticket_events")]
+    assert len(conversation_reads) == 2
+    assert len(event_reads) == 11
+    cleared = [turn for turn in board.sent.turns if "cleared the needs-human" in turn.text]
+    assert [turn.session_id for turn in cleared] == [asker]
 
 
 @pytest.mark.asyncio

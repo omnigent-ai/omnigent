@@ -103,8 +103,12 @@ from omnigent.factory.ticket_store import (
 from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.runtime.telemetry import telemetry_guarded
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
-from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+from omnigent.stores.conversation_store import (
+    PROJECT_IDENTITY_LABEL_KEY,
+    PROJECT_IDENTITY_PENDING_LABEL_KEY,
+)
 from omnigent.util.backoff import retry_delay
+from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY
 
 if TYPE_CHECKING:
     from omnigent.entities import Conversation, Project
@@ -206,6 +210,12 @@ def _delivery_deadline() -> float:
 RELAY_LIMIT = 30
 RELAY_WINDOW_SECONDS = 3600.0
 _RECENT_COMMENTS = 20
+# The labels an asker's session needs to be checked as its role's live session.
+_ASKER_LABEL_KEYS = (
+    PROJECT_IDENTITY_LABEL_KEY,
+    PROJECT_IDENTITY_PENDING_LABEL_KEY,
+    CLOSED_LABEL_KEY,
+)
 # Linked candidates examined for one event per pass; cursors are bounded per worker.
 CANDIDATES_PER_PASS = 100
 CANDIDATE_CURSORS_MAX = 1000
@@ -302,6 +312,9 @@ class _Delivery:
     session: Conversation
     text: str
     worker: bool = True
+    # Overrides the plan's automatic marker; a delivery that doesn't stop lets later tiers run.
+    automatic: str | None = None
+    stops: bool = True
 
 
 @dataclass(frozen=True)
@@ -1222,6 +1235,7 @@ class FactoryNotifications:
             )
             return NOTIFICATION_SKIPPED
         tiers = iter(plan.tiers)
+        settled: list[_Delivery] = []
         while (tier := await asyncio.to_thread(lambda: next(tiers, None))) is not None:
             if event.kind == "comment" and event.actor.session_id is None and tier:
                 # Claim router comments too, so a concurrent pair cannot also own them.
@@ -1247,7 +1261,7 @@ class FactoryNotifications:
                         delivery.text,
                         actor=actor,
                         stable_id=delivery_id(event, delivery.session.id),
-                        automatic=plan.automatic,
+                        automatic=delivery.automatic or plan.automatic,
                     )
                 )
                 self._delivery_tasks.add(attempt)
@@ -1280,10 +1294,14 @@ class FactoryNotifications:
             if pending:
                 return None
             if taken:
-                person = event.kind == "comment" and event.actor.session_id is None
-                worker = person and any(delivery.worker for delivery in taken)
-                return NOTIFICATION_AWAITING_WORKER if worker else NOTIFICATION_QUEUED
-        return None
+                settled.extend(taken)
+                if any(delivery.stops for delivery in taken):
+                    break
+        if not settled:
+            return None
+        person = event.kind == "comment" and event.actor.session_id is None
+        worker = person and any(delivery.worker for delivery in settled)
+        return NOTIFICATION_AWAITING_WORKER if worker else NOTIFICATION_QUEUED
 
     async def _expired_handoff(
         self, project: Project, event: TicketEvent | PendingNotification
@@ -1441,13 +1459,16 @@ class FactoryNotifications:
         ticket = self._runtime.tickets.get_ticket(project.id, event.ticket_id)
         if ticket is None:
             return NOTIFICATION_SKIPPED
+        load_roles = load_roles or self._pass_roles_for(project)
         if event.actor.session_id is None:
             if event.kind == "comment":
-                return self._person_comment(project, ticket, event)
+                asker_id = self._asker(project, ticket, event)
+                return self._person_comment(project, ticket, event, asker_id)
             # A clear with no agent asker stays in the digest, as a label-only edit does.
-            if _clears_ask_alone(event) and self._asker(project, ticket, event) is not None:
-                return self._person_comment(project, ticket, event)
-        load_roles = load_roles or self._pass_roles_for(project)
+            asker_id = self._asker(project, ticket, event) if _clears_ask_alone(event) else None
+            if asker_id is not None:
+                person = self._person_comment(project, ticket, event, asker_id)
+                return self._with_review_handoff(project, ticket, event, load_roles, person)
         plan = self._review(project, ticket, event, load_roles)
         if (
             isinstance(plan, int)
@@ -1508,7 +1529,35 @@ class FactoryNotifications:
             return None
         return session
 
-    def _person_comment(self, project: Project, ticket: Ticket, event: TicketEvent) -> _Plan:
+    def _with_review_handoff(
+        self,
+        project: Project,
+        ticket: Ticket,
+        event: TicketEvent,
+        load_roles: _HopRoles,
+        person: _Plan,
+    ) -> _Plan:
+        """A clear that also moves the ticket into review still hands it to the Reviewer,
+        alongside the asker's delivery."""
+        review = self._review(project, ticket, event, load_roles)
+        if not isinstance(review, _Plan) or review.automatic != "ticket_update":
+            return person
+        handoff = [
+            _Delivery(
+                delivery.session,
+                delivery.text,
+                worker=False,
+                automatic="ticket_update",
+                stops=False,
+            )
+            for tier in review.tiers
+            for delivery in tier or []
+        ]
+        return _Plan(chain([handoff] if handoff else [], person.tiers))
+
+    def _person_comment(
+        self, project: Project, ticket: Ticket, event: TicketEvent, asker_id: str | None
+    ) -> _Plan:
         roles = self._roles(project)
         settings = factory_settings(project.config)
         router_role = roles.get(effective_router(settings, list(roles)) or "")
@@ -1538,7 +1587,6 @@ class FactoryNotifications:
         commenters = _commenters(comments)
         reviewer_id = reviewer.id if reviewer is not None else None
         router_id = router.id if router is not None else None
-        asker_id = self._asker(project, ticket, event)
         asker = self._asker_session(project, asker_id, roles, retired_identities(settings))
         # Outside review, the Reviewer's approval is rarely what a person answers.
         skipped = {asker_id, None if in_review else reviewer_id}
@@ -1587,7 +1635,7 @@ class FactoryNotifications:
         store = self._runtime.conversation_store
         if asker_id is None or store is None:
             return None
-        asked = store.get_conversation(asker_id)
+        asked = store.get_conversation(asker_id, label_keys=_ASKER_LABEL_KEYS)
         if asked is None:
             return None
         identity_id = (asked.labels or {}).get(PROJECT_IDENTITY_LABEL_KEY)
@@ -1600,7 +1648,11 @@ class FactoryNotifications:
         )
         if identity is None:
             return None
-        return self._runtime.live_identity_session(project, identity, read_only=True)
+        # The asker is loaded already; reuse it when it is the role's live session.
+        loaded = asked if asked.id == identity.active_session_id else None
+        return self._runtime.live_identity_session(
+            project, identity, read_only=True, conversation=loaded
+        )
 
     def _assignee_session(
         self, project: Project, ticket: Ticket, roles: dict[str, ProjectIdentity]
