@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import collections
 import contextlib
 import itertools
 import json
@@ -410,34 +411,31 @@ class _DispatchOrder:
 
     def __init__(self) -> None:
         self._next = 0
-        self._serving = 0
-        self._finished: set[int] = set()
-        self._turns: dict[int, asyncio.Event] = {}
+        # Unfinished tickets in arrival order; the oldest one has the turn.
+        self._live: collections.OrderedDict[int, asyncio.Event] = collections.OrderedDict()
 
     def take(self) -> int:
         """Take the next ticket; its turn comes once every earlier one has finished."""
         ticket = self._next
         self._next += 1
-        turn = self._turns[ticket] = asyncio.Event()
-        if ticket == self._serving:
+        turn = asyncio.Event()
+        if not self._live:
             turn.set()
+        self._live[ticket] = turn
         return ticket
 
     async def wait_for_turn(self, ticket: int) -> None:
         """Wait until every earlier ticket has finished."""
-        turn = self._turns.get(ticket)
+        turn = self._live.get(ticket)
         if turn is not None:
             await turn.wait()
 
     def finish(self, ticket: int) -> None:
         """Release *ticket*, whether its input was dispatched, refused or abandoned."""
-        self._turns.pop(ticket, None)
-        self._finished.add(ticket)
-        while self._serving in self._finished:
-            self._finished.discard(self._serving)
-            self._serving += 1
-        if (turn := self._turns.get(self._serving)) is not None:
-            turn.set()
+        self._live.pop(ticket, None)
+        # O(1): the next turn is the oldest ticket still live.
+        if self._live:
+            next(iter(self._live.values())).set()
 
 
 # Held only by requests with a ticket, so a session's entry goes away once idle.
