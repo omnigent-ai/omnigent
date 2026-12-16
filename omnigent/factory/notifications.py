@@ -38,7 +38,7 @@ import uuid
 from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from itertools import chain, groupby
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
@@ -145,16 +145,6 @@ def _log_push_failure(ticket_id: str, error: Exception, *, event_id: str | None 
         _logger.error("Could not push ticket activity for %s", subject, exc_info=error)
 
 
-def _next_tier(
-    tiers: Iterator[list[_Delivery] | None],
-) -> tuple[bool, list[_Delivery] | None]:
-    """The next tier and whether there was one; a None tier is a worker deferral, which
-    is distinct from the chain's end."""
-    for tier in tiers:
-        return True, tier
-    return False, None
-
-
 @telemetry_guarded
 def _record_outcome(outcome: Literal["delivered", "skipped", "failed"]) -> None:
     """Count turn-delivery attempts and outbox skip decisions; a digest is one attempt."""
@@ -220,8 +210,8 @@ def _delivery_deadline() -> float:
 RELAY_LIMIT = 30
 RELAY_WINDOW_SECONDS = 3600.0
 _RECENT_COMMENTS = 20
-# The labels an asker's session needs to be checked as its role's live session.
-_ASKER_LABEL_KEYS = (
+# The labels a role's or asker's session needs to be checked as live in this project.
+_ROLE_SESSION_LABEL_KEYS = (
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
     CLOSED_LABEL_KEY,
@@ -322,8 +312,6 @@ class _Delivery:
     session: Conversation
     text: str
     worker: bool = True
-    # Overrides the plan's automatic marker; a delivery that doesn't stop lets later tiers run.
-    automatic: str | None = None
 
 
 @dataclass(frozen=True)
@@ -334,16 +322,6 @@ class _Plan:
     tiers: Iterable[list[_Delivery] | None] = field(default_factory=list)
     automatic: str | None = None
     relay: bool = False
-    # The Reviewer's handoff: sent once, best-effort, after a responder accepts the event, or
-    # in the foreground when no responder was planned.
-    handoff: tuple[_Delivery, ...] = ()
-
-
-def _settled_state(event: TicketEvent, taken: list[_Delivery]) -> int:
-    """The state an event settles in once one of its deliveries was accepted."""
-    person = event.kind == "comment" and event.actor.session_id is None
-    worker = person and any(delivery.worker for delivery in taken)
-    return NOTIFICATION_AWAITING_WORKER if worker else NOTIFICATION_QUEUED
 
 
 def _commenters(comments: Sequence[TicketEvent]) -> list[str]:
@@ -354,6 +332,18 @@ def _commenters(comments: Sequence[TicketEvent]) -> list[str]:
 def _agent_authored(event: TicketEvent) -> bool:
     """Whether an agent session, not a person or the board scanner, wrote *event*."""
     return event.actor.session_id is not None and event.actor.agent_id != SYSTEM_ACTOR
+
+
+def _moves_into_review(settings: Mapping[str, Any], event: TicketEvent) -> bool:
+    """Whether *event* moved its ticket into the review stage."""
+    stage = review_stage(settings, project_stages(settings))
+    changes = event.payload.get("changes")
+    return (
+        stage is not None
+        and event.kind == "updated"
+        and isinstance(changes, dict)
+        and changes.get("stage_id") == stage.id
+    )
 
 
 def _clears_ask_alone(event: TicketEvent) -> bool:
@@ -452,6 +442,8 @@ class FactoryNotifications:
         self._relays: dict[tuple[int, str, str], deque[tuple[str, float]]] = {}
         # Each project's roles, loaded once per delivery pass.
         self._pass_roles: dict[str, _HopRoles] = {}
+        # Live sessions read this pass, shared by the events it plans.
+        self._pass_sessions: dict[str, Conversation | None] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
         self._wake = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
@@ -702,6 +694,7 @@ class FactoryNotifications:
         again = False
         exhausted: set[int] = set()
         self._pass_roles.clear()
+        self._pass_sessions.clear()
         self._attempted_batches.clear()
         for _ in range(PAGES_PER_PASS):
             if not await self._background_open():
@@ -1254,14 +1247,7 @@ class FactoryNotifications:
             )
             return NOTIFICATION_SKIPPED
         tiers = iter(plan.tiers)
-        attempted = False
-        while True:
-            more, tier = await asyncio.to_thread(_next_tier, tiers)
-            if not more:
-                break
-            if tier is None:
-                # A worker traversal deferred the rest of the chain to a later pass.
-                return None
+        while (tier := await asyncio.to_thread(lambda: next(tiers, None))) is not None:
             if event.kind == "comment" and event.actor.session_id is None and tier:
                 # Claim router comments too, so a concurrent pair cannot also own them.
                 workers = [delivery.session.id for delivery in tier if delivery.worker]
@@ -1275,104 +1261,54 @@ class FactoryNotifications:
                     )
                     if not handoff_started:
                         return None
-            attempted = attempted or bool(tier)
-            taken, pending = await self._deliver_tier(event, actor, plan, tier)
-            # Another replica may own a preferred responder or a mentioned role.
-            # Keep the event pending; stable delivery IDs deduplicate the accepted turns.
-            if pending:
-                return None
-            if taken:
-                if plan.handoff:
-                    self._send_handoff_later(event, actor, plan.handoff)
-                return _settled_state(event, taken)
-        if not attempted and plan.handoff:
-            # The whole chain was exhausted with no responder planned, so the Reviewer's
-            # handoff is the event's outcome.
-            taken, pending = await self._deliver_tier(event, actor, plan, list(plan.handoff))
-            if pending or not taken:
-                return None
-            return _settled_state(event, taken)
-        return None
-
-    async def _deliver_tier(
-        self,
-        event: TicketEvent,
-        actor: TurnActor,
-        plan: _Plan,
-        tier: list[_Delivery] | None,
-    ) -> tuple[list[_Delivery], bool]:
-        """Deliver to each session in *tier*; the accepted deliveries and whether any is
-        still pending."""
-        taken: list[_Delivery] = []
-        pending = False
-        for delivery in tier or []:
-            if self._clock() - event.created_at >= PENDING_MAX_AGE_SECONDS:
-                return taken, True
-            attempt = asyncio.create_task(
-                self._deliver(
-                    delivery.session,
-                    delivery.text,
-                    actor=actor,
-                    stable_id=delivery_id(event, delivery.session.id),
-                    automatic=delivery.automatic or plan.automatic,
-                )
-            )
-            self._delivery_tasks.add(attempt)
-            attempt.add_done_callback(self._delivery_finished)
-            try:
-                accepted = await asyncio.wait_for(
-                    asyncio.shield(attempt),
-                    timeout=_delivery_deadline(),
-                )
-            except TimeoutError:
-                _logger.warning("Ticket event delivery timed out for %s", event.id)
-                _record_outcome("failed")
-                accepted = None
-            except Exception:
-                _record_outcome("failed")
-                raise
-            finally:
-                if not attempt.done():
-                    attempt.cancel()
-            if accepted is not None:
-                _record_outcome("delivered" if accepted else "failed")
-            if accepted is None:
-                pending = True
-            elif accepted:
-                taken.append(delivery)
-                if plan.relay:
-                    self._record_relay(event)
-        return taken, pending
-
-    def _send_handoff_later(
-        self, event: TicketEvent, actor: TurnActor, deliveries: tuple[_Delivery, ...]
-    ) -> None:
-        """Send the Reviewer's handoff in the background, once, without holding up the event."""
-        task = asyncio.create_task(self._send_handoff(event, actor, deliveries))
-        self._delivery_tasks.add(task)
-        task.add_done_callback(self._delivery_finished)
-
-    async def _send_handoff(
-        self, event: TicketEvent, actor: TurnActor, deliveries: tuple[_Delivery, ...]
-    ) -> None:
-        for delivery in deliveries:
-            try:
-                accepted = await asyncio.wait_for(
+            taken: list[_Delivery] = []
+            pending = False
+            for delivery in tier:
+                if self._clock() - event.created_at >= PENDING_MAX_AGE_SECONDS:
+                    return None
+                attempt = asyncio.create_task(
                     self._deliver(
                         delivery.session,
                         delivery.text,
                         actor=actor,
                         stable_id=delivery_id(event, delivery.session.id),
-                        automatic=delivery.automatic,
-                    ),
-                    timeout=_delivery_deadline(),
+                        automatic=plan.automatic,
+                    )
                 )
-            except Exception:
-                # Best-effort: a failed handoff is logged and not retried.
-                _logger.exception("Reviewer handoff failed for event %s", event.id)
-                _record_outcome("failed")
-                continue
-            _record_outcome("delivered" if accepted else "failed")
+                self._delivery_tasks.add(attempt)
+                attempt.add_done_callback(self._delivery_finished)
+                try:
+                    accepted = await asyncio.wait_for(
+                        asyncio.shield(attempt),
+                        timeout=_delivery_deadline(),
+                    )
+                except TimeoutError:
+                    _logger.warning("Ticket event delivery timed out for %s", event.id)
+                    _record_outcome("failed")
+                    accepted = None
+                except Exception:
+                    _record_outcome("failed")
+                    raise
+                finally:
+                    if not attempt.done():
+                        attempt.cancel()
+                if accepted is not None:
+                    _record_outcome("delivered" if accepted else "failed")
+                if accepted is None:
+                    pending = True
+                elif accepted:
+                    taken.append(delivery)
+                    if plan.relay:
+                        self._record_relay(event)
+            # Another replica may own a preferred responder or a mentioned role.
+            # Keep the event pending; stable delivery IDs deduplicate the accepted turns.
+            if pending:
+                return None
+            if taken:
+                person = event.kind == "comment" and event.actor.session_id is None
+                worker = person and any(delivery.worker for delivery in taken)
+                return NOTIFICATION_AWAITING_WORKER if worker else NOTIFICATION_QUEUED
+        return None
 
     async def _expired_handoff(
         self, project: Project, event: TicketEvent | PendingNotification
@@ -1531,18 +1467,19 @@ class FactoryNotifications:
         if ticket is None:
             return NOTIFICATION_SKIPPED
         load_roles = load_roles or self._pass_roles_for(project)
-        loaded: dict[str, Conversation | None] = {}
+        loaded = self._pass_sessions
         if event.actor.session_id is None:
             if event.kind == "comment":
                 asker_id = self._asker(project, ticket, event)
-                return self._person_comment(project, ticket, event, asker_id, loaded)
-            # A clear with no agent asker stays in the digest, as a label-only edit does.
-            asker_id = self._asker(project, ticket, event) if _clears_ask_alone(event) else None
+                return self._person_comment(project, ticket, event, load_roles, asker_id, loaded)
+            # A clear with no agent asker stays in the digest, as a label-only edit does. A clear
+            # that moves the ticket into review is the review move's handoff instead.
+            asker_id = None
+            settings = factory_settings(project.config)
+            if _clears_ask_alone(event) and not _moves_into_review(settings, event):
+                asker_id = self._asker(project, ticket, event)
             if asker_id is not None:
-                person = self._person_comment(project, ticket, event, asker_id, loaded)
-                return self._with_review_handoff(
-                    project, ticket, event, load_roles, person, loaded
-                )
+                return self._person_comment(project, ticket, event, load_roles, asker_id, loaded)
         plan = self._review(project, ticket, event, load_roles, loaded)
         if (
             isinstance(plan, int)
@@ -1606,43 +1543,25 @@ class FactoryNotifications:
             return None
         if loaded is not None and role.active_session_id in loaded:
             return loaded[role.active_session_id]
-        session = self._runtime.project_session(project, role.active_session_id)
+        session = self._runtime.project_session(
+            project, role.active_session_id, label_keys=_ROLE_SESSION_LABEL_KEYS
+        )
         if session is not None and session.labels.get(PROJECT_IDENTITY_LABEL_KEY) != role.id:
             session = None
         if loaded is not None and role.active_session_id is not None:
             loaded[role.active_session_id] = session
         return session
 
-    def _with_review_handoff(
-        self,
-        project: Project,
-        ticket: Ticket,
-        event: TicketEvent,
-        load_roles: _HopRoles,
-        person: _Plan,
-        loaded: dict[str, Conversation | None],
-    ) -> _Plan:
-        """A clear that also moves the ticket into review hands it to the Reviewer once the
-        asker's delivery is taken, or on its own when no responder is planned."""
-        review = self._review(project, ticket, event, load_roles, loaded)
-        if not isinstance(review, _Plan) or review.automatic != "ticket_update":
-            return person
-        handoff = tuple(
-            _Delivery(delivery.session, delivery.text, worker=False, automatic="ticket_update")
-            for tier in review.tiers
-            for delivery in tier or []
-        )
-        return replace(person, handoff=handoff)
-
     def _person_comment(
         self,
         project: Project,
         ticket: Ticket,
         event: TicketEvent,
+        load_roles: _HopRoles,
         asker_id: str | None,
         loaded: dict[str, Conversation | None],
     ) -> _Plan:
-        roles = self._roles(project)
+        roles = load_roles()
         settings = factory_settings(project.config)
         router_role = roles.get(effective_router(settings, list(roles)) or "")
         router = self._role_session(project, router_role, loaded)
@@ -1684,10 +1603,14 @@ class FactoryNotifications:
             workers=(),
             router=None,
         )
-        loaded = {session.id: session for session in (router, asker) if session is not None}
+        for session in (router, asker):
+            if session is not None:
+                loaded[session.id] = session
         tiers = []
         for session_id, why in order:
-            session = loaded.get(session_id) or self._runtime.project_session(project, session_id)
+            session = loaded.get(session_id) or self._runtime.project_session(
+                project, session_id, label_keys=_ROLE_SESSION_LABEL_KEYS
+            )
             if session is not None:
                 tiers.append([delivery(session, why)])
         # A replaced asker session stays out of the worker tiers even while it is open.
@@ -1729,7 +1652,7 @@ class FactoryNotifications:
             store = self._runtime.conversation_store
             if store is None:
                 return None
-            asked = store.get_conversation(asker_id, label_keys=_ASKER_LABEL_KEYS)
+            asked = store.get_conversation(asker_id, label_keys=_ROLE_SESSION_LABEL_KEYS)
         if asked is None:
             return None
         identity_id = (asked.labels or {}).get(PROJECT_IDENTITY_LABEL_KEY)
@@ -1742,8 +1665,17 @@ class FactoryNotifications:
         )
         if identity is None:
             return None
+        active_id = identity.active_session_id
+        if known_sessions is not None and active_id in known_sessions:
+            # The role's live session was read this pass; an absent one stays absent.
+            live = known_sessions[active_id]
+            if live is None:
+                return None
+            return self._runtime.live_identity_session(
+                project, identity, read_only=True, conversation=live
+            )
         # The asker is loaded already; reuse it when it is the role's live session.
-        loaded = asked if asked.id == identity.active_session_id else None
+        loaded = asked if asked.id == active_id else None
         return self._runtime.live_identity_session(
             project, identity, read_only=True, conversation=loaded
         )
@@ -1850,7 +1782,7 @@ class FactoryNotifications:
         turn = relay_turn(ticket, author, text, to_reviewer=False)
         roles = load_roles()
         router = self._role_session(
-            project, roles.get(effective_router(settings, list(roles)) or "")
+            project, roles.get(effective_router(settings, list(roles)) or ""), loaded
         )
         excluded = {reviewer.id, router.id if router is not None else None, *also_reviewing}
         tiers = self._worker_tiers(
