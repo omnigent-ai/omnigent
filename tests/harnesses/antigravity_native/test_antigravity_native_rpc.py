@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import ssl
 import struct
 import subprocess
 import threading
@@ -43,6 +44,13 @@ _HOMEBREW_AGY_EXECUTABLE = "/opt/homebrew/Caskroom/antigravity-cli/1.2.3,456/ant
 @pytest.fixture(autouse=True)
 def isolated_rpc_owners(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(rpc, "_RPC_PORT_OWNERS", OrderedDict())
+    monkeypatch.setattr(rpc, "_RPC_PORT_SCHEMES", OrderedDict())
+
+
+@pytest.fixture
+def probed_http_port() -> None:
+    """Record that discovery probed port 52548 over plain HTTP."""
+    rpc._remember_rpc_scheme(52548, "http")
 
 
 @pytest.fixture
@@ -71,14 +79,21 @@ def test_csrf_token_is_scoped_to_live_port_owner(authenticated_agy: dict[int, Mo
     assert rpc._csrf_token_for_port(52548) is None
 
 
-def _write_launch_log(directory: Path, pid: int, port: int, process: Mock) -> Path:
+def _write_launch_log(
+    directory: Path,
+    pid: int,
+    port: int,
+    process: Mock,
+    announcements: list[str] | None = None,
+) -> Path:
     directory.mkdir(mode=0o700)
     path = directory / "agy.log"
+    if announcements is None:
+        announcements = [f"Language server listening on random port at {port} for HTTPS (gRPC)"]
     path.write_text(
         "I0916 21:44:59.897510 67 server.go:1568] "
         f"Starting language server process with pid {pid}\n"
-        "I0916 21:44:59.899314 67 server.go:629] "
-        f"Language server listening on random port at {port} for HTTPS (gRPC)\n"
+        + "".join(f"I0916 21:44:59.899314 67 server.go:629] {line}\n" for line in announcements)
     )
     args = process.cmdline()
     process.cmdline = lambda: [*args, f"--log-file={path}"]
@@ -120,6 +135,39 @@ def test_authenticated_discovery_without_socket_attribution(
     assert rpc.resolve_language_server_port(_CONVERSATION_ID) == 52550
     assert rpc._csrf_token_for_port(52549) is None
     assert set(seen) == {(52548, "first"), (52550, "second")}
+
+
+@pytest.mark.parametrize(
+    ("announcements", "expected"),
+    [
+        (  # Older agy announces an HTTPS listener and a plain-HTTP one.
+            [
+                "Language server listening on random port at 52548 for HTTPS (gRPC)",
+                "Language server listening on random port at 52549 for HTTP",
+            ],
+            [52549, 52548],
+        ),
+        (["Language server listening on random port at 52549 for HTTP"], [52549]),
+        (  # The fixed and SDK listeners are candidates after the random ports.
+            [
+                "Language server listening on loopback port at 52551 for local HTTP (SDK/gRPC)",
+                "listening on fixed port at 52552 for HTTPS (gRPC)",
+                "Language server listening on random port at 52549 for HTTP",
+            ],
+            [52549, 52552, 52551],
+        ),
+        (["Language server listening on random port at 52549 for HTTP/2"], []),
+    ],
+)
+def test_launch_log_lists_rpc_ports_in_probe_order(
+    tmp_path: Path,
+    authenticated_agy: dict[int, Mock],
+    announcements: list[str],
+    expected: list[int],
+) -> None:
+    _write_launch_log(tmp_path / "private", 101, 0, authenticated_agy[101], announcements)
+    assert rpc._logged_rpc_ports(101) == expected
+    assert not rpc._RPC_PORT_SCHEMES
 
 
 @pytest.mark.parametrize("invalid", ["wrong-pid", "stale", "dead", "shared", "symlink", "desktop"])
@@ -350,16 +398,18 @@ def test_unknown_port_is_not_cached(
     assert rpc._rpc_headers(52552)["x-codeium-csrf-token"] == "first"
 
 
-@pytest.mark.parametrize("proxy", ["HTTPS_PROXY", "ALL_PROXY"])
+@pytest.mark.parametrize(
+    ("proxy", "scheme"), [("HTTPS_PROXY", "https"), ("HTTP_PROXY", "http"), ("ALL_PROXY", "http")]
+)
 async def test_loopback_clients_ignore_environment_proxies(
-    monkeypatch: pytest.MonkeyPatch, proxy: str
+    monkeypatch: pytest.MonkeyPatch, proxy: str, scheme: str
 ) -> None:
     for key in list(os.environ):
         if key.lower().endswith("_proxy"):
             monkeypatch.delenv(key)
     monkeypatch.setenv(proxy, "http://proxy.example:8080")
     monkeypatch.setenv("NO_PROXY", "")
-    url = httpx.URL(rpc._rpc_url(52548, "Heartbeat"))
+    url = httpx.URL(rpc._rpc_url(52548, "Heartbeat", scheme))
     with rpc._sync_client(1) as client:
         assert client._transport_for_url(url) is client._transport
     async with rpc._async_client(1) as client:
@@ -443,6 +493,11 @@ async def test_stream_authenticates_to_its_own_process(
             200, content=rpc._encode_connect_envelope({"update": {"done": True}})
         )
 
+    def heartbeat(request: httpx.Request) -> httpx.Response:
+        authenticated = request.headers.get("x-codeium-csrf-token") == "second"
+        return httpx.Response(200 if authenticated else 401, json={})
+
+    monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(heartbeat))
     monkeypatch.setattr(rpc, "_ASYNC_HTTP_TRANSPORT", httpx.MockTransport(respond))
     updates = [update async for update in rpc.stream_agent_state_updates(52550, _CONVERSATION_ID)]
     assert updates == [{"done": True}]
@@ -581,7 +636,7 @@ def test_heartbeat_ok_true_on_200(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(_handler))
     assert rpc._heartbeat_ok(52548) is True
     assert seen["url"] == (
-        "https://127.0.0.1:52548/exa.language_server_pb.LanguageServerService/Heartbeat"
+        "http://127.0.0.1:52548/exa.language_server_pb.LanguageServerService/Heartbeat"
     )
     assert seen["content_type"] == "application/json"
     assert seen["body"] == b"{}"
@@ -617,6 +672,211 @@ def test_heartbeat_ok_false_on_transport_error(monkeypatch: pytest.MonkeyPatch) 
     assert rpc._heartbeat_ok(52548) is False
 
 
+def _agy_server(version: str, seen: list[tuple[str, str]]) -> httpx.MockTransport:
+    """
+    Fake an agy RPC port, recording ``(scheme, method)`` for each request.
+
+    ``"plain"`` serves only HTTP (TLS handshakes fail), ``"tls"`` serves only
+    HTTPS (plain HTTP gets Go's 400), and ``"neither"`` serves no RPC.
+    """
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        scheme = request.url.scheme
+        method = request.url.path.rsplit("/", 1)[-1]
+        seen.append((scheme, method))
+        serves = {"plain": "http", "tls": "https"}.get(version)
+        if scheme != serves:
+            if scheme == "https":
+                raise httpx.ConnectError("wrong version number", request=request) from (
+                    ssl.SSLError(1, "[SSL: WRONG_VERSION_NUMBER] wrong version number")
+                )
+            if version == "tls":
+                return httpx.Response(400, text="Client sent an HTTP request to an HTTPS server.")
+            return httpx.Response(404)
+        if method == "StreamAgentStateUpdates":
+            return httpx.Response(
+                200, content=rpc._encode_connect_envelope({"update": {"done": True}})
+            )
+        return httpx.Response(200, json={"steps": []})
+
+    return httpx.MockTransport(respond)
+
+
+@pytest.mark.parametrize(
+    ("version", "schemes", "remembered"),
+    [
+        ("plain", ["http"], "http"),
+        ("tls", ["http", "https"], "https"),
+        ("neither", ["http", "https"], None),
+    ],
+)
+def test_heartbeat_tries_http_then_https(
+    monkeypatch: pytest.MonkeyPatch, version: str, schemes: list[str], remembered: str | None
+) -> None:
+    seen: list[tuple[str, str]] = []
+    monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", _agy_server(version, seen))
+    assert rpc._heartbeat_ok(52548) is (remembered is not None)
+    assert seen == [(scheme, "Heartbeat") for scheme in schemes]
+    assert rpc._remembered_rpc_scheme(52548) == remembered
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        httpx.Response(200, text="<html>ok</html>", headers={"content-type": "text/html"}),
+        httpx.Response(200, json=["not", "an", "object"]),
+        httpx.Response(200),
+    ],
+)
+def test_heartbeat_requires_a_connect_json_object(
+    monkeypatch: pytest.MonkeyPatch, response: httpx.Response
+) -> None:
+    monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(lambda request: response))
+    assert rpc._heartbeat_ok(52548) is False
+    assert rpc._remembered_rpc_scheme(52548) is None
+
+
+def test_known_https_port_is_probed_https_first(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[tuple[str, str]] = []
+    monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", _agy_server("tls", seen))
+    rpc._remember_rpc_scheme(52548, "https")
+    assert rpc._heartbeat_ok(52548)
+    assert seen == [("https", "Heartbeat")]
+
+
+def test_failed_probe_keeps_the_remembered_scheme(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _busy(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("busy", request=request)
+
+    monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(_busy))
+    rpc._remember_rpc_scheme(52548, "https")
+    assert rpc._heartbeat_ok(52548) is False
+    assert rpc._remembered_rpc_scheme(52548) == "https"
+
+
+@pytest.mark.parametrize(("version", "scheme"), [("plain", "http"), ("tls", "https")])
+@pytest.mark.parametrize("probed", [True, False])
+async def test_rpcs_use_the_probed_scheme(
+    monkeypatch: pytest.MonkeyPatch, version: str, scheme: str, probed: bool
+) -> None:
+    seen: list[tuple[str, str]] = []
+    monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", _agy_server(version, seen))
+    monkeypatch.setattr(rpc, "_ASYNC_HTTP_TRANSPORT", _agy_server(version, seen))
+    if probed:
+        assert rpc._heartbeat_ok(52548)
+        seen.clear()
+    rpc.get_trajectory_steps(52548, _CONVERSATION_ID)
+    rpc.start_cascade(52548, _CONVERSATION_ID)
+    assert await _collect(52548, _CONVERSATION_ID) == [{"done": True}]
+    # An unprobed port is resolved by Heartbeat before its first call.
+    probes = (
+        [] if probed else [("http", "Heartbeat")] + [("https", "Heartbeat")] * (version == "tls")
+    )
+    calls = ["GetCascadeTrajectorySteps", "StartCascade", "StreamAgentStateUpdates"]
+    assert seen == probes + [(scheme, method) for method in calls]
+
+
+@pytest.mark.parametrize(
+    ("invalidation", "forgotten"),
+    [
+        ("owner-exit", True),
+        ("connect-error", True),
+        ("plaintext-to-tls", True),
+        ("timeout", False),
+        ("connect-rpc-400", False),
+    ],
+)
+def test_remembered_scheme_is_forgotten_only_on_wrong_scheme_signals(
+    monkeypatch: pytest.MonkeyPatch,
+    authenticated_agy: dict[int, Mock],
+    invalidation: str,
+    forgotten: bool,
+) -> None:
+    remembered = "http" if invalidation in {"plaintext-to-tls", "connect-rpc-400"} else "https"
+    rpc._remember_rpc_scheme(52548, remembered)
+    if invalidation == "owner-exit":
+        assert rpc._csrf_token_for_port(52548) == "first"
+        authenticated_agy[101].is_running = lambda: False
+        assert "x-codeium-csrf-token" not in rpc._rpc_headers(52548)
+    elif invalidation == "plaintext-to-tls":
+        # The port now belongs to an older agy that only speaks TLS.
+        monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", _agy_server("tls", []))
+        with pytest.raises(httpx.HTTPStatusError):
+            rpc.get_trajectory_steps(52548, _CONVERSATION_ID)
+    elif invalidation == "connect-rpc-400":
+        monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(_connect_rpc_400))
+        with pytest.raises(httpx.HTTPStatusError):
+            rpc.get_trajectory_steps(52548, _CONVERSATION_ID)
+    else:
+        error = httpx.ConnectError if invalidation == "connect-error" else httpx.ReadTimeout
+
+        def _fail(request: httpx.Request) -> httpx.Response:
+            raise error("failed", request=request)
+
+        monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(_fail))
+        with pytest.raises(error):
+            rpc.get_trajectory_steps(52548, _CONVERSATION_ID)
+    assert rpc._remembered_rpc_scheme(52548) == (None if forgotten else remembered)
+
+
+def _connect_rpc_400(request: httpx.Request) -> httpx.Response:
+    """A connect-RPC JSON error whose message quotes Go's wrong-scheme reply."""
+    return httpx.Response(
+        400,
+        json={"code": "invalid_argument", "message": f"{rpc._PLAINTEXT_TO_TLS_REPLY}."},
+    )
+
+
+class _DroppedStream(httpx.AsyncByteStream):
+    """A stream that sends one frame, then agy drops the long poll."""
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield rpc._encode_connect_envelope({"update": {"n": 1}})
+        raise httpx.RemoteProtocolError("peer closed connection")
+
+    async def aclose(self) -> None:
+        return None
+
+
+@pytest.mark.parametrize(
+    ("failure", "forgotten"),
+    [
+        ("connect", True),
+        ("connect-timeout", False),
+        ("plaintext-to-tls", True),
+        ("connect-rpc-400", False),
+        ("dropped-long-poll", False),
+    ],
+)
+async def test_stream_forgets_the_scheme_only_before_it_opens(
+    monkeypatch: pytest.MonkeyPatch, failure: str, forgotten: bool
+) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        if failure == "connect":
+            raise httpx.ConnectError("failed", request=request)
+        if failure == "connect-timeout":
+            raise httpx.ConnectTimeout("failed", request=request)
+        if failure == "plaintext-to-tls":
+            return httpx.Response(400, text=f"{rpc._PLAINTEXT_TO_TLS_REPLY}.\n")
+        if failure == "connect-rpc-400":
+            return _connect_rpc_400(request)
+        return httpx.Response(200, stream=_DroppedStream())
+
+    monkeypatch.setattr(rpc, "_ASYNC_HTTP_TRANSPORT", httpx.MockTransport(respond))
+    rpc._remember_rpc_scheme(52548, "http")
+    with pytest.raises((httpx.TransportError, rpc.AntigravityRpcError)):
+        await _collect(52548, _CONVERSATION_ID)
+    assert rpc._remembered_rpc_scheme(52548) == (None if forgotten else "http")
+
+
+def test_remembered_schemes_are_bounded() -> None:
+    for port in range(51000, 51000 + rpc._MAX_RPC_PORT_OWNERS + 1):
+        rpc._remember_rpc_scheme(port, "http")
+    assert len(rpc._RPC_PORT_SCHEMES) == rpc._MAX_RPC_PORT_OWNERS
+    assert rpc._remembered_rpc_scheme(51000) is None
+
+
+@pytest.mark.usefixtures("probed_http_port")
 def test_conversation_matches_true(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     ``_conversation_matches`` is True when metadata echoes the requested id.
@@ -637,7 +897,7 @@ def test_conversation_matches_true(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(_handler))
     assert rpc._conversation_matches(52548, _CONVERSATION_ID) is True
     assert seen["url"] == (
-        "https://127.0.0.1:52548/exa.language_server_pb.LanguageServerService/"
+        "http://127.0.0.1:52548/exa.language_server_pb.LanguageServerService/"
         "GetConversationMetadata"
     )
     assert seen["body"] == {"conversationId": _CONVERSATION_ID}
@@ -848,6 +1108,7 @@ def test_conversation_id_owned_by_pid_refuses_when_multiple_match(
         "https://localhost:52548/svc/Method",
         "https://[::1]:52548/svc/Method",
         "https://127.5.6.7:9000/svc/Method",  # entire 127/8 block is loopback
+        "http://127.0.0.1:52548/svc/Method",
     ],
 )
 def test_assert_loopback_url_allows_loopback(url: str) -> None:
@@ -868,6 +1129,7 @@ def test_assert_loopback_url_allows_loopback(url: str) -> None:
         "https://192.168.1.5:52548/svc/Method",
         "https://example.com:52548/svc/Method",
         "https://8.8.8.8:443/svc/Method",
+        "http://10.0.0.1:1234/svc/Method",
     ],
 )
 def test_assert_loopback_url_rejects_non_loopback(url: str) -> None:
@@ -888,7 +1150,9 @@ def test_heartbeat_ok_rejects_non_loopback_url(monkeypatch: pytest.MonkeyPatch) 
     The sync probe shares the loopback guard, so a discovered port that ever
     resolved off-host is refused before the ``verify=False`` client is used.
     """
-    monkeypatch.setattr(rpc, "_rpc_url", lambda port, method: "https://10.0.0.1:1234/svc/Method")
+    monkeypatch.setattr(
+        rpc, "_rpc_url", lambda port, method, scheme: "https://10.0.0.1:1234/svc/Method"
+    )
 
     def _unexpected(request: httpx.Request) -> httpx.Response:  # pragma: no cover
         raise AssertionError("request must not be sent for a non-loopback URL")
@@ -1192,6 +1456,7 @@ def test_conversation_id_owned_by_pid_falls_back_when_lsof_blind(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("probed_http_port")
 def test_get_trajectory_steps_posts_cascade_id_and_returns_steps(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1215,7 +1480,7 @@ def test_get_trajectory_steps_posts_cascade_id_and_returns_steps(
     monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(handler))
     steps = rpc.get_trajectory_steps(52548, "conv-uuid")
     assert seen["url"] == (
-        "https://127.0.0.1:52548/exa.language_server_pb.LanguageServerService/"
+        "http://127.0.0.1:52548/exa.language_server_pb.LanguageServerService/"
         "GetCascadeTrajectorySteps"
     )
     body = seen["body"]
@@ -1369,6 +1634,7 @@ def test_handle_user_interaction_raises_rpc_error_on_transport_error(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("probed_http_port")
 def test_send_user_cascade_message_posts_exact_nested_body(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1398,7 +1664,7 @@ def test_send_user_cascade_message_posts_exact_nested_body(
         plan_model="gemini-2.5-pro",
     )
     assert seen["url"] == (
-        "https://127.0.0.1:52548/exa.language_server_pb.LanguageServerService/"
+        "http://127.0.0.1:52548/exa.language_server_pb.LanguageServerService/"
         "SendUserCascadeMessage"
     )
     assert seen["content_type"] == "application/json"
@@ -1475,6 +1741,7 @@ def test_send_user_cascade_message_raises_rpc_error_on_transport_error(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("probed_http_port")
 def test_start_cascade_posts_cascade_id_and_source(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1498,7 +1765,7 @@ def test_start_cascade_posts_cascade_id_and_source(
     monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(handler))
     rpc.start_cascade(52548, "runner-uuid")
     assert seen["url"] == (
-        "https://127.0.0.1:52548/exa.language_server_pb.LanguageServerService/StartCascade"
+        "http://127.0.0.1:52548/exa.language_server_pb.LanguageServerService/StartCascade"
     )
     assert seen["content_type"] == "application/json"
     assert seen["body"] == {
@@ -1589,6 +1856,7 @@ def test_start_cascade_custom_source(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("probed_http_port")
 def test_get_available_models_posts_empty_body_and_returns_catalog(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1624,7 +1892,7 @@ def test_get_available_models_posts_empty_body_and_returns_catalog(
     monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(handler))
     result = rpc.get_available_models(52548)
     assert seen["url"] == (
-        "https://127.0.0.1:52548/exa.language_server_pb.LanguageServerService/GetAvailableModels"
+        "http://127.0.0.1:52548/exa.language_server_pb.LanguageServerService/GetAvailableModels"
     )
     assert seen["body"] == {}
     # The "response" envelope is unwrapped: callers read "models" at the top level.
@@ -1653,6 +1921,7 @@ def test_get_available_models_raises_on_500(monkeypatch: pytest.MonkeyPatch) -> 
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("probed_http_port")
 def test_get_all_cascade_trajectories_posts_empty_body_and_returns_summaries(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1684,7 +1953,7 @@ def test_get_all_cascade_trajectories_posts_empty_body_and_returns_summaries(
     monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(handler))
     result = rpc.get_all_cascade_trajectories(52548)
     assert seen["url"] == (
-        "https://127.0.0.1:52548/exa.language_server_pb.LanguageServerService/"
+        "http://127.0.0.1:52548/exa.language_server_pb.LanguageServerService/"
         "GetAllCascadeTrajectories"
     )
     assert seen["body"] == {}
@@ -1806,6 +2075,7 @@ def _stream_transport(chunks: list[bytes], seen: dict[str, object]) -> httpx.Moc
     return httpx.MockTransport(handler)
 
 
+@pytest.mark.usefixtures("probed_http_port")
 async def test_stream_agent_state_updates_request_envelope(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1824,7 +2094,7 @@ async def test_stream_agent_state_updates_request_envelope(
     await _collect(52548, _CONVERSATION_ID)
 
     assert seen["url"] == (
-        "https://127.0.0.1:52548/exa.language_server_pb.LanguageServerService/"
+        "http://127.0.0.1:52548/exa.language_server_pb.LanguageServerService/"
         "StreamAgentStateUpdates"
     )
     assert seen["content_type"] == "application/connect+json"
@@ -1838,6 +2108,7 @@ async def test_stream_agent_state_updates_request_envelope(
     assert json.loads(payload) == {"conversationId": _CONVERSATION_ID}
 
 
+@pytest.mark.usefixtures("probed_http_port")
 async def test_stream_agent_state_updates_yields_data_frames_in_order(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1859,6 +2130,7 @@ async def test_stream_agent_state_updates_yields_data_frames_in_order(
     assert await _collect(52548, _CONVERSATION_ID) == updates
 
 
+@pytest.mark.usefixtures("probed_http_port")
 async def test_stream_agent_state_updates_yields_frame_without_envelope_verbatim(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1879,6 +2151,7 @@ async def test_stream_agent_state_updates_yields_frame_without_envelope_verbatim
     assert await _collect(52548, _CONVERSATION_ID) == [no_envelope]
 
 
+@pytest.mark.usefixtures("probed_http_port")
 async def test_stream_agent_state_updates_reassembles_split_and_packed_frames(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1910,6 +2183,7 @@ async def test_stream_agent_state_updates_reassembles_split_and_packed_frames(
     ]
 
 
+@pytest.mark.usefixtures("probed_http_port")
 async def test_stream_agent_state_updates_header_split_across_chunks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1926,6 +2200,7 @@ async def test_stream_agent_state_updates_header_split_across_chunks(
     assert await _collect(52548, _CONVERSATION_ID) == [{"hello": "world"}]
 
 
+@pytest.mark.usefixtures("probed_http_port")
 async def test_stream_agent_state_updates_trailer_ends_stream(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1945,6 +2220,7 @@ async def test_stream_agent_state_updates_trailer_ends_stream(
     assert await _collect(52548, _CONVERSATION_ID) == [{"n": "first"}]
 
 
+@pytest.mark.usefixtures("probed_http_port")
 async def test_stream_agent_state_updates_raises_on_trailer_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1972,6 +2248,7 @@ async def test_stream_agent_state_updates_raises_on_trailer_error(
     assert collected == [{"n": "first"}, {"n": "second"}]
 
 
+@pytest.mark.usefixtures("probed_http_port")
 async def test_stream_agent_state_updates_empty_trailer_is_clean_stop(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1992,6 +2269,7 @@ async def test_stream_agent_state_updates_empty_trailer_is_clean_stop(
     assert await _collect(52548, _CONVERSATION_ID) == [{"n": "only"}]
 
 
+@pytest.mark.usefixtures("probed_http_port")
 async def test_stream_agent_state_updates_raises_on_compressed_frame(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2008,6 +2286,7 @@ async def test_stream_agent_state_updates_raises_on_compressed_frame(
         await _collect(52548, _CONVERSATION_ID)
 
 
+@pytest.mark.usefixtures("probed_http_port")
 async def test_stream_agent_state_updates_rejects_non_loopback_url(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2018,7 +2297,9 @@ async def test_stream_agent_state_updates_rejects_non_loopback_url(
     resolved off-host must be refused, since ``verify=False`` would otherwise
     silently trust any cert.
     """
-    monkeypatch.setattr(rpc, "_rpc_url", lambda port, method: "https://10.0.0.1:1234/svc/Method")
+    monkeypatch.setattr(
+        rpc, "_rpc_url", lambda port, method, scheme: "https://10.0.0.1:1234/svc/Method"
+    )
 
     def _unexpected(request: httpx.Request) -> httpx.Response:  # pragma: no cover
         raise AssertionError("request must not be sent for a non-loopback URL")
@@ -2028,6 +2309,7 @@ async def test_stream_agent_state_updates_rejects_non_loopback_url(
         await _collect(52548, _CONVERSATION_ID)
 
 
+@pytest.mark.usefixtures("probed_http_port")
 async def test_stream_agent_state_updates_raises_on_malformed_json_frame(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2054,6 +2336,7 @@ async def test_stream_agent_state_updates_raises_on_malformed_json_frame(
     assert collected == [{"n": "good"}]
 
 
+@pytest.mark.usefixtures("probed_http_port")
 async def test_stream_agent_state_updates_raises_on_non_2xx_status(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2100,6 +2383,7 @@ def _capture_sync_client_timeouts(
     return timeouts
 
 
+@pytest.mark.usefixtures("probed_http_port")
 def test_functional_rpcs_use_rpc_call_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
     """The functional RPCs build their client with ``_RPC_CALL_TIMEOUT_S``.
 
