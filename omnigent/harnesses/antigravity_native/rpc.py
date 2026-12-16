@@ -19,18 +19,19 @@ turns). It provides, over agy's connect-RPC surface:
 How agy exposes a control surface (verified end-to-end; see
 ``docs/claude/antigravity-sidecar-spike.md``):
 
-* A running ``agy`` process opens **two** ephemeral ``127.0.0.1`` TCP LISTEN
-  ports. The **lower** one is a TLS HTTP/2 **connect-RPC** server hosting
-  ``exa.language_server_pb.LanguageServerService``; the higher one is a plain
-  HTTP surface that 404s. The TLS cert is self-signed, so the client uses
-  ``verify=False``.
+* A running ``agy`` process serves the **connect-RPC**
+  ``exa.language_server_pb.LanguageServerService`` on ephemeral ``127.0.0.1``
+  TCP LISTEN ports. Older releases open a TLS "HTTPS (gRPC)" port and a plain
+  "HTTP" port in no fixed order; agy 1.5.32 opens only the plain one. Discovery
+  prefers TLS and falls back to plain HTTP per agy. The TLS cert is self-signed,
+  so the client uses ``verify=False``.
 * The ports are ephemeral and not configurable
   (``ANTIGRAVITY_SIDECAR_WEB_PORT`` is a sidecar-plugin no-op), so they are
   discovered from the loopback socket table — psutil per agy pid (cross-platform
   and already a hard dependency), falling back to ``lsof`` and then to
   ``/proc/net/tcp`` on hosts where the socket cannot be attributed to a pid.
   Omnigent launches also have a private startup log that identifies the live
-  process and its HTTPS port, allowing authenticated discovery without socket
+  process and its RPC ports, allowing authenticated discovery without socket
   attribution. Environment proxies are disabled for all local RPC traffic.
 * Ownership probe: ``POST .../GetConversationMetadata`` with REQUEST body
   ``{"conversationId": "<id>"}`` returns HTTP 200 whose RESPONSE echoes that id at
@@ -68,7 +69,7 @@ import struct
 import subprocess
 import threading
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncIterator, Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import urlparse
@@ -78,7 +79,7 @@ import psutil
 
 _logger = logging.getLogger(__name__)
 
-# connect-RPC service + methods on agy's TLS port.
+# connect-RPC service + methods on agy's RPC port.
 _LS_SERVICE = "exa.language_server_pb.LanguageServerService"
 _METHOD_HEARTBEAT = "Heartbeat"
 _METHOD_GET_CONVERSATION_METADATA = "GetConversationMetadata"
@@ -172,6 +173,9 @@ _RPC_PORT_OWNERS: OrderedDict[int, psutil.Process] = OrderedDict()
 _RPC_PORT_OWNERS_LOCK = threading.Lock()
 _MAX_RPC_PORT_OWNERS = 128
 
+# Loopback ports whose last successful Heartbeat was over plain HTTP.
+_PLAIN_HTTP_RPC_PORTS: set[int] = set()
+
 
 def _assert_loopback_url(url: str) -> None:
     """
@@ -198,15 +202,19 @@ def _assert_loopback_url(url: str) -> None:
     raise ValueError(f"refusing non-loopback connect-RPC URL (verify is disabled): {url!r}")
 
 
-def _rpc_url(port: int, method: str) -> str:
+def _rpc_url(port: int, method: str, scheme: str | None = None) -> str:
     """
     Build the connect-RPC URL for a LanguageServerService method.
 
-    :param port: agy connect-RPC (TLS) port, e.g. ``52548``.
+    :param port: agy connect-RPC port, e.g. ``52548``.
     :param method: RPC method name, e.g. ``"SendAgentMessage"``.
-    :returns: Full ``https://127.0.0.1:<port>/<service>/<method>`` URL.
+    :param scheme: ``"https"`` or ``"http"``. Defaults to the scheme the port
+        last answered ``Heartbeat`` over, else ``"https"``.
+    :returns: Full ``<scheme>://127.0.0.1:<port>/<service>/<method>`` URL.
     """
-    return f"https://{_LOOPBACK}:{port}/{_LS_SERVICE}/{method}"
+    if scheme is None:
+        scheme = "http" if port in _PLAIN_HTTP_RPC_PORTS else "https"
+    return f"{scheme}://{_LOOPBACK}:{port}/{_LS_SERVICE}/{method}"
 
 
 def _flag_value(args: list[str], flag: str) -> str | None:
@@ -232,7 +240,7 @@ def _namespace_pid(pid: int) -> int:
 
 
 def _logged_rpc_ports(pid: int) -> list[int]:
-    """Read the HTTPS bind announcement from this process's private launch log."""
+    """Read the RPC bind announcements from this process's private launch log."""
     try:
         process = psutil.Process(pid)
         args = process.cmdline()
@@ -256,14 +264,17 @@ def _logged_rpc_ports(pid: int) -> list[int]:
             prefix + rf"Starting language server process with pid {_namespace_pid(pid)}", lines[0]
         ):
             return []
+        ports = []
         for line in lines[1:]:
             match = re.fullmatch(
-                prefix + r"Language server listening on random port at (\d+) for HTTPS \(gRPC\)",
+                prefix
+                + r"Language server listening on random port at (\d+) for (?:HTTPS \(gRPC\)|HTTP)",
                 line,
             )
-            if match and process.is_running():
-                port = int(match[1])
-                return [port] if 0 < port < 65536 else []
+            if match and 0 < int(match[1]) < 65536:
+                ports.append(int(match[1]))
+        if process.is_running():
+            return sorted(ports)
     except (OSError, psutil.Error):
         pass
     return []
@@ -339,7 +350,7 @@ def _rpc_headers(port: int, content_type: str = "application/json") -> dict[str,
 
 
 # httpx transport seam. ``None`` (production) lets httpx use its real loopback
-# TLS transport with cert verification disabled (agy's cert is self-signed and
+# transport with cert verification disabled (agy's cert is self-signed and
 # the endpoint is loopback-only). Tests set this to an ``httpx.MockTransport``
 # to assert the URL / headers / body of each RPC without a real socket.
 #
@@ -551,19 +562,19 @@ def _list_loopback_listen_ports() -> list[int]:
     return sorted(ports)
 
 
-def _heartbeat_ok(port: int) -> bool:
+def _heartbeat_ok(port: int, scheme: str = "https") -> bool:
     """
     Return whether a port answers the connect-RPC ``Heartbeat`` with HTTP 200.
 
-    This is the canonical "is this the TLS connect-RPC port" probe: agy's lower
-    port returns 200 for ``Heartbeat {}``; the higher plain-HTTP port does not
-    (it 404s, or the TLS handshake fails). Any transport/TLS error counts as
-    "not it".
+    This is the canonical "is this a connect-RPC port" probe. Any transport/TLS
+    error counts as "not it". On success, later RPCs to the port use ``scheme``.
 
     :param port: Candidate loopback port, e.g. ``52548``.
+    :param scheme: ``"https"`` for agy's TLS listener or ``"http"`` for its
+        plain one.
     :returns: ``True`` only when ``Heartbeat`` returns HTTP 200.
     """
-    url = _rpc_url(port, _METHOD_HEARTBEAT)
+    url = _rpc_url(port, _METHOD_HEARTBEAT, scheme)
     _assert_loopback_url(url)
     try:
         with _sync_client(_PROBE_TIMEOUT_S) as client:
@@ -574,7 +585,34 @@ def _heartbeat_ok(port: int) -> bool:
             )
     except httpx.HTTPError:
         return False
-    return response.status_code == 200
+    if response.status_code != 200:
+        return False
+    if scheme == "http":
+        _PLAIN_HTTP_RPC_PORTS.add(port)
+    else:
+        _PLAIN_HTTP_RPC_PORTS.discard(port)
+    return True
+
+
+def _answering_rpc_ports(ports: Sequence[int]) -> Iterator[int]:
+    """
+    Yield one agy's ports that answer ``Heartbeat``, preferring TLS.
+
+    Plain HTTP is probed only when none of the ports answers over TLS, so an
+    agy that serves both keeps using its TLS port.
+
+    :param ports: Sorted candidate ports for one agy, e.g. ``[52548, 52549]``.
+    :returns: An iterator over the answering ports, lowest first.
+    """
+    found_tls = False
+    for port in ports:
+        if _heartbeat_ok(port):
+            found_tls = True
+            yield port
+    if not found_tls:
+        for port in ports:
+            if _heartbeat_ok(port, "http"):
+                yield port
 
 
 def _conversation_matches(port: int, conversation_id: str) -> bool:
@@ -1258,25 +1296,21 @@ def _list_agy_pids_from_proc() -> list[int]:
 
 def discover_language_server_port(pid: int) -> int | None:
     """
-    Resolve the connect-RPC (TLS) port for a known agy pid.
+    Resolve the connect-RPC port for a known agy pid.
 
-    Uses the pid's loopback sockets or private launch log and returns the first
-    (lowest) one that answers ``Heartbeat`` with HTTP 200 — agy's lower port is
-    the TLS connect-RPC surface and the higher one is plain HTTP that fails the
-    probe. Probing lowest-first means the connect-RPC port is found without
-    assuming the two ports are exactly adjacent.
+    Uses the pid's loopback sockets or private launch log and returns the lowest
+    one that answers ``Heartbeat`` with HTTP 200 over TLS, or over plain HTTP
+    when none answers over TLS.
 
     :param pid: agy process id, e.g. ``72753``.
     :returns: The validated connect-RPC port, or ``None`` when the process has
         no loopback listeners or none answer ``Heartbeat`` (e.g. agy has exited
         or has not finished binding).
     """
-    ports = _pid_rpc_ports(pid)
-    for port in ports:
-        if _heartbeat_ok(port):
-            _logger.debug("agy connect-RPC port resolved: pid=%s port=%s", pid, port)
-            return port
-    return None
+    port = next(_answering_rpc_ports(_pid_rpc_ports(pid)), None)
+    if port is not None:
+        _logger.debug("agy connect-RPC port resolved: pid=%s port=%s", pid, port)
+    return port
 
 
 # Bound on how deep the pane->agy descendant walk descends, so a pathological or
@@ -1665,16 +1699,18 @@ def _candidate_agy_rpc_ports() -> list[int]:
     Prefer process-owned sockets, then the process's private startup log.
     Authenticated probes use only a token bound to the destination by one of
     these sources. For legacy processes with neither source, scan the loopback
-    socket table without credentials. Callers still confirm conversation
+    socket table without credentials. Each attributed agy's ports are probed
+    over TLS first, then over plain HTTP. Callers still confirm conversation
     ownership before writing to a discovered port.
 
     :returns: Sorted connect-RPC ports that answer ``Heartbeat`` with HTTP 200.
     """
     agy_pids = _list_agy_pids()
-    ports: set[int] = set()
+    port_groups: dict[tuple[int, ...], None] = {}
     for pid in agy_pids:
-        ports.update(_pid_rpc_ports(pid))
-    if agy_pids and not ports:
+        if ports := _pid_rpc_ports(pid):
+            port_groups[tuple(ports)] = None
+    if agy_pids and not port_groups:
         loopback = _list_loopback_listen_ports()
         if len(loopback) > _MAX_FALLBACK_PROBE_PORTS:
             _logger.warning(
@@ -1685,8 +1721,9 @@ def _candidate_agy_rpc_ports() -> list[int]:
                 _MAX_FALLBACK_PROBE_PORTS,
             )
             loopback = loopback[:_MAX_FALLBACK_PROBE_PORTS]
-        ports.update(loopback)
-    return [port for port in sorted(ports) if _heartbeat_ok(port)]
+        # Without a CSRF token only a legacy TLS agy can answer these probes.
+        return [port for port in loopback if _heartbeat_ok(port)]
+    return sorted({port for ports in port_groups for port in _answering_rpc_ports(ports)})
 
 
 def conversation_id_owned_by_pid(pid: int, candidate_ids: Iterable[str]) -> str | None:
@@ -1846,7 +1883,7 @@ async def interrupt_turn(port: int, conversation_id: str) -> bool:
        ``GetConversationMetadata`` probe above) and flip
        ``_INTERRUPT_ON_AUDIT_DENY`` (forwarder) to opt-in.
 
-    :param port: agy connect-RPC (TLS) port, e.g. ``52548``.
+    :param port: agy connect-RPC port, e.g. ``52548``.
     :param conversation_id: agy conversation id whose turn should be stopped.
     :returns: ``True`` when agy accepted the cancel; ``False`` when the interrupt
         is unavailable (currently always, pending contract verification) or the
