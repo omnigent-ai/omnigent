@@ -525,7 +525,17 @@ _OCCUPIED_INPUT_DISMISS_RETRY_INTERVAL_S = 1.5
 # What :func:`_occupying_surface` reports when no input box is drawn.
 _OVERLAY_SURFACE = "an overlay"
 _DETAILED_TRANSCRIPT_SURFACE = "the detailed transcript view"
-_DETAILED_TRANSCRIPT_FOOTER = "showingdetailedtranscript·ctrl+ototoggle·?forshortcuts"
+# Whitespace-free footers of the view; newer Claude Code versions also list its
+# scroll and open-in-editor keys. Only a whole footer matches, so text that
+# merely quotes one, or a draft below it, is not taken for the view.
+_DETAILED_TRANSCRIPT_FOOTERS = frozenset(
+    footer + verbose
+    for footer in (
+        "showingdetailedtranscript·ctrl+ototoggle·?forshortcuts",
+        "showingdetailedtranscript·ctrl+ototoggle·↑↓scroll·vtoopenincode·?forshortcuts",
+    )
+    for verbose in ("", "verbose")
+)
 # What :func:`_occupying_surface` reports when the box is in ``!`` shell mode.
 _SHELL_MODE_SURFACE = "shell mode"
 # What :func:`_occupying_surface` reports when a draft taller than the pane or
@@ -8169,7 +8179,7 @@ def _detailed_transcript_view_shown(pane: str) -> bool:
     if last_rule is None:
         return False
     footer = "".join("".join(lines[last_rule + 1 :]).split()).lower()
-    return footer in {_DETAILED_TRANSCRIPT_FOOTER, _DETAILED_TRANSCRIPT_FOOTER + "verbose"}
+    return footer in _DETAILED_TRANSCRIPT_FOOTERS
 
 
 def _history_search_footer_shown(pane: str) -> bool:
