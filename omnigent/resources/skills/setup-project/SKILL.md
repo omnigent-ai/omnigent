@@ -111,9 +111,10 @@ Once the owner agrees, set up exactly the roles they agreed to, yourself:
 - **Mark the reviewer:** once the role meant to review has its final
   instructions, call `omnigent_factory__reviewer_set` with its id, as
   `{"identity_ids": ["<role id>"]}`. Once marked, it's the owner's to edit. The
-  tool works only on a project set up recently, while no one has chosen its
-  reviewers. If it's missing or refuses, for example because the project
-  already has a reviewer, don't try another way; note it for the summary.
+  tool works only on a project set up with this version, while no one has
+  chosen its reviewers. If it's missing or refuses, for example because the
+  project already has a reviewer, don't try another way; note it for the
+  summary. `omnigent_factory__identity_list` shows which role is the reviewer.
 - Keep each role's id from the reply, or read them again with
   `omnigent_factory__identity_list`.
 
@@ -175,10 +176,11 @@ went through, it has the `factory-mandate-proposal` block too.
    - that they can open any role's chat, or edit it, from the team card or the
      Team panel;
    - the role you marked as the project's reviewer, by name, since the team
-     card doesn't show it. If you couldn't mark a role meant to review, because
-     the tool was missing or refused, say so in one sentence naming it, and say
-     to choose it under **Reviews changes**, in the Team panel's **Edit team** →
-     **Routing**;
+     card doesn't show it, and that they can change it under **Reviews
+     changes** in **Edit team** → **Routing**. If a role meant to review isn't
+     the project's reviewer yet because you couldn't mark it, say so in one
+     sentence naming it, and say to choose it under **Reviews changes**, in the
+     Team panel's **Edit team** → **Routing**;
    - which roles' sessions didn't start, if any, each with the reason the tool
      gave and what fixes it, for example "Connect a host to start the
      Engineer". Their rows say "No session yet"; once it's fixed, the owner can
