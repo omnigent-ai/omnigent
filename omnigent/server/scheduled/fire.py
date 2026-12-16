@@ -2713,6 +2713,21 @@ async def _create_session_resources(
         source=source,
         require_spec=task.permission_mode is not None,
     )
+    if (
+        harness_override is not None
+        and task.permission_mode is not None
+        and task.permission_mode not in PERMISSION_LAUNCH_ARGS.get(harness or "", {})
+    ):
+        _logger.warning(
+            "scheduled fire: task %s harness %s rejects saved permission mode %s; "
+            "using agent default",
+            task.id,
+            harness,
+            task.permission_mode,
+        )
+        harness, harness_override = await scheduled_launch_harness(
+            agent, deps.agent_cache, project=None, source=None, require_spec=True
+        )
     launch_args, permission_labels = await _permission_mode_launch_options(
         deps, task, agent=agent, harness=harness, source=source
     )

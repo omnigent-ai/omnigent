@@ -551,6 +551,7 @@ async def validate_scheduled_permission_support(
             raise OmnigentError(problem, code=ErrorCode.INVALID_INPUT)
         if source is None:
             return None
+    override = None
     if one_time_session is not None:
         from omnigent.server.routes._sessions.helpers import _resolve_harness
 
@@ -558,7 +559,7 @@ async def validate_scheduled_permission_support(
             _resolve_harness, one_time_session, agent=agent, agent_cache=agent_cache
         )
     else:
-        harness, _ = await scheduled_launch_harness(
+        harness, override = await scheduled_launch_harness(
             agent,
             agent_cache,
             project=project,
@@ -582,4 +583,14 @@ async def validate_scheduled_permission_support(
             f"{_permission_mode_choices(harness)}",
             code=ErrorCode.INVALID_INPUT,
         )
+    if one_time_session is None and override is not None:
+        # Older servers fire using the saved agent, without project or source hints.
+        agent_harness = await scheduled_agent_harness(agent, agent_cache)
+        if permission_mode not in PERMISSION_LAUNCH_ARGS.get(agent_harness or "", {}):
+            raise OmnigentError(
+                f"permission_mode {permission_mode!r} is not supported for the saved agent's "
+                f"harness {agent_harness!r}, which older servers use to fire automations. "
+                f"{_permission_mode_choices(agent_harness)}",
+                code=ErrorCode.INVALID_INPUT,
+            )
     return harness

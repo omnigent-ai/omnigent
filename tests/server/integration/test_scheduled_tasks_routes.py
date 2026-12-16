@@ -2073,6 +2073,14 @@ async def test_create_rejects_invalid_reasoning_effort(
             "codex-native",
             "new",
             None,
+            id="older-replica-refused",
+        ),
+        pytest.param(
+            CLAUDE_NATIVE_AGENT_NAME,
+            "default",
+            "codex-native",
+            "new",
+            None,
             id="project-accepted",
         ),
         pytest.param(
@@ -2165,9 +2173,9 @@ async def test_create_persists_permission_mode(
         )
         body.update(session_mode="continue", session_id=session_id, rrule="FREQ=DAILY;COUNT=1")
     resp = await auth_client.post("/v1/scheduled-tasks", json=body, headers=_headers())
-    if scenario in ("new", "source") and project_harness and mode == "acceptEdits":
+    if scenario in ("new", "source") and project_harness and mode in ("acceptEdits", "read-only"):
         assert resp.status_code == 400, resp.text
-        assert "codex-native" in resp.text
+        assert ("claude-native" if mode == "read-only" else "codex-native") in resp.text
         assert store.list() == []
         return
     assert resp.status_code == 200, resp.text
@@ -2219,10 +2227,13 @@ async def test_create_persists_permission_mode(
         launch = AsyncMock()
         await fire._run_fire(deps, 0, task_id, fire._build_fire_dispatch(deps, launch))
         if scenario == "changed-project":
-            launch.assert_not_awaited()
+            launch.assert_awaited_once()
             (run,) = store.list_runs(task_id)[0]
-            assert (run.status, run.error_code) == ("failed", "permission_mode_unsupported")
-            assert "codex-native" in run.error
+            assert run.status == "running"
+            session = conversations.get_conversation(launch.await_args.args[0].id)
+            assert session.harness_override is None
+            assert session.labels["omnigent.wrapper"] == "claude-code-native-ui"
+            assert session.terminal_launch_args == ["--permission-mode", "acceptEdits"]
             rejected = await auth_client.patch(
                 f"/v1/scheduled-tasks/{task_id}",
                 json={"permission_mode": "plan"},
@@ -2236,12 +2247,8 @@ async def test_create_persists_permission_mode(
         assert session is not None
         assert session.harness_override == "codex-native"
         assert session.labels["omnigent.wrapper"] == "codex-native-ui"
-        assert session.terminal_launch_args == (
-            ["--sandbox", "read-only", "--ask-for-approval", "on-request"]
-            if mode == "read-only"
-            else None
-        )
-        for updated_mode, status in (("acceptEdits", 400), ("read-only", 200)):
+        assert session.terminal_launch_args is None
+        for updated_mode, status in (("acceptEdits", 400), ("read-only", 400), ("default", 200)):
             updated = await auth_client.patch(
                 f"/v1/scheduled-tasks/{task_id}",
                 json={"permission_mode": updated_mode},
@@ -2255,12 +2262,9 @@ async def test_create_persists_permission_mode(
             unfiled = await auth_client.patch(
                 f"/v1/scheduled-tasks/{task_id}", json={"project_id": None}, headers=_headers()
             )
-            assert unfiled.status_code == 400 and "claude-native" in unfiled.text
+            assert unfiled.status_code == 200, unfiled.text
             saved = store.get(task_id)
-            assert (saved.project_id, saved.permission_mode) == (
-                created["project_id"],
-                "read-only",
-            )
+            assert (saved.project_id, saved.permission_mode) == (None, "default")
     if mode == "full-access":
         # Patch out of and back into modes that skip approval; read-backs prove each saved.
         for patched_mode in ("read-only", "bypass"):

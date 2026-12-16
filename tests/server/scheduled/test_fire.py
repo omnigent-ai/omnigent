@@ -1358,39 +1358,99 @@ async def test_permission_mode_launch_options(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("harness", "mode", "args", "bypass"),
+    ("harness", "mode", "args", "bypass", "project_harness"),
     [
-        ("claude-native", "acceptEdits", ["--permission-mode", "acceptEdits"], False),
-        ("codex-native", "default", None, False),
-        ("codex-native", "bypass", None, True),
+        ("claude-native", "acceptEdits", ["--permission-mode", "acceptEdits"], False, None),
+        ("codex-native", "default", None, False, None),
+        ("codex-native", "bypass", None, True, None),
+        pytest.param(
+            "claude-native",
+            "acceptEdits",
+            ["--permission-mode", "acceptEdits"],
+            False,
+            "codex-native",
+            id="saved-before-harness-hints",
+        ),
     ],
 )
 async def test_permission_mode_becomes_terminal_launch_args(
+    db_uri: str,
+    tmp_path: Path,
     harness: str,
     mode: str,
     args: list[str] | None,
     bypass: bool,
+    project_harness: str | None,
 ) -> None:
-    """Each saved permission choice reaches its native launch representation."""
-    conv_store = FakeConversationStore()
-    store = FakeScheduledTaskStore(rows={"task_1": _task(permission_mode=mode)})
+    """Each persisted permission choice reaches its native launch representation."""
+    from omnigent.runtime.agent_cache import AgentCache
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+    from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
+
+    agents = SqlAlchemyAgentStore(db_uri)
+    artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
+    agent_id = generate_agent_id()
+    name = "claude-code-native-ui" if harness == "claude-native" else f"{harness}-ui"
+    bundle = build_agent_bundle(
+        name, executor={"type": "omnigent", "config": {"harness": harness}}, include_llm=False
+    )
+    location = bundle_location(agent_id, bundle)
+    artifacts.put(location, bundle)
+    agents.create(agent_id, name, location)
+    cache = AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "cache")
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user(RESERVED_USER_LOCAL)
+    projects = SqlAlchemyProjectStore(db_uri)
+    project = projects.create(
+        uuid.uuid4().hex,
+        "Automation",
+        RESERVED_USER_LOCAL,
+        config={"harness": project_harness} if project_harness else {},
+    )
+    store = SqlAlchemyScheduledTaskStore(db_uri)
+    # Persist directly as an older server did, before hints affected validation.
+    task = store.create(
+        uuid.uuid4().hex,
+        "Automation",
+        "Review changes",
+        "FREQ=HOURLY",
+        None,
+        agent_id,
+        "UTC",
+        permission_mode=mode,
+        project_id=project.id,
+        host_id=_SQL_HOST_ID,
+        workspace="/repo",
+    )
+    conversations = SqlAlchemyConversationStore(db_uri)
+    launched = []
 
     async def _launch(conv: Any, task: Any) -> None:
-        return None
+        launched.append(conv.id)
 
-    on_fire = build_on_fire(
-        _claude_agent_deps(store, conv_store, harness=harness),
-        launch_dispatch=_launch,
+    deps = _deps(
+        store,
+        agent_store=agents,
+        agent_cache=cache,
+        artifact_store=artifacts,
+        conversation_store=conversations,
+        permission_store=permissions,
+        project_store=projects,
+        host_registry=FakeHostRegistry({_SQL_HOST_ID}),
     )
-    await on_fire(0, "task_1")
+    await build_on_fire(deps, launch_dispatch=_launch)(0, task.id)
     await _drain()
 
-    assert len(conv_store.created) == 1
-    assert conv_store.created[0]["terminal_launch_args"] == args
-
-    assert conv_store.created[0]["labels"].get(CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY) == (
-        "1" if bypass else None
-    )
+    (run,) = store.list_runs(task.id)[0]
+    assert run.status == "running"
+    assert len(launched) == 1
+    session = conversations.get_conversation(launched[0])
+    assert session is not None
+    assert session.terminal_launch_args == args
+    assert session.harness_override is None
+    assert session.labels["omnigent.wrapper"] == name
+    assert session.labels.get(CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY) == ("1" if bypass else None)
+    assert store.get(task.id).permission_mode == mode
 
 
 @pytest.mark.asyncio
