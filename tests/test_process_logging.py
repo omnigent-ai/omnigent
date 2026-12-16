@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import io
 import logging
+import logging.handlers
 import os
 import re
 import signal
@@ -1703,6 +1704,8 @@ def test_background_file_handler_writes_in_a_child_forked_mid_write(
         for _ in range(500):  # far past the pipe buffer, so the writer blocks mid-write
             logger.info(line)
         time.sleep(0.5)
+        writer = process_logging._background_writer
+        assert writer is not None and writer._writing and writer._items, "writer is not blocked"
         pid = os.fork()
         if pid == 0:
             logger.info("child")
@@ -1823,7 +1826,12 @@ def test_interpreter_exit_does_not_wait_on_a_stalled_log_disk(tmp_path: Path) ->
 
 
 _LOG_FROM_EXIT_CALLBACKS = """
-import atexit, logging, sys
+import atexit
+
+# Registered before logging's own exit hook, so it runs after logging.shutdown.
+atexit.register(lambda: logging.getLogger("exit").info("after logging.shutdown"))
+
+import logging, sys
 from omnigent import process_logging
 
 logger = logging.getLogger("exit")
@@ -1849,6 +1857,7 @@ def test_records_logged_by_exit_callbacks_are_written(tmp_path: Path) -> None:
         "before exit",
         "from a later exit callback",
         "from an earlier exit callback",
+        "after logging.shutdown",
     ]
 
 
@@ -1948,3 +1957,28 @@ def test_background_writer_survives_a_failure_to_report_a_failed_write(
         assert stream.getvalue().splitlines() == ["written"]
     finally:
         logger.removeHandler(handler)
+
+
+def test_background_file_handler_keeps_the_target_rotating(
+    tmp_path: Path, background_writer: None
+) -> None:
+    path = tmp_path / "rotating.log"
+    target = logging.handlers.RotatingFileHandler(
+        path, maxBytes=40, backupCount=1, encoding="utf-8"
+    )
+    handler = BackgroundFileHandler(target)
+    logger = logging.getLogger("tests.background_rotating")
+    logger.propagate = False
+    logger.setLevel(logging.INFO)
+    logger.addHandler(handler)
+    try:
+        for n in range(3):
+            logger.info("record %d %s", n, "x" * 20)
+        assert flush_background_log_writes(timeout_s=5)
+    finally:
+        logger.removeHandler(handler)
+        handler.close()
+    assert path.read_text(encoding="utf-8").splitlines() == [f"record 2 {'x' * 20}"]
+    assert (tmp_path / "rotating.log.1").read_text(encoding="utf-8").splitlines() == [
+        f"record 1 {'x' * 20}"
+    ]

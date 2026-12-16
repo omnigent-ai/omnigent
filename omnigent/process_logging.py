@@ -1054,7 +1054,8 @@ class _BackgroundLogWriter:
         self._items: deque[tuple[logging.Handler, logging.LogRecord | None]] = deque()
         self._writing = False
         self._gave_up = False
-        threading.Thread(target=self._run, name="omnigent-log-writer", daemon=True).start()
+        self.thread = threading.Thread(target=self._run, name="omnigent-log-writer", daemon=True)
+        self.thread.start()
 
     def put(self, target: logging.Handler, record: logging.LogRecord | None) -> None:
         with self._condition:
@@ -1249,7 +1250,13 @@ class BackgroundFileHandler(logging.handlers.QueueHandler):
         if _write_inline:
             self.target.handle(record)
             return
-        _running_background_writer().put(self.target, record)
+        writer = _running_background_writer()
+        writer.put(self.target, record)
+        if _exiting and threading.current_thread() is not writer.thread:
+            # Exit may be past logging.shutdown's drains (an exit callback
+            # registered before ``import logging``), and finalization stops
+            # the writer, so wait here within exit's shared budget.
+            _drain_for_exit()
 
     def close(self) -> None:
         # dictConfig closes handlers and may keep using them, so each close
