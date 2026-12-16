@@ -172,30 +172,37 @@ def test_a_creation_whose_write_passes_its_deadline_leaves_no_space(
 
 @ON_PRODUCTION_HANDLES
 def test_a_create_that_fails_only_in_its_answer_leaves_the_space_it_made(
-    spaces: Fixture, db_uri: str, monkeypatch: pytest.MonkeyPatch
+    spaces: Fixture, db_uri: str
 ) -> None:
-    # Every initialization step has landed, the draft too, and only the answer fails: its
-    # permission read raises. The space is not removed, as before, and reads back whole.
+    # Every initialization step has landed, the draft too, and only the answer fails: the
+    # database refuses its permission read, the create's only statement. The space is not
+    # removed, as before, and reads back whole.
+    import sqlalchemy as sa
+
+    from omnigent.db.utils import get_or_create_engine
     from omnigent.spaces.access import PermissionStoreSpaceAccess
     from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 
     access = PermissionStoreSpaceAccess(spaces.store, SqlAlchemyPermissionStore(db_uri))
     service = SpaceService(spaces.store, access, SpaceViewer(person(1)), cache=SpaceCache())
-    real_permissions = access.permissions
-    failed: list[str] = []
+    engine = get_or_create_engine(db_uri)
+    refused: list[str] = []
 
-    def failing_once(viewer_id: str, space: Any) -> Any:
-        if not failed:
-            failed.append(space.id)
+    def refuse_the_answers_read(conn, cursor, statement, parameters, context, executemany):  # type: ignore[no-untyped-def]
+        if not refused and "users.created_at" in statement:
+            refused.append(statement)
             raise RuntimeError("synthetic failure reading the answer's permissions")
-        return real_permissions(viewer_id, space)
 
-    monkeypatch.setattr(access, "permissions", failing_once)
-    with pytest.raises(RuntimeError):
-        service.create("Reading list", "Kept though its answer failed")
+    sa.event.listen(engine, "before_cursor_execute", refuse_the_answers_read)
+    try:
+        with pytest.raises(RuntimeError, match="synthetic"):
+            service.create("Reading list", "Kept though its answer failed")
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", refuse_the_answers_read)
 
+    assert refused
     (made,) = service.list_owned()["items"]
-    assert made["id"] == failed[0] and made["name"] == "Reading list"
+    assert made["name"] == "Reading list"
     assert service.get(made["id"])["draft"] == {"description": "Kept though its answer failed"}
 
 
