@@ -436,6 +436,7 @@ async def test_board_poll_burst_executes_one_store_read(
         "/health",
         "/v1/hosts",
         "/v1/hosts/host",
+        "/v1/skills",
         "/v1/sessions/session/child_sessions",
         "/v1/sessions/session/descendants",
         "/v1/sessions/session/agent_costs",
