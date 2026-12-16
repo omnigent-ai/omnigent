@@ -31,6 +31,7 @@ import shutil
 import subprocess
 import sys
 import time
+import types
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -42,11 +43,13 @@ if TYPE_CHECKING:
     from databricks.sdk import WorkspaceClient
 
 # Databricks Apps rejects any single source file over 10 MB. Keep wheels and
-# the externalized SPA archive under the same limit.
+# the externalized SPA archive's parts under the same limit.
 _WORKSPACE_FILE_LIMIT_BYTES = 10 * 1024 * 1024
 _WORKSPACE_WHEEL_LIMIT_BYTES = _WORKSPACE_FILE_LIMIT_BYTES
 _WEB_UI_DIR_NAME = "web-ui"
 _WEB_UI_ARCHIVE_NAME = "web-ui.tar.gz"
+# Below both 10 MB and 10 MiB, so a full part is never at the cap.
+_WEB_UI_ARCHIVE_PART_BYTES = 9 * 1024 * 1024
 _APP_REQUIRES_PYTHON = ">=3.12,<3.13"
 # Public PyPI by default; UV_INDEX_URL selects a deployment-accessible mirror.
 _UV_DEFAULT_INDEX_URL = "https://pypi.org/simple"
@@ -417,13 +420,18 @@ def _sweep_local_src_wheels(keep: set[str]) -> None:
         entry.unlink()
 
 
-def _stage_web_ui(skip_web_ui: bool) -> Path | None:
-    """Copy the externalized SPA archive into the app source directory.
+def _stage_web_ui(skip_web_ui: bool) -> list[Path]:
+    """Split the externalized SPA archive into the app source directory.
 
     A previous version staged the SPA as hundreds of loose files. The archive
     keeps the same source-code sync path while reducing the Workspace upload
-    round-trips to one file. ``src/app.py`` extracts it before importing the
-    server and points ``OMNIGENT_WEB_UI_DIST`` at the extracted directory.
+    round-trips to a few numbered parts, each under the per-file cap.
+    ``src/app.py`` joins and extracts them before importing the server and
+    points ``OMNIGENT_WEB_UI_DIST`` at the extracted directory.
+
+    :returns: The staged parts in order, e.g.
+        ``[src/web-ui.tar.gz.part-000, src/web-ui.tar.gz.part-001]``; empty
+        when no SPA is staged.
     """
     src = _src_dir()
     stale_dir = src / _WEB_UI_DIR_NAME
@@ -431,28 +439,52 @@ def _stage_web_ui(skip_web_ui: bool) -> Path | None:
         shutil.rmtree(stale_dir)
         _log(f"removed stale {stale_dir.relative_to(_repo_root())}")
 
-    destination = src / _WEB_UI_ARCHIVE_NAME
-    if destination.exists():
-        if destination.is_dir():
-            shutil.rmtree(destination)
-        else:
-            destination.unlink()
+    for stale in [src / _WEB_UI_ARCHIVE_NAME, *src.glob(f"{_WEB_UI_ARCHIVE_NAME}.part-*")]:
+        if stale.is_dir():
+            shutil.rmtree(stale)
+        elif stale.exists():
+            stale.unlink()
 
     if skip_web_ui:
         _log("--skip-web-ui: deploying without the SPA (API-only)")
-        return None
+        return []
 
     source = _dist_web_ui_archive()
     if not source.is_file():
         _log(f"no externalized SPA at {source.relative_to(_repo_root())}; skipping web UI staging")
-        return None
+        return []
 
-    shutil.copy2(source, destination)
+    _assert_web_ui_archive_fits_the_app(source)
+    parts: list[Path] = []
+    with source.open("rb") as archive:
+        while chunk := archive.read(_WEB_UI_ARCHIVE_PART_BYTES):
+            part = src / f"{_WEB_UI_ARCHIVE_NAME}.part-{len(parts):03d}"
+            part.write_bytes(chunk)
+            parts.append(part)
     _log(
-        f"copy SPA archive {source.relative_to(_repo_root())} → "
-        f"{destination.relative_to(_repo_root())}"
+        f"split SPA archive {source.relative_to(_repo_root())} into {len(parts)} "
+        f"part(s) in {src.relative_to(_repo_root())}"
     )
-    return destination
+    return parts
+
+
+def _assert_web_ui_archive_fits_the_app(source: Path) -> None:
+    """Fail before staging an SPA archive the app would refuse at startup.
+
+    The limits come from ``src/web_ui_archive.py``, the module the app uses.
+    """
+    # Executed from source, not imported, so no bytecode cache lands in the app source.
+    module_path = _src_dir() / "web_ui_archive.py"
+    limits = types.ModuleType("_deploy_web_ui_archive")
+    exec(compile(module_path.read_text(), str(module_path), "exec"), limits.__dict__)
+    size = source.stat().st_size
+    parts = -(-size // _WEB_UI_ARCHIVE_PART_BYTES)
+    if size > limits.MAX_COMPRESSED_BYTES or parts > limits.MAX_ARCHIVE_PARTS:
+        raise SystemExit(
+            f"SPA archive {source.name} ({size / 1024 / 1024:.2f} MB, {parts} parts) is "
+            f"over the app's limit of {limits.MAX_COMPRESSED_BYTES / 1024 / 1024:.0f} MB "
+            f"or {limits.MAX_ARCHIVE_PARTS} parts; the app would fall back to its packaged UI"
+        )
 
 
 def _assert_app_files_under_limit() -> None:
@@ -1207,8 +1239,8 @@ def main() -> int:
         _log(f"copy {wheel.name} → {dest.relative_to(_repo_root())}")
         shutil.copy2(wheel, dest)
 
-    # 1a) Ship the SPA as one archive beside app.py so no wheel exceeds the
-    # cap and Databricks does not sync hundreds of individual UI files.
+    # 1a) Ship the SPA as a few archive parts beside app.py so no file exceeds
+    # the cap and Databricks does not sync hundreds of individual UI files.
     _stage_web_ui(args.skip_web_ui)
 
     # 2) Generate pyproject.toml + uv.lock. Remove requirements.txt

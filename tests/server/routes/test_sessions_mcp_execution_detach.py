@@ -35,7 +35,7 @@ class _ConversationStore:
 
 
 class _AllowPolicyEngine:
-    async def evaluate(self, ctx: EvaluationContext) -> PolicyResult:
+    async def evaluate(self, ctx: EvaluationContext, **_kwargs: object) -> PolicyResult:
         del ctx
         return PolicyResult(action=PolicyAction.ALLOW)
 

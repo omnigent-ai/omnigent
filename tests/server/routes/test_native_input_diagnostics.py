@@ -15,8 +15,10 @@ from omnigent.server.routes._sessions.orchestration import (
     _settle_undelivered_native_input,
 )
 from omnigent.server.schemas import SessionEventInput
+from omnigent.server.startup_inputs import STARTUP_LABEL
 from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from tests._helpers.statements import recorded_statements
 
 
 @pytest.mark.asyncio
@@ -169,6 +171,75 @@ async def test_skipped_message_logs_committed_ids_once_and_keeps_enqueue_identit
     )
     assert [p["pending_id"] for p in pending_inputs.snapshot_for(conv.id)] == [newer]
     pending_inputs.resolve(conv.id, newer)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("saved_delivery", [True, False], ids=["saved_delivery", "flag_off"])
+async def test_follower_echo_classifies_held_inputs_from_the_rows_already_loaded(
+    db_uri: str, saved_delivery: bool
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(
+        title="Test",
+        labels={"omnigent.wrapper": "claude-native-ui", STARTUP_LABEL: "ready"},
+    )
+    awaiting_id = "a" * 32
+    later_id = "b" * 32
+    for stable_id, text in ((awaiting_id, "awaiting echo"), (later_id, "later message")):
+        store.append(
+            conv.id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id=PENDING_INPUT_RESPONSE_ID,
+                    data=MessageData(
+                        role="user",
+                        content=[{"type": "input_text", "text": text}],
+                        user_authored=True,
+                    ),
+                    stable_id=stable_id,
+                    status="incomplete",
+                )
+            ],
+        )
+    body = SessionEventInput(
+        type="external_conversation_item",
+        data={
+            "item_type": "message",
+            "item_data": {
+                "role": "user",
+                "content": [{"type": "input_text", "text": "later message"}],
+            },
+            "response_id": "resp_native",
+            "source_id": "native:later-record:0",
+        },
+    )
+
+    with recorded_statements(db_uri) as statements:
+        assert await _persist_external_conversation_item(
+            conv.id, conv, body, store, saved_echo_waits=saved_delivery
+        )
+
+    reads = statements[: statements.index("BEGIN IMMEDIATE")]
+    item_reads = [sql for sql in reads if sql.lstrip().startswith("SELECT conversation_items.")]
+    # The retry lookup, the pending list, and restore's recheck of each row it recorded;
+    # classifying the held input reuses those rows.
+    assert len(item_reads) == 4
+    items = store.list_items(conv.id).data
+    echoed = [item for item in items if item.response_id == "resp_native"]
+    assert [item.status for item in echoed] == ["completed"]
+    errors = [item for item in items if item.type == "error"]
+    if not saved_delivery:
+        # As before saved-message delivery: the jumped-over input is reported undelivered now.
+        assert len(errors) == 1
+        assert pending_inputs.snapshot_for(conv.id) == []
+        assert store.list_pending_inputs(conv.id) == []
+        return
+    assert errors == []
+    # The input still awaiting its own echo stays queued.
+    [awaiting] = pending_inputs.snapshot_for(conv.id)
+    assert [item.id for item in store.list_pending_inputs(conv.id)] == [awaiting_id]
+    pending_inputs.resolve(conv.id, awaiting["pending_id"])
 
 
 @pytest.mark.asyncio
@@ -391,3 +462,183 @@ async def test_uncertain_or_interrupted_input_does_not_report_missing_message(
     assert all(item.type != "error" for item in saved.values())
     assert "item_id" not in attrs and "error_item_id" not in attrs
     assert pending_inputs.snapshot_for(conv.id) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_receipt_expiry_publishes_its_persisted_error_without_failing_a_later_turn(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    record_property,
+    cancelled: bool,
+) -> None:
+    import asyncio
+
+    from omnigent.entities.conversation import ErrorData
+    from omnigent.server import startup_inputs
+    from omnigent.server.host_registry import HostRegistry
+    from omnigent.server.startup_inputs import ManagedStartupInputs, restore_pending_inputs
+    from tests._helpers.polling import poll_until_async
+
+    assert startup_inputs._RECEIPT_TIMEOUT_S == 600.0
+    real_asyncio = asyncio
+    fire_expiry = asyncio.Event()
+    registered_delays: list[float] = []
+
+    class ReceiptClock:
+        def __getattr__(self, name):
+            return getattr(real_asyncio, name)
+
+        async def sleep(self, delay):
+            registered_delays.append(delay)
+            await fire_expiry.wait()
+
+    monkeypatch.setattr(startup_inputs, "asyncio", ReceiptClock())
+    logger = logging.getLogger("owned-expiry-sse")
+    monkeypatch.setattr(logger, "level", logging.INFO)
+    monkeypatch.setattr(logger, "propagate", False)
+    logger.addHandler(caplog.handler)
+    monkeypatch.setattr(session_stream, "sse_logging_enabled", lambda: True)
+    monkeypatch.setattr(session_stream, "sse_event_logger", lambda: logger)
+    published: list[dict] = []
+    original_publish = session_stream.publish
+
+    def observe_publish(session_id, event):
+        published.append(event)
+        return original_publish(session_id, event)
+
+    monkeypatch.setattr(session_stream, "publish", observe_publish)
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(
+        title="Receipt deadline", labels={"omnigent.wrapper": "codex-native"}
+    )
+    [queued] = store.append(
+        conv.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id=PENDING_INPUT_RESPONSE_ID,
+                status="in_progress",
+                data=MessageData(
+                    role="user", content=[{"type": "input_text", "text": "owned receipt"}]
+                ),
+                stable_id="a" * 32,
+            )
+        ],
+    )
+    service = ManagedStartupInputs(store, HostRegistry())
+    submissions: list[str] = []
+
+    async def dispatch(context, session_id, event):
+        assert await context.claim(store, session_id)
+        await restore_pending_inputs(store, session_id)
+        pending = pending_inputs.pending_id_for_stable_id(session_id, queued.id)
+        assert pending is not None
+        submissions.append(queued.id)
+        return {"queued": True, "pending_id": pending}
+
+    service.dispatch = dispatch
+    from omnigent.server.routes._sessions.helpers import (
+        _publish_status,
+        _session_active_response_cache,
+        _session_status_cache,
+    )
+
+    _publish_status(conv.id, "running", response_id="codex_later_turn", persist_live_status=False)
+    stream = session_stream.subscribe(conv.id)
+    next_event = asyncio.create_task(anext(stream))
+    try:
+        await poll_until_async(lambda: session_stream.has_subscribers(conv.id), timeout_s=2)
+        await service._deliver_scoped(Mock(), conv.id, queued)
+        await poll_until_async(lambda: bool(registered_delays), timeout_s=2)
+        assert registered_delays == [600.0]
+        if cancelled:
+            store.set_labels(conv.id, {startup_inputs.STARTUP_LABEL: "cancelled"})
+        watches = list(service._receipt_watches.values())
+        assert len(watches) == 1
+        fire_expiry.set()
+        await asyncio.gather(*watches)
+        if not cancelled:
+            await service._report_failure(
+                conv.id,
+                f"unconfirmed_{queued.id}",
+                startup_inputs._UNCONFIRMED_INPUT_NOTE,
+                publish_status=False,
+            )
+        errors = [
+            item for item in store.list_items(conv.id).data if isinstance(item.data, ErrorData)
+        ]
+        if cancelled:
+            assert errors == []
+            assert not [e for e in published if e.get("type") == "response.output_item.done"]
+        else:
+            [failure] = errors
+            assert failure.data.code == "startup_input_failed" and failure.data.level in {
+                None,
+                "error",
+            }
+            [frame] = [
+                e
+                for e in published
+                if e.get("type") == "response.output_item.done"
+                and e.get("item", {}).get("id") == failure.id
+            ]
+            assert frame == await asyncio.wait_for(next_event, timeout=2)
+            [row] = [
+                record_to_row(r, "server")
+                for r in caplog.records
+                if getattr(r, "event_name", None) == "response.output_item.done"
+                and getattr(r, "attributes", {}).get("item_id") == failure.id
+            ]
+            attrs = row["attributes"]
+            assert attrs["item_type"] == "error" and attrs.get("item_level") != "info"
+            assert (
+                attrs["item_code"] == "startup_input_failed"
+                and attrs["item_source"] == "execution"
+            )
+            record_property(
+                "expiry_error_shape",
+                json.dumps({"event_name": row["event_name"], "attributes": attrs}),
+            )
+        assert not [
+            e
+            for e in published
+            if e.get("type") == "session.status" and e.get("status") == "failed"
+        ]
+        assert _session_status_cache.get(conv.id) == "running"
+        assert _session_active_response_cache.get(conv.id) == "codex_later_turn"
+        assert submissions == [queued.id]
+    finally:
+        next_event.cancel()
+        await asyncio.gather(next_event, return_exceptions=True)
+        await stream.aclose()
+        await service.shutdown()
+        logger.removeHandler(caplog.handler)
+
+
+def test_running_turn_heartbeats_keep_queued_input_alive_until_they_stop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [1000.0]
+    monkeypatch.setattr(pending_inputs, "_now", lambda: clock[0])
+    text = [{"type": "input_text", "text": "queued"}]
+    pending_inputs.record("conv", text)
+    clock[0] += pending_inputs._TTL_S + 1
+    queued = pending_inputs.record("conv", text)
+    pending_inputs.resolve("conv", pending_inputs.record("conv", text))
+    pending_inputs.mark_interrupted("conv", [pending_inputs.record("conv", text)])
+
+    def live_ids() -> list[str]:
+        return [entry["pending_id"] for entry in pending_inputs.snapshot_for("conv")]
+
+    heartbeat = {"type": "response.heartbeat"}
+    for _ in range(44):  # 660 s of heartbeats, past the TTL
+        clock[0] += 15
+        _record_native_input_lifecycle("conv", heartbeat)
+    assert live_ids() == [queued]
+    clock[0] += pending_inputs._TTL_S
+    assert live_ids() == [queued]
+    clock[0] += 1
+    _record_native_input_lifecycle("conv", heartbeat)
+    assert live_ids() == []

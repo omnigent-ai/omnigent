@@ -9,7 +9,7 @@ import { parseNativePermissionDelivery } from "./nativePermissionDelivery";
 // reducer never seeing certain events, which the reducer's tests can't
 // catch — please add an SSE-parser test when you touch this.
 
-import { assistantMessagePhase } from "./conversationItems";
+import { assistantMessagePhase, terminalCommandSubmission } from "./conversationItems";
 import type { JournalEntry } from "./sessionJournal";
 import { readSubagentActivity } from "./subagentActivity";
 import { readTaskActivity } from "./taskActivity";
@@ -209,7 +209,7 @@ export async function* parseSseStream(
   result?: SseStreamResult,
 ): AsyncIterable<StreamEvent> {
   const decoder = new TextDecoder("utf-8");
-  let buf = "";
+  let lineFragments: string[] = [];
   let currentEvent: string | null = null;
   const reader = byteStream.getReader();
 
@@ -221,11 +221,20 @@ export async function* parseSseStream(
       // eslint-disable-next-line no-await-in-loop
       const { done, value } = await reader.read();
       if (done) break;
-      buf += decoder.decode(value, { stream: true });
-      while (buf.includes("\n")) {
-        const idx = buf.indexOf("\n");
-        let line = buf.slice(0, idx);
-        buf = buf.slice(idx + 1);
+      const chunk = decoder.decode(value, { stream: true });
+      let lineStart = 0;
+      for (
+        let newlineIndex = chunk.indexOf("\n");
+        newlineIndex !== -1;
+        newlineIndex = chunk.indexOf("\n", lineStart)
+      ) {
+        let line = chunk.slice(lineStart, newlineIndex);
+        lineStart = newlineIndex + 1;
+        if (lineFragments.length > 0) {
+          lineFragments.push(line);
+          line = lineFragments.join("");
+          lineFragments = [];
+        }
         if (line.endsWith("\r")) line = line.slice(0, -1);
 
         if (line.startsWith("event: ")) {
@@ -258,6 +267,7 @@ export async function* parseSseStream(
           currentEvent = null;
         }
       }
+      if (lineStart < chunk.length) lineFragments.push(chunk.slice(lineStart));
     }
   } finally {
     // Emulate the async-iterator protocol's auto-cancel on early
@@ -636,6 +646,7 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
       }
       totalCostUsd = rawCost;
     }
+    const costHidden = raw.cost_hidden === true;
     // Per-model breakdown (cumulative subtree map). The server sends the full
     // merged map when it changes, so a present value replaces the cached map
     // wholesale. Absent → undefined (keep cached); a malformed entry/bucket
@@ -648,6 +659,7 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
       contextTokens === undefined &&
       contextWindow === undefined &&
       totalCostUsd === undefined &&
+      !costHidden &&
       usageByModel === undefined
     ) {
       return null;
@@ -658,6 +670,7 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
       ...(contextTokens !== undefined ? { contextTokens } : {}),
       ...(contextWindow !== undefined ? { contextWindow } : {}),
       ...(totalCostUsd !== undefined ? { totalCostUsd } : {}),
+      ...(costHidden ? { costHidden } : {}),
       ...(usageByModel !== undefined ? { usageByModel } : {}),
     } satisfies SessionUsageEvent;
   }
@@ -908,7 +921,7 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
       type: "session_superseded",
       conversationId,
       targetConversationId,
-      reason: data.reason === "rewind" ? "rewind" : "clear",
+      reason: data.reason === "rewind" || data.reason === "role_restart" ? data.reason : "clear",
     } satisfies SessionSupersededEvent;
   }
   if (eventType === "session.btw_sidechat") {
@@ -1175,6 +1188,7 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
           ? (exitPlanModeRaw as Record<string, unknown>)
           : null,
       fileEdit: fileEditRequestFromWire(p.file_edit),
+      ...(typeof cwd === "string" && cwd ? { cwd } : {}),
       codexCommand:
         phase === "codex_command_approval" && typeof command === "string" && command
           ? {
@@ -1186,6 +1200,9 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
                 execPolicyAmendment.every((entry): entry is string => typeof entry === "string")
                   ? execPolicyAmendment
                   : null,
+              ...(typeof p.approval_request_fingerprint === "string"
+                ? { requestFingerprint: p.approval_request_fingerprint }
+                : {}),
             }
           : null,
       allowAllEdits,
@@ -1351,6 +1368,13 @@ function parseOutputItem(data: Record<string, unknown>): StreamEvent | null {
       agentName: String(rec.model ?? ""),
       // Present only on human-authored receipts (server exclude_none).
       ...(typeof rec.created_by === "string" ? { createdBy: rec.created_by } : {}),
+      // A native command's receipt always says which pending entry it settles.
+      ...("cleared_pending_id" in data
+        ? {
+            clearedPendingId:
+              typeof data.cleared_pending_id === "string" ? data.cleared_pending_id : null,
+          }
+        : {}),
       itemId,
       responseId,
     } satisfies SlashCommand;
@@ -1377,6 +1401,7 @@ function parseOutputItem(data: Record<string, unknown>): StreamEvent | null {
   if (itemType === "terminal_command") {
     return {
       type: "terminal_command",
+      submission: terminalCommandSubmission(rec.submission),
       kind: rec.kind === "output" ? "output" : "input",
       input: typeof rec.input === "string" ? rec.input : null,
       stdout: typeof rec.stdout === "string" ? rec.stdout : null,

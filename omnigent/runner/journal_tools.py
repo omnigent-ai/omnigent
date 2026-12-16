@@ -6,7 +6,8 @@ its retries reuse, and once the server accepts it the runner publishes
 ``session.journal.appended`` on the session stream, the way it reports
 child-session updates. Reads come back as compact lines the model can scan.
 ``sys_workflow_request_input`` has the server mark a task waiting and raise its
-questions, then waits for the answer like any other elicitation.
+questions, then waits a few minutes for the answer like any other elicitation;
+an answer that comes later reaches the session as a message.
 ``sys_workflow_save``, ``sys_workflow_load`` and ``sys_workflow_list`` call
 ``/v1/workflows`` as the session's owner, naming the session so the server can
 refuse a shared one's save.
@@ -17,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import contextlib
 import difflib
 import hashlib
 import itertools
@@ -24,9 +26,10 @@ import json
 import logging
 import random
 import re
+import time
 import uuid
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 from weakref import WeakKeyDictionary
@@ -51,6 +54,7 @@ from omnigent.entities.workflow_questions import (
 )
 from omnigent.runner import pending_approvals
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+from omnigent.runner.subagent_work import _deliver_subagent_wake_post
 from omnigent.tools.builtins.journal import (
     JOURNAL_READ_PAGE_MAX,
     JOURNAL_TOOLS,
@@ -62,40 +66,161 @@ _logger = logging.getLogger(__name__)
 
 
 @dataclass
-class _ServerWorkflowFlag:
-    enabled: bool
+class _ServerFeatures:
+    features: dict[str, bool]
     stale: bool = False
+    fetched_at: float = field(default_factory=time.monotonic)
+    # When a read for a caller that spaces out retries last failed.
+    failed_at: float | None = None
 
 
-_server_workflow_flags: WeakKeyDictionary[httpx.AsyncClient, _ServerWorkflowFlag] = (
-    WeakKeyDictionary()
-)
+_server_features: WeakKeyDictionary[httpx.AsyncClient, _ServerFeatures] = WeakKeyDictionary()
 
 
-def invalidate_server_workflow_flag(server_client: httpx.AsyncClient | None) -> None:
+def invalidate_server_features(server_client: httpx.AsyncClient | None) -> None:
     """Refresh lazily after reconnect, retaining the last success if the probe fails."""
-    if server_client is not None and (cached := _server_workflow_flags.get(server_client)):
+    if server_client is not None and (cached := _server_features.get(server_client)):
         cached.stale = True
+        cached.failed_at = None
 
 
-async def server_workflows_enabled(server_client: httpx.AsyncClient | None) -> bool:
-    """Cache the server's startup flag until reconnect without discarding known state."""
+def record_server_features(
+    server_client: httpx.AsyncClient | None, values: Mapping[str, bool]
+) -> None:
+    """
+    Take answers the server stamped on a message it sent, as if just read.
+
+    Only a current answer is updated; before the first read, or after a reconnect,
+    the next check still reads ``/v1/info``.
+    """
+    cached = _server_features.get(server_client) if server_client is not None else None
+    if cached is None or cached.stale:
+        return
+    cached.features = {**cached.features, **values}
+    cached.fetched_at = time.monotonic()
+    cached.failed_at = None
+
+
+async def server_feature_enabled(
+    server_client: httpx.AsyncClient | None,
+    feature: str,
+    *,
+    keep_last_on_failure: bool = True,
+) -> bool:
+    """
+    Whether the server turns *feature* on, cached per client until reconnect.
+
+    :param server_client: The runner's server client; ``None`` counts as off.
+    :param feature: A key of ``/v1/info``'s ``features``, e.g. ``"workflows"``.
+    :param keep_last_on_failure: When a refresh after reconnect fails, answer the
+        last known value; ``False`` answers off until a refresh succeeds.
+    :returns: The server's startup flag.
+    """
+    return await server_features_all_on(
+        server_client, (feature,), keep_last_on_failure=keep_last_on_failure
+    )
+
+
+async def server_features_all_on(
+    server_client: httpx.AsyncClient | None,
+    features: Sequence[str],
+    *,
+    keep_last_on_failure: bool = True,
+    retry_failed_after_s: float | None = None,
+    recheck_on_after_s: float | None = None,
+) -> bool:
+    """
+    Whether the server turns all of *features* on; see :func:`server_feature_enabled`.
+
+    :param retry_failed_after_s: After a read fails, keep that answer this long
+        instead of reading again on every call; ``None`` reads again at once.
+    :param recheck_on_after_s: While they're all on, read again once the answer is
+        this old, so a server that turns one off live is heard; an off answer is
+        never read again until reconnect. ``None`` keeps an on answer too.
+    """
+    keep = keep_last_on_failure
     if server_client is None:
         return False
-    cached = _server_workflow_flags.get(server_client)
-    if cached is not None and not cached.stale:
-        return cached.enabled
+    cached = _server_features.get(server_client)
+    now = time.monotonic()
+    if cached is not None:
+        on = all(cached.features.get(feature) is True for feature in features)
+        if retry_failed_after_s is not None and cached.failed_at is not None:
+            if now - cached.failed_at < retry_failed_after_s:
+                return keep and on
+        elif not cached.stale and not (
+            on and recheck_on_after_s is not None and now - cached.fetched_at >= recheck_on_after_s
+        ):
+            return on
     try:
         # Capability discovery must not inherit a streaming client's unlimited read timeout.
         response = await server_client.get("/v1/info", timeout=5.0)
         if response.status_code != 200:
-            return cached.enabled if cached is not None else False
+            return _read_failed(
+                server_client, cached, features, keep=keep, space=retry_failed_after_s
+            )
         info = response.json()
     except (httpx.HTTPError, ValueError):
-        return cached.enabled if cached is not None else False
-    features = info.get("features") if isinstance(info, dict) else None
-    enabled = isinstance(features, dict) and features.get("workflows") is True
-    _server_workflow_flags[server_client] = _ServerWorkflowFlag(enabled)
+        return _read_failed(server_client, cached, features, keep=keep, space=retry_failed_after_s)
+    answered = info.get("features") if isinstance(info, dict) else None
+    flags = (
+        {name: value is True for name, value in answered.items() if isinstance(name, str)}
+        if isinstance(answered, dict)
+        else {}
+    )
+    _server_features[server_client] = _ServerFeatures(flags)
+    return all(flags.get(feature) is True for feature in features)
+
+
+def _read_failed(
+    server_client: httpx.AsyncClient,
+    cached: _ServerFeatures | None,
+    features: Sequence[str],
+    *,
+    keep: bool,
+    space: float | None,
+) -> bool:
+    if space is not None:
+        # Marked stale too when nothing was cached, so other callers still read at once.
+        entry = cached if cached is not None else _ServerFeatures({}, stale=True)
+        entry.failed_at = time.monotonic()
+        _server_features[server_client] = entry
+    return (
+        keep
+        and cached is not None
+        and all(cached.features.get(feature) is True for feature in features)
+    )
+
+
+async def server_workflows_enabled(server_client: httpx.AsyncClient | None) -> bool:
+    """Whether the server enables workflows; see :func:`server_feature_enabled`."""
+    return await server_feature_enabled(server_client, "workflows")
+
+
+# How long a session-triggers answer is kept before the next check reads it again.
+_SESSION_TRIGGERS_RECHECK_S = 60.0
+# When each client last read /v1/info for this answer. Kept apart from the shared
+# cache's time, which partial feature stamps on messages also renew.
+_session_triggers_read_at: WeakKeyDictionary[httpx.AsyncClient, float] = WeakKeyDictionary()
+
+
+async def server_session_triggers_enabled(server_client: httpx.AsyncClient | None) -> bool:
+    """Whether the server accepts omnigent event triggers; see :func:`server_feature_enabled`.
+
+    The flag can change while the runner stays connected, so an answer older than a
+    minute, on or off, is read again when it is next asked for.
+    """
+    if server_client is None:
+        return False
+    now = time.monotonic()
+    read_at = _session_triggers_read_at.get(server_client)
+    due = read_at is None or now - read_at >= _SESSION_TRIGGERS_RECHECK_S
+    cached = _server_features.get(server_client)
+    if due and cached is not None:
+        cached.stale = True
+    enabled = await server_feature_enabled(server_client, "session_triggers")
+    if due:
+        _session_triggers_read_at[server_client] = now
     return enabled
 
 
@@ -159,6 +284,20 @@ def _server_message(response: httpx.Response) -> str:
     return response.text[:500]
 
 
+# How servers from before plan descriptions refuse any plan field but name and steps.
+_PLAN_FIELDS_REFUSAL = "invalid_entry: a plan's content has exactly two fields, name and steps"
+
+
+def _refuses_plan_description(response: httpx.Response | str, body: dict[str, Any]) -> bool:
+    """Whether an older server refused this plan only because it carries a description."""
+    return (
+        isinstance(response, httpx.Response)
+        and response.status_code == 400
+        and "description" in body["content"]
+        and _server_message(response) == _PLAN_FIELDS_REFUSAL
+    )
+
+
 def _journal_error(response: httpx.Response, conversation_id: str) -> str:
     """Distinguish a missing session from other route errors, including disabled workflows."""
     message = _server_message(response)
@@ -188,12 +327,13 @@ def _write_request(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
     if tool_name == "sys_journal_write_status":
         content = normalize_status(args.get("status"), text=args.get("text"))
         return {"kind": "status", "content": content, "step": step}
-    plan = normalize_plan(args.get("steps"), name=args.get("name"))
-    body: dict[str, Any] = {
-        "kind": "plan",
-        "content": {"name": plan["name"], "steps": plan["steps"]},
-        "step": None,
-    }
+    plan = normalize_plan(
+        args.get("steps"), name=args.get("name"), description=args.get("description")
+    )
+    content = {"name": plan["name"], "steps": plan["steps"]}
+    if "description" in plan:
+        content["description"] = plan["description"]
+    body: dict[str, Any] = {"kind": "plan", "content": content, "step": None}
     workflow_id = args.get("workflow_id")
     if workflow_id is not None:
         if not (isinstance(workflow_id, str) and _WORKFLOW_ID.fullmatch(workflow_id)):
@@ -267,6 +407,9 @@ async def _write(
         body["start_run"] = False
     url = _journal_url(conversation_id)
     response = await _post_with_retries(server_client, url, body, conversation_id)
+    if _refuses_plan_description(response, body):
+        del body["content"]["description"]
+        response = await _post_with_retries(server_client, url, body, conversation_id)
     if isinstance(response, str):
         return _error(f"{tool_name} failed: {response}")
     if _is_unrouted(response):
@@ -282,6 +425,48 @@ async def _write(
 
 
 # ── Asking the user ───────────────────────────────────
+
+# How long a question holds its tool call. Stays under the native tool relay's
+# 300s budget and a hosted front door's 300s request cap.
+_ANSWER_WAIT_IN_TURN_S = 240.0
+_STILL_OPEN_DETAIL = (
+    "No answer yet. The question stays in the user's Inbox. Finish work that doesn't depend "
+    "on it, then end your turn; their answer will arrive as a new message."
+)
+# Once a late answer's message fails every attempt, the next tries wait for the
+# server's reconnect or these delays, whichever comes first.
+_ANSWER_REDELIVERY_DELAYS_S = (30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0)
+
+
+@dataclass(frozen=True)
+class _OpenQuestion:
+    """A question whose tool call returned unanswered."""
+
+    session_id: str
+    answer: asyncio.Task[pending_approvals.Verdict]
+    # Sends the answer, or the dismissal, to the session as a message.
+    delivery: asyncio.Task[None]
+
+
+# By elicitation ID.
+_answers_by_message: dict[str, _OpenQuestion] = {}
+
+
+def answer_arrives_as_message(elicitation_id: str) -> bool:
+    """Whether a workflow question outlived its tool call, so its answer becomes a message."""
+    return elicitation_id in _answers_by_message
+
+
+async def cancel_session_questions(session_id: str) -> None:
+    """Withdraw a deleted session's open questions and any answer on its way to the session."""
+    owned = [key for key, item in _answers_by_message.items() if item.session_id == session_id]
+    tasks: list[asyncio.Task[Any]] = []
+    for elicitation_id in owned:
+        question = _answers_by_message.pop(elicitation_id)
+        tasks += [question.answer, question.delivery]
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
 
 
 class _InputRequestFailed(Exception):
@@ -309,7 +494,11 @@ async def _request_input(
     call_id: str | None,
     publish_event: _Publisher | None,
 ) -> str:
-    """Mark a task waiting, raise its questions, and wait for the user's answers."""
+    """Mark a task waiting, raise its questions, and wait a while for the user's answers.
+
+    A question still open when the wait ends stays in the Inbox, and its answer
+    reaches the session later as a message.
+    """
     tool_name = "sys_workflow_request_input"
     try:
         step = normalize_step_id(args.get("step"))
@@ -319,6 +508,7 @@ async def _request_input(
     body = {"step": step, "questions": questions, "idempotency_key": _idempotency_key(call_id)}
     url = f"{_journal_url(conversation_id)}/input-requests"
     elicitation_id = workflow_elicitation_id(conversation_id, body["idempotency_key"])
+    asked = asyncio.Event()
 
     async def publish_question() -> None:
         response = await _post_with_retries(server_client, url, body, conversation_id)
@@ -334,30 +524,66 @@ async def _request_input(
         if requested["elicitation_id"] != elicitation_id:
             raise _InputRequestFailed(_error(f"{tool_name}: unexpected question ID from server"))
         _publish(publish_event, conversation_id, requested["entry"])
+        asked.set()
 
-    while True:
-        try:
-            verdict = await pending_approvals.wait_for_user_verdict(
-                elicitation_id=elicitation_id,
-                conversation_id=conversation_id,
-                publish_event=_stream_publisher(publish_event),
-                retry_on_server_reconnect=True,
-                keep_pending_on_reconnect=True,
-                on_registered=publish_question,
+    async def wait_for_answer() -> pending_approvals.Verdict:
+        while True:
+            try:
+                return await pending_approvals.wait_for_user_verdict(
+                    elicitation_id=elicitation_id,
+                    conversation_id=conversation_id,
+                    publish_event=_stream_publisher(publish_event),
+                    retry_on_server_reconnect=True,
+                    keep_pending_on_reconnect=True,
+                    on_registered=publish_question,
+                )
+            except pending_approvals.ServerReconnected:
+                # The server may have lost the question; the same key raises it again.
+                continue
+
+    answer = asyncio.create_task(wait_for_answer(), name=f"workflow-question:{elicitation_id}")
+
+    def stop_waiting() -> bool:
+        """Leave an asked question open for a later answer; withdraw one never asked."""
+        if not asked.is_set():
+            answer.cancel()
+            return False
+        _deliver_answer_as_message(
+            answer,
+            server_client=server_client,
+            conversation_id=conversation_id,
+            step=step,
+            questions=questions,
+            elicitation_id=elicitation_id,
+        )
+        # No turn waits on it now, so the session's messages flow as usual.
+        pending_approvals.detach(elicitation_id, conversation_id)
+        return True
+
+    try:
+        done, _ = await asyncio.wait({answer}, timeout=_ANSWER_WAIT_IN_TURN_S)
+    except asyncio.CancelledError:
+        # A stopped turn keeps an asked question open; answering it resumes the session.
+        stop_waiting()
+        raise
+    if not done:
+        if stop_waiting():
+            return json.dumps(
+                {"answered": False, "still_open": True, "detail": _STILL_OPEN_DETAIL}
             )
-        except _InputRequestFailed as exc:
-            return exc.result
-        except pending_approvals.ServerReconnected:
-            # The server may have lost the question; the same key raises it again.
-            continue
-        break
+        await asyncio.gather(answer, return_exceptions=True)
+        return _error(f"{tool_name} failed: the server didn't take the question in time")
+    try:
+        verdict = answer.result()
+    except _InputRequestFailed as exc:
+        return exc.result
     if not verdict.approved:
         return json.dumps(
             {
                 "answered": False,
                 "detail": (
-                    "No answer: the user dismissed the question, or it timed out. The "
-                    "task stays waiting for them; don't ask again this turn."
+                    "No answer: the user dismissed the question. The task stays waiting "
+                    "for them; don't ask again this turn."
                 ),
             }
         )
@@ -365,6 +591,82 @@ async def _request_input(
         {"answered": True, "answers": answers_from_content(questions, verdict.content)},
         ensure_ascii=False,
     )
+
+
+def _deliver_answer_as_message(
+    answer: asyncio.Task[pending_approvals.Verdict],
+    *,
+    server_client: httpx.AsyncClient,
+    conversation_id: str,
+    step: str,
+    questions: list[dict[str, Any]],
+    elicitation_id: str,
+) -> None:
+    """Once a still-open question is answered or dismissed, tell its session in a message."""
+
+    async def deliver() -> None:
+        try:
+            try:
+                verdict = await answer
+            except Exception:
+                _logger.warning(
+                    "workflow question %s closed without an answer",
+                    elicitation_id,
+                    exc_info=True,
+                    extra={"session_id": conversation_id},
+                )
+                return
+            if verdict.timed_out:
+                return
+            notice = _answer_notice(step, questions, verdict)
+            stable_id = uuid.uuid5(
+                uuid.NAMESPACE_URL, f"workflow-answer:{conversation_id}:{elicitation_id}"
+            ).hex
+            for delay_s in _ANSWER_REDELIVERY_DELAYS_S:
+                generation = pending_approvals.current_server_generation()
+                if await _deliver_subagent_wake_post(
+                    server_client, conversation_id, notice, stable_id=stable_id
+                ):
+                    return
+                with contextlib.suppress(TimeoutError):
+                    await pending_approvals.wait_for_server_reconnect(
+                        generation, timeout_seconds=delay_s
+                    )
+            if not await _deliver_subagent_wake_post(
+                server_client, conversation_id, notice, stable_id=stable_id
+            ):
+                _logger.warning(
+                    "could not deliver the answer to workflow question %s",
+                    elicitation_id,
+                    extra={"session_id": conversation_id},
+                )
+        finally:
+            # Registered until delivered, so deleting the session can still cancel it.
+            entry = _answers_by_message.get(elicitation_id)
+            if entry is not None and entry.delivery is asyncio.current_task():
+                del _answers_by_message[elicitation_id]
+
+    delivery = asyncio.create_task(deliver(), name=f"workflow-answer:{elicitation_id}")
+    _answers_by_message[elicitation_id] = _OpenQuestion(conversation_id, answer, delivery)
+
+
+def _answer_notice(
+    step: str, questions: list[dict[str, Any]], verdict: pending_approvals.Verdict
+) -> str:
+    """The message that brings a question's late answer, or its dismissal, to the agent."""
+    if not verdict.approved:
+        return (
+            f'[System: the user dismissed your question on task "{step}"]\n'
+            "The task stays waiting for them; don't ask again unless they bring it up."
+        )
+    lines = [f'[System: the user answered your question on task "{step}"]']
+    for item in answers_from_content(questions, verdict.content):
+        lines += [f"Q: {item['question']}", f"A: {item['answer'] or '(no answer)'}"]
+    lines.append(
+        "Write the task's next status: started to resume it, done for an approval given, "
+        "failed for one refused. Then go on with the plan."
+    )
+    return "\n".join(lines)
 
 
 # ── Reads ─────────────────────────────────────────────

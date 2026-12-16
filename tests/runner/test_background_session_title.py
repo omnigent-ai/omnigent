@@ -32,6 +32,7 @@ from omnigent.runner.background_titles.service import (
     background_title_model,
     build_background_title_instructions,
 )
+from omnigent.runner.identity import RUNNER_AUTH_SECRET_ENV_VARS
 from omnigent.runtime.harnesses.process_manager import _build_harness_spawn_env
 from tests.runner.helpers import NullServerClient
 
@@ -105,6 +106,50 @@ async def _runner_client(app):
 
 
 @pytest.mark.asyncio
+async def test_background_title_isolates_genie_process(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Genie gets the codex title-worker isolation under its own vars."""
+    harness_client = _FakeHarnessClient()
+    process_manager = _FakeProcessManager(harness_client)
+
+    async def resolve_harness_config(**kwargs: Any) -> tuple[str, dict[str, str]]:
+        return "genie", {
+            "HARNESS_GENIE_MODEL": "gpt-5.4-mini",
+            "HARNESS_GENIE_SKILLS_DIR": "/parent-session-skills",
+            "HARNESS_GENIE_AGENT_NAME": "genie",
+            "HARNESS_GENIE_BUNDLE_DIR": "/bundle",
+        }
+
+    monkeypatch.setattr("omnigent.runner.app._resolve_harness_config", resolve_harness_config)
+    app = create_runner_app(
+        process_manager=process_manager,  # type: ignore[arg-type]
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+
+    async with _runner_client(app) as client:
+        response = await client.post(
+            "/v1/sessions/conv_test/background-title",
+            json={
+                "prompt": "please investigate the authentication timeout",
+                "agent_id": "agent_test",
+            },
+        )
+
+    assert response.status_code == 200
+    [(_process_key, harness, env)] = process_manager.get_client_calls
+    assert harness == "genie"
+    assert env == {
+        "HARNESS_GENIE_DISABLE_NATIVE_TOOLS": "1",
+        "HARNESS_GENIE_ENABLE_WEB_SEARCH": "0",
+        "HARNESS_CODEX_MINIMAL_CONFIG": "1",
+        "HARNESS_GENIE_MODEL": "gpt-5.4-mini",
+        "HARNESS_GENIE_SKILLS_FILTER": '"none"',
+        "HARNESS_GENIE_SKILLS_DIR": "",
+        "OMNIGENT_CLIENT_SURFACE": "unknown",
+        "OMNIGENT_EXECUTION_SOURCE": "unknown",
+    }
+
+
+@pytest.mark.asyncio
 async def test_background_title_uses_isolated_codex_process(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -159,6 +204,7 @@ async def test_background_title_uses_isolated_codex_process(
         "HARNESS_CODEX_SKILLS_FILTER": '"none"',
         "HARNESS_CODEX_SKILLS_DIR": "",
         "OMNIGENT_CLIENT_SURFACE": "unknown",
+        "OMNIGENT_EXECUTION_SOURCE": "unknown",
     }
     assert _build_harness_spawn_env(env)["HARNESS_CODEX_SKILLS_DIR"] == ""
     assert process_manager.released == [process_key]
@@ -500,6 +546,8 @@ async def test_claude_native_title_uses_tool_free_print_mode(
 
     monkeypatch.setenv("ANTHROPIC_API_KEY", "ambient-key")
     monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "ambient-token")
+    for name in RUNNER_AUTH_SECRET_ENV_VARS:
+        monkeypatch.setenv(name, "runner-secret")
     captured: dict[str, Any] = {}
     claude_config = ClaudeNativeUcodeConfig(
         env={"ANTHROPIC_BASE_URL": "https://gateway.example/anthropic"},
@@ -577,10 +625,18 @@ async def test_claude_native_title_uses_tool_free_print_mode(
         },
     }
     assert "--no-session-persistence" in args
-    assert captured["kwargs"]["cwd"] == str(tmp_path)
+    # The helper runs outside the session sandbox, in a fresh temp directory.
+    title_cwd = Path(captured["kwargs"]["cwd"])
+    assert title_cwd.name.startswith("omnigent-claude-title-")
+    assert title_cwd.resolve() != tmp_path.resolve()
+    assert tmp_path.resolve() not in title_cwd.resolve().parents
+    # Project and local settings never load: only the user's.
+    assert args[args.index("--setting-sources") + 1] == "user"
     assert "CLAUDECODE" not in captured["kwargs"]["env"]
     assert "ANTHROPIC_API_KEY" not in captured["kwargs"]["env"]
     assert "ANTHROPIC_AUTH_TOKEN" not in captured["kwargs"]["env"]
+    # The helper is not the runner: its control-plane credentials stay out of it.
+    assert RUNNER_AUTH_SECRET_ENV_VARS.isdisjoint(captured["kwargs"]["env"])
 
 
 @pytest.mark.asyncio
@@ -1160,6 +1216,7 @@ async def test_background_title_dispatches_any_registered_harness(
     assert context.spawn_env == {
         "EXAMPLE_MODEL": "example-model",
         "OMNIGENT_CLIENT_SURFACE": "unknown",
+        "OMNIGENT_EXECUTION_SOURCE": "unknown",
     }
     assert context.model_override == "example-model"
     assert process_manager.get_client_calls == []

@@ -32,17 +32,21 @@ async function fetchAgentCostPages(
   after: string | null,
   costs: AgentCosts,
   restarted: boolean,
+  signal?: AbortSignal,
 ): Promise<AgentCosts | null> {
+  // Embedding transports may deliver buffered pages after cancellation.
+  signal?.throwIfAborted();
   const params = new URLSearchParams({ limit: AGENT_COSTS_PAGE_SIZE });
   if (after !== null) params.set("after", after);
   const res = await authenticatedFetch(
     `/v1/sessions/${encodeURIComponent(sessionId)}/agent_costs?${params.toString()}`,
+    { signal },
   );
   // Servers without the route answer with the same 404 envelope as a missing session.
   if (res.status === 404 && after === null) return null;
   // The tree changed between pages: walk it again once.
   if (after !== null && !restarted && (await isStaleCursorResponse(res))) {
-    return fetchAgentCostPages(sessionId, null, new Map(), true);
+    return fetchAgentCostPages(sessionId, null, new Map(), true, signal);
   }
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
   const page = (await res.json()) as AgentCostPageWire;
@@ -54,7 +58,7 @@ async function fetchAgentCostPages(
     });
   }
   return page.has_more && page.last_id
-    ? fetchAgentCostPages(sessionId, page.last_id, costs, restarted)
+    ? fetchAgentCostPages(sessionId, page.last_id, costs, restarted, signal)
     : costs;
 }
 
@@ -62,17 +66,28 @@ async function fetchAgentCostPages(
  * Fetch costs for a session and every sub-agent beneath it.
  * Resolves `null` when the server gives no breakdown (any 404).
  */
-export function fetchAgentCosts(sessionId: string): Promise<AgentCosts | null> {
-  return fetchAgentCostPages(sessionId, null, new Map(), false);
+export function fetchAgentCosts(
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<AgentCosts | null> {
+  return fetchAgentCostPages(sessionId, null, new Map(), false, signal);
 }
 
 const pendingRefreshes = new WeakSet<QueryClient>();
 
 /**
  * Refetch mounted breakdowns after a cost moved, skipping servers without one.
+ * Hiding clears cached costs immediately and cancels older reads.
  * Calls within {@link AGENT_COSTS_REFRESH_MS} coalesce into one trailing refetch.
  */
-export function invalidateAgentCosts(queryClient: QueryClient): void {
+export function invalidateAgentCosts(queryClient: QueryClient, hideCost = false): void {
+  if (hideCost) {
+    void queryClient.cancelQueries({ queryKey: AGENT_COSTS_QUERY_PREFIX });
+    queryClient.setQueriesData<AgentCosts | null>(
+      { queryKey: AGENT_COSTS_QUERY_PREFIX },
+      (costs) => (costs == null ? costs : new Map()),
+    );
+  }
   if (pendingRefreshes.has(queryClient)) return;
   pendingRefreshes.add(queryClient);
   setTimeout(() => {
@@ -97,7 +112,7 @@ export function useAgentCosts(sessionId: string | null) {
   const working = children.some((child) => child.busy);
   return useQuery({
     queryKey: [...AGENT_COSTS_QUERY_PREFIX, id],
-    queryFn: () => fetchAgentCosts(id as string),
+    queryFn: ({ signal }) => fetchAgentCosts(id as string, signal),
     enabled: id !== null,
     retry: false,
     staleTime: (query) => (query.state.data === null ? Infinity : 0),

@@ -446,6 +446,18 @@ def test_remove_worktree_keeps_branch_when_flag_false(git_repo: Path) -> None:
     assert _branch_exists(git_repo, "feature/keep")
 
 
+@pytest.mark.parametrize("branch", ["--all", "feature name", "feature..guard"])
+def test_remove_worktree_rejects_invalid_branch_before_removing(
+    git_repo: Path, branch: str
+) -> None:
+    """A branch name git could read as an option fails before anything is removed."""
+    created = create_worktree(repo_path=str(git_repo), branch_name="feature/guard")
+    with pytest.raises(WorktreeError):
+        remove_worktree(worktree_path=created.worktree_path, branch=branch, delete_branch=True)
+    assert Path(created.worktree_path).is_dir()
+    assert _branch_exists(git_repo, "feature/guard")
+
+
 def test_remove_worktree_missing_path_fails(git_repo: Path) -> None:
     """Removing a non-existent worktree path fails loud."""
     with pytest.raises(WorktreeError) as exc:
@@ -532,9 +544,10 @@ def test_list_worktrees_fetches_all_timestamps_with_one_git_command(
 
     assert len(result) == 6
     assert len(timestamp_calls) == 1
-    assert timestamp_calls[0][:3] == ["log", "--no-walk=unsorted", "--format=%H%x00%ct"]
+    assert timestamp_calls[0][:3] == ["-c", "protocol.allow=never", "log"]
     assert timestamp_calls[0][-1] == "--"
-    assert set(timestamp_calls[0][3:-1]) == {
+    head_index = timestamp_calls[0].index("--end-of-options") + 1
+    assert set(timestamp_calls[0][head_index:-1]) == {
         _rev_parse(Path(worktree.path)) for worktree in result
     }
     assert all(
@@ -975,3 +988,43 @@ def test_create_worktree_rollback_gets_remaining_budget_or_metadata_bound(
     assert not _branch_exists(git_repo, "feature/rollback")
     # Every git call, rollback included, is killed by the deadline at the latest.
     assert max(end for _, _, end in timed_git.windows) <= deadline
+
+
+_TEST_HEAD = "a" * 40
+
+
+def _capture_head_log(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[tuple[list[str], dict[str, str] | None]]:
+    calls: list[tuple[list[str], dict[str, str] | None]] = []
+
+    def fake_run_git(args, *, cwd, timeout=None, extra_env=None):
+        calls.append((list(args), extra_env))
+        return subprocess.CompletedProcess(args, 0, stdout=f"{_TEST_HEAD}\x00123\n", stderr="")
+
+    monkeypatch.setattr(git_worktree_module, "_run_git", fake_run_git)
+    return calls
+
+
+def test_only_object_names_reach_git_log_after_end_of_options(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = _capture_head_log(monkeypatch)
+    heads = ["not-an-object", "-option-like", "refs/heads/main", _TEST_HEAD, None, _TEST_HEAD]
+    assert git_worktree_module._commit_updated_ats("/repo", heads) == {_TEST_HEAD: 123}
+    [(argv, extra_env)] = calls
+    end = argv.index("--end-of-options")
+    assert argv[end + 1 :] == [_TEST_HEAD, "--"]
+    assert all(not a.startswith("-") or a.startswith("--") for a in argv[2:end])
+    assert "--no-show-signature" in argv[:end]
+    assert argv[:3] == ["-c", "protocol.allow=never", "log"]
+    assert extra_env == {"GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""}
+
+
+def test_no_git_call_without_an_object_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = _capture_head_log(monkeypatch)
+    assert (
+        git_worktree_module._commit_updated_ats("/repo", ["not-an-object", "-option-like", None])
+        == {}
+    )
+    assert calls == []

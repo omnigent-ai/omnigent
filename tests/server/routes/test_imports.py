@@ -15,6 +15,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from omnigent.db.utils import builtin_agent_id
+from omnigent.entities import MessageData, NewConversationItem
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import _ensure_default_agents
@@ -154,6 +155,34 @@ async def test_import_session_creates_normal_session_and_blocks_duplicate(
     items = await client.get(f"/v1/sessions/{session_id}/items")
     assert items.status_code == 200
     assert [item["type"] for item in items.json()["data"]] == ["message", "message"]
+
+
+async def test_import_takes_the_browser_tools_mode_from_the_request_header(
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """An import from a desktop app is labeled like a create from it."""
+    _seed_claude_agent(db_uri)
+    user_message = {
+        "type": "message",
+        "response_id": "claude:turn-1",
+        "data": {"role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+    }
+    store = SqlAlchemyConversationStore(db_uri)
+    for external_id, header, expected in [
+        ("browser-on", "on", "on"),
+        ("browser-trusted", "trusted", "trusted"),
+        ("browser-none", None, None),
+    ]:
+        response = await client.post(
+            "/v1/imports",
+            json={"source": "claude", "external_session_id": external_id, "items": [user_message]},
+            headers={} if header is None else {"X-Omnigent-Browser-Agent-Tools": header},
+        )
+        assert response.status_code == 201, response.text
+        conversation = store.get_conversation(response.json()["session_id"])
+        assert conversation is not None
+        assert conversation.labels.get("omnigent.browser_agent_tools") == expected
 
 
 async def test_import_dedupes_against_native_session(
@@ -428,6 +457,70 @@ async def test_force_import_replaces_existing_session(
     items = await client.get(f"/v1/sessions/{conversation.id}/items")
     assert items.status_code == 200
     assert [item["content"][0]["text"] for item in items.json()["data"]] == ["new prompt"]
+
+
+async def test_failed_delete_of_replaced_session_leaves_the_import_matched(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch,
+) -> None:
+    """Later imports match the import, not an older session whose replacing delete failed."""
+    import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
+
+    # created_at is whole seconds; pin it so the native run is strictly the older match.
+    clock = {"now": 1000}
+    monkeypatch.setattr(store_mod, "now_epoch", lambda: clock["now"])
+    _seed_claude_agent(db_uri)
+    payload: dict[str, Any] = {
+        "source": "claude",
+        "external_session_id": "claude-force-failed-delete",
+        "items": [
+            {
+                "type": "message",
+                "response_id": "claude:old",
+                "data": {
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "old prompt"}],
+                },
+            }
+        ],
+    }
+    created = await client.post("/v1/imports", json=payload)
+    assert created.status_code == 201, created.text
+    import_id = created.json()["session_id"]
+    store = SqlAlchemyConversationStore(db_uri)
+    # A native run holds the source session's id, and is older than the forced import.
+    clock["now"] = 2000
+    native = store.fork_conversation(import_id, continue_source=True)
+    store.set_external_session_id(native.id, payload["external_session_id"])
+    await store.delete_conversation(import_id)
+
+    original_delete = SqlAlchemyConversationStore.delete_conversation
+
+    async def fail_deleting_native(self, session_id, **kwargs):
+        if session_id == native.id:
+            raise RuntimeError("database unavailable")
+        return await original_delete(self, session_id, **kwargs)
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "delete_conversation", fail_deleting_native)
+    payload["force"] = True
+    clock["now"] = 3000
+
+    with pytest.raises(RuntimeError, match="database unavailable"):
+        await client.post("/v1/imports", json=payload)
+    assert store.get_conversation(native.id) is not None
+
+    payload["force"] = False
+    repeated = await client.post("/v1/imports", json=payload)
+    assert repeated.status_code == 409
+    assert import_id in repeated.text
+    assert native.id not in repeated.text
+
+    # Replaces the import in place instead of colliding with it while replacing the native run.
+    payload["force"] = True
+    reimported = await client.post("/v1/imports", json=payload)
+    assert reimported.status_code == 201, reimported.text
+    assert reimported.json()["session_id"] == import_id
 
 
 @pytest.mark.parametrize("host_owner,expected_status", [(None, 404), ("bob@example.com", 403)])
@@ -1039,12 +1132,37 @@ async def test_local_import_id_collision_counts_as_already_imported(
 
     agent_id = _seed_claude_agent(db_uri)
     store = SqlAlchemyConversationStore(db_uri)
-    # Occupy the deterministic id but leave the external id unindexed, so the
-    # pre-check misses and only the create surfaces the collision (the race).
-    store.create_conversation(
+    # A finished import holds the deterministic id; the pre-check misses it once,
+    # as when the other batch finished between this batch's pre-check and create.
+    finished = store.create_conversation(
         agent_id=agent_id,
         title="pre-existing",
         conversation_id=_import_conversation_id("claude", "race-1"),
+    )
+    store.append(
+        finished.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="claude:0",
+                data=MessageData(role="user", content=[{"type": "input_text", "text": "hi"}]),
+            )
+        ],
+    )
+    store.set_external_session_id(finished.id, "race-1")
+    real_find = SqlAlchemyConversationStore.find_conversation_by_external_session_id
+    missed: list[str] = []
+
+    def _find_after_the_race(self: SqlAlchemyConversationStore, external_session_id: str):
+        if not missed:
+            missed.append(external_session_id)
+            return None
+        return real_find(self, external_session_id)
+
+    monkeypatch.setattr(
+        SqlAlchemyConversationStore,
+        "find_conversation_by_external_session_id",
+        _find_after_the_race,
     )
 
     async def _fake_stream(**_kwargs: object):
@@ -1463,3 +1581,92 @@ async def test_import_anchors_compactions_to_the_item_before_them(
     loaded = _load_initial_history(store, session_id)
     assert loaded.last_compaction_created_at is not None
     assert [item.id for item in loaded.items[-2:]] == [item.id for item in stored[-2:]]
+
+
+def _stream_test_app(
+    db_uri: str,
+    fake_stream: object,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[object, SqlAlchemyConversationStore]:
+    """A buffered/stream import app whose host stream is replaced by *fake_stream*."""
+    from fastapi import FastAPI
+
+    from omnigent.server.routes import imports as imports_module
+
+    _seed_claude_agent(db_uri)
+    conversation_store = SqlAlchemyConversationStore(db_uri)
+    monkeypatch.setattr(imports_module, "_stream_local_sessions_from_host", fake_stream)
+    host_conn = SimpleNamespace(
+        host_id="host_0123456789abcdef0123456789abcdef", pending_import_local={}
+    )
+    host_registry = SimpleNamespace(get=lambda host_id: host_conn)
+    host_store = SimpleNamespace(get_host=lambda host_id: SimpleNamespace(user_id=None))
+    app = FastAPI()
+    app.include_router(
+        imports_module.create_imports_router(
+            conversation_store,
+            SqlAlchemyAgentStore(db_uri),
+            host_registry=host_registry,  # type: ignore[arg-type]
+            host_store=host_store,  # type: ignore[arg-type]
+        ),
+        prefix="/v1",
+    )
+    return app, conversation_store
+
+
+def _streamed_claude_session(external_id: str, text: str) -> dict[str, object]:
+    return {
+        "external_session_id": external_id,
+        "workspace": "/repo/on/host",
+        "items": [
+            {
+                "type": "message",
+                "response_id": "claude:turn-1",
+                "data": {"role": "user", "content": [{"type": "input_text", "text": text}]},
+            }
+        ],
+        "title": external_id,
+        "source": "claude",
+    }
+
+
+async def test_local_import_writes_external_session_id_last(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The external id is the dedupe key, so it is written only after the items and owner grant."""
+    import httpx
+
+    order: list[str] = []
+    original_append = SqlAlchemyConversationStore.append
+    original_set_external = SqlAlchemyConversationStore.set_external_session_id
+
+    def _recording_append(self: SqlAlchemyConversationStore, conversation_id: str, items: object):
+        order.append("append")
+        return original_append(self, conversation_id, items)  # type: ignore[arg-type]
+
+    def _recording_set_external(
+        self: SqlAlchemyConversationStore, conversation_id: str, external_session_id: str
+    ):
+        order.append("external_session_id")
+        return original_set_external(self, conversation_id, external_session_id)
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "append", _recording_append)
+    monkeypatch.setattr(
+        SqlAlchemyConversationStore, "set_external_session_id", _recording_set_external
+    )
+
+    async def _fake_stream(**_kwargs: object):
+        yield _streamed_claude_session("claude-order", "a prompt")
+
+    app, _store = _stream_test_app(db_uri, _fake_stream, monkeypatch)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as c:
+        resp = await c.post(
+            "/v1/imports/local",
+            json={"host_id": "host_0123456789abcdef0123456789abcdef", "source": "claude"},
+        )
+    assert resp.status_code == 200, resp.text
+    assert order[-1] == "external_session_id"
+    assert order.index("append") < order.index("external_session_id")

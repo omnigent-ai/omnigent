@@ -25,6 +25,7 @@ const h = vi.hoisted(() => ({
     fetchNextPage: () => {},
   },
   sessionStatus: "idle" as string,
+  itemsPollMs: [] as (number | null | undefined)[],
 }));
 
 vi.mock("@/hooks/useChildSessions", async (importOriginal) => {
@@ -35,7 +36,10 @@ vi.mock("@/hooks/useChildSessions", async (importOriginal) => {
 });
 
 vi.mock("@/hooks/useSessionItems", () => ({
-  useSessionItems: () => h.itemsResult,
+  useSessionItems: (_sessionId: string, pollMs?: number | null) => {
+    h.itemsPollMs.push(pollMs);
+    return h.itemsResult;
+  },
 }));
 
 vi.mock("@/hooks/useResizablePanel", () => ({
@@ -49,6 +53,7 @@ vi.mock("@/store/chatStore", () => ({
 
 import { AskUserQuestionForm } from "@/components/blocks/AskUserQuestionForm";
 import { executionLogTabKey } from "@/hooks/useChildSessions";
+import { setOmnigentHostConfig } from "@/lib/host";
 import { ExecutionLogsPanel } from "./ExecutionLogsPanel";
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -94,10 +99,12 @@ beforeEach(() => {
     fetchNextPage: () => {},
   };
   h.sessionStatus = "idle";
+  h.itemsPollMs = [];
 });
 
 afterEach(() => {
   cleanup();
+  setOmnigentHostConfig({});
 });
 
 describe("ExecutionLogsPanel open/close gating", () => {
@@ -141,7 +148,6 @@ describe("ExecutionLogsPanel open/close gating", () => {
         ]}
         onSubmit={vi.fn()}
         onReject={onReject}
-        keyboardActive
       />,
     );
     const { onClose } = renderPanel({ open: true });
@@ -199,6 +205,20 @@ describe("ExecutionLogsPanel entries", () => {
     // The child's label is the active trigger value.
     expect(screen.getByText("researcher:auth")).toBeInTheDocument();
     expect(screen.getByTestId("execution-log-entry")).toBeInTheDocument();
+  });
+});
+
+describe("ExecutionLogsPanel items poll", () => {
+  it.each([
+    { source: "no host value", pollIntervals: undefined, expected: 3_000 },
+    { source: "a positive host value", pollIntervals: { items: 15 }, expected: 15_000 },
+    { source: "a zero host value", pollIntervals: { items: 0 }, expected: 3_000 },
+  ])("polls an active session's items every $expected ms with $source", (testCase) => {
+    // WHY: a positive host value replaces the 3 s default; anything else keeps it.
+    setOmnigentHostConfig({ pollIntervals: testCase.pollIntervals });
+    h.sessionStatus = "running";
+    renderPanel({ open: true });
+    expect(h.itemsPollMs.at(-1)).toBe(testCase.expected);
   });
 });
 

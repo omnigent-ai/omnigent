@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { ALT_KEY, ARIA_MOD_KEY, MOD_KEY } from "@/components/KeyboardShortcut";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useRenameConversation } from "@/hooks/useConversations";
@@ -16,8 +16,18 @@ import { startSidebarRename } from "./sidebarRename";
  * cancels, blur commits (matching the sidebar's inline rename). Desktop only
  * and only for owner-managed top-level sessions; mobile keeps the Rename item
  * in the header session menu, since the native shells hide the breadcrumb.
+ * An `idle` control (the session family menu) replaces the click target; the
+ * rename shortcut still opens the inline input.
  */
-export function HeaderTitle({ conversationId, title }: { conversationId: string; title: string }) {
+export function HeaderTitle({
+  conversationId,
+  title,
+  idle,
+}: {
+  conversationId: string;
+  title: string;
+  idle?: ReactNode;
+}) {
   const rename = useRenameConversation();
   const [editing, setEditing] = useState(false);
   // The shortcut prefers the session's sidebar row, where users rename several in a row.
@@ -25,6 +35,7 @@ export function HeaderTitle({ conversationId, title }: { conversationId: string;
     if (!startSidebarRename(conversationId)) setEditing(true);
   }, !editing && !rename.isPending);
 
+  if (!editing && idle) return idle;
   if (!editing) {
     return (
       <Tooltip>

@@ -19,11 +19,11 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import cast
 
-from sqlalchemy import Engine, case, or_, select, true, tuple_, update
+from sqlalchemy import Engine, bindparam, case, or_, select, true, update
 from sqlalchemy import delete as sql_delete
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 
 from omnigent.db.account_authority import require_active_account, session_account_owner_query
 from omnigent.db.db_models import (
@@ -35,11 +35,14 @@ from omnigent.db.db_models import (
     current_workspace_id,
 )
 from omnigent.db.enum_codecs import decode_host_status, encode_host_status
+from omnigent.db.keyset import keyset_after
 from omnigent.db.utils import (
+    SchemaPolicy,
     get_or_create_engine,
     make_named_managed_session_maker,
     now_epoch,
     run_write_transaction,
+    schema_options,
 )
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_availability import HarnessAvailability, is_harness_availability
@@ -58,9 +61,63 @@ HOST_LIVENESS_TTL_S = 90
 # Expire recovery ownership after a minute without renewal.
 _MANAGED_RECOVERY_LEASE_S = 60
 
+_SELECT_HOST_DISCONNECT_ROW = (
+    select(SqlHost)
+    .options(load_only(SqlHost.status, SqlHost.updated_at, raiseload=True))
+    .where(
+        SqlHost.workspace_id == bindparam("workspace_id"),
+        SqlHost.host_id == bindparam("host_id"),
+        SqlHost.deleted_at.is_(None),
+    )
+    .with_for_update()
+)
+_SELECT_HOST_RENEWAL_AUTHORITY = select(SqlHost.user_id, SqlHost.account_generation).where(
+    SqlHost.workspace_id == bindparam("workspace_id"),
+    SqlHost.host_id == bindparam("host_id"),
+)
+
 
 class _HostOwnershipError(IntegrityError):
     """An ownership refusal, not a retryable insert conflict."""
+
+
+class HostNameConflictError(ValueError):
+    """A host name is held by another row of the same user.
+
+    Not an ``IntegrityError``: the clash persists across retries, so the
+    connect path must fail once and tell the host to stop reconnecting.
+    """
+
+
+def _raise_if_name_held(session: Session, *, host_id: str, user_id: str, name: str) -> None:
+    """Refuse a write that would violate ``uq_hosts_workspace_user_id_name``.
+
+    The unique key covers tombstoned rows too, so a deleted managed host can
+    block a name until its provider cleanup finishes.
+    """
+    holder = session.execute(
+        select(SqlHost)
+        .prefix_with("/*+ MAX_EXECUTION_TIME(1000) */", dialect="mysql")
+        .with_hint(SqlHost, "FORCE INDEX (uq_hosts_workspace_user_id_name)", dialect_name="mysql")
+        .where(
+            SqlHost.workspace_id == current_workspace_id(),
+            SqlHost.user_id == user_id,
+            SqlHost.name == name,
+            SqlHost.host_id != host_id,
+        )
+        .limit(1)
+    ).scalar_one_or_none()
+    if holder is None:
+        return
+    if holder.deleted_at is not None:
+        raise HostNameConflictError(
+            f"host name {name!r} is still held by a host being deleted; "
+            "retry once its cleanup completes, or rename this host"
+        )
+    raise HostNameConflictError(
+        f"host name {name!r} is already used by another host of this user "
+        f"(host_id {holder.host_id!r}); rename one of the two hosts in its config.yaml"
+    )
 
 
 @dataclass
@@ -299,14 +356,16 @@ class HostStore:
         ``"sqlite:///hosts.db"``.
     """
 
-    def __init__(self, storage_location: str) -> None:
+    def __init__(self, storage_location: str, *, schema_policy: SchemaPolicy = "create") -> None:
         """
         Initialize the host store.
 
         :param storage_location: SQLAlchemy database URI, e.g.
             ``"sqlite:///hosts.db"``.
         """
-        self._engine: Engine = get_or_create_engine(storage_location)
+        self._engine: Engine = get_or_create_engine(
+            storage_location, **schema_options(schema_policy)
+        )
         self._session = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.host_store",
@@ -430,6 +489,8 @@ class HostStore:
                     )
                 # Known host_id (same user_id, or reown opted in): update
                 # user_id/name in case they changed, then refresh status and timestamp.
+                if row.user_id != user_id or row.name != name:
+                    _raise_if_name_held(session, host_id=host_id, user_id=user_id, name=name)
                 row.user_id = user_id
                 row.account_generation = generation
                 row.name = name
@@ -477,6 +538,9 @@ class HostStore:
                     harnesses_json,
                 )
                 return _row_to_host(row)
+
+            # No live holder remains, so only a tombstone can hold the name.
+            _raise_if_name_held(session, host_id=host_id, user_id=user_id, name=name)
 
             # Genuinely new host: plain INSERT.
             row = SqlHost(
@@ -693,13 +757,8 @@ class HostStore:
 
         def write(session: Session) -> None:
             row = session.execute(
-                select(SqlHost)
-                .where(
-                    SqlHost.workspace_id == current_workspace_id(),
-                    SqlHost.host_id == host_id,
-                    SqlHost.deleted_at.is_(None),
-                )
-                .with_for_update()
+                _SELECT_HOST_DISCONNECT_ROW,
+                {"workspace_id": current_workspace_id(), "host_id": host_id},
             ).scalar_one_or_none()
             # A timed-out worker must not write after a reconnect. Once locked,
             # any later reconnect waits for this transaction to finish.
@@ -798,7 +857,10 @@ class HostStore:
                     ),
                 )
                 if token_ttl_s is not None:
-                    row = session.get(SqlHost, (current_workspace_id(), host_id))
+                    row = session.execute(
+                        _SELECT_HOST_RENEWAL_AUTHORITY,
+                        {"workspace_id": current_workspace_id(), "host_id": host_id},
+                    ).one_or_none()
                     if row is None:
                         return
                     require_active_account(session, row.user_id, generation=row.account_generation)
@@ -835,6 +897,26 @@ class HostStore:
         """
         row = self.get_host(host_id)
         return row is not None and host_is_live(row)
+
+    def owner_may_have_online_host(self, owner_id: str) -> bool:
+        """Refuse only when a bounded owner scan proves no host is live.
+
+        More than twenty rows leaves liveness unknown, preserving ordinary creation.
+        """
+        with self._session("owner_may_have_online_host") as session:
+            rows = session.scalars(
+                select(SqlHost)
+                .where(
+                    SqlHost.workspace_id == current_workspace_id(),
+                    SqlHost.user_id == owner_id,
+                )
+                .order_by(SqlHost.name)
+                .limit(21)
+            ).all()
+            now = now_epoch()
+            return len(rows) > 20 or any(
+                row.deleted_at is None and host_is_live(_row_to_host(row), now) for row in rows
+            )
 
     def online_host_ids(self, host_ids: list[str]) -> set[str]:
         """
@@ -927,7 +1009,11 @@ class HostStore:
             )
             if after is not None:
                 stmt = stmt.where(
-                    tuple_(SqlHost.sandbox_id, SqlHost.workspace_id, SqlHost.host_id) > after
+                    keyset_after(
+                        self._engine.dialect.name,
+                        (SqlHost.sandbox_id, SqlHost.workspace_id, SqlHost.host_id),
+                        after,
+                    )
                 )
             rows = session.execute(stmt).scalars().all()
             return [(row.workspace_id, _row_to_host(row)) for row in rows]
@@ -964,12 +1050,11 @@ class HostStore:
             )
             if after is not None:
                 stmt = stmt.where(
-                    tuple_(
-                        SqlHost.terminating_sandbox_id,
-                        SqlHost.workspace_id,
-                        SqlHost.host_id,
+                    keyset_after(
+                        self._engine.dialect.name,
+                        (SqlHost.terminating_sandbox_id, SqlHost.workspace_id, SqlHost.host_id),
+                        after,
                     )
-                    > after
                 )
             rows = session.execute(stmt).scalars().all()
             return [(row.workspace_id, _row_to_host(row)) for row in rows]
@@ -1007,19 +1092,25 @@ class HostStore:
         :param name: The would-be display name, e.g. ``"managed-a1b2c3d4"``.
         :returns: ``True`` when either key is taken in this workspace.
         """
+        in_workspace = SqlHost.workspace_id == current_workspace_id()
+        # Two point lookups, one per key: the primary key for host_id and the
+        # (user_id, name) unique key. One WHERE that ORs the keys can seek only
+        # the workspace prefix, so MySQL reads every host row in the workspace.
         with self._session("select_host_identity_taken") as session:
-            row = session.execute(
-                select(SqlHost.host_id)
-                .where(
-                    SqlHost.workspace_id == current_workspace_id(),
-                    or_(
-                        SqlHost.host_id == host_id,
-                        (SqlHost.user_id == user_id) & (SqlHost.name == name),
-                    ),
+            return bool(
+                session.scalar(
+                    select(
+                        or_(
+                            select(SqlHost.host_id)
+                            .where(in_workspace, SqlHost.host_id == host_id)
+                            .exists(),
+                            select(SqlHost.host_id)
+                            .where(in_workspace, SqlHost.user_id == user_id, SqlHost.name == name)
+                            .exists(),
+                        )
+                    )
                 )
-                .limit(1)
-            ).first()
-            return row is not None
+            )
 
     def reserve_sandbox_host(
         self, *, host_id: str, name: str, user_id: str, provider: str
