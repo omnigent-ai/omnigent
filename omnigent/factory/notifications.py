@@ -38,7 +38,7 @@ import uuid
 from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import chain, groupby
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
@@ -314,7 +314,6 @@ class _Delivery:
     worker: bool = True
     # Overrides the plan's automatic marker; a delivery that doesn't stop lets later tiers run.
     automatic: str | None = None
-    stops: bool = True
 
 
 @dataclass(frozen=True)
@@ -325,6 +324,16 @@ class _Plan:
     tiers: Iterable[list[_Delivery] | None] = field(default_factory=list)
     automatic: str | None = None
     relay: bool = False
+    # The Reviewer's handoff: sent once, best-effort, after a responder accepts the event, or
+    # in the foreground when no responder was planned.
+    handoff: tuple[_Delivery, ...] = ()
+
+
+def _settled_state(event: TicketEvent, taken: list[_Delivery]) -> int:
+    """The state an event settles in once one of its deliveries was accepted."""
+    person = event.kind == "comment" and event.actor.session_id is None
+    worker = person and any(delivery.worker for delivery in taken)
+    return NOTIFICATION_AWAITING_WORKER if worker else NOTIFICATION_QUEUED
 
 
 def _commenters(comments: Sequence[TicketEvent]) -> list[str]:
@@ -1235,8 +1244,7 @@ class FactoryNotifications:
             )
             return NOTIFICATION_SKIPPED
         tiers = iter(plan.tiers)
-        responded: list[_Delivery] = []
-        handoff_pending = False
+        attempted = False
         while (tier := await asyncio.to_thread(lambda: next(tiers, None))) is not None:
             if event.kind == "comment" and event.actor.session_id is None and tier:
                 # Claim router comments too, so a concurrent pair cannot also own them.
@@ -1251,63 +1259,103 @@ class FactoryNotifications:
                     )
                     if not handoff_started:
                         return None
-            taken: list[_Delivery] = []
-            pending = False
-            for delivery in tier:
-                if self._clock() - event.created_at >= PENDING_MAX_AGE_SECONDS:
-                    return None
-                attempt = asyncio.create_task(
+            attempted = attempted or bool(tier)
+            taken, pending = await self._deliver_tier(event, actor, plan, tier)
+            # Another replica may own a preferred responder or a mentioned role.
+            # Keep the event pending; stable delivery IDs deduplicate the accepted turns.
+            if pending:
+                return None
+            if taken:
+                if plan.handoff:
+                    self._send_handoff_later(event, actor, plan.handoff)
+                return _settled_state(event, taken)
+        if not attempted and plan.handoff:
+            # No responder was planned, so the Reviewer's handoff is the event's outcome.
+            taken, pending = await self._deliver_tier(event, actor, plan, list(plan.handoff))
+            if pending or not taken:
+                return None
+            return _settled_state(event, taken)
+        return None
+
+    async def _deliver_tier(
+        self,
+        event: TicketEvent,
+        actor: TurnActor,
+        plan: _Plan,
+        tier: list[_Delivery] | None,
+    ) -> tuple[list[_Delivery], bool]:
+        """Deliver to each session in *tier*; the accepted deliveries and whether any is
+        still pending."""
+        taken: list[_Delivery] = []
+        pending = False
+        for delivery in tier or []:
+            if self._clock() - event.created_at >= PENDING_MAX_AGE_SECONDS:
+                return taken, True
+            attempt = asyncio.create_task(
+                self._deliver(
+                    delivery.session,
+                    delivery.text,
+                    actor=actor,
+                    stable_id=delivery_id(event, delivery.session.id),
+                    automatic=delivery.automatic or plan.automatic,
+                )
+            )
+            self._delivery_tasks.add(attempt)
+            attempt.add_done_callback(self._delivery_finished)
+            try:
+                accepted = await asyncio.wait_for(
+                    asyncio.shield(attempt),
+                    timeout=_delivery_deadline(),
+                )
+            except TimeoutError:
+                _logger.warning("Ticket event delivery timed out for %s", event.id)
+                _record_outcome("failed")
+                accepted = None
+            except Exception:
+                _record_outcome("failed")
+                raise
+            finally:
+                if not attempt.done():
+                    attempt.cancel()
+            if accepted is not None:
+                _record_outcome("delivered" if accepted else "failed")
+            if accepted is None:
+                pending = True
+            elif accepted:
+                taken.append(delivery)
+                if plan.relay:
+                    self._record_relay(event)
+        return taken, pending
+
+    def _send_handoff_later(
+        self, event: TicketEvent, actor: TurnActor, deliveries: tuple[_Delivery, ...]
+    ) -> None:
+        """Send the Reviewer's handoff in the background, once, without holding up the event."""
+        task = asyncio.create_task(self._send_handoff(event, actor, deliveries))
+        self._delivery_tasks.add(task)
+        task.add_done_callback(self._delivery_finished)
+
+    async def _send_handoff(
+        self, event: TicketEvent, actor: TurnActor, deliveries: tuple[_Delivery, ...]
+    ) -> None:
+        for delivery in deliveries:
+            try:
+                accepted = await asyncio.wait_for(
                     self._deliver(
                         delivery.session,
                         delivery.text,
                         actor=actor,
                         stable_id=delivery_id(event, delivery.session.id),
-                        automatic=delivery.automatic or plan.automatic,
-                    )
+                        automatic=delivery.automatic,
+                    ),
+                    timeout=_delivery_deadline(),
                 )
-                self._delivery_tasks.add(attempt)
-                attempt.add_done_callback(self._delivery_finished)
-                try:
-                    accepted = await asyncio.wait_for(
-                        asyncio.shield(attempt),
-                        timeout=_delivery_deadline(),
-                    )
-                except TimeoutError:
-                    _logger.warning("Ticket event delivery timed out for %s", event.id)
-                    _record_outcome("failed")
-                    accepted = None
-                except Exception:
-                    _record_outcome("failed")
-                    raise
-                finally:
-                    if not attempt.done():
-                        attempt.cancel()
-                if accepted is not None:
-                    _record_outcome("delivered" if accepted else "failed")
-                if accepted is None:
-                    # A side handoff that is still pending doesn't hold up the responders.
-                    if delivery.stops:
-                        pending = True
-                    else:
-                        handoff_pending = True
-                elif accepted:
-                    taken.append(delivery)
-                    if plan.relay:
-                        self._record_relay(event)
-            # Another replica may own a preferred responder or a mentioned role.
-            # Keep the event pending; stable delivery IDs deduplicate the accepted turns.
-            if pending:
-                return None
-            responded.extend(delivery for delivery in taken if delivery.stops)
-            if responded:
-                break
-        # Only a responder's acceptance settles the event; an unfinished handoff keeps it
-        # pending, and its accepted turns deduplicate by stable ID on the retry.
-        if not responded or handoff_pending:
-            return None
-        person = event.kind == "comment" and event.actor.session_id is None
-        worker = person and any(delivery.worker for delivery in responded)
-        return NOTIFICATION_AWAITING_WORKER if worker else NOTIFICATION_QUEUED
+            except Exception:
+                # Best-effort: a failed handoff is logged and not retried.
+                _logger.exception("Reviewer handoff failed for event %s", event.id)
+                _record_outcome("failed")
+                continue
+            _record_outcome("delivered" if accepted else "failed")
 
     async def _expired_handoff(
         self, project: Project, event: TicketEvent | PendingNotification
@@ -1557,23 +1605,17 @@ class FactoryNotifications:
         person: _Plan,
         loaded: dict[str, Conversation | None],
     ) -> _Plan:
-        """A clear that also moves the ticket into review still hands it to the Reviewer,
-        alongside the asker's delivery."""
+        """A clear that also moves the ticket into review hands it to the Reviewer once the
+        asker's delivery is taken, or on its own when no responder is planned."""
         review = self._review(project, ticket, event, load_roles, loaded)
         if not isinstance(review, _Plan) or review.automatic != "ticket_update":
             return person
-        handoff = [
-            _Delivery(
-                delivery.session,
-                delivery.text,
-                worker=False,
-                automatic="ticket_update",
-                stops=False,
-            )
+        handoff = tuple(
+            _Delivery(delivery.session, delivery.text, worker=False, automatic="ticket_update")
             for tier in review.tiers
             for delivery in tier or []
-        ]
-        return _Plan(chain([handoff] if handoff else [], person.tiers))
+        )
+        return replace(person, handoff=handoff)
 
     def _person_comment(
         self,
