@@ -10856,7 +10856,7 @@ def test_get_conversation_costs_one_checkout(
 def test_get_conversation_keeps_distinct_query_names(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
-    """Sharing one checkout must not collapse the three reads' semantic names."""
+    """Each statement keeps its semantic name, including a separate metadata lookup."""
     from omnigent.db import current_query_name
 
     created = conversation_store.create_conversation(title="named")
@@ -10882,11 +10882,11 @@ def test_get_conversation_keeps_distinct_query_names(
     finally:
         event.remove(engine, "before_cursor_execute", _capture)
 
-    assert names == [
-        "omnigent.conversation_store.select_conversation_by_id",
-        "omnigent.conversation_store.select_conversation_metadata_by_id",
-        "omnigent.conversation_store.select_conversation_labels",
-    ], names
+    expected = ["omnigent.conversation_store.select_conversation_by_id"]
+    if engine.dialect.name not in ("sqlite", "mysql"):
+        expected.append("omnigent.conversation_store.select_conversation_metadata_by_id")
+    expected.append("omnigent.conversation_store.select_conversation_labels")
+    assert names == expected
 
 
 def _seed_session_read_variants(store: SqlAlchemyConversationStore) -> list[str]:
@@ -11005,6 +11005,9 @@ def test_session_reads_return_what_orm_row_loads_return(
 
     store: SqlAlchemyConversationStore = request.getfixturevalue(store_fixture)
     ids = _seed_session_read_variants(store)
+    # The orphan must not pick up another workspace's metadata for the same id.
+    with workspace_scope(102):
+        store.create_conversation(conversation_id=ids[2], runner_id="other-runner")
     missing = uuid.uuid4().hex
     expected = {cid: _orm_loaded_conversation(store, cid, label_keys) for cid in ids}
     assert all(conv is not None for conv in expected.values()), expected
@@ -11098,8 +11101,8 @@ def test_session_list_pages_preserve_entities_without_orm_hydration(
 @pytest.mark.parametrize(
     ("read", "statements", "checkouts"),
     [
-        ("get_conversation", 3, 1),
-        ("get_conversation_without_labels", 2, 1),
+        ("get_conversation", 2, 1),
+        ("get_conversation_without_labels", 1, 1),
         ("get_conversation_missing", 1, 1),
         ("get_conversations", 3, 2),
         ("get_conversations_without_labels", 2, 2),
@@ -11115,8 +11118,7 @@ def test_session_reads_statement_and_checkout_counts(
 ) -> None:
     """Pin each session read's statements and pool checkouts on a single database.
 
-    SQLite adds its two per-checkout PRAGMAs on top (5 and 7 statements for one and
-    two checkouts). No read selects the deferred pull-request list.
+    SQLite adds two PRAGMAs per checkout. No read selects the deferred pull-request list.
     """
     store = conversation_store
     first, _child, second = _seed_session_read_variants(store)
@@ -11141,6 +11143,10 @@ def test_session_reads_statement_and_checkout_counts(
         detach()
 
     reads = [sql for sql in recorded if not sql.lstrip().upper().startswith("PRAGMA")]
+    if read in ("get_conversation", "get_conversation_without_labels") and (
+        store._engine.dialect.name not in ("sqlite", "mysql")
+    ):
+        statements += 1  # Separate metadata lookup.
     assert len(reads) == statements, reads
     assert count[0] == checkouts
     assert not any("pull_requests" in sql for sql in reads), reads

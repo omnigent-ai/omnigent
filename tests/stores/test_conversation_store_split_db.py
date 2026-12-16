@@ -999,10 +999,8 @@ def test_get_conversation_takes_one_checkout_per_engine(
 ) -> None:
     """Split-DB keeps two checkouts — one per engine — and still reads metadata.
 
-    The single-DB collapse comes from ``shared_read_scope``, which keys its
-    shared session by engine. Here the metadata table genuinely lives on another
-    engine, so its checkout cannot be shared away; what must not regress is the
-    routing (metadata still read from the Omnigent DB) or the per-engine budget.
+    Metadata lives on another engine, so it cannot join the conversation lookup.
+    Check both the routing and the per-engine budget.
     """
     from sqlalchemy import event
 

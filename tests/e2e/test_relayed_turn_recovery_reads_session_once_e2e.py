@@ -118,7 +118,11 @@ def _hops(path: Path, since: float) -> list[dict[str, Any]]:
 
 
 def _session_reads(hop: dict[str, Any]) -> int:
-    return sum("FROM omnigent_conversation_metadata" in sql for sql in hop["statements"])
+    return sum(
+        "FROM omnigent_conversation_metadata" in sql
+        or "JOIN omnigent_conversation_metadata" in sql
+        for sql in hop["statements"]
+    )
 
 
 def test_relayed_turn_recovery_bookkeeping_reads_the_session_once_per_hop(

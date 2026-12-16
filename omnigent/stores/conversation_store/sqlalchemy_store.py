@@ -855,6 +855,18 @@ _SELECT_CONVERSATION_ROW = select(*_row_columns(SqlConversation)).where(
     _CONVERSATIONS.c.workspace_id == bindparam("workspace_id"),
     _CONVERSATIONS.c.id == bindparam("conversation_id"),
 )
+# The primary keys are the only shared names. Keep the conversation's keys and
+# a separate presence marker for a conversation whose metadata was never written.
+_SELECT_CONVERSATION_WITH_METADATA = _SELECT_CONVERSATION_ROW.outerjoin(
+    _CONVERSATION_METADATA,
+    and_(
+        _CONVERSATION_METADATA.c.workspace_id == _CONVERSATIONS.c.workspace_id,
+        _CONVERSATION_METADATA.c.id == _CONVERSATIONS.c.id,
+    ),
+).add_columns(
+    _CONVERSATION_METADATA.c.id.label("metadata_id"),
+    *(column for column in _row_columns(SqlConversationMetadata) if not column.primary_key),
+)
 _SELECT_CONVERSATION_ROWS = select(*_row_columns(SqlConversation)).where(
     _CONVERSATIONS.c.workspace_id == bindparam("workspace_id"),
     _CONVERSATIONS.c.id.in_(bindparam("conversation_ids", expanding=True)),
@@ -1966,13 +1978,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         """
         Fetch a conversation by its unique ID.
 
-        Issues up to three queries: the conversation row (which carries the agent
-        binding + per-session override blob), the Omnigent-DB metadata row, and
-        a label fetch on ``conversation_labels``. They run inside a
-        :func:`shared_read_scope` so the whole read costs one pool checkout per
-        engine — one in single-DB mode, where the metadata table would otherwise
-        force a second checkout (and, with ``pool_pre_ping``, a second network
-        round trip) for every session read in the product.
+        Read the conversation and optional metadata together on single-database
+        SQLite and MySQL. Fetch labels separately so a session with many labels
+        never repeats its metadata payload. All layouts use one checkout per engine.
 
         :param conversation_id: Unique conversation identifier,
             e.g. ``"conv_abc123"``.
@@ -1981,19 +1989,24 @@ class SqlAlchemyConversationStore(ConversationStore):
         :returns: The :class:`Conversation` if found, otherwise
             ``None``.
         """
+        # On PostgreSQL, planning the join cost more database CPU than two point reads.
+        join_metadata = self._conv_engine is self._engine and self._engine.dialect.name in (
+            "sqlite",
+            "mysql",
+        )
         with shared_read_scope(), self._conv_session("select_conversation_by_id") as session:
             row = session.execute(
-                _SELECT_CONVERSATION_ROW,
+                _SELECT_CONVERSATION_WITH_METADATA if join_metadata else _SELECT_CONVERSATION_ROW,
                 {"workspace_id": current_workspace_id(), "conversation_id": conversation_id},
             ).one_or_none()
             if row is None:
                 return None
-            meta = self._get_meta(conversation_id)
-            return _to_conversation(
-                cast(SqlConversation, row),
-                meta,
-                _fetch_labels(session, conversation_id, keys=label_keys),
-            )
+            if join_metadata:
+                meta = cast(SqlConversationMetadata, row) if row.metadata_id is not None else None
+            else:
+                meta = self._get_meta(conversation_id)
+            labels = _fetch_labels(session, conversation_id, keys=label_keys)
+        return _to_conversation(cast(SqlConversation, row), meta, labels)
 
     def has_stored_conversation(self, conversation_id: str) -> bool:
         """Read an AP primary key in the database id form emitted by delete hooks."""
