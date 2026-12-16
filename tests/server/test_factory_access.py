@@ -76,6 +76,8 @@ def _app(
     *,
     plane: str | None = None,
     scheduled_task_store: Any = None,
+    scheduled_task_dispatch: Any = None,
+    without_project_store: bool = False,
 ) -> tuple[FastAPI, _RecordingShares]:
     provider = _RecordingShares(db_uri)
     app = _build_app(
@@ -85,6 +87,8 @@ def _app(
         features,
         plane=plane,
         scheduled_task_store=scheduled_task_store,
+        scheduled_task_dispatch=scheduled_task_dispatch,
+        without_project_store=without_project_store,
     )
     return app, provider
 

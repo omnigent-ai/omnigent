@@ -2995,17 +2995,26 @@ def create_app(
             )
             # Ticket writes here record automation occurrences from their own request tasks, so
             # the project plane configures triggers without a ticket listener or worker thread.
-            session_triggers.configure(
-                scheduled_task_store if automations_enabled and automations_v2_enabled else None,
-                # The factory holds the plane-guarded conversation store.
-                app_inst.state.factory.conversation_store,
-                permission_store,
-                factory_runtime=app_inst.state.factory,
-                is_enabled=lambda: app_inst.state.feature_flags.enabled(Feature.SESSION_TRIGGERS),
-                listen_for_tickets=False,
-                # This build's default executor delivers event groups; the cap follows it.
-                groups_events=True,
-            )
+            # A project plane without Factory has nothing to record.
+            factory = app_inst.state.factory
+            if factory is not None:
+                session_triggers.configure(
+                    scheduled_task_store
+                    if automations_enabled and automations_v2_enabled
+                    else None,
+                    # The factory holds the plane-guarded conversation store.
+                    factory.conversation_store,
+                    permission_store,
+                    factory_runtime=factory,
+                    is_enabled=lambda: app_inst.state.feature_flags.enabled(
+                        Feature.SESSION_TRIGGERS
+                    ),
+                    listen_for_tickets=False,
+                    # The session scheduler's own derivation, so both planes size the cap alike.
+                    groups_events=(
+                        scheduled_task_dispatch or ScheduledTaskDispatchHooks()
+                    ).groups_events,
+                )
             try:
                 with monitor_event_loop():
                     yield

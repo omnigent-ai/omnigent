@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from pathlib import Path
 from typing import Any
@@ -54,17 +55,29 @@ def plane_app(runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pyte
     opened = []
 
     def build(
-        plane: str | None, features: str = "factory", *, scheduled_task_store: Any = None
+        plane: str | None,
+        features: str = "factory",
+        *,
+        scheduled_task_store: Any = None,
+        scheduled_task_dispatch: Any = None,
+        without_project_store: bool = False,
     ) -> FastAPI:
         app, _ = _app(
-            db_uri, tmp_path, features, plane=plane, scheduled_task_store=scheduled_task_store
+            db_uri,
+            tmp_path,
+            features,
+            plane=plane,
+            scheduled_task_store=scheduled_task_store,
+            scheduled_task_dispatch=scheduled_task_dispatch,
+            without_project_store=without_project_store,
         )
         opened.append(app)
         return app
 
     yield build
     for app in opened:
-        app.state.factory.close()
+        if app.state.factory is not None:
+            app.state.factory.close()
     # Building an app installs its conversation store process-wide; a project-plane store is
     # read-only, so later tests in this process must not inherit it.
     session_live_state.configure(None)
@@ -601,3 +614,153 @@ async def test_a_burst_of_matching_writes_on_the_project_plane_records_every_run
                 assert created.status_code < 300, created.text
     outcomes = [outcome for _, batch in recorded for outcome in batch.values()]
     assert outcomes.count("recorded") == 12, outcomes
+
+
+@pytest.mark.asyncio
+async def test_with_event_triggers_off_a_project_ticket_write_schedules_no_recording(
+    plane_app, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Automations are on but event triggers aren't: nothing is scheduled or read for them.
+    from omnigent.factory import ticket_routes
+
+    tasks, recorded = _automation_store(db_uri, "ticket.created")
+    store_calls: list[str] = []
+    for name in ("list_event_triggered_tasks", "record_event_runs"):
+        original = getattr(tasks, name)
+
+        def tracked(*args, __name=name, __original=original, **kwargs):
+            store_calls.append(__name)
+            return __original(*args, **kwargs)
+
+        monkeypatch.setattr(tasks, name, tracked)
+    scheduled: list[Any] = []
+
+    async def unexpected(changes):
+        scheduled.append(changes)
+
+    monkeypatch.setattr(ticket_routes, "_record_triggers", unexpected)
+    app = plane_app("project", "factory,automations,automations_v2", scheduled_task_store=tasks)
+    project_id, _ = _project_with_lead_session(db_uri, app.state.factory)
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            created = await client.post(
+                f"/v1/projects/{project_id}/tickets", json={"title": "Fix login"}, headers=AS_ALICE
+            )
+            assert created.status_code < 300, created.text
+    assert scheduled == []
+    assert store_calls == []
+    assert recorded == []
+
+
+@pytest.mark.asyncio
+async def test_a_project_plane_without_a_project_store_starts_and_serves(plane_app) -> None:
+    # Without Factory there is nothing to record or push; the lifespan must still run.
+    app = plane_app("project", without_project_store=True)
+    assert app.state.factory is None
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            assert (await client.get("/health")).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_a_project_recorder_follows_the_session_schedulers_grouping(
+    plane_app, db_uri: str
+) -> None:
+    # Custom ungrouped executor: the project recorder applies the same ungrouped cap of ten
+    # that the session scheduler applies, so twelve matching writes persist ten runs.
+    from omnigent.server.scheduled.dispatch_scheduler import ScheduledTaskDispatchHooks
+
+    async def on_fire(*args, **kwargs):
+        return None
+
+    async def on_expired(*args, **kwargs):
+        return None
+
+    hooks = ScheduledTaskDispatchHooks(
+        on_fire=on_fire, on_expired=on_expired, delivers_event_groups=False
+    )
+    tasks, recorded = _automation_store(db_uri, "ticket.created")
+    app = plane_app(
+        "project",
+        TRIGGER_FEATURES,
+        scheduled_task_store=tasks,
+        scheduled_task_dispatch=hooks,
+    )
+    project_id, _ = _project_with_lead_session(db_uri, app.state.factory)
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            for index in range(12):
+                created = await client.post(
+                    f"/v1/projects/{project_id}/tickets",
+                    json={"title": f"Ticket {index}"},
+                    headers=AS_ALICE,
+                )
+                assert created.status_code < 300, created.text
+    outcomes = [outcome for _, batch in recorded for outcome in batch.values()]
+    assert outcomes.count("recorded") == 10, outcomes
+    assert outcomes.count("rate_limited") == 2, outcomes
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_write_waits_for_its_commit_and_records_its_changes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The write runs joined: a cancel waits for the commit, and the change the commit made is
+    # handled before the cancellation reaches the request.
+    import threading
+    from types import SimpleNamespace
+
+    from fastapi import BackgroundTasks
+
+    from omnigent.factory import ticket_routes
+    from omnigent.factory.runtime import FactoryRuntime
+    from omnigent.server.scheduled import session_triggers
+
+    recorded: list[Any] = []
+    pushed: list[Any] = []
+
+    async def record(changes):
+        recorded.extend(changes)
+
+    async def push(changes):
+        pushed.extend(changes)
+
+    monkeypatch.setattr(ticket_routes, "_record_triggers", record)
+    monkeypatch.setattr(session_triggers, "enabled", lambda: True)
+    # A bare runtime-shaped object: only the listener bookkeeping the write path touches.
+    fake = SimpleNamespace(_lock=threading.Lock(), _ticket_listeners=[])
+    factory = SimpleNamespace(
+        ticket_events_written=lambda ticket, events=(): FactoryRuntime.ticket_events_written(
+            fake, ticket, events
+        )
+    )
+    monkeypatch.setattr(ticket_routes, "factory_for", lambda request, owner: factory)
+    committed = threading.Event()
+    release = threading.Event()
+
+    def action(factory_arg, caller):
+        ticket = SimpleNamespace(project_id="p", ticket_id="t", id="t", next_event_position=1)
+        factory_arg.ticket_events_written(ticket, [object()])
+        committed.set()
+        release.wait(5)
+        return "done"
+
+    request = SimpleNamespace(
+        app=SimpleNamespace(state=SimpleNamespace(factory_push=SimpleNamespace(after_write=push)))
+    )
+    caller = SimpleNamespace(project=SimpleNamespace(user_id=None))
+    task = asyncio.create_task(ticket_routes.run_write(BackgroundTasks(), request, caller, action))
+    await asyncio.wait_for(asyncio.to_thread(committed.wait, 5), 5)
+    task.cancel()
+    await asyncio.sleep(0.05)
+    assert not task.done()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert len(recorded) == 1 and len(pushed) == 1

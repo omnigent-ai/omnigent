@@ -158,9 +158,6 @@ SHUTDOWN_FLUSH_SECONDS = 5.0
 _STALE_TASK_RETRIES = 2
 # Tasks of any kind read per query while finding a workspace's omnigent-triggered tasks.
 _TASK_PAGE_SIZE = 500
-# Most scheduled tasks one refill of the event-trigger list reads. Past this, the list keeps
-# what it read and logs the count, rather than scanning a whole workspace per request.
-_MAX_TRIGGER_SCAN_TASKS = 2000
 # Longer occurrence IDs are hashed so the occurrence key fits its column.
 _MAX_OCCURRENCE_CHARS = 128
 # Events waiting for the worker; past this, new events are dropped and logged.
@@ -1118,14 +1115,6 @@ def _session_triggered_tasks(wiring: _Wiring) -> _TriggerTasks:
         )
         tasks.extend(page)
         if after is None:
-            break
-        if len(tasks) >= _MAX_TRIGGER_SCAN_TASKS:
-            _logger.warning(
-                "Event-trigger scan stopped after %d scheduled tasks in workspace %s; "
-                "automations past them don't match until the list next refills",
-                len(tasks),
-                current_workspace_id(),
-            )
             break
     by_event: dict[str, list[tuple[ScheduledTask, SessionTriggerConfig]]] = {}
     for task in tasks:

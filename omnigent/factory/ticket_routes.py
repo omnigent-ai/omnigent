@@ -228,6 +228,40 @@ async def _record_triggers(changes: list[TicketActivityChange]) -> None:
         _logger.exception("Could not record automation occurrences for ticket writes")
 
 
+async def run_write(
+    background: BackgroundTasks,
+    request: Request,
+    caller: FactoryCaller,
+    action: Callable[..., Any],
+    *args: Any,
+    **kwargs: Any,
+) -> Any:
+    """Run a ticket write; on the project plane, push its events and record its triggers.
+
+    Both run after the response, in this request's background tasks. The write itself runs
+    joined, so a cancelled request waits for its commit, and the changes the commit made are
+    collected and handled before the cancellation reaches the request.
+    """
+    factory = factory_for(request, caller.project.user_id)
+    push = request.app.state.factory_push
+    with collect_ticket_writes() as changes:
+        try:
+            result = await to_thread_joined(action, factory, caller, *args, **kwargs)
+        except BaseException:
+            # The write may have committed before the failure. An error response carries no
+            # background tasks, so its triggers and push run now, bounded, before it goes out.
+            if changes and push is not None:
+                if session_triggers.enabled():
+                    await _record_triggers(list(changes))
+                await push.after_write(list(changes))
+            raise
+    if changes and push is not None:
+        if session_triggers.enabled():
+            background.add_task(_record_triggers, list(changes))
+        background.add_task(push.after_write, list(changes))
+    return result
+
+
 def create_ticket_router(access: FactoryAccess) -> APIRouter:
     router = APIRouter(include_in_schema=False)
     reader = Annotated[FactoryCaller, Depends(gate(access))]
@@ -248,36 +282,6 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
     ) -> Any:
         factory = factory_for(request, caller.project.user_id)
         return await asyncio.to_thread(action, factory, caller, *args, **kwargs)
-
-    async def run_write(
-        background: BackgroundTasks,
-        request: Request,
-        caller: FactoryCaller,
-        action: Callable[..., Any],
-        *args: Any,
-        **kwargs: Any,
-    ) -> Any:
-        """Run a ticket write; on the project plane, record its triggers and push its events
-        after the response, in this request's background tasks.
-
-        Elsewhere the ticket listener records triggers, and the outbox delivers events.
-        """
-        factory = factory_for(request, caller.project.user_id)
-        push = request.app.state.factory_push
-        with collect_ticket_writes() as changes:
-            try:
-                result = await asyncio.to_thread(action, factory, caller, *args, **kwargs)
-            except BaseException:
-                # The write may have committed before the failure. An error response carries no
-                # background tasks, so its triggers and push run now, bounded, before it goes out.
-                if changes and push is not None:
-                    await _record_triggers(list(changes))
-                    await push.after_write(list(changes))
-                raise
-        if changes and push is not None:
-            background.add_task(_record_triggers, list(changes))
-            background.add_task(push.after_write, list(changes))
-        return result
 
     @router.post(
         tickets_path + ":delete-all",
