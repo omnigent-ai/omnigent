@@ -2485,7 +2485,14 @@ async def test_repeated_cancellation_of_an_uncached_request_still_lets_cached_se
             release.set()
             with contextlib.suppress(asyncio.CancelledError):
                 await reading
-            await asyncio.sleep(0.2)
+            # The request has ended; its shielded finish may still be settling the worker.
+            finishing = [
+                task
+                for task in asyncio.all_tasks()
+                if getattr(task.get_coro(), "__name__", None) == "_finish_request"
+            ]
+            settled, _ = await asyncio.wait(finishing, timeout=10) if finishing else (set(), None)
+            assert len(settled) == len(finishing)
             gc.collect()  # an unretrieved worker failure is reported when its task is freed
         finally:
             loop.set_exception_handler(previous_handler)

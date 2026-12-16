@@ -23,6 +23,7 @@ from omnigent.stores.space_store import (
 from omnigent.stores.space_store.cache import _MISS, SpaceCache
 from omnigent.stores.space_store.local import LocalSpaceFiles
 from tests._helpers.file_access import posix_path
+from tests.stores.fake_databricks_files import make_volume_space_store
 
 SPACE = "a" * 32
 SHARED = "shared"
@@ -41,7 +42,7 @@ def _cache(**overrides: Any) -> SpaceCache:
     return SpaceCache(**overrides)
 
 
-def _write(scope: LocalSpaceFiles, path: str, value: dict) -> None:
+def _write(scope: SpaceFiles, path: str, value: dict) -> None:
     scope.mkdirs(path.rsplit("/", 1)[0])
     scope.create_json(path, value)
 
@@ -72,11 +73,12 @@ def test_a_large_file_is_cached_as_the_bytes_it_was_read_from_never_encoded_agai
     scope: LocalSpaceFiles,
 ) -> None:
     # Retain validated raw bytes, including whitespace, and charge their retained size. The
-    # many small containers make the decoded object far larger than its JSON, so the memory the
-    # cold fill retains, measured, shows that only the bytes are kept.
+    # many small containers make the decoded object about five times its JSON, so the memory the
+    # cold fill retains, measured against the decoded object's, shows that only the bytes are
+    # kept, with room for what other threads allocate meanwhile.
     revision = {
-        "html": "<main>" + "x" * 1_000_000 + "</main>",
-        "items": [{} for _ in range(8000)],
+        "html": "<main>" + "x" * 200_000 + "</main>",
+        "items": [{} for _ in range(30_000)],
         "sdk_version": 1,
     }
     _write(scope, "state/revisions/r1.json", revision)
@@ -102,9 +104,14 @@ def test_a_large_file_is_cached_as_the_bytes_it_was_read_from_never_encoded_agai
     filled = cache.cached_bytes()
     warm = files.read_json("state/revisions/r1.json")
 
+    held: list[Any] = []
+    decoded = _retained_by(lambda: held.append(json.loads(stored)))
+
     assert warm == revision
     assert size <= filled <= size + 2048  # the file's bytes, and one entry's bookkeeping
-    assert retained <= filled * 1.1, (retained, filled)
+    assert decoded > 4 * filled, (decoded, filled)
+    # Nearer the bytes than the decoded object: keeping it, alone or beside them, is not.
+    assert retained < (filled + decoded) / 2, (retained, filled, decoded)
     assert cache.cached_bytes() == filled  # the hit added nothing; the refused file is not held
     with pytest.raises(CorruptData):
         files.read_json("state/revisions/r2.json")
@@ -115,27 +122,24 @@ def test_an_owners_write_replaces_its_own_cached_entries_and_keeps_its_siblings(
     scope: LocalSpaceFiles, tmp_path: Path, mutation: str, reads: dict, listings: dict
 ) -> None:
     # Another scope of the space (a viewer's) and other spaces hold the same path with values
-    # of their own: none shares the owner's entries, before or after its write. One of them is
-    # a store with no raw bytes to give (the default read_json_raw): it is read through, uncached.
-    class _NoRawBytes(LocalSpaceFiles):
-        def read_json(self, path: str) -> dict:
-            return LocalSpaceFiles.read_json_raw(self, path)[0]
-
-        read_json_raw = SpaceFiles.read_json_raw  # the default: a value and no bytes
-
+    # of their own: none shares the owner's entries, before or after its write. One of them is a
+    # volume store's, over the Files API, which gives no raw bytes: it is read through, uncached.
     _write(scope, "data/cards/one.json", {"title": "One"})
     _write(scope, "data/cards/two.json", {"title": "Two", "tags": {"color": "red"}})
     cache = _cache()
     files = cache.files(scope, SPACE, SHARED)
-    neighbours = {}
-    stores = {}
-    for name, space_id, cache_scope, kind in (
-        ("viewer", SPACE, "viewer:key-of-bob", LocalSpaceFiles),
-        ("second-space", "b" * 32, SHARED, LocalSpaceFiles),
-        ("no-raw-bytes", "c" * 32, SHARED, _NoRawBytes),
-    ):
+    volume, files_api, _ = make_volume_space_store()
+    volume_space = volume.create("alice@example.com", "Board").id
+    stores: dict[str, SpaceFiles] = {"volume": volume.space_files(volume_space)}
+    for name in ("viewer", "second-space"):
         (tmp_path / name).mkdir()
-        stores[name] = kind(tmp_path / name, tmp_path / "tmp")
+        stores[name] = LocalSpaceFiles(tmp_path / name, tmp_path / "tmp")
+    neighbours = {}
+    for name, space_id, cache_scope in (
+        ("viewer", SPACE, "viewer:key-of-bob"),
+        ("second-space", "b" * 32, SHARED),
+        ("volume", volume_space, SHARED),
+    ):
         _write(stores[name], "data/cards/one.json", {"owner": name})
         neighbours[name] = cache.files(stores[name], space_id, cache_scope)
         assert neighbours[name].read_json("data/cards/one.json") == {"owner": name}
@@ -167,10 +171,11 @@ def test_an_owners_write_replaces_its_own_cached_entries_and_keeps_its_siblings(
     assert files.read_json("data/cards/one.json") == {"title": "One"}
     for name, neighbour in neighbours.items():
         assert neighbour.read_json("data/cards/one.json") == {"owner": name}
-    for name in ("viewer", "no-raw-bytes"):
-        _write_behind_the_cache(stores[name], "data/cards/one.json", {"owner": "rewritten"})
+    _write_behind_the_cache(stores["viewer"], "data/cards/one.json", {"owner": "rewritten"})
+    (stored,) = [path for path in files_api.tree() if path.endswith("/data/cards/one.json")]
+    files_api.write_raw(stored, json.dumps({"owner": "rewritten"}).encode())
     assert neighbours["viewer"].read_json("data/cards/one.json") == {"owner": "viewer"}  # cached
-    assert neighbours["no-raw-bytes"].read_json("data/cards/one.json") == {"owner": "rewritten"}
+    assert neighbours["volume"].read_json("data/cards/one.json") == {"owner": "rewritten"}
     for path, value in reads.items():
         for reader in (files, scope):  # through the cache, and as stored
             if value is NotFound:
