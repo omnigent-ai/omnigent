@@ -3516,12 +3516,12 @@ async def test_no_sub_agent_that_skips_approval_runs_as_an_identity(
     if parent == NATIVE_PARENT_AGENT_ID:
         ordinary = _agent_in(db_uri, project_id, agent_id=parent)
         read_only = PERMISSION_LAUNCH_ARGS["codex-native"]["read-only"]
-        automatic = PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"]
+        manual = PERMISSION_LAUNCH_ARGS["codex-native"]["ask-for-approval"]
         for features, name, expected, expected_count in (
             ("factory", "read_only", read_only, 34),
             ("", "read_only", read_only, 34),
             ("", "default_native", ["--dangerously-bypass-approvals-and-sandbox"], 34),
-            ("factory", "default_native", automatic, 36),
+            ("factory", "default_native", manual, 36),
         ):
             client._transport.app.state.feature_flags = resolve_feature_flags(
                 {"OMNIGENT_FEATURES": features}
@@ -3571,14 +3571,10 @@ async def test_no_sub_agent_that_skips_approval_runs_as_an_identity(
         assert session is not None
         assert session.labels[ROLE_APPROVAL_REQUIRED_LABEL_KEY] == "1"
         assert PROJECT_IDENTITY_LABEL_KEY not in session.labels
-        assert session.terminal_launch_args == [
-            "--sandbox",
-            "workspace-write",
-            "--ask-for-approval",
-            "on-request",
-            "-c",
-            'approvals_reviewer="auto_review"',
-        ]
+        assert (
+            session.terminal_launch_args
+            == PERMISSION_LAUNCH_ARGS["codex-native"]["ask-for-approval"]
+        )
         assert (
             role_relaunch_args("codex-native", session.labels, session.terminal_launch_args)
             == session.terminal_launch_args
@@ -3602,7 +3598,11 @@ async def test_no_sub_agent_that_skips_approval_runs_as_an_identity(
         descendant = SqlAlchemyConversationStore(db_uri).get_conversation(grandchild.json()["id"])
         assert descendant is not None
         assert descendant.labels[ROLE_APPROVAL_REQUIRED_LABEL_KEY] == "1"
-        assert descendant.terminal_launch_args == session.terminal_launch_args
+        # The unfiled descendant uses the Codex role default independently of Factory.
+        assert (
+            descendant.terminal_launch_args
+            == PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"]
+        )
 
 
 async def test_a_sub_agent_the_spec_doesnt_declare_is_refused(
@@ -5040,64 +5040,101 @@ async def test_factory_agent_interprets_profile_arguments_for_the_targets_harnes
 
 
 @pytest.mark.parametrize(
-    "mode",
+    ("mode", "path"),
     [
-        "plan",
-        "read-only",
-        "default",
-        pytest.param(None, id="unlabeled"),
-        "stale-wrapper",
-        "same-name",
+        ("plan", "json"),
+        ("read-only", "json"),
+        ("default", "json"),
+        pytest.param(None, "json", id="unlabeled"),
+        ("stale-wrapper", "json"),
+        ("same-name", "json"),
+        ("claude-auto", "bundle"),
+        ("claude-auto", "named"),
+        *[
+            (parent, path)
+            for parent in ("codex-wrapper", "codex-override", "claude-wrapper", "claude-override")
+            for path in ("json", "bundle", "named")
+        ],
     ],
 )
 async def test_factory_child_keeps_default_when_parent_mode_is_not_inherited(
-    client_for: Any, db_uri: str, mode: str | None
+    client_for: Any, db_uri: str, mode: str | None, path: str
 ) -> None:
+    from tests._helpers.session import post_session_bundle
+    from tests.server.helpers import build_agent_bundle
     from tests.server.integration.test_session_orchestration import _upload_native_worker
 
     client = client_for("factory")
     client.headers.update(HEADERS)
     project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
-    codex = mode == "read-only"
     parent_agent_id = NATIVE_AGENT_ID
-    if codex:
+    child_harness = "claude-native"
+    launch_args = None
+    native_parent = None
+    if mode in ("codex-wrapper", "codex-override"):
+        native_parent = CODEX_NATIVE_CODING_AGENT
+    elif mode in ("claude-wrapper", "claude-override", "claude-auto"):
+        native_parent = CLAUDE_NATIVE_CODING_AGENT
+        child_harness = "codex-native"
+    if native_parent is not None:
+        parent_agent_id = await _upload_native_worker(
+            client,
+            harness=native_parent.harness,
+            sub_agents=[{"name": "worker", "executor": {"config": {"harness": child_harness}}}],
+        )
+        if mode == "claude-auto":
+            launch_args = PERMISSION_LAUNCH_ARGS["claude-native"]["auto"]
+    elif mode == "read-only":
         parent_agent_id = await _upload_native_worker(client)
+        launch_args = PERMISSION_LAUNCH_ARGS["codex-native"][mode]
     elif mode == "stale-wrapper":
         parent_agent_id = SDK_PARENT_AGENT_ID
     elif mode == "same-name":
-        from tests._helpers.session import post_session_bundle
-        from tests.server.helpers import build_agent_bundle
-
         bundle = build_agent_bundle(
             CLAUDE_NATIVE_AGENT_NAME, executor={"config": {"harness": "claude-sdk"}}
         )
         uploaded = await post_session_bundle(client.post, "/v1/sessions", bundle)
         assert uploaded.status_code == 201, uploaded.text
         parent_agent_id = uploaded.json()["agent_id"]
-    parent = _agent_in(
-        db_uri,
-        project_id,
-        agent_id=parent_agent_id,
-        launch_args=PERMISSION_LAUNCH_ARGS["codex-native" if codex else "claude-native"][mode]
-        if mode not in (None, "stale-wrapper", "same-name")
-        else None,
-    )[ORCHESTRATION_SOURCE_HEADER]
+    elif mode is not None:
+        launch_args = PERMISSION_LAUNCH_ARGS["claude-native"][mode]
+    parent = _agent_in(db_uri, project_id, agent_id=parent_agent_id, launch_args=launch_args)[
+        ORCHESTRATION_SOURCE_HEADER
+    ]
     store = SqlAlchemyConversationStore(db_uri)
+    if native_parent is not None:
+        store.set_labels(parent, native_parent.presentation_labels)
+        if mode in ("codex-override", "claude-override"):
+            store.update_conversation(parent, harness_override=native_parent.harness)
     if mode in ("stale-wrapper", "same-name"):
         store.set_labels(parent, CLAUDE_NATIVE_CODING_AGENT.presentation_labels)
     if mode == "plan":
         # A live switch takes precedence over the earlier automatic launch.
         store.update_conversation(parent, terminal_launch_args=["--permission-mode", "auto"])
         store.set_labels(parent, {"omnigent.claude_native.permission_mode": "plan"})
-    body = {"agent_id": NATIVE_AGENT_ID, "parent_session_id": parent}
-    if mode == "same-name":
-        body.update(agent_id=parent_agent_id, harness_override="claude-native")
     with recorded_statements(db_uri) as statements:
-        created = await client.post("/v1/sessions", json=body)
+        if path == "bundle":
+            bundle = build_agent_bundle("worker", executor={"config": {"harness": child_harness}})
+            created = await post_session_bundle(
+                client.post, "/v1/sessions", bundle, metadata={"parent_session_id": parent}
+            )
+        else:
+            body = {"agent_id": NATIVE_AGENT_ID, "parent_session_id": parent}
+            if path == "named":
+                body.update(agent_id=parent_agent_id, sub_agent_name="worker")
+            elif native_parent is not None or mode == "same-name":
+                body.update(agent_id=parent_agent_id, harness_override=child_harness)
+            created = await client.post("/v1/sessions", json=body)
     assert created.status_code == 201, created.text
-    child = store.get_conversation(created.json()["id"])
+    child = store.get_conversation(created.json()["session_id" if path == "bundle" else "id"])
     assert child is not None
-    assert child.terminal_launch_args is None
+    if child_harness == "codex-native" and path != "json":
+        assert (
+            child.terminal_launch_args
+            == PERMISSION_LAUNCH_ARGS["codex-native"]["ask-for-approval"]
+        )
+    else:
+        assert child.terminal_launch_args is None
     if mode == "same-name":
         assert sum("FROM agents" in sql for sql in statements) == 2
         assert not any("FROM projects" in sql for sql in statements)
@@ -5107,7 +5144,7 @@ async def test_factory_child_keeps_default_when_parent_mode_is_not_inherited(
     ("scenario", "expected"),
     [
         ("claude-bundle", "auto"),
-        ("auto", "approve-for-me"),
+        ("auto", "ask-for-approval"),
         ("approve-for-me", "approve-for-me"),
         ("plan", "ask-for-approval"),
         ("role-plan", "ask-for-approval"),
@@ -5169,6 +5206,10 @@ async def test_uploaded_child_uses_the_project_owners_factory_flag(
     harness = "claude-native" if scenario == "claude-bundle" else "codex-native"
     if scenario == "claude-bundle":
         store.set_labels(parent, CLAUDE_NATIVE_CODING_AGENT.presentation_labels)
+    elif scenario == "approve-for-me":
+        store.set_labels(parent, CODEX_NATIVE_CODING_AGENT.presentation_labels)
+    elif collaborator:
+        store.update_conversation(parent, harness_override="codex-native")
     bundle = build_agent_bundle("worker", executor={"config": {"harness": harness}})
     metadata = {"parent_session_id": parent}
     with recorded_statements(db_uri) as statements:
@@ -5183,8 +5224,15 @@ async def test_uploaded_child_uses_the_project_owners_factory_flag(
         if expected
         else ["--dangerously-bypass-approvals-and-sandbox"]
     )
-    if scenario == "claude-bundle":
+    if scenario in ("claude-bundle", "approve-for-me"):
         assert _application_statement_count(statements) == 24
+        assert (
+            sum(
+                "FROM omnigent_conversation_metadata LEFT OUTER JOIN agents" in sql
+                for sql in statements
+            )
+            == 1
+        )
         assert not any("FROM agents" in sql for sql in statements)
     if direct_grant:
         assert sum("FROM projects" in sql for sql in statements) == int(not globally_off)

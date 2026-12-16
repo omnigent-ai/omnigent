@@ -14301,6 +14301,25 @@ def _factory_project_active(factory: Any, project_id: str | None) -> bool:
     return project is not None and factory.project_active(project)
 
 
+def _factory_parent_harness_match(
+    parent: Conversation, child_harness: str | None, *, spec_harness: str | None = None
+) -> Literal["match", "mismatch", "needs-spec"]:
+    """A wrapper can select a parent spec to verify, but never proves the harness."""
+    if child_harness not in ("claude-native", "codex-native"):
+        return "mismatch"
+    child = native_coding_agent_for_harness(child_harness)
+    wrapper = parent.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY)
+    if child is None or (wrapper is not None and wrapper != child.wrapper_label):
+        return "mismatch"
+    if not parent.harness_override:
+        if not wrapper or parent.agent_id is None or parent.sub_agent_name is not None:
+            return "mismatch"
+        if spec_harness is None:
+            return "needs-spec"
+    native = native_coding_agent_for_harness(parent.harness_override or spec_harness)
+    return "match" if native == child else "mismatch"
+
+
 def _factory_worker_launch_args(
     harness: str | None,
     source: Conversation | None,
@@ -14308,19 +14327,18 @@ def _factory_worker_launch_args(
     headless: bool,
     source_harness: str | None,
 ) -> list[str] | None:
-    """An unset SDK parent or an unlabeled parent gets no Factory default for Claude."""
-    from omnigent.factory.role_launch import factory_default_launch_args
+    """Only matching native parents can supply a Factory automatic review default."""
+    from omnigent.factory.role_launch import factory_default_launch_args, role_requires_approval
 
-    if harness == "claude-native" and source is not None:
-        # A legacy wrapper must agree with the parent's own harness. The child's
-        # override and the agent's display name say nothing about that harness.
-        wrapper = source.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY)
-        native = native_coding_agent_for_harness(
-            source.harness_override or (source_harness if wrapper else None)
-        )
-        if native is None or (wrapper is not None and wrapper != native.wrapper_label):
-            return None
-    return factory_default_launch_args(harness, source=source, headless=headless)
+    args = factory_default_launch_args(harness, source=source, headless=headless)
+    if source is None or args is None:
+        return args
+    if _factory_parent_harness_match(source, harness, spec_harness=source_harness) == "match":
+        return args
+    # Without flags a headless Codex worker bypasses approval and a role selects auto.
+    if harness == "codex-native" and (headless or role_requires_approval(source.labels)):
+        return manual_review_launch_args(harness)
+    return None
 
 
 def _worker_factory_active(

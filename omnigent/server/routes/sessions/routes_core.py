@@ -272,6 +272,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _ensure_native_terminal_ready,
     _ensure_runner_relay_ready,
     _ensure_runner_session_initialized,
+    _factory_parent_harness_match,
     _get_session_snapshot,
     _host_row_offline,
     _labels_for_viewer,
@@ -3011,18 +3012,12 @@ def register_core_routes(
 
         from omnigent.server.routes.sandbox_inference import prepare_create_inference
 
-        # Verify a Claude wrapper against the parent's spec in the same read
-        # that supplies the child's inherited inference settings.
+        # Verify the wrapper in the same read that supplies inherited inference settings.
         inference_parent = None
         parent_harness = None
         if (
             parent_conv is not None
-            and parent_conv.agent_id is not None
-            and not parent_conv.harness_override
-            and parent_conv.sub_agent_name is None
-            and parent_conv.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY)
-            == _CLAUDE_NATIVE_WRAPPER_LABEL_VALUE
-            and _spec_harness(spec) == "claude-native"
+            and _factory_parent_harness_match(parent_conv, _spec_harness(spec)) == "needs-spec"
             and parsed_metadata.terminal_launch_args is None
             and _spec_leaves_permission_mode_open(spec)
             and factory is not None

@@ -3107,6 +3107,7 @@ async def test_nested_agent_in_a_factory_project_refuses_its_creators_skip_mode(
     [
         ("managed", False, "codex-native", "active"),
         ("same_host", False, "claude-native", "active"),
+        ("same_host", False, "claude-native", "cross-harness"),
         ("same_host", False, "claude-native", "project-off"),
         ("child", True, "claude-native", "owner-off"),
         ("child", True, "claude-native", "explicit"),
@@ -3157,6 +3158,10 @@ async def test_factory_worker_permission_defaults_reuse_project_activity(
         project_id=project_id,
         owner=ALICE_EMAIL,
     )
+    if creator_mode is None and state != "cross-harness":
+        SqlAlchemyConversationStore(db_uri).update_conversation(
+            creator["session_id"], harness_override=harness
+        )
     if role:
         SqlAlchemyConversationStore(db_uri).set_labels(
             creator["session_id"], {PROJECT_IDENTITY_LABEL_KEY: identity_id}
@@ -3206,7 +3211,9 @@ async def test_factory_worker_permission_defaults_reuse_project_activity(
     if state in ("owner-off", "explicit"):
         mode = "default"
     assert worker.terminal_launch_args == (
-        None if state in ("project-off", "read-only") else PERMISSION_LAUNCH_ARGS[harness][mode]
+        None
+        if state in ("project-off", "read-only", "cross-harness")
+        else PERMISSION_LAUNCH_ARGS[harness][mode]
     )
     lead_reads = [
         sql
