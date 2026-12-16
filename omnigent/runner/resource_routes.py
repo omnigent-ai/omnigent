@@ -1722,9 +1722,9 @@ def register_resource_routes(
                 content={"error": {"code": "git_status_failed", "message": exc.reason}},
             )
         if before is not None:
-            baseline_state = _text_diff_unavailable(before, _MAX_READ_BYTES)
-            if baseline_state is not None:
-                return no_text_diff(baseline_state)
+            before_state = _text_diff_unavailable(before, _MAX_READ_BYTES)
+            if before_state is not None:
+                return no_text_diff(before_state)
 
         return JSONResponse(
             status_code=200,
