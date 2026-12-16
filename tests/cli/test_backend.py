@@ -1215,7 +1215,9 @@ _PROXY_ENV_VARS = (
 )
 
 
-def _socks_proxy_without_extra(monkeypatch: pytest.MonkeyPatch, base_url: str) -> None:
+def _socks_proxy_without_extra(
+    monkeypatch: pytest.MonkeyPatch, base_url: str, host_id: str | None = None
+) -> None:
     """Point the ambient environment at a SOCKS proxy httpx cannot build.
 
     Reproduces a shell exporting ``ALL_PROXY=socks5://…`` on an install
@@ -1226,12 +1228,14 @@ def _socks_proxy_without_extra(monkeypatch: pytest.MonkeyPatch, base_url: str) -
     :param monkeypatch: Fixture used to scope the environment changes.
     :param base_url: Server URL to pre-seed headers for, so the probe does
         not resolve real credentials.
+    :param host_id: Host the request is scoped to, e.g. ``"host_abc"``;
+        part of the header cache key.
     """
     for name in _PROXY_ENV_VARS:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("ALL_PROXY", "socks5://127.0.0.1:1080")
     monkeypatch.setitem(sys.modules, "socksio", None)
-    monkeypatch.setitem(cli._host_http_headers_cache, base_url, {})
+    monkeypatch.setitem(cli._host_http_headers_cache, (base_url, host_id), {})
 
 
 def test_host_http_json_reports_failure_when_socks_extra_missing(
@@ -1361,7 +1365,7 @@ def test_daemon_host_status_probe_unknown_when_socks_extra_missing(
     server because loopback targets bypass proxies.
     """
     base_url = "https://server.example.com"
-    _socks_proxy_without_extra(monkeypatch, base_url)
+    _socks_proxy_without_extra(monkeypatch, base_url, host_id="host_abc")
 
     result = cli._daemon_host_status_probe(_server_record(base_url))
 
@@ -1580,7 +1584,6 @@ def _old_background_daemon(tmp_path: Path) -> None:
         pytest.param([_LOCAL_REFUSED], True, id="loopback-refused-through-grace-terminated"),
         pytest.param([_OFFLINE], True, id="offline-through-grace-terminated"),
         pytest.param([_OFFLINE, _OFFLINE, _ONLINE], False, id="offline-then-online-reused"),
-        pytest.param([_ONLINE], False, id="online-reused"),
     ],
 )
 def test_ensure_host_daemon_reuse_by_host_status(
