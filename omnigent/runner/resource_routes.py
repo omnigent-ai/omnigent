@@ -2240,11 +2240,9 @@ def register_resource_routes(
         content_bytes = content_str.encode(encoding)
         if_match = request.headers.get("if-match")
         if if_match is not None and if_match.strip() != "*":
-            # RFC 9110 If-Match: the caller pinned the ETag of the content it
-            # read, so a different current ETag means a newer write; refuse it.
-            # The check and the write below are separate awaits, not an atomic
-            # step: this narrows the race window to a few ms but does not
-            # close it. A file too large to hash never had an ETag issued.
+            # RFC 9110 If-Match: a different current ETag means a newer write, so refuse it.
+            # Not atomic with the write below: this narrows the race but doesn't close it.
+            # A file too large to hash never had an ETag issued, so it never matches.
             try:
                 current_sha256 = await fs.content_sha256(relative_path)
             except ContentTooLargeToHash:
