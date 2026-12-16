@@ -325,6 +325,9 @@ class InProcessRoleSessions:
             _record_kept_role_session()
             _logger.warning("Failed to archive losing role session %s", session_id, exc_info=True)
 
+    def _request(self, headers: list[tuple[bytes, bytes]]) -> Request:
+        return Request({"type": "http", "app": self._app, "headers": headers, "query_string": b""})
+
     async def _discard(self, session_id: str) -> None:
         with self._starts_lock:
             found = next(
@@ -366,7 +369,7 @@ class InProcessRoleSessions:
             )
             if owner != request.user_id:
                 return
-        context = Request({"type": "http", "app": self._app, "headers": []})
+        context = self._request([])
         await self._app.state.session_archive(context, request.user_id, session_id)
 
     async def _join(self, request: RoleSessionRequest) -> RoleSessionReply:
@@ -523,7 +526,7 @@ class InProcessRoleSessions:
             headers.append(
                 (b"x-omnigent-browser-agent-tools", request.browser_agent_tools.encode("ascii"))
             )
-        context = Request({"type": "http", "app": self._app, "headers": headers})
+        context = self._request(headers)
         context.state.role_project = project
         # Set after the create's reserved-label check, as the identity's own labels are.
         context.state.role_launch_labels = identity_launch_label_updates(

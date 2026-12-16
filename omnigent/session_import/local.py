@@ -1032,15 +1032,20 @@ def _codex_thread_location(
 
     Returns that rollout, its home, and the home's thread row.
     """
+    candidates_by_home: dict[Path, list[Path]] | None = None
     selected: tuple[Path, Path, dict[str, object] | None] | None = None
     selected_mtime = 0.0
     for home in homes:
         thread_row = _codex_thread_row(home, session_id)
-        rollout_path = _codex_recorded_rollout(home, thread_row) or _newest_codex_rollout(
-            rollout.path
-            for rollout in rollouts
-            if rollout.home == home and rollout.thread_id == session_id
-        )
+        rollout_path = _codex_recorded_rollout(home, thread_row)
+        if rollout_path is None:
+            if candidates_by_home is None:
+                # Native sessions have private homes; scan the catalog once, not per home.
+                candidates_by_home = {}
+                for rollout in rollouts:
+                    if rollout.thread_id == session_id:
+                        candidates_by_home.setdefault(rollout.home, []).append(rollout.path)
+            rollout_path = _newest_codex_rollout(candidates_by_home.get(home, ()))
         if rollout_path is None:
             continue
         try:
