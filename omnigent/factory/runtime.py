@@ -180,6 +180,15 @@ class TicketActivityChange:
 
 
 @dataclass(frozen=True)
+class TicketLinkChange:
+    """A committed session link on a ticket; only a hint to recheck authorized state."""
+
+    workspace_id: int
+    project_id: str
+    ticket_id: str
+
+
+@dataclass(frozen=True)
 class IdentityStart:
     """What starting a session as an identity needs.
 
@@ -378,6 +387,7 @@ class FactoryRuntime:
         self._cost_callbacks: list[_SessionCallback[SessionCostDelta]] = []
         self._turn_callbacks: list[_SessionCallback[SessionTurnEnd]] = []
         self._ticket_listeners: list[Callable[[TicketActivityChange], None]] = []
+        self._link_listeners: list[Callable[[TicketLinkChange], None]] = []
         self._unregister_hooks: Callable[[], None] | None = None
         self._monotonic = monotonic
         self._beta_ready = beta_ready
@@ -1037,6 +1047,30 @@ class FactoryRuntime:
                 listener(change)
             except Exception:
                 _logger.exception("A Factory ticket listener failed")
+
+    def on_ticket_links(self, listener: Callable[[TicketLinkChange], None]) -> Callable[[], None]:
+        """Call *listener* after each write that links a session to a ticket; returns a
+        function that stops it. It runs on the writer's thread, so it must be quick."""
+        with self._lock:
+            self._link_listeners.append(listener)
+
+        def remove() -> None:
+            with self._lock:
+                if listener in self._link_listeners:
+                    self._link_listeners.remove(listener)
+
+        return remove
+
+    def ticket_session_linked(self, project_id: str, ticket_id: str) -> None:
+        """Tell the link listeners a session was linked to a ticket. Runs no query."""
+        change = TicketLinkChange(current_workspace_id(), project_id, ticket_id)
+        with self._lock:
+            listeners = tuple(self._link_listeners)
+        for listener in listeners:
+            try:
+                listener(change)
+            except Exception:
+                _logger.exception("A Factory ticket link listener failed")
 
     @staticmethod
     def _has_eligible_hooks(callbacks: list[_SessionCallback[_EventT]]) -> bool:

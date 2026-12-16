@@ -2046,10 +2046,10 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
     )
     original_pass = receiver.run_pass
 
-    async def scan(*, leased: bool = False) -> bool:
+    async def scan(*, leased: bool = False, recheck: bool = True) -> bool:
         if scanned.is_set():
             await allow_recovery.wait()
-        result = await original_pass(leased=leased)
+        result = await original_pass(leased=leased, recheck=recheck)
         scanned.set()
         return result
 
@@ -4461,3 +4461,286 @@ async def test_recovered_skip_counts_only_the_committed_callback_choice(
     assert board.states(project, ticket) == [expected]
     assert notification_outcomes() == ({} if fault == "replay-changed-choice" else {"skipped": 1})
     assert commits == (2 if fault == "replay" else 1)
+
+
+async def _listening(board: _Board) -> None:
+    """Hear ticket writes and links as a started worker does, without its timed loop."""
+    board.worker._loop = asyncio.get_running_loop()
+    board.factory.on_ticket_events(board.worker._ticket_changed)
+    board.factory.on_ticket_links(board.worker._ticket_changed)
+
+
+async def _heard() -> None:
+    for _ in range(3):
+        await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["ticket-write", "link", "lead", "general-pass"])
+async def test_write_woken_passes_plan_a_comment_nobody_can_take_only_when_that_may_change(
+    board: _Board, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    project = board.project()
+    waiting_ticket = board.ticket(project)
+    other_tickets = [board.ticket(project), board.ticket(project)]
+    await _listening(board)
+    waiting = board.comment(project, waiting_ticket, "Can someone look at this?")
+    await _heard()
+    planned: list[str] = []
+    plan = board.worker._plan
+
+    def counted(project: Project, event: TicketEvent, *args: Any) -> Any:
+        planned.append(event.id)
+        return plan(project, event, *args)
+
+    monkeypatch.setattr(board.worker, "_plan", counted)
+    await board.worker.run_pass()
+    assert planned == [waiting["id"]]
+    assert board.states(project, waiting_ticket) == [NOTIFICATION_PENDING]
+
+    # Writes elsewhere wake passes that leave the waiting comment alone.
+    for other_ticket in other_tickets:
+        unrelated = board.comment(project, other_ticket, "Unrelated note")
+        await _heard()
+        planned.clear()
+        await board.worker.run_pass(recheck=False)
+        assert planned == [unrelated["id"]]
+    assert board.states(project, waiting_ticket) == [NOTIFICATION_PENDING]
+
+    planned.clear()
+    recheck = False
+    recipient: str | None = None
+    if change == "ticket-write":
+        tickets.update_ticket(
+            board.factory,
+            board.person(project),
+            waiting_ticket,
+            add_labels=[{"key": "area", "value": "login"}],
+        )
+    elif change == "link":
+        recipient = board.session(project)
+        tickets.link_session(board.factory, board.person(project), waiting_ticket, recipient)
+    elif change == "lead":
+        recipient = board.lead(project)
+    else:
+        recheck = True
+    await _heard()
+    await board.worker.run_pass(recheck=recheck)
+    assert waiting["id"] in planned
+    if change in ("link", "lead"):
+        # The comment goes out as soon as it has somewhere to go. The Lead, as router, also
+        # takes the comments left on the other tickets.
+        assert set(board.sent.to()) == {recipient}
+        assert any("Can someone look at this?" in turn.text for turn in board.sent.turns)
+        assert board.states(project, waiting_ticket)[0] != NOTIFICATION_PENDING
+    else:
+        assert board.sent.turns == []
+        assert board.states(project, waiting_ticket) == [NOTIFICATION_PENDING]
+
+
+@pytest.mark.asyncio
+async def test_write_woken_passes_hold_digests_without_a_router_until_one_starts(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = board.project()
+    ticket = board.ticket(project)
+    other_ticket = board.ticket(project)
+    await _listening(board)
+    tickets.update_ticket(
+        board.factory, board.person(project), ticket, add_labels=[{"key": "area", "value": "db"}]
+    )
+    now = board.worker._clock() + notifications.PERSON_UPDATE_SECONDS * 2
+    monkeypatch.setattr(board.worker, "_clock", lambda: now)
+    routers: list[None] = []
+    router = board.worker._router
+
+    def counted(project: Project, *args: Any) -> Any:
+        routers.append(None)
+        return router(project, *args)
+
+    monkeypatch.setattr(board.worker, "_router", counted)
+    # Planned once, the update waits for the router's digest.
+    await board.worker.run_pass()
+    await board.worker.run_pass()
+    assert board.states(project, ticket, "updated") == [NOTIFICATION_DIGEST_PENDING]
+    grouped = len(routers)
+    assert grouped
+    board.comment(project, other_ticket, "Unrelated note")
+    await _heard()
+    await board.worker.run_pass(recheck=False)
+    assert len(routers) == grouped
+    lead = board.lead(project)
+    await board.worker.run_pass(recheck=False)
+    assert set(board.sent.to()) == {lead}
+    assert any(turn.automatic == "ticket_update" for turn in board.sent.turns)
+    assert board.states(project, ticket, "updated") != [NOTIFICATION_DIGEST_PENDING]
+
+
+@pytest.mark.asyncio
+async def test_a_resumed_candidate_search_does_not_remember_a_refusing_worker_as_nobody(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A search resumed from an earlier pass covers only the candidates after its cursor, so
+    exhausting it must not mark the event as having nobody to take it: the worker that
+    refused earlier is retried by the next pass, even one woken by an unrelated write."""
+    project = board.project()
+    first, second, third = board.session(project), board.session(project), board.session(project)
+    # The first ticket fixes the worker's clock, so it is made before the link times are fixed.
+    board.ticket(project)
+    clock = iter(range(1_800_000_000, 1_800_000_100))
+    with monkeypatch.context() as patched:
+        patched.setattr(ticket_store, "now_epoch", lambda: next(clock))
+        ticket = board.ticket(project, first, second, third)
+    # No router and no assignee: only the linked workers can take the comment.
+    unavailable = {first, second}
+    lookup = board.factory.project_session
+    monkeypatch.setattr(
+        board.factory,
+        "project_session",
+        lambda project, session_id: (
+            None if session_id in unavailable else lookup(project, session_id)
+        ),
+    )
+    monkeypatch.setattr(notifications, "CANDIDATES_PER_PASS", 2)
+    board.sent.refused.add(third)
+    board.comment(project, ticket, "Anyone?")
+    # The first pass offers the newest worker, which refuses, then defers the rest.
+    await board.worker.run_pass()
+    assert not board.sent.turns
+    # The resumed pass sees only the unavailable worker left after the cursor.
+    await board.worker.run_pass(recheck=False)
+    assert not board.sent.turns
+    board.sent.refused.discard(third)
+    # Nothing was written to the ticket, so only a pass that retries the refused worker delivers.
+    for _ in range(3):
+        await board.worker.run_pass(recheck=False)
+        if board.sent.turns:
+            break
+    assert board.sent.to() == [third]
+
+
+@pytest.mark.asyncio
+async def test_a_pass_reads_the_project_roles_once_for_its_fingerprint_and_plans(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The recipient fingerprint and the planning of a pending comment share one role read."""
+    project = board.project()
+    ticket = board.ticket(project)
+    board.comment(project, ticket, "Anyone?")
+    identities = board.factory.identities
+    lookup = identities.list_identities
+    reads: list[str] = []
+
+    def counted(project_id: str, **options: Any) -> Any:
+        reads.append(project_id)
+        return lookup(project_id, **options)
+
+    monkeypatch.setattr(identities, "list_identities", counted)
+    await board.worker.run_pass()
+    assert reads.count(project.id) == 1
+
+
+@pytest.mark.asyncio
+async def test_roles_read_for_a_pass_are_not_reused_after_it(board: _Board) -> None:
+    project = board.project()
+    ticket = board.ticket(project)
+    board.comment(project, ticket, "Is anyone running?")
+    await board.worker.run_pass()
+    assert board.sent.turns == []
+    lead = board.lead(project)
+    # The board scan asks for the router after a pass; it sees the Lead started since.
+    router = board.worker._router(project)
+    assert router is not None and router.id == lead
+
+
+@pytest.mark.asyncio
+async def test_write_woken_passes_hold_review_relays_until_the_reviewer_starts(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = board.project()
+    reviewer = board.role(project, "Reviewer", running=False)
+    board.factory.settings.update(
+        project.id, actor_user_id=OWNER, changes={REVIEWER_SETTING: reviewer.id}
+    )
+    worker = board.session(project)
+    ticket = board.ticket(project, worker)
+    other_ticket = board.ticket(project)
+    await _listening(board)
+    tickets.update_ticket(board.factory, board.agent(project, worker), ticket, stage_id="review")
+    relayed = board.comment(project, ticket, "Ready: commit abc1234.", by=worker)
+    await _heard()
+    planned: list[str] = []
+    plan = board.worker._plan
+
+    def counted(project: Project, event: TicketEvent, *args: Any) -> Any:
+        planned.append(event.id)
+        return plan(project, event, *args)
+
+    monkeypatch.setattr(board.worker, "_plan", counted)
+    await board.worker.run_pass()
+    # The Reviewer has no session, so neither the move nor the worker's comment can go.
+    assert relayed["id"] in planned
+    assert board.states(project, ticket)[-1] == NOTIFICATION_PENDING
+    assert board.sent.turns == []
+
+    unrelated = board.comment(project, other_ticket, "Unrelated note")
+    await _heard()
+    planned.clear()
+    await board.worker.run_pass(recheck=False)
+    assert planned == [unrelated["id"]]
+
+    reviewing = board.session(project, reviewer)
+    await board.worker.run_pass(recheck=False)
+    assert reviewing in board.sent.to()
+    assert any("Ready: commit abc1234." in turn.text for turn in board.sent.turns)
+    assert board.states(project, ticket)[-1] != NOTIFICATION_PENDING
+
+
+@pytest.mark.asyncio
+async def test_unreadable_roles_in_one_project_dont_stop_delivery_in_the_next(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    damaged = board.project()
+    healthy = board.project()
+    lead = board.lead(healthy)
+    damaged_ticket = board.ticket(damaged)
+    healthy_ticket = board.ticket(healthy)
+    board.comment(project=damaged, ticket=damaged_ticket, text="Anyone?")
+    board.comment(project=healthy, ticket=healthy_ticket, text="Can the Lead take this?")
+    list_identities = board.factory.identities.list_identities
+
+    def unreadable(project_id: str, **options: Any) -> Any:
+        if project_id == damaged.id:
+            raise envelope.EnvelopeDecodeError("damaged identity row")
+        return list_identities(project_id, **options)
+
+    monkeypatch.setattr(board.factory.identities, "list_identities", unreadable)
+    await board.worker.run_pass()
+    assert board.sent.to() == [lead]
+    assert board.states(healthy, healthy_ticket) != [NOTIFICATION_PENDING]
+    # The damaged project's comment waits, and isn't remembered without its roles.
+    assert board.states(damaged, damaged_ticket) == [NOTIFICATION_PENDING]
+    assert not board.worker._waiting
+
+
+@pytest.mark.asyncio
+async def test_a_review_handoff_reads_the_reviewer_once_per_pass(board: _Board) -> None:
+    project = board.project()
+    reviewer = board.role(project, "Reviewer")
+    board.factory.settings.update(
+        project.id, actor_user_id=OWNER, changes={REVIEWER_SETTING: reviewer.id}
+    )
+    worker = board.session(project)
+    ticket = board.ticket(project, worker)
+    tickets.update_ticket(board.factory, board.agent(project, worker), ticket, stage_id="review")
+    with recorded_statements(board.db_uri) as statements:
+        await board.worker.run_pass()
+    assert reviewer.active_session_id in board.sent.to()
+    # Identity rows read whole: the pass's one page of roles, which the handoff reuses.
+    identity_reads = [
+        statement
+        for statement in statements
+        if "FROM project_identities" in statement
+        and "project_identities.active_session_id" in statement
+    ]
+    assert len(identity_reads) == 1, identity_reads

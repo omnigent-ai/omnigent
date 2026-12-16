@@ -1252,6 +1252,8 @@ def link_session(
         )
     if link is None:
         raise _ticket_not_found()
+    # A comment nobody could take may now have this session to go to.
+    factory.ticket_session_linked(link.project_id, link.ticket_id)
     if found:
         logger.info(
             "Stored redacted ticket involvement in project %s, session %s: %s",
