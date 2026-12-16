@@ -7083,6 +7083,132 @@
         "title": "ProjectList",
         "type": "object"
       },
+      "ProjectMcpDisabledRequest": {
+        "additionalProperties": false,
+        "description": "Request body for `PUT /v1/projects/{project_id}/mcp-disabled`.",
+        "properties": {
+          "disabled": {
+            "description": "`True` to disable the server for the project's sessions, `False` to remove the project's disable.",
+            "title": "Disabled",
+            "type": "boolean"
+          },
+          "harness": {
+            "enum": [
+              "claude",
+              "codex"
+            ],
+            "title": "Harness",
+            "type": "string"
+          },
+          "plugin": {
+            "anyOf": [
+              {
+                "maxLength": 1024,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Plugin"
+          },
+          "server": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "title": "Server",
+            "type": "string"
+          }
+        },
+        "required": [
+          "harness",
+          "server",
+          "disabled"
+        ],
+        "title": "ProjectMcpDisabledRequest",
+        "type": "object"
+      },
+      "ProjectMcpDisabledResponse": {
+        "description": "A project's MCP disables, applied on top of each host's own toggles.",
+        "properties": {
+          "active_harnesses": {
+            "description": "Harness families whose launches apply them now.",
+            "items": {
+              "enum": [
+                "claude",
+                "codex"
+              ],
+              "type": "string"
+            },
+            "title": "Active Harnesses",
+            "type": "array"
+          },
+          "disabled": {
+            "description": "Every saved disable, including other families'.",
+            "items": {
+              "$ref": "#/components/schemas/ProjectMcpServerKey"
+            },
+            "title": "Disabled",
+            "type": "array"
+          },
+          "object": {
+            "const": "project.mcp_disabled",
+            "default": "project.mcp_disabled",
+            "title": "Object",
+            "type": "string"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id",
+          "active_harnesses",
+          "disabled"
+        ],
+        "title": "ProjectMcpDisabledResponse",
+        "type": "object"
+      },
+      "ProjectMcpServerKey": {
+        "description": "An MCP server a project disables, named as its harness configures it.",
+        "properties": {
+          "harness": {
+            "description": "Harness family, `\"claude\"` or `\"codex\"`.",
+            "enum": [
+              "claude",
+              "codex"
+            ],
+            "title": "Harness",
+            "type": "string"
+          },
+          "plugin": {
+            "anyOf": [
+              {
+                "maxLength": 1024,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Claude plugin bundling the server, e.g. `\"figma\"`.",
+            "title": "Plugin"
+          },
+          "server": {
+            "description": "Server name, e.g. `\"github\"`.",
+            "maxLength": 1024,
+            "minLength": 1,
+            "title": "Server",
+            "type": "string"
+          }
+        },
+        "required": [
+          "harness",
+          "server"
+        ],
+        "title": "ProjectMcpServerKey",
+        "type": "object"
+      },
       "ProjectObject": {
         "description": "A first-class project (see `designs/PROJECTS_PRD.md`).",
         "properties": {
@@ -14062,6 +14188,23 @@
             ],
             "description": "The model this session is actually on. When the harness has reported one (`reported_model`, written by `external_model_change`), that verbatim value serves here and is the only model value clients display; otherwise the bound agent spec's model, e.g. `\"anthropic/claude-sonnet-4-6\"`. `None` when neither exists.",
             "title": "Llm Model"
+          },
+          "mcp_project_disabled": {
+            "anyOf": [
+              {
+                "items": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mcp Project Disabled"
           },
           "mcp_startup": {
             "anyOf": [
@@ -22721,6 +22864,100 @@
         ]
       }
     },
+    "/v1/projects/{project_id}/mcp-disabled": {
+      "get": {
+        "description": "Return the MCP servers one of the caller's projects disables.\n\n**Raises**\n\n- `OmnigentError` \u2014 404 while no harness family applies MCP enablement, or if the project is not found or not owned by the caller.",
+        "operationId": "get_project_mcp_disabled_v1_projects__project_id__mcp_disabled_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectMcpDisabledResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Project Mcp Disabled",
+        "tags": [
+          "projects"
+        ]
+      },
+      "put": {
+        "description": "Disable one MCP server for a project's sessions, or remove that disable.\n\nOther saved disables are kept. A project can only disable more servers:\nremoving its disable leaves host toggles and strict policy in force.\n\n**Raises**\n\n- `OmnigentError` \u2014 404 while the body's harness family doesn't apply MCP enablement or the project is not the caller's; 400 for a reserved or invalid name or past the project's limit.",
+        "operationId": "set_project_mcp_disabled_v1_projects__project_id__mcp_disabled_put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProjectMcpDisabledRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectMcpDisabledResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Set Project Mcp Disabled",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
     "/v1/runners": {
       "get": {
         "description": "Return currently online runners owned by the requesting user.\n\nWhen auth is active, only runners whose tunnel was\nestablished by the same user are returned. Without auth,\nall online runners are listed (single-user / dev mode).\n\n**Returns:** A `{\"data\": [...]}` list with runner ids and advertised harnesses.",
@@ -24689,6 +24926,17 @@
             "schema": {
               "default": true,
               "title": "Include Usage",
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "When `True`, add the session's project MCP disables for its next harness launch. Only the session owner and its bound runner receive them; the field is left out otherwise, and while no MCP harness family is active.",
+            "in": "query",
+            "name": "include_mcp_project_disabled",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Include Mcp Project Disabled",
               "type": "boolean"
             }
           }

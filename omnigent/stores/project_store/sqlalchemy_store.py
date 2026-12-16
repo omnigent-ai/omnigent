@@ -11,7 +11,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import zstandard
 from sqlalchemy import (
@@ -56,6 +56,9 @@ from omnigent.stores.project_store.factory_seal import (
     plain_config_length,
     stored_factory_settings,
 )
+
+if TYPE_CHECKING:
+    from omnigent.mcp_disabled_servers import ServerKey
 
 # Max serialized length of a project's config blob. The value is persisted
 # verbatim and reflected back on every read, so an unbounded blob is a mild
@@ -906,6 +909,16 @@ class SqlAlchemyProjectStore(ProjectStore):
                         SqlPreference.key == seen_key(project_id),
                     )
                 )
+            from omnigent.stores.project_store.mcp_disabled import project_mcp_disabled_key
+
+            # Not Factory data: every project may carry MCP disables.
+            session.execute(
+                delete(SqlPreference).where(
+                    SqlPreference.workspace_id == current_workspace_id(),
+                    SqlPreference.user_id == (user_id or RESERVED_USER_LOCAL),
+                    SqlPreference.key == project_mcp_disabled_key(project_id),
+                )
+            )
             if factory_enabled and ticket_counter_ready:
                 session.execute(
                     delete(SqlProjectTicketCounter).where(
@@ -924,6 +937,99 @@ class SqlAlchemyProjectStore(ProjectStore):
                 code=ErrorCode.CONFLICT,
             )
         return deleted
+
+    def get_mcp_disabled(
+        self, project_id: str, *, user_id: str | None
+    ) -> builtins.list[ServerKey] | None:
+        """Read an owned project's MCP disables by primary keys. See base class."""
+        from omnigent.stores.project_store.mcp_disabled import (
+            parse_project_mcp_disabled,
+            project_mcp_disabled_key,
+        )
+
+        with self._session("read_project_mcp_disabled") as session:
+            row = session.get(SqlProject, (current_workspace_id(), project_id))
+            if row is None or row.user_id != user_id:
+                return None
+            preference = session.get(
+                SqlPreference,
+                (
+                    current_workspace_id(),
+                    user_id or RESERVED_USER_LOCAL,
+                    project_mcp_disabled_key(project_id),
+                ),
+            )
+            return parse_project_mcp_disabled(preference.value if preference else None)
+
+    def set_mcp_disabled(
+        self, project_id: str, *, user_id: str | None, key: ServerKey, disabled: bool
+    ) -> builtins.list[ServerKey] | None:
+        """Update one key under the project row's lock. See base class."""
+        from omnigent.mcp_disabled_servers import validate_server_key
+        from omnigent.stores.project_store.mcp_disabled import (
+            parse_project_mcp_disabled,
+            project_mcp_disabled_key,
+            serialize_project_mcp_disabled,
+        )
+
+        validate_server_key(key)
+        preference_key = project_mcp_disabled_key(project_id)
+        preference_user_id = user_id or RESERVED_USER_LOCAL
+
+        def write(session: Session) -> builtins.list[ServerKey] | None:
+            require_active_account(session, user_id)
+            # Writers of one project's disables serialize on its row, as updates do.
+            row = session.get(
+                SqlProject, (current_workspace_id(), project_id), with_for_update=True
+            )
+            if row is None or row.user_id != user_id:
+                return None
+            preference = session.get(
+                SqlPreference, (current_workspace_id(), preference_user_id, preference_key)
+            )
+            entries = parse_project_mcp_disabled(preference.value if preference else None)
+            if disabled and key not in entries:
+                entries.append(key)
+            elif not disabled and key in entries:
+                entries.remove(key)
+            else:
+                return entries
+            upsert_preference_row(
+                session,
+                user_id=preference_user_id,
+                key=preference_key,
+                value=serialize_project_mcp_disabled(entries),
+            )
+            return entries
+
+        return run_write_transaction(self._session_immediate, "update_project_mcp_disabled", write)
+
+    def resolve_mcp_disabled(
+        self, project_id: str, *, project: Project | None = None
+    ) -> builtins.list[ServerKey] | None:
+        """At most a project and a preference primary-key read. See base class."""
+        from omnigent.stores.project_store.mcp_disabled import (
+            parse_project_mcp_disabled,
+            project_mcp_disabled_key,
+        )
+
+        with self._session("resolve_project_mcp_disabled") as session:
+            if project is None:
+                row = session.get(SqlProject, (current_workspace_id(), project_id))
+                if row is None:
+                    return None
+                owner = row.user_id
+            else:
+                owner = project.user_id
+            preference = session.get(
+                SqlPreference,
+                (
+                    current_workspace_id(),
+                    owner or RESERVED_USER_LOCAL,
+                    project_mcp_disabled_key(project_id),
+                ),
+            )
+            return parse_project_mcp_disabled(preference.value if preference else None)
 
     def get_order(self, *, user_id: str | None) -> builtins.list[str] | None:
         """Return the active order used by project-list endpoints."""

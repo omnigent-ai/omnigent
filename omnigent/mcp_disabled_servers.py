@@ -41,6 +41,8 @@ HARNESS_EXECUTORS: Final[Mapping[HarnessKey, tuple[ExecutorId, ...]]] = {
 }
 FILENAME: Final = "mcp-disabled-servers.json"
 RELAUNCH_WITHOUT_OVERRIDES_EVENT: Final = "mcp_disabled_relaunch_without_overrides"
+#: A harness subprocess's project MCP disables, as JSON ``{harness, server, plugin?}`` entries.
+MCP_PROJECT_DISABLED_ENV_VAR: Final = "OMNIGENT_MCP_PROJECT_DISABLED"
 _MAX_BYTES = 64 * 1024
 _MAX_NAME_LENGTH = 1024
 _TOML_BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")
@@ -91,7 +93,11 @@ class DisabledServerWriteError(ValueError):
         super().__init__(f"Cannot update disabled MCP servers: {code}")
 
 
-def _validate(key: ServerKey) -> None:
+def validate_server_key(key: ServerKey) -> None:
+    """Reject keys no harness can disable: unknown family, reserved or malformed names.
+
+    :raises DisabledServerWriteError: With the stable code for the rejection.
+    """
     if not isinstance(key.harness, str) or key.harness not in HARNESS_EXECUTORS:
         raise DisabledServerWriteError("unsupported_harness")
     if key.server == "omnigent":
@@ -109,6 +115,43 @@ def _validate(key: ServerKey) -> None:
             raise DisabledServerWriteError("invalid_name")
     if key.harness != "claude" and key.plugin is not None:
         raise DisabledServerWriteError("invalid_name")
+
+
+def parse_server_keys(entries: object) -> list[ServerKey]:
+    """Read stored ``{harness, server, plugin?}`` entries, skipping invalid ones and duplicates."""
+    result: list[ServerKey] = []
+    for entry in entries if isinstance(entries, list) else ():
+        if not isinstance(entry, dict):
+            continue
+        try:
+            harness, server, plugin = (
+                entry.get("harness"),
+                entry.get("server"),
+                entry.get("plugin"),
+            )
+            if harness not in HARNESS_EXECUTORS or not isinstance(server, str):
+                continue
+            if plugin is not None and not isinstance(plugin, str):
+                continue
+            key = ServerKey(harness, server, plugin)
+            validate_server_key(key)
+        except (DisabledServerWriteError, TypeError):
+            continue
+        if key not in result:
+            result.append(key)
+    return result
+
+
+def server_key_entries(keys: Iterable[ServerKey]) -> list[dict[str, str]]:
+    """Serialize keys in the stored ``{harness, server, plugin?}`` form."""
+    return [
+        {
+            "harness": key.harness,
+            "server": key.server,
+            **({"plugin": key.plugin} if key.plugin is not None else {}),
+        }
+        for key in keys
+    ]
 
 
 def _log_read_failure(
@@ -135,27 +178,7 @@ def _read(path: Path, *, for_write: bool = False) -> list[ServerKey]:
             or not isinstance(document.get("disabled"), list)
         ):
             raise ValueError("invalid format")
-        result: list[ServerKey] = []
-        for entry in document["disabled"]:
-            if not isinstance(entry, dict):
-                continue
-            try:
-                harness, server, plugin = (
-                    entry.get("harness"),
-                    entry.get("server"),
-                    entry.get("plugin"),
-                )
-                if harness not in HARNESS_EXECUTORS or not isinstance(server, str):
-                    continue
-                if plugin is not None and not isinstance(plugin, str):
-                    continue
-                key = ServerKey(harness, server, plugin)
-                _validate(key)
-            except (DisabledServerWriteError, TypeError):
-                continue
-            if key not in result:
-                result.append(key)
-        return result
+        return parse_server_keys(document["disabled"])
     except (OSError, ValueError, RecursionError) as error:
         _log_read_failure(path, type(error).__name__)
         if for_write and not isinstance(error, FileNotFoundError):
@@ -165,7 +188,7 @@ def _read(path: Path, *, for_write: bool = False) -> list[ServerKey]:
 
 def set_disabled(key: ServerKey, disabled: bool) -> None:
     """Atomically update exactly one key, preserving unknown-to-inventory entries."""
-    _validate(key)
+    validate_server_key(key)
     temporary: str | None = None
     try:
         path = global_config_path().parent / FILENAME
@@ -178,17 +201,7 @@ def set_disabled(key: ServerKey, disabled: bool) -> None:
                     entries.append(key)
                 elif not disabled:
                     entries = [entry for entry in entries if entry != key]
-                document = {
-                    "version": 1,
-                    "disabled": [
-                        {
-                            "harness": entry.harness,
-                            "server": entry.server,
-                            **({"plugin": entry.plugin} if entry.plugin is not None else {}),
-                        }
-                        for entry in entries
-                    ],
-                }
+                document = {"version": 1, "disabled": server_key_entries(entries)}
                 payload = (json.dumps(document, indent=2) + "\n").encode()
                 if len(payload) > _MAX_BYTES:
                     raise DisabledServerWriteError("io")
@@ -220,11 +233,58 @@ def is_disabled(key: ServerKey) -> bool:
 
 
 def _active_entries(
-    harness: HarnessKey, active_harnesses: Collection[str] | None
+    harness: HarnessKey,
+    active_harnesses: Collection[str] | None,
+    extra_entries: Iterable[ServerKey] = (),
 ) -> list[ServerKey]:
-    if not active_harnesses or harness not in active_harnesses:
-        return []
-    return [key for key in _read(global_config_path().parent / FILENAME) if key.harness == harness]
+    """The host's saved disables when *harness* is active, then *extra_entries* for it.
+
+    The server activated *extra_entries* already, so they apply even when this
+    process's activation excludes *harness*.
+    """
+    entries = (
+        [key for key in _read(global_config_path().parent / FILENAME) if key.harness == harness]
+        if active_harnesses and harness in active_harnesses
+        else []
+    )
+    for key in extra_entries:
+        if key.harness == harness and key not in entries:
+            entries.append(key)
+    return entries
+
+
+def project_entries_from_wire(raw: object) -> tuple[ServerKey, ...]:
+    """Decode a launch's project disables; absent or malformed applies none."""
+    return tuple(parse_server_keys(raw))
+
+
+def project_entries_from_env(env: Mapping[str, str] | None = None) -> tuple[ServerKey, ...]:
+    """Decode the project disables a runner set for this harness subprocess."""
+    raw = (os.environ if env is None else env).get(MCP_PROJECT_DISABLED_ENV_VAR)
+    if not raw:
+        return ()
+    try:
+        return project_entries_from_wire(json.loads(raw))
+    except (ValueError, RecursionError):
+        return ()
+
+
+def launch_project_entries(
+    entries: Iterable[ServerKey], *, executor: ExecutorId, session_id: str | None = None
+) -> tuple[ServerKey, ...]:
+    """Keep the project disables for *executor*'s family, and log what the launch requests."""
+    harness = next(key for key, executors in HARNESS_EXECUTORS.items() if executor in executors)
+    entries = tuple(entries)
+    kept = tuple(key for key in entries if key.harness == harness)
+    if entries:
+        _logger.info(
+            "mcp_project_disabled_requested executor=%s names=%s ignored=%s",
+            executor,
+            tuple(_claude_name(key) if key.harness == "claude" else key.server for key in kept),
+            tuple(key.server for key in entries if key.harness != harness),
+            extra={"session_id": session_id} if session_id else None,
+        )
+    return kept
 
 
 def _claude_name(key: ServerKey) -> str:
@@ -471,6 +531,7 @@ def apply_claude_settings(
     discover_inherited: bool = True,
     setting_sources: Collection[str] | None = None,
     claude_args: Sequence[str] = (),
+    extra_entries: Iterable[ServerKey] = (),
 ) -> dict[str, object]: ...
 
 
@@ -485,6 +546,7 @@ def apply_claude_settings(
     discover_inherited: bool = True,
     setting_sources: Collection[str] | None = None,
     claude_args: Sequence[str] = (),
+    extra_entries: Iterable[ServerKey] = (),
 ) -> str | None: ...
 
 
@@ -498,6 +560,7 @@ def apply_claude_settings(
     discover_inherited: bool = True,
     setting_sources: Collection[str] | None = None,
     claude_args: Sequence[str] = (),
+    extra_entries: Iterable[ServerKey] = (),
 ) -> dict[str, object] | str | None:
     """Add Claude deny and strict-mode allow entries without modifying the caller's settings.
 
@@ -510,11 +573,13 @@ def apply_claude_settings(
     ``setting_sources`` narrows ordinary files to the CLI's effective scopes;
     managed policy always applies. ``claude_args`` supplies additional native
     ``--mcp-config`` definitions for remote admission checks.
+    ``extra_entries`` are the session's project disables, denied whatever the
+    host activation.
 
     :raises McpStrictModeError: In strict mode, when the caller's settings or an
         inherited settings file cannot be read as a JSON object.
     """
-    entries = _active_entries("claude", active_harnesses)
+    entries = _active_entries("claude", active_harnesses, extra_entries)
     inheritance = resolve_mcp_inheritance(executor)
     if not entries and inheritance.inherit:
         return settings
@@ -559,10 +624,13 @@ def apply_claude_settings(
 
 
 def claude_loaded_anyway(
-    loaded_names: Iterable[str], *, active_harnesses: Collection[str] | None
+    loaded_names: Iterable[str],
+    *,
+    active_harnesses: Collection[str] | None,
+    extra_entries: Iterable[ServerKey] = (),
 ) -> tuple[str, ...]:
     """Identify disabled names in an SDK init event, then any outside a strict allowlist."""
-    entries = _active_entries("claude", active_harnesses)
+    entries = _active_entries("claude", active_harnesses, extra_entries)
     loaded = list(dict.fromkeys(loaded_names))
     found = [_claude_name(key) for key in entries if _claude_name(key) in loaded]
     inheritance = resolve_mcp_inheritance("claude-sdk")
@@ -753,13 +821,25 @@ class CodexLaunchPlan:
     fallback_config_overrides: tuple[str, ...]
     outcome: Literal["none", "applied"]
     dropped: tuple[str, ...]
+    #: Project disables the overrides apply; the early-exit retry drops them.
+    project_applied: tuple[str, ...] = ()
 
     def overrides_after_early_exit(self) -> tuple[str, ...] | None:
         """Return the baseline for one retry after any pre-initialize exit.
 
-        Disabled servers may run on retry; callers signal this with the warning event.
+        Disabled servers may run on retry; callers signal this with the warning event
+        and :meth:`report_early_exit_retry`.
         """
         return self.fallback_config_overrides if self.outcome == "applied" else None
+
+    def report_early_exit_retry(self, executor: str) -> None:
+        """Log the project disables the retry without preference overrides drops."""
+        if self.project_applied:
+            _logger.warning(
+                "mcp_project_disabled_dropped executor=%s reason=early_exit names=%s",
+                executor,
+                self.project_applied,
+            )
 
 
 def _codex_disable_overrides(
@@ -788,20 +868,24 @@ def plan_codex_launch(
     codex_home: Path,
     cwd: Path,
     launch_args: Sequence[str] = (),
+    extra_entries: Iterable[ServerKey] = (),
 ) -> CodexLaunchPlan:
     """Plan synchronously from prepared config files; never spawn or await a probe.
 
     Call after profile/MCP preparation in the session's private CODEX_HOME and
     before building argv. Unreadable layers are skipped with one warning each.
     With ``inherit: false`` every discovered server outside the allowlist is
-    disabled, and the early-exit retry keeps those overrides.
+    disabled, and the early-exit retry keeps those overrides. ``extra_entries``
+    are the session's project disables, applied whatever the host activation
+    and dropped, like host ones, by that retry.
 
     :raises McpStrictModeError: With ``inherit: false``, when a config layer
         exists but cannot be read or parsed, or the managed layer enables a server
         outside the allowlist, since it outranks the ``-c`` disables.
     """
     original = tuple(config_overrides)
-    entries = _active_entries("codex", active_harnesses)
+    project = [key for key in extra_entries if key.harness == "codex"]
+    entries = _active_entries("codex", active_harnesses, project)
     inheritance = resolve_mcp_inheritance(executor)
     if not entries and inheritance.inherit:
         return CodexLaunchPlan(original, original, "none", ())
@@ -845,11 +929,23 @@ def plan_codex_launch(
             tuple(dropped),
             extra={"executor": executor},
         )
+    project_applied = tuple(
+        name for name in dict.fromkeys(key.server for key in project) if name in applied
+    )
+    if project:
+        _logger.info(
+            "mcp_project_disabled_applied executor=%s applied=%s dropped=%s",
+            executor,
+            project_applied,
+            tuple(key.server for key in project if key.server not in servers),
+        )
     baseline = (*original, *_codex_disable_overrides(strict, effective_overrides, config_path))
     if not applied:
         return CodexLaunchPlan(baseline, baseline, "none", tuple(dropped))
     overrides = _codex_disable_overrides([*strict, *applied], effective_overrides, config_path)
-    return CodexLaunchPlan((*original, *overrides), baseline, "applied", tuple(dropped))
+    return CodexLaunchPlan(
+        (*original, *overrides), baseline, "applied", tuple(dropped), project_applied
+    )
 
 
 def _codex_strict_names(

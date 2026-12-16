@@ -727,3 +727,20 @@ def test_mcp_executor_factory_activation(monkeypatch, raw, expected):
     with patch.object(codex_harness, "CodexExecutor") as executor:
         codex_harness._build_codex_executor()
     assert executor.call_args.kwargs["active_harnesses"] == expected
+
+
+def test_builder_reads_this_spawns_project_mcp_disables(monkeypatch: pytest.MonkeyPatch) -> None:
+    from omnigent.mcp_disabled_servers import MCP_PROJECT_DISABLED_ENV_VAR, ServerKey
+
+    monkeypatch.setenv(
+        MCP_PROJECT_DISABLED_ENV_VAR,
+        '[{"harness": "claude", "server": "browser"}, {"harness": "codex", "server": "tickets"}]',
+    )
+    captured: dict[str, Any] = {}
+
+    def _fake_init(self: Any, **kwargs: Any) -> None:
+        captured.update(kwargs)
+
+    with patch("omnigent.inner.codex_harness.CodexExecutor.__init__", _fake_init):
+        codex_harness._build_codex_executor()
+    assert captured["extra_mcp_entries"] == (ServerKey("codex", "tickets"),)

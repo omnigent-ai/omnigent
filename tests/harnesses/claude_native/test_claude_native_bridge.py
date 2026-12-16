@@ -5011,6 +5011,63 @@ def test_deferred_bypass_settings_use_terminal_cwd_and_environment(
     assert "defaultMode" not in settings["permissions"]
 
 
+def test_both_settings_passes_deny_project_mcp_servers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.mcp_disabled_servers import ServerKey
+    from tests._helpers.mcp_disabled_servers import isolate_claude_settings
+
+    workspace = isolate_claude_settings(monkeypatch, tmp_path / "workspace")
+    bridge = tmp_path / "bridge"
+    bridge.mkdir()
+    project = (ServerKey("claude", "browser"), ServerKey("codex", "tickets"))
+    # A runner booted with the gate off still applies the server's list.
+    args = augment_claude_args(
+        (),
+        bridge_dir=bridge,
+        workspace=workspace,
+        defer_inherited_mcp_discovery=True,
+        extra_mcp_entries=project,
+    )
+    assert _load_invocation_settings(args)["deniedMcpServers"] == [{"serverName": "browser"}]
+    apply_claude_launch_mcp_policy(
+        bridge,
+        cwd=workspace,
+        env={},
+        active_harnesses=None,
+        claude_args=args,
+        extra_mcp_entries=project,
+    )
+    assert _load_invocation_settings(args)["deniedMcpServers"] == [{"serverName": "browser"}]
+
+
+def test_wrapper_settings_gain_project_mcp_denials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.harnesses.claude_native.bridge import apply_claude_project_mcp_denials
+    from omnigent.mcp_disabled_servers import ServerKey
+    from tests._helpers.mcp_disabled_servers import isolate_claude_settings
+
+    workspace = isolate_claude_settings(monkeypatch, tmp_path / "workspace")
+    bridge = tmp_path / "bridge"
+    bridge.mkdir()
+    # The wrapper CLI wrote these settings without the session's project entries.
+    args = augment_claude_args((), bridge_dir=bridge, workspace=workspace)
+    before = _load_invocation_settings(args)
+    assert "deniedMcpServers" not in before
+
+    apply_claude_project_mcp_denials(bridge, ())
+    assert _load_invocation_settings(args) == before
+    apply_claude_project_mcp_denials(
+        bridge, (ServerKey("claude", "browser"), ServerKey("codex", "tickets"))
+    )
+    after = _load_invocation_settings(args)
+    assert after["deniedMcpServers"] == [{"serverName": "browser"}]
+    assert {key: value for key, value in after.items() if key != "deniedMcpServers"} == before
+    # A missing settings file is left alone.
+    apply_claude_project_mcp_denials(tmp_path / "missing", (ServerKey("claude", "browser"),))
+
+
 def test_deferred_bypass_settings_abstain_without_a_resolved_launch_env(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

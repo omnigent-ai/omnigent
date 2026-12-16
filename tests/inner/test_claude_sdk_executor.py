@@ -9353,11 +9353,16 @@ _HOOK_CASES = [
 
 
 @pytest.mark.parametrize(
-    ("active", "saved", "strict", "hermetic"),
-    [*((*case, False) for case in _HOOK_CASES), (None, False, True, True)],
+    ("active", "saved", "strict", "hermetic", "project"),
+    [
+        *((*case, False, False) for case in _HOOK_CASES),
+        (None, False, True, True, False),
+        # The project's disables apply even when this runner's activation is off.
+        (None, True, False, False, True),
+    ],
 )
 async def test_disabled_mcp_settings_launch_hook(
-    tmp_path, monkeypatch, active, saved, strict, hermetic
+    tmp_path, monkeypatch, active, saved, strict, hermetic, project
 ):
     from omnigent.inner.claude_sdk_executor import PreparedClaudeCli
     from tests._helpers.mcp_disabled_servers import (
@@ -9401,9 +9406,11 @@ async def test_disabled_mcp_settings_launch_hook(
             "omnigent.mcp_disabled_servers.apply_claude_settings", wraps=apply_claude_settings
         ) as hook,
     ):
+        extra = (ServerKey("claude", "browser"),) if project else ()
         options = await _turn_options(
             _default_executor(
                 active_harnesses=active,
+                extra_mcp_entries=extra,
                 cwd=str(workspace),
                 skills_filter="none" if hermetic else "all",
             )
@@ -9418,11 +9425,13 @@ async def test_disabled_mcp_settings_launch_hook(
     assert actual == {
         "executor": "claude-sdk",
         "active_harnesses": active,
+        "extra_entries": extra,
         "cwd": str(workspace),
         "setting_sources": [] if hermetic else ("user", "project"),
     }
     expected = {"other": True}
     denied = [{"serverName": "fixture"}] if active and saved else []
+    denied.extend({"serverName": key.server} for key in extra)
     if strict and not hermetic:
         denied.append({"serverName": "inherited"})
     if denied:

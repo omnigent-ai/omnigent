@@ -40,6 +40,7 @@ from omnigent.telemetry.surface import CLIENT_SURFACE_ENV_VAR
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 if TYPE_CHECKING:
+    from omnigent.mcp_disabled_servers import ServerKey
     from omnigent.onboarding.provider_config import ProviderEntry
     from omnigent.spec.types import AgentSpec, RetryPolicy
 
@@ -2690,6 +2691,8 @@ class CodexNativeAppServer:
     writable_roots: tuple[str, ...] = ()
     app_server_command: tuple[str, ...] = ()
     active_harnesses: Collection[str] | None = None
+    #: The session's project MCP disables, applied whatever the host activation.
+    extra_mcp_entries: tuple[ServerKey, ...] = ()
     stderr_capture_error_type: str | None = field(default=None, init=False)
     # First TLS certificate failure the launcher printed; mirrored into the
     # bridge so the forwarder can fail a stuck turn with the cause.
@@ -3014,6 +3017,7 @@ class CodexNativeAppServer:
             codex_home=self.codex_home,
             cwd=mcp_launch_cwd,
             launch_args=mcp_launch_args,
+            extra_entries=self.extra_mcp_entries,
         )
         self.config_overrides = list(mcp_plan.config_overrides)
         if policy_hook_registered:
@@ -3049,6 +3053,7 @@ class CodexNativeAppServer:
                     ):
                         raise
                     _logger.warning(RELAUNCH_WITHOUT_OVERRIDES_EVENT)
+                    mcp_plan.report_early_exit_retry("codex-native")
                     await self.close()
                     self.certificate_failure = None
                     clear_certificate_failure(self.bridge_dir)
@@ -4497,6 +4502,7 @@ def build_codex_native_server(
     reconcile_process_registry: bool = True,
     terminal_launch_args: Sequence[str] = (),
     active_harnesses: Collection[str] | None = None,
+    extra_mcp_entries: Sequence[ServerKey] = (),
 ) -> CodexNativeAppServer:
     """
     Build a configured native Codex app-server process wrapper.
@@ -4611,6 +4617,7 @@ def build_codex_native_server(
         config_overrides.append(f"model={json.dumps(pinned_model)}")
     return CodexNativeAppServer(
         active_harnesses=active_harnesses,
+        extra_mcp_entries=tuple(extra_mcp_entries),
         codex_path=resolved_codex,
         socket_path=socket_path,
         codex_home=codex_home,

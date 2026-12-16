@@ -672,6 +672,10 @@ class HarnessProcessManager:
         # Only fires when the replaced process had an in-flight response; invoked
         # outside the spawn lock so the callback can re-enter get_client without deadlock.
         self._on_harness_respawn: Callable[[str, str, str], Awaitable[None]] | None = None
+        # Completes a subprocess's env right before it spawns, whatever caused the spawn.
+        self._spawn_env_hook: (
+            Callable[[str, str, dict[str, str] | None], Awaitable[dict[str, str] | None]] | None
+        ) = None
 
     def set_respawn_hook(self, hook: Callable[[str, str, str], Awaitable[None]] | None) -> None:
         """Register the runner-side respawn→resync hook.
@@ -687,6 +691,19 @@ class HarnessProcessManager:
             runner is wired).
         """
         self._on_harness_respawn = hook
+
+    def set_spawn_env_hook(
+        self,
+        hook: Callable[[str, str, dict[str, str] | None], Awaitable[dict[str, str] | None]] | None,
+    ) -> None:
+        """Register an async ``(conversation_id, harness, env) -> env`` run before each spawn.
+
+        It runs under the conversation's spawn lock for a first spawn, a crash
+        respawn and every replacement, and never when a live subprocess is reused.
+
+        :param hook: The callback, or ``None`` to clear it.
+        """
+        self._spawn_env_hook = hook
 
     @property
     def instance_dir(self) -> Path:
@@ -988,6 +1005,8 @@ class HarnessProcessManager:
                     raise NoLiveHarnessError(
                         f"no live harness subprocess for conversation {conversation_id!r}"
                     )
+                if self._spawn_env_hook is not None:
+                    env = await self._spawn_env_hook(conversation_id, harness, env)
                 entry = await self._spawn_entry(conversation_id, harness, env)
                 # Shutdown may have begun while we awaited readiness; discard
                 # rather than registering a process that ``shutdown``'s entry

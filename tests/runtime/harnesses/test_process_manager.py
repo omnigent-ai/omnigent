@@ -2670,3 +2670,31 @@ async def test_shutdown_during_spawn_leaves_no_live_process(
         await _cancel_pending(get_task, shutdown_task)
         # Idempotent if the test already shut down; still safe if it failed early.
         await manager.shutdown()
+
+
+async def test_spawn_env_hook_runs_for_each_spawn_but_not_on_reuse(
+    manager: HarnessProcessManager,
+) -> None:
+    calls: list[tuple[str, str, dict[str, str] | None]] = []
+
+    async def complete(
+        conversation_id: str, harness: str, env: dict[str, str] | None
+    ) -> dict[str, str]:
+        calls.append((conversation_id, harness, env))
+        return {**(env or {}), "SPAWN_ENV_HOOK": str(len(calls))}
+
+    manager.set_spawn_env_hook(complete)
+    await manager.start()
+    try:
+        client = await manager.get_client("conv_a", _TEST_HARNESS_NAME, env={"BASE": "1"})
+        assert (await client.get("/env/SPAWN_ENV_HOOK")).json()["value"] == "1"
+        # A live subprocess is reused without asking again.
+        assert await manager.get_client("conv_a", _TEST_HARNESS_NAME) is client
+        assert calls == [("conv_a", _TEST_HARNESS_NAME, {"BASE": "1"})]
+        # After a release (as the idle reaper does) the next spawn asks again.
+        await manager.release("conv_a")
+        respawned = await manager.get_client("conv_a", _TEST_HARNESS_NAME)
+        assert (await respawned.get("/env/SPAWN_ENV_HOOK")).json()["value"] == "2"
+        assert len(calls) == 2
+    finally:
+        await manager.shutdown()
