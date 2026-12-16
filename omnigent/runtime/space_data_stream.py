@@ -67,6 +67,9 @@ RING_SIZE: Final = 1024
 # viewer watching it a viewer log. One user's sockets on distinct spaces (at most
 # MAX_SUBSCRIPTIONS_PER_VIEWER) take that many of each, so a few such users can fill both. It is
 # a per-process memory bound: a socket refused past it (4429) falls back to client re-reads.
+# An entry names a collection and a record (identifiers of at most 64 characters), a version and
+# a revision; at those bounds it retains about 0.9 KB (measured), so all the logs together, each
+# full at RING_SIZE, retain at most about 430 MiB, and typical entries about two thirds of that.
 MAX_LOGGED_SPACES: Final = 256
 # Waiters woken, and sockets closed, per loop turn.
 WAKE_CHUNK: Final = 64
@@ -160,6 +163,8 @@ class SpaceUpdateHub:
         # invalidation visits only those; and its socket count, for the per-viewer cap.
         self._spaces_of_user: dict[tuple[int, str], set[str]] = {}
         self._per_user: dict[tuple[int, str], int] = {}
+        # Account endings applied so far (see :meth:`account_endings`).
+        self._account_endings = 0
 
     # -- handing work to the loop (any thread) --------------------------------------------
 
@@ -228,11 +233,21 @@ class SpaceUpdateHub:
         """Revoke the user's sockets on every space they hold, by the user's own index.
 
         Loop only; the index holds at most the user's socket cap of spaces."""
+        self._account_endings += 1
         for space_id in tuple(self._spaces_of_user.get((workspace_id, user_id), ())):
             for subscriber in tuple(self._by_user.get((space_id, user_id), ())):
                 if subscriber.workspace_id == workspace_id:
                     subscriber.revoked = True
                     subscriber.notice.set()
+
+    def account_endings(self) -> int:
+        """The account endings applied so far. Loop only; binds the serving loop, so an ending
+        posted from now on is applied there and counted, also before any socket registers.
+
+        A socket compares it across its admission: an ending applied in between found no
+        registered socket of its to close."""
+        self._loop = asyncio.get_running_loop()
+        return self._account_endings
 
     def has_sockets(self, space_id: str) -> bool:
         """Whether *space_id* has a live socket in this process. Loop only; in memory."""

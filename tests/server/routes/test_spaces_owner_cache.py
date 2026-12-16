@@ -2623,6 +2623,48 @@ def _grant_read(client: TestClient, space: dict, user: str) -> None:
 
 
 @contextlib.contextmanager
+def _publish_held_after_its_commit(
+    client: TestClient, space: dict, body: dict, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[list[Any]]:
+    """Publish on a thread, held at the filesystem right after the link that commits the
+    publication: the new publication is visible before the store's create returns, so before
+    anything the publish runs after that create. Yields the list the publish's answer lands in
+    once the hold is released, as the block ends."""
+    committed, held, release = threading.Event(), threading.Event(), threading.Event()
+    real_link, real_unlink = os.link, os.unlink
+
+    def committing_link(source: Any, target: Any, *args: Any, **keywords: Any) -> None:
+        real_link(source, target, *args, **keywords)
+        if "/state/publication/current/" in posix_path(target):
+            committed.set()
+
+    def held_unlink(path: Any, *args: Any, **keywords: Any) -> None:
+        # The publication's temp file is removed right after the link that committed it.
+        if committed.is_set() and not held.is_set():
+            held.set()
+            release.wait(10)
+        real_unlink(path, *args, **keywords)
+
+    monkeypatch.setattr(os, "link", committing_link)
+    monkeypatch.setattr(os, "unlink", held_unlink)
+    answers: list[Any] = []
+    publisher = threading.Thread(
+        target=lambda: answers.append(
+            client.post(f"/v1/spaces/{space['id']}/publish", json=body, headers=_as(ALICE))
+        )
+    )
+    publisher.start()
+    try:
+        assert held.wait(10)
+        yield answers
+    finally:
+        release.set()
+        publisher.join(10)
+        monkeypatch.setattr(os, "link", real_link)
+        monkeypatch.setattr(os, "unlink", real_unlink)
+
+
+@contextlib.contextmanager
 def _one_loop_client(
     stores: SimpleNamespace, tmp_path: Path, **overrides: Any
 ) -> Iterator[TestClient]:
@@ -2969,13 +3011,18 @@ def test_losing_the_space_closes_its_socket_and_refuses_the_next_with_the_routin
         assert _ROUTING_KEY.fullmatch(closed.value.reason or "")
 
 
-@pytest.mark.parametrize("reconciliation", ["within-its-page-bound", "past-its-page-bound"])
+@pytest.mark.parametrize(
+    "reconciliation", ["within-its-page-bound", "past-its-page-bound", "republished-during-it"]
+)
 def test_an_overflowing_collection_is_reconciled_with_a_snapshot(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reconciliation: str
 ) -> None:
     # Past its page bound, the collection's re-read fails: rather than a partial snapshot that
     # leaves its watches as they are, the socket reconnects, and the full snapshot it then gets
-    # carries the collection's current records.
+    # carries the collection's current records. A republish whose publication is visible before
+    # its publish has told the sockets makes the re-read find another revision: the socket is
+    # closed with 4412 naming its revision, as a snapshot's would be, not refused with 4404, and
+    # a socket subscribing to the new revision gets its snapshot.
     from starlette.websockets import WebSocket
 
     from omnigent.server import spaces as spaces_routes
@@ -3006,6 +3053,42 @@ def test_an_overflowing_collection_is_reconciled_with_a_snapshot(
                 # More changes than one frame may carry, all below the ring's capacity.
                 for number in range(8, 8 + SPACE_UPDATES_MAX_IDS_PER_COLLECTION + 60):
                     records.append(_create(client, space, f"Card {number}", f"c{number}"))
+                if reconciliation == "republished-during-it":
+                    revision = client.post(
+                        f"/v1/spaces/{space['id']}/revisions",
+                        json={
+                            "html": "<main>Board v2</main>",
+                            "sdk_version": 1,
+                            "capabilities": ["data.read", "data.write"],
+                            "collections": _CARDS_SCHEMA,
+                            "actions": [],
+                        },
+                        headers=_as(ALICE),
+                    )
+                    assert revision.status_code == 201, revision.text
+                    current = client.get(f"/v1/spaces/{space['id']}", headers=_as(ALICE)).json()
+                    body = {"revision_id": revision.json()["id"], "if_version": current["version"]}
+                    with _publish_held_after_its_commit(client, space, body, monkeypatch):
+                        released.set()
+                        for socket in (narrow, wide):
+                            with pytest.raises(WebSocketDisconnect) as closed:
+                                while True:
+                                    frame = socket.receive_json()
+                                    assert frame["type"] != "snapshot", frame  # no partial one
+                            assert closed.value.code == 4412
+                            assert closed.value.reason == space["published_revision"]
+                    republished = {**space, "published_revision": body["revision_id"]}
+                    with client.websocket_connect(
+                        _socket_path(space), headers=_as(ALICE)
+                    ) as again:
+                        again.send_json(_subscribe(republished, limit=3))
+                        fresh = again.receive_json()
+                    assert fresh["type"] == "snapshot"
+                    assert fresh["collections"]["cards"] == [
+                        {"id": record["id"], "version": record["version"]}
+                        for record in records[:3]
+                    ]
+                    return
                 if reconciliation == "past-its-page-bound":
                     # The collection's re-read now takes more pages than a snapshot may read.
                     monkeypatch.setattr(spaces_routes, "SPACE_UPDATES_MAX_SNAPSHOT_LIST_PAGES", 0)
@@ -4316,41 +4399,9 @@ def test_a_republish_without_read_ends_the_old_sockets(
             # No retry: the sockets must go without one.
             return client.get(f"/v1/spaces/{space['id']}", headers=_as(ALICE)).json()
         if republish == "is-held-after-its-commit":
-            committed, held, release = threading.Event(), threading.Event(), threading.Event()
-            real_link, real_unlink = os.link, os.unlink
-
-            def committing_link(source: Any, target: Any, *args: Any, **keywords: Any) -> None:
-                real_link(source, target, *args, **keywords)
-                if "/state/publication/current/" in posix_path(target):
-                    committed.set()
-
-            def held_unlink(path: Any, *args: Any, **keywords: Any) -> None:
-                # The publication's temp file is removed right after the link that committed
-                # it: held there, the new publication is visible before the store's create
-                # returns, so before anything the publish runs after that create.
-                if committed.is_set() and not held.is_set():
-                    held.set()
-                    release.wait(10)
-                real_unlink(path, *args, **keywords)
-
-            monkeypatch.setattr(os, "link", committing_link)
-            monkeypatch.setattr(os, "unlink", held_unlink)
-            answers: list[Any] = []
-            publisher = threading.Thread(
-                target=lambda: answers.append(
-                    client.post(f"/v1/spaces/{space['id']}/publish", json=body, headers=_as(ALICE))
-                )
-            )
-            publisher.start()
-            try:
-                assert held.wait(10)
-                assert while_held is not None
+            assert while_held is not None
+            with _publish_held_after_its_commit(client, space, body, monkeypatch) as answers:
                 while_held(body["revision_id"])
-            finally:
-                release.set()
-                publisher.join(10)
-                monkeypatch.setattr(os, "link", real_link)
-                monkeypatch.setattr(os, "unlink", real_unlink)
             assert answers and answers[0].status_code == 200, answers
             return answers[0].json()
         if republish == "fails-after-its-commit-then-is-retried":
@@ -5302,8 +5353,10 @@ def test_a_socket_closes_with_4409_at_its_lifetime_bound(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str
 ) -> None:
     # At its lifetime bound a socket closes with 4409. When its heartbeat, finding the flag off,
-    # ends it at the same moment, it still closes once, with the first of the two codes. Both
-    # deadlines are far past the snapshot, so the flag is off before either comes.
+    # ends it at the same moment, it still closes once, with the first of the two codes in task
+    # order (the heartbeat's 4404), and the handler raises nothing. Unlike a flag-off heartbeat
+    # alone, both deadlines have passed when it closes. Both are far past the snapshot, so the
+    # flag is off before either comes.
     from omnigent.server import spaces as spaces_routes
 
     together = ending != "alone"
@@ -5324,9 +5377,11 @@ def test_a_socket_closes_with_4409_at_its_lifetime_bound(
                     flipped_at = time.monotonic()
                     client.app.state.feature_flags = off
                 socket.receive_json()
+        closed_at = time.monotonic()
 
     if together:
         assert flipped_at - started < deadline / 2  # off well before either deadline
+        assert closed_at - started >= deadline  # closed once both deadlines had come
     assert closed.value.code == (4404 if together else 4409)
 
 

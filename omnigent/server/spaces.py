@@ -43,6 +43,7 @@ from omnigent.runtime.space_data_stream import (
     CLOSE_MOVED,
     CLOSE_REVISION_REPLACED,
     CLOSE_TOO_MANY,
+    WAKE_CHUNK,
     Cursor,
     HubBusy,
     SpaceLog,
@@ -405,6 +406,10 @@ def _encode_frame(frame: dict[str, Any]) -> str:
     loop's among them, run between its chunks; the C encoder would hold the interpreter for the
     whole frame, and a snapshot can be hundreds of kilobytes. Run off the event loop."""
     return "".join(_FRAME_ENCODER.iterencode(frame))
+
+
+# Every heartbeat is the same frame: encoded once, so a heartbeat takes no worker.
+_HEARTBEAT_FRAME = _FRAME_ENCODER.encode({"type": "heartbeat"})
 
 
 def _coalesce(
@@ -809,39 +814,80 @@ SPACE_OWNERSHIP_CHANGES_PER_CALLBACK = 64
 
 
 class _SpaceSignals:
-    """Per-space events a waiting socket sleeps on, set when something that decides whether the
-    space is ready for a snapshot changes. Loop only; an entry lives while a socket waits on it."""
+    """Per-space wake-ups a waiting socket sleeps on, set when something that decides whether the
+    space is ready for a snapshot changes. Loop only; an entry lives while a socket waits on it.
+
+    Each waiting socket has a future of its own, and at most :data:`WAKE_CHUNK` of them are woken
+    per loop turn, so a change that concerns every waiting socket (a whole-cache reset) costs the
+    loop the same bounded work per turn however many sockets wait.
+    """
 
     def __init__(self) -> None:
-        self._events: dict[str, asyncio.Event] = {}
-        self._waiting: dict[str, int] = {}
+        self._waiters: dict[str, dict[asyncio.Future[None], None]] = {}
+        # Handed over to be woken, oldest first: every space's waiters at once (a reset), and
+        # one space's waiters.
+        self._spaces_to_wake: collections.deque[dict[str, dict[asyncio.Future[None], None]]] = (
+            collections.deque()
+        )
+        self._waiters_to_wake: collections.deque[dict[asyncio.Future[None], None]] = (
+            collections.deque()
+        )
+        self._waking = False
 
     def signal(self, space_id: str) -> None:
-        event = self._events.pop(space_id, None)
-        if event is not None:
-            event.set()
+        waiters = self._waiters.pop(space_id, None)
+        if waiters:
+            self._waiters_to_wake.append(waiters)
+            self._schedule()
 
     def signal_all(self) -> None:
-        events, self._events = self._events, {}
-        for event in events.values():
-            event.set()
+        """Wake every waiting socket, a chunk per loop turn; nothing is copied first."""
+        if self._waiters:
+            waiting, self._waiters = self._waiters, {}
+            self._spaces_to_wake.append(waiting)
+            self._schedule()
+
+    def _schedule(self) -> None:
+        if not self._waking:
+            self._waking = True
+            asyncio.get_running_loop().call_soon(self._wake_chunk)
+
+    def _wake_chunk(self) -> None:
+        for _ in range(WAKE_CHUNK):
+            if self._waiters_to_wake:
+                waiters = self._waiters_to_wake[0]
+                if not waiters:
+                    self._waiters_to_wake.popleft()
+                    continue
+                woken, _ = waiters.popitem()
+                if not woken.done():
+                    woken.set_result(None)
+            elif self._spaces_to_wake:
+                spaces = self._spaces_to_wake[0]
+                if not spaces:
+                    self._spaces_to_wake.popleft()
+                    continue
+                self._waiters_to_wake.append(spaces.popitem()[1])
+            else:
+                break
+        if self._waiters_to_wake or self._spaces_to_wake:
+            asyncio.get_running_loop().call_soon(self._wake_chunk)
+        else:
+            self._waking = False
 
     @contextlib.contextmanager
-    def waiting(self, space_id: str) -> Iterator[asyncio.Event]:
-        event = self._events.get(space_id)
-        if event is None:
-            event = self._events[space_id] = asyncio.Event()
-        self._waiting[space_id] = self._waiting.get(space_id, 0) + 1
+    def waiting(self, space_id: str) -> Iterator[asyncio.Future[None]]:
+        woken: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        waiters = self._waiters.setdefault(space_id, {})
+        waiters[woken] = None
         try:
-            yield event
+            yield woken
         finally:
-            left = self._waiting[space_id] - 1
-            if left:
-                self._waiting[space_id] = left
-            else:
-                del self._waiting[space_id]
-                if self._events.get(space_id) is event:
-                    del self._events[space_id]
+            # Also from a set already handed over to be woken, which then skips it.
+            waiters.pop(woken, None)
+            if not waiters and self._waiters.get(space_id) is waiters:
+                del self._waiters[space_id]
+            woken.cancel()
 
 
 class _OwnershipInbox:
@@ -2326,6 +2372,9 @@ def create_spaces_router(
             # every read would see; its HTTP reads make that check, a socket would not.
             await websocket.close(code=4403)
             return
+        # An account ending applied from here on, before this socket is registered, finds no
+        # socket of its to close: one is checked for again once the socket is registered.
+        endings = hub.account_endings()
         # Off the loop: a grant-backed identity reads its revocation list from the database.
         user_id = (
             await asyncio.to_thread(auth_provider.get_user_id, websocket)
@@ -2370,6 +2419,19 @@ def create_spaces_router(
             if subscriber is None:
                 await websocket.close(code=CLOSE_TOO_MANY)
                 return
+            if hub.account_endings() != endings:
+                # An account ended on this process while admission read the viewer's authority.
+                # Registered now, the socket is closed by any later ending; this one is checked
+                # by reading the viewer's account again, under the generation it signed in with.
+                def same_account() -> bool:
+                    try:
+                        return _viewer(user_id or RESERVED_USER_LOCAL).key == viewer.key
+                    except OmnigentError:
+                        return False
+
+                if not await asyncio.to_thread(same_account):
+                    await websocket.close(code=4403)
+                    return
             await _serve_space_updates(websocket, app_id, viewer, subscriber)
         finally:
             if subscriber is not None and hub.unsubscribe(subscriber):
@@ -2875,6 +2937,12 @@ def create_spaces_router(
                                 )
                             )
                         )
+                    except FrontendRevisionChanged:
+                        if state["generation"] != batch_generation:
+                            break  # a replacement subscribe's snapshot supersedes this one
+                        # Readable under another publication, as for a snapshot: the close names
+                        # the revision replaced, so a client already past it reconnects.
+                        raise _Close(CLOSE_REVISION_REPLACED, batch_revision) from None
                     except (NotFound, SpaceError, Conflict):
                         # The space or its published revision is gone, as for a snapshot.
                         raise _Close(4404) from None
@@ -2918,7 +2986,7 @@ def create_spaces_router(
                 if not feature_on():
                     raise _Close(4404)
                 tick.set()
-                await send({"type": "heartbeat"})
+                await websocket.send_text(_HEARTBEAT_FRAME)
 
         async def expire() -> None:
             # No process sees every access change; the bound makes the client reconnect and

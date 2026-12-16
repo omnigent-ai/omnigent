@@ -285,7 +285,8 @@ def test_registrations_are_read_a_bounded_number_to_a_statement_and_once_per_blo
     db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # The SQL store reads each account as a column of its own, so many accounts are read a
-    # bounded number to a statement; within one block each account is read at most once.
+    # bounded number to a statement; within one block each account is read at most once, and an
+    # account found missing is remembered as missing, not read again.
     from omnigent.server.accounts_store import SqlAlchemyAccountStore
     from omnigent.spaces import access as access_module
     from omnigent.spaces.access import account_registrations, one_registration_read
@@ -301,7 +302,7 @@ def test_registrations_are_read_a_bounded_number_to_a_statement_and_once_per_blo
     monkeypatch.setattr(access_module, "REGISTRATIONS_PER_READ", 2)
     with recorded_statements(db_uri) as statements, one_registration_read():
         first = account_registrations(store, [*users, "nobody@example.com"])
-        again = account_registrations(store, users)
+        again = account_registrations(store, [*users, "nobody@example.com"])
     selects = [
         statement for statement in statements if statement.lstrip().upper().startswith("SELECT")
     ]
