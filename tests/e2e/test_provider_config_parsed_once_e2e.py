@@ -165,6 +165,20 @@ def test_turns_and_tool_calls_parse_the_global_config_once(
             session_id = created.json()["session_id"]
             bind_session_runner(client.patch, "", session_id, stack.runner_id)
             mcp_url = f"/v1/sessions/{session_id}/mcp"
+            # A tool call with no policy builds no engine and reads no config, so attach a
+            # permissive session policy: every call then builds the engine, as a governed
+            # session does, and the rewrite below must still be re-read exactly once.
+            attached = client.post(
+                f"/v1/sessions/{session_id}/policies",
+                headers=internal,
+                json={
+                    "name": "permissive",
+                    "type": "python",
+                    "handler": "omnigent.policies.builtins.safety.max_tool_calls_per_session",
+                    "factory_params": {"limit": 1000},
+                },
+            )
+            attached.raise_for_status()
 
             def tool_call(http: httpx.Client) -> dict:
                 body = {
