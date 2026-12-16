@@ -75,10 +75,13 @@ from tests._helpers.session import bind_session_runner, post_session_bundle
 from tests.e2e_ui.conftest import _build_hello_world_bundle, seed_committed_items
 
 # Servers before 0.27.0 send no stream positions (SSE `id:`), so no recycle can be proven.
+# Checked only against a pinned compat server (see `recycle_stack`), not as a
+# `min_server_version` marker: that compares the dev tree's own version too, and the
+# tree that first ships positions still reads 0.26.0.dev0, so the marker would skip
+# every test on a normal run.
 _MIN_SERVER_VERSION = "0.27.0"
 
 pytestmark = [
-    pytest.mark.min_server_version(_MIN_SERVER_VERSION),
     pytest.mark.skipif(
         not sys.platform.startswith("linux"),
         reason="counts the server's instructions and reads /proc for CPU time",
@@ -331,8 +334,8 @@ def _create_session(stack: ServerRunner, title: str) -> str:
 
 @pytest.fixture(scope="module")
 def recycle_stack(built_spa: None, tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Stack]:
-    # Module fixtures set up before the marker's per-test check, and `measured` runs every
-    # round, so skip here before booting anything against an older pinned server.
+    # Every test runs on this stack, so skip here, before booting anything, against a
+    # pinned server older than positions.
     compat_version = os.environ.get(COMPAT_SERVER_VERSION_ENV) or "0"
     if compat_server_python() is not None and not meets_min_server_version(
         compat_version, _MIN_SERVER_VERSION
