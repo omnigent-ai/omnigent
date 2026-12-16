@@ -11,6 +11,7 @@ wiring that routes ``--server`` through them.
 from __future__ import annotations
 
 import dataclasses
+import errno
 import hashlib
 import io
 import json
@@ -1441,11 +1442,6 @@ def _patch_probe_sequence(
             cli._HostHttpResult(status_code=503, body={"detail": "busy"}), "unknown", id="5xx"
         ),
         pytest.param(
-            cli._HostHttpResult(status_code=500, body="<html>error</html>"),
-            "unknown",
-            id="5xx-html",
-        ),
-        pytest.param(
             cli._HostHttpResult(status_code=200, body="not json"), "unknown", id="unparseable"
         ),
         pytest.param(
@@ -1464,31 +1460,6 @@ def test_host_status_state_classifies_probe_results(
     Every other failure to get an answer is unknown.
     """
     assert cli._host_status_state(result) == expected
-
-
-def test_daemon_host_status_probe_timeout_is_unknown(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A timed-out request is reported as unknown, not offline."""
-    import httpx
-
-    class _TimingOutClient:
-        def __init__(self, *_a: object, **_kw: object) -> None:
-            pass
-
-        def __enter__(self) -> _TimingOutClient:
-            return self
-
-        def __exit__(self, *_a: object) -> None:
-            return None
-
-        def request(self, *_a: object, **_kw: object) -> object:
-            raise httpx.ReadTimeout("timed out")
-
-    monkeypatch.setattr(httpx, "Client", _TimingOutClient)
-    monkeypatch.setattr(cli, "_host_http_headers_cache", {})
-    monkeypatch.setattr("omnigent.chat._remote_headers", lambda **_kw: {})
-    result = cli._daemon_host_status_probe(_online_record())
-    assert result is not None and result.status_code == 0
-    assert cli._host_status_state(result) == "unknown"
 
 
 def test_daemon_tunnel_recovers_returns_true_on_immediate_online(
@@ -1541,39 +1512,40 @@ def test_daemon_tunnel_recovers_false_when_local_server_refuses_throughout(
 
 
 @pytest.mark.parametrize(
-    ("server_dead", "expected"),
-    [pytest.param(True, False, id="server-dead"), pytest.param(False, True, id="server-slow")],
+    ("record_changes", "server_pid_alive", "expected"),
+    [
+        pytest.param({"resolved_server_url": None}, False, False, id="no-url-server-dead"),
+        pytest.param({"resolved_server_url": None}, True, True, id="no-url-server-slow"),
+        pytest.param({"host_id": None}, True, False, id="no-host-id"),
+    ],
 )
-def test_daemon_tunnel_recovers_without_local_server_url(
-    monkeypatch: pytest.MonkeyPatch, server_dead: bool, expected: bool
+def test_daemon_tunnel_recovers_when_nothing_to_probe(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    record_changes: dict[str, object],
+    server_pid_alive: bool,
+    expected: bool,
 ) -> None:
-    """With no discoverable local server, only a confirmed-dead server condemns the daemon."""
+    """A daemon with no host id, or whose local server is confirmed dead, is not kept.
+
+    A local server that has no discoverable URL but whose recorded process still runs
+    is slow, not dead, so its daemon is kept.
+    """
     clock = _FakeClock()
     monkeypatch.setattr(cli.time, "monotonic", clock.monotonic)
     monkeypatch.setattr(cli.time, "sleep", clock.sleep)
     monkeypatch.setattr(cli, "local_server_url_if_healthy", lambda: None)
-    monkeypatch.setattr(cli, "_local_server_confirmed_dead", lambda: server_dead)
+    monkeypatch.setattr(cli, "_load_existing_host_id", lambda: None)
+    pid_path = tmp_path / "local_server.pid"
+    monkeypatch.setattr("omnigent.host.local_server._LOCAL_SERVER_PID_PATH", pid_path)
+    if server_pid_alive:
+        pid_path.write_text(f"{os.getpid()}\n6767\n")
     monkeypatch.setattr(
         cli, "_host_http_json", lambda **kwargs: pytest.fail(f"unexpected HTTP call: {kwargs}")
     )
-    record = dataclasses.replace(_online_record(), resolved_server_url=None)
+    record = dataclasses.replace(_online_record(), **record_changes)
 
     assert cli._daemon_tunnel_recovers(record, grace_s=5.0) is expected
-
-
-def _old_background_daemon(tmp_path: Path) -> None:
-    _write_daemon_registry_record(
-        tmp_path,
-        pid=4242,
-        target="local",
-        mode="local",
-        server_url=None,
-        log_path=str(tmp_path / "daemon.log"),
-        started_at=1_000_000,
-        config_sig=cli.server_config_signature(),
-        resolved_server_url="http://127.0.0.1:8123",
-        host_id="host_abc",
-    )
 
 
 @pytest.mark.parametrize(
@@ -1595,7 +1567,18 @@ def test_ensure_host_daemon_reuse_by_host_status(
     """Only offline (including loopback unreachable) held through the grace window tears down."""
     captured: dict[str, object] = {}
     _patch_daemon_spawn(monkeypatch, tmp_path, captured)
-    _old_background_daemon(tmp_path)
+    _write_daemon_registry_record(
+        tmp_path,
+        pid=4242,
+        target="local",
+        mode="local",
+        server_url=None,
+        log_path=str(tmp_path / "daemon.log"),
+        started_at=1_000_000,
+        config_sig=cli.server_config_signature(),
+        resolved_server_url="http://127.0.0.1:8123",
+        host_id="host_abc",
+    )
     monkeypatch.setattr(cli, "_pid_is_recorded_daemon", lambda record: cli._pid_alive(record.pid))
     monkeypatch.setattr(cli, "_pid_alive", lambda pid: True)
     monkeypatch.setattr(cli.time, "time", lambda: 1_000_100.0)
@@ -2990,14 +2973,22 @@ def test_pid_is_foreign_classifies_kill_permission_error(
     assert cli._pid_is_foreign(4242) is False
 
 
-def test_host_http_json_marks_connection_refused_unreachable(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("connect_errno", "expect_unreachable"),
+    [
+        pytest.param(None, True, id="refused"),
+        pytest.param(errno.EMFILE, False, id="emfile"),
+        pytest.param(errno.EADDRNOTAVAIL, False, id="eaddrnotavail"),
+    ],
+)
+def test_host_http_json_marks_only_connection_refused_unreachable(
+    monkeypatch: pytest.MonkeyPatch, connect_errno: int | None, expect_unreachable: bool
 ) -> None:
-    """A loopback connect failure is classified unreachable.
+    """Only a refused loopback connection is unreachable; a local socket failure is not.
 
-    Binds and releases a loopback port so nothing is listening, then
-    requests it: the ``ConnectError`` must surface as ``status_code=0``
-    with ``unreachable=True`` (a timeout or HTTP error must not).
+    The refused case binds and releases a loopback port so nothing is listening.
+    The others fail socket creation the way fd or port exhaustion does: httpx
+    reports both as ``ConnectError``, but they say nothing about the server.
     """
     import socket
 
@@ -3006,6 +2997,12 @@ def test_host_http_json_marks_connection_refused_unreachable(
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
+    if connect_errno is not None:
+
+        def _fail_connect(*_args: object, **_kwargs: object) -> socket.socket:
+            raise OSError(connect_errno, os.strerror(connect_errno))
+
+        monkeypatch.setattr(socket, "create_connection", _fail_connect)
 
     result = cli._host_http_json(
         base_url=f"http://127.0.0.1:{port}",
@@ -3015,8 +3012,9 @@ def test_host_http_json_marks_connection_refused_unreachable(
     )
 
     assert result.status_code == 0
-    assert result.unreachable is True
     assert "ConnectError" in str(result.body)
+    assert result.unreachable is expect_unreachable
+    assert cli._host_status_state(result) == ("offline" if expect_unreachable else "unknown")
 
 
 def test_host_stop_slow_local_server_with_live_pid_keeps_force_guidance(
@@ -3098,7 +3096,6 @@ def test_host_http_json_loopback_timeout_is_not_unreachable(
             raise httpx.ReadTimeout("timed out")
 
     monkeypatch.setattr(httpx, "Client", _TimingOutClient)
-    monkeypatch.setattr(cli, "_host_http_headers_cache", {})
     monkeypatch.setattr("omnigent.chat._remote_headers", lambda **_kw: {})
 
     result = cli._host_http_json(
@@ -3111,6 +3108,7 @@ def test_host_http_json_loopback_timeout_is_not_unreachable(
     assert result.status_code == 0
     assert result.unreachable is False
     assert "ReadTimeout" in str(result.body)
+    assert cli._host_status_state(result) == "unknown"
 
 
 def test_host_http_json_loopback_http_error_is_not_unreachable(

@@ -2719,10 +2719,10 @@ class _HostHttpResult:
         HTTP response was received because the request failed locally.
     :param body: Decoded JSON object or response text, e.g.
         ``{"data": []}`` or ``"not found"``.
-    :param unreachable: ``True`` when the request failed because nothing
-        answered at a loopback address (connection refused against the local
-        server), as opposed to a slow or erroring server or a transient
-        failure against a remote one.
+    :param unreachable: ``True`` when a loopback address refused the
+        connection (the local server is gone), as opposed to a slow or
+        erroring server, a local socket failure such as ``EMFILE``, or a
+        transient failure against a remote one.
     :param rejection: The server's rate limit or administrator ban, if it
         answered with one.
     """
@@ -3175,9 +3175,10 @@ def _daemon_tunnel_recovers(
     Only an offline answer (the server's own, or a refused connection to the
     local server), held for the whole window, counts against the daemon. A
     probe whose outcome is unknown (timeout, remote connection error, 5xx,
-    auth rejection) gives no definitive answer, so the daemon is kept. A local
-    daemon with no discoverable server is offline only if that server's
-    process is confirmed dead (see :func:`_local_server_confirmed_dead`).
+    auth rejection) gives no definitive answer, so the daemon is kept. A
+    daemon with no host id counts as offline. A local daemon with no
+    discoverable server is offline only if that server's process is confirmed
+    dead (see :func:`_local_server_confirmed_dead`).
 
     :param record: Daemon record to probe.
     :param grace_s: Seconds to keep polling for recovery, e.g. ``5.0``.
@@ -3187,7 +3188,10 @@ def _daemon_tunnel_recovers(
     deadline = time.monotonic() + grace_s
     while True:
         result = _daemon_host_status_probe(record)
-        if result is None and record.mode == "local" and _local_server_confirmed_dead():
+        if result is None and (record.host_id or _load_existing_host_id()) is None:
+            # Without a host id, no host row can ever report this daemon online.
+            state = "offline"
+        elif result is None and record.mode == "local" and _local_server_confirmed_dead():
             state = "offline"
         else:
             state = _host_status_state(result)
@@ -10931,6 +10935,28 @@ def _is_loopback_base_url(base_url: str) -> bool:
     return is_loopback_url(base_url)
 
 
+def _connect_refused(exc: BaseException) -> bool:
+    """
+    Report whether *exc*, or an error it wraps, is a refused TCP connection.
+
+    httpx maps every connect-time ``OSError`` (``EMFILE``, ``EADDRNOTAVAIL``,
+    ...) to ``ConnectError``, so only the wrapped socket error shows a refusal.
+
+    :param exc: Exception raised by the request, e.g. ``httpx.ConnectError``.
+    :returns: ``True`` when the exception chain holds a connection refusal.
+    """
+    from omnigent.host.connect import _connection_refused
+
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        if _connection_refused(current):
+            return True
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+    return False
+
+
 def _host_http_json(
     *,
     base_url: str,
@@ -10995,15 +11021,13 @@ def _host_http_json(
         return _HostHttpResult(
             status_code=0,
             body=f"{type(exc).__name__}: {exc}",
-            # Nothing accepted the connection at a loopback address: the
-            # local server is gone, not merely slow (ReadTimeout) or erroring
-            # (HTTP status). Remote connect failures stay ``False`` — DNS
-            # hiccups, network blips, or TLS faults can be transient against
-            # a live server, so callers keep the loud ``--force`` guidance.
-            unreachable=(
-                _is_loopback_base_url(base_url)
-                and isinstance(exc, (httpx.ConnectError, ConnectionRefusedError))
-            ),
+            # A loopback address refused the connection: the local server is
+            # gone, not merely slow (ReadTimeout), erroring (HTTP status), or
+            # starved of local sockets (EMFILE). Remote connect failures stay
+            # ``False`` — DNS hiccups, network blips, or TLS faults can be
+            # transient against a live server, so callers keep the loud
+            # ``--force`` guidance.
+            unreachable=_is_loopback_base_url(base_url) and _connect_refused(exc),
         )
     body: _HostJsonObject | str
     try:
