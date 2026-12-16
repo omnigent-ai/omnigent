@@ -34,6 +34,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import errno
 import functools
 import hashlib
 import ipaddress
@@ -6947,6 +6948,20 @@ class _UnixHTTPConnection(HTTPConnection):
         self.sock = sock
 
 
+_IDEMPOTENT_TMUX_OPERATIONS = frozenset(
+    {
+        "load-buffer",
+        "delete-buffer",
+        "display-message",
+        "resize-window",
+        "copy-mode",
+        "set-window-option",
+    }
+)
+_TMUX_TRANSIENT_RETRY_DELAY_S = 0.15
+_TMUX_TRANSIENT_ERRNOS = frozenset({errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR})
+
+
 def _run_tmux(socket_path: str, *args: str, allow_missing_target: bool = False) -> None:
     """
     Invoke ``tmux -S <socket_path> <args...>`` and raise on failure.
@@ -6970,24 +6985,38 @@ def _run_tmux(socket_path: str, *args: str, allow_missing_target: bool = False) 
 
     _check_injection_cancelled()
     operation = args[0] if args else ""
+    retryable = operation in _IDEMPOTENT_TMUX_OPERATIONS
     if operation == "send-keys" and "-t" in args:
         target = args[args.index("-t") + 1]
         args = ("copy-mode", "-q", "-t", target, ";", *args)
     cmd = ["tmux", "-S", socket_path, *args]
-    try:
-        proc = subprocess.run(
-            cmd,
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=_TMUX_SEND_TIMEOUT_S,
-        )
-    except subprocess.TimeoutExpired as exc:
-        delivery_diagnostics.record_tmux_failure(operation, timeout_s=_TMUX_SEND_TIMEOUT_S)
-        raise RuntimeError(f"tmux command timed out after {_TMUX_SEND_TIMEOUT_S}s") from exc
-    except OSError as exc:
-        delivery_diagnostics.record_tmux_failure(operation, os_errno=exc.errno)
-        raise
+    max_attempts = 2 if retryable else 1
+    proc: subprocess.CompletedProcess[str] | None = None
+    for attempt in range(max_attempts):
+        try:
+            proc = subprocess.run(
+                cmd,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=_TMUX_SEND_TIMEOUT_S,
+            )
+            break
+        except subprocess.TimeoutExpired as exc:
+            if attempt + 1 < max_attempts:
+                _check_injection_cancelled()
+                time.sleep(_TMUX_TRANSIENT_RETRY_DELAY_S)
+                continue
+            delivery_diagnostics.record_tmux_failure(operation, timeout_s=_TMUX_SEND_TIMEOUT_S)
+            raise RuntimeError(f"tmux command timed out after {_TMUX_SEND_TIMEOUT_S}s") from exc
+        except OSError as exc:
+            if attempt + 1 < max_attempts and exc.errno in _TMUX_TRANSIENT_ERRNOS:
+                _check_injection_cancelled()
+                time.sleep(_TMUX_TRANSIENT_RETRY_DELAY_S)
+                continue
+            delivery_diagnostics.record_tmux_failure(operation, os_errno=exc.errno)
+            raise
+    assert proc is not None
     if proc.returncode != 0:
         delivery_diagnostics.record_tmux_failure(operation, returncode=proc.returncode)
         detail = proc.stderr.strip() or proc.stdout.strip() or "<no output>"
