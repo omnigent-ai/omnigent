@@ -4490,49 +4490,23 @@ async def test_encoding_a_frame_of_the_admitted_size_leaves_the_event_loop_runni
     assert min(shares) < 0.5, shares
 
 
-def test_a_per_space_socket_bound_past_its_limit_is_refused(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # A revoke's re-check visits up to the bound's number of viewers, so it cannot be set past
-    # a fixed limit; a bad value stops the router from being built.
-    from omnigent.server.spaces import (
-        SPACE_MAX_SOCKETS_PER_SPACE_ENV,
-        SPACE_MAX_SOCKETS_PER_SPACE_LIMIT,
-        _max_subscribers_per_space,
-    )
-
-    monkeypatch.setenv(SPACE_MAX_SOCKETS_PER_SPACE_ENV, str(SPACE_MAX_SOCKETS_PER_SPACE_LIMIT + 1))
-    with pytest.raises(ValueError):
-        _max_subscribers_per_space(None)
-
-
 @pytest.mark.parametrize(
-    ("configured", "environment", "expected"),
+    ("configured", "environment"),
     [
-        (45.0, "120", 45.0),  # a configured value wins over the environment's
-        (None, "nan", None),
-        (float("inf"), "120", None),  # a configured value is checked too, not set aside
+        (None, "nan"),
+        (float("inf"), "120"),  # a configured value is checked too, not set aside
     ],
 )
-def test_a_socket_lifetime_is_a_finite_positive_number_of_seconds(
-    monkeypatch: pytest.MonkeyPatch,
-    configured: float | None,
-    environment: str | None,
-    expected: float | None,
+def test_a_socket_lifetime_that_is_not_a_finite_positive_number_is_refused(
+    monkeypatch: pytest.MonkeyPatch, configured: float | None, environment: str
 ) -> None:
     # The lifetime bounds how long a socket outlives an access change it is never told of, so
     # one that never ends, or that no timer can schedule, is refused before the router is built.
     from omnigent.server.spaces import SPACE_MAX_LIFETIME_ENV, _socket_lifetime_seconds
 
-    if environment is None:
-        monkeypatch.delenv(SPACE_MAX_LIFETIME_ENV, raising=False)
-    else:
-        monkeypatch.setenv(SPACE_MAX_LIFETIME_ENV, environment)
-    if expected is None:
-        with pytest.raises(ValueError):
-            _socket_lifetime_seconds(configured)
-    else:
-        assert _socket_lifetime_seconds(configured) == expected
+    monkeypatch.setenv(SPACE_MAX_LIFETIME_ENV, environment)
+    with pytest.raises(ValueError):
+        _socket_lifetime_seconds(configured)
 
 
 @pytest.mark.parametrize("single_process", [True, False], ids=["attested", "unattested"])

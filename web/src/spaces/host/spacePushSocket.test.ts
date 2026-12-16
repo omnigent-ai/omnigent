@@ -76,6 +76,16 @@ describe("parseSpacePushFrame", () => {
       collections: { cards: [{ id: "a", version: "1" }] },
       partial: false,
     });
+    // A reconciliation of one collection says so, so the others are left as they are.
+    expect(
+      parseSpacePushFrame(
+        JSON.stringify({
+          type: "snapshot",
+          collections: { cards: [{ id: "a", version: "1" }] },
+          partial: true,
+        }),
+      ),
+    ).toMatchObject({ kind: "snapshot", partial: true });
     expect(
       parseSpacePushFrame(
         JSON.stringify({
@@ -479,10 +489,17 @@ describe("SpacePushHub", () => {
     hub.subscribe("app-1", { revisionId: "r2", hidden: false }, listenerLog().listener);
     await vi.advanceTimersByTimeAsync(120_000);
     expect(opened).toHaveLength(4);
-    hub.subscribe("app-1", { revisionId: "r4", hidden: false }, listenerLog().listener);
+    const recovered = listenerLog();
+    hub.subscribe("app-1", { revisionId: "r4", hidden: false }, recovered.listener);
     expect(opened).toHaveLength(5);
     lastSocket().open();
     expect(lastSocket().subscribes().at(-1)).toMatchObject({ revision_id: "r4" });
+    // The reconnect works: its snapshot reaches the frames, which are live again.
+    lastSocket().receive({ type: "snapshot", collections: { cards: [] } });
+    for (const subscriber of [recovered, log]) {
+      expect(subscriber.frames.at(-1)).toMatchObject({ kind: "snapshot" });
+      expect(subscriber.live.at(-1)).toBe(true);
+    }
   });
 
   it("ends push on a revoked frame, passing a resync to the frames and reconnecting nothing", async () => {
