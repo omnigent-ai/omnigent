@@ -136,6 +136,7 @@ from omnigent.runner.identity import (
     token_bound_runner_id,
 )
 from omnigent.runtime.harnesses.paths import HARNESS_TMP_PARENT_ENV_VAR
+from omnigent.session_import.errors import SESSION_READ_FAILURE_REASONS, SessionReadFailure
 from omnigent.util.tunnel_limits import TUNNEL_AUTH_RETRY_BASE_ENV_VAR
 from tests._helpers.polling import poll_until_async
 from tests._helpers.providers import isolate_provider_resolution
@@ -13230,7 +13231,8 @@ async def test_handle_import_local_reports_unreadable_sessions_as_failed(
         {
             "external_session_id": "corrupt",
             "source": "claude",
-            "reason": "This session's transcript could not be read.",
+            "reason": SESSION_READ_FAILURE_REASONS[SessionReadFailure.UNSUPPORTED_FORMAT],
+            "read_failure": SessionReadFailure.UNSUPPORTED_FORMAT,
         }
     ]
 

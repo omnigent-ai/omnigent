@@ -309,6 +309,8 @@ class ImportErrorBoundaryTest(ImportPatchTestCase):
                 "already_imported": 0,
                 "failed": 0,
                 "failures": [],
+                "skipped": 0,
+                "skipped_sessions": [],
                 "total": None,
                 "complete": True,
             }

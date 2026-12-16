@@ -7434,7 +7434,7 @@ class _SessionImportResult:
     """
 
     session_id: str
-    status: Literal["imported", "already", "unreachable", "failed", "load_error"]
+    status: Literal["imported", "already", "empty", "unreachable", "failed", "load_error"]
     item_count: int = 0
     link: str | None = None
     message: str | None = None
@@ -7635,6 +7635,24 @@ _IMPORT_TRIMMED_NOTE = (
 )
 
 
+def _unreadable_session_message(harness: str, session_id: str, exc: BaseException) -> str:
+    """A one-line message for a transcript that failed to load.
+
+    The exception text can hold local paths and parser internals, so only its kind is
+    named.
+    """
+    from omnigent.session_import.models import IMPORT_SOURCE_LABELS
+
+    label = IMPORT_SOURCE_LABELS.get(harness, harness)
+    if isinstance(exc, UnicodeDecodeError):
+        reason = "its transcript isn't valid UTF-8"
+    elif isinstance(exc, OSError):
+        reason = f"its transcript file couldn't be opened ({type(exc).__name__})"
+    else:
+        reason = f"its transcript couldn't be parsed ({type(exc).__name__})"
+    return f"Couldn't read {label} session {session_id}: {reason}."
+
+
 def _import_rejected_as_too_large(response: httpx.Response) -> bool:
     """Whether the server, or a proxy in front of it, refused an import body as too large."""
     from omnigent.llms.errors import detect_request_size_overflow
@@ -7760,6 +7778,7 @@ def import_session_command(
         list_recent_sessions_across_harnesses,
         load_local_session,
     )
+    from omnigent.session_import.models import IMPORT_SOURCE_LABELS, SessionImportEmptyError
 
     if (source_session_id is None) == (recent_session_count is None):
         raise click.UsageError("Provide exactly one of --session or --last.")
@@ -7796,6 +7815,12 @@ def import_session_command(
                 recent_ids = list_recent_local_session_ids(src, limit=recent_session_count)
             except SessionImportNotFoundError as exc:
                 raise _import_cli_error(str(exc)) from exc
+            except Exception as exc:
+                # Name only the kind: the exception text can hold local paths.
+                label = IMPORT_SOURCE_LABELS.get(src, src)
+                raise _import_cli_error(
+                    f"Couldn't list local {label} sessions ({type(exc).__name__})."
+                ) from exc
             import_targets = [(src, sid) for sid in reversed(recent_ids)]
         if not import_targets:
             scope = "any harness" if all_harnesses else harness
@@ -7828,16 +7853,27 @@ def import_session_command(
         current_source, sid = target
         try:
             imported = load_local_session(current_source, sid, full_history=full_history)
+        except SessionImportEmptyError as exc:
+            # Nothing to import (e.g. opened and closed without a prompt): a note, not a
+            # failure, so it never fails the command on its own.
+            return _SessionImportResult(
+                sid,
+                "empty",
+                message=str(exc),
+                raw_exc=exc,
+                code=ImportErrorCode.SESSION_EMPTY,
+                retryable=False,
+            )
         except SessionImportNotFoundError as exc:
             return _SessionImportResult(
                 sid, "load_error", message=str(exc), raw_exc=exc, retryable=False
             )
-        except (OSError, TypeError, ValueError) as exc:
+        except Exception as exc:  # noqa: BLE001 - one session's fault must not end the batch
             # A read fault may be transient; a parse fault won't change on retry.
             return _SessionImportResult(
                 sid,
                 "load_error",
-                message=str(exc),
+                message=_unreadable_session_message(current_source, sid, exc),
                 raw_exc=exc,
                 retryable=isinstance(exc, OSError) and not isinstance(exc, UnicodeDecodeError),
             )
@@ -7988,14 +8024,16 @@ def import_session_command(
             where = f" as {result.link}" if result.link else ""
             click.echo(f"Already imported{where} (use --force to replace)")
             return
+        if result.status == "empty":
+            # Nothing to import is a note, not an error, so the command exits 0.
+            click.echo(f"Nothing to import: {result.message}")
+            return
         if result.status == "load_error":
-            # A missing session is a clean CLI error (a local fault, never a stale
-            # host); a corrupt transcript keeps its original exception so the
-            # traceback points at the parse fault.
+            # A missing or unreadable session is a clean CLI error (a local fault, never a
+            # stale host), not a crash report.
             if isinstance(result.raw_exc, SessionImportNotFoundError):
                 raise _import_cli_error(str(result.raw_exc)) from result.raw_exc
-            assert result.raw_exc is not None
-            raise result.raw_exc
+            raise _import_cli_error(result.message or "Import failed") from result.raw_exc
         if isinstance(result.raw_exc, ServerRejectionError):
             raise result.raw_exc
         fixes = "".join(f"\n    {command}" for command in result.fix_commands)
@@ -8037,6 +8075,7 @@ def import_session_command(
     # imports; only the single-session path treats unreachable as fatal.
     imported_count = 0
     already_imported_count = 0
+    skipped_count = 0
     failed_count = 0
     retryable_count = 0
     host_related = False
@@ -8056,6 +8095,9 @@ def import_session_command(
             already_imported_count += 1
             where = f" as {outcome.link}" if outcome.link else ""
             click.echo(f"Already imported {sid}{where}; skipped.")
+        elif outcome.status == "empty":
+            skipped_count += 1
+            click.echo(f"Skipped {sid}: no history to import.")
         else:
             failed_count += 1
             if outcome.retryable:
@@ -8067,6 +8109,8 @@ def import_session_command(
 
     click.echo(f"\nImported: {imported_count}")
     click.echo(f"Already imported: {already_imported_count}")
+    if skipped_count:
+        click.echo(f"Skipped (no history to import): {skipped_count}")
     click.echo(f"Failed: {failed_count}")
     if failed_count:
         rejections = [

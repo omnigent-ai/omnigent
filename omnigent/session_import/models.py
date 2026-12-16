@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -10,6 +10,17 @@ from omnigent.entities import MessageData, NewConversationItem
 from omnigent.entities.conversation import synthesize_conversation_title
 
 ImportSource = Literal["claude", "codex", "kimi", "kiro", "opencode", "pi", "qwen"]
+
+# How each harness is named in messages to the user.
+IMPORT_SOURCE_LABELS: Mapping[str, str] = {
+    "claude": "Claude Code",
+    "codex": "Codex",
+    "kimi": "Kimi",
+    "kiro": "Kiro",
+    "opencode": "OpenCode",
+    "pi": "Pi",
+    "qwen": "Qwen Code",
+}
 
 # Upper bound on items in one imported session. The import API rejects a larger
 # session; the Codex loader may first trim it to its last compaction.
@@ -51,6 +62,16 @@ IMPORT_PROVENANCE_LABEL_KEYS = frozenset(
 
 class SessionImportNotFoundError(FileNotFoundError):
     """Raised when a requested local harness session cannot be found."""
+
+
+class SessionImportEmptyError(SessionImportNotFoundError):
+    """Raised when a local session exists but holds no history to import.
+
+    Typically a harness opened and closed without a prompt. Nothing is lost by
+    not importing it, so callers report it as skipped rather than failed. It
+    subclasses :class:`SessionImportNotFoundError` so callers that predate it
+    still treat it as an unimportable session.
+    """
 
 
 @dataclass(frozen=True)

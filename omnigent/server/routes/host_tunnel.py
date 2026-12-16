@@ -1524,6 +1524,7 @@ async def _receive_loop(
                             "error": frame.error,
                             "failed": frame.failed,
                             "failures": frame.failures,
+                            "import_code": frame.import_code,
                         },
                     )
                 )

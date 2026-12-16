@@ -111,6 +111,65 @@ class CliReadFaultTest(HomeTestCase):
             env={"HOME": str(self.home), "OMNIGENT_CONFIG_HOME": str(self.home / ".omnigent")},
         )
 
+    def _assert_clean_exit(self, result: Any) -> None:
+        assert result.exit_code == 1, result.output
+        # A ClickException exit, not an escaped exception.
+        assert isinstance(result.exception, SystemExit), result.exception
+        assert "Traceback" not in result.output
+
+    def test_single_session_load_fault_is_a_classified_error(self) -> None:
+        sid = _CODEX_IDS[0]
+        with mock.patch.object(
+            local_module, "load_codex_session", side_effect=RuntimeError("/secret/path boom")
+        ):
+            result = self._run(["--harness", "codex", "--session", sid])
+        self._assert_clean_exit(result)
+        assert (
+            f"Couldn't read Codex session {sid}: its transcript couldn't be parsed (RuntimeError)."
+            in result.output
+        )
+        assert "/secret/path" not in result.output
+
+    def test_single_session_decode_fault_names_utf8(self) -> None:
+        sid = _CODEX_IDS[0]
+        fault = UnicodeDecodeError("utf-8", b"\xe9", 0, 1, "invalid continuation byte")
+        with mock.patch.object(local_module, "load_codex_session", side_effect=fault):
+            result = self._run(["--harness", "codex", "--session", sid])
+        self._assert_clean_exit(result)
+        assert (
+            f"Couldn't read Codex session {sid}: its transcript isn't valid UTF-8."
+            in result.output
+        )
+
+    def test_batch_keeps_its_summary_when_one_session_faults(self) -> None:
+        good, bad = _CODEX_IDS[0], _CODEX_IDS[1]
+        self.codex(good, _codex_lines(good), mtime=1)
+        self.codex(bad, _codex_lines(bad), mtime=2)
+        real = local_module.load_codex_session
+
+        def _load(session_id: str, **kwargs: Any) -> Any:
+            if session_id == bad:
+                raise KeyError("payload")
+            return real(session_id, **kwargs)
+
+        with mock.patch.object(local_module, "load_codex_session", side_effect=_load):
+            result = self._run(["--harness", "codex", "--last", "5"])
+        self._assert_clean_exit(result)
+        assert (
+            f"Failed {bad}: Couldn't read Codex session {bad}: "
+            f"its transcript couldn't be parsed (KeyError)." in result.output
+        )
+        assert "Imported: 1\n" in result.output
+        assert "Failed: 1\n" in result.output
+
+    def test_listing_fault_is_a_classified_error(self) -> None:
+        with mock.patch.object(
+            local_module, "_recent_local_sessions_with_recency", side_effect=RuntimeError("x")
+        ):
+            result = self._run(["--harness", "codex", "--last", "5"])
+        self._assert_clean_exit(result)
+        assert "Couldn't list local Codex sessions (RuntimeError)." in result.output
+
     def test_all_harnesses_warns_about_a_skipped_harness(self) -> None:
         sid = _CODEX_IDS[0]
         self.codex(sid, _codex_lines(sid))

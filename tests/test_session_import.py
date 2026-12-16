@@ -2831,7 +2831,7 @@ def test_load_codex_session_rejects_empty_history(tmp_path: Path) -> None:
     rollout.parent.mkdir(parents=True)
     rollout.write_text("not-json\n", encoding="utf-8")
 
-    with pytest.raises(SessionImportNotFoundError, match="no importable history"):
+    with pytest.raises(json.JSONDecodeError):
         load_codex_session(session_id, codex_home=tmp_path)
 
 
@@ -3332,7 +3332,7 @@ def test_load_qwen_session_rejects_malformed_links(
         "".join(f"{json.dumps(record)}\n" for record in records), encoding="utf-8"
     )
 
-    with pytest.raises(SessionImportNotFoundError, match="no importable history"):
+    with pytest.raises(FileNotFoundError, match="broken parent chain"):
         load_qwen_session(session_id, qwen_home=tmp_path)
 
 
@@ -3602,7 +3602,7 @@ def test_load_pi_session_rejects_an_orphaned_active_leaf(tmp_path: Path) -> None
         "".join(f"{json.dumps(record)}\n" for record in records), encoding="utf-8"
     )
 
-    with pytest.raises(SessionImportNotFoundError, match="no importable history"):
+    with pytest.raises(FileNotFoundError, match="broken parent chain"):
         load_pi_session(session_id, pi_home=tmp_path)
 
 

@@ -1,0 +1,513 @@
+"""Empty sessions raise SessionImportEmptyError; unreadable ones never do.
+
+A session with no history is skipped, not failed. Codex writes a rollout as soon as
+it opens, so a session closed without a prompt leaves one with only
+``session_meta`` (or only the injected AGENTS.md / environment context). A loader
+reports such a session as empty only when it read every record and each one is of a
+kind that holds no importable history. A corrupt, unfamiliar or unreadable transcript
+keeps its read failure, so it is never reported as "nothing to import".
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+import pytest
+
+from omnigent.session_import.errors import (
+    SKIPPED_IMPORT_CODES,
+    ImportErrorCode,
+    import_code_is_retryable,
+    reports_empty_session,
+)
+from omnigent.session_import.local import (
+    TranscriptRead,
+    list_recent_local_session_ids,
+    load_local_session,
+    raise_without_history,
+)
+from omnigent.session_import.models import (
+    SessionImportEmptyError,
+    SessionImportNotFoundError,
+)
+
+
+def _rec(kind: str, payload: dict) -> str:
+    return json.dumps({"timestamp": "2026-10-03T00:00:00.000Z", "type": kind, "payload": payload})
+
+
+def _msg(role: str, text: str) -> str:
+    block = "input_text" if role in ("user", "developer") else "output_text"
+    return _rec(
+        "response_item",
+        {
+            "type": "message",
+            "role": role,
+            "content": [{"type": block, "text": text}],
+        },
+    )
+
+
+def _meta(session_id: str, source: object = "cli") -> str:
+    return _rec(
+        "session_meta",
+        {"id": session_id, "cwd": "/repo", "originator": "codex_cli_rs", "source": source},
+    )
+
+
+def write_rollout(home: Path, session_id: str, lines: list[str], *, mtime: float) -> Path:
+    path = (
+        home
+        / ".codex"
+        / "sessions"
+        / "2026"
+        / "10"
+        / "03"
+        / f"rollout-2026-10-03T00-00-00-{session_id}.jsonl"
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.utime(path, (mtime, mtime))
+    return path
+
+
+def normal_lines(session_id: str) -> list[str]:
+    return [
+        _meta(session_id),
+        _rec("turn_context", {"turn_id": "t0", "cwd": "/repo"}),
+        _msg("user", "summarize the repo"),
+        _msg("assistant", "here it is"),
+    ]
+
+
+def meta_only_lines(session_id: str) -> list[str]:
+    """What Codex leaves when it is opened and closed without a prompt."""
+    return [_meta(session_id)]
+
+
+def context_only_lines(session_id: str) -> list[str]:
+    """Injected context, then the first turn aborted before any message."""
+    return [
+        _meta(session_id),
+        _msg("developer", "<permissions instructions>sandboxed</permissions instructions>"),
+        _msg(
+            "user",
+            "# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>be brief</INSTRUCTIONS>",
+        ),
+        _msg("user", "<environment_context>\n  <cwd>/repo</cwd>\n</environment_context>"),
+        _rec("turn_context", {"turn_id": "t0", "cwd": "/repo"}),
+        _rec("event_msg", {"type": "turn_aborted", "reason": "interrupted"}),
+    ]
+
+
+# Session IDs used for tests
+_NORMAL = "0199a5c0-0000-7abc-8def-000000000001"
+_EMPTY = "0199a5c0-0000-7abc-8def-000000000002"
+_CONTEXT_ONLY = "0199a5c0-0000-7abc-8def-000000000003"
+_SUBAGENT = "0199a5c0-0000-7abc-8def-000000000004"
+_EXEC = "0199a5c0-0000-7abc-8def-000000000005"
+_CLAUDE_EMPTY = "a1b2c3d4-1234-5678-9abc-def012345670"
+
+
+@pytest.fixture
+def home(tmp_path: Path, monkeypatch) -> Path:
+    """A HOME for real Claude/Codex transcripts."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "")
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / ".codex"))
+    return tmp_path
+
+
+def test_session_empty_is_a_non_retryable_skip() -> None:
+    assert ImportErrorCode.SESSION_EMPTY == "session_empty"
+    assert import_code_is_retryable(ImportErrorCode.SESSION_EMPTY) is False
+    assert frozenset({"session_empty"}) == SKIPPED_IMPORT_CODES
+
+
+def test_empty_error_is_still_a_not_found_error_for_older_callers() -> None:
+    assert issubclass(SessionImportEmptyError, SessionImportNotFoundError)
+
+
+def test_reports_empty_session_matches_the_loader_wording_only() -> None:
+    assert reports_empty_session("Codex session '0199' has no importable history")
+    assert reports_empty_session("Claude Code session 'x' has no importable history.")
+    assert not reports_empty_session("Codex session '0199' was not found")
+    assert not reports_empty_session("This session's transcript could not be read.")
+    assert not reports_empty_session(None)
+
+
+def test_codex_rollout_with_only_session_meta_is_empty(home: Path) -> None:
+    write_rollout(home, _EMPTY, meta_only_lines(_EMPTY), mtime=1_000)
+    with pytest.raises(SessionImportEmptyError) as exc_info:
+        load_local_session("codex", _EMPTY)
+    # Still a not-found error for callers that predate the subclass.
+    assert isinstance(exc_info.value, SessionImportNotFoundError)
+    assert str(exc_info.value) == f"Codex session {_EMPTY!r} has no importable history"
+
+
+def test_codex_rollout_with_only_injected_context_is_empty(home: Path) -> None:
+    # It used to import as a blank "Untitled session" of hidden items.
+    write_rollout(home, _CONTEXT_ONLY, context_only_lines(_CONTEXT_ONLY), mtime=1_000)
+    with pytest.raises(SessionImportEmptyError):
+        load_local_session("codex", _CONTEXT_ONLY)
+
+
+def test_codex_session_with_a_prompt_still_imports(home: Path) -> None:
+    write_rollout(
+        home, _NORMAL, [*context_only_lines(_NORMAL), _msg("user", "real prompt")], mtime=1
+    )
+    session = load_local_session("codex", _NORMAL)
+    assert session.title == "real prompt"
+
+
+def test_claude_transcript_without_messages_is_empty(home: Path) -> None:
+    project = home / ".claude" / "projects" / "-repo"
+    project.mkdir(parents=True)
+    (project / f"{_CLAUDE_EMPTY}.jsonl").write_text(
+        json.dumps({"type": "summary", "summary": "nothing", "leafUuid": "u1"}) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(SessionImportEmptyError):
+        load_local_session("claude", _CLAUDE_EMPTY)
+
+
+def test_missing_session_is_not_empty(home: Path) -> None:
+    with pytest.raises(SessionImportNotFoundError) as exc_info:
+        load_local_session("codex", _EMPTY)
+    assert not isinstance(exc_info.value, SessionImportEmptyError)
+
+
+def test_listing_skips_subagent_and_exec_rollouts(home: Path) -> None:
+    write_rollout(home, _EMPTY, meta_only_lines(_EMPTY), mtime=1_000)
+    write_rollout(home, _NORMAL, normal_lines(_NORMAL), mtime=2_000)
+    write_rollout(home, _CONTEXT_ONLY, context_only_lines(_CONTEXT_ONLY), mtime=3_000)
+    subagent = {"subagent": {"thread_spawn": {"parent_thread_id": _NORMAL, "depth": 1}}}
+    write_rollout(
+        home, _SUBAGENT, [_meta(_SUBAGENT, subagent), _msg("user", "child task")], mtime=4_000
+    )
+    write_rollout(home, _EXEC, [_meta(_EXEC, "exec"), _msg("user", "automation")], mtime=5_000)
+    assert list_recent_local_session_ids("codex", limit=10) == (_CONTEXT_ONLY, _NORMAL, _EMPTY)
+
+
+# --- One verdict per loader: empty, unreadable, or unsupported ---------------------
+#
+# Each row writes one transcript and states the exact exception the loader must raise.
+# ``type(...) is`` is checked, not ``isinstance``: a JSON error is also a ValueError,
+# and a plain ValueError would hide the difference.
+
+
+def _jsonl(path: Path, lines: list[str]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(f"{line}\n" for line in lines), encoding="utf-8")
+    return path
+
+
+def _claude(home: Path, sid: str, lines: list[str]) -> None:
+    _jsonl(home / ".claude" / "projects" / "-repo" / f"{sid}.jsonl", lines)
+
+
+def _qwen(home: Path, sid: str, lines: list[str]) -> None:
+    _jsonl(home / ".qwen" / "projects" / "-w" / "chats" / f"{sid}.jsonl", lines)
+
+
+def _kiro(home: Path, sid: str, lines: list[str]) -> None:
+    root = home / ".kiro" / "sessions" / "cli"
+    (root / f"{sid}.json").parent.mkdir(parents=True, exist_ok=True)
+    (root / f"{sid}.json").write_text(json.dumps({"cwd": "/w"}), encoding="utf-8")
+    _jsonl(root / f"{sid}.jsonl", lines)
+
+
+def _kimi(home: Path, sid: str, lines: list[str]) -> None:
+    _jsonl(home / ".kimi-code" / "sessions" / "ws" / sid / "agents" / "main" / "wire.jsonl", lines)
+
+
+def _pi(home: Path, sid: str, lines: list[str]) -> None:
+    _jsonl(home / ".pi" / "agent" / "sessions" / "p" / f"stamp_{sid}.jsonl", lines)
+
+
+def _codex(home: Path, sid: str, lines: list[str]) -> None:
+    write_rollout(home, sid, lines, mtime=1_000)
+
+
+_CORRUPT = "not-json"
+_KIRO_SID = "k-table"
+_KIMI_SID = "session_table"
+_PI_SID = "019f8648-2797-7170-bf73-837f2655c47e"
+_QWEN_SID = "019f8648-2797-7170-bf73-837f2655c47f"
+_CLAUDE_SID = "a1b2c3d4-1234-5678-9abc-def012345671"
+
+_PI_HEADER = json.dumps({"type": "session", "version": 3, "id": _PI_SID, "cwd": "/repo"})
+_QWEN_USER = json.dumps({"uuid": "u1", "type": "user", "message": {"parts": [{"text": "hi"}]}})
+
+_CLAUDE_META_RECORDS = [
+    json.dumps({"type": "file-history-snapshot", "messageId": "m0", "snapshot": {}}),
+    json.dumps({"type": "system", "subtype": "turn_duration", "durationMs": 1}),
+]
+
+# (loader source, writer, transcript lines, session id, exact exception)
+_VERDICTS = [
+    pytest.param(
+        "claude",
+        _claude,
+        [_CORRUPT] * 3,
+        _CLAUDE_SID,
+        json.JSONDecodeError,
+        id="claude-all-corrupt",
+    ),
+    pytest.param(
+        "claude",
+        _claude,
+        [*_CLAUDE_META_RECORDS, _CORRUPT],
+        _CLAUDE_SID,
+        json.JSONDecodeError,
+        id="claude-header-then-corrupt-prompt",
+    ),
+    pytest.param(
+        "claude",
+        _claude,
+        [*_CLAUDE_META_RECORDS, json.dumps({"type": "mystery", "x": 1})],
+        _CLAUDE_SID,
+        ValueError,
+        id="claude-unknown-only",
+    ),
+    pytest.param(
+        "claude",
+        _claude,
+        [
+            *_CLAUDE_META_RECORDS,
+            json.dumps(
+                {"type": "user", "isMeta": True, "message": {"role": "user", "content": "x"}}
+            ),
+        ],
+        _CLAUDE_SID,
+        SessionImportEmptyError,
+        id="claude-metadata-only-is-empty",
+    ),
+    pytest.param(
+        "qwen", _qwen, [_CORRUPT] * 3, _QWEN_SID, json.JSONDecodeError, id="qwen-all-corrupt"
+    ),
+    pytest.param(
+        "qwen",
+        _qwen,
+        [json.dumps({"uuid": "s0", "type": "system"}), _CORRUPT],
+        _QWEN_SID,
+        json.JSONDecodeError,
+        id="qwen-header-then-corrupt-prompt",
+    ),
+    pytest.param(
+        "qwen",
+        _qwen,
+        [json.dumps({"uuid": "x1", "type": "mystery"})],
+        _QWEN_SID,
+        ValueError,
+        id="qwen-unknown-only",
+    ),
+    pytest.param(
+        "qwen",
+        _qwen,
+        [json.dumps({"uuid": "s0", "type": "system"})],
+        _QWEN_SID,
+        SessionImportEmptyError,
+        id="qwen-system-only-is-empty",
+    ),
+    pytest.param(
+        "kiro", _kiro, [_CORRUPT] * 3, _KIRO_SID, json.JSONDecodeError, id="kiro-all-corrupt"
+    ),
+    pytest.param(
+        "kiro",
+        _kiro,
+        [json.dumps({"kind": "ToolResults", "data": {}}), _CORRUPT],
+        _KIRO_SID,
+        json.JSONDecodeError,
+        id="kiro-header-then-corrupt-prompt",
+    ),
+    pytest.param(
+        "kiro",
+        _kiro,
+        [json.dumps({"kind": "Mystery", "data": {}})],
+        _KIRO_SID,
+        ValueError,
+        id="kiro-unknown-only",
+    ),
+    pytest.param(
+        "kiro",
+        _kiro,
+        [json.dumps({"kind": "ToolResults", "data": {}})],
+        _KIRO_SID,
+        SessionImportEmptyError,
+        id="kiro-tool-results-only-is-empty",
+    ),
+    pytest.param(
+        "kimi", _kimi, [_CORRUPT] * 3, _KIMI_SID, json.JSONDecodeError, id="kimi-all-corrupt"
+    ),
+    pytest.param(
+        "kimi",
+        _kimi,
+        [json.dumps({"type": "usage.record"}), _CORRUPT],
+        _KIMI_SID,
+        json.JSONDecodeError,
+        id="kimi-header-then-corrupt-prompt",
+    ),
+    pytest.param(
+        "kimi",
+        _kimi,
+        [json.dumps({"type": "mystery"})],
+        _KIMI_SID,
+        ValueError,
+        id="kimi-unknown-only",
+    ),
+    pytest.param(
+        "kimi",
+        _kimi,
+        [json.dumps({"type": "llm.request", "model": "m"})],
+        _KIMI_SID,
+        SessionImportEmptyError,
+        id="kimi-request-only-is-empty",
+    ),
+    pytest.param(
+        "pi",
+        _pi,
+        [_PI_HEADER, _CORRUPT],
+        _PI_SID,
+        json.JSONDecodeError,
+        id="pi-header-then-corrupt-prompt",
+    ),
+    pytest.param(
+        "pi",
+        _pi,
+        [_PI_HEADER, json.dumps({"type": "mystery", "id": "x"})],
+        _PI_SID,
+        ValueError,
+        id="pi-unknown-only",
+    ),
+    pytest.param(
+        "pi",
+        _pi,
+        [_PI_HEADER, json.dumps({"type": "model_change", "id": "m1", "modelId": "m"})],
+        _PI_SID,
+        SessionImportEmptyError,
+        id="pi-model-change-only-is-empty",
+    ),
+    pytest.param(
+        "codex",
+        _codex,
+        [_meta(_NORMAL), _CORRUPT],
+        _NORMAL,
+        json.JSONDecodeError,
+        id="codex-header-then-corrupt-prompt",
+    ),
+    pytest.param(
+        "codex",
+        _codex,
+        [_meta(_NORMAL), _rec("mystery", {"x": 1})],
+        _NORMAL,
+        ValueError,
+        id="codex-unknown-only",
+    ),
+    pytest.param(
+        "codex",
+        _codex,
+        [_meta(_NORMAL), *context_only_lines(_NORMAL)[1:]],
+        _NORMAL,
+        SessionImportEmptyError,
+        id="codex-injected-context-only-is-empty",
+    ),
+    pytest.param(
+        "codex",
+        _codex,
+        [
+            _rec(
+                "session_meta",
+                {
+                    "id": _NORMAL,
+                    "cwd": "/repo",
+                    "history_base": {
+                        "thread_id": "0199a5c0-0000-7abc-8def-0000000000aa",
+                        "end_ordinal_exclusive": 2,
+                    },
+                },
+            )
+        ],
+        _NORMAL,
+        FileNotFoundError,
+        id="codex-fork-with-missing-base",
+    ),
+]
+
+
+@pytest.mark.parametrize(("source", "write", "lines", "session_id", "expected"), _VERDICTS)
+def test_loader_verdict_is_empty_only_on_positive_evidence(
+    home: Path,
+    source: str,
+    write,
+    lines: list[str],
+    session_id: str,
+    expected: type[BaseException],
+) -> None:
+    write(home, session_id, lines)
+    with pytest.raises(BaseException) as exc_info:
+        load_local_session(source, session_id)  # type: ignore[arg-type]
+    assert type(exc_info.value) is expected
+
+
+def test_invalid_utf8_in_an_otherwise_empty_claude_transcript_is_unreadable(home: Path) -> None:
+    # The parser drops a record that isn't valid UTF-8, so nothing converts; the
+    # session is unreadable, not empty.
+    project = home / ".claude" / "projects" / "-repo"
+    project.mkdir(parents=True)
+    (project / f"{_CLAUDE_EMPTY}.jsonl").write_bytes(
+        json.dumps({"type": "file-history-snapshot", "messageId": "m0", "snapshot": {}}).encode()
+        + b"\n"
+        + b'{"type": "user", "message": {"role": "user", "content": "\xff"}}\n'
+    )
+    with pytest.raises(UnicodeDecodeError):
+        load_local_session("claude", _CLAUDE_EMPTY)
+
+
+@pytest.mark.parametrize(
+    ("read", "expected"),
+    [
+        pytest.param(TranscriptRead(os_error=PermissionError("denied")), PermissionError, id="os"),
+        pytest.param(TranscriptRead(unresolved_ancestry=True), FileNotFoundError, id="ancestry"),
+        pytest.param(TranscriptRead(undecodable=1), json.JSONDecodeError, id="undecodable"),
+        pytest.param(TranscriptRead(replaced=1), UnicodeDecodeError, id="replaced"),
+        pytest.param(TranscriptRead(unknown=1), ValueError, id="unknown"),
+        pytest.param(TranscriptRead(complete=False), OSError, id="incomplete"),
+        pytest.param(TranscriptRead(nonblank=2), SessionImportEmptyError, id="known-only"),
+        pytest.param(TranscriptRead(), SessionImportEmptyError, id="nothing-read"),
+        pytest.param(
+            TranscriptRead(undecodable=1, unknown=1), json.JSONDecodeError, id="undecodable-first"
+        ),
+    ],
+)
+def test_raise_without_history_reads_the_counts_in_order(
+    read: TranscriptRead, expected: type[BaseException]
+) -> None:
+    with pytest.raises(BaseException) as exc_info:
+        raise_without_history("codex", "s1", read)
+    assert type(exc_info.value) is expected
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a file whatever its mode")
+def test_kimi_wire_log_the_host_cannot_read_is_unreadable_not_empty(home: Path) -> None:
+    # The forwarder swallows the read error and returns no items; the loader must report the
+    # error, not an empty session.
+    wire = (
+        home
+        / ".kimi-code"
+        / "sessions"
+        / "ws"
+        / "session_denied"
+        / "agents"
+        / "main"
+        / "wire.jsonl"
+    )
+    _kimi(home, "session_denied", [json.dumps({"type": "llm.request", "model": "m"})])
+    wire.chmod(0)
+    try:
+        with pytest.raises(PermissionError):
+            load_local_session("kimi", "session_denied")  # type: ignore[arg-type]
+    finally:
+        wire.chmod(0o600)

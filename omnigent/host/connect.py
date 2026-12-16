@@ -277,6 +277,14 @@ from omnigent.runtime.websocket_metrics import (
     websocket_rate_limit_hint,
 )
 from omnigent.scheduled_context import current_scheduled_run, scheduled_run_scope
+from omnigent.session_import.errors import (
+    MISSING_SQLITE_MESSAGE,
+    SESSION_READ_FAILURE_REASONS,
+    ImportErrorCode,
+    SessionReadFailure,
+    mentions_missing_sqlite,
+)
+from omnigent.session_import.models import IMPORT_SOURCE_LABELS
 from omnigent.util.env_credentials import env_names_with_omnigent_prefix
 from omnigent.util.suspend_watch import watch_for_resume
 from omnigent.util.tls import client_ssl_context
@@ -1444,6 +1452,38 @@ def _host_frame_failure_context(raw: str) -> _HostFrameFailureContext:
         session_id=_text_field("session_id"),
         runner_id=_text_field("runner_id"),
     )
+
+
+def _session_read_failure(exc: BaseException) -> str:
+    """The :class:`SessionReadFailure` for an exception reading one transcript."""
+    # Decode and JSON errors are ValueErrors, so they're checked first.
+    if isinstance(exc, UnicodeDecodeError):
+        return SessionReadFailure.INVALID_ENCODING
+    if isinstance(exc, json.JSONDecodeError):
+        return SessionReadFailure.MALFORMED_RECORD
+    if isinstance(exc, FileNotFoundError):
+        return SessionReadFailure.FILE_MISSING
+    if isinstance(exc, PermissionError):
+        return SessionReadFailure.PERMISSION_DENIED
+    if isinstance(exc, OSError):
+        return SessionReadFailure.READ_ERROR
+    return SessionReadFailure.UNSUPPORTED_FORMAT
+
+
+def _unreadable_session_failure(exc: BaseException) -> dict[str, object]:
+    """The failure entry for a session the host could not read.
+
+    A missing SQLite module gets its own code (and the fix) so the server can say what
+    to do. Anything else sends only a :class:`SessionReadFailure` and its fixed reason,
+    since the exception text may hold local paths.
+    """
+    if isinstance(exc, ImportError) and mentions_missing_sqlite(str(exc)):
+        return {
+            "reason": MISSING_SQLITE_MESSAGE,
+            "code": ImportErrorCode.HOST_PYTHON_MISSING_SQLITE,
+        }
+    read_failure = _session_read_failure(exc)
+    return {"reason": SESSION_READ_FAILURE_REASONS[read_failure], "read_failure": read_failure}
 
 
 class HostRetryableConnectionError(Exception):
@@ -3384,7 +3424,8 @@ class HostProcess:
         fails the whole request.
         """
 
-        def _targets() -> tuple[list[tuple[str, str]], str | None]:
+        def _targets() -> tuple[list[tuple[str, str]], tuple[str, str] | None]:
+            """The sessions to import, or ``(message, import_code)`` when listing failed."""
             from omnigent.session_import.local import (
                 list_recent_local_session_ids,
                 list_recent_sessions_across_harnesses,
@@ -3394,37 +3435,60 @@ class HostProcess:
             if isinstance(frame, HostImportLocalByIdFrame):
                 return [(frame.source, frame.session_id)], None
             if frame.source == "all":
-                return list(list_recent_sessions_across_harnesses(limit=frame.limit)), None
+                # Each harness is listed independently, so one broken reader skips only
+                # its own sessions; say which were skipped.
+                recent = list_recent_sessions_across_harnesses(limit=frame.limit)
+                for skipped_source, error_type in getattr(recent, "skipped_harnesses", ()):
+                    _logger.warning(
+                        "import_local: skipped %s sessions, listing them failed (%s)",
+                        skipped_source,
+                        error_type,
+                    )
+                return list(recent), None
             source = cast(ImportSource, frame.source)
             try:
                 ids = list_recent_local_session_ids(source, limit=frame.limit)
             except SessionImportNotFoundError:
                 return [], None
-            except (OSError, ValueError, TypeError) as exc:
-                return [], str(exc)
+            except Exception as exc:
+                _logger.exception("import_local: listing sessions failed source=%r", source)
+                # The raw text may hold local paths; only a missing SQLite module is named,
+                # so the server can say how to fix it.
+                if mentions_missing_sqlite(str(exc)):
+                    return [], (MISSING_SQLITE_MESSAGE, ImportErrorCode.HOST_PYTHON_MISSING_SQLITE)
+                label = IMPORT_SOURCE_LABELS.get(source, source)
+                return [], (
+                    f"{label} sessions could not be listed on this machine.",
+                    ImportErrorCode.HOST_READ_FAILED,
+                )
             return [(source, sid) for sid in ids], None
 
         def _load(
             source: str, session_id: str
-        ) -> tuple[HostImportedLocalSession | None, str | None]:
+        ) -> tuple[HostImportedLocalSession | None, dict[str, object] | None]:
             from omnigent.session_import.local import load_local_session
             from omnigent.session_import.models import (
                 ImportSource,
+                SessionImportEmptyError,
                 SessionImportNotFoundError,
                 import_item_payload,
             )
 
             try:
                 local = load_local_session(cast(ImportSource, source), session_id)
+            except SessionImportEmptyError as exc:
+                # Nothing to import, not a failure: the code lets the server report it as
+                # skipped (an older server still counts it as failed).
+                return None, {"reason": str(exc), "code": ImportErrorCode.SESSION_EMPTY}
             except SessionImportNotFoundError as exc:
-                # Designed to be surfaced (e.g. "…has no importable history"),
-                # so pass it through as the per-session failure reason.
-                return None, str(exc)
-            except (OSError, ValueError, TypeError):
+                # Designed to be surfaced (e.g. "…was not found"), so pass it through as
+                # the per-session failure reason.
+                return None, {"reason": str(exc)}
+            except (ImportError, OSError, ValueError, TypeError) as exc:
                 _logger.exception(
                     "import_local: could not read session source=%r id=%r", source, session_id
                 )
-                return None, "This session's transcript could not be read."
+                return None, _unreadable_session_failure(exc)
             return (
                 HostImportedLocalSession(
                     external_session_id=local.external_session_id,
@@ -3440,11 +3504,15 @@ class HostProcess:
         try:
             targets, enum_error = await asyncio.to_thread(_targets)
             if enum_error is not None:
+                message, import_code = enum_error
                 await self._send_text(
                     ws,
                     self._encode_frame(
                         HostImportLocalDoneFrame(
-                            request_id=frame.request_id, status="failed", error=enum_error
+                            request_id=frame.request_id,
+                            status="failed",
+                            error=message,
+                            import_code=import_code,
                         )
                     ),
                 )
@@ -3456,16 +3524,16 @@ class HostProcess:
             failures: list[dict[str, object]] = []
             for source, session_id in ordered:
                 try:
-                    session, reason = await asyncio.to_thread(_load, source, session_id)
+                    session, failure = await asyncio.to_thread(_load, source, session_id)
                     if session is None:
-                        # Unreadable/corrupt transcript: no frame to send, but
-                        # report it (with a reason) on the done frame so the
-                        # server's counts stay honest and the UI can explain it.
+                        # Unreadable or empty transcript: no frame to send, but report it on
+                        # the done frame, with its reason and code, so the server's counts
+                        # stay honest and the UI can explain it.
                         failures.append(
                             {
                                 "external_session_id": session_id,
                                 "source": source,
-                                "reason": reason or "This session could not be read.",
+                                **(failure or {"reason": "This session could not be read."}),
                             }
                         )
                         continue

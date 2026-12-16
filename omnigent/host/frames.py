@@ -1795,6 +1795,9 @@ class HostImportLocalDoneFrame:
     :param failures: Per-session detail for the sessions counted in ``failed``,
         each ``{"external_session_id", "source", "reason"}``, so the UI can name
         each failed session and why. Empty from older hosts (only ``failed``).
+    :param import_code: The import code for the failure when the host classified
+        it (``host_read_failed``, ``host_python_missing_sqlite``). Only a classified
+        ``error`` text is shown to the user; without a code, the text is logged.
     """
 
     request_id: str
@@ -1802,6 +1805,7 @@ class HostImportLocalDoneFrame:
     error: str | None = None
     failed: int = 0
     failures: list[_JsonObject] = field(default_factory=list)
+    import_code: str | None = None
 
 
 @dataclass
@@ -2958,6 +2962,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "error": frame.error,
                 "failed": frame.failed,
                 "failures": frame.failures,
+                "import_code": frame.import_code,
             }
         )
     if isinstance(frame, HostChromeProfileSetupSettingsFrame):
@@ -4678,6 +4683,7 @@ def _decode_import_local_done(msg: _JsonObject) -> HostImportLocalDoneFrame:
         # Absent on older hosts; default to 0 so decode stays backward-compatible.
         failed=raw_failed if isinstance(raw_failed := msg.get("failed"), int) else 0,
         failures=failures,
+        import_code=_optional_nullable_str(msg, "import_code"),
     )
 
 

@@ -14,7 +14,7 @@ from collections.abc import AsyncIterator, Coroutine, Iterable, Iterator, Mappin
 from hashlib import sha256
 from itertools import chain
 from pathlib import Path
-from typing import Any, NamedTuple, TypeVar, cast, get_args
+from typing import Any, NamedTuple, NoReturn, TypeVar, cast, get_args
 
 import httpx
 
@@ -39,6 +39,7 @@ from omnigent.harnesses.kimi_native.forwarder import (
     workdirs_for_kimi_sessions,
 )
 from omnigent.harnesses.kiro_native.session_forwarder import (
+    KiroConversationMessage,
     kiro_cli_sessions_dir,
     parse_kiro_jsonl_line,
 )
@@ -57,9 +58,11 @@ from omnigent.harnesses.opencode_native.client import (
 from omnigent.host.frames import IMPORT_SESSION_MAX_REASSEMBLED_CHARS
 from omnigent.onboarding.opencode_auth import opencode_db_path
 from omnigent.session_import.models import (
+    IMPORT_SOURCE_LABELS,
     MAX_IMPORT_ITEMS,
     ImportSource,
     LocalSessionImport,
+    SessionImportEmptyError,
     SessionImportNotFoundError,
     from_last_compaction,
     import_item_payload,
@@ -151,6 +154,89 @@ def _str_in(value: object, choices: frozenset[str] | set[str]) -> bool:
     fail the whole session; it only skips that record instead.
     """
     return isinstance(value, str) and value in choices
+
+
+@dataclasses.dataclass
+class TranscriptRead:
+    """What a loader saw while reading one session, for the empty-or-unreadable verdict.
+
+    A loader counts as it reads and hands the counts to :func:`raise_without_history`
+    only when it found no history, so "empty" is decided by what was read rather
+    than by what converted.
+    """
+
+    # Non-blank lines or rows seen.
+    nonblank: int = 0
+    # Lines that failed to decode as a JSON object, or records with a non-string
+    # role or type.
+    undecodable: int = 0
+    # Lines that decoded only with U+FFFD replacement (invalid UTF-8).
+    replaced: int = 0
+    # Records of a kind the loader neither imports nor lists as metadata.
+    unknown: int = 0
+    # A Codex base, or a Qwen/Pi parent, is missing, cyclic or duplicated.
+    unresolved_ancestry: bool = False
+    # A read error a lower layer would otherwise swallow.
+    os_error: OSError | None = None
+    # Whether the read reached the end. A read that stopped early can't prove a session empty.
+    complete: bool = True
+
+
+def raise_without_history(source: str, session_id: str, read: TranscriptRead) -> NoReturn:
+    """Raise why a session that converted to no importable item has none.
+
+    "Empty" needs positive evidence: the whole transcript was read and every record
+    was of a kind the loader knows holds no importable history. Anything else is
+    raised as the read failure it is, so a corrupt or unfamiliar transcript never
+    reads as "nothing to import".
+    """
+    label = IMPORT_SOURCE_LABELS.get(source, source)
+    if read.os_error is not None:
+        raise read.os_error
+    if read.unresolved_ancestry:
+        raise FileNotFoundError(f"{label} session {session_id!r} has a broken parent chain")
+    if read.undecodable:
+        raise json.JSONDecodeError(
+            f"{label} session {session_id!r} has undecodable records", "", 0
+        )
+    if read.replaced:
+        raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+    if read.unknown:
+        raise ValueError(f"{label} session {session_id!r} has records this version can't read")
+    if not read.complete:
+        raise OSError(f"{label} session {session_id!r} was not read to its end")
+    raise SessionImportEmptyError(f"{label} session {session_id!r} has no importable history")
+
+
+def _transcript_records(
+    path: Path, read: TranscriptRead
+) -> Iterator[tuple[str, dict[str, object]]]:
+    """Yield ``(line, record)`` for each JSON-object line of a JSONL transcript, counting the rest.
+
+    Opened in binary so invalid UTF-8 can be counted: text mode with replacement
+    hides it. A torn last line (no newline yet, as a live harness may still be
+    writing it) isn't counted as corrupt, and isn't counted as replaced either.
+    """
+    with path.open("rb") as handle:
+        for raw in handle:
+            if not raw.strip():
+                continue
+            read.nonblank += 1
+            complete = raw.endswith(b"\n")
+            try:
+                line = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                if complete:
+                    read.replaced += 1
+                line = raw.decode("utf-8", errors="replace")
+            try:
+                record = json.loads(line)
+            except ValueError:
+                record = None
+            if isinstance(record, dict):
+                yield line, record
+            elif complete:
+                read.undecodable += 1
 
 
 def _bounded_response_id(response_id: str) -> str:
@@ -824,6 +910,41 @@ def _claude_compaction_item(
     )
 
 
+# Record types a Claude transcript holds that import nothing. A transcript of only
+# these (and of user or assistant records the import drops) is an empty session.
+_CLAUDE_METADATA_TYPES = frozenset(
+    {
+        "system",
+        "progress",
+        "file-history-snapshot",
+        "attachment",
+        "custom-title",
+        "ai-title",
+        "summary",
+    }
+)
+_CLAUDE_MESSAGE_TYPES = frozenset({"user", "assistant"})
+
+
+def _claude_transcript_read(transcript_path: Path) -> TranscriptRead:
+    """Count a Claude transcript whose parser imported nothing from it.
+
+    The parser drops the records it can't decode without reporting them, so this
+    pass counts them. A sidechain record is content the import leaves out, not
+    evidence that the session is empty.
+    """
+    read = TranscriptRead()
+    for _, record in _transcript_records(transcript_path, read):
+        kind = record.get("type")
+        if not isinstance(kind, str):
+            read.undecodable += 1
+        elif kind in _CLAUDE_METADATA_TYPES:
+            continue
+        elif kind not in _CLAUDE_MESSAGE_TYPES or record.get("isSidechain") is True:
+            read.unknown += 1
+    return read
+
+
 def load_claude_session(
     session_id: str,
     *,
@@ -869,9 +990,7 @@ def load_claude_session(
     ]
     capped = _items_within_import_cap(items) if full_history else items
     if not capped:
-        raise SessionImportNotFoundError(
-            f"Claude Code session {session_id!r} has no importable history"
-        )
+        raise_without_history("claude", session_id, _claude_transcript_read(transcript_path))
     return LocalSessionImport(
         source="claude",
         external_session_id=session_id,
@@ -1254,16 +1373,13 @@ def _codex_thread_archived(
     return (home / "archived_sessions").resolve() in rollout_path.resolve().parents
 
 
-def _codex_rollout_records(path: Path) -> Iterator[dict[str, object]]:
-    """Yield a rollout's records that carry a dict ``payload``, skipping malformed lines."""
-    with path.open(encoding="utf-8", errors="replace") as handle:
-        for line in handle:
-            try:
-                record = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(record, dict) and isinstance(record.get("payload"), dict):
-                yield record
+def _codex_rollout_records(path: Path, read: TranscriptRead) -> Iterator[dict[str, object]]:
+    """Yield a rollout's records with a dict ``payload`` and a string type; count the others."""
+    for _, record in _transcript_records(path, read):
+        if isinstance(record.get("payload"), dict) and isinstance(record.get("type"), str):
+            yield record
+        else:
+            read.undecodable += 1
 
 
 def _codex_record_ordinal(record: dict[str, object], position: int) -> int:
@@ -1307,27 +1423,34 @@ def _codex_inherited_records(
     meta: dict[str, object],
     *,
     seen: set[str],
+    read: TranscriptRead,
 ) -> Iterator[dict[str, object]]:
     """Yield inherited rollout records oldest first; each cutoff is capped by its descendant's.
 
     ``history_base.thread_id`` names the base rollout, and ``seen`` holds rollout ids so a
-    cycle stops. Bases are looked up in ``homes`` in order, the fork's own home first.
+    cycle stops. Bases are looked up in ``homes`` in order, the fork's own home first. A
+    missing or cyclic base is recorded in ``read``, so a fork with nothing else to import
+    reads as unreadable rather than empty.
     """
     # (base rollout, cutoff, ordinal of its first record), nearest base first.
     lineage: list[tuple[Path, int, int]] = []
     base = _codex_history_base(meta)
-    while base is not None and base[0] not in seen:
+    while base is not None:
         base_id, end = base
+        if base_id in seen:
+            read.unresolved_ancestry = True
+            break
         seen.add(base_id)
         path = _codex_base_rollout(homes, rollouts, base_id)
         if path is None:
+            read.unresolved_ancestry = True
             break
         base = _codex_history_base(_codex_rollout_meta(path))
         # A fork numbers its own records from its cutoff, which a legacy line position omits.
         first_ordinal = base[1] if base is not None else 0
         lineage.append((path, min(end, lineage[-1][1]) if lineage else end, first_ordinal))
     for path, end, first_ordinal in reversed(lineage):
-        for position, record in enumerate(_codex_rollout_records(path), start=first_ordinal):
+        for position, record in enumerate(_codex_rollout_records(path, read), start=first_ordinal):
             # Paginated rollouts append records in ordinal order.
             if _codex_record_ordinal(record, position) >= end:
                 break
@@ -1369,8 +1492,15 @@ def _codex_compaction_item(payload: dict[str, object]) -> NewConversationItem | 
 
 def _codex_items_from_records(
     records: Iterable[dict[str, object]],
+    read: TranscriptRead,
 ) -> tuple[list[NewConversationItem], str | None]:
-    """Convert rollout records to items; also returns the last recorded cwd."""
+    """Convert rollout records to items; also returns the last recorded cwd.
+
+    Counts the records of an unknown kind, and a response item without a string
+    type or a message without a string role, in ``read``. A response item the import
+    doesn't convert (reasoning, a developer message, a tool call it can't read) is a
+    known kind, so it doesn't count as unknown.
+    """
     workspace: str | None = None
     turn_id = "history"
     items: list[NewConversationItem] = []
@@ -1390,10 +1520,31 @@ def _codex_items_from_records(
             if compaction is not None:
                 items.append(compaction)
         elif kind == "response_item":
+            if not isinstance(payload.get("type"), str) or (
+                payload.get("type") == "message" and not isinstance(payload.get("role"), str)
+            ):
+                read.undecodable += 1
+                continue
             item = _codex_response_item(payload, response_id=f"codex:{turn_id}")
             if item is not None:
                 items.append(item)
+        elif kind != "event_msg":
+            read.unknown += 1
     return items, workspace
+
+
+def _codex_has_visible_history(items: Sequence[NewConversationItem]) -> bool:
+    """Whether a Codex session has anything beyond its injected context.
+
+    Codex records hidden context (AGENTS.md, environment) as user messages before the
+    first prompt, so a session closed without one holds only those and would import as a
+    blank session. A compaction baseline counts as history even when its summary is hidden.
+    """
+    return any(
+        item.response_id == "codex:compaction"
+        or not (isinstance(item.data, MessageData) and item.data.is_meta)
+        for item in items
+    )
 
 
 # Session JSON the server reassembles for one import, less room for its fields besides items.
@@ -1442,7 +1593,8 @@ def load_codex_session(
         raise SessionImportNotFoundError(f"Codex session {session_id!r} was not found")
     thread_id, rollout_path, home, thread_row = located
 
-    own_records = _codex_rollout_records(rollout_path)
+    read = TranscriptRead()
+    own_records = _codex_rollout_records(rollout_path, read)
     first = next(own_records, None)
     meta: dict[str, object] = (
         cast(dict[str, object], first["payload"])
@@ -1455,13 +1607,14 @@ def load_codex_session(
         rollouts,
         meta,
         seen={own_ids[1] if own_ids is not None else thread_id},
+        read=read,
     )
     items, workspace = _codex_items_from_records(
-        chain(inherited, [] if first is None else [first], own_records)
+        chain(inherited, [] if first is None else [first], own_records), read
     )
     capped = _items_within_import_cap(items)
-    if not capped:
-        raise SessionImportNotFoundError(f"Codex session {session_id!r} has no importable history")
+    if not _codex_has_visible_history(capped):
+        raise_without_history("codex", session_id, read)
     return LocalSessionImport(
         source="codex",
         external_session_id=thread_id,
@@ -1471,6 +1624,11 @@ def load_codex_session(
         archived=_codex_thread_archived(home, thread_row, rollout_path),
         trimmed=len(capped) < len(items),
     )
+
+
+# Qwen record types that import nothing but a system notice. user and assistant
+# records are messages, and their conversion may still drop one.
+_QWEN_KNOWN_TYPES = frozenset({"user", "assistant", "system"})
 
 
 def _qwen_message_data(record: dict[str, object]) -> dict[str, object] | None:
@@ -1501,13 +1659,20 @@ def _qwen_message_data(record: dict[str, object]) -> dict[str, object] | None:
     return data
 
 
-def _qwen_active_branch(records: list[dict[str, object]]) -> list[dict[str, object]]:
-    """Return Qwen records on the current leaf's root-to-leaf path."""
+def _qwen_active_branch(
+    records: list[dict[str, object]], read: TranscriptRead
+) -> list[dict[str, object]]:
+    """Return Qwen records on the current leaf's root-to-leaf path.
+
+    A duplicate id, a cycle or a missing parent leaves no path to read; that is
+    recorded in ``read`` rather than read as an empty transcript.
+    """
     linked = [record for record in records if isinstance(record.get("uuid"), str)]
     if not linked or all("parentUuid" not in record for record in linked):
         return records
     by_id = {record["uuid"]: record for record in linked}
     if len(by_id) != len(linked):
+        read.unresolved_ancestry = True
         return []
 
     branch: list[dict[str, object]] = []
@@ -1516,6 +1681,7 @@ def _qwen_active_branch(records: list[dict[str, object]]) -> list[dict[str, obje
     while True:
         record_id = current["uuid"]
         if not isinstance(record_id, str) or record_id in seen:
+            read.unresolved_ancestry = True
             return []
         seen.add(record_id)
         branch.append(current)
@@ -1524,6 +1690,7 @@ def _qwen_active_branch(records: list[dict[str, object]]) -> list[dict[str, obje
             branch.reverse()
             return branch
         if not isinstance(parent_id, str) or parent_id not in by_id:
+            read.unresolved_ancestry = True
             return []
         current = by_id[parent_id]
 
@@ -1553,20 +1720,19 @@ def load_qwen_session(
         )
     transcript_path = matches[0]
 
+    read = TranscriptRead()
     records: list[dict[str, object]] = []
-    with transcript_path.open(encoding="utf-8", errors="replace") as handle:
-        for line in handle:
-            try:
-                record = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(record, dict):
-                continue
-            records.append(record)
+    for _, record in _transcript_records(transcript_path, read):
+        kind = record.get("type")
+        if not isinstance(kind, str):
+            read.undecodable += 1
+        elif kind not in _QWEN_KNOWN_TYPES:
+            read.unknown += 1
+        records.append(record)
 
     workspace: str | None = None
     items: list[NewConversationItem] = []
-    for record_number, record in enumerate(_qwen_active_branch(records), start=1):
+    for record_number, record in enumerate(_qwen_active_branch(records, read), start=1):
         if workspace is None:
             cwd = record.get("cwd")
             if isinstance(cwd, str) and cwd.strip():
@@ -1588,15 +1754,18 @@ def load_qwen_session(
             )
         )
     if not items:
-        raise SessionImportNotFoundError(
-            f"Qwen Code session {session_id!r} has no importable history"
-        )
+        raise_without_history("qwen", session_id, read)
     return LocalSessionImport(
         source="qwen",
         external_session_id=_qwen_session_locator(transcript_path),
         workspace=workspace,
         items=tuple(items),
     )
+
+
+# Kiro record kinds that import nothing: a tool-results record. Prompt and
+# AssistantMessage are messages, and the parser may still drop one.
+_KIRO_KNOWN_KINDS = frozenset({"Prompt", "AssistantMessage", "ToolResults"})
 
 
 def load_kiro_session(
@@ -1623,12 +1792,17 @@ def load_kiro_session(
         ) from exc
     workspace_value = metadata.get("cwd") if isinstance(metadata, dict) else None
     workspace = workspace_value.strip() if isinstance(workspace_value, str) else None
+    read = TranscriptRead()
+    messages: list[KiroConversationMessage] = []
     try:
-        messages = [
-            message
-            for line in transcript_path.read_text(encoding="utf-8", errors="replace").splitlines()
-            if (message := parse_kiro_jsonl_line(line)) is not None
-        ]
+        for line, record in _transcript_records(transcript_path, read):
+            kind = record.get("kind")
+            if not isinstance(kind, str):
+                read.undecodable += 1
+            elif kind not in _KIRO_KNOWN_KINDS:
+                read.unknown += 1
+            elif (message := parse_kiro_jsonl_line(line)) is not None:
+                messages.append(message)
     except OSError as exc:
         raise SessionImportNotFoundError(
             f"Kiro session {session_id!r} has an unreadable transcript"
@@ -1654,13 +1828,20 @@ def load_kiro_session(
         for message in messages
     )
     if not items:
-        raise SessionImportNotFoundError(f"Kiro session {session_id!r} has no importable history")
+        raise_without_history("kiro", session_id, read)
     return LocalSessionImport(
         source="kiro",
         external_session_id=session_id,
         workspace=workspace or None,
         items=items,
     )
+
+
+# Pi entry types that import nothing but a model or thinking-level change, plus the
+# header. A message, compaction or branch summary may still convert to nothing.
+_PI_KNOWN_TYPES = frozenset(
+    {"session", "message", "model_change", "thinking_level_change", "compaction", "branch_summary"}
+)
 
 
 def _pi_text(content: object) -> str:
@@ -1709,8 +1890,14 @@ def _pi_message_content(content: object, *, role: str) -> list[dict[str, object]
     return normalized
 
 
-def _pi_active_branch(records: list[dict[str, object]]) -> list[dict[str, object]]:
-    """Return Pi entries on the current leaf's root-to-leaf path."""
+def _pi_active_branch(
+    records: list[dict[str, object]], read: TranscriptRead
+) -> list[dict[str, object]]:
+    """Return Pi entries on the current leaf's root-to-leaf path.
+
+    A duplicate id, a cycle or a missing parent is recorded in ``read``, so the branch
+    reads as unreadable rather than empty.
+    """
     header = next((record for record in records if record.get("type") == "session"), {})
     version = header.get("version")
     if not isinstance(version, int) or version < 2:
@@ -1742,6 +1929,7 @@ def _pi_active_branch(records: list[dict[str, object]]) -> list[dict[str, object
         return entries
     by_id = {entry["id"]: entry for entry in entries}
     if len(by_id) != len(entries):
+        read.unresolved_ancestry = True
         return []
     branch: list[dict[str, object]] = []
     current = entries[-1]
@@ -1749,6 +1937,7 @@ def _pi_active_branch(records: list[dict[str, object]]) -> list[dict[str, object
     while True:
         entry_id = current["id"]
         if not isinstance(entry_id, str) or entry_id in seen:
+            read.unresolved_ancestry = True
             return []
         seen.add(entry_id)
         branch.append(current)
@@ -1757,6 +1946,7 @@ def _pi_active_branch(records: list[dict[str, object]]) -> list[dict[str, object
             branch.reverse()
             return branch
         if not isinstance(parent_id, str) or parent_id not in by_id:
+            read.unresolved_ancestry = True
             return []
         current = by_id[parent_id]
 
@@ -1979,15 +2169,15 @@ def load_pi_session(
     if len(matches) > 1:
         raise SessionImportNotFoundError(f"Pi session {session_id!r} is ambiguous across projects")
     transcript_path = matches[0]
+    read = TranscriptRead()
     records: list[dict[str, object]] = []
-    with transcript_path.open(encoding="utf-8", errors="replace") as handle:
-        for line in handle:
-            try:
-                record = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(record, dict):
-                records.append(record)
+    for _, record in _transcript_records(transcript_path, read):
+        kind = record.get("type")
+        if not isinstance(kind, str):
+            read.undecodable += 1
+        elif kind not in _PI_KNOWN_TYPES:
+            read.unknown += 1
+        records.append(record)
     header = next((record for record in records if record.get("type") == "session"), {})
     if header.get("id") != session_id:
         raise SessionImportNotFoundError(
@@ -1995,7 +2185,7 @@ def load_pi_session(
         )
     workspace_value = header.get("cwd")
     workspace = workspace_value.strip() if isinstance(workspace_value, str) else None
-    branch = _pi_active_branch(records)
+    branch = _pi_active_branch(records, read)
     entry_positions: dict[str, int] = {}
     items = tuple(
         item
@@ -2007,13 +2197,37 @@ def load_pi_session(
         )
     )
     if not items:
-        raise SessionImportNotFoundError(f"Pi session {session_id!r} has no importable history")
+        raise_without_history("pi", session_id, read)
     return LocalSessionImport(
         source="pi",
         external_session_id=session_id,
         workspace=workspace or None,
         items=items,
     )
+
+
+# Kimi wire rows that import nothing: usage and model records, and a prompt the
+# forwarder doesn't convert (not from the user, or blank).
+_KIMI_KNOWN_ROW_TYPES = frozenset({"usage.record", "llm.request", "turn.prompt"})
+
+
+def _kimi_transcript_read(wire_path: Path) -> TranscriptRead:
+    """Count a Kimi wire log whose forwarder imported nothing from it.
+
+    The forwarder swallows a read error and returns no items, so this pass reads the
+    log itself: the error is recorded instead of reported as an empty session.
+    """
+    read = TranscriptRead()
+    try:
+        for _, row in _transcript_records(wire_path, read):
+            kind = row.get("type")
+            if not isinstance(kind, str):
+                read.undecodable += 1
+            elif kind not in _KIMI_KNOWN_ROW_TYPES:
+                read.unknown += 1
+    except OSError as exc:
+        read.os_error = exc
+    return read
 
 
 def load_kimi_session(
@@ -2061,7 +2275,7 @@ def load_kimi_session(
         if item.kind == "message"
     )
     if not items:
-        raise SessionImportNotFoundError(f"Kimi session {session_id!r} has no importable history")
+        raise_without_history("kimi", session_id, _kimi_transcript_read(wire_path))
     return LocalSessionImport(
         source="kimi",
         external_session_id=session_id,
@@ -2165,10 +2379,18 @@ def _opencode_message_items(
     message: dict[str, object],
     *,
     message_number: int,
+    read: TranscriptRead,
 ) -> tuple[NewConversationItem, ...]:
-    """Normalize one v2 ``Session.Message.Info`` while preserving content order."""
+    """Normalize one v2 ``Session.Message.Info`` while preserving content order.
+
+    What it doesn't import is counted in ``read``: an assistant block of a type it doesn't
+    map is unknown, and a message or block without a string type is undecodable.
+    """
     message_type = message.get("type")
-    if not isinstance(message_type, str) or message_type not in {"user", "assistant"}:
+    if not isinstance(message_type, str):
+        read.undecodable += 1
+        return ()
+    if message_type not in {"user", "assistant"}:
         return ()
     message_id = message.get("id")
     native_id = message_id if isinstance(message_id, str) and message_id else str(message_number)
@@ -2218,15 +2440,20 @@ def _opencode_message_items(
     blocks = message.get("content")
     for block in blocks if isinstance(blocks, list) else []:
         if not isinstance(block, dict):
+            read.undecodable += 1
             continue
         block_type = block.get("type")
-        if block_type == "text":
+        if not isinstance(block_type, str):
+            read.undecodable += 1
+        elif block_type == "text":
             text = block.get("text")
             if isinstance(text, str) and text:
                 pending_text.append({"type": "output_text", "text": text})
         elif block_type == "tool":
             flush_text()
             items.extend(_opencode_tool_items(block, response_id=response_id))
+        else:
+            read.unknown += 1
     flush_text()
     return tuple(items)
 
@@ -2253,23 +2480,24 @@ def load_opencode_session(session_id: str) -> LocalSessionImport:
     if not _is_safe_opencode_import_session_id(session_id):
         raise SessionImportNotFoundError(f"OpenCode session {session_id!r} was not found")
     session, messages = _run_opencode_import(_fetch_opencode_session(session_id))
-    items = tuple(
-        item
-        for message_number, message in enumerate(messages, start=1)
-        if isinstance(message, dict)
-        for item in _opencode_message_items(message, message_number=message_number)
-    )
-    if not items:
-        raise SessionImportNotFoundError(
-            f"OpenCode session {session_id!r} has no importable history"
+    read = TranscriptRead()
+    converted: list[NewConversationItem] = []
+    for message_number, message in enumerate(messages, start=1):
+        if not isinstance(message, dict):
+            read.undecodable += 1
+            continue
+        converted.extend(
+            _opencode_message_items(message, message_number=message_number, read=read)
         )
+    if not converted:
+        raise_without_history("opencode", session_id, read)
     workspace = session.directory.strip() if session.directory else None
     native_title = session.title.strip() if session.title and session.title.strip() else None
     return LocalSessionImport(
         source="opencode",
         external_session_id=session_id,
         workspace=workspace or None,
-        items=items,
+        items=tuple(converted),
         native_title=native_title,
     )
 

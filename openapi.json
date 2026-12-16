@@ -4631,7 +4631,7 @@
         "type": "object"
       },
       "ImportFailureRef": {
-        "description": "One session that could not be imported, with a user-facing reason.\n\n`external_session_id` / `source` name the source session when known (a\nhost that reports only a count leaves them `None`); `reason` explains the\nfailure so the UI can show it instead of an anonymous \"N failed\". Also the\nshape of each `{\"event\": \"failed\", ...}` line on the stream endpoint.",
+        "description": "One session that could not be imported, with a user-facing reason.\n\n`external_session_id` / `source` name the source session when known (a\nhost that reports only a count leaves them `None`); `reason` explains the\nfailure so the UI can show it instead of an anonymous \"N failed\". Also the\nshape of each `{\"event\": \"failed\", ...}` line on the stream endpoint, and of\neach skipped session (`{\"event\": \"skipped\", ...}`, code `session_empty`): one\nthat wasn't imported because it has no history.",
         "properties": {
           "code": {
             "default": "session_unreadable",
@@ -4659,6 +4659,17 @@
               }
             ],
             "title": "External Session Id"
+          },
+          "read_failure": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Read Failure"
           },
           "reason": {
             "title": "Reason",
@@ -5278,6 +5289,19 @@
               "$ref": "#/components/schemas/ImportedSessionRef"
             },
             "title": "Sessions",
+            "type": "array"
+          },
+          "skipped": {
+            "default": 0,
+            "format": "int64",
+            "title": "Skipped",
+            "type": "integer"
+          },
+          "skipped_sessions": {
+            "items": {
+              "$ref": "#/components/schemas/ImportFailureRef"
+            },
+            "title": "Skipped Sessions",
             "type": "array"
           }
         },
