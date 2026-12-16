@@ -280,6 +280,7 @@ _SESSION_COMPACT_WITHDRAW_TIMEOUT_S = 5.0
 _SIGN_IN_HOLD_MAX_S = 8 * 60.0
 # Refusals one sign-in wait absorbs; a pane that keeps asking after it looked ready fails.
 _SIGN_IN_HOLD_MAX_REPEATS = 3
+_SESSION_SNAPSHOT_RETRY_DELAYS_S = (0.5, 1.5)
 
 
 @dataclasses.dataclass
@@ -2973,9 +2974,27 @@ def create_runner_app(
             wrapper_label: str | None = None
             harness: str | None = None
             try:
-                resp = await server_client.get(
-                    f"/v1/sessions/{session_id}", params=_SESSION_METADATA_PARAMS
-                )
+                from omnigent.util.http_retry import wait_out_rate_limits
+
+                resp: httpx.Response | None = None
+                for retry_delay_s in (*_SESSION_SNAPSHOT_RETRY_DELAYS_S, None):
+                    try:
+                        resp = await wait_out_rate_limits(
+                            lambda: server_client.get(
+                                f"/v1/sessions/{session_id}",
+                                params=_SESSION_METADATA_PARAMS,
+                            )
+                        )
+                    except httpx.TransportError:
+                        if retry_delay_s is None:
+                            raise
+                        await asyncio.sleep(retry_delay_s)
+                        continue
+                    if resp.status_code in {502, 503, 504} and retry_delay_s is not None:
+                        await asyncio.sleep(retry_delay_s)
+                        continue
+                    break
+                assert resp is not None
                 status_code = resp.status_code
                 if resp.status_code == 200:
                     body = resp.json()
