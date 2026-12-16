@@ -1705,22 +1705,83 @@ def test_supervise_forwarder_resume_does_not_finish_a_just_started_turn(
     )
 
 
+@pytest.mark.parametrize(
+    ("active_turn_id", "turns", "live_end", "expected_statuses", "expected_active"),
+    [
+        (
+            "turn_new",
+            [
+                {"id": "turn_old", "status": "completed", "items": []},
+                {"id": "turn_new", "status": "completed", "items": []},
+            ],
+            False,
+            [],
+            "turn_new",
+        ),
+        (
+            "turn_old",
+            [
+                {"id": "turn_old", "status": "completed", "items": []},
+                {"id": "turn_new", "status": "completed", "items": []},
+            ],
+            False,
+            [("idle", "codex_turn_old")],
+            None,
+        ),
+        (
+            "turn_old",
+            [
+                {"id": "turn_old", "status": "completed", "items": []},
+                {"id": "turn_new", "status": "inProgress", "items": []},
+            ],
+            True,
+            [("running", "codex_turn_new"), ("idle", "codex_turn_new")],
+            None,
+        ),
+        (
+            "turn_old",
+            [
+                {"id": "turn_old", "status": "completed", "items": []},
+                {"id": "turn_new", "status": "failed", "items": []},
+            ],
+            False,
+            [("failed", "codex_turn_new")],
+            None,
+        ),
+        (
+            "turn_old",
+            [{"id": "turn_new", "status": "completed", "items": []}],
+            False,
+            [],
+            "turn_old",
+        ),
+    ],
+    ids=[
+        "newer-live-turn",
+        "newer-turn-completed",
+        "newer-turn-in-progress",
+        "newer-turn-failed",
+        "recovery-turn-unlisted",
+    ],
+)
 def test_resume_terminal_status_closes_only_the_recovered_turn(
     tmp_path: Path,
+    active_turn_id: str,
+    turns: list[dict[str, Any]],
+    live_end: bool,
+    expected_statuses: list[tuple[str, str]],
+    expected_active: str | None,
 ) -> None:
-    """A reconnect must not close a newer turn that started live during recovery.
+    """A reconnect closes the recovered turn without closing newer live work.
 
     While recovering a persisted interrupted turn (``replay_from_turn_id``), a
     newer turn can start live and advance ``active_turn_id``. If that newer turn
     also appears terminal in the resume payload (the same MCP-startup artifact),
-    the forwarder must not publish its terminal edge or clear its active id: the
-    live event stream still owns it. Backfill closes only the recovered turn.
+    the live event stream still owns it. When no live start advanced the bridge,
+    a newer listed turn (e.g. one sent from the Terminal during the reconnect)
+    proves the recovered turn ended, so the session must not stay running.
     """
-    _write_forwarder_bridge(tmp_path, active_turn_id="turn_new", thread_id="thread_123")
-    turns = [
-        {"id": "turn_old", "status": "completed", "items": []},
-        {"id": "turn_new", "status": "completed", "items": []},
-    ]
+    _write_forwarder_bridge(tmp_path, active_turn_id=active_turn_id, thread_id="thread_123")
     posted: list[dict[str, Any]] = []
 
     async def run() -> None:
@@ -1731,18 +1792,22 @@ def test_resume_terminal_status_closes_only_the_recovered_turn(
                 response={"result": {"thread": {"id": "thread_123", "turns": turns}}},
                 replay_from_turn_id="turn_old",
             )
+            if live_end:
+                await codex_native_forwarder._handle_event(
+                    client,
+                    **_forwarder_context(client, tmp_path),
+                    event=_completed_event("turn_new", thread_id="thread_123"),
+                    expected_thread_id="thread_123",
+                )
 
     asyncio.run(run())
 
     status_edges = [
-        payload for payload in posted if payload.get("type") == "external_session_status"
+        (payload["data"]["status"], payload["data"].get("response_id"))
+        for payload in posted
+        if payload.get("type") == "external_session_status"
     ]
-    assert not status_edges, (
-        "forwarder closed a newer live turn from resume metadata while "
-        f"recovering turn_old; posted={posted}"
-    )
+    assert status_edges == expected_statuses, f"posted={posted}"
     state = read_bridge_state(tmp_path)
     assert state is not None
-    assert state.active_turn_id == "turn_new", (
-        "recovering turn_old must not clear the newer live turn's active id"
-    )
+    assert state.active_turn_id == expected_active

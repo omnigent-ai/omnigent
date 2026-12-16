@@ -1,6 +1,6 @@
 // Reviews sent through the session's host, where this Mac can't send them: a comment review at
 // EDIT, approve and request changes for the owner. The host answers without the review's id, so
-// each send keeps the account's state before it, for Check Again (`hostReviewCheck.ts`).
+// each send keeps the account's state before it, for Check again (`hostReviewCheck.ts`).
 
 import { type CodeHostPullRequest, parseCodeHostPullRequestUrl } from "@/lib/codeHosts";
 import { hostWrite } from "@/lib/hostPullRequestWrites";

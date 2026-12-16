@@ -16,10 +16,36 @@ interface PreviewDocument {
 
 export type PreviewRpc = (method: SpaceMethod, params: Record<string, unknown>) => Promise<unknown>;
 
-export function createPreviewRpc(now: () => string = () => new Date().toISOString()): PreviewRpc {
+/** The records a preview starts with, by collection. */
+export type PreviewRecords = Record<string, { id: string; value: unknown }[]>;
+
+export function createPreviewRpc(
+  now: () => string = () => new Date().toISOString(),
+  seed: PreviewRecords = {},
+): PreviewRpc {
   const collections = new Map<string, Map<string, PreviewDocument>>();
   let counter = 0;
   const copy = (document: PreviewDocument) => structuredClone(document);
+  for (const [name, records] of Object.entries(seed)) {
+    const at = now();
+    collections.set(
+      name,
+      new Map(
+        records.map((record) => [
+          record.id,
+          {
+            id: record.id,
+            value: structuredClone(record.value),
+            version: "v0",
+            created_at: at,
+            updated_at: at,
+            created_by: "preview",
+            updated_by: "preview",
+          },
+        ]),
+      ),
+    );
+  }
   return async (method, params) => {
     const name = String(params.collection);
     const documents = collections.get(name) ?? new Map<string, PreviewDocument>();
@@ -31,14 +57,28 @@ export function createPreviewRpc(now: () => string = () => new Date().toISOStrin
         return existing ? copy(existing) : null;
       case "data.v1.list": {
         const limit = typeof params.limit === "number" ? params.limit : 100;
+        const all = [...documents.values()];
+        // A cursor names the last record a page returned; a missing one (deleted meanwhile) ends the list.
+        const after =
+          typeof params.cursor === "string"
+            ? all.findIndex((document) => document.id === params.cursor) + 1 || all.length
+            : 0;
+        const page = all.slice(after, after + limit);
+        const more = after + limit < all.length && page.length > 0;
         return {
-          items: [...documents.values()].slice(0, limit).map(copy),
-          next_cursor: null,
+          items: page.map(copy),
+          next_cursor: more ? page[page.length - 1].id : null,
         };
       }
       case "data.v1.create": {
         counter += 1;
-        const recordId = id ?? `preview-${counter}`;
+        // A generated ID skips any a seeded record already holds.
+        let recordId = id;
+        while (recordId === undefined) {
+          const candidate = `preview-${counter}`;
+          if (!documents.has(candidate)) recordId = candidate;
+          else counter += 1;
+        }
         if (documents.has(recordId)) {
           throw new BridgeError("CONFLICT", "A record with that ID already exists.");
         }

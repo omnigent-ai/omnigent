@@ -43,17 +43,16 @@ function commands(intent: WorkingCopyBaseIntent, branchPointReason: string | nul
   ): WorkingCopyBaseCommand => ({
     id,
     label,
-    name: label.charAt(0) + label.slice(1).toLowerCase(),
     checked: choice ? intent === choice : undefined,
     unavailableReason: id === "compare-branch-point" ? branchPointReason : null,
     run: vi.fn(),
   });
   return [
     make("compare-automatic", "Automatic", "automatic"),
-    make("compare-head", "Uncommitted Changes", "head"),
-    make("compare-branch-point", "All Branch Changes", "branch-point"),
-    make("compare-last-commit", "Last Commit"),
-    make("refresh-changes", "Refresh Changes"),
+    make("compare-head", "Uncommitted changes", "head"),
+    make("compare-branch-point", "All branch changes", "branch-point"),
+    make("compare-last-commit", "Last commit"),
+    make("refresh-changes", "Refresh changes"),
   ];
 }
 

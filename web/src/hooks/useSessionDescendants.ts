@@ -1,14 +1,16 @@
 // A session's whole sub-agent tree, read level by level for the Pull Requests list's sub-agent rows.
 
 import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { useMemo } from "react";
 
 import {
   type ChildSessionInfo,
   type ChildSessionsResponse,
   type ChildSessionWire,
+  childSessionInfoFromWire,
   isStaleCursorResponse,
   MAX_TREE_DEPTH,
-  parseChildSessionError,
+  treePollMs,
 } from "@/hooks/useChildSessions";
 import { authenticatedFetch } from "@/lib/identity";
 import { setSessionParent } from "@/lib/sessionHost";
@@ -18,22 +20,6 @@ import {
   classifySubAgentReadError,
 } from "@/lib/subAgentPullRequestDiagnostics";
 
-function childSessionInfoFromWire(row: ChildSessionWire): ChildSessionInfo {
-  return {
-    id: row.id,
-    title: row.title,
-    task_summary: row.task_summary ?? null,
-    tool: row.tool,
-    session_name: row.session_name,
-    labels: row.labels ?? {},
-    current_task_status: row.current_task_status,
-    last_task_error: parseChildSessionError(row.last_task_error),
-    busy: row.busy,
-    last_message_preview: row.last_message_preview ?? null,
-    pending_elicitations_count: row.pending_elicitations_count ?? 0,
-    routed_model: row.routed_model ?? null,
-  };
-}
 /** Sub-agents a session's pull request list reads at once, at most. */
 export const SUB_AGENT_LIST_CAP = 1000;
 /** One sub-agent in a session's tree, with the session that spawned it. */
@@ -246,6 +232,7 @@ async function listSessionDescendants(
  * @param rootId - The viewed session, e.g. `"conv_root"`; `null` disables the query.
  * @param options.enabled - False skips the request, such as while the list is off screen.
  * @param options.pollMs - Refetch interval in milliseconds, paused while the tab is hidden.
+ * @param options.origin - What reads the tree, named when a read fails.
  */
 export function useSessionDescendants(
   rootId: string | null,
@@ -253,7 +240,11 @@ export function useSessionDescendants(
     enabled = true,
     pollMs,
     origin = "list",
-  }: { enabled?: boolean; pollMs?: number | null; origin?: "list" | "open" | "composer" } = {},
+  }: {
+    enabled?: boolean;
+    pollMs?: number | null;
+    origin?: "list" | "open" | "composer" | "panel";
+  } = {},
 ) {
   const sessionId = isTempConvId(rootId) ? null : rootId;
   const queryClient = useQueryClient();
@@ -286,4 +277,33 @@ export function useSessionDescendants(
     retry: false,
     refetchInterval: pollMs ?? false,
   });
+}
+
+/** Which rows of a session's tree have sub-agents of their own, as far as one tree listing says. */
+export interface SubAgentParents {
+  /** Ids the listing shows with sub-agents. Empty until it answers. */
+  ids: ReadonlySet<string>;
+  /** The listing failed or stopped at its cap, so a row outside `ids` may still have some. */
+  incomplete: boolean;
+}
+
+/**
+ * The rows of a session's tree that have sub-agents of their own, from one tree listing, so a
+ * tree view requests a row's children only when it has some instead of once per row. Polls at
+ * the host's tree interval, when one is set.
+ *
+ * @param rootId - Root of the tree, e.g. `"conv_root"`; `null` disables the listing.
+ */
+export function useSubAgentParents(rootId: string | null): SubAgentParents {
+  const { data, isError } = useSessionDescendants(rootId, {
+    pollMs: treePollMs(),
+    origin: "panel",
+  });
+  return useMemo(
+    () => ({
+      ids: new Set(data?.rows.filter((row) => row.depth > 1).map((row) => row.parentId)),
+      incomplete: isError || data?.truncated === true,
+    }),
+    [data, isError],
+  );
 }

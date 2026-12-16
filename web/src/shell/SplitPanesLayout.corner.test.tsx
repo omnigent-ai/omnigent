@@ -28,7 +28,6 @@ const T_SPLIT: TerminalSplitState = {
 function setup({
   split = T_SPLIT,
   zoomedKey = null as string | null,
-  cards = false,
   withStrip = false,
   sizing = (() => null) as () => PaneSizing | null,
 } = {}) {
@@ -53,7 +52,6 @@ function setup({
         zoomedKey={zoomed}
         onUnzoom={() => {}}
         sizing={sizing}
-        cards={cards}
         strip={withStrip ? { paneOf: (key) => ({ name: key, commands: null }) } : undefined}
       />
     );
@@ -93,8 +91,8 @@ afterEach(() => {
 });
 
 describe("a split's divider corner", () => {
-  it.each([false, true])("drags both dividers at once, saved as one change (cards %s)", (cards) => {
-    const { onResize } = setup({ cards });
+  it("drags both dividers at once, saved as one change", () => {
+    const { onResize } = setup();
     const [corner] = corners();
     expect(corners()).toHaveLength(1);
     expect(corner).toHaveStyle({ left: "calc(40% - 6px)", top: "calc(50% - 6px)" });
@@ -387,24 +385,8 @@ describe("a split's divider corner", () => {
     expect(corners()).toHaveLength(0);
   });
 
-  it("draws no resize hint between floating panes, as the sidebars' edges don't, but shows focus", () => {
+  it("draws a hover line on the dividers and a dot on the corner", () => {
     const line = (divider: HTMLElement) => divider.firstElementChild as HTMLElement;
-    setup({ cards: true, withStrip: true });
-    const dividers = screen.getAllByTestId("terminal-split-divider");
-    expect(dividers).toHaveLength(2);
-    for (const divider of dividers) {
-      expect(line(divider).className).not.toMatch(/group-hover:/);
-      // The keyboard's focus still shows where it is.
-      expect(line(divider).className).toMatch(/group-focus-visible:bg-ring/);
-    }
-    expect(dividers.map((divider) => divider.className)).toEqual([
-      expect.stringMatching(/cursor-col-resize/),
-      expect.stringMatching(/cursor-row-resize/),
-    ]);
-    expect(corners()).toHaveLength(1);
-    expect(screen.queryByTestId("terminal-split-corner-dot")).toBeNull();
-    cleanup();
-    // Panes that meet at a drawn line keep its hover, and the corner its dot.
     setup({ withStrip: true });
     for (const divider of screen.getAllByTestId("terminal-split-divider")) {
       expect(line(divider).className).toMatch(/group-hover:bg-ring/);

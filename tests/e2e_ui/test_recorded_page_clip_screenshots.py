@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import asyncio
 import io
-import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -27,6 +26,8 @@ _PAGE = """<html><body style="margin:0;background:#1d4ed8;color:#fff;font:32px m
 setInterval(()=>{document.getElementById('tick').textContent=String(++n)},50)</script>
 </body></html>"""
 _CLIP = {"x": 40, "y": 40, "width": 160, "height": 48}
+# Enough back-to-back clipped screenshots to overlap many screencast frames.
+_PROBES = 25
 _PAGE_BLUE = (0x1D, 0x4E, 0xD8)
 # Playwright pads screencast frames smaller than the video onto this grey.
 _PAD_GREY = (128, 128, 128)
@@ -54,17 +55,11 @@ def test_clip_probes_keep_the_recording_intact(browser: Browser, tmp_path: Path)
 
     # Poll the probe back-to-back, the way a renderer-corruption test watches a
     # region of the terminal for the whole flood.
-    probes = 0
-    deadline = time.monotonic() + 3.0
-    while time.monotonic() < deadline:
+    for _ in range(_PROBES):
         shot = Image.open(io.BytesIO(page.screenshot(clip=_CLIP)))
         assert shot.size == (_CLIP["width"], _CLIP["height"])
-        probes += 1
     page.wait_for_timeout(500)
     context.close()
-    assert probes > 20, (
-        f"only {probes} probes in 3s; the probe loop is not exercising the recorder"
-    )
 
     video = next(record_dir.glob("*.webm"))
     frames = extract_frames(video, tmp_path / "frames")

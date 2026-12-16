@@ -172,3 +172,23 @@ describe("isJsonDocumentValue", () => {
     expect(isJsonDocumentValue(value)).toBe(false);
   });
 });
+
+describe("parseFrameMessage watch marker", () => {
+  const base = {
+    v: 1,
+    kind: "request",
+    id: "r1",
+    method: "data.v1.list",
+    params: { collection: "c" },
+  };
+
+  it("carries watch: true and refuses any other value", () => {
+    expect(parseFrameMessage({ ...base, watch: true })).toMatchObject({
+      ok: true,
+      message: { watch: true },
+    });
+    expect(parseFrameMessage(base)).not.toMatchObject({ message: { watch: true } });
+    expect(parseFrameMessage({ ...base, watch: false }).ok).toBe(false);
+    expect(parseFrameMessage({ ...base, watch: "yes" }).ok).toBe(false);
+  });
+});

@@ -86,6 +86,14 @@ export function useSessionControlSlotRef(
   );
 }
 
+/** Whether the session's `slot` is offered now, for example by an open Open session menu. */
+export function useSessionControlSlotOffered(
+  sessionId: string | null,
+  slot: SessionControlSlot,
+): boolean {
+  return useSessionControlSlot(sessionId, slot) !== null;
+}
+
 function useSessionControlSlot(
   sessionId: string | null,
   slot: SessionControlSlot | undefined,
@@ -102,16 +110,20 @@ function useSessionControlSlot(
 export function MobileHeaderControlPortal({
   sessionId,
   popoverSlot,
+  inPlace = true,
   children,
 }: {
   sessionId: string | null;
   popoverSlot?: SessionControlSlot;
+  /** False renders it only in the popover's slot, as when the composer itself is elsewhere. */
+  inPlace?: boolean;
   children: ReactNode;
 }) {
   const context = useContext(MobileHeaderControlsContext);
   const isMobile = useIsMobileViewport();
   const slot = useSessionControlSlot(sessionId, popoverSlot);
   if (slot) return createPortal(children, slot);
+  if (!inPlace) return null;
   const target = context?.target;
   if (!isMobile || !target || target.sessionId !== sessionId) return children;
   return createPortal(children, target.element);

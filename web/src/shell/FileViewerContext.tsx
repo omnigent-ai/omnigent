@@ -70,6 +70,8 @@ interface FileViewerContextType {
    * `openGithubTab` exists, such as a grid pane.
    */
   showPullRequests?: (target: PullRequestsTarget, options: ShowPullRequestsOptions) => void;
+  /** This chat's workspace sidebar shows each pull request in its own tab (Pull Requests v2). */
+  showsPullRequestTabs?: boolean;
   /** Show a host-absolute folder in the Files tree; absent where no Files panel exists. */
   openFolder?: (absolutePath: string) => void;
   /**
@@ -96,6 +98,8 @@ interface FileViewerContextType {
    * against {@link workspaceRoot}. Null when unknown.
    */
   workspaceHome: string | null;
+  /** Whether this session's managed sandbox can be resumed from the web. */
+  sandboxResumable?: boolean;
   /** Host running the session, so desktop-only file actions can check it is this machine. */
   sessionHostId?: string | null;
 }
@@ -121,6 +125,11 @@ export function useFolderOpener(): ((absolutePath: string) => void) | null {
  */
 export function useOpenGithubTab(): ((prUrl?: string) => void) | null {
   return useContext(FileViewerContext)?.openGithubTab ?? null;
+}
+
+/** Whether this chat's workspace sidebar shows each pull request in its own tab. */
+export function useShowsPullRequestTabs(): boolean {
+  return useContext(FileViewerContext)?.showsPullRequestTabs ?? false;
 }
 
 /** Show a session's pull requests from this chat; falls back to `openGithubTab` where that's all there is. */
@@ -169,4 +178,9 @@ export function useFileViewerConversationId(): string | undefined {
 export function useWorkspacePaths(): { root: string | null; home: string | null } {
   const ctx = useContext(FileViewerContext);
   return { root: ctx?.workspaceRoot ?? null, home: ctx?.workspaceHome ?? null };
+}
+
+/** Whether an unavailable workspace can be brought back by an explicit file action. */
+export function useWorkspaceSandboxResumable(): boolean {
+  return useContext(FileViewerContext)?.sandboxResumable ?? false;
 }

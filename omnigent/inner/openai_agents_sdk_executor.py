@@ -121,6 +121,22 @@ ToolResult: TypeAlias = Any  # type: ignore[explicit-any]
 ToolArgs: TypeAlias = dict[str, Any]  # type: ignore[explicit-any]
 
 
+def _tool_output_text(value: object) -> str:
+    """Render a tool result as the text the model reads in a function call output.
+
+    The Agents SDK passes a non-string return value through ``str()``, which gives a
+    Python repr (single quotes, ``True``, ``None``). Strings pass through; other values
+    are JSON. The SDK also keeps the callback's return value for result classification,
+    which parses this same JSON, so the text must not drop any classifying field.
+
+    :param value: Tool executor result, e.g. ``{"space": {...}}`` or ``{"error": "..."}``.
+    :returns: Text for the model.
+    """
+    if isinstance(value, str):
+        return value
+    return json.dumps(value, default=str, ensure_ascii=False)
+
+
 def _normalize_responses_items_for_chat(
     items: list[_JsonObject],
 ) -> list[_JsonObject]:
@@ -1654,7 +1670,7 @@ class OpenAIAgentsSDKExecutor(Executor):
                 _tool_name: str = tool_name,
             ) -> ToolResult:
                 if self._tool_executor is None:
-                    return {"error": f"No tool executor for '{_tool_name}'"}
+                    return _tool_output_text({"error": f"No tool executor for '{_tool_name}'"})
 
                 try:
                     args = json.loads(input_json) if input_json else {}
@@ -1664,7 +1680,7 @@ class OpenAIAgentsSDKExecutor(Executor):
                 result = self._tool_executor(_tool_name, args)
                 if hasattr(result, "__await__"):
                     result = await result  # type: ignore[assignment]
-                return result
+                return _tool_output_text(result)
 
             sdk_tools.append(
                 agents_sdk.FunctionTool(

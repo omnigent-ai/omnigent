@@ -14,14 +14,12 @@ import {
   pendingHoldsOf,
 } from "@/pullRequestReviews/pendingReviewChanges";
 import { pendingSubmitsOf } from "@/pullRequestReviews/reviewSubmit";
+import { looksLikeGitHubLogin } from "@/lib/githubLogin";
 import type { PullRequestInfo } from "@/newPullRequestPage/hooks/usePullRequests";
 
-/** GitHub's login format: letters, digits and single inner hyphens, at most 39 characters. */
-const GITHUB_LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/;
-
-/** `login` where it is a well-formed GitHub login, else null, which the page shows as unknown. */
+/** `login` where it has a GitHub login's shape, else null, which the page shows as unknown. */
 export function shownLogin(login: string | null | undefined): string | null {
-  return typeof login === "string" && GITHUB_LOGIN.test(login) ? login : null;
+  return typeof login === "string" && looksLikeGitHubLogin(login) ? login : null;
 }
 
 /** A repository as the host saves its account: its host and `owner/name`, any case. */
@@ -90,6 +88,8 @@ export function forgetRepositoryAccounts(
 function withoutAccount(info: PullRequestInfo): PullRequestInfo {
   return {
     ...info,
+    // The next answer is the new account's: it shows even without the PR.
+    account_changed: true,
     ...(info.selected_account !== undefined ? { selected_account: null } : {}),
     ...(info.auth ? { auth: { ...info.auth, selected_account: null } } : {}),
   };

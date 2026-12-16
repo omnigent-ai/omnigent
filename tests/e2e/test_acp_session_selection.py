@@ -237,8 +237,16 @@ def test_acp_choice_is_resolved_on_runner(
     acp_server: tuple[httpx.Client, str, Path, bool], override: str, expected: str | None
 ) -> None:
     client, runner_id, launches, has_model_policy = acp_server
-    agents = client.get("/v1/agents").json()["data"]
-    agent = next(a for a in agents if a["name"] == "selection")
+    after: str | None = None
+    while True:
+        listed = client.get("/v1/agents", params={"after": after} if after else {})
+        listed.raise_for_status()
+        page = listed.json()
+        agent = next((agent for agent in page["data"] if agent["name"] == "selection"), None)
+        if agent is not None:
+            break
+        assert page["has_more"] and page["last_id"] != after, page
+        after = page["last_id"]
     before = launches.read_text() if launches.exists() else ""
     response = client.post(
         "/v1/sessions",

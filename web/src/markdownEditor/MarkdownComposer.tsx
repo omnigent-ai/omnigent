@@ -60,7 +60,7 @@ export interface MarkdownComposerProps {
   /** ⌘↵, the ⌘K row and the caller's own button all submit through the caller's guards. */
   onSubmit: () => void;
   onCancel?: () => void;
-  /** The ⌘K submit row's label, such as "Save Description". */
+  /** The ⌘K submit row's label, such as "Save description". */
   submitLabel: string;
   /** What ⌘↵ does, for the footer's hint: "comment", "reply", "save". */
   submitVerb: string;

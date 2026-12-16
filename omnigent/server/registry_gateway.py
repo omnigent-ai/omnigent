@@ -42,10 +42,9 @@ async def registry_tools(
             definitions = await gateway_backend(registry, request.app.state).list_tools(
                 service, user
             )
+            allowed = service.allowed_tool_names(config.tools)
             for tool in definitions:
-                if tool.name in service.tools and (
-                    config.tools is None or tool.name in config.tools
-                ):
+                if tool.name in allowed:
                     tools.append(
                         {
                             **tool.model_dump(by_alias=True, exclude_none=True),

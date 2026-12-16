@@ -199,7 +199,7 @@ function choiceName(
 ): string | null {
   if (choice === null) return null;
   if (choice === "custom") return CUSTOM_COMPARISON;
-  return command(commands, choice)?.name ?? null;
+  return command(commands, choice)?.label ?? null;
 }
 
 function command(
@@ -301,7 +301,7 @@ function quickChoicesFor(
     return [
       {
         id,
-        label: shared.name,
+        label: shared.label,
         description: QUICK_DESCRIPTIONS[id](ref),
         active: settled && shown === id,
         unavailableReason: shared.unavailableReason,
