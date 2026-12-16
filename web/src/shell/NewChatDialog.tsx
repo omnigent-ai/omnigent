@@ -5159,6 +5159,46 @@ function NewChatLandingContent({
     ).some((option) => option.value === projectDefaultEffort)
       ? projectDefaultEffort
       : null;
+  // Host-catalog harnesses (native agy, Grok Build) restore only their model, and
+  // leaving one clears it so its id can't ride into the next harness's launch. Runs
+  // before the native seed below, which then sets the next harness's own model.
+  const previousHostCatalogHarness = useRef<string | null>(null);
+  useEffect(() => {
+    const previous = previousHostCatalogHarness.current;
+    previousHostCatalogHarness.current = hostCatalogHarness;
+    if (hostCatalogHarness === null || sandboxSelected) {
+      if (previous !== null) {
+        setPickedModel("");
+        setPickedEffort("");
+      }
+      return;
+    }
+    const edited =
+      pickerEdits?.agentId === effectiveAgentId && pickerEdits.harness === hostCatalogHarness
+        ? pickerEdits.options
+        : {};
+    const stored = { ...readRememberedHarnessOptions(hostCatalogHarness), ...edited };
+    setPickedModel(
+      stored.model != null && hostCatalogModelOptions.some((model) => model.id === stored.model)
+        ? stored.model
+        : "",
+    );
+    setPickedEffort("");
+    // Reseed on harness or catalog changes only, like the native seed below.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hostCatalogHarness, hostCatalogModelOptions, sandboxSelected, readRememberedHarnessOptions]);
+  // A builtin ACP CLI row runs its vendor CLI: drop an Agent SDK pick an older
+  // picker stored for it, so it can't ride the launch as a harness override.
+  useEffect(() => {
+    if (
+      selectedAgent &&
+      isAcpHarnessAgent(selectedAgent) &&
+      !selectedAgent.mine &&
+      pickedHarness !== null
+    ) {
+      handleSetPickedHarness(null, selectedAgent.id);
+    }
+  }, [selectedAgent, pickedHarness, handleSetPickedHarness]);
   // Seed the harness's knobs from the user's last picks when the selected
   // harness changes (including the first mount), so a returning user starts a
   // new session on the options they used last for that harness instead of the
@@ -5322,23 +5362,6 @@ function NewChatLandingContent({
     projectDefaultEffort,
     readRememberedHarnessOptions,
   ]);
-  // Host-catalog harnesses (native agy, Grok Build) restore only their model.
-  useEffect(() => {
-    if (hostCatalogHarness === null || sandboxSelected) return;
-    const edited =
-      pickerEdits?.agentId === effectiveAgentId && pickerEdits.harness === hostCatalogHarness
-        ? pickerEdits.options
-        : {};
-    const stored = { ...readRememberedHarnessOptions(hostCatalogHarness), ...edited };
-    setPickedModel(
-      stored.model != null && hostCatalogModelOptions.some((model) => model.id === stored.model)
-        ? stored.model
-        : "",
-    );
-    setPickedEffort("");
-    // Reseed on harness or catalog changes only, like the native seed above.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hostCatalogHarness, hostCatalogModelOptions, sandboxSelected, readRememberedHarnessOptions]);
   useEffect(() => {
     if (!sandboxDefaultModelsEnabled || !previewHarness) return;
     const edited =

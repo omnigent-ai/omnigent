@@ -5273,6 +5273,52 @@ describe("NewChatLandingScreen", () => {
     }
   });
 
+  it("drops a stored Agent SDK pick for a builtin ACP row and keeps its model out of Devin", async () => {
+    authenticatedFetchMock.mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: "conv_new" }),
+    } as unknown as Response);
+    localStorage.setItem(LAST_HARNESS_KEY, JSON.stringify({ a_grok: "codex" }));
+    mockModelQueries((harness) =>
+      harness === "grok"
+        ? {
+            ...SUCCESS_QUERY_STATE,
+            data: [
+              { id: "grok-4.6", displayName: "grok-4.6", isDefault: true },
+              { id: "grok-4.5", displayName: "grok-4.5" },
+            ],
+          }
+        : DISABLED_QUERY_RESULT,
+    );
+    mockAgents([
+      {
+        id: "a_grok",
+        name: "grok",
+        display_name: "Grok Build",
+        description: null,
+        harness: "grok",
+        acpHarness: true,
+        acpModelPicker: true,
+        skills: [],
+      },
+      testAgent("a_devin", "devin-native-ui", { display_name: "Devin", harness: "devin-native" }),
+    ]);
+    renderLanding();
+    openAgentConfig("a_grok");
+    fireEvent.click(screen.getByTestId("new-chat-landing-agent-model-grok-4.5"));
+    closeMenu();
+    // An older picker's "codex" pick can't ride the Grok Build launch.
+    expect(JSON.parse(localStorage.getItem(LAST_HARNESS_KEY) ?? "{}")).not.toHaveProperty(
+      "a_grok",
+      "codex",
+    );
+    selectUnconfiguredAgent("a_devin");
+    closeMenu();
+    const { body } = await submitAndReadBody();
+    expect(body.harness_override).toBeUndefined();
+    expect(body.model_override).toBeUndefined();
+  });
+
   it("lists native Antigravity's host models beside its permission mode", async () => {
     authenticatedFetchMock.mockResolvedValue({
       ok: true,

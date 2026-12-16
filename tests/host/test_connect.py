@@ -888,6 +888,7 @@ async def test_handle_model_options_serves_the_pi_harness(
             "agy_model_options",
         ),
         ("agy-native", "omnigent.harnesses.antigravity_native.models", "agy_model_options"),
+        ("antigravity-acp", "omnigent.harnesses.antigravity_native.models", "agy_model_options"),
         ("grok", "omnigent.acp_cli_models", "grok_model_options"),
         ("grok-build", "omnigent.acp_cli_models", "grok_model_options"),
     ],
