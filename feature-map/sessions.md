@@ -273,6 +273,9 @@ the header menu), and each place is a separate entry point.
   role's **Remove** button to keep an ordered list of up to five reviewers.
   Any selected reviewer can approve changes; tickets entering review go to the
   first listed role. Additional reviewers must be roles created by a person.
+  The Lead's own session can also choose them, once, with its `reviewer_set`
+  tool while the project has none, as `/setup-project` does; changing them after
+  that stays with the owner.
   Removing one preserves the remaining order. With an automatic review stage,
   removing all shows **No reviewer set** because automatic handoffs need an
   explicit role; a project without that stage shows **Project owner only**.
@@ -292,7 +295,7 @@ the header menu), and each place is a separate entry point.
   with **Reviewer setup**: the configured reviewers or **No reviewer set**. When
   one is missing, it offers the owner **Choose an existing role**; selecting one
   writes immediately through the existing reviewer setting.
-  While a review project has no reviewer, the owner, who alone sets reviewers,
+  While a review project has no reviewer, the owner, who sets reviewers,
   sees a dot on the rail's **Team** tab (on phones, on the header's ⋯ menu and
   its **Team** item). For that, Board opening reads the project's roles, for the
   owner only. The Team tool then starts with a **No reviewer set** notice whose

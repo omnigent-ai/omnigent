@@ -33,7 +33,9 @@ from omnigent.factory.access import LEVEL_NAMES, FactoryCaller, not_found
 from omnigent.factory.agent_rules import find_agent, require_identity_agent, resolved_agent_id
 from omnigent.factory.identity_store import (
     IDENTITY_PAGE_MAX,
+    LEAD_IDENTITY_UUID,
     OWNER_ONLY_OVERRIDE_KEYS,
+    REVIEWER_SETTING,
     ROUTER_SETTING,
     UNCHANGED_AGENT,
     ProjectIdentity,
@@ -489,11 +491,19 @@ def set_router(
 
 
 def set_reviewer(
-    factory: FactoryRuntime, caller: FactoryCaller, identity_ids: str | Sequence[str] | None
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    identity_ids: str | Sequence[str] | None,
+    *,
+    by_lead: bool = False,
 ) -> dict[str, Any]:
     """Choose the identities whose sessions may approve changes: one id, or a list of
     them. ``None`` or an empty list leaves approving to the owner in person. A Manager
     or the owner may choose them, in person.
+
+    With *by_lead*, the project's Lead chooses them through its tool, which has checked
+    that the call comes from the Lead's own session: only while the project has none, and
+    never the Lead itself. Changing them later stays with a person.
 
     Work that goes to one reviewer, such as a ticket that moves into review, goes to
     the first one listed.
@@ -502,7 +512,7 @@ def set_reviewer(
         caller,
         LEVEL_MANAGE,
         "Choosing who reviews the project's changes",
-        human_only=True,
+        human_only=not by_lead,
     )
     chosen = [identity_ids] if isinstance(identity_ids, str) else list(identity_ids or ())
     keys: list[str] = []
@@ -511,8 +521,19 @@ def set_reviewer(
         if key is None:
             raise _identity_not_found()
         keys.append(key)
+    if by_lead and LEAD_IDENTITY_UUID in keys:
+        raise OmnigentError(
+            "The Lead can't review the project's changes", code=ErrorCode.INVALID_INPUT
+        )
 
     def authorize(project: Project, session: Session) -> None:
+        # Read on the locked row, so two choices at once can't both find none chosen.
+        if by_lead and factory_settings(project.config).get(REVIEWER_SETTING) is not None:
+            raise OmnigentError(
+                "This project already has a reviewer, so changing it is the owner's: "
+                "they can do it in the Team panel",
+                code=ErrorCode.FORBIDDEN,
+            )
         if project.user_id == caller.user_id:
             return
         level = factory.project_level(project, caller.user_id, session=session)
