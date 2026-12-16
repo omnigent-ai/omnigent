@@ -110,6 +110,7 @@ from omnigent.native.native_coding_agents import (
     native_coding_agent_for_wrapper_label,
 )
 from omnigent.native.permission_modes import (
+    SPEC_PERMISSION_MODE_KEYS,
     automatic_review_launch_args,
     manual_review_launch_args,
 )
@@ -14230,10 +14231,6 @@ def _created_session_title(body: SessionCreateInput, workflow: Workflow | None) 
     return workflow.name
 
 
-# Agent-spec keys with which a worker's own agent chooses its permission mode.
-_SPEC_PERMISSION_MODE_KEYS = ("permission_mode", "yolo", "exec_mode")
-
-
 def _spec_leaves_permission_mode_open(spec: AgentSpec | None) -> bool:
     """
     Whether *spec* was read and chooses no permission mode of its own, even its default.
@@ -14241,11 +14238,11 @@ def _spec_leaves_permission_mode_open(spec: AgentSpec | None) -> bool:
     A spec the server couldn't read might choose one, so it never counts as open.
 
     :param spec: The new session's agent spec, or ``None`` when it couldn't be loaded.
-    :returns: ``True`` when the spec sets none of :data:`_SPEC_PERMISSION_MODE_KEYS`.
+    :returns: ``True`` when the spec sets none of :data:`SPEC_PERMISSION_MODE_KEYS`.
     """
     if spec is None:
         return False
-    return not any(key in spec.executor.config for key in _SPEC_PERMISSION_MODE_KEYS)
+    return not any(key in spec.executor.config for key in SPEC_PERMISSION_MODE_KEYS)
 
 
 def _automatic_approval_launch_args(
@@ -14285,7 +14282,7 @@ def _automatic_approval_launch_args(
         return None
     harness = canonicalize_harness(selected_harness)
     if spec is not None and canonicalize_harness(_spec_harness(spec)) == harness:
-        if any(key in spec.executor.config for key in _SPEC_PERMISSION_MODE_KEYS):
+        if any(key in spec.executor.config for key in SPEC_PERMISSION_MODE_KEYS):
             return None
     if body.automatic_approval is False:
         return manual_review_launch_args(harness)
@@ -14320,19 +14317,44 @@ def _factory_worker_launch_args(
     source: Conversation | None,
     *,
     headless: bool,
-    source_harness: str | None,
+    factory_active: Callable[[], bool],
+    agent_cache: AgentCache | None,
+    source_harness: str | None = None,
+    source_agent: Agent | None = None,
+    agent_store: AgentStore | None = None,
 ) -> list[str] | None:
-    """Only matching native parents can supply a Factory automatic review default."""
+    """Verify the parent's native harness only after the live project gate passes."""
     from omnigent.factory.role_launch import factory_default_launch_args, role_requires_approval
 
-    if source is None or (
-        _factory_parent_harness_match(source, harness, spec_harness=source_harness) == "match"
-    ):
-        return factory_default_launch_args(harness, source=source, headless=headless)
+    match = (
+        _factory_parent_harness_match(source, harness, spec_harness=source_harness)
+        if source is not None
+        else "match"
+    )
+    default = (
+        factory_default_launch_args(harness, source=source, headless=headless)
+        if match != "mismatch"
+        else None
+    )
     # Without flags a headless Codex worker bypasses approval and a role selects auto.
-    if harness == "codex-native" and (headless or role_requires_approval(source.labels)):
-        return manual_review_launch_args(harness)
-    return None
+    fallback = None
+    if (
+        match != "match"
+        and source is not None
+        and harness == "codex-native"
+        and (headless or role_requires_approval(source.labels))
+    ):
+        fallback = manual_review_launch_args(harness)
+    if not (default or fallback) or not factory_active():
+        return None
+    if match == "needs-spec" and source is not None:
+        if source_agent is None and agent_store is None:
+            return fallback
+        source_harness = _resolve_harness(
+            source, agent=source_agent, agent_store=agent_store, agent_cache=agent_cache
+        )
+        match = _factory_parent_harness_match(source, harness, spec_harness=source_harness)
+    return default if match == "match" else fallback
 
 
 def _worker_factory_active(
@@ -14394,8 +14416,13 @@ def _creator_permission_launch_options(
     :param agent_cache: Cache used to load the creator's spec.
     :returns: Launch args and labels, or ``None`` for the new session's agent default.
     """
-    from omnigent.server.scheduled.harness_settings import creator_session_launch_options
+    from omnigent.server.scheduled.harness_settings import (
+        creator_session_launch_options,
+        source_permission_mode,
+    )
 
+    if not creator.terminal_launch_args and source_permission_mode(creator) is None:
+        return None
     creator_host_id = routing_host_id(creator, conversation_store)
     return creator_session_launch_options(
         creator,
@@ -15360,10 +15387,18 @@ async def _create_session_from_existing_agent(
         and creator_launch_options is None
         and _spec_leaves_permission_mode_open(sub_spec or own_spec or approval_spec)
     ):
-        default_args = _factory_worker_launch_args(
+        validated_launch_args = await asyncio.to_thread(
+            _factory_worker_launch_args,
             selected_harness,
             worker_source,
             headless=sub_spec is not None,
+            factory_active=lambda: (
+                factory_active
+                if factory_active is not None
+                else _worker_factory_active(request, launch_project, _parent_for_routing)
+            ),
+            agent_store=agent_store,
+            agent_cache=agent_cache,
             source_harness=(
                 _spec_harness(root_spec)
                 if worker_source is not None
@@ -15373,12 +15408,6 @@ async def _create_session_from_existing_agent(
                 else None
             ),
         )
-        if default_args and factory_active is None:
-            factory_active = await asyncio.to_thread(
-                _worker_factory_active, request, launch_project, _parent_for_routing
-            )
-        if factory_active:
-            validated_launch_args = default_args
 
     if (
         sub_spec is not None
@@ -15965,7 +15994,8 @@ def _create_session_from_bundle(
     parent: Conversation | None = None,
     request: Request | None = None,
     project: Project | None = None,
-    parent_harness: str | None = None,
+    parent_agent: Agent | None = None,
+    agent_cache: AgentCache | None = None,
 ) -> CreatedSessionResponse:
     """
     Validate, store, and persist a bundled session request.
@@ -15998,7 +16028,8 @@ def _create_session_from_bundle(
         gives every upload its own row.
     :param parent: The authorized parent session row of a child upload. A
         child whose spec sets no launch args starts in its current mode.
-    :param parent_harness: Harness resolved from the authorized parent's agent.
+    :param parent_agent: Parent agent joined to the inherited inference metadata.
+    :param agent_cache: Cache for verifying an active Factory parent's harness.
     :param request: Request for checking a child upload's Factory project.
     :param project: Project already loaded for this upload, if any.
     :returns: Response with the new session id.
@@ -16040,11 +16071,14 @@ def _create_session_from_bundle(
         and metadata.terminal_launch_args is None
         and _spec_leaves_permission_mode_open(spec)
     ):
-        default_args = _factory_worker_launch_args(
-            _spec_harness(spec), parent, headless=True, source_harness=parent_harness
+        factory_args = _factory_worker_launch_args(
+            _spec_harness(spec),
+            parent,
+            headless=True,
+            factory_active=lambda: _worker_factory_active(request, project, parent),
+            source_agent=parent_agent,
+            agent_cache=agent_cache,
         )
-        if default_args and _worker_factory_active(request, project, parent):
-            factory_args = default_args
     if parent is not None and role_requires_approval(parent.labels):
         from omnigent.factory.agent_rules import role_spec_launch_args
 

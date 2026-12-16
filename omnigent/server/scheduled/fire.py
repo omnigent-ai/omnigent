@@ -143,13 +143,14 @@ from omnigent.server.scheduled.dispatch_scheduler import (
     StartupLease,
 )
 from omnigent.server.scheduled.harness_settings import (
+    _scheduled_agent_executor,
+    factory_scheduled_launch_args,
     forget_unrecorded_legacy_run_session,
     inherited_approval_skipping_problem,
     launch_args_contain,
     note_unrecorded_legacy_run_session,
     permission_mode_launch_options,
     role_source_launch_options,
-    scheduled_agent_harness,
     validate_scheduled_permission_mode,
 )
 from omnigent.server.scheduled.rrule import is_one_time_rule
@@ -234,6 +235,7 @@ from omnigent.util.session_lifecycle import is_session_closed
 
 if TYPE_CHECKING:
     from omnigent.server.managed_hosts import ManagedLaunch, ManagedLaunchTracker
+    from omnigent.spec import ExecutorSpec
     from omnigent.stores.host_store import Host
 
 _logger = logging.getLogger(__name__)
@@ -2582,6 +2584,7 @@ async def _permission_mode_launch_options(
     *,
     agent: Agent | None,
     harness: str | None,
+    executor: ExecutorSpec | None,
     source: Conversation | None = None,
     factory_active: bool = False,
 ) -> tuple[list[str] | None, dict[str, str]]:
@@ -2605,9 +2608,12 @@ async def _permission_mode_launch_options(
     if task.permission_mode is None and not factory_active:
         return None, {}
     if task.permission_mode is None:
-        from omnigent.factory.role_launch import factory_default_launch_args
-
-        return factory_default_launch_args(harness, source=source), {}
+        try:
+            return factory_scheduled_launch_args(harness, executor, source), {}
+        except OmnigentError as exc:
+            raise _CannotLaunchScheduledFire(
+                exc.message, error_code="permission_mode_not_allowed"
+            ) from exc
     if harness is None:
         raise _CannotLaunchScheduledFire(
             "Cannot resolve the agent's harness to apply the saved permission setting. "
@@ -2906,7 +2912,7 @@ async def _create_session_resources(
         if task.source_session_id is not None
         else None
     )
-    harness = await scheduled_agent_harness(agent, deps.agent_cache)
+    harness, executor = await _scheduled_agent_executor(agent, deps.agent_cache)
     factory = getattr(deps.app_state, "factory", None)
     owner = task.user_id if task.user_id is not None else deps.single_user_owner
     check_factory = (
@@ -2927,7 +2933,13 @@ async def _create_session_resources(
         )
     )
     launch_args, permission_labels = await _permission_mode_launch_options(
-        deps, task, agent=agent, harness=harness, source=source, factory_active=factory_active
+        deps,
+        task,
+        agent=agent,
+        harness=harness,
+        executor=executor,
+        source=source,
+        factory_active=factory_active,
     )
     workspace = task.workspace
     labels = {**labels, **permission_labels}

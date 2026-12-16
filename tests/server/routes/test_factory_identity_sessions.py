@@ -5109,7 +5109,7 @@ async def test_factory_child_keeps_default_when_parent_mode_is_not_inherited(
             body = {"agent_id": NATIVE_AGENT_ID, "parent_session_id": parent}
             if path == "named":
                 body.update(agent_id=parent_agent_id, sub_agent_name="worker")
-            elif native_parent is not None or mode in ("same-name", "stale-wrapper"):
+            elif native_parent is not None or mode == "same-name":
                 body.update(agent_id=parent_agent_id, harness_override=child_harness)
             created = await client.post("/v1/sessions", json=body)
     assert created.status_code == 201, created.text
@@ -5128,6 +5128,120 @@ async def test_factory_child_keeps_default_when_parent_mode_is_not_inherited(
     if mode == "same-name":
         assert sum("FROM agents" in sql for sql in statements) == 2
         assert not any("FROM projects" in sql for sql in statements)
+
+
+@pytest.mark.parametrize("role_copy", [False, True])
+async def test_factory_scheduled_run_keeps_agent_permission_mode(
+    client_for: Any, db_uri: str, role_copy: bool
+) -> None:
+    from omnigent.entities import NewConversationItem
+    from omnigent.server.scheduled import fire
+    from tests.server.integration.test_session_orchestration import _upload_native_worker
+    from tests.server.scheduled.test_fire import FakeScheduledTaskStore, _deps, _task
+
+    client = client_for("factory")
+    client.headers.update(HEADERS)
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    agent_id = await _upload_native_worker(client, harness="claude-native", permission_mode="plan")
+    state = client._transport.app.state
+    factory = state.factory
+    conversations = factory.conversation_store
+    source_id = None
+    if role_copy:
+        source_id = conversations.create_conversation(
+            agent_id=agent_id,
+            project_id=project_id,
+            labels={ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1"},
+        ).id
+        conversations.append(
+            source_id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id="resp_done",
+                    data=MessageData(
+                        role="assistant",
+                        content=[{"type": "output_text", "text": "Done"}],
+                        agent="claude-native",
+                    ),
+                )
+            ],
+        )
+    task = _task(
+        user_id=ALICE,
+        agent_id=agent_id,
+        project_id=project_id,
+        host_id=uuid.uuid4().hex,
+        permission_mode=None,
+        source_session_id=source_id,
+    )
+    deps = _deps(
+        FakeScheduledTaskStore(),
+        app_state=state,
+        agent_store=factory.agent_store,
+        agent_cache=factory.agent_cache,
+        conversation_store=conversations,
+        project_store=SqlAlchemyProjectStore(db_uri),
+    )
+    run = await fire._create_session(deps, task, labels=fire._session_labels(task), workflow=None)
+    saved = conversations.get_conversation(run.id)
+    assert saved is not None and saved.project_id == project_id
+    assert saved.terminal_launch_args == PERMISSION_LAUNCH_ARGS["claude-native"]["plan"]
+
+
+@pytest.mark.parametrize("path", ["json", "bundle"])
+@pytest.mark.parametrize("state", ["owner-off", "project-off", "active"])
+async def test_factory_worker_checks_owner_before_loading_a_different_parent_agent(
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, path: str, state: str
+) -> None:
+    from unittest.mock import Mock
+
+    from tests._helpers.session import post_session_bundle
+    from tests.server.helpers import build_agent_bundle
+
+    client = client_for("factory")
+    client.headers.update(HEADERS)
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=state != "project-off")
+    parent = _agent_in(db_uri, project_id, agent_id=NATIVE_AGENT_ID)[ORCHESTRATION_SOURCE_HEADER]
+    factory = client._transport.app.state.factory
+    store = factory.conversation_store
+    active = state == "active"
+    monkeypatch.setattr(
+        factory, "_enabled_for", lambda owner: state != "owner-off" and owner == ALICE
+    )
+    factory.agent_cache.evict(NATIVE_AGENT_ID)
+    load_spec = Mock(wraps=factory.agent_cache.load_spec)
+    read = Mock(wraps=factory.artifact_store.get)
+    monkeypatch.setattr(factory.agent_cache, "load_spec", load_spec)
+    monkeypatch.setattr(factory.artifact_store, "get", read)
+    with recorded_statements(db_uri) as statements:
+        if path == "bundle":
+            created = await post_session_bundle(
+                client.post,
+                "/v1/sessions",
+                build_agent_bundle("worker", executor={"config": {"harness": "claude-native"}}),
+                metadata={"parent_session_id": parent},
+            )
+        else:
+            created = await client.post(
+                "/v1/sessions",
+                json={"agent_id": NATIVE_PARENT_AGENT_ID, "parent_session_id": parent},
+            )
+    assert created.status_code == 201, created.text
+    child = store.get_conversation(created.json()["session_id" if path == "bundle" else "id"])
+    assert child is not None and child.agent_id != NATIVE_AGENT_ID
+    spec_ids = [call.args[0] for call in load_spec.call_args_list]
+    artifact_keys = [call.args[0] for call in read.call_args_list]
+    assert spec_ids.count(NATIVE_AGENT_ID) == int(active)
+    assert artifact_keys.count(f"{NATIVE_AGENT_ID}/bundle") == int(active)
+    assert sum("FROM project_identities" in sql for sql in statements) == int(active)
+    if path == "bundle":
+        assert sum("LEFT OUTER JOIN agents" in sql for sql in statements) == 1
+        assert not any("FROM agents" in sql for sql in statements)
+    else:
+        assert sum("FROM agents" in sql for sql in statements) == 2 + int(active)
+    expected = PERMISSION_LAUNCH_ARGS["claude-native"]["auto"] if active else None
+    assert child.terminal_launch_args == expected
 
 
 @pytest.mark.parametrize(

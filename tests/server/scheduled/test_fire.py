@@ -1411,9 +1411,9 @@ async def test_permission_mode_launch_options(
     deps = _claude_agent_deps(FakeScheduledTaskStore(), FakeConversationStore(), harness=harness)
 
     agent = deps.agent_store.get(task.agent_id)
-    selected = await fire_mod.scheduled_agent_harness(agent, deps.agent_cache)
+    selected, executor = await fire_mod._scheduled_agent_executor(agent, deps.agent_cache)
     launch_args, labels = await fire_mod._permission_mode_launch_options(
-        deps, task, agent=agent, harness=selected
+        deps, task, agent=agent, harness=selected, executor=executor
     )
 
     assert launch_args == args

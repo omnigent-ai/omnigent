@@ -100,6 +100,7 @@ from omnigent.native.native_coding_agents import (
     native_coding_agent_for_wrapper_label,
 )
 from omnigent.native.permission_modes import (
+    SPEC_PERMISSION_MODE_KEYS,
     created_session_launch_args,
     inherited_permission_mode,
     without_codex_permission_args,
@@ -12241,10 +12242,6 @@ def _session_model_and_context_window(
     return model, window
 
 
-# Spec keys that declare a native session's own approval stance.
-_SPEC_PERMISSION_KEYS = ("permission_mode", "exec_mode", "yolo")
-
-
 def _session_live_permission_mode(conv: Conversation) -> tuple[str, str] | None:
     """
     The harness and permission mode a Claude Code session is running in now.
@@ -12259,12 +12256,14 @@ def _session_live_permission_mode(conv: Conversation) -> tuple[str, str] | None:
     """
     from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
 
+    mode = conv.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
+    mode = mode or claude_launch_permission_mode(list(conv.terminal_launch_args or []))
+    if not mode:
+        return None
     native_agent = _native_coding_agent_for_session(conv)
     if native_agent is None or native_agent.harness != _CLAUDE_NATIVE_HARNESS:
         return None
-    mode = conv.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
-    mode = mode or claude_launch_permission_mode(list(conv.terminal_launch_args or []))
-    return (_CLAUDE_NATIVE_HARNESS, mode) if mode else None
+    return _CLAUDE_NATIVE_HARNESS, mode
 
 
 def _inherited_parent_permission_launch_args(
@@ -12284,7 +12283,7 @@ def _inherited_parent_permission_launch_args(
     if parent is None or harness is None:
         return None
     if spec is not None and _spec_harness(spec) == harness:
-        if any(spec.executor.config.get(key) is not None for key in _SPEC_PERMISSION_KEYS):
+        if any(spec.executor.config.get(key) is not None for key in SPEC_PERMISSION_MODE_KEYS):
             return None
     live = _session_live_permission_mode(parent)
     if live is None:

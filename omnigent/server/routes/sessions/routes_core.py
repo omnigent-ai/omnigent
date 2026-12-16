@@ -3006,9 +3006,9 @@ def register_core_routes(
 
         from omnigent.server.routes.sandbox_inference import prepare_create_inference
 
-        # Resolve the parent harness in the same read that supplies inherited inference settings.
+        # Join the agent row to the inference read. Spec I/O waits for the live Factory gate.
         inference_parent = None
-        parent_harness = None
+        parent_agent = None
         if (
             parent_conv is not None
             and _factory_parent_harness_match(parent_conv, _spec_harness(spec)) == "needs-spec"
@@ -3020,10 +3020,6 @@ def register_core_routes(
             inference_parent, parent_agent = await asyncio.to_thread(
                 conversation_store.get_parent_launch_context, parent_conv
             )
-            if parent_agent is not None:
-                parent_harness = await asyncio.to_thread(
-                    _resolve_harness, parent_conv, agent=parent_agent, agent_cache=agent_cache
-                )
 
         inference_snapshot, inference_model = await prepare_create_inference(
             request,
@@ -3134,7 +3130,8 @@ def register_core_routes(
                         created_by=user_id,
                         agent_store=agent_store,
                         parent=parent_conv,
-                        parent_harness=parent_harness,
+                        parent_agent=parent_agent,
+                        agent_cache=agent_cache,
                         request=request,
                         project=project_resolution.project,
                     )

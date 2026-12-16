@@ -16,12 +16,15 @@ from omnigent.native.permission_modes import (
     APPROVAL_SKIPPING_PERMISSION_MODES,
     PERMISSION_LAUNCH_ARGS,
     PERMISSION_MODE_CONCEPTS,
+    SPEC_PERMISSION_MODE_KEYS,
+    created_session_launch_args,
 )
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.routes._sessions.common import (
     _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
     _CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY,
 )
+from omnigent.spec import ExecutorSpec
 from omnigent.stores.conversation_store import (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
     CREATED_BY_SESSION_LABEL_KEY,
@@ -82,7 +85,9 @@ def validate_scheduled_permission_mode(mode: str | None) -> str | None:
     return mode
 
 
-async def _scheduled_agent_executor(agent: Any, agent_cache: Any) -> tuple[str | None, Any]:
+async def _scheduled_agent_executor(
+    agent: Any, agent_cache: Any
+) -> tuple[str | None, ExecutorSpec | None]:
     """Load the saved agent's executor; ``(None, None)`` when it cannot be loaded."""
     if agent is None or agent_cache is None or getattr(agent, "bundle_location", None) is None:
         return None, None
@@ -123,6 +128,25 @@ def permission_mode_launch_options(
     return list(args) or None, labels
 
 
+def factory_scheduled_launch_args(
+    harness: str | None, executor: ExecutorSpec | None, source: Conversation | None
+) -> list[str] | None:
+    """Use the native agent's safe mode before defaulting an unconfigured Factory run."""
+    from omnigent.factory.role_launch import factory_default_launch_args
+
+    if executor is None or harness not in ("claude-native", "codex-native"):
+        return None
+    if not any(key in executor.config for key in SPEC_PERMISSION_MODE_KEYS):
+        return factory_default_launch_args(harness, source=source)
+    mode = executor.config.get("permission_mode")
+    if mode is None:
+        return None
+    try:
+        return created_session_launch_args(harness, str(mode))
+    except ValueError as exc:
+        raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
+
+
 async def role_source_launch_options(
     source: Conversation,
     agent: Any,
@@ -139,7 +163,6 @@ async def role_source_launch_options(
     """
     from omnigent.factory.agent_rules import require_cached_agent_keeps_approval
     from omnigent.factory.role_launch import (
-        factory_default_launch_args,
         require_role_labels,
         role_permission_args,
         role_relaunch_args,
@@ -152,18 +175,15 @@ async def role_source_launch_options(
     require_role_labels(source.labels)
     if agent is None:
         raise OmnigentError("The role's automation agent is missing", code=ErrorCode.INVALID_INPUT)
-    await asyncio.to_thread(
+    spec = await asyncio.to_thread(
         require_cached_agent_keeps_approval,
         agent_cache,
         agent,
         "This role's automation",
         harness_override=harness_override,
     )
-    harness = (
-        canonicalize_harness(harness_override) or harness_override
-        if harness_override
-        else await scheduled_agent_harness(agent, agent_cache)
-    )
+    raw = harness_override or spec.executor.config.get("harness") or spec.executor.type
+    harness = canonicalize_harness(raw) or raw
     if harness is None:
         raise OmnigentError(
             "Cannot resolve the role's automation harness", code=ErrorCode.INVALID_INPUT
@@ -172,7 +192,7 @@ async def role_source_launch_options(
         args = role_relaunch_args(harness, source.labels, source.terminal_launch_args)
     else:
         args = (
-            factory_default_launch_args(harness, source=source)
+            factory_scheduled_launch_args(harness, spec.executor, source)
             if factory_active and permission_mode is None
             else None
         )
