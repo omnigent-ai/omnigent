@@ -1,5 +1,6 @@
 import { createContext, useContext } from "react";
 import type { ProjectFile } from "@/lib/factoryApi";
+import { documentTextOf, preferredLineBreak } from "@/lib/textEditing/lineEndings";
 
 export interface ProjectFileScope {
   projectId: string;
@@ -57,12 +58,35 @@ export function projectFileContentUrl(id: string): string | null {
     : null;
 }
 
+export interface ProjectDocumentSource {
+  initialText: string;
+  revision: string;
+  hasBom: boolean;
+  lineBreak: "\n" | "\r\n" | "\r";
+}
+
 /** Preserve Source's replacement characters for preview, but never save a lossy decoding. */
-export async function decodeProjectText(blob: Blob) {
+export async function decodeProjectText(blob: Blob, revision?: string) {
   const bytes = await blob.arrayBuffer();
+  let raw: string;
   try {
-    return { content: new TextDecoder("utf-8", { fatal: true }).decode(bytes), validUtf8: true };
+    raw = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
   } catch {
-    return { content: new TextDecoder().decode(bytes), validUtf8: false };
+    return { content: new TextDecoder().decode(bytes) };
   }
+  // Keep the BOM out of Source's comment offsets and the editable text.
+  const hasBom = raw.startsWith("\uFEFF");
+  const content = hasBom ? raw.slice(1) : raw;
+  if (!revision) return { content };
+
+  // Mixed CRLF/LF files use the majority style (ties use LF). Mixed bare CR stays read-only.
+  const hasBareCR = /\r(?!\n)/.test(content);
+  if (hasBareCR && content.includes("\n")) return { content };
+  const projectEditSource: ProjectDocumentSource = {
+    revision,
+    hasBom,
+    initialText: documentTextOf(content),
+    lineBreak: hasBareCR ? "\r" : preferredLineBreak(content),
+  };
+  return { content, projectEditSource };
 }

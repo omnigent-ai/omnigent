@@ -1,5 +1,8 @@
 import { ProjectDocumentEditor } from "@/projectHome/ProjectDocumentEditor";
-import { useProjectFileScope } from "@/projectHome/projectFileViewerScope";
+import {
+  type ProjectDocumentSource,
+  useProjectFileScope,
+} from "@/projectHome/projectFileViewerScope";
 import { anchorStartIn } from "./commentAnchoring";
 // Right-panel file viewer with Shiki syntax highlighting and a comments side panel.
 //
@@ -728,9 +731,7 @@ function FileViewerBody({
       reader.current = null;
     };
   }, [project?.pendingComment, project?.file.id]);
-  const [projectEdit, setProjectEdit] = useState<{ initialText: string; revision: string } | null>(
-    null,
-  );
+  const [projectEdit, setProjectEdit] = useState<ProjectDocumentSource | null>(null);
   const [isEditorDirty, setIsEditorDirty] = useState(false);
   // Acceptance clears this synchronously before entering another navigation guard.
   const isEditorDirtyRef = useRef(false);
@@ -1893,16 +1894,15 @@ function FileViewerBody({
   }
   const toolbarActions: ToolbarAction[] = [];
   const canEditUpload = canEdit && project?.file.kind === "upload" && project.file.type !== "link";
-  const content = fileQuery.data;
-  if (canEditUpload && !projectFallback && fileQuery.isSuccess && content?.projectRevision) {
-    const revision = content.projectRevision;
+  const projectEditSource = fileQuery.data?.projectEditSource;
+  if (canEditUpload && !projectFallback && fileQuery.isSuccess && projectEditSource) {
     toolbarActions.push({
       key: "project-edit",
       label: "Edit",
       icon: <PencilLineIcon className="size-4" />,
       onSelect: () => {
         setSearchOpen(false);
-        setProjectEdit({ initialText: content.content, revision });
+        setProjectEdit(projectEditSource);
       },
     });
   }

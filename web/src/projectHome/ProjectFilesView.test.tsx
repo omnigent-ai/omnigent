@@ -363,6 +363,30 @@ describe("Factory files", () => {
     },
   );
 
+  it.each([
+    ["UTF-8 BOM", "\ufeffAlpha\nBeta\n"],
+    ["CRLF", "Alpha\r\nBeta\r\n"],
+  ])("preserves %s when editing one character", async (_format, original) => {
+    const state = await serve();
+    const encoder = new TextEncoder();
+    state.content = encoder.encode(original);
+    state.onRequest = ({ method }) =>
+      method === "PUT" ? json({ ...state.file, revision: "second" }) : undefined;
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
+    expect(screen.getByLabelText("Document text")).toHaveValue("Alpha\nBeta\n");
+    fill("Document text", "Alpha\nZeta\n");
+    expect(button("Save")).toBeEnabled();
+    fill("Document text", "Alpha\nBeta\n");
+    expect(button("Save")).toBeDisabled();
+
+    fill("Document text", "Alpha\nZeta\n");
+    click("Save");
+    await screen.findByRole("button", { name: "Edit" });
+    const saved = await new Response(writes(state)[0].body).arrayBuffer();
+    expect([...new Uint8Array(saved)]).toEqual([...encoder.encode(original.replace("B", "Z"))]);
+  });
+
   it("saves raw Markdown against the opened revision and keeps a conflicting draft", async () => {
     const state = await serve();
     state.content = "# Original notes";

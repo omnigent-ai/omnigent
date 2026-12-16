@@ -2,6 +2,7 @@ import {
   useProjectFileScope,
   projectFileContentUrl,
   decodeProjectText,
+  type ProjectDocumentSource,
 } from "@/projectHome/projectFileViewerScope";
 import { factoryKeys, readProjectFileContent, type ProjectFile } from "@/lib/factoryApi";
 // TanStack Query wrapper around the resources filesystem file-content endpoint:
@@ -35,8 +36,8 @@ import { useChatStore } from "@/store/chatStore";
 const DEFAULT_ENVIRONMENT_ID = "default";
 
 export interface FileContentResponse {
-  /** Editable text keeps its pre-read revision across independent metadata refreshes. */
-  projectRevision?: string;
+  /** Keep the text, format and revision together across independent metadata refreshes. */
+  projectEditSource?: ProjectDocumentSource;
   /** Original data-file bytes as base64, separate from Source's UTF-8 coordinates. */
   tableContent?: string;
   /** Project previews retain fetched bytes without expanding media into base64. */
@@ -410,7 +411,7 @@ export async function projectFilePreview(
   const text = mime.startsWith("text/") || ["application/json", "application/xml"].includes(mime);
   if (savedText === undefined && text && blob.size > 2 * 1024 * 1024)
     throw new Error("File is too large to preview. Download to open it.");
-  const decoded = text ? await decodeProjectText(blob) : null;
+  const decoded = text ? await decodeProjectText(blob, file.revision) : null;
   let tableContent: string | undefined;
   if (["text/csv", "text/tab-separated-values"].includes(mime)) {
     const bytes = new Uint8Array(await blob.arrayBuffer());
@@ -422,7 +423,7 @@ export async function projectFilePreview(
   return {
     object: "session.environment.filesystem.file_content",
     path,
-    projectRevision: decoded?.validUtf8 ? file.revision : undefined,
+    projectEditSource: decoded?.projectEditSource,
     content_type: file.content_type,
     encoding: decoded ? "utf-8" : "base64",
     content: decoded?.content ?? "",

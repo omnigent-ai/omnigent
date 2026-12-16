@@ -7,6 +7,7 @@ import { projectFilePreview } from "@/hooks/useFileContent";
 import { copyText } from "@/lib/clipboard";
 import { factoryKeys, getProjectFile, saveProjectFileContent } from "@/lib/factoryApi";
 import { ApiError } from "@/lib/sessionsApi";
+import type { ProjectDocumentSource } from "./projectFileViewerScope";
 import { FileError, refreshProjectFileLists } from "./ProjectFiles";
 
 export function ProjectDocumentEditor({
@@ -15,15 +16,15 @@ export function ProjectDocumentEditor({
   path,
   initialText,
   revision,
+  hasBom,
+  lineBreak,
   canEdit,
   onDirtyChange,
   onDone,
-}: {
+}: ProjectDocumentSource & {
   projectId: string;
   fileId: string;
   path: string;
-  initialText: string;
-  revision: string;
   canEdit: boolean;
   onDirtyChange: (dirty: boolean) => void;
   onDone: () => void;
@@ -36,13 +37,16 @@ export function ProjectDocumentEditor({
     mutationKey: [...key, "write"],
     retry: false,
     mutationFn: async (action: "save" | "reload") => {
-      const file =
+      const savedText =
         action === "save"
-          ? await saveProjectFileContent(projectId, fileId, revision, text)
-          : await getProjectFile(projectId, fileId);
-      const preview = await projectFilePreview(file, path, {
-        savedText: action === "save" ? text : undefined,
-      });
+          ? (hasBom ? "\uFEFF" : "") +
+            (lineBreak === "\n" ? text : text.replaceAll("\n", lineBreak))
+          : undefined;
+      const file =
+        savedText === undefined
+          ? await getProjectFile(projectId, fileId)
+          : await saveProjectFileContent(projectId, fileId, revision, savedText);
+      const preview = await projectFilePreview(file, path, { savedText });
       return { file, preview };
     },
     onSuccess: async ({ file, preview }) => {
