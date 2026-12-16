@@ -846,6 +846,9 @@ function* processEvent(state: ReducerState, event: StreamEvent): Generator<AnyBl
         attempt: event.attempt,
         maxAttempts: event.maxAttempts,
         delaySeconds: event.delaySeconds,
+        ...(event.toolName ? { toolName: event.toolName } : {}),
+        ...(event.error.code ? { errorCode: event.error.code } : {}),
+        ...(event.error.message ? { errorMessage: event.error.message } : {}),
       } satisfies RetryBlock;
       return;
     }
@@ -959,6 +962,7 @@ function* processEvent(state: ReducerState, event: StreamEvent): Generator<AnyBl
         ...(event.journalStep ? { journalStep: event.journalStep } : {}),
         exitPlanMode: event.exitPlanMode,
         fileEdit: event.fileEdit,
+        ...(event.cwd ? { cwd: event.cwd } : {}),
         codexCommand: event.codexCommand,
         allowAllEdits: event.allowAllEdits,
         allowAutoMode: event.allowAutoMode,

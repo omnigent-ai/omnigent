@@ -233,17 +233,6 @@ def test_host_badge_shows_offline_when_host_unreachable(
         host_online=False,
         host_resumable=True,
     )
-    # Opening the session presses Reconnect host after a second; failing that wake
-    # keeps the badge asleep (the wake itself is in test_host_asleep_composer.py).
-    page.route(
-        re.compile(rf"/v1/sessions/{re.escape(session_id)}/events(\?|$)"),
-        lambda route: (
-            route.fulfill(status=503, json={"error": {"message": "Sandbox is asleep."}})
-            if "retry_session" in (route.request.post_data or "")
-            else route.continue_()
-        ),
-    )
-
     page.goto(f"{base_url}/c/{session_id}")
 
     badge = page.get_by_test_id("composer-host-select")
@@ -306,7 +295,7 @@ def test_host_badge_offline_host_keeps_name_when_runner_is_down_too(
     This is the ``host_offline`` liveness state, which used to replace the host
     name with "Host is offline". The name is what tells the
     user WHICH machine to go restart, so it stays in the icon-only trigger's
-    label. The disabled composer says "reconnect below", so a visible "Offline ·
+    label. The offline composer says "reconnect below to send", so a visible "Offline ·
     Reconnect" sits beside that trigger, under the text box, and opens the host
     reconnect instructions; the separate band below the composer stays suppressed.
 
@@ -334,8 +323,13 @@ def test_host_badge_offline_host_keeps_name_when_runner_is_down_too(
     assert badge.evaluate("el => el.tagName") == "BUTTON"
 
     composer = page.get_by_label("Message the agent")
-    expect(composer).to_be_disabled(timeout=15_000)
-    expect(composer).to_have_attribute("placeholder", re.compile("reconnect below"))
+    # Drafting stays open while offline; only sending is blocked.
+    expect(composer).to_have_attribute(
+        "placeholder", re.compile("reconnect below to send"), timeout=15_000
+    )
+    expect(composer).not_to_be_disabled()
+    composer.fill("draft while offline")
+    expect(page.get_by_role("button", name="Send")).to_be_disabled()
     offline = page.get_by_test_id("composer-host-offline")
     expect(offline).to_be_visible()
     expect(offline).to_have_text(re.compile(r"^Offline\s*·\s*Reconnect$"))

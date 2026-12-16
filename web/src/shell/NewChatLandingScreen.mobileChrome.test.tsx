@@ -65,6 +65,7 @@ vi.mock("@/lib/identity", () => ({
   resolveIdentity: vi.fn(async () => null),
 }));
 vi.mock("@/hooks/useHosts", () => ({
+  useHostFileMentions: () => null,
   useHosts: vi.fn(),
   useHostModelOptions: vi.fn(() => ({ data: [] })),
   useInstallHarness: vi.fn(() => ({ mutate: vi.fn(), isPending: false })),
@@ -210,6 +211,8 @@ describe("NewChatLandingScreen keyboard behaviour", () => {
     expect(within(hostMenu).getByTestId("new-chat-landing-host-host_1")).toHaveTextContent(
       "laptop",
     );
+    // From the header's trailing edge the menu opens inward, clear of a corner status cluster.
+    expect(hostMenu).toHaveAttribute("data-align", "end");
     fireEvent.keyDown(hostMenu, { key: "Escape" });
     await waitFor(() => expect(host).toHaveAttribute("aria-expanded", "false"));
 

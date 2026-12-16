@@ -71,6 +71,7 @@ describe("formatMarkdownSelection", () => {
 
   it("numbers an ordered list and swaps one list kind for another", () => {
     expect(format("[a\nb\nc]", "ordered-list")).toBe("[1. a\n2. b\n3. c]");
+    expect(format("[one\ntwo]\nthree", "ordered-list")).toBe("[1. one\n2. two]\nthree");
     expect(format("[- a\n- b]", "ordered-list")).toBe("[1. a\n2. b]");
     expect(format("[1. a\n2. b]", "task-list")).toBe("[- [ ] a\n- [ ] b]");
     expect(format("- [x] a|", "unordered-list")).toBe("[- a]");

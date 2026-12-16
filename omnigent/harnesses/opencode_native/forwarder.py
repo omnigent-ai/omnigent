@@ -21,6 +21,7 @@ import math
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
+from io import StringIO
 from pathlib import Path
 from typing import Any, TypeAlias, TypedDict
 from urllib.parse import quote
@@ -138,8 +139,8 @@ class _SessionTurn:
     step_model: str | None = None
     # (assistantMessageID, ordinal) -> final text awaiting the step-end flush.
     pending_text: dict[tuple[str, int], str] = field(default_factory=dict)
-    # (assistantMessageID, ordinal) -> text streamed so far without an end.
-    streamed_text: dict[tuple[str, int], str] = field(default_factory=dict)
+    # Materialize text only when an unfinished stream must be persisted.
+    streamed_text: dict[tuple[str, int], StringIO] = field(default_factory=dict)
     # (assistantMessageID, ordinal) -> next live-preview chunk index.
     delta_index: dict[tuple[str, int], int] = field(default_factory=dict)
     # (assistantMessageID, ordinal) reasoning blocks already opened.
@@ -868,7 +869,11 @@ class OpenCodeNativeForwarder:
         await self._begin_turn_if_needed(turn)
         index = turn.delta_index.get(key, 0)
         turn.delta_index[key] = index + 1
-        turn.streamed_text[key] = turn.streamed_text.get(key, "") + delta
+        buffer = turn.streamed_text.get(key)
+        if buffer is None:
+            buffer = StringIO()
+            turn.streamed_text[key] = buffer
+        buffer.write(delta)
         await self._post_event(
             _EXTERNAL_OUTPUT_TEXT_DELTA,
             {
@@ -1157,18 +1162,7 @@ class OpenCodeNativeForwarder:
         """
         if not self._usage_by_message and self._session_totals is None:
             return
-        cum_cost = 0.0
-        cum_in = cum_out = cum_cache = 0
-        latest: _AssistantUsage | None = None
-        for entry in self._usage_by_message.values():
-            cum_cost += entry["cost"]
-            tokens = entry["tokens"]
-            cum_in += _int_or_zero(tokens.get("input"))
-            cum_out += _int_or_zero(tokens.get("output"))
-            cache = tokens.get("cache")
-            if isinstance(cache, Mapping):
-                cum_cache += _int_or_zero(cache.get("read"))
-            latest = entry
+        latest = next(reversed(self._usage_by_message.values()), None)
         if self._session_totals is not None:
             totals = self._session_totals["tokens"]
             cum_cost = self._session_totals["cost"]
@@ -1178,6 +1172,17 @@ class OpenCodeNativeForwarder:
             cum_cache = (
                 _int_or_zero(totals_cache.get("read")) if isinstance(totals_cache, Mapping) else 0
             )
+        else:
+            cum_cost = 0.0
+            cum_in = cum_out = cum_cache = 0
+            for entry in self._usage_by_message.values():
+                cum_cost += entry["cost"]
+                tokens = entry["tokens"]
+                cum_in += _int_or_zero(tokens.get("input"))
+                cum_out += _int_or_zero(tokens.get("output"))
+                cache = tokens.get("cache")
+                if isinstance(cache, Mapping):
+                    cum_cache += _int_or_zero(cache.get("read"))
         data: _JsonObject = {
             "cumulative_cost_usd": round(cum_cost, 6),
             "cumulative_input_tokens": cum_in,
@@ -1271,12 +1276,14 @@ class OpenCodeNativeForwarder:
 
     async def _persist_partial_text(self, turn: _SessionTurn) -> None:
         """Persist streamed text whose ``session.text.ended`` never arrived."""
-        for (message_id, ordinal), text in list(turn.streamed_text.items()):
+        for (message_id, ordinal), buffer in list(turn.streamed_text.items()):
             turn.streamed_text.pop((message_id, ordinal), None)
-            if not text:
+            if not buffer.tell():
                 continue
             if not self.state.mark(self._key("text-final", message_id, str(ordinal))):
                 continue
+            text = buffer.getvalue()
+            buffer.close()
             await self._post_assistant_text(
                 turn,
                 text,

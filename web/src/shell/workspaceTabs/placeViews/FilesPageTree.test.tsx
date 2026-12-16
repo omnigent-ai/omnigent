@@ -88,7 +88,8 @@ vi.mock("@/shell/fileTree/FilesTreeMatches", () => ({
     </div>
   ),
 }));
-vi.mock("@/hooks/useSession", () => ({
+vi.mock("@/hooks/useSession", async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
   useSession: () => ({ session: { permissionLevel: null } }),
 }));
 vi.mock("@/shell/fileTree/FilesTree", async (importOriginal) => {
@@ -350,7 +351,7 @@ describe("FilesPageTree", () => {
     } as unknown as ReturnType<typeof useWorkspaceChangedFiles>);
     renderTree({ ...listed([entry("src/lib/a.ts")]), refetch } as never);
     // The tree's header holds no separate filter button; the ⋯ offers the filter.
-    expect(screen.queryByRole("button", { name: "Filter Files Tree by Name" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Filter Files tree by name" })).toBeNull();
     const options = () => screen.getByRole("button", { name: "Tree options" });
     // Sort and hidden files are checked in the controlled case below.
     await userEvent.click(options());
@@ -544,7 +545,7 @@ describe("FilesPageTree", () => {
 
   it("reveals the viewed file from its header button, and lets the request go once taken", () => {
     renderTree(listed([entry("src")]));
-    fireEvent.click(screen.getByRole("button", { name: "Reveal Active File" }));
+    fireEvent.click(screen.getByRole("button", { name: "Reveal active file" }));
     expect(captured.tree?.activeReveal).toMatchObject({ file: "src/a.ts" });
     act(() => captured.tree?.onActiveRevealHandled?.(captured.tree.activeReveal!.key));
     expect(captured.tree?.activeReveal).toBeNull();
@@ -553,7 +554,7 @@ describe("FilesPageTree", () => {
   it("roots back at the workspace to reveal a file the browsed folder doesn't hold", () => {
     rememberBrowseLocation("conv_1", "/work/repo/docs");
     renderTree(listed([entry("src")]));
-    fireEvent.click(screen.getByRole("button", { name: "Reveal Active File" }));
+    fireEvent.click(screen.getByRole("button", { name: "Reveal active file" }));
     expect(rememberedBrowseLocation("conv_1")).toBeNull();
     expect(captured.tree).toMatchObject({
       browseLocation: "",
@@ -589,7 +590,7 @@ describe("FilesPageTree", () => {
         />
       </TestProviders>,
     );
-    const button = screen.getByRole("button", { name: "Reveal Active File" });
+    const button = screen.getByRole("button", { name: "Reveal active file" });
     expect(button).toHaveAttribute("aria-disabled", "true");
     fireEvent.click(button);
     expect(captured.tree?.activeReveal).toBeNull();
@@ -598,7 +599,7 @@ describe("FilesPageTree", () => {
   it("says why a reveal found nothing in a folder whose every entry Git ignores", () => {
     vi.mocked(toast.info).mockClear();
     const { onShowIgnoredChange } = renderTree(listed([], true), false, { showIgnored: false });
-    fireEvent.click(screen.getByRole("button", { name: "Reveal Active File" }));
+    fireEvent.click(screen.getByRole("button", { name: "Reveal active file" }));
     expect(toast.info).toHaveBeenCalledExactlyOnceWith(
       "a.ts isn’t in the Files tree. Git may ignore it, and ignored files are hidden.",
       { action: { label: "Show git-ignored files", onClick: expect.any(Function) } },
@@ -636,7 +637,7 @@ describe("FilesPageTree", () => {
 
   it("opens Go to File from its header, saying why until the session's workspace can be searched", () => {
     renderTree(listed([entry("src")]));
-    const button = screen.getByRole("button", { name: "Go to File in Workspace…" });
+    const button = screen.getByRole("button", { name: "Go to file in workspace…" });
     expect(button).toHaveAttribute("aria-disabled", "true");
     fireEvent.click(button);
     expect(useFileFinderStore.getState().request).toBeNull();
@@ -656,7 +657,7 @@ describe("FilesPageTree", () => {
     useFileFinderStore.getState().setAvailableSession("conv_1");
     rememberBrowseLocation("conv_1", "/work/repo/src");
     renderTree(listed([entry("src/a.ts")]));
-    const button = screen.getByRole("button", { name: "Go to File in Workspace…" });
+    const button = screen.getByRole("button", { name: "Go to file in workspace…" });
 
     fireEvent.click(button);
     expect(useFileFinderStore.getState().request).toMatchObject({ query: "src/" });
@@ -725,14 +726,14 @@ describe("FilesPageTree", () => {
       // A match the reader wants in its own tab opens there.
       fireEvent.click(screen.getByRole("button", { name: "lib/button.ts" }), { metaKey: true });
       expect(onFileSelect).toHaveBeenLastCalledWith("src/lib/button.ts", { newTab: true });
-      // ⌘K's Clear Files Tree Filter empties the fields and brings back the whole tree.
+      // ⌘K's Clear Files tree filter empties the fields and brings back the whole tree.
       const clear = Object.values(usePaletteCommandsStore.getState().groups)
         .flatMap((group) => group.commands)
-        .find((command) => command.label === "Clear Files Tree Filter");
+        .find((command) => command.label === "Clear Files tree filter");
       act(() => void clear!.run());
       expect(nameField()).toHaveValue("");
       expect(screen.getByTestId("files-tree")).toBeInTheDocument();
-      expect(paletteLabels()).not.toContain("Clear Files Tree Filter");
+      expect(paletteLabels()).not.toContain("Clear Files tree filter");
     });
 
     it("searches without what Git ignores while ignored files are off, as the tree lists", () => {
@@ -822,7 +823,7 @@ describe("FilesPageTree", () => {
       typeName("a.ts");
       expect(screen.getByTestId("files-tree-matches")).toBeInTheDocument();
 
-      fireEvent.click(screen.getByRole("button", { name: "Reveal Active File" }));
+      fireEvent.click(screen.getByRole("button", { name: "Reveal active file" }));
       expect(screen.queryByTestId("files-tree-matches")).toBeNull();
       expect(nameField()).toHaveValue("");
       expect(captured.tree?.activeReveal).toMatchObject({ file: "src/a.ts" });
@@ -852,7 +853,7 @@ describe("FilesPageTree", () => {
         error: new Error("permission denied"),
       } as never);
       // No tree mounts to take the reveal up, so it stays pending.
-      fireEvent.click(screen.getByRole("button", { name: "Reveal Active File" }));
+      fireEvent.click(screen.getByRole("button", { name: "Reveal active file" }));
       openFilter();
       typeName("button");
       expect(nameField()).toHaveValue("button");
@@ -884,7 +885,7 @@ describe("FilesPageTree", () => {
       // Globs alone don't search: the tree stays, narrowed.
       expect(searches().at(-1)?.[4]).toMatchObject({ enabled: false });
       expect(screen.queryByText("Applies once a name is set.")).toBeNull();
-      expect(paletteLabels()).toContain("Clear Files Tree Filter");
+      expect(paletteLabels()).toContain("Clear Files tree filter");
 
       setGlob("Files to exclude", "");
       expect(captured.tree?.patterns).toBeUndefined();
@@ -935,7 +936,7 @@ describe("FilesPageTree", () => {
       renderTree(listed([entry("src")]));
       openFilter();
       setGlob("Files to exclude", "*.lock");
-      fireEvent.click(screen.getByRole("button", { name: "Reveal Active File" }));
+      fireEvent.click(screen.getByRole("button", { name: "Reveal active file" }));
       // The viewed src/a.ts passes the filter, so it stays.
       expect(captured.tree?.patterns).toEqual({ include: "", exclude: "*.lock" });
 
@@ -963,7 +964,7 @@ describe("FilesPageTree", () => {
       expect(await screen.findByRole("treeitem", { name: /README\.md/ })).toBeInTheDocument();
       expect(screen.queryByRole("treeitem", { name: /a\.ts/ })).toBeNull();
 
-      fireEvent.click(screen.getByRole("button", { name: "Reveal Active File" }));
+      fireEvent.click(screen.getByRole("button", { name: "Reveal active file" }));
       const row = await screen.findByRole("treeitem", { name: /a\.ts/ });
       await waitFor(() => expect(row).toHaveAttribute("aria-selected", "true"));
       expect(captured.tree?.patterns).toBeUndefined();
@@ -1075,7 +1076,7 @@ describe("FilesPageTree", () => {
       expect(screen.queryByText("No files match “zzz”.")).toBeNull();
     });
 
-    it("keeps the active tab's Clear Files Tree Filter while other tabs of the session change", () => {
+    it("keeps the active tab's Clear Files tree filter while other tabs of the session change", () => {
       vi.useFakeTimers();
       vi.mocked(useWorkspaceAllFiles).mockReturnValue(listed([entry("src")]));
       const tab = (active: boolean) => (
@@ -1110,18 +1111,18 @@ describe("FilesPageTree", () => {
         fireEvent.change(field, { target: { value: "app" } });
       }
       act(() => vi.advanceTimersByTime(TREE_FILTER_DEBOUNCE_MS));
-      expect(paletteLabels().filter((label) => label === "Clear Files Tree Filter")).toHaveLength(
+      expect(paletteLabels().filter((label) => label === "Clear Files tree filter")).toHaveLength(
         1,
       );
 
       // The second tab becomes active, then the first, now inactive, closes.
       view.rerender(tabs(false));
-      expect(paletteLabels()).toContain("Clear Files Tree Filter");
+      expect(paletteLabels()).toContain("Clear Files tree filter");
       view.rerender(tabs(false, false));
-      expect(paletteLabels()).toContain("Clear Files Tree Filter");
+      expect(paletteLabels()).toContain("Clear Files tree filter");
     });
 
-    it("offers Clear Files Tree Filter only for the pane that owns the keyboard", () => {
+    it("offers Clear Files tree filter only for the pane that owns the keyboard", () => {
       vi.useFakeTimers();
       vi.mocked(useWorkspaceAllFiles).mockReturnValue(listed([entry("src")]));
       const pane = (conversationId: string, keyboardTarget: boolean) => (
@@ -1157,17 +1158,17 @@ describe("FilesPageTree", () => {
         target: { value: "app" },
       });
       act(() => vi.advanceTimersByTime(TREE_FILTER_DEBOUNCE_MS));
-      expect(paletteLabels()).not.toContain("Clear Files Tree Filter");
+      expect(paletteLabels()).not.toContain("Clear Files tree filter");
 
       // The filtered pane takes the keyboard: its command clears its own session's filter.
       view.rerender(panes(false));
       const clear = Object.values(usePaletteCommandsStore.getState().groups)
         .flatMap((group) => group.commands)
-        .filter((command) => command.label === "Clear Files Tree Filter");
+        .filter((command) => command.label === "Clear Files tree filter");
       expect(clear).toHaveLength(1);
       act(() => void clear[0]!.run());
       expect(second.getByRole("textbox", { name: "Name contains" })).toHaveValue("");
-      expect(paletteLabels()).not.toContain("Clear Files Tree Filter");
+      expect(paletteLabels()).not.toContain("Clear Files tree filter");
     });
 
     it("keeps the filter across a remount, and clears it from the strip", () => {
@@ -1182,7 +1183,7 @@ describe("FilesPageTree", () => {
       fireEvent.click(screen.getByRole("button", { name: "Clear" }));
       expect(screen.getByTestId("files-tree")).toBeInTheDocument();
       expect(screen.queryByTestId("tree-filter-dot")).toBeNull();
-      expect(paletteLabels()).not.toContain("Clear Files Tree Filter");
+      expect(paletteLabels()).not.toContain("Clear Files tree filter");
     });
 
     it("empties the name on Escape, then closes the filter", () => {

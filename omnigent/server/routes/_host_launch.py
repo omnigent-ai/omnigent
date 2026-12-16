@@ -311,6 +311,7 @@ def resolve_host_launch(
             bind=False,
             sandbox_provider=host.sandbox_provider,
             user_id=host.user_id,
+            host=host,
         )
 
     return HostLaunchTarget(host=host, conn=conn, conv=conv)

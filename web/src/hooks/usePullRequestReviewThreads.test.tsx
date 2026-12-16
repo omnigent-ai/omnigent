@@ -1,20 +1,38 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { focusManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import type { PropsWithChildren } from "react";
 import { appendReviewReply, type ReviewThreadsPage } from "@/lib/pullRequestReviewThreads";
 import { usePullRequestReviewThreads } from "./usePullRequestReviewThreads";
 import { usePullRequestReviewThreadComposer } from "./usePullRequests";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import { resetGitHubPollFocusForTests } from "@/lib/githubPollFocus";
+import { resetGitHubPollIdleForTests } from "@/lib/githubPollIdle";
+import type * as GitHubPollFocusModule from "@/lib/githubPollFocus";
 import { clearLocalReviewContexts, usePendingLocalReviewContexts } from "@/lib/localReviewContext";
 import type { Comment } from "./useComments";
+
+// Keep the focus clock on the test's fake time instead of its import-time Date.now.
+vi.mock("@/lib/githubPollFocus", async (importOriginal) => {
+  const actual = await importOriginal<typeof GitHubPollFocusModule>();
+  const focus = actual.createGitHubPollFocus({ now: () => Date.now() });
+  return {
+    ...actual,
+    githubPollFocus: focus,
+    resetGitHubPollFocusForTests: () => focus.resetForTests(),
+  };
+});
 
 afterEach(() => {
   clearLocalReviewContexts("session");
   cleanup();
+  resetGitHubPollFocusForTests();
+  resetGitHubPollIdleForTests();
+  focusManager.setFocused(undefined);
   localStorage.clear();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
   vi.useRealTimers();
 });
 
@@ -277,46 +295,164 @@ it("keeps late pagination results with the original PR and isolates revisions an
   expect(result.current.isFetching).toBe(false);
 });
 
-it("fetches on opening Diff, polls only while active, and removes deleted comments after confirmation", async () => {
+it.each([
+  [true, 30_000],
+  [false, 10_000],
+] as const)(
+  "fetches on opening Diff, polls only while active, and reconciles comments (read budget: %s)",
+  async (budget, intervalMs) => {
+    vi.useFakeTimers();
+    focusManager.setFocused(true);
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const client = new QueryClient();
+    const key = ["github-review-threads", "session", "pr", "account", "base:head"];
+    let serverPage = first;
+    const fetch = vi.fn().mockImplementation(async () => new Response(JSON.stringify(serverPage)));
+    vi.stubGlobal("fetch", fetch);
+    const wrapper = ({ children }: PropsWithChildren) => (
+      <CapabilitiesProvider
+        info={{ ...FALLBACK_SERVER_INFO, features: { github_read_budget: budget } }}
+      >
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      </CapabilitiesProvider>
+    );
+    const { result, rerender } = renderHook(
+      ({ enabled }) =>
+        usePullRequestReviewThreads("session", "pr", "account", "base:head", enabled),
+      { wrapper, initialProps: { enabled: false } },
+    );
+    expect(fetch).not.toHaveBeenCalled();
+    rerender({ enabled: true });
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    expect(fetch).toHaveBeenCalledTimes(1);
+    const comment = { id: "reply", author: "bob", body: "Posted", created_at: null, url: null };
+    act(() =>
+      client.setQueryData<ReviewThreadsPage>(key, (page) =>
+        appendReviewReply(page!, "thread", comment),
+      ),
+    );
+    await act(async () => vi.advanceTimersByTimeAsync(intervalMs - 1));
+    expect(fetch).toHaveBeenCalledTimes(1);
+    await act(async () => vi.advanceTimersByTimeAsync(11));
+    expect(result.current.page?.data[0].comments.data.map(({ id }) => id)).toEqual([
+      "root",
+      "reply",
+    ]);
+    serverPage = appendReviewReply(first, "thread", comment);
+    await act(async () => vi.advanceTimersByTimeAsync(intervalMs + 10));
+    expect(result.current.page?.data[0].pending_comment_ids).toEqual([]);
+    serverPage = first;
+    await act(async () => vi.advanceTimersByTimeAsync(intervalMs + 10));
+    expect(result.current.page?.data[0].comments.data.map(({ id }) => id)).toEqual(["root"]);
+    rerender({ enabled: false });
+    const count = fetch.mock.calls.length;
+    await act(async () => vi.advanceTimersByTimeAsync(60_000));
+    expect(fetch).toHaveBeenCalledTimes(count);
+    rerender({ enabled: true });
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    expect(fetch).toHaveBeenCalledTimes(count + 1);
+    client.clear();
+  },
+);
+
+it("slows idle review reads, pauses on blur, and follows live read-budget changes", async () => {
   vi.useFakeTimers();
+  focusManager.setFocused(true);
+  const focus = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  let budget = true;
   const client = new QueryClient();
-  const key = ["github-review-threads", "session", "pr", "account", "base:head"];
-  let serverPage = first;
-  const fetch = vi.fn().mockImplementation(async () => new Response(JSON.stringify(serverPage)));
+  onTestFinished(() => client.clear());
+  const fetch = vi.fn(async () => Response.json(first));
   vi.stubGlobal("fetch", fetch);
   const wrapper = ({ children }: PropsWithChildren) => (
-    <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    <CapabilitiesProvider
+      info={{ ...FALLBACK_SERVER_INFO, features: { github_read_budget: budget } }}
+    >
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    </CapabilitiesProvider>
   );
   const { result, rerender } = renderHook(
-    ({ enabled }) => usePullRequestReviewThreads("session", "pr", "account", "base:head", enabled),
-    { wrapper, initialProps: { enabled: false } },
+    () => usePullRequestReviewThreads("session", "pr", "account", "base:head", true),
+    { wrapper },
   );
-  expect(fetch).not.toHaveBeenCalled();
-  rerender({ enabled: true });
-  await act(async () => vi.advanceTimersByTimeAsync(1));
-  expect(fetch).toHaveBeenCalledTimes(1);
-  const comment = { id: "reply", author: "bob", body: "Posted", created_at: null, url: null };
-  act(() =>
-    client.setQueryData<ReviewThreadsPage>(key, (page) =>
-      appendReviewReply(page!, "thread", comment),
-    ),
-  );
-  await act(async () => vi.advanceTimersByTimeAsync(10_010));
-  expect(result.current.page?.data[0].comments.data.map(({ id }) => id)).toEqual(["root", "reply"]);
-  serverPage = appendReviewReply(first, "thread", comment);
-  await act(async () => vi.advanceTimersByTimeAsync(10_010));
-  expect(result.current.page?.data[0].pending_comment_ids).toEqual([]);
-  serverPage = first;
-  await act(async () => vi.advanceTimersByTimeAsync(10_010));
-  expect(result.current.page?.data[0].comments.data.map(({ id }) => id)).toEqual(["root"]);
-  rerender({ enabled: false });
-  const count = fetch.mock.calls.length;
+  await act(async () => vi.advanceTimersByTimeAsync(180_001));
+  const idleReads = fetch.mock.calls.length;
   await act(async () => vi.advanceTimersByTimeAsync(60_000));
-  expect(fetch).toHaveBeenCalledTimes(count);
-  rerender({ enabled: true });
-  await act(async () => vi.advanceTimersByTimeAsync(1));
-  expect(fetch).toHaveBeenCalledTimes(count + 1);
-  client.clear();
+  expect(fetch).toHaveBeenCalledTimes(idleReads);
+  await act(async () => {
+    window.dispatchEvent(new Event("pointermove"));
+    await vi.advanceTimersByTimeAsync(1);
+  });
+  expect(fetch).toHaveBeenCalledTimes(idleReads + 1);
+
+  focus.mockReturnValue(false);
+  window.dispatchEvent(new Event("blur"));
+  await act(async () => vi.advanceTimersByTimeAsync(120_001));
+  const pausedReads = fetch.mock.calls.length;
+  await act(async () => vi.advanceTimersByTimeAsync(120_000));
+  expect(fetch).toHaveBeenCalledTimes(pausedReads);
+  await act(async () => {
+    result.current.refreshHistory();
+    await vi.advanceTimersByTimeAsync(1);
+  });
+  expect(fetch).toHaveBeenCalledTimes(pausedReads + 1);
+
+  budget = false;
+  rerender();
+  await act(async () => vi.advanceTimersByTimeAsync(10_001));
+  expect(fetch).toHaveBeenCalledTimes(pausedReads + 2);
+  budget = true;
+  rerender();
+  await act(async () => vi.advanceTimersByTimeAsync(120_000));
+  expect(fetch).toHaveBeenCalledTimes(pausedReads + 2);
+  await act(async () => {
+    focus.mockReturnValue(true);
+    window.dispatchEvent(new Event("focus"));
+    await vi.advanceTimersByTimeAsync(1);
+  });
+  expect(fetch).toHaveBeenCalledTimes(pausedReads + 3);
+  expect(result.current.page?.data).toEqual(first.data);
+});
+
+it("backs off failed review polls and restores the normal cadence after recovery", async () => {
+  vi.useFakeTimers();
+  focusManager.setFocused(true);
+  vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  const client = new QueryClient();
+  onTestFinished(() => client.clear());
+  const fetch = vi
+    .fn()
+    .mockImplementationOnce(async () => Response.json({ detail: "Unavailable" }, { status: 503 }))
+    .mockImplementationOnce(async () => Response.json({ detail: "Unavailable" }, { status: 503 }))
+    .mockImplementation(async () => Response.json(first));
+  vi.stubGlobal("fetch", fetch);
+  const wrapper = ({ children }: PropsWithChildren) => (
+    <CapabilitiesProvider
+      info={{ ...FALLBACK_SERVER_INFO, features: { github_read_budget: true } }}
+    >
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    </CapabilitiesProvider>
+  );
+  const { result } = renderHook(
+    () => usePullRequestReviewThreads("session", "pr", "account", "base:head", true),
+    { wrapper },
+  );
+  await act(async () => vi.advanceTimersByTimeAsync(59_999));
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(result.current.error).toBe("Unavailable");
+  await act(async () => vi.advanceTimersByTimeAsync(2));
+  expect(fetch).toHaveBeenCalledTimes(2);
+  window.dispatchEvent(new Event("pointermove"));
+  await act(async () => vi.advanceTimersByTimeAsync(119_998));
+  expect(fetch).toHaveBeenCalledTimes(2);
+  await act(async () => vi.advanceTimersByTimeAsync(2));
+  expect(fetch).toHaveBeenCalledTimes(3);
+  expect(result.current.error).toBeUndefined();
+  expect(result.current.page?.data).toEqual(first.data);
+  await act(async () => vi.advanceTimersByTimeAsync(29_998));
+  expect(fetch).toHaveBeenCalledTimes(3);
+  await act(async () => vi.advanceTimersByTimeAsync(2));
+  expect(fetch).toHaveBeenCalledTimes(4);
 });
 
 it("retains the local destination and settles a save after navigating away", async () => {

@@ -42,8 +42,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { paneCornersSetting } from "@/shell/settingsCommands";
-import { usePaneCorners } from "@/shell/useFloatingPanes";
+import { pullRequestOpenDestinationSetting } from "@/shell/settingsCommands";
 import { useViewerId } from "@/hooks/useViewerId";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
 import { useProactiveAgentSettings } from "@/hooks/useProactiveAgentSettings";
@@ -81,6 +80,7 @@ import {
 import { useTheme } from "next-themes";
 import { PageScroll } from "@/components/PageScroll";
 import { SettingsGroup } from "@/components/SettingsGroup";
+import { SettingsNotificationsSection } from "./settings/SettingsNotificationsSection";
 import { SettingsLabel } from "@/components/SettingsLabel";
 import { ProactiveAgentSettingControl } from "@/components/ProactiveAgentSettingControl";
 import { LOCAL_CLI_ENTRY } from "@/pages/settings/search/catalog/cli";
@@ -116,9 +116,13 @@ import {
   HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_ENTRY,
   OPEN_IN_DESKTOP_APP_ENTRY,
   OPEN_LINKS_IN_APP_ENTRY,
+  PULL_REQUEST_OPEN_DESTINATION_ENTRY,
+  PULL_REQUEST_REFRESH_ENTRY,
+  DEFAULT_BROWSER_ENTRY,
   OPEN_SUBAGENTS_IN_PANEL_ENTRY,
   PROACTIVE_AGENT_ENTRY,
   PROJECT_KANBAN_BOARD_ENTRY,
+  PROJECT_KANBAN_NESTED_CARDS_ENTRY,
   SUBMIT_WITH_MOD_ENTER_ENTRY,
   TERMINAL_CLIPBOARD_ENTRY,
 } from "@/pages/settings/search/catalog/general";
@@ -131,13 +135,13 @@ import {
   HIDE_UNCONFIGURED_HARNESSES_ENTRY,
   PEER_SESSION_MESSAGES_ENTRY,
   SHOW_FINAL_ANSWER_ENTRY,
-  PANE_CORNERS_ENTRY,
   TERMINAL_THEME_ENTRY,
   THEME_MODE_ENTRY,
   TRANSCRIPT_VIEW_DEFAULT_ENTRY,
   DEFAULT_WORKSPACE_TAB_ENTRY,
   PROJECT_FOLDER_PAGINATION_ENTRY,
   SESSION_ROW_QUICK_ACTIONS_ENTRY,
+  NESTED_AGENTS_PLACEMENT_ENTRY,
   UI_FONT_FAMILY_ENTRY,
   UI_FONT_SIZE_ENTRY,
   WORKSPACE_PANEL_DEFAULT_ENTRY,
@@ -320,6 +324,13 @@ import {
   writeSessionRowQuickActions,
 } from "@/lib/sessionRowQuickActionsPreferences";
 import {
+  DEFAULT_NESTED_AGENTS_PLACEMENT,
+  NESTED_AGENTS_PLACEMENT_STORAGE_KEY,
+  useNestedAgentsPlacement,
+  writeNestedAgentsPlacement,
+  type NestedAgentsPlacement,
+} from "@/lib/nestedAgentsPlacementPreferences";
+import {
   DEFAULT_WORKSPACE_TAB,
   defaultWorkspaceTabs,
   PINNED_WORKSPACE_TABS_STORAGE_KEY,
@@ -347,7 +358,9 @@ import {
 } from "@/lib/backgroundWorkNotifications";
 import {
   useProjectKanbanBoardPreference,
+  useProjectKanbanNestedCardsPreference,
   writeProjectKanbanBoard,
+  writeProjectKanbanNestedCards,
 } from "@/lib/projectKanbanPreferences";
 import {
   readSubmitWithModEnter,
@@ -412,12 +425,27 @@ import {
   type UpdateMode,
   updateBridge,
 } from "@/lib/nativeBridge";
+import { firstLine } from "@/lib/toolValue";
 import {
   desktopAppHandoffSupported,
   readOpenInDesktopApp,
   writeOpenInDesktopApp,
 } from "@/lib/desktopAppHandoff";
-import { readOpenLinksInApp, writeOpenLinksInApp } from "@/lib/linkOpenPreferences";
+import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
+import {
+  readDefaultBrowser,
+  readOpenLinksInApp,
+  writeDefaultBrowser,
+  writeOpenLinksInApp,
+  type DefaultBrowser,
+} from "@/lib/linkOpenPreferences";
+import { usePullRequestOpenDestinationState } from "@/lib/pullRequestOpenDestination";
+import {
+  isPullRequestRefreshChoice,
+  PULL_REQUEST_REFRESH_CHOICES,
+  PULL_REQUEST_REFRESH_LABELS,
+  pullRequestRefreshPreference,
+} from "@/lib/pullRequestRefreshPreference";
 import { PROACTIVE_AGENT_DISPLAY_NAME } from "@/lib/proactiveInbox";
 import { cn } from "@/lib/utils";
 import {
@@ -425,6 +453,7 @@ import {
   writeBackgroundSessionTitlesEnabled,
 } from "@/lib/backgroundSessionTitlesPreferences";
 import { SettingsHarnessesSection } from "./settings/SettingsHarnessesSection";
+import { ChromeBrowserSettingsGroup } from "./settings/ChromeBrowserSettingsGroup";
 import { SettingsCustomAgentsSection } from "./settings/SettingsCustomAgentsSection";
 import { SearchableShortcutsList } from "./settings/SearchableShortcutsList";
 import { PickerVisibilitySetting } from "./settings/PickerVisibilitySetting";
@@ -504,6 +533,7 @@ export function SettingsPage() {
     >
       {section === "appearance" && <AppearanceSection />}
       {section === "general" && <GeneralSection />}
+      {section === "notifications" && isElectronShell() && <SettingsNotificationsSection />}
       {section === "harnesses" && <SettingsHarnessesSection />}
       {section === "custom-agents" && <SettingsCustomAgentsSection />}
       {section === "git" && <GitSection />}
@@ -707,54 +737,6 @@ function TerminalThemeControl() {
         />
       </SettingsOwner>
     </SettingsItem>
-  );
-}
-
-/** Floating panes or sharp corners on this device; the same setting ⌘K's Pane corners row offers. */
-function PaneCornersControl() {
-  const paneCorners = usePaneCorners();
-  const setting = paneCornersSetting(paneCorners);
-  const current = setting.choices.find((choice) => choice.value === setting.current);
-  return (
-    <SettingsItem entry={PANE_CORNERS_ENTRY} className="flex items-center justify-between gap-4">
-      <SettingsEntryLabel entry={PANE_CORNERS_ENTRY} className="flex-1" />
-      <SettingsOwner entry={PANE_CORNERS_ENTRY}>
-        <Select
-          value={setting.current}
-          onValueChange={(next) => void setting.choose(next)}
-          componentId="settings.appearance.pane_corners"
-          valueHasNoPii
-        >
-          <SelectTrigger
-            {...settingsControlProps(PANE_CORNERS_ENTRY)}
-            data-testid="pane-corners-select"
-            className="w-full sm:w-56"
-          >
-            <SelectValue>{current?.label}</SelectValue>
-          </SelectTrigger>
-          <SelectContent {...settingsOverlayProps(PANE_CORNERS_ENTRY)}>
-            {setting.choices.map((choice) => (
-              <SelectItem
-                key={choice.value}
-                value={choice.value}
-                data-testid={`pane-corners-${choice.value}`}
-              >
-                {choice.label}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-      </SettingsOwner>
-    </SettingsItem>
-  );
-}
-
-function PaneCornersRow() {
-  if (!usePaneCorners().available) return null;
-  return (
-    <div className="mt-4 border-t border-border pt-4">
-      <PaneCornersControl />
-    </div>
   );
 }
 
@@ -1288,6 +1270,55 @@ function SessionRowQuickActionsControl() {
   );
 }
 
+const nestedAgentsPlacementChoices: { value: NestedAgentsPlacement; label: string }[] = [
+  { value: "sidebar", label: "In the sidebar" },
+  { value: "title", label: "In the session title" },
+];
+
+/** Where to switch between a session and its nested agents: the sidebar, or a title menu. */
+function NestedAgentsPlacementControl() {
+  const placement = useNestedAgentsPlacement();
+  const current = nestedAgentsPlacementChoices.find((choice) => choice.value === placement);
+  return (
+    <SettingsItem
+      entry={NESTED_AGENTS_PLACEMENT_ENTRY}
+      className="flex items-center justify-between gap-4"
+    >
+      <SettingsEntryLabel entry={NESTED_AGENTS_PLACEMENT_ENTRY} className="flex-1" />
+      <SettingsOwner entry={NESTED_AGENTS_PLACEMENT_ENTRY}>
+        <Select
+          value={placement}
+          onValueChange={(next) => {
+            const choice = nestedAgentsPlacementChoices.find((option) => option.value === next);
+            if (choice) writeNestedAgentsPlacement(choice.value);
+          }}
+          componentId="settings.appearance.nested_agents_placement"
+          valueHasNoPii
+        >
+          <SelectTrigger
+            {...settingsControlProps(NESTED_AGENTS_PLACEMENT_ENTRY)}
+            data-testid="nested-agents-placement-select"
+            className="w-full sm:w-56"
+          >
+            <SelectValue>{current?.label}</SelectValue>
+          </SelectTrigger>
+          <SelectContent {...settingsOverlayProps(NESTED_AGENTS_PLACEMENT_ENTRY)}>
+            {nestedAgentsPlacementChoices.map((choice) => (
+              <SelectItem
+                key={choice.value}
+                value={choice.value}
+                data-testid={`nested-agents-placement-${choice.value}`}
+              >
+                {choice.label}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </SettingsOwner>
+    </SettingsItem>
+  );
+}
+
 function AppearanceSection() {
   const { setTheme } = useTheme();
   const [resetKey, setResetKey] = useState(0);
@@ -1319,6 +1350,7 @@ function AppearanceSection() {
     writeProjectFolderCollapse(DEFAULT_PROJECT_FOLDER_COLLAPSE);
     writeProjectFolderPageSize(PROJECT_FOLDER_PAGE_SIZE);
     writeSessionRowQuickActions(DEFAULT_SESSION_ROW_QUICK_ACTIONS);
+    writeNestedAgentsPlacement(DEFAULT_NESTED_AGENTS_PLACEMENT);
 
     applyUiFontFamily(UI_FONT_FAMILY_DEFAULT);
 
@@ -1352,6 +1384,7 @@ function AppearanceSection() {
           PROJECT_FOLDER_COLLAPSE_STORAGE_KEY,
           PROJECT_FOLDER_PAGE_SIZE_STORAGE_KEY,
           SESSION_ROW_QUICK_ACTIONS_STORAGE_KEY,
+          NESTED_AGENTS_PLACEMENT_STORAGE_KEY,
           HIDDEN_PICKER_AGENTS_STORAGE_KEY,
         ]) {
           window.localStorage.removeItem(key);
@@ -1413,7 +1446,6 @@ function AppearanceSection() {
             <div className="mt-4 border-t border-border pt-4">
               <ColorThemeControl />
             </div>
-            <PaneCornersRow />
           </SettingsGroup>
 
           <SettingsGroup title="Chat defaults" testId="settings-group-chat">
@@ -1443,6 +1475,9 @@ function AppearanceSection() {
             <SessionRowQuickActionsControl />
             <div className="mt-4 border-t border-border pt-4">
               <ProjectFolderPaginationControl />
+            </div>
+            <div className="mt-4 border-t border-border pt-4">
+              <NestedAgentsPlacementControl />
             </div>
           </SettingsGroup>
 
@@ -2053,6 +2088,30 @@ function ProjectKanbanBoardControl() {
   );
 }
 
+/** Off by default: a family shares one card, in its most urgent member's lane. */
+function ProjectKanbanNestedCardsControl() {
+  const enabled = useProjectKanbanNestedCardsPreference();
+  // Only boards show cards, so the switch waits until boards are on.
+  const boardsOn = useProjectKanbanBoardPreference();
+  return (
+    <SettingsItem
+      entry={PROJECT_KANBAN_NESTED_CARDS_ENTRY}
+      className="flex items-start justify-between gap-6"
+    >
+      <SettingsEntryLabel entry={PROJECT_KANBAN_NESTED_CARDS_ENTRY} className="flex-1" />
+      <Switch
+        {...settingsControlProps(PROJECT_KANBAN_NESTED_CARDS_ENTRY)}
+        checked={enabled}
+        onCheckedChange={writeProjectKanbanNestedCards}
+        disabled={!boardsOn}
+        data-testid="project-kanban-nested-cards-toggle"
+        className="mt-0.5 shrink-0"
+        componentId="settings.general.project_kanban_nested_cards"
+      />
+    </SettingsItem>
+  );
+}
+
 /**
  * Where a plain click on a web link in chat content opens — desktop shells
  * with the embedded browser only. Off keeps the current behavior (the
@@ -2080,6 +2139,130 @@ function OpenLinksInAppControl() {
         className="mt-0.5 shrink-0"
         componentId="settings.general.open_links_in_app"
       />
+    </SettingsItem>
+  );
+}
+
+/** How often the open pull request refreshes on this device, with the read budget on. */
+function PullRequestRefreshControl() {
+  const choice = pullRequestRefreshPreference.use();
+  return (
+    <SettingsItem
+      entry={PULL_REQUEST_REFRESH_ENTRY}
+      className="flex items-center justify-between gap-4"
+    >
+      <SettingsEntryLabel entry={PULL_REQUEST_REFRESH_ENTRY} className="flex-1" />
+      <SettingsOwner entry={PULL_REQUEST_REFRESH_ENTRY}>
+        <Select
+          value={choice}
+          onValueChange={(next) => {
+            if (isPullRequestRefreshChoice(next)) pullRequestRefreshPreference.write(next);
+          }}
+          componentId="settings.general.pull_request_refresh"
+          valueHasNoPii
+        >
+          <SelectTrigger
+            {...settingsControlProps(PULL_REQUEST_REFRESH_ENTRY)}
+            data-testid="pull-request-refresh-select"
+            className="w-full sm:w-56"
+          >
+            <SelectValue>{PULL_REQUEST_REFRESH_LABELS[choice]}</SelectValue>
+          </SelectTrigger>
+          <SelectContent {...settingsOverlayProps(PULL_REQUEST_REFRESH_ENTRY)}>
+            {PULL_REQUEST_REFRESH_CHOICES.map((value) => (
+              <SelectItem key={value} value={value} data-testid={`pull-request-refresh-${value}`}>
+                {PULL_REQUEST_REFRESH_LABELS[value]}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </SettingsOwner>
+    </SettingsItem>
+  );
+}
+
+/** Where a click on a chat's pull request link opens it; the same setting as ⌘K's row. */
+function PullRequestOpenDestinationControl() {
+  const setting = pullRequestOpenDestinationSetting(usePullRequestOpenDestinationState());
+  const current = setting.choices.find((choice) => choice.value === setting.current);
+  return (
+    <SettingsItem
+      entry={PULL_REQUEST_OPEN_DESTINATION_ENTRY}
+      className="flex items-center justify-between gap-4"
+    >
+      <SettingsEntryLabel entry={PULL_REQUEST_OPEN_DESTINATION_ENTRY} className="flex-1" />
+      <SettingsOwner entry={PULL_REQUEST_OPEN_DESTINATION_ENTRY}>
+        <Select
+          value={setting.current}
+          onValueChange={(next) => void setting.choose(next)}
+          componentId="settings.general.pull_request_open_destination"
+          valueHasNoPii
+        >
+          <SelectTrigger
+            {...settingsControlProps(PULL_REQUEST_OPEN_DESTINATION_ENTRY)}
+            data-testid="pull-request-open-destination-select"
+            className="w-full sm:w-56"
+          >
+            <SelectValue>{current?.label}</SelectValue>
+          </SelectTrigger>
+          <SelectContent {...settingsOverlayProps(PULL_REQUEST_OPEN_DESTINATION_ENTRY)}>
+            {setting.choices.map((choice) => (
+              <SelectItem
+                key={choice.value}
+                value={choice.value}
+                data-testid={`pull-request-open-destination-${choice.value}`}
+              >
+                {choice.label}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </SettingsOwner>
+    </SettingsItem>
+  );
+}
+
+/**
+ * Where omnigent opens a page for the user, with the Chrome browser on: chat links and the
+ * workspace's new browser tab. A plain browser has no in-app browser, so it offers two choices,
+ * and a choice this build can't use shows as the one it falls back to.
+ */
+function DefaultBrowserControl({ inAppBrowser }: { inAppBrowser: boolean }) {
+  const [choice, setChoice] = useState<DefaultBrowser>(() => {
+    const stored = readDefaultBrowser();
+    return stored === "in-app" && !inAppBrowser ? "system" : stored;
+  });
+  const update = (value: string) => {
+    if (value !== "system" && value !== "in-app" && value !== "chrome") return;
+    setChoice(value);
+    writeDefaultBrowser(value);
+  };
+
+  return (
+    <SettingsItem
+      entry={DEFAULT_BROWSER_ENTRY}
+      className="flex flex-wrap items-start justify-between gap-x-6 gap-y-3"
+    >
+      <SettingsEntryLabel entry={DEFAULT_BROWSER_ENTRY} className="min-w-0 flex-1" />
+      <Select
+        value={choice}
+        onValueChange={update}
+        componentId="settings.general.default_browser"
+        valueHasNoPii
+      >
+        <SelectTrigger
+          {...settingsControlProps(DEFAULT_BROWSER_ENTRY)}
+          data-testid="default-browser-select"
+          className="w-48 shrink-0"
+        >
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent {...settingsOverlayProps(DEFAULT_BROWSER_ENTRY)}>
+          <SelectItem value="system">System browser</SelectItem>
+          {inAppBrowser && <SelectItem value="in-app">In-app browser</SelectItem>}
+          <SelectItem value="chrome">Chrome browser</SelectItem>
+        </SelectContent>
+      </Select>
     </SettingsItem>
   );
 }
@@ -2300,8 +2483,11 @@ function ProactiveAgentGroup() {
 function GeneralSection() {
   const info = useServerInfo();
   const titleInstructions = info !== "loading" && info.session_title_instructions === true;
+  const chromeBrowserOffered = isFeatureEnabled(info, "chrome_browser");
   const globalShortcut = supportsGlobalShortcut();
   const widenWindowForRightSidebar = supportsWidenWindowForRightSidebar();
+  const pullRequestsV2 = usePullRequestsV2();
+  const githubReadBudget = isFeatureEnabled(info, "github_read_budget");
   return (
     <Section title="General" description="Configure general Omnigent behavior.">
       <div className="flex flex-col gap-6">
@@ -2314,6 +2500,9 @@ function GeneralSection() {
         {isFeatureEnabled(info, "project_kanban") && (
           <SettingsGroup title="Projects" testId="settings-group-projects">
             <ProjectKanbanBoardControl />
+            <div className="mt-4 border-t border-border pt-4">
+              <ProjectKanbanNestedCardsControl />
+            </div>
           </SettingsGroup>
         )}
         <SettingsGroup title="Sessions" testId="settings-group-sessions">
@@ -2334,11 +2523,22 @@ function GeneralSection() {
           <TerminalClipboardControl />
         </SettingsGroup>
         <ProactiveAgentGroup />
-        {supportsBrowser() && (
+        {(chromeBrowserOffered || supportsBrowser() || pullRequestsV2) && (
           <SettingsGroup title="Links" testId="settings-group-links">
-            <OpenLinksInAppControl />
+            {chromeBrowserOffered ? (
+              <DefaultBrowserControl inAppBrowser={supportsBrowser()} />
+            ) : (
+              supportsBrowser() && <OpenLinksInAppControl />
+            )}
+            {pullRequestsV2 && <PullRequestOpenDestinationControl />}
           </SettingsGroup>
         )}
+        {githubReadBudget && (
+          <SettingsGroup title="Pull requests" testId="settings-group-pull-requests">
+            <PullRequestRefreshControl />
+          </SettingsGroup>
+        )}
+        {chromeBrowserOffered && <ChromeBrowserSettingsGroup />}
         {desktopAppHandoffSupported() && (
           <SettingsGroup title="Conversation links" testId="settings-group-conversation-links">
             <OpenInDesktopAppControl />
@@ -2784,7 +2984,7 @@ function StepperButton({
         onClick();
       }}
       className={cn(
-        "flex w-9 items-center justify-center text-muted-foreground transition-colors",
+        "flex w-9 cursor-pointer items-center justify-center text-muted-foreground transition-colors",
         "hover:bg-muted hover:text-foreground dark:hover:bg-muted/50",
         "disabled:pointer-events-none disabled:opacity-40",
       )}
@@ -2914,6 +3114,26 @@ function LocalCliSection() {
   );
 }
 
+// Electron prefixes errors thrown by shell IPC handlers, and older shells pass
+// electron-updater's whole HTTP error (response page and headers) through.
+const IPC_ERROR_PREFIX = /^Error invoking remote method '[^']*': (?:Error: )?/;
+const OLDER_SHELL_HTTP_STATUS = /^(?:HttpError: )?([45]\d\d)\b/;
+const MAX_UPDATE_ERROR_LENGTH = 300;
+
+function updateErrorText(message: string): string {
+  const line = firstLine(message.replace(IPC_ERROR_PREFIX, ""));
+  const httpStatus = OLDER_SHELL_HTTP_STATUS.exec(line);
+  if (httpStatus) {
+    const statusCode = Number(httpStatus[1]);
+    const retryHint = statusCode === 429 || statusCode >= 500 ? " Try again later." : "";
+    return `The update server returned HTTP ${statusCode}.${retryHint}`;
+  }
+  if (!line) return "No details were reported.";
+  return line.length > MAX_UPDATE_ERROR_LENGTH
+    ? `${line.slice(0, MAX_UPDATE_ERROR_LENGTH - 1)}…`
+    : line;
+}
+
 function UpdatesSection() {
   const bridge = updateBridge();
   const [config, setConfig] = useState<UpdateConfig | null | "loading">("loading");
@@ -2938,9 +3158,9 @@ function UpdatesSection() {
       });
     const unsubscribe = bridge.onStatus((status) => {
       if (status.state === "error-security") {
-        setLastCheckError(status.lastError ?? "Security verification failed.");
+        setLastCheckError(updateErrorText(status.lastError ?? "Security verification failed."));
       } else if (status.state === "idle" && status.lastError) {
-        setLastCheckError(status.lastError);
+        setLastCheckError(updateErrorText(status.lastError));
       } else if (
         status.state === "checking" ||
         status.state === "available" ||
@@ -2976,7 +3196,7 @@ function UpdatesSection() {
     try {
       await bridge.check();
     } catch (err) {
-      setLastCheckError(err instanceof Error ? err.message : String(err));
+      setLastCheckError(updateErrorText(err instanceof Error ? err.message : String(err)));
     } finally {
       setChecking(false);
     }

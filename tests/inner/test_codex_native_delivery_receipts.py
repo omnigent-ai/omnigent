@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -25,6 +26,7 @@ from omnigent.native.input_diagnostics import input_delivery_scope
 from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
 from omnigent.runtime.harnesses._scaffold import TurnContext
 from omnigent.server.schemas import CreateResponseRequest
+from tests.budgets import budget
 
 
 @pytest.mark.asyncio
@@ -51,6 +53,13 @@ from omnigent.server.schemas import CreateResponseRequest
         "reply-timeout-exact",
         "reply-timeout-other-id",
         "reply-timeout-session-replaced",
+        "reply-timeout-close-blocked-exact",
+        "reply-timeout-close-blocked-other-id",
+        "reply-timeout-close-blocked-missing-id",
+        "reply-timeout-close-blocked-thread-during-read",
+        "reply-timeout-close-blocked-session-replaced",
+        "reply-timeout-close-blocked-cancel-read",
+        "reply-timeout-close-blocked-cancel-connect",
     ],
 )
 async def test_native_receipt_requires_exact_delivery_identity(
@@ -61,27 +70,53 @@ async def test_native_receipt_requires_exact_delivery_identity(
     ordering: list[str] = []
     read_waiting = asyncio.Event()
     receipt_file = tmp_path / "native-history.json"
-    confirmed = receipt_kind in {"exact", "native-failed", "reply-timeout-exact"} or (
-        receipt_kind == "different-turn" and method == "turn/start"
-    )
+    release_old_transport = asyncio.Event()
+    paused_connections: list[ServerConnection] = []
+    connect_fault_installed = False
+    confirmed = receipt_kind in {
+        "exact",
+        "native-failed",
+        "reply-timeout-exact",
+        "reply-timeout-close-blocked-exact",
+    } or (receipt_kind == "different-turn" and method == "turn/start")
+    close_blocked = "close-blocked" in receipt_kind
     reply_timeout = receipt_kind.startswith("reply-timeout-")
     if reply_timeout:
-        monkeypatch.setattr(native_executor, "_DELIVERY_RPC_TIMEOUT_SECONDS", 0.1, raising=False)
+        monkeypatch.setattr(
+            native_executor, "_DELIVERY_RPC_TIMEOUT_SECONDS", budget(0.1), raising=False
+        )
+    # The recovery budget covers close, reconnect, initialize and thread/read,
+    # not only the reply.
     if receipt_kind == "read-timeout":
-        monkeypatch.setattr(native_executor, "_DELIVERY_RECEIPT_TIMEOUT_SECONDS", 0.05)
+        monkeypatch.setattr(native_executor, "_DELIVERY_RECEIPT_TIMEOUT_SECONDS", budget(1.0))
 
     async def handle(websocket: ServerConnection) -> None:
+        nonlocal connect_fault_installed
         async for raw in websocket:
             request = json.loads(raw)
             if "id" not in request:
                 continue
             rpc_method = request["method"]
             requests.append(rpc_method)
+            if (
+                receipt_kind == "reply-timeout-close-blocked-cancel-connect"
+                and rpc_method == "initialize"
+                and receipt_file.exists()
+                and not connect_fault_installed
+            ):
+                connect_fault_installed = True
+                read_waiting.set()
+                await websocket.wait_closed()
+                return
             if rpc_method == method:
                 native_id = request["params"].get("clientUserMessageId")
-                if receipt_kind == "old-cli-no-id":
+                if receipt_kind in {"old-cli-no-id", "reply-timeout-close-blocked-missing-id"}:
                     native_id = None
-                elif receipt_kind in {"same-text-other-id", "reply-timeout-other-id"}:
+                elif receipt_kind in {
+                    "same-text-other-id",
+                    "reply-timeout-other-id",
+                    "reply-timeout-close-blocked-other-id",
+                }:
                     native_id = "d" * 32
                 receipt_file.write_text(
                     json.dumps(
@@ -121,7 +156,11 @@ async def test_native_receipt_requires_exact_delivery_identity(
                 state = read_bridge_state(tmp_path)
                 assert state is not None
                 state = replace(state, active_turn_id="turn_newer")
-                if receipt_kind in {"session-before-read", "reply-timeout-session-replaced"}:
+                if receipt_kind in {
+                    "session-before-read",
+                    "reply-timeout-session-replaced",
+                    "reply-timeout-close-blocked-session-replaced",
+                }:
                     state = replace(state, session_id="conv_other")
                 write_bridge_state(tmp_path, state)
                 if receipt_kind == "explicit-rejection":
@@ -135,6 +174,13 @@ async def test_native_receipt_requires_exact_delivery_identity(
                     )
                     continue
                 ordering.append("rpc_reply_lost")
+                if close_blocked:
+                    websocket.transport.pause_reading()
+                    paused_connections.append(websocket)
+                    await release_old_transport.wait()
+                    websocket.transport.resume_reading()
+                    await websocket.wait_closed()
+                    return
                 if reply_timeout:
                     await websocket.wait_closed()
                     return
@@ -144,7 +190,11 @@ async def test_native_receipt_requires_exact_delivery_identity(
             if rpc_method == "thread/read":
                 ordering.append("receipt_read")
                 read_waiting.set()
-                if receipt_kind in {"read-timeout", "cancel-read"}:
+                if receipt_kind in {
+                    "read-timeout",
+                    "cancel-read",
+                    "reply-timeout-close-blocked-cancel-read",
+                }:
                     await websocket.wait_closed()
                     return
                 if receipt_kind == "read-failure":
@@ -152,7 +202,10 @@ async def test_native_receipt_requires_exact_delivery_identity(
                     return
                 state = read_bridge_state(tmp_path)
                 assert state is not None
-                if receipt_kind == "thread-during-read":
+                if receipt_kind in {
+                    "thread-during-read",
+                    "reply-timeout-close-blocked-thread-during-read",
+                }:
                     write_bridge_state(tmp_path, replace(state, thread_id="thread_other"))
                 elif receipt_kind == "socket-during-read":
                     write_bridge_state(tmp_path, replace(state, socket_path="ws://127.0.0.1:9"))
@@ -182,24 +235,39 @@ async def test_native_receipt_requires_exact_delivery_identity(
         ctx = TurnContext(
             response_id="resp_receipt", event_queue=asyncio.Queue(), cancelled=asyncio.Event()
         )
-        if receipt_kind == "cancel-read":
-            task = asyncio.create_task(adapter.run_turn(request, ctx))
-            await asyncio.wait_for(read_waiting.wait(), timeout=5)
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-        elif confirmed:
-            await asyncio.wait_for(adapter.run_turn(request, ctx), timeout=5)
-        else:
-            expected = (
-                "explicit refusal"
-                if receipt_kind == "explicit-rejection"
-                else "may already be running"
-            )
-            with pytest.raises(RuntimeError, match=expected):
-                await asyncio.wait_for(adapter.run_turn(request, ctx), timeout=5)
-        if adapter._abandoned_executor_cleanup is not None:
-            await adapter._abandoned_executor_cleanup
+        cancel_task: asyncio.Task[None] | None = None
+        try:
+            if receipt_kind in {
+                "cancel-read",
+                "reply-timeout-close-blocked-cancel-read",
+                "reply-timeout-close-blocked-cancel-connect",
+            }:
+                cancel_task = asyncio.create_task(adapter.run_turn(request, ctx))
+                await asyncio.wait_for(read_waiting.wait(), timeout=budget(5))
+                cancel_task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await cancel_task
+            elif confirmed:
+                await asyncio.wait_for(adapter.run_turn(request, ctx), timeout=budget(5))
+            else:
+                expected = (
+                    "explicit refusal"
+                    if receipt_kind == "explicit-rejection"
+                    else "may already be running"
+                )
+                with pytest.raises(RuntimeError, match=expected):
+                    await asyncio.wait_for(adapter.run_turn(request, ctx), timeout=budget(5))
+        finally:
+            release_old_transport.set()
+            for websocket in paused_connections:
+                websocket.transport.resume_reading()
+            if cancel_task is not None:
+                if not cancel_task.done():
+                    cancel_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, RuntimeError):
+                    await cancel_task
+            if adapter._abandoned_executor_cleanup is not None:
+                await adapter._abandoned_executor_cleanup
 
     assert requests.count(method) == 1
     should_probe = receipt_kind not in {
@@ -207,9 +275,16 @@ async def test_native_receipt_requires_exact_delivery_identity(
         "no-server-id",
         "explicit-rejection",
         "reply-timeout-session-replaced",
+        "reply-timeout-close-blocked-session-replaced",
+        "reply-timeout-close-blocked-cancel-connect",
     }
     assert requests.count("thread/read") == int(should_probe)
-    if receipt_kind not in {"explicit-rejection", "cancel-read"}:
+    if receipt_kind not in {
+        "explicit-rejection",
+        "cancel-read",
+        "reply-timeout-close-blocked-cancel-read",
+        "reply-timeout-close-blocked-cancel-connect",
+    }:
         assert "turn/interrupt" not in requests
     if confirmed:
         assert ordering == ["native_receipt_persisted", "rpc_reply_lost", "receipt_read"]
@@ -218,6 +293,24 @@ async def test_native_receipt_requires_exact_delivery_identity(
         assert receipt["thread"]["turns"][0]["items"][0]["clientId"] == "c" * 32
     state = read_bridge_state(tmp_path)
     assert state is not None
+    assert state.session_id == (
+        "conv_other"
+        if receipt_kind
+        in {
+            "session-before-read",
+            "reply-timeout-session-replaced",
+            "reply-timeout-close-blocked-session-replaced",
+        }
+        else "conv_receipt"
+    )
+    assert state.thread_id == (
+        "thread_other"
+        if receipt_kind in {"thread-during-read", "reply-timeout-close-blocked-thread-during-read"}
+        else "thread_receipt"
+    )
+    assert state.socket_path == (
+        "ws://127.0.0.1:9" if receipt_kind == "socket-during-read" else f"ws://127.0.0.1:{port}"
+    )
     assert state.active_turn_id == "turn_newer"
     assert read_bridge_startup_failure(tmp_path) is None
 

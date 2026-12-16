@@ -28,26 +28,12 @@ function key(init: KeyboardEventInit): KeyboardEvent {
   return new KeyboardEvent("keydown", { cancelable: true, ...init });
 }
 
+// How each format rewrites text is formatMarkdownSelection's matrix; these cover the textarea.
 describe("applyMarkdownFormat", () => {
   it("wraps the selection and keeps it selected", () => {
     const element = textarea("make [this] bold");
     applyMarkdownFormat(element, "bold");
     expect(marked(element)).toBe("make **[this]** bold");
-  });
-
-  it("unwraps when the markers sit just outside or inside the selection", () => {
-    const outside = textarea("make **[this]** bold");
-    applyMarkdownFormat(outside, "bold");
-    expect(marked(outside)).toBe("make [this] bold");
-    const inside = textarea("make [**this**] bold");
-    applyMarkdownFormat(inside, "bold");
-    expect(marked(inside)).toBe("make [this] bold");
-  });
-
-  it("selects a placeholder between new markers when nothing is selected", () => {
-    const element = textarea("type |here");
-    applyMarkdownFormat(element, "code");
-    expect(marked(element)).toBe("type `[code]`here");
   });
 
   it("tells the form the value changed", () => {
@@ -56,18 +42,6 @@ describe("applyMarkdownFormat", () => {
     element.addEventListener("input", onInput);
     applyMarkdownFormat(element, "italic");
     expect(onInput).toHaveBeenCalled();
-  });
-
-  it("prefixes each touched line, numbering an ordered list", () => {
-    const element = textarea("[one\ntwo]\nthree");
-    applyMarkdownFormat(element, "ordered-list");
-    expect(element.value).toBe("1. one\n2. two\nthree");
-  });
-
-  it("leaves the next line alone when the selection ends after a newline", () => {
-    const element = textarea("[quote me\n]next");
-    applyMarkdownFormat(element, "quote");
-    expect(element.value).toBe("> quote me\nnext");
   });
 });
 

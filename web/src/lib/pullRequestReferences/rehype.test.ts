@@ -1,3 +1,4 @@
+// @vitest-environment node
 import type { Element, Root } from "hast";
 import { describe, expect, it } from "vitest";
 
