@@ -104,13 +104,17 @@ export function availableViewModes(ctx: {
   return views;
 }
 
-/** The main view shown: a chosen Desktop only while it's available, else chat or terminal. */
+/**
+ * The main view shown: a chosen Desktop while it's available, else chat or terminal.
+ * A user shell opened over Desktop (e.g. from the overflow menu) shows instead.
+ */
 export function resolveMainView(state: {
   desktopChosen: boolean;
   desktopAvailable: boolean;
   panelOpen: boolean;
+  isShellView?: boolean;
 }): TerminalFirstView {
-  if (state.desktopChosen && state.desktopAvailable) return "desktop";
+  if (state.desktopChosen && state.desktopAvailable && !state.isShellView) return "desktop";
   return state.panelOpen ? "terminal" : "chat";
 }
 
