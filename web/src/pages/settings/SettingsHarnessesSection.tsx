@@ -26,6 +26,7 @@ import { cn } from "@/lib/utils";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { ComposerAgentIcon } from "@/shell/NewChatDialog";
+import { HostHarnessReport } from "@/pages/settings/HostHarnessReport";
 import {
   useHarnessStartup,
   useHosts,
@@ -259,6 +260,7 @@ export const SettingsHarnessesSection = () => {
                 onSelect={setSelectedHostId}
               />
             </div>
+            <HostHarnessReport hostId={selectedHost?.host_id ?? null} />
             <div className="mb-6 flex items-center gap-2">
               <div className="flex h-8 flex-1 items-center gap-2 rounded-lg border border-border px-2.5">
                 <SearchIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />

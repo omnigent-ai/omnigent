@@ -11,7 +11,7 @@ import importlib
 import importlib.metadata
 import logging
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TypeVar, cast
 
 from omnigent._wrapper_labels import (
@@ -43,7 +43,7 @@ from omnigent.harness_capabilities import (
     ModelFamily,
     Resume,
 )
-from omnigent.harness_install_spec import HarnessInstallSpec
+from omnigent.harness_install_spec import HarnessInstallSpec, HarnessVersionSource
 
 _logger = logging.getLogger(__name__)
 
@@ -125,6 +125,10 @@ class HarnessContribution:
     native_agents: tuple[NativeCodingAgent, ...] = ()
     native_providers: tuple[NativeHarnessProvider, ...] = ()
     install_specs: dict[str, HarnessInstallSpec] = field(default_factory=dict)
+    # Version reporting for harnesses without a CLI install spec (SDK or pip
+    # extras), keyed like ``install_specs``. Lets a plugin appear in the host
+    # harness report without a core change.
+    version_sources: dict[str, HarnessVersionSource] = field(default_factory=dict)
     harness_install_keys: dict[str, str] = field(default_factory=dict)
     model_env_keys: dict[str, str] = field(default_factory=dict)
     spawn_env_builders: dict[str, str] = field(default_factory=dict)
@@ -932,7 +936,11 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
     native_providers=_BUILTIN_NATIVE_PROVIDERS,
     # Catalog rows gate readiness on their vendor binary; the install spec also
     # feeds setup steps and (for npm rows) the one-click install path.
-    install_specs={name: row.install for name, row in ACP_CLI_HARNESSES.items()},
+    # One-click updates only for npm-packaged rows, matching the UI install allowlist.
+    install_specs={
+        name: replace(row.install, ui_updatable=row.install.package is not None)
+        for name, row in ACP_CLI_HARNESSES.items()
+    },
     harness_install_keys={
         spelling: name
         for name, row in ACP_CLI_HARNESSES.items()
@@ -1258,6 +1266,11 @@ def background_title_generators() -> dict[str, BackgroundTitleGeneratorSpec]:
 def install_specs() -> dict[str, HarnessInstallSpec]:
     """Return plugin-provided install specs."""
     return _merge_dict(lambda contribution: contribution.install_specs)
+
+
+def harness_version_sources() -> dict[str, HarnessVersionSource]:
+    """Return plugin-provided version reporting, keyed like :func:`install_specs`."""
+    return _merge_dict(lambda contribution: contribution.version_sources)
 
 
 def harness_install_keys() -> dict[str, str]:

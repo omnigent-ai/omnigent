@@ -64,6 +64,7 @@ from omnigent.host.frames import (
     HostHarnessLoginResultFrame,
     HostHarnessLogoutResultFrame,
     HostHarnessReadinessFrame,
+    HostHarnessReportResultFrame,
     HostHarnessStartupResultFrame,
     HostHelloFrame,
     HostImportedLocalSession,
@@ -90,6 +91,7 @@ from omnigent.host.frames import (
     HostStatResultFrame,
     HostStopRunnerResultFrame,
     HostStoreSecretResultFrame,
+    HostUpdateHarnessResultFrame,
     HostWorkspaceReplyFrame,
     ImportLocalSessionChunkAssembler,
     decode_host_frame,
@@ -1227,6 +1229,35 @@ async def _receive_loop(
                         "configured_harnesses": frame.configured_harnesses,
                         "harness_accounts": frame.harness_accounts,
                         "version": frame.version,
+                        "gateway_inference": frame.gateway_inference,
+                        "error": frame.error,
+                    }
+                )
+            continue
+
+        if isinstance(frame, HostHarnessReportResultFrame):
+            report_future = conn.pending_harness_reports.pop(frame.request_id, None)
+            if report_future is not None and not report_future.done():
+                report_future.set_result(
+                    {
+                        "status": frame.status,
+                        "harnesses": frame.harnesses,
+                        "error": frame.error,
+                    }
+                )
+            continue
+
+        if isinstance(frame, HostUpdateHarnessResultFrame):
+            update_future = conn.pending_harness_updates.pop(frame.request_id, None)
+            if update_future is not None and not update_future.done():
+                update_future.set_result(
+                    {
+                        "status": frame.status,
+                        "version_before": frame.version_before,
+                        "version_after": frame.version_after,
+                        "running_sessions": frame.running_sessions,
+                        "configured_harnesses": frame.configured_harnesses,
+                        "harness_accounts": frame.harness_accounts,
                         "gateway_inference": frame.gateway_inference,
                         "error": frame.error,
                     }
