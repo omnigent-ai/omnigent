@@ -10,6 +10,7 @@ wiring that routes ``--server`` through them.
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import io
 import json
@@ -928,43 +929,7 @@ def _online_record() -> cli._HostDaemonRecord:
     )
 
 
-def test_daemon_host_online_true_when_server_reports_online(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The probe returns ``True`` only on a 200 with ``status == "online"``."""
-    monkeypatch.setattr(
-        cli,
-        "_host_http_json",
-        lambda **_kw: cli._HostHttpResult(status_code=200, body={"status": "online"}),
-    )
-    assert cli._daemon_host_online(_online_record()) is True
-
-
-def test_daemon_host_online_false_when_offline(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A host the server reports as offline is not online."""
-    monkeypatch.setattr(
-        cli,
-        "_host_http_json",
-        lambda **_kw: cli._HostHttpResult(status_code=200, body={"status": "offline"}),
-    )
-    assert cli._daemon_host_online(_online_record()) is False
-
-
-def test_daemon_host_online_false_when_server_unreachable(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A failed request (status 0) means the host is not reachable/online."""
-    monkeypatch.setattr(
-        cli,
-        "_host_http_json",
-        lambda **_kw: cli._HostHttpResult(status_code=0, body="ConnectError: refused"),
-    )
-    assert cli._daemon_host_online(_online_record()) is False
-
-
-def test_daemon_host_online_false_when_no_host_id(
+def test_daemon_host_status_probe_skips_request_without_host_id(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Without a known host id there is nothing to probe."""
@@ -984,7 +949,7 @@ def test_daemon_host_online_false_when_no_host_id(
         host_id=None,
         resolved_server_url="http://127.0.0.1:8123",
     )
-    assert cli._daemon_host_online(record) is False
+    assert cli._daemon_host_status_probe(record) is None
 
 
 def _server_record(target: str = "http://127.0.0.1:59999") -> cli._HostDaemonRecord:
@@ -1386,17 +1351,22 @@ def test_attach_preflight_reports_a_rejection_not_a_missing_session(
     assert sleeps == []
 
 
-def test_daemon_host_online_false_when_socks_extra_missing(
+def test_daemon_host_status_probe_unknown_when_socks_extra_missing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The reuse probe degrades to "offline" instead of failing the command.
+    """The reuse probe degrades to "unknown" instead of failing the command.
 
-    ``_daemon_host_online`` runs on the way into every command that ensures
-    the backend, so an unbuildable proxy must not escape as an exception.
+    The probe runs on the way into every command that ensures the backend,
+    so an unbuildable proxy must not escape as an exception. Uses a remote
+    server because loopback targets bypass proxies.
     """
-    _socks_proxy_without_extra(monkeypatch, "http://127.0.0.1:8123")
+    base_url = "https://server.example.com"
+    _socks_proxy_without_extra(monkeypatch, base_url)
 
-    assert cli._daemon_host_online(_online_record()) is False
+    result = cli._daemon_host_status_probe(_server_record(base_url))
+
+    assert result is not None and "socksio" in str(result.body)
+    assert cli._host_status_state(result) == "unknown"
 
 
 _ONLINE = cli._HostHttpResult(status_code=200, body={"status": "online"})
@@ -1493,7 +1463,7 @@ def test_host_status_state_classifies_probe_results(
 
 
 def test_daemon_host_status_probe_timeout_is_unknown(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A timed-out request is reported as unknown, not offline (#17975)."""
+    """A timed-out request is reported as unknown, not offline."""
     import httpx
 
     class _TimingOutClient:
@@ -1550,7 +1520,7 @@ def test_daemon_tunnel_recovers_unknown_status_keeps_daemon(
     caplog: pytest.LogCaptureFixture,
     result: cli._HostHttpResult,
 ) -> None:
-    """A probe that gets no answer from the server must not condemn the daemon (#17975)."""
+    """A probe that gets no answer from the server must not condemn the daemon."""
     _patch_probe_sequence(monkeypatch, [_OFFLINE, result])
     with caplog.at_level("WARNING", logger="omnigent.cli"):
         assert cli._daemon_tunnel_recovers(_online_record(), grace_s=5.0) is True
@@ -1564,6 +1534,27 @@ def test_daemon_tunnel_recovers_false_when_local_server_refuses_throughout(
     clock, calls = _patch_probe_sequence(monkeypatch, [_LOCAL_REFUSED])
     assert cli._daemon_tunnel_recovers(_online_record(), grace_s=5.0) is False
     assert clock.now >= 105.0 and len(calls) > 1
+
+
+@pytest.mark.parametrize(
+    ("server_dead", "expected"),
+    [pytest.param(True, False, id="server-dead"), pytest.param(False, True, id="server-slow")],
+)
+def test_daemon_tunnel_recovers_without_local_server_url(
+    monkeypatch: pytest.MonkeyPatch, server_dead: bool, expected: bool
+) -> None:
+    """With no discoverable local server, only a confirmed-dead server condemns the daemon."""
+    clock = _FakeClock()
+    monkeypatch.setattr(cli.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(cli.time, "sleep", clock.sleep)
+    monkeypatch.setattr(cli, "local_server_url_if_healthy", lambda: None)
+    monkeypatch.setattr(cli, "_local_server_confirmed_dead", lambda: server_dead)
+    monkeypatch.setattr(
+        cli, "_host_http_json", lambda **kwargs: pytest.fail(f"unexpected HTTP call: {kwargs}")
+    )
+    record = dataclasses.replace(_online_record(), resolved_server_url=None)
+
+    assert cli._daemon_tunnel_recovers(record, grace_s=5.0) is expected
 
 
 def _old_background_daemon(tmp_path: Path) -> None:

@@ -1005,7 +1005,6 @@ def _patch_background_host_spawn(
         lambda record: cli_module._pid_alive(record.pid),
     )
     monkeypatch.setattr("omnigent.cli._pid_alive", lambda checked: checked == pid)
-    monkeypatch.setattr("omnigent.cli._daemon_host_online", lambda record, **kwargs: True)
     monkeypatch.setattr(
         "omnigent.cli._daemon_host_status_probe",
         lambda record, **kwargs: cli_module._HostHttpResult(
@@ -1107,7 +1106,6 @@ def test_host_background_fails_when_daemon_never_registers(
     daemon is left running only while the server answers, and a rerun adopts it."""
     spawned, log_path = _patch_background_host_spawn(monkeypatch, tmp_path)
     log_path.write_text("Host registration failed: database unavailable\n")
-    monkeypatch.setattr("omnigent.cli._daemon_host_online", lambda record, **kwargs: False)
     monkeypatch.setattr(
         "omnigent.cli._daemon_host_status_probe", lambda record, **kwargs: probe_result
     )
@@ -1157,7 +1155,6 @@ def test_local_host_background_keeps_pending_daemon_while_server_answers(
 ) -> None:
     """A local daemon whose server answers but whose host is not online yet is left running."""
     _patch_background_host_spawn(monkeypatch, tmp_path)
-    monkeypatch.setattr("omnigent.cli._daemon_host_online", lambda record, **kwargs: False)
     monkeypatch.setattr(
         "omnigent.cli._daemon_host_status_probe",
         lambda record, **kwargs: cli_module._HostHttpResult(

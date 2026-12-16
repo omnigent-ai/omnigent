@@ -2985,27 +2985,6 @@ def _host_status_state(
     return "unknown"
 
 
-def _daemon_host_online(record: _HostDaemonRecord, *, timeout_s: float = 2.0) -> bool:
-    """
-    Probe whether a daemon's host is currently online on its server.
-
-    A daemon process being alive (PID check) does not mean its WebSocket
-    tunnel to the Omnigent server is up: the server only reports the host
-    ``online`` while a daemon holds an authenticated tunnel and has
-    heartbeated within ``HOST_LIVENESS_TTL_S``. After a server restart,
-    an ungraceful daemon death, or a flapping tunnel, the daemon can be a
-    "zombie" — alive but not registered. This probe distinguishes the two
-    so reuse can heal instead of polling a zombie until timeout.
-
-    :param record: Daemon record to probe.
-    :param timeout_s: Per-request HTTP timeout in seconds, e.g. ``2.0``.
-    :returns: ``True`` only when the server reports the record's host id
-        as ``"online"``; ``False`` if the host id is unknown, the server
-        is unreachable, or the host reports offline.
-    """
-    return _host_status_reports_online(_daemon_host_status_probe(record, timeout_s=timeout_s))
-
-
 def _daemon_registry_dir() -> Path:
     """
     Return the directory containing per-target daemon registry records.
@@ -3196,17 +3175,22 @@ def _daemon_tunnel_recovers(
     Only an offline answer (the server's own, or a refused connection to the
     local server), held for the whole window, counts against the daemon. A
     probe whose outcome is unknown (timeout, remote connection error, 5xx,
-    auth rejection) gives no definitive answer, so the daemon is kept.
+    auth rejection) gives no definitive answer, so the daemon is kept. A local
+    daemon with no discoverable server is offline only if that server's
+    process is confirmed dead (see :func:`_local_server_confirmed_dead`).
 
     :param record: Daemon record to probe.
     :param grace_s: Seconds to keep polling for recovery, e.g. ``5.0``.
     :returns: ``False`` only if every probe through the grace window is
-        offline (the server reports the host offline, or the local server
-        refuses the connection, i.e. ``unreachable``); ``True`` otherwise.
+        offline; ``True`` otherwise.
     """
     deadline = time.monotonic() + grace_s
     while True:
-        state = _host_status_state(_daemon_host_status_probe(record))
+        result = _daemon_host_status_probe(record)
+        if result is None and record.mode == "local" and _local_server_confirmed_dead():
+            state = "offline"
+        else:
+            state = _host_status_state(result)
         if state == "online":
             return True
         if state == "unknown":
