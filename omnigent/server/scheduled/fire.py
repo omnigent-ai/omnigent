@@ -4673,13 +4673,14 @@ async def _free_earlier_run_sandboxes_now(
         if run.status not in _FINISHED_RUN_STATUSES:
             continue
         try:
-            conv = None
-            if run.conversation_id is not None:
+            # A recorded host is used as is. A legacy run records none, so its session's
+            # current binding names the sandbox.
+            host_id = run.host_id
+            if host_id is None and run.conversation_id is not None:
                 conv = await asyncio.to_thread(
                     conversation_store.get_conversation, run.conversation_id, label_keys=()
                 )
-            # A legacy run records no host, so its session's current binding names the sandbox.
-            host_id = run.host_id or (conv.host_id if conv is not None else None)
+                host_id = conv.host_id if conv is not None else None
             if host_id is None or host_id == continued_sandbox_host_id(
                 run.scheduled_task_id, run.workspace_id
             ):
@@ -4688,7 +4689,9 @@ async def _free_earlier_run_sandboxes_now(
             # Users' own hosts have no sandbox provider and are never torn down here.
             if host is None or host.sandbox_provider is None or not _task_owns_host(task, host):
                 continue
-            if await _retire_idle_run_sandbox(deps, host, conv, offline_before, deadline):
+            if await _retire_idle_run_sandbox(
+                deps, host, run.conversation_id, offline_before, deadline
+            ):
                 torn_down += 1
         except Exception:
             _logger.exception(
@@ -4701,7 +4704,7 @@ async def _free_earlier_run_sandboxes_now(
 async def _retire_idle_run_sandbox(
     deps: FireDeps,
     host: Any,
-    conv: Conversation | None,
+    conversation_id: str | None,
     offline_before: int,
     deadline: float,
 ) -> bool:
@@ -4716,7 +4719,7 @@ async def _retire_idle_run_sandbox(
         deps.conversation_store.retire_idle_run_sandbox,
         host.host_id,
         expected_host=host,
-        conversation_id=conv.id if conv is not None else None,
+        conversation_id=conversation_id,
         offline_before=offline_before,
         # Rechecked after the locks are taken, immediately before the commit.
         within_budget=lambda: _budget_clock() < deadline,

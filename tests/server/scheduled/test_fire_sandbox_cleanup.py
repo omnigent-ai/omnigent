@@ -391,38 +391,62 @@ async def test_a_host_that_came_online_after_the_read_is_refused(env, store) -> 
     _assert_kept(env, host)
 
 
-async def test_a_message_queued_after_the_read_is_refused(env, store) -> None:
+async def test_a_child_approval_committed_after_discovery_refuses_retirement(
+    env, store, monkeypatch
+) -> None:
+    """A child's approval commits after candidate discovery and before the decision."""
+    task = _task(store)
     host = _offline_host(env)
     conversation = _session(env, host.host_id)
-    snapshot = env.hosts.get_host(host.host_id)
+    child = _satellite(env, conversation, "child")
+    _run(store, task, conversation, scheduled_at=1000)
+    retire = env.conversations.retire_idle_run_sandbox
 
-    _queue_pending_input(env, conversation)  # admission while the host is offline
-    tombstone = env.conversations.retire_idle_run_sandbox(
-        host.host_id,
-        expected_host=snapshot,
-        conversation_id=conversation,
-        offline_before=int(time.time()) - fire_mod.SANDBOX_CLEANUP_OFFLINE_S,
-    )
+    def approve_then_decide(*args, **kwargs):
+        env.conversations.set_pending_elicitation_count(child, 1)
+        return retire(*args, **kwargs)
 
-    assert tombstone is None
+    monkeypatch.setattr(env.conversations, "retire_idle_run_sandbox", approve_then_decide)
+    await fire_mod._free_earlier_run_sandboxes(_deps(env), task, _current_run(env, task).id)
+
     _assert_kept(env, host)
 
 
-async def test_an_approval_requested_after_the_read_is_refused(env, store) -> None:
-    host = _offline_host(env)
-    conversation = _session(env, host.host_id)
-    snapshot = env.hosts.get_host(host.host_id)
+async def _claimed_finished_run(store, task, *, host_id: str, conversation_id: str) -> None:
+    """A run whose claim recorded *host_id*, finished as succeeded."""
+    clock = FakeClock(task.next_run_at)
+    run = store.claim_scheduled_run(
+        task,
+        now=task.next_run_at,
+        next_run_at=task.next_run_at + 3600,
+        host_id=host_id,
+        lease_seconds=_LEASE_SECONDS,
+    )
+    assert run is not None
+    lease = StartupLease(store, run, now=clock.now, lease_seconds=_LEASE_SECONDS)
+    await lease.attach_session(conversation_id)
+    await lease.finish("running", conversation_id=conversation_id)
+    store.update_run(run.id, status="succeeded", finished_at=int(clock.now()))
 
-    env.conversations.set_pending_elicitation_count(conversation, 1)
-    tombstone = env.conversations.retire_idle_run_sandbox(
-        host.host_id,
-        expected_host=snapshot,
-        conversation_id=conversation,
-        offline_before=int(time.time()) - fire_mod.SANDBOX_CLEANUP_OFFLINE_S,
+
+async def test_a_recorded_host_is_retired_not_the_sessions_replacement(env, store) -> None:
+    """The run's sandbox is the host its claim recorded, even after the session moved on."""
+    task = _task(store)
+    recorded = _offline_host(env)
+    replacement = _offline_host(env)
+    conversation = _session(env, replacement.host_id)  # now bound to the replacement
+    await _claimed_finished_run(
+        store, task, host_id=recorded.host_id, conversation_id=conversation
     )
 
-    assert tombstone is None
-    _assert_kept(env, host)
+    await fire_mod._free_earlier_run_sandboxes(_deps(env), task, _current_run(env, task).id)
+
+    assert env.launcher.terminated == [recorded.sandbox_id]
+    assert _kept(env, replacement)
+    assert (
+        env.conversations.get_conversation(conversation, label_keys=()).host_id
+        == replacement.host_id
+    )
 
 
 # ── Window, cap, and ordering ────────────────────────────────────────────────
