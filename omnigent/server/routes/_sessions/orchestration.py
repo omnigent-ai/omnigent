@@ -14644,7 +14644,10 @@ async def _create_session_from_existing_agent(
     assert body.agent_id is not None
 
     _reject_reserved_cost_control_label_seed(body.labels)
-    wrapper_hint = _reject_server_reserved_label_seed(body.labels, at_creation=True)
+    reserve_wrapper = factory is not None and factory.project_opted_in(launch_project)
+    wrapper_hint = _reject_server_reserved_label_seed(
+        body.labels, at_creation=True, reserve_wrapper=reserve_wrapper
+    )
     _scope_muted_label_seed(body.labels, user_id)
     from omnigent.tools.browser_agent_tools import apply_browser_agent_tools_creation_labels
 

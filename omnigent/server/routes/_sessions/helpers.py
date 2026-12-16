@@ -12413,6 +12413,7 @@ def _reject_server_reserved_label_seed(
     labels: dict[str, str] | None,
     *,
     at_creation: bool = False,
+    reserve_wrapper: bool = False,
 ) -> str | None:
     """
     Reject a client-supplied label map that touches server-internal keys.
@@ -12425,6 +12426,8 @@ def _reject_server_reserved_label_seed(
     :param at_creation: Whether a session is being created, when a continuation
         may carry its predecessor's browser-tool label and copied loop and
         lifecycle attribution labels are discarded.
+    :param reserve_wrapper: Validate wrapper hints in Factory projects. Other
+        sessions accept client-written wrapper labels, including on PATCH.
     :returns: A legacy terminal client's wrapper hint, removed for validation
         against the resolved harness before the server stamps its own label.
     :raises OmnigentError: 400 when any reserved key is present.
@@ -12537,10 +12540,18 @@ def _reject_server_reserved_label_seed(
             "Scheduled run labels are server-internal", code=ErrorCode.INVALID_INPUT
         )
     wrapper_hint = None
-    if at_creation and labels.get(_CLAUDE_NATIVE_UI_LABEL_KEY) == _CLAUDE_NATIVE_UI_LABEL_VALUE:
-        wrapper_hint = labels.pop(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY, None)
+    if reserve_wrapper and _CLAUDE_NATIVE_WRAPPER_LABEL_KEY in labels:
+        if (
+            not at_creation
+            or labels.get(_CLAUDE_NATIVE_UI_LABEL_KEY) != _CLAUDE_NATIVE_UI_LABEL_VALUE
+        ):
+            raise OmnigentError(
+                f"label {_CLAUDE_NATIVE_WRAPPER_LABEL_KEY!r} is server-internal"
+                " and cannot be set by clients",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        wrapper_hint = labels.pop(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY)
     for key in (
-        _CLAUDE_NATIVE_WRAPPER_LABEL_KEY,
         SCHEDULED_TASK_ORIGIN_LABEL_KEY,
         SCHEDULED_TASK_RUN_LABEL_KEY,
         SCHEDULED_TASK_ACTIVITY_LABEL_KEY,

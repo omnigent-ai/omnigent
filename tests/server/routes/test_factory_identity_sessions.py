@@ -910,6 +910,31 @@ async def test_clients_cant_set_the_identity_label(
         from tests._helpers.session import post_session_bundle
         from tests.server.helpers import build_agent_bundle
 
+        # Legacy clients can write presentation labels outside Factory, even on a Factory server.
+        other = await client.post("/v1/projects", json={"name": "Other"}, headers=HEADERS)
+        assert other.status_code == 200, other.text
+        legacy = await client.post(
+            "/v1/sessions",
+            json={
+                "project_id": other.json()["id"],
+                "agent_id": PROJECT_AGENT_ID,
+                "labels": {label: seed},
+            },
+            headers=HEADERS,
+        )
+        assert legacy.status_code == 201, legacy.text
+        assert legacy.json()["labels"][label] == seed
+        session_url = f"/v1/sessions/{legacy.json()['id']}"
+        edit = {"labels": {label: CODEX_NATIVE_CODING_AGENT.wrapper_label}}
+        changed = await client.patch(session_url, json=edit, headers=HEADERS)
+        assert changed.status_code == 200, changed.text
+        assert changed.json()["labels"][label] == CODEX_NATIVE_CODING_AGENT.wrapper_label
+        moved = await client.patch(
+            session_url, json={**edit, "project_id": project_id}, headers=HEADERS
+        )
+        assert moved.status_code == 400, moved.text
+        assert label in moved.text
+
         # The web UI and CLI echo the terminal labels for the selected native harness.
         labels = CLAUDE_NATIVE_CODING_AGENT.presentation_labels
         for agent_id, harness, hint, expected_wrapper in (
@@ -925,7 +950,12 @@ async def test_clients_cant_set_the_identity_label(
         ):
             from_agent = await client.post(
                 "/v1/sessions",
-                json={"agent_id": agent_id, "harness_override": harness, "labels": hint},
+                json={
+                    "project_id": project_id,
+                    "agent_id": agent_id,
+                    "harness_override": harness,
+                    "labels": hint,
+                },
                 headers=HEADERS,
             )
             assert from_agent.status_code == 201, from_agent.text
@@ -933,7 +963,7 @@ async def test_clients_cant_set_the_identity_label(
                 client.post,
                 "/v1/sessions",
                 build_agent_bundle("worker", executor={"config": {"harness": harness}}),
-                metadata={"labels": hint},
+                metadata={"project_id": project_id, "labels": hint},
                 headers=HEADERS,
             )
             assert uploaded.status_code == 201, uploaded.text
