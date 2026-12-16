@@ -24,7 +24,9 @@ from omnigent.host.frames import (
     decode_host_frame,
 )
 from omnigent.runner.identity import token_bound_runner_id
+from omnigent.server import host_session_recovery
 from omnigent.server.host_session_recovery import (
+    HOST_RESUME_CONCURRENCY,
     HOST_RESUME_PENDING_LIMIT,
     HostSessionRecoverer,
     record_turn,
@@ -1320,6 +1322,75 @@ async def test_queued_sessions_resume_up_to_the_host_cap_and_are_each_sent_once(
     finally:
         steps.set()
         await restarted.service.shutdown()
+        await restarted.inputs.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_hung_deliveries_filling_the_queue_do_not_stop_the_scan(
+    recovery: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Four launches hang and eight sessions wait behind them. The pass still scans every
+    # session without a reconnect, and a later pass delivers what it skipped.
+    monkeypatch.setattr(host_session_recovery, "HOST_RESUME_ROOM_WAIT_S", 0.2, raising=False)
+    steps = LaunchSteps()
+    queue_input(recovery.store, recovery.conv.id)
+    count = HOST_RESUME_CONCURRENCY + HOST_RESUME_PENDING_LIMIT + 2
+    session_ids = [
+        recovery.conv.id,
+        *(add_session_with_queued_input(recovery) for _ in range(count - 1)),
+    ]
+    restarted = restart_after_outage(recovery, launch_gate=steps)
+    service = restarted.service
+    scanned: list[str] = []
+    scan = service._recover_session
+
+    async def record_scan(connection: Any, session_id: str, live_runners: list[str]) -> None:
+        scanned.append(session_id)
+        await scan(connection, session_id, live_runners)
+
+    service._recover_session = record_scan
+    try:
+        await asyncio.wait_for(service.recover(recovery.connection, []), timeout=5)
+        assert sorted(scanned) == sorted(session_ids)
+        assert restarted.submitted == []
+        steps.set()
+        await service.wait_for_deliveries()
+        await recover_and_settle(restarted, recovery.connection)
+        assert restarted.submitted == [QUEUED_TEXT] * count
+    finally:
+        steps.set()
+        await service.shutdown()
+        await restarted.inputs.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_dropping_pending_input_wakes_a_pass_waiting_for_room(recovery: Any) -> None:
+    # The gate turns off while the pass waits on a full queue; the drop wakes it at once.
+    steps = LaunchSteps()
+    gate_on = [True]
+    queue_input(recovery.store, recovery.conv.id)
+    for _ in range(HOST_RESUME_CONCURRENCY + HOST_RESUME_PENDING_LIMIT):
+        add_session_with_queued_input(recovery)
+    restarted = restart_after_outage(recovery, launch_gate=steps)
+    service = restarted.service
+    service.deployment_gate = lambda: gate_on[0]
+    try:
+        recovering = asyncio.create_task(service.recover(recovery.connection, []))
+        await wait_until(
+            lambda: any(
+                len(state.pending) == HOST_RESUME_PENDING_LIMIT
+                for state in service._deliveries.values()
+            )
+        )
+        await asyncio.sleep(0.05)
+        assert not recovering.done()
+        gate_on[0] = False
+        await service.retire_disabled(recovery.connection)
+        await asyncio.wait_for(recovering, timeout=1)
+        assert restarted.submitted == []
+    finally:
+        steps.set()
+        await service.shutdown()
         await restarted.inputs.shutdown()
 
 

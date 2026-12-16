@@ -43,6 +43,8 @@ _Scope = tuple[int, str]
 HOST_RESUME_CONCURRENCY = 4
 # Sessions waiting for a consumer per connection; a recovery pass waits for room past this.
 HOST_RESUME_PENDING_LIMIT = 2 * HOST_RESUME_CONCURRENCY
+# How long a pass waits for room; the host resends its recovery request at this interval.
+HOST_RESUME_ROOM_WAIT_S = RECOVERY_RETRY_S
 
 
 @dataclass(eq=False)
@@ -54,6 +56,8 @@ class _HostDeliveries:
     consumers: set[asyncio.Task[None]] = field(default_factory=set)
     # Set when a consumer takes a pending session or pending input is dropped.
     room: asyncio.Event = field(default_factory=asyncio.Event)
+    # Set when a room wait timed out; until a consumer takes a session, passes skip ahead.
+    stalled: bool = False
 
 
 def record_turn(
@@ -219,6 +223,7 @@ class HostSessionRecoverer:
         self.startup_inputs = startup_inputs
         self.app = app
         self._retirement_tasks: set[asyncio.Task[None]] = set()
+        self._shut_down = False
         # Queued-input delivery per (workspace, session), for the skip-while-running check.
         # Sessions with a queued or in-flight delivery, so a later pass skips them.
         self._queued: set[_Scope] = set()
@@ -317,6 +322,7 @@ class HostSessionRecoverer:
 
     async def shutdown(self) -> None:
         """Drain connection bookkeeping when the server stops."""
+        self._shut_down = True
         tasks = list(self._retirement_tasks)
         for task in tasks:
             task.cancel()
@@ -661,13 +667,24 @@ class HostSessionRecoverer:
         if conv.runner_id in live_runners or runner_seen_is_fresh(conv.runner_last_seen):
             return
         # Backpressure: the pass reads no further pages until a consumer takes a session.
+        # If hung deliveries keep it full, this session waits for a later pass and the scan
+        # moves on, so sessions further down still get recovered.
         while (state := self._deliveries.get(id(connection))) is not None and len(
             state.pending
         ) >= HOST_RESUME_PENDING_LIMIT:
+            if state.stalled:
+                return
             state.room.clear()
-            await state.room.wait()
-            if connection.hello.recover_interrupted_sessions is not True or not (
-                deployment_gate_enabled(self.deployment_gate, "host_session_recovery")
+            try:
+                async with asyncio.timeout(HOST_RESUME_ROOM_WAIT_S):
+                    await state.room.wait()
+            except TimeoutError:
+                state.stalled = True
+                return
+            if (
+                self._shut_down
+                or connection.hello.recover_interrupted_sessions is not True
+                or not deployment_gate_enabled(self.deployment_gate, "host_session_recovery")
             ):
                 return
         # No await from here to the enqueue: a successor that connected during the reads above
@@ -730,6 +747,7 @@ class HostSessionRecoverer:
         try:
             while state.pending:
                 key, session_id, item = state.pending.popleft()
+                state.stalled = False
                 state.room.set()
                 try:
                     # Re-checked for every session: input from a retired connection or a closed
