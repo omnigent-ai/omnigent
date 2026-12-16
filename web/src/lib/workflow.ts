@@ -192,16 +192,17 @@ export function editWorkflowPlanPrompt(
 
 /** How the planning chat starts: from the saved plan or from scratch, with the user's first request if any. */
 function planStart(hasSavedPlan: boolean, firstRequest: string | undefined): string {
-  const fromSaved =
-    "Read the saved plan and use it as the starting point. Preserve steps I haven't asked to change, and iterate with me on my requested edits";
+  const readSaved = "Read the saved plan and use it as the starting point.";
+  const preserve =
+    "Preserve steps I haven't asked to change, and iterate with me on my requested edits";
   if (firstRequest) {
     const start = hasSavedPlan
-      ? `${fromSaved}, starting with this one.`
+      ? `${readSaved} ${preserve}, starting with this one.`
       : "Draft a first proposal from this request, explain assumptions briefly, and iterate with me here.";
     return `${start}\n\n${firstRequest}`;
   }
   if (hasSavedPlan) {
-    return "Read the saved plan and use it as the starting point. Ask what edits I want and wait for my answer before proposing or publishing changes. Preserve steps I haven't asked to change, and iterate with me on my requested edits.";
+    return `${readSaved} Ask what edits I want and wait for my answer before proposing or publishing changes. ${preserve}.`;
   }
   return "Draft a useful first proposal now, explain assumptions briefly, and iterate with me here.";
 }

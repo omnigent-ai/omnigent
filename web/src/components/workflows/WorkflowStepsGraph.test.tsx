@@ -19,10 +19,12 @@ vi.mock("@xyflow/react", () => ({
   ReactFlow: ({
     nodes,
     nodeTypes,
+    nodesFocusable = true,
     children,
   }: {
     nodes: { id: string; type: string; data: unknown }[];
     nodeTypes: Record<string, ComponentType<{ id: string; data: unknown }>>;
+    nodesFocusable?: boolean;
     children: ReactNode;
   }) => (
     <div data-testid="react-flow">
@@ -30,7 +32,12 @@ vi.mock("@xyflow/react", () => ({
         const Node = nodeTypes[node.type]!;
         // React Flow disables pointer events on read-only node wrappers.
         return (
-          <div key={node.id} style={{ pointerEvents: "none" }}>
+          <div
+            key={node.id}
+            data-testid="react-flow-node"
+            tabIndex={nodesFocusable ? 0 : undefined}
+            style={{ pointerEvents: "none" }}
+          >
             <Node id={node.id} data={node.data} />
           </div>
         );
@@ -205,6 +212,10 @@ describe("WorkflowStepsGraph", () => {
     rerender(
       <WorkflowStepsGraph steps={STEPS} title="Triage flaky tests" onStepClick={onStepClick} />,
     );
+    // Only the step itself takes focus, not React Flow's wrapper too.
+    for (const wrapper of screen.getAllByTestId("react-flow-node")) {
+      expect(wrapper).not.toHaveAttribute("tabindex");
+    }
     await userEvent.click(screen.getByRole("button", { name: "Open step 2: Fix the test" }));
     expect(onStepClick).toHaveBeenLastCalledWith("fix");
     screen.getByRole("button", { name: "Open step 1: Explore the failures" }).focus();
@@ -214,20 +225,25 @@ describe("WorkflowStepsGraph", () => {
   });
 
   it("keeps a step's card closed once it is opened, until the pointer comes back", async () => {
-    renderWithQueries(
-      <WorkflowStepsGraph steps={STEPS} title="Triage flaky tests" onStepClick={vi.fn()} />,
-    );
-    const fix = screen.getByRole("button", { name: "Open step 2: Fix the test" });
-    await userEvent.hover(fix);
-    await userEvent.click(fix);
-    await new Promise((resolve) => {
-      setTimeout(resolve, HOVER_CARD_OPEN_DELAY_MS + 100);
-    });
-    expect(screen.queryByTestId("workflow-step-card")).toBeNull();
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+      renderWithQueries(
+        <WorkflowStepsGraph steps={STEPS} title="Triage flaky tests" onStepClick={vi.fn()} />,
+      );
+      const fix = screen.getByRole("button", { name: "Open step 2: Fix the test" });
+      await user.hover(fix);
+      await user.click(fix);
+      act(() => vi.advanceTimersByTime(HOVER_CARD_OPEN_DELAY_MS * 2));
+      expect(screen.queryByTestId("workflow-step-card")).toBeNull();
 
-    await userEvent.unhover(fix);
-    await userEvent.hover(fix);
-    expect(await screen.findByTestId("workflow-step-card")).toHaveTextContent("Fix the test");
+      await user.unhover(fix);
+      await user.hover(fix);
+      act(() => vi.advanceTimersByTime(HOVER_CARD_OPEN_DELAY_MS * 2));
+      expect(screen.getByTestId("workflow-step-card")).toHaveTextContent("Fix the test");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("leaves full screen to open a step clicked there", async () => {

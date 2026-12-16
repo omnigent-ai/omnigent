@@ -123,7 +123,12 @@ export function WorkflowPlanningChat({
             onStarted={async (created, initialPrompt, included) => {
               // The first message carries these, so the live chat mustn't send them again.
               for (const id of included) sent.current.add(id);
-              await attach.mutateAsync(created.id);
+              try {
+                await attach.mutateAsync(created.id);
+              } catch (attachError) {
+                for (const id of included) sent.current.delete(id);
+                throw attachError;
+              }
               if (initialPrompt) {
                 // It goes before any comment the live chat has queued since.
                 const queued = useChatStore.getState().sideChatDrafts[created.id];
@@ -179,7 +184,8 @@ function PlanningChatSetup({
   ) => Promise<void>;
 }) {
   const [included] = useState(() => comments);
-  const later = comments.filter((comment) => !included.includes(comment)).length;
+  const includedIds = new Set(included.map((comment) => comment.id));
+  const later = comments.filter((comment) => !includedIds.has(comment.id)).length;
   const firstRequest = included.map((comment) => comment.text).join("\n\n");
   return (
     <>

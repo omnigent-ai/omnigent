@@ -309,6 +309,8 @@ function StepsFlow({
         nodesDraggable={false}
         nodesConnectable={false}
         elementsSelectable={false}
+        // Each step is its own tab stop when it opens; React Flow's wrapper would add a second.
+        nodesFocusable={!onStepClick}
         proOptions={{ hideAttribution: true }}
         minZoom={0.2}
         maxZoom={2}

@@ -81,6 +81,8 @@ export function WorkflowStepDialog({
   const save = async (event: FormEvent | KeyboardEvent) => {
     event.preventDefault();
     if (!canSave) return;
+    // Saving closes the dialog, which would drop an unsent comment.
+    if (comment.trim() !== "" && !confirmDiscard()) return;
     setSaving(true);
     setError(null);
     try {
@@ -222,7 +224,7 @@ export function WorkflowStepDialog({
                 </p>
               </div>
               <DialogFooter>
-                <Button type="button" variant="outline" onClick={close}>
+                <Button type="button" variant="outline" disabled={saving} onClick={close}>
                   Cancel
                 </Button>
                 <Button

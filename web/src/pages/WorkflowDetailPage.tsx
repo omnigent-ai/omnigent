@@ -79,6 +79,10 @@ const UNSAVED_PROPOSAL_REASON =
   "Save the proposed plan before editing a step, or comment on it for the planning chat.";
 /** Why a step can't be edited before the planning chat's proposal, which a save sets aside, loads. */
 const PROPOSAL_LOADING_REASON = "Loading the planning chat’s proposal…";
+const STEP_SAVED_PROPOSAL_KEPT_MESSAGE =
+  "Step saved. The description changed elsewhere, so the planning chat’s proposal is still shown. Saving it would undo this edit.";
+const PROPOSAL_UNREADABLE_REASON =
+  "Couldn’t load the planning chat’s proposal, so this step can’t be edited here yet. You can still comment on it.";
 /** Why a step can't be edited on a server too old to set the proposal aside, which would undo it. */
 const SERVER_TOO_OLD_REASON =
   "Editing a step here needs a newer server while the planning chat has a proposal. You can still comment on it.";
@@ -254,15 +258,18 @@ function WorkflowDetail({ workflowId }: { workflowId: string }) {
     openStepIndex === -1
       ? { number: openedStep?.number ?? 0, total: openedStep?.total ?? 0 }
       : { number: openStepIndex + 1, total: shownSteps.length };
-  // Until the proposal loads, a step's save couldn't set it aside.
-  const proposalLoading =
+  // Until the proposal is read, a step's save couldn't set it aside.
+  const proposalUnknown =
     !!workflow.planning_session_id &&
     !planningSessionGone &&
-    !planningSessionError &&
-    (!planningSession || journal.isLoading);
+    (!planningSession || journal.isLoading || !!journal.error);
   const stepEditDisabledReason = (stepId: string) => {
     if (hasChanges) return UNSAVED_PROPOSAL_REASON;
-    if (proposalLoading) return PROPOSAL_LOADING_REASON;
+    if (proposalUnknown) {
+      return planningSessionError || journal.error
+        ? PROPOSAL_UNREADABLE_REASON
+        : PROPOSAL_LOADING_REASON;
+    }
     // Such a server omits the field, and can't record the proposal a step's save sets aside.
     if (proposal && workflow.description_source === undefined) return SERVER_TOO_OLD_REASON;
     if (!workflow.steps.some((step) => step.id === stepId)) return STEP_REMOVED_REASON;
@@ -301,21 +308,31 @@ function WorkflowDetail({ workflowId }: { workflowId: string }) {
   };
   // Saves one step's name and description, keeping its ID and dependencies. The planning
   // chat's current proposal is set aside with it, so the proposal doesn't undo the edit.
-  const saveOneStep = (stepId: string, edit: WorkflowStepEdit) => {
+  const saveOneStep = async (stepId: string, edit: WorkflowStepEdit) => {
     const steps = workflow.steps.map((step) =>
       step.id === stepId ? { ...step, name: edit.name, goal: edit.goal } : step,
     );
-    const setAside =
-      proposal && !proposalSetAside
-        ? {
-            description: workflow.description,
-            expected_description: workflow.description,
-            description_source: proposal.id,
-          }
+    const setAsideId = proposal && !proposalSetAside ? proposal.id : undefined;
+    const setAside = (description: string) =>
+      setAsideId
+        ? { description, expected_description: description, description_source: setAsideId }
         : {};
-    return saveStep.mutateAsync(
-      { steps, ...setAside },
-      { onSuccess: () => showToast("Step saved") },
+    let saved = await saveStep.mutateAsync({ steps, ...setAside(workflow.description) });
+    // A description changed elsewhere meanwhile is kept, without setting the proposal aside.
+    if (setAsideId && saved.description_source !== setAsideId) {
+      try {
+        saved = await saveStep.mutateAsync({
+          steps: saved.steps,
+          ...setAside(saved.description),
+        });
+      } catch {
+        // The step is saved either way; the warning below covers the proposal.
+      }
+    }
+    showToast(
+      setAsideId && saved.description_source !== setAsideId
+        ? STEP_SAVED_PROPOSAL_KEPT_MESSAGE
+        : "Step saved",
     );
   };
   // Queues the comment for the planning chat, which adds it to its draft or first request.

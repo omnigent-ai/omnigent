@@ -44,20 +44,6 @@ describe("WorkflowStepDialog", () => {
     await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
   });
 
-  it("sends a trimmed comment from Cmd+Enter", () => {
-    const { onComment, onClose, onSave } = renderDialog();
-    fireEvent.mouseDown(screen.getByRole("tab", { name: "Comment" }));
-    const comment = screen.getByTestId("workflow-step-comment");
-    fireEvent.keyDown(comment, { key: "Enter", metaKey: true });
-    expect(onComment).not.toHaveBeenCalled();
-
-    fireEvent.change(comment, { target: { value: " Rerun it three times first " } });
-    fireEvent.keyDown(comment, { key: "Enter", metaKey: true });
-    expect(onComment).toHaveBeenCalledExactlyOnceWith("Rerun it three times first");
-    expect(onClose).toHaveBeenCalledOnce();
-    expect(onSave).not.toHaveBeenCalled();
-  });
-
   it("asks before discarding an unsaved edit", () => {
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
     // A stored name with stray spaces isn't an edit.
@@ -76,20 +62,56 @@ describe("WorkflowStepDialog", () => {
     expect(onClose).toHaveBeenCalledTimes(2);
   });
 
-  it("asks before a sent comment drops an unsaved edit", () => {
+  it("asks before sending or saving drops the other tab's unsaved input", async () => {
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
     const { onComment, onClose } = renderDialog();
     fireEvent.change(name(), { target: { value: "Fix it" } });
     fireEvent.mouseDown(screen.getByRole("tab", { name: "Comment" }));
     const comment = screen.getByTestId("workflow-step-comment");
-    fireEvent.change(comment, { target: { value: "Rerun it first" } });
-    fireEvent.click(screen.getByTestId("workflow-step-send-comment"));
+    fireEvent.keyDown(comment, { key: "Enter", metaKey: true });
+    expect(confirm).not.toHaveBeenCalled();
+    fireEvent.change(comment, { target: { value: " Rerun it first " } });
+    fireEvent.keyDown(comment, { key: "Enter", metaKey: true });
     expect(confirm).toHaveBeenCalledOnce();
     expect(onComment).not.toHaveBeenCalled();
-
     confirm.mockReturnValue(true);
     fireEvent.click(screen.getByTestId("workflow-step-send-comment"));
     expect(onComment).toHaveBeenCalledExactlyOnceWith("Rerun it first");
     expect(onClose).toHaveBeenCalledOnce();
+    cleanup();
+
+    confirm.mockReturnValue(false);
+    const saving = renderDialog();
+    fireEvent.mouseDown(screen.getByRole("tab", { name: "Comment" }));
+    fireEvent.change(screen.getByTestId("workflow-step-comment"), {
+      target: { value: "Rerun it first" },
+    });
+    fireEvent.mouseDown(screen.getByRole("tab", { name: "Edit" }));
+    fireEvent.change(name(), { target: { value: "Fix it" } });
+    fireEvent.click(save());
+    expect(confirm).toHaveBeenCalledTimes(3);
+    expect(saving.onSave).not.toHaveBeenCalled();
+    confirm.mockReturnValue(true);
+    fireEvent.click(save());
+    expect(saving.onSave).toHaveBeenCalledExactlyOnceWith({
+      name: "Fix it",
+      goal: "The suite passes",
+    });
+    await waitFor(() => expect(saving.onClose).toHaveBeenCalledOnce());
+  });
+
+  it("opens on Comment, with the reason Edit is off, when editing is disabled", () => {
+    const { onComment } = renderDialog({ editDisabledReason: "Save the proposed plan first." });
+    expect(screen.getByRole("tab", { name: "Comment" })).toHaveAttribute("aria-selected", "true");
+    fireEvent.mouseDown(screen.getByRole("tab", { name: "Edit" }));
+    expect(name()).toBeDisabled();
+    expect(screen.getByRole("group")).toHaveAccessibleDescription("Save the proposed plan first.");
+    expect(save()).toBeDisabled();
+    fireEvent.mouseDown(screen.getByRole("tab", { name: "Comment" }));
+    fireEvent.change(screen.getByTestId("workflow-step-comment"), {
+      target: { value: "Rerun it first" },
+    });
+    fireEvent.click(screen.getByTestId("workflow-step-send-comment"));
+    expect(onComment).toHaveBeenCalledExactlyOnceWith("Rerun it first");
   });
 });

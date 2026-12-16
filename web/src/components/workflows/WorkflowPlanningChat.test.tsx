@@ -35,10 +35,11 @@ vi.mock("@/components/workflows/WorkflowSessionDialog", () => ({
       type="button"
       data-first-request={request.firstRequest}
       onClick={() =>
+        // The real form shows a failed start's error and stays open.
         void onStarted(
           { id: SESSION } as Session,
           request.firstRequest ? `Plan from: ${request.firstRequest}` : "Draft the release plan",
-        )
+        ).catch(() => undefined)
       }
     >
       Start planning
@@ -344,4 +345,32 @@ it("sends a comment made while the chat starts right after its first message", a
     ),
   );
   expect(onCommentsSent.mock.calls).toEqual([[[1]], [[2]]]);
+});
+
+it("keeps the comments of a chat that failed to attach for the chat attached next", async () => {
+  let stored: WorkflowDetail = WORKFLOW;
+  vi.mocked(authenticatedFetch).mockImplementation(async (_url, options) =>
+    options?.method === "PATCH"
+      ? new Response(JSON.stringify({ error: { message: "Try again" } }), { status: 500 })
+      : new Response(JSON.stringify(stored)),
+  );
+  const onCommentsSent = vi.fn();
+  const client = openEditor({ comments: COMMENTS.slice(0, 1), onCommentsSent });
+  fireEvent.click(await screen.findByRole("button", { name: "Start planning" }));
+  await waitFor(() =>
+    expect(authenticatedFetch).toHaveBeenCalledWith(
+      `/v1/workflows/${WORKFLOW.id}`,
+      expect.objectContaining({ method: "PATCH" }),
+    ),
+  );
+  expect(onCommentsSent).not.toHaveBeenCalled();
+
+  // e.g. the chat was attached from another tab.
+  stored = { ...WORKFLOW, planning_session_id: SESSION };
+  await client.invalidateQueries();
+  expect(await screen.findByTestId("chat")).toHaveAttribute("data-session", SESSION);
+  await waitFor(() =>
+    expect(useChatStore.getState().sideChatDrafts[SESSION]).toBe("Comment on step 1"),
+  );
+  expect(onCommentsSent).toHaveBeenCalledExactlyOnceWith([1]);
 });

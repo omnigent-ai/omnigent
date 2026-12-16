@@ -219,25 +219,25 @@ describe("editWorkflowPlanPrompt", () => {
     },
   );
 
-  it("starts from the user's first request in place of asking what to change", () => {
-    const prompt = editWorkflowPlanPrompt(workflow, "  Comment on step 1: rerun it twice.  ");
-    expect(prompt).toContain("Load the existing workflow with sys_workflow_load");
-    expect(prompt).toContain("Preserve steps I haven't asked to change");
-    expect(prompt.endsWith("starting with this one.\n\nComment on step 1: rerun it twice.")).toBe(
-      true,
-    );
+  it.each([
+    {
+      plan: "a saved plan",
+      steps: workflow.steps,
+      start:
+        "Preserve steps I haven't asked to change, and iterate with me on my requested edits, starting with this one.",
+    },
+    {
+      plan: "no saved plan",
+      steps: [],
+      start:
+        "Draft a first proposal from this request, explain assumptions briefly, and iterate with me here.",
+    },
+  ])("starts from the user's first request on $plan", ({ steps, start }) => {
+    const prompt = editWorkflowPlanPrompt({ ...workflow, steps }, "  Rerun step 1 twice.  ");
+    expect(prompt.endsWith(`${start}\n\nRerun step 1 twice.`)).toBe(true);
+    expect(prompt.includes("Read the saved plan")).toBe(steps.length > 0);
     expect(prompt).not.toContain("wait for my answer");
     expect(prompt).not.toContain("Draft a useful first proposal now");
-  });
-
-  it("drafts a first proposal from the first request when nothing is saved yet", () => {
-    const prompt = editWorkflowPlanPrompt({ ...workflow, steps: [] }, "Add a review step.");
-    expect(prompt).not.toContain("Read the saved plan");
-    expect(
-      prompt.endsWith(
-        "Draft a first proposal from this request, explain assumptions briefly, and iterate with me here.\n\nAdd a review step.",
-      ),
-    ).toBe(true);
   });
 });
 
