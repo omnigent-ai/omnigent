@@ -195,6 +195,10 @@ PUSH_DELIVERY_TIMEOUT_SECONDS = 4.0
 #: Pushes admitted at once, waiting or running; beyond this a push is skipped.
 PUSH_QUEUE_MAX = 8
 #: The network deadline for deliveries started in the current context; a push sets it.
+# Live sessions read by the events one pass or one push batch plans; None outside a scope.
+_PASS_SESSIONS: contextvars.ContextVar[dict[str, Conversation | None] | None] = (
+    contextvars.ContextVar("factory_pass_sessions", default=None)
+)
 _DELIVERY_DEADLINE: contextvars.ContextVar[float | None] = contextvars.ContextVar(
     "factory_delivery_deadline", default=None
 )
@@ -442,8 +446,6 @@ class FactoryNotifications:
         self._relays: dict[tuple[int, str, str], deque[tuple[str, float]]] = {}
         # Each project's roles, loaded once per delivery pass.
         self._pass_roles: dict[str, _HopRoles] = {}
-        # Live sessions read this pass, shared by the events it plans.
-        self._pass_sessions: dict[str, Conversation | None] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
         self._wake = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
@@ -546,6 +548,7 @@ class FactoryNotifications:
             with owner_scope:
                 if not await asyncio.to_thread(self._runtime.project_active, project):
                     return
+                session_token = _PASS_SESSIONS.set({})
                 try:
                     due: list[TicketEvent] = []
                     for change in group:
@@ -573,6 +576,7 @@ class FactoryNotifications:
                 except Exception as error:  # noqa: BLE001 - Logged by kind; left pending.
                     _log_push_failure(project_id, error)
                 finally:
+                    _PASS_SESSIONS.reset(session_token)
                     self._pass_roles.pop(project.id, None)
 
     async def _deliver_bounded(
@@ -691,10 +695,16 @@ class FactoryNotifications:
 
         :returns: Whether events are left that a later pass may deliver.
         """
+        token = _PASS_SESSIONS.set({})
+        try:
+            return await self._run_pass(leased=leased)
+        finally:
+            _PASS_SESSIONS.reset(token)
+
+    async def _run_pass(self, *, leased: bool) -> bool:
         again = False
         exhausted: set[int] = set()
         self._pass_roles.clear()
-        self._pass_sessions.clear()
         self._attempted_batches.clear()
         for _ in range(PAGES_PER_PASS):
             if not await self._background_open():
@@ -1467,7 +1477,9 @@ class FactoryNotifications:
         if ticket is None:
             return NOTIFICATION_SKIPPED
         load_roles = load_roles or self._pass_roles_for(project)
-        loaded = self._pass_sessions
+        loaded = _PASS_SESSIONS.get()
+        if loaded is None:
+            loaded = {}
         if event.actor.session_id is None:
             if event.kind == "comment":
                 asker_id = self._asker(project, ticket, event)
@@ -1594,18 +1606,18 @@ class FactoryNotifications:
         reviewer_id = reviewer.id if reviewer is not None else None
         router_id = router.id if router is not None else None
         asker = self._asker_session(project, asker_id, roles, retired_identities(settings), loaded)
+        for session in (router, asker):
+            if session is not None:
+                loaded[session.id] = session
         # Outside review, the Reviewer's approval is rarely what a person answers.
         skipped = {asker_id, None if in_review else reviewer_id}
         order = responder_order(
             asker=asker.id if asker is not None else None,
             latest=next((one for one in commenters if one not in skipped), None),
-            assignee=self._assignee_session(project, ticket, roles),
+            assignee=self._assignee_session(project, ticket, roles, loaded),
             workers=(),
             router=None,
         )
-        for session in (router, asker):
-            if session is not None:
-                loaded[session.id] = session
         tiers = []
         for session_id, why in order:
             session = loaded.get(session_id) or self._runtime.project_session(
@@ -1681,12 +1693,16 @@ class FactoryNotifications:
         )
 
     def _assignee_session(
-        self, project: Project, ticket: Ticket, roles: dict[str, ProjectIdentity]
+        self,
+        project: Project,
+        ticket: Ticket,
+        roles: dict[str, ProjectIdentity],
+        loaded: dict[str, Conversation | None],
     ) -> str | None:
         value = next(
             (label["value"] for label in ticket.labels if label["key"] == ASSIGNEE_LABEL), None
         )
-        session = self._role_session(project, roles.get(assigned_identity(value) or ""))
+        session = self._role_session(project, roles.get(assigned_identity(value) or ""), loaded)
         return session.id if session is not None else None
 
     def _worker_tiers(

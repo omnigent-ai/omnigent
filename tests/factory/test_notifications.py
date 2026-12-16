@@ -1458,6 +1458,8 @@ async def test_a_label_only_clear_of_an_ask_wakes_the_asker_and_other_edits_dige
         ("writer_and_review", 1, 1, 9),
         # The Reviewer's pending comment and the person's comment share one pass read per session.
         ("reviewer_latest", 3, 1, 16),
+        # The asker is also the ticket's assignee, so its role is resolved once.
+        ("assigned_writer", 2, 0, 11),
     ],
 )
 async def test_a_clear_reads_the_asker_and_its_ticket_events_once(
@@ -1484,15 +1486,18 @@ async def test_a_clear_reads_the_asker_and_its_ticket_events_once(
         project = board.factory.project(project.id)
         assert project is not None
     asker = router if asker_kind in ("router", "replaced_router") else None
+    role_writer = board.role(project, "Writer")
     if asker is None:
-        asker = board.role(project, "Writer").active_session_id
+        asker = role_writer.active_session_id
     assert asker is not None
     ticket = board.ticket(project)
+    from omnigent.factory.assignees import identity_assignee
+
+    ask_labels = [{"key": "needs-human", "value": "Which region?"}]
+    if asker_kind == "assigned_writer":
+        ask_labels.append({"key": "assignee", "value": identity_assignee(role_writer.id)})
     tickets.update_ticket(
-        board.factory,
-        board.agent(project, asker),
-        ticket,
-        add_labels=[{"key": "needs-human", "value": "Which region?"}],
+        board.factory, board.agent(project, asker), ticket, add_labels=ask_labels
     )
     if asker_kind == "reviewer_latest":
         # The Reviewer's comment makes it the latest commenter, so a person's comment in review
@@ -4922,6 +4927,45 @@ async def test_successive_pushes_leave_no_state_behind_without_a_pass(board: _Bo
         await board.worker.after_write(changes)
     assert board.worker._attempted_batches == set()
     assert board.worker._push_admitted == 0
+    # The Reviewer is archived while a push reads it, restored, then asks. A later push answers
+    # it, so no session a push read is reused once it has changed.
+    reviewer = board.role(project, "Reviewer")
+    board.factory.settings.update(
+        project.id, actor_user_id=OWNER, changes={REVIEWER_SETTING: reviewer.id}
+    )
+    project = board.factory.project(project.id)
+    assert project is not None
+    reviewer_session = reviewer.active_session_id
+    board.conversations.update_conversation(reviewer_session, archived=True)
+    await board.worker.after_write(_written(lambda: board.comment(project, ticket, "Four.")))
+    board.conversations.update_conversation(reviewer_session, archived=False)
+    tickets.update_ticket(
+        board.factory,
+        board.agent(project, reviewer_session),
+        ticket,
+        add_labels=[{"key": "needs-human", "value": "Which region?"}],
+    )
+    periodic = FactoryNotifications(board.factory, board.sent, clock=board.worker._clock)
+    await periodic.run_pass()
+    await board.worker.after_write(_written(lambda: board.comment(project, ticket, "Five.")))
+    answers = [turn.session_id for turn in board.sent.turns if "Five." in turn.text]
+    assert answers == [reviewer_session]
+
+
+@pytest.mark.asyncio
+async def test_a_push_after_the_router_closes_does_not_reach_the_closed_session(
+    board: _Board,
+) -> None:
+    """A session one push read is not reused by the next push. Once the router's session
+    closes, the next push sends nothing to it, as a pass does."""
+    project = board.project()
+    lead = board.lead(project)
+    ticket = board.ticket(project)
+    await board.worker.after_write(_written(lambda: board.comment(project, ticket, "First.")))
+    board.conversations.set_labels(lead, {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE})
+    await board.worker.after_write(_written(lambda: board.comment(project, ticket, "Second.")))
+    answers = [turn.session_id for turn in board.sent.turns if "Second." in turn.text]
+    assert answers == []
 
 
 @pytest.mark.asyncio
