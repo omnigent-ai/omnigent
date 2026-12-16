@@ -40,7 +40,15 @@ function withoutName(names: Record<string, string>, tabId: string): Record<strin
   return Object.fromEntries(Object.entries(names).filter(([id]) => id !== tabId));
 }
 
-function readSideChatTabsState(conversationId: string, viewerId: string | null): SideChatTabsState {
+function namesSnapshot(names: Record<string, string>): string {
+  return JSON.stringify(Object.entries(names).sort(([left], [right]) => left.localeCompare(right)));
+}
+
+function readSideChatTabsState(
+  conversationId: string,
+  viewerId: string | null,
+  storedNames = readSideChatNames(viewerId, conversationId),
+): SideChatTabsState {
   const saved = readSessionWorkspaceState(conversationId);
   const tabs = saved.openSideChats ?? [];
   const subagentTabs = (saved.openSubagentTabs ?? []).filter(
@@ -52,7 +60,7 @@ function readSideChatTabsState(conversationId: string, viewerId: string | null):
     subagentTabs,
     closed: saved.closedSideChats ?? [],
     selected: tabs.includes(selected) || subagentTabs.includes(selected) ? selected : null,
-    names: namesForTabs(readSideChatNames(viewerId, conversationId), tabs),
+    names: namesForTabs(storedNames, tabs),
   };
 }
 
@@ -98,10 +106,9 @@ export function useSideChats(conversationId: string) {
       const pending =
         unsaved.current?.conversationId === conversationId ? unsaved.current.changes : [];
       const changes = [...pending, mutate];
-      const next = changes.reduce(
-        (current, change) => change(current, currentViewerId),
-        readSideChatTabsState(conversationId, currentViewerId),
-      );
+      const storedNames = readSideChatNames(currentViewerId, conversationId);
+      const initial = readSideChatTabsState(conversationId, currentViewerId, storedNames);
+      const next = changes.reduce((current, change) => change(current, currentViewerId), initial);
       const savedTabs = saveSessionWorkspaceState(conversationId, {
         openSideChats: next.tabs,
         closedSideChats: next.closed.length > 0 ? next.closed : undefined,
@@ -109,9 +116,19 @@ export function useSideChats(conversationId: string) {
         openSubagentTabs: next.subagentTabs.length > 0 ? next.subagentTabs : undefined,
         selectedSideChatId: next.selected,
       });
+      const nextNames = namesForTabs(next.names, next.tabs);
+      const nextNamesSnapshot = namesSnapshot(nextNames);
+      const tabsChanged =
+        initial.tabs.length !== next.tabs.length ||
+        initial.tabs.some((id, index) => id !== next.tabs[index]);
+      // Selection alone must not prune names stranded by another window's partial save.
+      const namesChanged =
+        (tabsChanged || namesSnapshot(initial.names) !== nextNamesSnapshot) &&
+        namesSnapshot(storedNames) !== nextNamesSnapshot;
       const savedNames =
         currentViewerId === null ||
-        saveSideChatNames(currentViewerId, conversationId, namesForTabs(next.names, next.tabs));
+        !namesChanged ||
+        saveSideChatNames(currentViewerId, conversationId, nextNames);
       const saved = savedTabs && savedNames;
       for (const change of changes) change.afterSave?.(savedTabs, savedNames);
       // Past the cap, keep only the result so a long storage outage can't grow the replay.
@@ -199,12 +216,25 @@ export function useSideChats(conversationId: string) {
     (oldId: string, newId: string) => {
       // Only a partial save can justify replaying a name absent from fresh storage.
       let partialSave = false;
+      let persistedNamesSnapshot: string | undefined;
       let replay:
         | { accountId: string | null; name: string | undefined; destinationClosed: boolean }
         | null
         | undefined;
       const change: TabsChange = (current, accountId) => {
         if (replay === null) return current;
+        if (
+          replay !== undefined &&
+          (replay.accountId !== accountId ||
+            (persistedNamesSnapshot !== undefined &&
+              persistedNamesSnapshot !==
+                namesSnapshot(readSideChatNames(accountId, conversationId))))
+        ) {
+          // Changed names in this session take precedence over the unsaved transfer.
+          replay.name = undefined;
+          partialSave = false;
+          persistedNamesSnapshot = undefined;
+        }
         const destinationClosed = current.closed.includes(newId);
         // A newer close wins over retrying creation while the old ID is still stored.
         if (replay !== undefined && !replay.destinationClosed && destinationClosed) {
@@ -248,7 +278,12 @@ export function useSideChats(conversationId: string) {
         return { ...current, tabs, selected, names };
       };
       change.afterSave = (savedTabs, savedNames) => {
-        partialSave ||= savedTabs !== savedNames;
+        if (replay && savedTabs !== savedNames) {
+          partialSave = true;
+          persistedNamesSnapshot = namesSnapshot(
+            readSideChatNames(replay.accountId, conversationId),
+          );
+        }
       };
       update(change);
     },

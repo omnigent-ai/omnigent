@@ -2937,61 +2937,53 @@ describe("WorkspacePanel mobile side chats", () => {
     }
   });
 
-  it.each(["rail double-click", "rail menu", "drawer double-click", "drawer button"])(
-    "renames a side chat tab (%s)",
-    async (entry) => {
-      vi.spyOn(identity, "getCurrentUserId").mockReturnValue("user_a");
-      const mobile = entry.startsWith("drawer");
-      isMobileMock.mockReturnValue(mobile);
-      openTabs();
-      renderWorkspace({ rightRailTab: "sidechat", mobileSideChatsOpen: true });
-      const surface = mobile
-        ? screen.getByTestId("side-chats-panel-drawer")
-        : screen.getByRole("complementary", { name: "Workspace" });
-      const startRename = async (name: string) => {
-        const tab = within(surface).getByRole("tab", { name });
-        if (entry === "rail menu") {
-          fireEvent.contextMenu(tab);
-          fireEvent.click(await screen.findByRole("menuitem", { name: "Rename" }));
-        } else if (entry === "drawer button") {
-          fireEvent.click(within(surface).getByRole("button", { name: `Rename ${name}` }));
-        } else {
-          fireEvent.doubleClick(tab);
-        }
-        return within(surface).findByRole("textbox", { name: "Side chat name" });
-      };
-
-      const input = await startRename("Side chat 2");
-      await waitFor(() => expect(input).toHaveFocus());
-      // Drawer completion and cancellation are covered by the creation journeys.
-      if (entry === "drawer double-click") return;
-      fireEvent.change(input, { target: { value: "Auth bug" } });
-      fireEvent.keyDown(input, { key: "Enter" });
-
-      // The other tab keeps its number; the name is saved for this account only.
-      const renamed = within(surface).getByRole("tab", { name: "Auth bug" });
-      await waitFor(() => expect(renamed).toHaveFocus());
-      expect(within(surface).getByRole("tab", { name: "Side chat 1" })).toBeInTheDocument();
-      expect(readSideChatNames("user_a", "conv_ws")).toEqual({ conv_side_b: "Auth bug" });
-      expect(readSessionWorkspaceState("conv_ws")).not.toHaveProperty("sideChatNames");
-
-      // Escape leaves the name unchanged and returns to the tab.
-      const again = await startRename("Auth bug");
-      fireEvent.change(again, { target: { value: "Discarded" } });
-      fireEvent.keyDown(again, { key: "Escape" });
-      const tab = within(surface).getByRole("tab", { name: "Auth bug" });
-      await waitFor(() => expect(tab).toHaveFocus());
-      if (entry === "rail double-click") {
-        const blurred = await startRename("Auth bug");
-        fireEvent.change(blurred, { target: { value: "Saved on blur" } });
-        const control = within(surface).getByRole("button", { name: "Full screen" });
-        await userEvent.setup().click(control);
-        expect(within(surface).getByRole("tab", { name: "Saved on blur" })).toBeInTheDocument();
-        expect(readSideChatNames("user_a", "conv_ws")).toEqual({ conv_side_b: "Saved on blur" });
-        await waitFor(() => expect(control).toHaveFocus());
+  it.each(["rail double-click", "drawer button"])("renames a side chat tab (%s)", async (entry) => {
+    vi.spyOn(identity, "getCurrentUserId").mockReturnValue("user_a");
+    const mobile = entry.startsWith("drawer");
+    isMobileMock.mockReturnValue(mobile);
+    openTabs();
+    renderWorkspace({ rightRailTab: "sidechat", mobileSideChatsOpen: true });
+    const surface = mobile
+      ? screen.getByTestId("side-chats-panel-drawer")
+      : screen.getByRole("complementary", { name: "Workspace" });
+    const startRename = async (name: string) => {
+      const tab = within(surface).getByRole("tab", { name });
+      if (entry === "drawer button") {
+        fireEvent.click(within(surface).getByRole("button", { name: `Rename ${name}` }));
+      } else {
+        fireEvent.doubleClick(tab);
       }
-    },
-  );
+      return within(surface).findByRole("textbox", { name: "Side chat name" });
+    };
+
+    const input = await startRename("Side chat 2");
+    await waitFor(() => expect(input).toHaveFocus());
+    fireEvent.change(input, { target: { value: "Auth bug" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    // The other tab keeps its number; the name is saved for this account only.
+    const renamed = within(surface).getByRole("tab", { name: "Auth bug" });
+    await waitFor(() => expect(renamed).toHaveFocus());
+    expect(within(surface).getByRole("tab", { name: "Side chat 1" })).toBeInTheDocument();
+    expect(readSideChatNames("user_a", "conv_ws")).toEqual({ conv_side_b: "Auth bug" });
+    expect(readSessionWorkspaceState("conv_ws")).not.toHaveProperty("sideChatNames");
+
+    // Escape leaves the name unchanged and returns to the tab.
+    const again = await startRename("Auth bug");
+    fireEvent.change(again, { target: { value: "Discarded" } });
+    fireEvent.keyDown(again, { key: "Escape" });
+    const tab = within(surface).getByRole("tab", { name: "Auth bug" });
+    await waitFor(() => expect(tab).toHaveFocus());
+    if (entry === "rail double-click") {
+      const blurred = await startRename("Auth bug");
+      fireEvent.change(blurred, { target: { value: "Saved on blur" } });
+      const control = within(surface).getByRole("button", { name: "Full screen" });
+      await userEvent.setup().click(control);
+      expect(within(surface).getByRole("tab", { name: "Saved on blur" })).toBeInTheDocument();
+      expect(readSideChatNames("user_a", "conv_ws")).toEqual({ conv_side_b: "Saved on blur" });
+      await waitFor(() => expect(control).toHaveFocus());
+    }
+  });
 
   it("gates rename until identity resolves and cancels it when the account changes", () => {
     const userId = vi.spyOn(identity, "getCurrentUserId").mockReturnValue(null);

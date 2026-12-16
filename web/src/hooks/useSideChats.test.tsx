@@ -558,9 +558,17 @@ describe("side-chat tabs when storage writes fail", () => {
     },
   );
 
-  it.each([SESSION_WORKSPACE_STATE_KEY, sideChatNamesKey("user_a")])(
-    "keep a pending tab's name when only %s refuses a rekey write",
-    (failedKey) => {
+  it.each([
+    [SESSION_WORKSPACE_STATE_KEY, "none"],
+    [sideChatNamesKey("user_a"), "none"],
+    [sideChatNamesKey("user_a"), "reset"],
+    [SESSION_WORKSPACE_STATE_KEY, "sibling"],
+    [sideChatNamesKey("user_a"), "sibling"],
+    [sideChatNamesKey("user_a"), "close then reopen"],
+    [sideChatNamesKey("user_a"), "other session"],
+  ] as const)(
+    "keep a pending tab's name when only %s refuses a rekey write (%s)",
+    (failedKey, concurrentChange) => {
       vi.spyOn(identity, "getCurrentUserId").mockReturnValue("user_a");
       const { result, unmount } = renderHook(() => useSideChats("session-a"));
       let pendingId = "";
@@ -586,24 +594,68 @@ describe("side-chat tabs when storage writes fail", () => {
       expect(result.current.names).toEqual({ conv_real: "Research" });
       setItem.mockRestore();
 
-      const other = renderHook(() => useSideChats("session-a"));
-      act(() => other.result.current.open("conv_other"));
-      act(() => other.result.current.rename("conv_other", "Notes"));
+      const other = renderHook(() => useSideChats("session-a")).result;
+      if (concurrentChange === "reset") {
+        act(() => other.current.rename("conv_real", "Fresh"));
+        act(() => other.current.rename("conv_real", ""));
+      } else if (concurrentChange === "sibling") {
+        act(() => other.current.open("conv_other"));
+        act(() => other.current.rename("conv_other", "Notes"));
+      } else if (concurrentChange === "close then reopen") {
+        act(() => other.current.close("conv_real"));
+        act(() => other.current.open("conv_real"));
+      } else if (concurrentChange === "other session") {
+        const anotherSession = renderHook(() => useSideChats("session-b")).result;
+        act(() => anotherSession.current.open("conv_other_parent"));
+        act(() => anotherSession.current.rename("conv_other_parent", "Other session"));
+      }
       act(() => result.current.select("conv_real"));
+      const keepsName = concurrentChange === "none" || concurrentChange === "other session";
+      const expectedNames = {
+        ...(keepsName ? { conv_real: "Research" } : {}),
+        ...(concurrentChange === "sibling" ? { conv_other: "Notes" } : {}),
+      };
+      expect(result.current.names).toEqual(expectedNames);
+      expect(readSideChatNames("user_a", "session-a")).toEqual(expectedNames);
       const reloaded = renderHook(() => useSideChats("session-a"));
-      expect(reloaded.result.current.names).toEqual({ conv_real: "Research", conv_other: "Notes" });
-      expect(reloaded.result.current.tabs).toEqual(["conv_real", "conv_other"]);
-      act(() => other.result.current.rename("conv_real", "Fresh"));
-      act(() => result.current.select("conv_other"));
-      expect(result.current.names).toEqual({ conv_real: "Fresh", conv_other: "Notes" });
-      act(() => other.result.current.close("conv_real"));
-      act(() => result.current.select("conv_other"));
-      expect(result.current.tabs).toEqual(["conv_other"]);
-      expect(result.current.names).toEqual({ conv_other: "Notes" });
-      expect(readSideChatNames("user_a", "session-a")).toEqual({ conv_other: "Notes" });
+      expect(reloaded.result.current.names).toEqual(expectedNames);
+      act(() => other.current.rename("conv_real", "Fresh"));
+      act(() => result.current.select("conv_real"));
+      expect(result.current.names.conv_real).toBe("Fresh");
+      act(() => other.current.rename("conv_real", ""));
+      act(() => result.current.select("conv_real"));
+      expect(result.current.names).not.toHaveProperty("conv_real");
+      expect(readSideChatNames("user_a", "session-a")).not.toHaveProperty("conv_real");
       unmount();
     },
   );
+
+  it("does not write unchanged names on selection or replay a skipped names write", () => {
+    vi.spyOn(identity, "getCurrentUserId").mockReturnValue("user_a");
+    const { result } = renderHook(() => useSideChats("session-a"));
+    act(() => result.current.open("conv_real"));
+    act(() => result.current.rename("conv_real", "Research"));
+    const write = Storage.prototype.setItem;
+    const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (
+      this: Storage,
+      key,
+      value,
+    ) {
+      if (key === sideChatNamesKey("user_a"))
+        throw new DOMException("Quota exceeded", "QuotaExceededError");
+      write.call(this, key, value);
+    });
+    act(() => result.current.select(null));
+    expect(setItem.mock.calls.filter(([key]) => key === sideChatNamesKey("user_a"))).toHaveLength(
+      0,
+    );
+    setItem.mockRestore();
+    const other = renderHook(() => useSideChats("session-a")).result;
+    act(() => other.current.rename("conv_real", ""));
+    act(() => result.current.select("conv_real"));
+    expect(result.current.names).toEqual({});
+    expect(readSideChatNames("user_a", "session-a")).toEqual({});
+  });
 
   it("keep one chat's unsaved changes out of the next chat", () => {
     const hook = renderHook(({ id }) => useSideChats(id), { initialProps: { id: "session-a" } });

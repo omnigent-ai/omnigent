@@ -2074,8 +2074,11 @@ feature overrides cannot enable unavailable ticket routes.
   pending-tab creation (including onto an already-open tab, named or not),
   another window clearing, closing or renaming tabs, and delayed creation across
   identity changes or navigation. Storage-failure cases cover both partial-write
-  directions, fully failed writes, later destination closure and successful retry;
-  `web/src/lib/sideChatNames.test.ts` checks the stored format. To see it in the
+  directions, fully failed writes, later destination closure and successful retry.
+  A changed session-name snapshot, including a sibling rename, discards an unsaved
+  rekey-name fallback; names in another parent session do not affect it. Selection
+  alone does not rewrite the name store. `web/src/lib/sideChatNames.test.ts` checks
+  the stored format. To see it in the
   app, start two side chats, rename one by double-click and the other from its
   tab menu, reload, and expect both names.
 - **`side-chat-quotes`, desktop Ask in side chat and Reply:**
