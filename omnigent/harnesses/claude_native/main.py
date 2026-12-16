@@ -12,6 +12,7 @@ import asyncio
 import contextlib
 import functools
 import importlib.resources
+import io
 import json
 import logging
 import math
@@ -21,6 +22,7 @@ import secrets
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -105,10 +107,13 @@ from omnigent.harnesses.claude_native.bridge import (
     bridge_dir_for_bridge_id,
     claude_terminal_relay_env,
     clear_resume_cost_baseline,
+    open_transcript,
+    open_transcript_directory,
     prepare_bridge_dir,
     read_active_session_id,
     record_resume_cost_baseline,
     resolve_launch_effort_level,
+    sandboxed_transcript_root,
     url_component,
     validate_claude_hook_interpreter_compatibility,
 )
@@ -6185,6 +6190,89 @@ def _claude_cost_state_record(external_session_id: str, cost_usd: float) -> _Jso
     }
 
 
+def _open_marker(directory: int, name: str) -> None:
+    """Create the empty marker *name* in an open folder without following a link."""
+    # Non-blocking, so a planted FIFO fails at once instead of stalling the runner.
+    flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    marker = os.open(name, flags, 0o600, dir_fd=directory)
+    try:
+        if not stat.S_ISREG(os.fstat(marker).st_mode):
+            raise PermissionError(f"resume marker {name!r} is not a regular file")
+    finally:
+        os.close(marker)
+
+
+def _create_confined_marker(target_dir: Path, root: Path | None, name: str) -> None:
+    """
+    Create a resume marker in a sandboxed project folder opened under its pinned root.
+
+    :raises OSError: When the folder or marker can't be reached without following a link.
+    """
+    if root is None:
+        raise PermissionError("transcript root is not pinned")
+    directory = open_transcript_directory(target_dir, root)
+    try:
+        _open_marker(directory, name)
+    finally:
+        os.close(directory)
+
+
+def _publish_confined_resume_transcript(
+    target_dir: Path,
+    root: Path | None,
+    name: str,
+    records: list[dict[str, object]],
+    *,
+    marker_name: str | None,
+) -> None:
+    """
+    Write a rebuilt resume transcript into a sandboxed project folder without following links.
+
+    The folder is opened under the session's pinned root, the records go to a fresh,
+    exclusively created temporary file, and the result replaces *name* within that folder.
+
+    :param target_dir: The launch's Claude project folder.
+    :param root: The session's pinned transcript root; ``None`` refuses the write.
+    :param name: The transcript file name, e.g. ``"<claude-session-id>.jsonl"``.
+    :param records: The transcript records to write, one JSON object per line.
+    :param marker_name: The resume-copy marker to create first, or ``None``.
+    :raises click.ClickException: When the folder or any file can't be written safely.
+    """
+    try:
+        if root is None:
+            raise PermissionError("transcript root is not pinned")
+        directory = open_transcript_directory(target_dir, root)
+    except OSError as exc:
+        raise click.ClickException(
+            f"Failed to open the Claude resume folder {target_dir}: {exc}"
+        ) from exc
+    tmp = f"{name}.{secrets.token_hex(8)}.tmp"
+    created = False
+    write_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        descriptor = os.open(tmp, write_flags, 0o600, dir_fd=directory)
+        created = True
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            for record in records:
+                handle.write(json.dumps(record, separators=(",", ":")) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        if marker_name is not None:
+            # Publish the marker first so import never sees an unmarked copy.
+            _open_marker(directory, marker_name)
+        os.replace(tmp, name, src_dir_fd=directory, dst_dir_fd=directory)
+        created = False
+    except OSError as exc:
+        raise click.ClickException(
+            f"Failed to write Claude resume transcript {target_dir / name}: {exc}"
+        ) from exc
+    finally:
+        if created:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp, dir_fd=directory)
+        os.close(directory)
+
+
 async def _ensure_local_claude_resume_transcript(
     client: httpx.AsyncClient,
     *,
@@ -6195,6 +6283,7 @@ async def _ensure_local_claude_resume_transcript(
     resume_copy: bool = False,
     resume_cost_usd: float | None = None,
     reference_boundary: str | None = None,
+    transcript_project_dir: Path | None = None,
 ) -> Path | None:
     """
     Refresh Claude Code's local JSONL transcript for cold resume.
@@ -6230,6 +6319,8 @@ async def _ensure_local_claude_resume_transcript(
     :param reference_boundary: Hidden note placed after the history a side chat
         copied from its parent, e.g. the reference-only instruction. ``None``
         for sessions that inherited nothing.
+    :param transcript_project_dir: The sandboxed launch's pinned project folder;
+        ``None`` retains the existing cwd-based lookup.
     :returns: Path to the local transcript that was written; ``None`` if
         *external_session_id* is not a safe transcript stem, or if the AP
         history yields no resumable records (an empty transcript would make
@@ -6251,7 +6342,11 @@ async def _ensure_local_claude_resume_transcript(
             "Could not clear the previous cold-resume cost for %r", session_id, exc_info=True
         )
     current = workspace
-    target_dir = _claude_project_dir_for_cwd(current)
+    target_dir = (
+        transcript_project_dir
+        if transcript_project_dir is not None
+        else _claude_project_dir_for_cwd(current)
+    )
     target = target_dir / f"{external_session_id}.jsonl"
 
     try:
@@ -6259,9 +6354,17 @@ async def _ensure_local_claude_resume_transcript(
     except _ResumeHistoryUnavailableError:
         # After bounded read retries, an intact local transcript can recover
         # unavailable history. Permanent rejections bypass this fallback.
-        if _is_resumable_claude_transcript(target):
+        # Only this launch's sandbox confines the read; a record left by an earlier
+        # sandboxed launch doesn't apply, and a sandboxed launch without a root reads nothing.
+        sandboxed = transcript_project_dir is not None
+        root = sandboxed_transcript_root(resolved_bridge_dir) if sandboxed else None
+        if (not sandboxed or root is not None) and _is_resumable_claude_transcript(target, root):
             if resume_copy:
-                target.with_suffix(RESUME_COPY_MARKER_SUFFIX).touch(mode=0o600)
+                marker = target.with_suffix(RESUME_COPY_MARKER_SUFFIX)
+                if not sandboxed:
+                    marker.touch(mode=0o600)
+                else:
+                    _create_confined_marker(target_dir, root, marker.name)
             _logger.warning(
                 "Could not fetch server history for %r; resuming from the "
                 "existing local transcript %s",
@@ -6291,23 +6394,36 @@ async def _ensure_local_claude_resume_transcript(
         return None
     if resume_cost_usd is not None:
         records.append(_claude_cost_state_record(external_session_id, resume_cost_usd))
-    target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    tmp = target.with_suffix(".jsonl.tmp")
-    try:
-        with tmp.open("w", encoding="utf-8") as handle:
-            for record in records:
-                handle.write(json.dumps(record, separators=(",", ":")) + "\n")
-        if resume_copy:
-            # Publish the marker first so import never sees an unmarked copy.
-            target.with_suffix(RESUME_COPY_MARKER_SUFFIX).touch(mode=0o600)
-        os.replace(tmp, target)
-    except OSError as exc:
-        raise click.ClickException(
-            f"Failed to write Claude resume transcript {target}: {exc}"
-        ) from exc
-    finally:
-        with contextlib.suppress(FileNotFoundError):
-            tmp.unlink()
+    if transcript_project_dir is not None:
+        # A sandboxed project folder may be writable by the session, so publish only
+        # through a descriptor pinned under its root, never by following a path.
+        _publish_confined_resume_transcript(
+            target_dir,
+            sandboxed_transcript_root(resolved_bridge_dir),
+            target.name,
+            records,
+            marker_name=target.with_suffix(RESUME_COPY_MARKER_SUFFIX).name
+            if resume_copy
+            else None,
+        )
+    else:
+        target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        tmp = target.with_suffix(".jsonl.tmp")
+        try:
+            with tmp.open("w", encoding="utf-8") as handle:
+                for record in records:
+                    handle.write(json.dumps(record, separators=(",", ":")) + "\n")
+            if resume_copy:
+                # Publish the marker first so import never sees an unmarked copy.
+                target.with_suffix(RESUME_COPY_MARKER_SUFFIX).touch(mode=0o600)
+            os.replace(tmp, target)
+        except OSError as exc:
+            raise click.ClickException(
+                f"Failed to write Claude resume transcript {target}: {exc}"
+            ) from exc
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                tmp.unlink()
     if resume_cost_usd is not None:
         try:
             record_resume_cost_baseline(
@@ -6323,7 +6439,7 @@ async def _ensure_local_claude_resume_transcript(
     return target
 
 
-def _is_resumable_claude_transcript(path: Path) -> bool:
+def _is_resumable_claude_transcript(path: Path, transcript_root: Path | None = None) -> bool:
     """
     Whether *path* holds a transcript ``claude --resume`` can start from.
 
@@ -6333,10 +6449,16 @@ def _is_resumable_claude_transcript(path: Path) -> bool:
     the minimum Claude Code accepts as a conversation record.
 
     :param path: Candidate ``<sid>.jsonl`` transcript path.
+    :param transcript_root: The session's trusted transcript root when sandboxed, so the
+        read stays inside it; ``None`` when unsandboxed.
     :returns: ``True`` when the file exists and holds a JSON-object line.
     """
     try:
-        with path.open("r", encoding="utf-8") as handle:
+        with (
+            path.open("r", encoding="utf-8")
+            if transcript_root is None
+            else io.TextIOWrapper(open_transcript(path, transcript_root), encoding="utf-8")
+        ) as handle:
             for line in handle:
                 line = line.strip()
                 if not line:
