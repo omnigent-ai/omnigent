@@ -64,20 +64,22 @@ class ShutdownSignalingServer(uvicorn.server.Server):
 
     @contextlib.contextmanager
     def capture_signals(self) -> Iterator[None]:
-        """Write queued log records before uvicorn re-raises a captured signal.
+        """Write queued log records before uvicorn re-raises a captured SIGTERM.
 
-        A re-raised SIGTERM ends the process without ``atexit``, which would
+        The re-raised SIGTERM ends the process without ``atexit``, which would
         drop the background writer's last records (uvicorn's final shutdown
-        lines among them).
+        lines among them). Other exits drain at ``atexit``.
         """
-        from omnigent.process_logging import flush_background_log_writes_before_exit
+        import signal
+
+        from omnigent.process_logging import flush_background_log_writes
 
         with super().capture_signals():
             try:
                 yield
             finally:
-                # The process exits next; share one drain budget with atexit.
-                flush_background_log_writes_before_exit()
+                if signal.SIGTERM in self._captured_signals:
+                    flush_background_log_writes()
 
 
 def serve(config: uvicorn.Config) -> None:

@@ -1841,37 +1841,16 @@ gc.disable()
 Cycle()
 """
 
-_STALL_THEN_SHUTDOWN_FLUSH_THEN_EXIT = """
-import logging, sys
-from omnigent import process_logging
-
-logger = logging.getLogger("shutdown")
-logger.propagate = False
-logger.setLevel(logging.INFO)
-logger.addHandler(process_logging.background_file_handler(sys.argv[1], encoding="utf-8"))
-for _ in range(500):
-    logger.info("s" * 1000)
-# What the server does after uvicorn's last line on Ctrl-C, before exiting normally.
-assert not process_logging.flush_background_log_writes_before_exit()
-"""
-
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs os.mkfifo")
-@pytest.mark.parametrize(
-    "script",
-    [_STALL_DURING_FINALIZATION, _STALL_THEN_SHUTDOWN_FLUSH_THEN_EXIT],
-    ids=["stall-in-a-finalizer", "shutdown-flush-then-exit"],
-)
-def test_exit_waits_one_drain_budget_in_total_on_a_stalled_log_disk(
-    tmp_path: Path, script: str
-) -> None:
+def test_a_finalizer_logging_to_a_stalled_log_disk_does_not_hang_exit(tmp_path: Path) -> None:
     fifo = tmp_path / "stalled.fifo"
     os.mkfifo(fifo)
     read_fd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)  # never read: a wedged disk
     try:
         started = time.monotonic()
         completed = subprocess.run(
-            [sys.executable, "-c", script, str(fifo)],
+            [sys.executable, "-c", _STALL_DURING_FINALIZATION, str(fifo)],
             capture_output=True,
             text=True,
             timeout=60,

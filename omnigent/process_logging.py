@@ -1000,7 +1000,7 @@ def _unlink_if_empty(path: Path) -> None:
     :param path: Log file to sweep, e.g. a self-allocated host log.
     """
     # Records queued for a background writer may not have reached the file yet.
-    flush_background_log_writes_before_exit()
+    _drain_for_exit()
     with contextlib.suppress(OSError):
         if path.stat().st_size == 0:
             path.unlink()
@@ -1207,19 +1207,15 @@ def _note_exit_started() -> None:
     _exiting = True
     # dictConfig may have dropped every wrapper from logging.shutdown's list
     # while loggers keep using them, so drain here too.
-    flush_background_log_writes_before_exit()
+    _drain_for_exit()
 
 
 # Runs before logging.shutdown, which logging registered earlier.
 atexit.register(_note_exit_started)
 
 
-def flush_background_log_writes_before_exit() -> bool:
-    """Drain within :data:`_BACKGROUND_LOG_EXIT_DRAIN_S` shared by every exit-time drain.
-
-    Call this instead of :func:`flush_background_log_writes` on a path that is
-    about to exit, so it and the drains at interpreter exit wait 10 s in total.
-    """
+def _drain_for_exit() -> bool:
+    """Drain within :data:`_BACKGROUND_LOG_EXIT_DRAIN_S` shared by every exit-time drain."""
     global _exit_drain_deadline
     if _exit_drain_deadline is None:
         _exit_drain_deadline = time.monotonic() + _BACKGROUND_LOG_EXIT_DRAIN_S
@@ -1286,7 +1282,7 @@ class BackgroundFileHandler(logging.handlers.QueueHandler):
             # Exit may be past logging.shutdown's drains (an exit callback
             # registered before ``import logging``), and finalization stops
             # the writer, so wait here within exit's shared budget.
-            flush_background_log_writes_before_exit()
+            _drain_for_exit()
 
     def close(self) -> None:
         # dictConfig closes handlers and may keep using them, so each close
@@ -1296,11 +1292,7 @@ class BackgroundFileHandler(logging.handlers.QueueHandler):
         else:
             writer = _running_background_writer()
             writer.put(self.target, None)
-            drained = (
-                flush_background_log_writes_before_exit()
-                if _exiting
-                else writer.drain(_BACKGROUND_LOG_EXIT_DRAIN_S)
-            )
+            drained = _drain_for_exit() if _exiting else writer.drain(_BACKGROUND_LOG_EXIT_DRAIN_S)
             if drained:
                 # The writer is idle, so this does not wait on it.
                 self.target.close()
