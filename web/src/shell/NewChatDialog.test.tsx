@@ -1292,7 +1292,13 @@ describe("matchSkillInvocation", () => {
 });
 
 function host(status: "online" | "offline", i = 1): Host {
-  return { host_id: `host_${i}`, name: `machine-${i}`, owner: "me", status };
+  return {
+    host_id: `host_${i}`,
+    name: `machine-${i}`,
+    owner: "me",
+    status,
+    genie_permission_modes_supported: true,
+  };
 }
 
 function mockHosts(
@@ -6571,6 +6577,21 @@ describe("NewChatLandingScreen", () => {
       localStorage.setItem(LAST_AGENT_KEY, "g1");
       renderLanding();
     }
+
+    it("offers no Genie mode on a host whose runners would ignore it", async () => {
+      authenticatedFetchMock.mockResolvedValue({
+        ok: true,
+        json: async () => ({ id: "conv_new" }),
+      } as unknown as Response);
+      // An older host runs every Genie session with full access, whatever the flag says.
+      mockHosts([{ ...host("online"), genie_permission_modes_supported: false }]);
+      renderGenie();
+      expect(screen.queryByTestId("new-chat-landing-permission-chip")).toBeNull();
+      expect(vi.mocked(useHostPermissionPolicy)).toHaveBeenLastCalledWith("host_1", "genie", false);
+
+      const { body } = await submitAndReadBody();
+      expect(body.terminal_launch_args).toBeUndefined();
+    });
 
     it("asks the selected online host about Genie's policy only while Genie is picked", () => {
       mockGeniePolicy(noFullAccess);

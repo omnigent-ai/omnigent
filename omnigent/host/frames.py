@@ -93,6 +93,9 @@ CAP_MCP_TOOLS = "mcp_tools"
 # The host answers ``host.permission_policy``: the permission modes a harness's admin
 # policy forbids (Genie's ``requirements.toml``), which the New Chat picker greys out:
 CAP_PERMISSION_POLICY = "permission_policy"
+# The host's runners apply a Genie session's permission mode (``--genie-permission-mode``);
+# an older runner ignores it and runs Genie with full access:
+CAP_GENIE_PERMISSION_MODES = "genie_permission_modes"
 CAP_MCP_SERVER_ENABLED = "mcp_server_enabled"
 CAP_REFRESH_HARNESSES = "refresh_harnesses"
 CAP_HARNESS_ACCOUNTS = "harness_accounts"
@@ -148,6 +151,7 @@ HOST_CAPABILITIES: list[str] = [
     CAP_WORKFLOWS,
     CAP_MCP_TOOLS,
     CAP_PERMISSION_POLICY,
+    CAP_GENIE_PERMISSION_MODES,
     CAP_MCP_SERVER_ENABLED,
     CAP_MCP_REGISTRY,
     CAP_TCP_EGRESS,

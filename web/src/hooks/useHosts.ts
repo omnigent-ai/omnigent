@@ -60,6 +60,11 @@ export interface Host {
    */
   long_session_messages_supported?: boolean;
   /**
+   * Whether this host's runners apply a Genie session's permission mode; an older
+   * runner ignores it and runs Genie with full access. Absent from older servers.
+   */
+  genie_permission_modes_supported?: boolean;
+  /**
    * Whether each harness family's launch on this host resolves an
    * AI-Gateway-backed inference config, e.g. `{"claude-native": true,
    * "codex": false}`. Smart Routing's apply layer only works on gateway-backed
