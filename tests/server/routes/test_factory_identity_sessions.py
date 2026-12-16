@@ -5511,15 +5511,17 @@ async def test_role_start_distinguishes_an_absent_agent_from_a_deleted_selection
 
 # Guards that a sandbox project's role launches its own sandbox; missed because role starts
 # build their create fields apart from the project create that already does this.
-@pytest.mark.parametrize("placement", ["sandbox", "connected-host"])
+@pytest.mark.parametrize("placement", ["sandbox", "sharded-sandbox", "connected-host"])
 async def test_a_role_in_a_sandbox_project_launches_its_own_sandbox(
     client_for: Any, monkeypatch: pytest.MonkeyPatch, placement: str
 ) -> None:
     from omnigent.server.managed_hosts import parse_sandbox_config
+    from omnigent.server.routes import _host_launch
     from omnigent.server.routes.sessions import routes_core
 
     client = client_for("factory")
     app = client._transport.app
+    monkeypatch.setattr(_host_launch, "_host_sharded", placement == "sharded-sandbox")
     app.state.sandbox_config = parse_sandbox_config(
         {
             "server_url": "https://managed-test.example.com",
@@ -5534,7 +5536,7 @@ async def test_a_role_in_a_sandbox_project_launches_its_own_sandbox(
     monkeypatch.setattr(routes_core, "_run_managed_launch", record_launch)
     repository = {"url": "https://git.example.com/team/app.git", "branch": "main"}
     config: dict[str, Any] = {"agent_id": PROJECT_AGENT_ID, "repository": repository}
-    if placement == "sandbox":
+    if placement != "connected-host":
         config.update(host_id="__sandbox__", sandbox_provider="daytona")
     else:
         config.update(host_id=_online_host(app, monkeypatch), workspace="/work/app")
@@ -5547,13 +5549,14 @@ async def test_a_role_in_a_sandbox_project_launches_its_own_sandbox(
     assert enabled.status_code == 200, enabled.text
     started = await _start(client, pid, "orchestrator")
     assert started.status_code == 200, started.text
-    if placement == "sandbox":
+    if placement != "connected-host":
         await poll_until_async(lambda: launches, timeout_s=5)
         (launch,) = launches
         assert [(repo.url, repo.branch) for repo in launch["repos"]] == [
             tuple(repository.values())
         ]
         assert launch["provider"] == "daytona"
+        assert launch["host_id"] is None
     else:
         assert launches == []
 
