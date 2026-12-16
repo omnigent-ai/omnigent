@@ -11,6 +11,7 @@ import os
 import re
 import urllib.parse
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping
+from contextlib import nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
@@ -77,6 +78,11 @@ from omnigent.runner.resource_registry import (
 )
 from omnigent.runner.slow_io import run_provider_cli, run_slow_io
 from omnigent.spec.types import AgentSpec
+from omnigent.stores.conversation_store import (
+    AUTO_COMPACT_WINDOW_MAX,
+    AUTO_COMPACT_WINDOW_MIN,
+    AUTO_COMPACT_WINDOW_REQUEST_KEY,
+)
 from omnigent.terminals.control_bridge import bridge_tmux_control_to_websocket
 from omnigent.terminals.shell_inspection import (
     TERMINAL_SHELL_NOT_FOUND,
@@ -93,6 +99,23 @@ if TYPE_CHECKING:
     from omnigent.runtime.filesystem_registry import FilesystemRegistry
 
 _logger = logging.getLogger("omnigent.runner.app")
+
+
+def _requested_auto_compact_disabled(body: Mapping[str, Any]) -> bool:
+    """Whether the server sent an explicit null window, meaning Factory's window is off."""
+    return (
+        AUTO_COMPACT_WINDOW_REQUEST_KEY in body and body[AUTO_COMPACT_WINDOW_REQUEST_KEY] is None
+    )
+
+
+def _requested_auto_compact_window(body: Mapping[str, Any]) -> int | None:
+    """The window the server sent with a terminal ensure, or ``None`` when absent or invalid."""
+    raw = body.get(AUTO_COMPACT_WINDOW_REQUEST_KEY)
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return None
+    if not AUTO_COMPACT_WINDOW_MIN <= raw <= AUTO_COMPACT_WINDOW_MAX:
+        return None
+    return raw
 
 
 def _download_byte_range(header: str, size: int) -> tuple[int, int] | None:
@@ -157,7 +180,8 @@ def _invalid_write_body(message: str) -> JSONResponse:
 
 
 class _GitHubReadBudget:
-    """Serve each GitHub resource request under the server's ``github_read_budget`` stamp.
+    """Serve each GitHub resource request under the server's ``github_read_budget`` and
+    ``github_etag_reads`` stamps.
 
     Pure ASGI, so the stamp's context reaches the route and the worker thread it runs ``gh`` on.
     """
@@ -169,11 +193,17 @@ class _GitHubReadBudget:
         if scope["type"] != "http" or "/resources/github" not in scope.get("path", ""):
             await self.app(scope, receive, send)
             return
-        from omnigent.runner import pr_resource
+        from omnigent.runner import github_etag_reads, pr_resource
 
         query = urllib.parse.parse_qs(scope.get("query_string", b"").decode("latin-1"))
         stamp = query.get("github_read_budget", [None])[-1]
-        with pr_resource.github_read_budget_scope(stamp):
+        etag_reads = query.get("github_etag_reads", [None])[-1]
+        # Anything but a read may change a pull request in ways no ETag probe sees.
+        writes = scope.get("method", "GET") not in ("GET", "HEAD")
+        with (
+            pr_resource.github_read_budget_scope(stamp, etag_reads),
+            github_etag_reads.forgetting_after() if writes else nullcontext(),
+        ):
             await self.app(scope, receive, send)
 
 
@@ -478,6 +508,8 @@ def register_resource_routes(
                 event_dispatcher=getattr(app.state, "runner_event_dispatcher", None),
                 ensure_comment_relay=_ensure_comment_relay_started,
                 rebind_bridge=_rebind_claude_bridge,
+                auto_compact_window=_requested_auto_compact_window(body),
+                auto_compact_disabled=_requested_auto_compact_disabled(body),
             )
             _ensure_build: (
                 Callable[[NativeLaunchContext], Awaitable[NativeLaunchContext]] | None

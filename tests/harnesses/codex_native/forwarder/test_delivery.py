@@ -167,6 +167,48 @@ class _SequencedPostClient:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("prior_transport", [False, True], ids=["credential-lookup", "lost-reply"])
+async def test_durable_item_waits_for_credential_recovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    prior_transport: bool,
+) -> None:
+    """Keep the exact idempotent item owned until a credential lookup recovers."""
+    data = {"item_type": "message", "source_id": "thread:turn:item"}
+    request = httpx.Request("POST", "https://example.test/events")
+    response = httpx.Response(200, request=request)
+    outcomes: list[httpx.Response | Exception] = []
+    if prior_transport:
+        outcomes.append(httpx.ReadTimeout("response lost", request=request))
+    outcomes.extend([DatabricksAuthError("private credential provider detail"), response])
+    client = _SequencedPostClient(outcomes)
+    monkeypatch.setattr(fwd, "_sleep", AsyncMock())
+    fwd._reset_forward_health()
+    token = fwd._dead_letter_dir.set(tmp_path)
+    try:
+        result = await fwd._post_session_event(
+            client,  # type: ignore[arg-type]
+            "conv_recovery",
+            event_type="external_conversation_item",
+            data=data,
+            max_attempts=None,
+        )
+    finally:
+        fwd._dead_letter_dir.reset(token)
+        fwd._reset_forward_health()
+
+    assert result is response
+    assert len(client.calls) == 2 + int(prior_transport)
+    assert all(
+        body == {"type": "external_conversation_item", "data": data}
+        for _url, body, _timeout in client.calls
+    )
+    assert not (tmp_path / "dead_letter.jsonl").exists()
+    assert "private credential provider detail" not in caplog.text
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("event_type", "data", "durable", "replayable", "prior_transport"),
     [

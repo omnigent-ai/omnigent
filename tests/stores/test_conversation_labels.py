@@ -738,11 +738,13 @@ def _every_match(
         "key-case-and-space",
     ],
 )
+@pytest.mark.parametrize("include_archived", [False, True])
 def test_sub_agent_label_pages_match_the_child_listing(
     conversation_store: SqlAlchemyConversationStore,
     monkeypatch: pytest.MonkeyPatch,
     label_values: dict[str, list[str]],
     expected: list[str],
+    include_archived: bool,
 ) -> None:
     """Paged to the end, the window read returns what listing every child does."""
     parent_id, ids = _label_lookup_parent(conversation_store, monkeypatch)
@@ -751,15 +753,24 @@ def test_sub_agent_label_pages_match_the_child_listing(
 
     listed = _every_match(
         functools.partial(
-            ConversationStore.find_sub_agent_children_by_label_page, conversation_store
+            ConversationStore.find_sub_agent_children_by_label_page,
+            conversation_store,
+            include_archived=include_archived,
         ),
         parent_id,
         label_values,
     )
     direct = _every_match(
-        conversation_store.find_sub_agent_children_by_label_page, parent_id, label_values
+        functools.partial(
+            conversation_store.find_sub_agent_children_by_label_page,
+            include_archived=include_archived,
+        ),
+        parent_id,
+        label_values,
     )
 
+    if include_archived and label_values == {"native.id": ["shared"]}:
+        expected = ["archived-0", *expected]
     assert direct == listed
     assert [child.id for child in direct] == [ids[name] for name in expected]
 
@@ -881,3 +892,24 @@ def test_sub_agent_label_pages_keep_listing_order_through_equal_creation_times(
 
         assert len(listed) == count
         assert [child.id for child in direct] == [child.id for child in listed]
+
+
+@pytest.mark.parametrize("include_archived", [False, True])
+def test_sub_agent_label_window_bounds_archived_matches(
+    conversation_store: SqlAlchemyConversationStore,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    include_archived: bool,
+) -> None:
+    """Including archived matches changes the probe, not the window's read bound."""
+    parent_id, ids = _label_lookup_parent(conversation_store, monkeypatch)
+    monkeypatch.setattr(_WINDOW, 3)
+
+    with recorded_statements(db_uri) as statements:
+        matched, last_id, has_more = conversation_store._sub_agent_child_label_window(
+            parent_id, {"native.id": ["shared"]}, None, include_archived=include_archived
+        )
+
+    assert matched == ([ids["archived-0"]] if include_archived else [])
+    assert (last_id, has_more) == (ids["archived-0"], True)
+    assert len([statement for statement in statements if statement.startswith("SELECT")]) == 1
