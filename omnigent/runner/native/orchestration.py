@@ -11029,7 +11029,6 @@ async def _auto_create_claude_terminal(
         api_key_helper=claude_config.api_key_helper if claude_config is not None else None,
         model_overrides=claude_config.model_overrides if claude_config is not None else None,
         subagent_router_dir=subagent_router_dir,
-<<<<<<< HEAD
         append_system_prompt=startup_instructions,
         allowed_tools=routed_spawn_tools,
         # The route-turn hook is registered only when this session can

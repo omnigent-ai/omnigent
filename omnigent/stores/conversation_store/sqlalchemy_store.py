@@ -150,6 +150,7 @@ from omnigent.stores.conversation_store import (
     STARTUP_LABEL,
     STUCK_LABEL_KEY,
     STUCK_NOTIFIED_LABEL_KEY,
+    BoundedSessionOwner,
     ConcurrentLabelInsert,
     ConversationAlreadyExistsError,
     ConversationNotFoundError,
@@ -3715,7 +3716,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         owner = self.get_session_owner_authority(conversation_id, owner_only=owner_only)
         return owner.user_id if owner is not None else None
 
-    def get_session_owner_bounded(self, conversation_id: str) -> str | None:
+    def get_session_owner_bounded(self, conversation_id: str) -> BoundedSessionOwner:
         from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_PUBLIC
 
         max_grants = 100
@@ -3737,16 +3738,19 @@ class SqlAlchemyConversationStore(ConversationStore):
         with self._session("select_session_owner_bounded") as session:
             rows = session.execute(query).all()
         if len(rows) > max_grants:
-            return None
-        return next(
-            (
-                row.user_id
-                for row in rows
-                if row.level >= LEVEL_OWNER
-                and row.user_id != RESERVED_USER_PUBLIC
-                and row.deleted_at is None
+            return BoundedSessionOwner(user_id=None, complete=False)
+        return BoundedSessionOwner(
+            user_id=next(
+                (
+                    row.user_id
+                    for row in rows
+                    if row.level >= LEVEL_OWNER
+                    and row.user_id != RESERVED_USER_PUBLIC
+                    and row.deleted_at is None
+                ),
+                None,
             ),
-            None,
+            complete=True,
         )
 
     def get_session_owner_authority(

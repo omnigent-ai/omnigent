@@ -51,9 +51,10 @@ def create_user_settings_router(
             session = conversation_store.get_conversation(source)
             if session is None or not runner_authorized(request, session, bound_only=True):
                 raise OmnigentError("Session runner required", code=ErrorCode.FORBIDDEN)
-            user_id = session_memory_owner_id(conversation_store, session)
-            if user_id is None:
+            owner = session_memory_owner_id(conversation_store, session)
+            if not owner.complete or owner.user_id is None:
                 raise OmnigentError("Session owner unavailable", code=ErrorCode.FORBIDDEN)
+            user_id = owner.user_id
         else:
             user_id = require_user(request, auth_provider)
         if source:

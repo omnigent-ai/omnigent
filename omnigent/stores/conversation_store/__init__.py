@@ -63,6 +63,14 @@ class DeliveryClaim:
     completed: str
 
 
+@dataclass(frozen=True)
+class BoundedSessionOwner:
+    """Owner resolution from a bounded grant scan."""
+
+    user_id: str | None
+    complete: bool
+
+
 # Pending inputs share the item store, but are not harness transcript history yet.
 PENDING_INPUT_RESPONSE_ID = "pending_input"
 STARTUP_LABEL = "omnigent.startup"
@@ -2304,8 +2312,8 @@ class ConversationStore(ABC):
         ...
 
     @abstractmethod
-    def get_session_owner_bounded(self, conversation_id: str) -> str | None:
-        """Return an explicit owner, or None if the scan cap prevents resolution."""
+    def get_session_owner_bounded(self, conversation_id: str) -> BoundedSessionOwner:
+        """Return the explicit owner and whether the bounded grant scan was complete."""
         ...
 
     @abstractmethod

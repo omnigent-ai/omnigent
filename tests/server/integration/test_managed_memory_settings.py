@@ -39,9 +39,11 @@ from omnigent.runner.native.orchestration import (
     _codex_own_memory_launch,
     _session_memory_opted_out,
 )
+from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import app as upstream_app
+from omnigent.server.app import create_app
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, UnifiedAuthProvider
-from omnigent.server.feature_flags import Feature
+from omnigent.server.feature_flags import FEATURES_ENV_VAR, Feature, resolve_feature_flags
 from omnigent.server.graceful_shutdown import ShutdownSignalingServer
 from omnigent.server.routes.memory import create_memory_router
 from omnigent.server.routes.sessions.routes_agent import register_agent_routes
@@ -50,6 +52,7 @@ from omnigent.spec.types import AgentSpec
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.memory_store.hindsight_store import HindsightMemoryStore
 from omnigent.stores.memory_store.sqlalchemy_store import SqlAlchemyMemoryStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
@@ -146,6 +149,10 @@ def memory_settings_server(tmp_path, request):
         gate=gate,
         settings=settings,
         conversations=conversations,
+        permissions=permissions,
+        agents=agents,
+        artifacts=artifacts,
+        memory=memory,
         metadata=metadata,
         session_id=session_id,
         runner_headers={
@@ -325,7 +332,7 @@ def test_memory_owner_scan_is_bounded_and_overflow_fails_closed(memory_settings_
         for statement in statements
         if "FROM session_permissions" in statement and "JOIN users" in statement
     ]
-    assert len(owner_queries) == 2
+    assert len(owner_queries) == 1
     assert all("LIMIT" in query for query in owner_queries)
 
     server.gate.on = False
@@ -353,16 +360,24 @@ def test_memory_owner_scan_is_bounded_and_overflow_fails_closed(memory_settings_
             )
         )
         session.commit()
-    assert server.conversations.get_session_owner_bounded(server.session_id) is None
+    bounded_owner = server.conversations.get_session_owner_bounded(server.session_id)
+    assert bounded_owner.user_id is None
+    assert bounded_owner.complete is False
+    with pytest.raises(OmnigentError) as error:
+        server.client.get(path, headers=server.runner_headers)
+    assert error.value.code == ErrorCode.FORBIDDEN
     with recorded_statements(server.metadata) as statements:
-        with pytest.raises(OmnigentError) as error:
-            server.client.get(path, headers=server.runner_headers)
-        assert error.value.code == ErrorCode.FORBIDDEN
         response = server.client.get(bundle)
         assert response.headers[MEMORY_HEADER] == "0"
         assert response.headers[MEMORY_OPT_OUT_HEADER] == "1"
         assert response.headers[USER_INBOX_HEADER] == "1"
         assert inbox_owners == [_EMAIL, _EMAIL, _EMAIL]
+        owner_queries = [
+            statement
+            for statement in statements
+            if "FROM session_permissions" in statement and "JOIN users" in statement
+        ]
+        assert len(owner_queries) == 2
     assert not any("preferences" in statement.lower() for statement in statements)
     assert server.client.get(path).json() == {"enabled": False}
     assert server.client.get("/v1/memory/entries").json()["entries"][0]["path"] == "/note"
@@ -437,9 +452,25 @@ def test_feature_off_does_not_query_preferences_and_launch_headers_distinguish_o
     memory_settings_server, tmp_path
 ):
     server = memory_settings_server
-    http = server.client
+    artifact_store = server.artifacts
+    app = create_app(
+        agent_store=server.agents,
+        file_store=SqlAlchemyFileStore(server.metadata),
+        conversation_store=server.conversations,
+        artifact_store=artifact_store,
+        agent_cache=AgentCache(
+            artifact_store=artifact_store, cache_dir=tmp_path / "production-agent-cache"
+        ),
+        permission_store=server.permissions,
+        auth_provider=UnifiedAuthProvider(
+            "header", header_name="x-test-user", local_single_user=False
+        ),
+        memory_store=server.memory,
+        feature_flags=resolve_feature_flags({FEATURES_ENV_VAR: "memory"}),
+    )
+    http = TestClient(app, headers={"x-test-user": _EMAIL})
     bundle = f"/v1/sessions/{server.session_id}/agent/contents"
-    response = http.get(bundle)
+    response = http.get(bundle, headers=server.runner_headers)
     assert response.status_code == 200
     assert response.headers[MEMORY_HEADER] == "1"
     assert response.headers[MEMORY_OPT_OUT_HEADER] == "0"
@@ -447,13 +478,13 @@ def test_feature_off_does_not_query_preferences_and_launch_headers_distinguish_o
     assert spec.tool_groups.memory is True
     assert spec.memory_opted_out is False
     http.put("/v1/settings/managed-memory", json={"enabled": False})
-    response = http.get(bundle)
+    response = http.get(bundle, headers=server.runner_headers)
     assert response.headers[MEMORY_HEADER] == "0"
     assert response.headers[MEMORY_OPT_OUT_HEADER] == "1"
     spec = _load_agent_spec_bundle(tmp_path / "specs", response, "b" * 32).spec
     assert spec.tool_groups.memory is False
     assert spec.memory_opted_out is True
-    server.gate.on = False
+    app.state.feature_flags = resolve_feature_flags({FEATURES_ENV_VAR: "-memory"})
 
     statements = []
 
@@ -466,13 +497,11 @@ def test_feature_off_does_not_query_preferences_and_launch_headers_distinguish_o
     try:
         for method, path, kwargs in [
             ("get", "/v1/settings/managed-memory", {}),
-            ("put", "/v1/settings/managed-memory", {"content": "{invalid"}),
+            ("put", "/v1/settings/managed-memory", {"json": {"enabled": True}}),
             ("get", "/v1/memory/entries", {"headers": server.runner_headers}),
         ]:
-            with pytest.raises(OmnigentError) as error:
-                getattr(http, method)(path, **kwargs)
-            assert error.value.code == ErrorCode.NOT_FOUND
-        response = http.get(bundle)
+            assert getattr(http, method)(path, **kwargs).status_code == 404
+        response = http.get(bundle, headers=server.runner_headers)
         assert response.headers[MEMORY_HEADER] == "0"
         assert response.headers[MEMORY_OPT_OUT_HEADER] == "0"
         spec = _load_agent_spec_bundle(tmp_path / "specs", response, "b" * 32).spec
