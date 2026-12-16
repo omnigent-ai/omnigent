@@ -106,6 +106,30 @@ export function shouldRetryQuery(failureCount: number, error: unknown): boolean 
   return failureCount < QUERY_QUICK_RETRIES;
 }
 
+// The shared rule, and per-query rules that only narrow it (see `narrowSharedRetry`).
+const sharedRetryRules = new WeakSet<object>([shouldRetryQuery]);
+
+/**
+ * A query's own `retry` that stops where {@link shouldRetryQuery} does, and sooner
+ * on `terminal`. Its reads that gave up on a transient failure are re-read by the
+ * recovery pass too, like reads on the shared rule.
+ *
+ * @param terminal - Failures that a retry can't fix for this query.
+ */
+export function narrowSharedRetry(
+  terminal: (error: unknown) => boolean,
+): (failureCount: number, error: unknown) => boolean {
+  const retry = (failureCount: number, error: unknown): boolean =>
+    !terminal(error) && shouldRetryQuery(failureCount, error);
+  sharedRetryRules.add(retry);
+  return retry;
+}
+
+/** Whether a query's `retry` is the shared rule or one that narrows it. */
+export function followsSharedRetry(retry: unknown): boolean {
+  return typeof retry === "function" && sharedRetryRules.has(retry);
+}
+
 /**
  * Whether the server refused a request for good: no session, no access, or no
  * such route. A read that hits one stops polling and hides what it showed.

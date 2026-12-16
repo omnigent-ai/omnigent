@@ -45,6 +45,15 @@ vi.mock("@/lib/identity", async (importOriginal) => ({
   getCurrentUserId: () => identity.viewerId,
   resolveIdentity: () => identity.resolution,
 }));
+const recovery = vi.hoisted(() => ({ handedOver: [] as unknown[], withdrawn: 0 }));
+vi.mock("@/lib/transientReadRecovery", () => ({
+  recoverTransientRead: (error: unknown) => {
+    recovery.handedOver.push(error);
+    return () => {
+      recovery.withdrawn += 1;
+    };
+  },
+}));
 const fetchPage = vi.mocked(fetchConversationsPage);
 const key = ["conversations", "", false, null, "mine"];
 const rows = (start: number, count: number, shared = false): Conversation[] =>
@@ -430,6 +439,36 @@ describe("a next page refused with 429", () => {
       expect(await runRateLimitRecoveries()).toBe(false);
     });
     expect(fetchPage).not.toHaveBeenCalled();
+  });
+});
+
+describe("a next page that failed on a 502", () => {
+  beforeEach(() => {
+    recovery.handedOver = [];
+    recovery.withdrawn = 0;
+  });
+
+  it("is handed to the transient-read recovery, and withdrawn when the order changes", async () => {
+    const { result, rerender } = renderHook(
+      ({ sortBy }: { sortBy: "updated_at" | "created_at" }) =>
+        useScopeCache("mine", 60_000, true, undefined, null, undefined, sortBy),
+      { wrapper, initialProps: { sortBy: "updated_at" } },
+    );
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    const badGateway = new ApiError("Bad Gateway", 502, null);
+    fetchPage.mockRejectedValueOnce(badGateway);
+    await act(async () => {
+      await result.current.fetchNextPage().catch(() => {});
+    });
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    expect(recovery.handedOver).toEqual([badGateway]);
+
+    // The failed page was for the old order: it's dropped, not re-read for the new list.
+    rerender({ sortBy: "created_at" });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(result.current.isError).toBe(false);
+    expect(recovery.withdrawn).toBe(1);
+    expect(recovery.handedOver).toHaveLength(1);
   });
 });
 

@@ -10,6 +10,7 @@ import type { Session } from "@/lib/types";
 import { ApiError } from "@/lib/sessionsApi";
 import { actionFailedMessage } from "@/lib/actionFailedToast";
 import { resetRateLimitWindowForTests } from "@/lib/throttleWindow";
+import { followsSharedRetry } from "@/lib/queryRetry";
 import { ProjectMembersNotMovedError } from "@/lib/projectsApi";
 import * as identity from "@/lib/identity";
 import * as projectsApi from "@/lib/projectsApi";
@@ -601,6 +602,15 @@ describe("session-list retry policy", () => {
       true,
       false,
     ]);
+  });
+
+  it("follows the shared read rule: a 500 twice, a 404 never, a search timeout never", () => {
+    const retries = (error: unknown) =>
+      [0, 1, 2, 3].map((count) => retryListFetch(count, error)).filter(Boolean).length;
+    expect(retries(new ApiError("broken", 500, null))).toBe(2);
+    expect(retries(new ApiError("gone", 404, null))).toBe(0);
+    expect(retries(new DOMException("The operation timed out.", "TimeoutError"))).toBe(0);
+    expect(followsSharedRetry(retryListFetch)).toBe(true);
   });
 
   it("is shared by every session-list query", () => {
