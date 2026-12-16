@@ -2110,12 +2110,18 @@ describe('WorkspacePanel "+" new-tab menu', () => {
     const previousHarness = useChatStore.getState().sessionHarness;
     useChatStore.setState({ sessionHarness: "openai-agents", sideChatComposers: {} });
     try {
-      const { onRightRailTabChange } = renderWorkspace({ rightRailTab: "sidechat" });
+      const { onRightRailTabChange } = renderWorkspace({
+        rightRailTab: "sidechat",
+        toolStripHost: document.createElement("div"),
+      });
 
       fireEvent.pointerDown(await screen.findByRole("button", { name: "Open new" }), { button: 0 });
       fireEvent.click(await screen.findByRole("menuitem", { name: "Side chat" }));
+      // Radix still owns focus until its close callback runs.
+      expect(onRightRailTabChange).not.toHaveBeenCalledWith("sidechat");
 
-      const pendingId = screen.getByTestId("side-chat-pane-stub").firstChild?.textContent ?? "";
+      const pendingId =
+        (await screen.findByTestId("side-chat-pane-stub")).firstChild?.textContent ?? "";
       expect(pendingId).toMatch(/^pending:/);
       expect(onRightRailTabChange).toHaveBeenCalledWith("sidechat");
       expect(useChatStore.getState().sideChatComposers).toEqual({

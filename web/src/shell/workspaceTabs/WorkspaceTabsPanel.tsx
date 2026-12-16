@@ -487,9 +487,8 @@ function WorkspaceTabsPanelImpl({
   const sidebarSelectedTab = sidebarSelectedTabId === null ? undefined : selectedTab;
   const selectedToolId = sessionToolId(sidebarSelectedTab);
   const toolLabel = toolStripHost ? sessionToolLabel(selectedToolId) : null;
-  const stripTabs = toolStripHost
-    ? sidebarTabs.filter((tab) => sessionToolId(tab) === selectedToolId)
-    : sidebarTabs;
+  const belongsToTool = (tab: WorkspaceTabRecord) => sessionToolId(tab) === selectedToolId;
+  const stripTabs = toolStripHost ? sidebarTabs.filter(belongsToTool) : sidebarTabs;
   const stripEntries: StripEntry<TabId>[] = shellSplitsAllowed
     ? projectStrip(
         stripTabs.map((tab) => tab.id),
@@ -1918,9 +1917,11 @@ function WorkspaceTabsPanelImpl({
                   },
                   ...(dragOutOffered ? { dragOut: tabDragOut } : {}),
                   pinsStayPut: pinsStayPutIn(stripWidth.areaWidth),
-                  entries: (toolStripHost ? stripTabs : tabs)
+                  // Switch app preserves a tab's position across tools, so index before filtering.
+                  entries: tabs
                     .map((tab, index): WorkspaceSidebarStripEntry | null => {
-                      if (isShownAsPane(tab.id)) return null;
+                      if (isShownAsPane(tab.id) || (toolStripHost && !belongsToTool(tab)))
+                        return null;
                       const selected = tab.id === selectedTabId;
                       const groupEntry = groupEntryOf.get(tab.id);
                       if (groupEntry) {

@@ -537,6 +537,10 @@ describe("WorkspaceTabsPanel session tools", () => {
       await userEvent.click(strip.getByRole("button", { name: "Diffs" }));
       await waitFor(() => expect(store.selectedTab()?.place.kind).toBe("changes"));
       const tabCount = store.tabs().length;
+      expect(document.querySelector("aside [data-workspace-tab-id]")).toHaveAttribute(
+        "data-workspace-tab-index",
+        String(store.tabs().findIndex((tab) => tab.id === store.selectedTabId())),
+      );
 
       await userEvent.click(strip.getByRole("button", { name: label }));
 

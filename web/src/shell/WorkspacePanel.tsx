@@ -93,6 +93,7 @@ import {
 } from "@/lib/chromeBrowserLinks";
 import { browserViewId, useBrowserTabs } from "@/hooks/useBrowserTabs";
 import { useInertRef } from "@/hooks/useInertRef";
+import { useMenuCloseHandOff } from "@/hooks/useMenuCloseHandOff";
 import { WorkspaceMaskPlaceholder, useMaskFocusPark } from "./WorkspaceMaskPlaceholder";
 import { requestSandboxWake } from "@/hooks/useSandboxAutoWake";
 import { useWorkspaceTabHotkeys } from "@/hooks/useWorkspaceTabHotkeys";
@@ -467,6 +468,8 @@ function NewTabMenu({
   // Remembered shell type, persisted across remounts/reloads. Seeded from
   // localStorage so the "+" in either strip spot agrees on the current pick.
   const [preferred, setPreferred] = useState<string | null>(() => readPreferredShell());
+  // Let the menu release focus before the side chat focuses its composer.
+  const menu = useMenuCloseHandOff();
   // Controlled so a launch can force the menu closed on select.
   const [menuOpen, setMenuOpen] = useState(false);
   const onMenuOpenChange = (open: boolean) => {
@@ -571,7 +574,10 @@ function NewTabMenu({
         // On close, Radix restores focus to the "+" trigger, which re-opens its
         // tooltip for a frame before blur dismisses it — a visible flash after a
         // shell launch. Suppress the focus restore to keep the tooltip closed.
-        onCloseAutoFocus={(e) => e.preventDefault()}
+        onCloseAutoFocus={(event) => {
+          event.preventDefault();
+          menu.onCloseAutoFocus(event);
+        }}
       >
         {/* Hide the native browser view while this menu is open so it doesn't
             paint over the dropdown (#3980). Only this rail menu needs it. */}
@@ -619,7 +625,10 @@ function NewTabMenu({
           </DropdownMenuItem>
         )}
         {onOpenSideChat && (
-          <DropdownMenuItem onSelect={onOpenSideChat} className="cursor-pointer">
+          <DropdownMenuItem
+            onSelect={() => menu.runAfterClose(onOpenSideChat)}
+            className="cursor-pointer"
+          >
             <MessagesSquareIcon className="size-4" />
             Side chat
           </DropdownMenuItem>
