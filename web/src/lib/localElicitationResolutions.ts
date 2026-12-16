@@ -7,10 +7,8 @@ import type { Conversation } from "@/hooks/useConversations";
 
 /** Stop holding a verdict whose POST has not returned after this long. */
 export const SUBMIT_TIMEOUT_MS = 15_000;
-/** The updates stream rescans every 4 s, so this outlasts one tick plus delivery slack. */
-export const ACK_SETTLE_MS = 6_000;
-/** Native prompts stay counted until the terminal confirms the delivery, within seconds. */
-export const NATIVE_SETTLE_MS = 15_000;
+/** Bound how long an unseen replacement can remain hidden when the count does not drop. */
+export const ACKNOWLEDGED_HOLD_CAP_MS = 30_000;
 
 interface Hold {
   /**
@@ -18,9 +16,9 @@ interface Hold {
    * count as last observed. Only sessions loaded at submit are held.
    */
   readonly counts: Map<string, number>;
-  readonly nativeDelivery: boolean;
   /** Identifies the submission that owns the hold. */
   readonly token: number;
+  acknowledged: boolean;
   timer: ReturnType<typeof setTimeout>;
 }
 
@@ -104,14 +102,13 @@ function heldCount(sessionId: string): number | undefined {
  *
  * @param elicitationId - Prompt the user answered, e.g. `"elicit_abc123"`.
  * @param sessionIds - Sessions whose server count includes the prompt.
- * @param options.nativeDelivery - True for a native-terminal prompt, which
- *   the server keeps counted until the terminal confirms the delivery.
+ * @param _options - Retained for callers that identify native-terminal prompts.
  * @returns A token that only this submission's acknowledge or cancel accepts.
  */
 export function beginLocalElicitationResolution(
   elicitationId: string,
   sessionIds: readonly string[],
-  options: { nativeDelivery: boolean },
+  _options: { nativeDelivery: boolean },
 ): number {
   const previous = holds.get(elicitationId);
   if (previous !== undefined) clearTimeout(previous.timer);
@@ -124,8 +121,8 @@ export function beginLocalElicitationResolution(
   }
   holds.set(elicitationId, {
     counts,
-    nativeDelivery: options.nativeDelivery,
     token: lastToken,
+    acknowledged: false,
     timer: setTimeout(() => releaseHold(elicitationId), SUBMIT_TIMEOUT_MS),
   });
   publish();
@@ -134,17 +131,15 @@ export function beginLocalElicitationResolution(
 
 /**
  * Mark the POST for `elicitationId` as accepted by the server. The hold stays
- * until a count drop is observed or the settle window passes. A later
- * submission's hold is left alone.
+ * until a count drop is observed or the cap passes. A later submission's hold
+ * is left alone.
  */
 export function acknowledgeLocalElicitationResolution(elicitationId: string, token: number): void {
   const hold = holds.get(elicitationId);
-  if (hold?.token !== token) return;
+  if (hold?.token !== token || hold.acknowledged) return;
+  hold.acknowledged = true;
   clearTimeout(hold.timer);
-  hold.timer = setTimeout(
-    () => releaseHold(elicitationId),
-    hold.nativeDelivery ? NATIVE_SETTLE_MS : ACK_SETTLE_MS,
-  );
+  hold.timer = setTimeout(() => releaseHold(elicitationId), ACKNOWLEDGED_HOLD_CAP_MS);
 }
 
 /** Drop the hold at once because its POST failed. A later submission's hold is left alone. */
