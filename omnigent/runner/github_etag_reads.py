@@ -66,8 +66,8 @@ class _Kept:
 
 _clock = time.monotonic
 _lock = threading.Lock()
-# By (PR url, the account token's digest).
-_kept: OrderedDict[tuple[str, str], _Kept] = OrderedDict()
+# By (PR url, the account token's digest), and the kind of read for any but the info read.
+_kept: OrderedDict[tuple[str, ...], _Kept] = OrderedDict()
 # Bumped by every change the host makes and by the flag turning off, so a read that overlapped
 # one is never kept.
 _generation = 0
@@ -168,7 +168,7 @@ class Pass:
         :data:`REUSE_SECONDS`, else ``None`` and the caller reads.
     """
 
-    key: tuple[str, str]
+    key: tuple[str, ...]
     generation: int
     data: dict[str, Any] | None
     etags: dict[str, str]
@@ -178,11 +178,14 @@ class Pass:
 
 
 def probe(
-    key: tuple[str, str],
+    key: tuple[str, ...],
     repository: str,
     number: int,
     ask: Probe,
     run_all: Callable[[list[Callable[[], ProbeAnswer]]], list[ProbeAnswer]],
+    *,
+    endpoints: list[str] | None = None,
+    reuse_seconds: float = REUSE_SECONDS,
 ) -> Pass:
     """Ask GitHub whether the PR changed since the read kept for *key*.
 
@@ -192,6 +195,9 @@ def probe(
     :param key: ``(PR url, account token digest)``.
     :param ask: Sends one conditional request as the key's account.
     :param run_all: Runs the probes, e.g. concurrently, returning their answers in order.
+    :param endpoints: The URLs to probe, for a read other than the info read; by default the
+        PR's issue and its head's checks.
+    :param reuse_seconds: How old a kept read may be and still stand in.
     """
     with _lock:
         current = _generation
@@ -199,7 +205,8 @@ def probe(
         kept_etags = dict(kept.etags) if kept else {}
     if kept is not None and kept.too_many_check_runs:
         return Pass(key, current, None, {}, None, probed=False)
-    endpoints = _endpoints(repository, number, kept)
+    if endpoints is None:
+        endpoints = _endpoints(repository, number, kept)
     answers = run_all(
         [
             (lambda endpoint=endpoint: ask(endpoint, kept_etags.get(endpoint)))
@@ -223,7 +230,7 @@ def probe(
             and endpoint.endswith("&page=1")
         ):
             pages = _pages(answer.total_count)
-    fresh = kept is not None and _clock() - kept.read_at < REUSE_SECONDS
+    fresh = kept is not None and _clock() - kept.read_at < reuse_seconds
     data = copy.deepcopy(kept.data) if unchanged and fresh and kept is not None else None
     return Pass(key, current, data, etags, pages)
 
