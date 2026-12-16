@@ -21,6 +21,7 @@ import {
 } from "@/lib/sessionListCache";
 import { MUTED_LABEL_KEY } from "@/lib/sessionMute";
 import * as sessionsApi from "@/lib/sessionsApi";
+import { readSidebarOwnerFilter, writeSidebarOwnerFilter } from "@/lib/sessionFilterPreferences";
 import { sidebarConfig, type SidebarConfig } from "@/lib/sidebarConfig";
 import { CREATED_BY_SESSION_LABEL_KEY } from "./CreatedBySession";
 // Integration tests for the Sidebar's session list. The search box no
@@ -369,7 +370,6 @@ function OnScreenSession({
   return <FileViewerContext.Provider value={value}>{children}</FileViewerContext.Provider>;
 }
 
-// Owner and Archived live in the sidebar's filter menu; the default owner is Me.
 function selectSessionFilter(value: "all" | "mine" | "shared" | "archived") {
   fireEvent.pointerDown(screen.getByTestId("session-filter"), {
     button: 0,
@@ -1180,7 +1180,7 @@ describe("Sidebar session list", () => {
   });
 
   it.each([false, true])(
-    "offers Owner checkboxes and defaults to Me (local frontend: %s)",
+    "offers three Owner choices and defaults to Mine (local frontend: %s)",
     (local) => {
       isServerLocalMock.mockReturnValue(local);
       mockConversations([
@@ -1192,10 +1192,9 @@ describe("Sidebar session list", () => {
       fireEvent.keyDown(screen.getByTestId("session-display-menu"), { key: "ArrowRight" });
       expect(screen.getByTestId("session-owner-mine")).toHaveAttribute("aria-checked", "true");
       expect(screen.getByTestId("session-owner-shared")).toHaveAttribute("aria-checked", "false");
-      // A local frontend can proxy a sharing backend; its normal menu must reach both owners.
-      fireEvent.click(screen.getByTestId("session-owner-shared"));
-      fireEvent.keyDown(document.activeElement!, { key: "Escape" });
-      fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+      const owners = screen.getAllByRole("menuitemradio").map((item) => item.textContent);
+      expect(owners).toEqual(["All", "Mine", "Others"]);
+      chooseSidebarOwners("all");
       expect(screen.getByText("conv_mine")).toBeInTheDocument();
       expect(screen.getByText("conv_shared")).toBeInTheDocument();
     },
@@ -1209,7 +1208,6 @@ describe("Sidebar session list", () => {
     ]);
     renderSidebar();
 
-    // Archiving from the default Me view preserves the owner scope after remount.
     fireEvent.pointerDown(screen.getByTestId("session-filter"), { button: 0, ctrlKey: false });
     fireEvent.click(screen.getByTestId("session-filter-archived"));
     cleanup();
@@ -1272,7 +1270,7 @@ describe("Sidebar session list", () => {
   });
 
   it("leaves Shared when runtime policy makes it unavailable", () => {
-    localStorage.setItem("omnigent:session-filter", "shared");
+    writeSidebarOwnerFilter("shared");
     mockConversations([
       conv("conv_mine", "Claude Code"),
       conv("conv_shared", "Claude Code", { owner: "other@example.com" }),
@@ -1298,7 +1296,7 @@ describe("Sidebar session list", () => {
 
     expect(screen.getByText("conv_mine")).toBeInTheDocument();
     expect(screen.queryByText("conv_shared")).toBeNull();
-    expect(localStorage.getItem("omnigent:session-filter")).toBe("mine");
+    expect(readSidebarOwnerFilter(true)).toBe("shared");
     fireEvent.pointerDown(screen.getByTestId("session-filter"), {
       button: 0,
       ctrlKey: false,
@@ -1311,7 +1309,7 @@ describe("Sidebar session list", () => {
 
   it("drops a persisted Shared filter on a single-user server", () => {
     // A backend without sharing drops a saved Others-only scope.
-    localStorage.setItem("omnigent:session-filter", "shared");
+    writeSidebarOwnerFilter("shared");
     isServerLocalMock.mockReturnValue(true);
     mockConversations([conv("conv_mine", "Claude Code")]);
     renderSidebar(true, "/", undefined, undefined, [], undefined, {
@@ -1380,7 +1378,7 @@ describe("Sidebar session list", () => {
       sharedArchived: false,
     });
 
-    for (const owner of ["all", "shared", "none", "mine"] as const) {
+    for (const owner of ["all", "shared", "mine"] as const) {
       fireEvent.pointerDown(screen.getByTestId("session-filter"), {
         button: 0,
         ctrlKey: false,
@@ -1398,13 +1396,9 @@ describe("Sidebar session list", () => {
         if ((archiveOption.getAttribute("aria-checked") === "true") !== archived)
           fireEvent.click(archiveOption);
         fireEvent.keyDown(screen.getByTestId("session-display-menu"), { key: "ArrowRight" });
-        expect(screen.getByTestId("session-owner-mine")).toHaveAttribute(
+        expect(screen.getByTestId(`session-owner-${owner}`)).toHaveAttribute(
           "aria-checked",
-          String(mine),
-        );
-        expect(screen.getByTestId("session-owner-shared")).toHaveAttribute(
-          "aria-checked",
-          String(shared),
+          "true",
         );
         fireEvent.keyDown(document.activeElement!, { key: "Escape" });
         fireEvent.keyDown(document.activeElement!, { key: "Escape" });
@@ -3391,11 +3385,7 @@ describe("Sidebar load-more vs collapsed Sessions", () => {
   });
 
   it("auto-fetches the next page when the sentinel scrolls into view (infinite scroll)", () => {
-    // Start on the "all" tab so the background all-sessions paginator doesn't
-    // fire on mount (it only runs on "mine"/"shared" tabs). The default tab is
-    // "mine" (DEFAULT_SESSION_FILTER), so force "all" via localStorage before
-    // rendering. This isolates the test to sentinel-triggered pagination only.
-    localStorage.setItem("omnigent:session-filter", "all");
+    writeSidebarOwnerFilter("all");
 
     // Capture the IntersectionObserver callback so the test can simulate the
     // sentinel entering the scroll viewport.
@@ -6826,6 +6816,34 @@ describe("sidebar_grouping_ui release flag", () => {
     expect(screen.getAllByRole("button", { name: "Exit selection mode" })).toHaveLength(1);
     expect(within(projects).getByText("3 selected")).toBeInTheDocument();
   });
+
+  it.each(["all", "shared", "archived"])(
+    "shows Mine temporarily after New session from %s",
+    (start) => {
+      if (start === "shared") writeSidebarOwnerFilter("shared");
+      const archived = start === "archived";
+      if (archived) localStorage.setItem("omnigent:session-filter", "archived-auto");
+      const done = conv("conv_archived", "Claude Code", { archived: true });
+      mockConversations([...SHARED_AND_OWNED, done, conv("conv_new", "Claude Code")]);
+      renderSidebar(true, "/c/initial", undefined, {
+        ...FALLBACK_SERVER_INFO,
+        features: { sidebar_grouping_ui: true, sidebar_owner_filter_all_default: true },
+      });
+      const restoredRow = archived ? "conv_archived" : "conv_shared";
+      expect(screen.getByText(restoredRow)).toBeInTheDocument();
+      const button = start === "all" ? "sessions-new-session" : "new-chat-button";
+      fireEvent.click(screen.getByTestId(button));
+      expect(screen.queryByText(restoredRow)).toBeNull();
+      expect(readSidebarOwnerFilter(true)).toBe(start === "shared" ? "shared" : null);
+      const stored = localStorage.getItem("omnigent:session-filter");
+      expect(stored).toBe(archived ? "archived-auto" : null);
+      fireEvent.click(screen.getByRole("link", { name: /conv_new/ }));
+      expect(screen.queryByText(restoredRow)).toBeNull();
+      expect(screen.getByText("conv_new")).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("link", { name: /conv_mine/ }));
+      expect(screen.getByText(restoredRow)).toBeInTheDocument();
+    },
+  );
 
   it("lists other owners' sessions in a Shared section above Sessions", () => {
     mockConversations(SHARED_AND_OWNED);

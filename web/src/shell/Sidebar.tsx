@@ -30,6 +30,7 @@ import { getCurrentUserId } from "@/lib/identity";
 import { withBasePath } from "@/lib/basePath";
 import { attachBrowserView, detachBrowserViews } from "@/lib/browserViewAttachment";
 import { sessionIdAtPath } from "@/lib/sessionRoutes";
+import { isTempConvId } from "@/lib/tempConversationId";
 import { switchSessionBeforeNavigate } from "@/lib/warmSessionSwitch";
 import { PinCapacityContext, SidebarConfigContext } from "@/lib/sidebarConfig";
 import {
@@ -175,6 +176,7 @@ import {
   ScopedStableNavigation,
   useLocation,
   useNavigate,
+  useNavigationType,
   useParams,
   useRebasePath,
 } from "@/lib/routing";
@@ -282,6 +284,7 @@ import {
   GROUPING_LABELS,
   ORDERING_LABELS,
   SHOW_LABELS,
+  type SidebarViewChoices,
   sidebarViewChoices,
   sidebarViewCommands,
 } from "./sidebarViewCommands";
@@ -365,9 +368,10 @@ import {
 import { isTextEntry } from "@/lib/hotkeys";
 import {
   type SessionFilter,
-  readSessionFilter,
-  writeSessionFilter,
+  readSidebarArchived,
   readSidebarOwnerFilter,
+  resolveSidebarOwnerFilter,
+  writeSidebarArchived,
   writeSidebarOwnerFilter,
   type SidebarOwnerFilter,
 } from "@/lib/sessionFilterPreferences";
@@ -987,17 +991,14 @@ function SidebarImpl({
   // Sharing follows backend configuration: a localhost frontend may proxy it.
   // Read before validating a saved Others-only preference.
   const multiUser = sidebarData.sharedAvailable;
-  // Active filter from the Sessions heading's menu, seeded from the persisted
-  // preference so a reload keeps the slice the viewer was last on.
-  const [ownerFilter, setOwnerFilter] = useState(() => readSidebarOwnerFilter(multiUser));
-  const [showArchived, setShowArchived] = useState(
-    () => readSessionFilter(multiUser) === "archived",
-  );
-  const activeTab: SidebarTab = showArchived
-    ? "archived"
-    : ownerFilter === "none"
-      ? "mine"
-      : ownerFilter;
+  const [savedOwner, setSavedOwner] = useState(() => readSidebarOwnerFilter(multiUser));
+  const [savedArchived, setSavedArchived] = useState(readSidebarArchived);
+
+  // The composer can temporarily hide both filters without changing either preference.
+  const [temporaryMine, setTemporaryMine] = useState(false);
+  const ownerFilter = temporaryMine ? "mine" : resolveSidebarOwnerFilter(savedOwner, serverInfo);
+  const showArchived = savedArchived && !temporaryMine;
+  const activeTab: SidebarTab = showArchived ? "archived" : ownerFilter;
 
   const lastSelectedIdRef = useRef<string | null>(null);
   const getVisibleIdsRef = useRef<() => string[]>(() => []);
@@ -1050,50 +1051,35 @@ function SidebarImpl({
     setSelectionMode(true);
   }, []);
 
-  // Switch the visible scope tab. Selection is a single global set while the
-  // tabs show disjoint, ownership-scoped slices, so leaving selection mode on
-  // switch keeps the bulk-action count honest with the visible tab (the viewer
-  // re-enters per tab) instead of carrying stale rows across. Every path that
-  // changes the tab must go through here — not a bare setActiveTab — or the
-  // selection cleanup and the persisted preference are skipped (e.g. the
-  // "New session" snap-back below).
-  const switchTab = useCallback(
-    (tab: SidebarTab) => {
-      if (selectionMode) exitSelectionMode();
-      setShowArchived(tab === "archived");
-      if (tab !== "archived") {
-        setOwnerFilter(tab);
-        writeSidebarOwnerFilter(tab);
-      }
-      writeSessionFilter(tab);
-    },
-    [selectionMode, exitSelectionMode],
-  );
+  // New session and loss of sharing can reveal Mine without changing the saved owner.
+  const showMine = useCallback(() => {
+    if (selectionMode) exitSelectionMode();
+    setTemporaryMine(true);
+  }, [selectionMode, exitSelectionMode]);
 
   const changeOwnerFilter = useCallback(
     (owner: SidebarOwnerFilter) => {
       if (selectionMode) exitSelectionMode();
-      setOwnerFilter(owner);
+      setTemporaryMine(false);
+      setSavedOwner(owner);
       writeSidebarOwnerFilter(owner);
-      if (!showArchived && owner !== "none") writeSessionFilter(owner);
     },
-    [selectionMode, exitSelectionMode, showArchived],
+    [selectionMode, exitSelectionMode],
   );
   const changeArchived = useCallback(
     (show: boolean) => {
       if (selectionMode) exitSelectionMode();
-      setShowArchived(show);
-      // Preserve the resolved owner before changing the legacy migration input.
-      writeSidebarOwnerFilter(ownerFilter);
-      writeSessionFilter(show ? "archived" : ownerFilter === "none" ? "mine" : ownerFilter);
+      setTemporaryMine(false);
+      setSavedArchived(show);
+      writeSidebarArchived(show);
     },
-    [selectionMode, exitSelectionMode, ownerFilter],
+    [selectionMode, exitSelectionMode],
   );
 
   const availableTab = activeTab === "shared" && !sidebarData.sharedAvailable ? "mine" : activeTab;
   useLayoutEffect(() => {
-    if (availableTab !== activeTab) switchTab(availableTab);
-  }, [activeTab, availableTab, switchTab]);
+    if (availableTab !== activeTab) showMine();
+  }, [activeTab, availableTab, showMine]);
 
   useSidebarView(availableTab);
   const archivedQuery = useArchivedSessions(availableTab === "archived", sidebarData.sortBy);
@@ -1262,6 +1248,22 @@ function SidebarImpl({
   const navigate = useNavigate();
   const projectKanban = useProjectKanbanEnabled();
   const location = useLocation();
+  const navigationType = useNavigationType();
+  const previousPath = useRef(location.pathname);
+  useLayoutEffect(() => {
+    const from = previousPath.current;
+    previousPath.current = location.pathname;
+    if (!temporaryMine || from === location.pathname) return;
+
+    const composer = rebasePath("/");
+    if (location.pathname === composer && navigationType !== "POP") return;
+    // First send can open a temporary session before replacing it with the server ID.
+    const promotesDraft =
+      navigationType === "REPLACE" && isTempConvId(sessionIdAtPath(from, rebasePath));
+    if ((from === composer || promotesDraft) && sessionIdAtPath(location.pathname, rebasePath))
+      return;
+    setTemporaryMine(false);
+  }, [location.pathname, navigationType, rebasePath, temporaryMine]);
   const openProjectHome = useStableCallback(
     (projectName: string, projectId?: string, { openLead = false } = {}) => {
       const currentId = new URLSearchParams(location.search).get(PROJECT_ID_PARAM);
@@ -1892,14 +1894,8 @@ function SidebarImpl({
                   componentId="sidebar.new_chat"
                   aria-keyshortcuts={newSessionAriaShortcut()}
                   onClick={(e) => {
-                    exitSelectionMode();
-                    // Snap back only from a view that hides the new session; "all" shows it.
-                    if (
-                      activeTab === "shared" ||
-                      activeTab === "archived" ||
-                      ownerFilter === "none"
-                    )
-                      switchTab("mine");
+                    if (activeTab === "shared" || activeTab === "archived") showMine();
+                    else exitSelectionMode();
                     onNavClick(e);
                   }}
                 >
@@ -2098,7 +2094,7 @@ function SidebarImpl({
                       projectHomeName={projectHomeName}
                       onOpenProjectHome={projectKanban ? openProjectHome : undefined}
                       activeTab={availableTab}
-                      onActiveTabChange={switchTab}
+                      onShowMine={showMine}
                       ownerFilter={ownerFilter}
                       onOwnerFilterChange={changeOwnerFilter}
                       onArchivedChange={changeArchived}
@@ -2747,7 +2743,7 @@ interface ConversationListProps {
     options?: { openLead?: boolean },
   ) => void;
   activeTab: SidebarTab;
-  onActiveTabChange: (tab: SidebarTab) => void;
+  onShowMine: () => void;
   ownerFilter: SidebarOwnerFilter;
   onOwnerFilterChange: (value: SidebarOwnerFilter) => void;
   onArchivedChange: (value: boolean) => void;
@@ -2798,7 +2794,7 @@ function ConversationList({
   projectHomeName,
   onOpenProjectHome,
   activeTab,
-  onActiveTabChange,
+  onShowMine,
   ownerFilter,
   onOwnerFilterChange,
   onArchivedChange,
@@ -3047,9 +3043,6 @@ function ConversationList({
   // Project folders ({ id, name }) for grouping sessions — first-class id
   // and/or the legacy omni_project label, unioned server-side.
   const { data: projects = EMPTY_PROJECTS } = useProjects();
-  const sharedProjects = useSidebarSharedProjects(
-    multiUser && (ownerFilter === "shared" || ownerFilter === "all"),
-  );
   const projectOrder = useProjectOrder();
   const saveOrder = useSaveProjectOrder();
   const [draggedProject, setDraggedProject] = useState<string | null>(null);
@@ -3187,19 +3180,17 @@ function ConversationList({
     // The filter picks the slice; the Pinned / Projects / Sessions structure is
     // then built from it, so every filter reuses the same layout.
     const tabScoped =
-      ownerFilter === "none"
-        ? []
-        : activeTab === "archived"
-          ? allWithPinned.filter(
-              (c) =>
-                c.archived === true &&
-                (ownerFilter === "all" || sessionVisibility(c, viewerId) === ownerFilter),
-            )
-          : activeTab === "shared"
-            ? listed.filter((c) => !isOwnedByViewer(c, viewerId))
-            : activeTab === "mine"
-              ? listed.filter((c) => isOwnedByViewer(c, viewerId))
-              : listed;
+      activeTab === "archived"
+        ? allWithPinned.filter(
+            (c) =>
+              c.archived === true &&
+              (ownerFilter === "all" || sessionVisibility(c, viewerId) === ownerFilter),
+          )
+        : activeTab === "shared"
+          ? listed.filter((c) => !isOwnedByViewer(c, viewerId))
+          : activeTab === "mine"
+            ? listed.filter((c) => isOwnedByViewer(c, viewerId))
+            : listed;
 
     // Pinned takes precedence over Project: pinning a session moves it OUT of
     // its project into the flat global Pinned section (no nested pins). Ordered
@@ -3228,7 +3219,7 @@ function ConversationList({
       includeSharedRuns &&
       folderCandidates.some((c) => isSharedAutomationRun(c, viewerId) && !pinnedIdSet.has(c.id));
     const folders =
-      grouped || ownerFilter === "shared" || ownerFilter === "none"
+      grouped || ownerFilter === "shared"
         ? []
         : withAutomationFolder(
             projects,
@@ -3583,6 +3574,12 @@ function ConversationList({
     staleTime: 30_000,
     retry: false,
   });
+  const projectsSectionCollapsed = effectiveCollapsedSections.includes("Projects");
+  // All refreshes on opening Projects. Others keeps its existing background refresh.
+  const allProjectsVisible = ownerFilter === "all" && !grouped && !projectsSectionCollapsed;
+  const sharedProjects = useSidebarSharedProjects(
+    multiUser && (ownerFilter === "shared" || allProjectsVisible) ? ownerFilter : null,
+  );
   const temporarySharedProject =
     multiUser &&
     ownerFilter === "mine" &&
@@ -4224,7 +4221,6 @@ function ConversationList({
     () => sections.projectGroups.map((group) => group.name),
     [sections.projectGroups],
   );
-  const projectsSectionCollapsed = effectiveCollapsedSections.includes("Projects");
   const projectControls = useMemo(
     () =>
       projectListControls({
@@ -4353,7 +4349,7 @@ function ConversationList({
                   componentId="sidebar.sessions_new_chat"
                   onClick={(event) => {
                     event.stopPropagation();
-                    onActiveTabChange("mine");
+                    onShowMine();
                     onRowClick(event);
                   }}
                 >
@@ -4368,21 +4364,13 @@ function ConversationList({
           {selectEntry.sessionsHeaderButton && selectSessionsButton}
         </div>
       ) : undefined,
-    [
-      selectionMode,
-      onActiveTabChange,
-      onRowClick,
-      selectEntry.sessionsHeaderButton,
-      selectSessionsButton,
-    ],
+    [selectionMode, onShowMine, onRowClick, selectEntry.sessionsHeaderButton, selectSessionsButton],
   );
   const sessionsFilterMenu = (
     <SessionFilterMenu
-      value={ownerFilter}
-      onChange={onOwnerFilterChange}
+      owners={viewChoices.display}
       archived={activeTab === "archived"}
       onArchivedChange={onArchivedChange}
-      multiUser={multiUser}
       view={groupingUi ? view : null}
       onViewChange={updateView}
     />
@@ -4565,7 +4553,7 @@ function ConversationList({
                       scopeKey={activeTab}
                       budgetRef={autoLoadBudget}
                       maxAutoLoads={displayPagination.maxAutoLoads}
-                      hasMore={ownerFilter !== "none" && hasMorePages}
+                      hasMore={hasMorePages}
                       isFetching={isFetchingNextPage}
                       fetchMore={fetchNextPage}
                       scrollRoot={scrollContainerRef}
@@ -4920,7 +4908,7 @@ function ConversationList({
                       scopeKey={activeTab}
                       budgetRef={autoLoadBudget}
                       maxAutoLoads={displayPagination.maxAutoLoads}
-                      hasMore={ownerFilter !== "none" && hasMorePages}
+                      hasMore={hasMorePages}
                       isFetching={isFetchingNextPage}
                       fetchMore={fetchNextPage}
                       scrollRoot={scrollContainerRef}
@@ -5366,19 +5354,15 @@ function FilterMenuSub({
 
 // Memoized: the list owner re-renders on every row update, which never changes the menu.
 const SessionFilterMenu = memo(function SessionFilterMenu({
-  value,
-  onChange,
-  multiUser,
+  owners,
   archived,
   onArchivedChange,
   view,
   onViewChange,
 }: {
-  value: SidebarOwnerFilter;
-  onChange: (value: SidebarOwnerFilter) => void;
+  owners: SidebarViewChoices["display"];
   archived: boolean;
   onArchivedChange: (value: boolean) => void;
-  multiUser: boolean;
   /** Null while the sidebar_grouping_ui release flag is off: only Owner and archived sessions are offered. */
   view: SidebarViewPreferences | null;
   onViewChange: (patch: Partial<SidebarViewPreferences>) => void;
@@ -5389,38 +5373,30 @@ const SessionFilterMenu = memo(function SessionFilterMenu({
   const isMobile = useIsMobileViewport();
   const pages = isMobile ? { open: openPage, setOpen: setOpenPage } : undefined;
   const tooltip = useMenuGuardedTooltip(menuOpen);
-  const owners = multiUser ? (["mine", "shared"] as const) : (["mine"] as const);
-  const selected = (owner: "mine" | "shared") =>
-    (owner === "mine" || multiUser) && (value === "all" || value === owner);
-  const ownerOptions = owners.map((owner) => (
-    <DropdownMenuCheckboxItem
-      key={owner}
-      className="mobile-touch-target"
-      data-testid={`session-owner-${owner}`}
-      checked={selected(owner)}
-      onSelect={(event) => event.preventDefault()}
-      onCheckedChange={(checked) => {
-        const mine = owner === "mine" ? checked : selected("mine");
-        const shared = owner === "shared" ? checked : selected("shared");
-        onChange(mine && shared ? "all" : mine ? "mine" : shared ? "shared" : "none");
-      }}
-    >
-      {owner === "mine" ? "Me" : "Others"}
-    </DropdownMenuCheckboxItem>
-  ));
-  const ownerSummary =
-    value === "all"
-      ? multiUser
-        ? "Me and Others"
-        : "Me"
-      : value === "mine"
-        ? "Me"
-        : value === "shared"
-          ? "Others"
-          : "None";
+  const selectedOwner = owners.find((owner) => owner.selected);
   const ownerOptionsMenu = (
-    <FilterMenuSub label="Owner" value={ownerSummary} testId="session-display-menu" pages={pages}>
-      {ownerOptions}
+    <FilterMenuSub
+      label="Owner"
+      value={selectedOwner?.menuLabel ?? ""}
+      testId="session-display-menu"
+      pages={pages}
+    >
+      <DropdownMenuRadioGroup value={selectedOwner?.value}>
+        {owners.map((owner) => (
+          <DropdownMenuRadioItem
+            key={owner.value}
+            value={owner.value}
+            className="mobile-touch-target"
+            data-testid={`session-owner-${owner.value}`}
+            onSelect={(event) => {
+              event.preventDefault();
+              owner.select();
+            }}
+          >
+            {owner.menuLabel}
+          </DropdownMenuRadioItem>
+        ))}
+      </DropdownMenuRadioGroup>
     </FilterMenuSub>
   );
   const archivedOption = !pages?.open && (

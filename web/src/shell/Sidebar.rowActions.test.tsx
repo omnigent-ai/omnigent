@@ -23,6 +23,7 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { toast } from "sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { writeSidebarOwnerFilter } from "@/lib/sessionFilterPreferences";
 import type { ServerInfo } from "@/lib/capabilities";
 import type * as IdentityModule from "@/lib/identity";
 import type * as ClipboardModule from "@/lib/clipboard";
@@ -1064,7 +1065,7 @@ describe("leave a shared session", () => {
     // Single-user mode has one identity and no sharing, so an unowned-looking
     // row must not offer Leave — it falls back to Delete.
     mockConversations([{ ...CONV, owner: "other@example.com" }]);
-    localStorage.setItem("omnigent:sidebar-owner", "all");
+    writeSidebarOwnerFilter("all");
     renderSidebar(undefined, serverInfo({ single_user: true }));
 
     fireEvent.contextMenu(screen.getByRole("link", { name: /My Session/ }));

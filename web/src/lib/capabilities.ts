@@ -76,6 +76,7 @@ export type FeatureKey =
   | "automation_run_history_chart"
   | "splittable_terminal_view_ui"
   | "sidebar_windowed_rows"
+  | "sidebar_owner_filter_all_default"
   | "chat_composer_codemirror"
   | "session_orchestration"
   | "workflows"
