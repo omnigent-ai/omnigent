@@ -3805,7 +3805,7 @@ async def terminate_watcher_sandbox(deps: FireDeps, task: ScheduledTask) -> bool
     owner = task.user_id or RESERVED_USER_LOCAL
     if host is None or host.sandbox_provider is None or host.user_id != owner:
         return False
-    await _terminate_run_sandbox(deps, host_id, task.session_id)
+    await _terminate_run_sandbox(deps, host_id, task.session_id, host=host)
     return True
 
 

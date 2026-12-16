@@ -256,9 +256,17 @@ async def test_deleted_watcher_purge_stops_only_its_sandbox_once_behind_live_gat
             )
             tasks.update(task.id, state="deleted")
             deleted.append(task)
-        await scheduler._recover()
-        await scheduler._recover()
+        with recorded_statements(
+            engines=[app.state.host_store._engine], own_work_only=True
+        ) as statements:
+            await scheduler._recover()
+            await scheduler._recover()
         assert fake.terminated == ["sb-watcher"]
+        # Count live-host lookups separately from the row lock for conditional deletion.
+        host_reads = sum(
+            "FROM hosts" in sql and "hosts.deleted_at IS NULL" in sql for sql in statements
+        )
+        assert host_reads == 1
         assert all(tasks.get(task.id) is None for task in deleted)
         for task in deleted[1:]:
             assert (
