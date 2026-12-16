@@ -332,11 +332,14 @@ only with `memory_list` (or `memory_search` on a backend that can search). With
 memory off, the same sessions show no memory tools and no note. A session shared
 with someone who can add input refuses the memory tools.
 
-Open **Settings > Manage memory** and view the saved note. Turn off **Use
-managed memory**. The current session can no longer read or write memories,
-but its chat history stays intact. New Claude Code and Codex sessions follow
-their own memory settings and skip the offer to import local notes. You can still
-view notes, select them across pages and delete them in Settings.
+Open **Settings > Manage memory**, or search Settings for "memory" and select
+**Managed memory**. View the saved note. On a backend that supports search, enter
+words to find ranked matches or a leading `/` to filter by path prefix. Other
+backends offer path-prefix filtering. Turn off **Use managed memory**. The
+current session can no longer read or write memories, but its chat history stays
+intact. New Claude Code and Codex sessions follow their own memory settings and
+skip the offer to import local notes. You can still view notes, select them
+across pages and delete them in Settings.
 
 **Managed MCP config (Claude):** on a disposable machine whose Claude Code
 reads an enterprise `managed-mcp.json` containing the documented `omnigent`
@@ -874,9 +877,13 @@ Cross-harness journeys:
   and `tests/server/integration/test_memory_routes.py::test_by_default_the_routes_and_the_capability_are_off`
   cover the tools following the server's memory and search settings.
   `tests/server/integration/test_managed_memory_settings.py` covers opt-out in
-  running sessions and on native launches. The component tests in
-  `web/src/pages/settings/ManagedMemorySettingsGroup.test.tsx` cover the
-  switch, pagination and retrying failed deletions. No test
+  running sessions and on native launches.
+  `tests/server/integration/test_memory_routes.py::test_native_launch_refreshes_preference_and_preserves_inherited_native_memory`
+  checks launch preference refresh against the real app. The component tests in
+  `web/src/pages/settings/ManagedMemorySettingsGroup.test.tsx` cover the switch,
+  pagination, search, and retrying failed deletions.
+  `web/src/shell/settingsSearch/useSettingsSearchTargets.test.tsx` covers the
+  Settings search entry. No test
   drives a live cross-harness recall. By hand: in a Claude Code session ask it
   to remember a preference, and confirm the entry with `GET /v1/memory/entries`.
   Then, in a new Codex session, ask about it without mentioning memory. The
