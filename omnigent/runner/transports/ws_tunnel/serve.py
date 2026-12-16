@@ -1094,6 +1094,11 @@ def _reset_recoverable_decline(factory: Callable[[], str | None] | None) -> bool
     return True
 
 
+# Bound waiting on a synchronous credential factory so a hung local token
+# source cannot stall runner tunnel connection indefinitely.
+_AUTH_TOKEN_REFRESH_TIMEOUT_S = 20.0
+
+
 async def _refresh_auth_token(
     current_token: str | None,
     factory: Callable[[], str | None] | None,
@@ -1134,11 +1139,22 @@ async def _refresh_auth_token(
     outcome = "raised"
     error_type = None
     try:
-        fresh = await asyncio.to_thread(factory)
+        fresh = await asyncio.wait_for(
+            asyncio.to_thread(factory),
+            timeout=_AUTH_TOKEN_REFRESH_TIMEOUT_S,
+        )
         if fresh is not None:
             outcome = "token_returned"
             return fresh
         outcome = "no_token_fallback"
+    except TimeoutError:
+        outcome = "timeout_fallback"
+        error_type = "TimeoutError"
+        _logger.warning(
+            "auth token refresh timed out after %.1fs; falling back to previous token",
+            _AUTH_TOKEN_REFRESH_TIMEOUT_S,
+            extra={"session_id": runner_primary_session_id()},
+        )
     except (ValueError, OSError, ImportError) as exc:
         outcome = "error_fallback"
         error_type = type(exc).__name__
@@ -1156,7 +1172,9 @@ async def _refresh_auth_token(
         elapsed_ms = round((time.monotonic() - started) * 1000)
         with contextlib.suppress(Exception):
             _logger.log(
-                logging.WARNING if outcome in {"raised", "error_fallback"} else logging.DEBUG,
+                logging.WARNING
+                if outcome in {"raised", "error_fallback", "timeout_fallback"}
+                else logging.DEBUG,
                 "Runner tunnel token refresh finished: outcome=%s elapsed_ms=%d",
                 outcome,
                 elapsed_ms,
