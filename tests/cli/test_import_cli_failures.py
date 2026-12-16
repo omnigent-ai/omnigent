@@ -157,6 +157,25 @@ class ImportCliFailureReportingTest(ImportCliTestCase):
         assert f"`{command}`" in result.output
         assert "Already imported: 0" in result.output and "Failed: 1" in result.output
 
+    def test_an_older_servers_half_written_conflict_is_not_already_imported(self) -> None:
+        # A server from before import codes answers a half-written import with a bare 409;
+        # only its duplicate wording means already imported.
+        command = f"omnigent import --harness claude --session {_IDS[0]} --force"
+        self.replies[_IDS[0]] = _response(
+            409,
+            {
+                "error": {
+                    "code": "conflict",
+                    "message": "This claude session's earlier import did not finish. "
+                    f"Run `{command}` to replace it.",
+                }
+            },
+        )
+        result = self.run_cli("--session", _IDS[0])
+        assert result.exit_code != 0, result.output
+        assert f"`{command}`" in result.output
+        assert "Already imported" not in result.output
+
     def test_no_retry_hint_when_nothing_can_succeed_on_retry(self) -> None:
         self.replies[_IDS[2]] = _response(
             413,

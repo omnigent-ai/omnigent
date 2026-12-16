@@ -539,8 +539,8 @@ async def _stream_local_sessions_from_host(
                     fields={"silent_seconds": int(_HOST_IMPORT_TIMEOUT_S)},
                 ) from exc
             if kind == "disconnected":
-                # The buffered route has always answered a dropped host 500
-                # `internal_error`; the import code is what says it disconnected.
+                # Keep the buffered route's 500 `internal_error` for a dropped host;
+                # the import code is what says it disconnected.
                 raise LocalImportError(
                     f"host '{host_conn.host_id}' disconnected mid-import",
                     import_code=ImportErrorCode.HOST_DISCONNECTED,

@@ -7522,6 +7522,10 @@ def _is_host_related_import_failure(code: str | None, status: int | None) -> boo
 # Older servers name the existing session only in the 409 message.
 _EXISTING_SESSION_RE = re.compile(r"already exists as (\S+?)\.?$")
 
+# How servers without import codes word a duplicate. Their other 409s (an import
+# that did not finish) are failures with their own message.
+_LEGACY_DUPLICATE_RE = re.compile(r"already (?:been )?imported|already exists as ")
+
 # Statuses for an import a server rejects as sent, so re-running the same
 # command fails again; anything else (a 5xx, a gateway page) may be transient.
 _IMPORT_REJECTED_STATUSES = frozenset({400, 401, 403, 404, 409, 413, 422})
@@ -7921,11 +7925,14 @@ def import_session_command(
                     raw_exc=ServerRejectionError(transient),
                     http_status=response.status_code,
                 )
-            # A 409 is a duplicate unless a newer server classified it as
-            # something else (e.g. the host's Python lacks SQLite).
-            duplicate = response.status_code == 409 and error.import_code in (
-                None,
-                ImportErrorCode.ALREADY_IMPORTED,
+            # A 409 is a duplicate only when the server says so: by its import code,
+            # or, before import codes, by its wording.
+            duplicate = response.status_code == 409 and (
+                error.import_code == ImportErrorCode.ALREADY_IMPORTED
+                or (
+                    error.import_code is None
+                    and _LEGACY_DUPLICATE_RE.search(error.message) is not None
+                )
             )
             status = "already" if duplicate else "failed"
             return _SessionImportResult(
