@@ -3,7 +3,7 @@ import { act, fireEvent, renderHook, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { useState, type ReactNode } from "react";
-import { TerminalFirstContextProvider } from "@/shell/TerminalFirstContext";
+import { TerminalFirstContextProvider, type TerminalFirstView } from "@/shell/TerminalFirstContext";
 import { useChatStore } from "@/store/chatStore";
 import { useMessageDeepLink, useMessageDeepLinkChatView } from "./useMessageDeepLink";
 
@@ -41,7 +41,7 @@ function wrapperFor(path: string) {
 function terminalWrapperFor(path: string) {
   const Router = wrapperFor(path);
   return function Wrapper({ children }: { children: ReactNode }) {
-    const [view, setView] = useState<"chat" | "terminal">("terminal");
+    const [view, setView] = useState<TerminalFirstView>("terminal");
     return (
       <Router>
         <TerminalFirstContextProvider
