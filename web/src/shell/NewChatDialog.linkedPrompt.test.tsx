@@ -104,6 +104,7 @@ vi.mock("@/hooks/useHosts", () => ({
   useHostFileMentions: () => null,
   useHosts: vi.fn(),
   HostModelCatalogUnavailable: class HostModelCatalogUnavailable extends Error {},
+  isHostModelCheckPending: () => false,
   useRetryHostModelCheck: () => () => {},
   useHostModelOptions: vi.fn(() => ({ data: [] })),
   useInstallHarness: vi.fn(() => ({ mutate: vi.fn(), isPending: false })),

@@ -333,6 +333,7 @@ vi.mock("@/hooks/useHosts", async (importOriginal) => {
     useHosts: vi.fn(),
     useHostFileMentions: vi.fn(),
     HostModelCatalogUnavailable: actual.HostModelCatalogUnavailable,
+    isHostModelCheckPending: actual.isHostModelCheckPending,
     useRetryHostModelCheck: () => () => {},
     useHostModelOptions: vi.fn(),
     fetchHosts: fetchHostsMock,
@@ -2728,6 +2729,45 @@ describe("NewChatLandingScreen cached picker preview", () => {
       useHostModelOptionsMock.mock.calls.filter(([, h]) => h === "claude-native").at(-1),
     ).toEqual(["host_1", "claude-native", false, { poll: false }]);
     expect(readNewChatPickerOptionsCache(snapshot.key)?.models.claude).toEqual(cachedModels);
+  });
+
+  it("keeps the cached catalog and remembered model while the host is still checking", () => {
+    const snapshot = seedResolvedPicker();
+    const cachedModels = readNewChatPickerOptionsCache(snapshot.key)?.models.claude;
+    expect(cachedModels?.length).toBeGreaterThan(0);
+    mockModelQueries((harness) =>
+      harness === "claude-native"
+        ? {
+            ...SUCCESS_QUERY_STATE,
+            status: "error" as const,
+            isError: true,
+            isSuccess: false,
+            data: undefined,
+            error: new HostModelCatalogUnavailable(
+              "Loading models…",
+              "pending",
+              "probe_pending",
+              5_000,
+            ),
+          }
+        : CLAUDE_MODEL_OPTIONS_RESULT,
+    );
+    const { rerenderWith } = renderLanding();
+    fireEvent.change(screen.getByTestId("new-chat-landing-input"), { target: { value: "hi" } });
+
+    const modelValue = () =>
+      within(screen.getByTestId("new-chat-landing-agent-select")).getByTestId(
+        "new-chat-landing-agent-model-value",
+      );
+    expect(modelValue()).toHaveTextContent(snapshot.model ?? "");
+    expect(readNewChatPickerOptionsCache(snapshot.key)?.models.claude).toEqual(cachedModels);
+    expect(screen.getByTestId("new-chat-landing-submit")).toBeDisabled();
+
+    // The check settles with the catalog: the remembered model is still the pick.
+    mockModelQueries(() => CLAUDE_MODEL_OPTIONS_RESULT);
+    rerenderWith({});
+    expect(modelValue()).toHaveTextContent(snapshot.model ?? "");
+    expect(screen.getByTestId("new-chat-landing-submit")).toBeEnabled();
   });
 
   it("does not offer cached models after an unresponsive CLI's catalog request fails", () => {

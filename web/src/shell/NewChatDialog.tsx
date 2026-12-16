@@ -355,6 +355,7 @@ import {
   fetchHostsNow,
   useHostFileMentions,
   HostModelCatalogUnavailable,
+  isHostModelCheckPending,
   useHostModelOptions,
   useRetryHostModelCheck,
   useHosts,
@@ -3991,12 +3992,13 @@ function NewChatLandingContent({
     poll: selectedNativeHarness === "codex-native",
   });
   const retryHostModelCheck = useRetryHostModelCheck(selectedHostId, selectedNativeHarness ?? "");
-  const { data: hostPiModelOptions, isLoading: hostPiModelsLoading } = useHostModelOptions(
-    selectedHostId,
-    "pi-native",
-    canLoadHostModels("pi-native"),
-    { poll: selectedNativeHarness === "pi-native" },
-  );
+  const {
+    data: hostPiModelOptions,
+    isLoading: hostPiModelsLoading,
+    error: hostPiModelsError,
+  } = useHostModelOptions(selectedHostId, "pi-native", canLoadHostModels("pi-native"), {
+    poll: selectedNativeHarness === "pi-native",
+  });
   // Keep this host's cached choices while requests wait for readiness.
   // A fetched catalog, including an empty one, takes precedence.
   const cachedHostModels =
@@ -4026,19 +4028,19 @@ function NewChatLandingContent({
   const availableClaudeModels = availableHostModels(
     "claude-native",
     hostClaudeModelOptions,
-    hostClaudeModelsLoading,
+    hostClaudeModelsLoading || isHostModelCheckPending(hostClaudeModelsError),
     cachedHostModels?.claude,
   );
   const availableCodexModels = availableHostModels(
     "codex-native",
     hostCodexModelOptions,
-    hostCodexModelsLoading,
+    hostCodexModelsLoading || isHostModelCheckPending(hostCodexModelsError),
     cachedHostModels?.codex,
   );
   const availablePiModels = availableHostModels(
     "pi-native",
     hostPiModelOptions,
-    hostPiModelsLoading,
+    hostPiModelsLoading || isHostModelCheckPending(hostPiModelsError),
     cachedHostModels?.pi,
   );
   const {
@@ -4459,6 +4461,12 @@ function NewChatLandingContent({
   const hostStillCheckingModels =
     pickerModelsError instanceof HostModelCatalogUnavailable &&
     pickerModelsError.status === "pending";
+  // Until the selected harness's check settles, its cached catalog and selection
+  // stand: don't cache an empty catalog or start a session without its model yet.
+  const hostModelCheckPending =
+    !sandboxSelected &&
+    (hostStillCheckingModels ||
+      (selectedNativeHarness === "pi-native" && isHostModelCheckPending(hostPiModelsError)));
   const modelCatalogAvailability: ModelCatalogAvailability | undefined =
     harnessTriggerDetails.some((row) => row.label === "Model") && !routingOn
       ? pickerModelOptions.length > 0
@@ -4544,10 +4552,12 @@ function NewChatLandingContent({
     ],
   );
   useEffect(() => {
-    if (!pickerLoading) writeNewChatPickerOptionsCache(pickerCacheKey, pickerOptions);
+    if (!pickerLoading && !hostModelCheckPending)
+      writeNewChatPickerOptionsCache(pickerCacheKey, pickerOptions);
   }, [
     pickerCacheKey,
     pickerLoading,
+    hostModelCheckPending,
     pickerOptions,
     pickedAgentId,
     pickedHarness,
@@ -6210,6 +6220,7 @@ function NewChatLandingContent({
     if (pickerLoading || workspaceStartLoading || worktreeRequestPending) {
       return { field: "other", message: "Loading session configuration…" };
     }
+    if (hostModelCheckPending) return { field: "other", message: "Loading models…" };
     if (
       pickerSelectionError !== null ||
       sandboxCatalogError !== null ||
