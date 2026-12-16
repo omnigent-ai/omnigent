@@ -457,14 +457,50 @@ async def test_directory_scopes_are_literal_paths_matched_by_component(tmp_path:
     assert _paths(ignored_too) == ["src/hit.txt"]
 
 
-def test_overlapping_scopes_are_reduced_to_the_outermost(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("includes", "excludes", "expected"),
+    [
+        (
+            ["a/b/c", "a", "a/b", "a"],
+            ["a/x", "a/x/y", "a/x"],
+            DirectoryScope(includes=("a",), excludes=("a/x",)),
+        ),
+        (
+            ["a/b/c", "a-", "a", "a/b", "a.b", "a0", "a-/b", "a.b/c"],
+            ["a/x/y", "a/x-", "a/x", "a/x.y", "a/x0", "a/x-/y"],
+            DirectoryScope(
+                includes=("a", "a-", "a.b", "a0"),
+                excludes=("a/x", "a/x-", "a/x.y", "a/x0"),
+            ),
+        ),
+        (["a/b", "", "a"], [], DirectoryScope(includes=(), excludes=())),
+        ([], [], DirectoryScope(includes=(), excludes=())),
+    ],
+)
+def test_overlapping_scopes_are_reduced_to_the_outermost(
+    tmp_path: Path, includes: list[str], excludes: list[str], expected: DirectoryScope
+) -> None:
     for directory in ("a/b/c", "a/x"):
         (tmp_path / directory).mkdir(parents=True)
 
-    scope = DirectoryScope.parse(tmp_path, ["a/b/c", "a", "a/b", "a"], ["a/x", "a/x/y", "a/x"])
+    assert DirectoryScope.parse(tmp_path, includes, excludes) == expected
 
-    assert scope == DirectoryScope(includes=("a",), excludes=("a/x",))
-    assert DirectoryScope.parse(tmp_path, ["a", ""], []).includes == ()
+
+def test_many_disjoint_scopes_need_only_linear_ancestry_checks() -> None:
+    checked = 0
+
+    class CountedPath(str):
+        def startswith(
+            self, prefix: str | tuple[str, ...], start: int = 0, end: int | None = None
+        ) -> bool:
+            nonlocal checked
+            checked += 1
+            return super().startswith(prefix, start, end)
+
+    directories = [CountedPath(f"packages/module-{index:04d}/src") for index in range(4096)]
+
+    assert workspace_search._outermost(directories[::-1]) == tuple(directories)
+    assert checked <= len(directories)
 
 
 @pytest.mark.parametrize(

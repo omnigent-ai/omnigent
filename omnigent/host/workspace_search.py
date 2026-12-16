@@ -113,8 +113,9 @@ def _validated(path: str, field: str) -> str:
 def _outermost(directories: Sequence[str]) -> tuple[str, ...]:
     """Drop directories inside another of ``directories``, and duplicates."""
     kept: list[str] = []
-    for directory in sorted(set(directories), key=lambda d: (d.count("/"), d)):
-        if not any(beneath(directory, outer) for outer in kept):
+    # Component order keeps each directory adjacent to all its descendants.
+    for directory in sorted(set(directories), key=lambda d: d.split("/")):
+        if not kept or not beneath(directory, kept[-1]):
             kept.append(directory)
     return tuple(sorted(kept))
 
