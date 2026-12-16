@@ -4611,27 +4611,25 @@ async def _terminate_run_sandbox(
     await terminate_managed_host(host, deps.host_store, deps.sandbox_config, keep_if_bound=True)
 
 
-# A new-session managed fire frees its task's earlier idle sandboxes before provisioning its own.
-# The flag gates all cleanup I/O. The scan window bounds reads per fire, the teardown cap bounds
-# provider calls, and the budget bounds when new teardowns may start.
+# A new-session managed fire frees its task's earlier sandboxes before it provisions its own.
+# A sandbox is retired only once its host has been offline for SANDBOX_CLEANUP_OFFLINE_S.
 SANDBOX_CLEANUP_MAX_TEARDOWNS = 10
 SANDBOX_CLEANUP_SCAN_RUNS = 100
+# Bounds when a new retirement may start. A started retirement is never interrupted.
 SANDBOX_CLEANUP_BUDGET_S = 5.0
-# A session updated this recently may have been picked up by a user after its run.
-SANDBOX_CLEANUP_IDLE_S = 30 * 60
+SANDBOX_CLEANUP_OFFLINE_S = 30 * 60
+# Read through a module attribute so tests can drive the budget boundary.
+_budget_clock: Callable[[], float] = time.monotonic
 _FINISHED_RUN_STATUSES = frozenset({"succeeded", "failed"})
-_LIVE_SESSION_STATUSES = frozenset({"running", "waiting"})
 
 
 async def _free_earlier_run_sandboxes(
     deps: FireDeps, task: ScheduledTask, current_run_id: str
 ) -> None:
-    """Tear down idle sandboxes of a new-session managed task's earlier finished runs.
+    """Retire the sandboxes of a new-session managed task's earlier finished runs.
 
-    Each such fire provisions a sandbox bound to its own session. The provider stops
-    idle sandboxes but keeps them, and they still count toward quota, so a task that
-    fires often would otherwise exhaust it. Runs are freed newest first, before this
-    fire provisions its own sandbox. Does nothing unless the
+    Runs are freed newest first, before this fire provisions its own sandbox, so the
+    provider's quota is available to the new launch. Does nothing unless the
     ``scheduled_run_sandbox_cleanup`` feature is enabled, which is checked before any
     read. Errors are logged and never fail the fire.
     """
@@ -4651,24 +4649,21 @@ async def _free_earlier_run_sandboxes(
 async def _free_earlier_run_sandboxes_now(
     deps: FireDeps, task: ScheduledTask, current_run_id: str
 ) -> None:
-    from omnigent.server.routes._sessions.common import _session_status_cache
-
     host_store, conversation_store = deps.host_store, deps.conversation_store
     if host_store is None or conversation_store is None:
         return
-    # Read the newest runs plus the current one, so the window holds 100 earlier runs.
+    # Read one extra run: the current run is excluded before the window applies.
     listed, _ = await asyncio.to_thread(
         deps.scheduled_task_store.list_runs, task.id, limit=SANDBOX_CLEANUP_SCAN_RUNS + 1
     )
     earlier = [run for run in listed if run.id != current_run_id][:SANDBOX_CLEANUP_SCAN_RUNS]
-    deadline = time.monotonic() + SANDBOX_CLEANUP_BUDGET_S
-    idle_before = int(time.time()) - SANDBOX_CLEANUP_IDLE_S
+    deadline = _budget_clock() + SANDBOX_CLEANUP_BUDGET_S
+    offline_before = int(time.time()) - SANDBOX_CLEANUP_OFFLINE_S
     torn_down = 0
     for run in earlier:
         if torn_down >= SANDBOX_CLEANUP_MAX_TEARDOWNS:
             break
-        if time.monotonic() >= deadline:
-            # Checked between candidates: a teardown that has started runs to completion.
+        if _budget_clock() >= deadline:
             _logger.warning(
                 "scheduled fire: task %s reached its sandbox cleanup budget; the rest waits "
                 "for a later fire",
@@ -4678,7 +4673,6 @@ async def _free_earlier_run_sandboxes_now(
         if run.status not in _FINISHED_RUN_STATUSES:
             continue
         try:
-            # Labels are not needed; the store re-reads the session under lock.
             conv = None
             if run.conversation_id is not None:
                 conv = await asyncio.to_thread(
@@ -4690,16 +4684,11 @@ async def _free_earlier_run_sandboxes_now(
                 run.scheduled_task_id, run.workspace_id
             ):
                 continue
-            # In-process pre-filter only; the store re-checks the stored status under lock.
-            if conv is not None and (
-                _session_status_cache.get(conv.id, conv.live_status) in _LIVE_SESSION_STATUSES
-            ):
-                continue
             host = await asyncio.to_thread(host_store.get_host, host_id)
             # Users' own hosts have no sandbox provider and are never torn down here.
             if host is None or host.sandbox_provider is None or not _task_owns_host(task, host):
                 continue
-            if await _retire_idle_run_sandbox(deps, host, conv, idle_before):
+            if await _retire_idle_run_sandbox(deps, host, conv, offline_before, deadline):
                 torn_down += 1
         except Exception:
             _logger.exception(
@@ -4710,13 +4699,16 @@ async def _free_earlier_run_sandboxes_now(
 
 
 async def _retire_idle_run_sandbox(
-    deps: FireDeps, host: Any, conv: Conversation | None, idle_before: int
+    deps: FireDeps,
+    host: Any,
+    conv: Conversation | None,
+    offline_before: int,
+    deadline: float,
 ) -> bool:
-    """Tombstone and terminate one run's sandbox if its session is still idle.
+    """Retire one run's sandbox if its host is offline, then terminate it.
 
-    The store unbinds the session and tombstones the host in one transaction, so the
-    teardown is recorded before any provider call. A non-None tombstone is then
-    terminated; ``keep_if_bound`` still protects a sandbox another session uses.
+    The store checks liveness under the host lock and tombstones the host, unbinding the
+    session, in one transaction; termination starts only after that commit.
     """
     from omnigent.server.managed_hosts import terminate_managed_host
 
@@ -4725,8 +4717,9 @@ async def _retire_idle_run_sandbox(
         host.host_id,
         expected_host=host,
         conversation_id=conv.id if conv is not None else None,
-        observed_updated_at=conv.updated_at if conv is not None else None,
-        idle_before=idle_before,
+        offline_before=offline_before,
+        # Rechecked after the locks are taken, immediately before the commit.
+        within_budget=lambda: _budget_clock() < deadline,
     )
     if tombstone is None or deps.host_store is None:
         return False

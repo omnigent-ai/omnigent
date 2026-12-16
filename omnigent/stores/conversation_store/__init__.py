@@ -1285,22 +1285,22 @@ class ConversationStore(ABC):
         *,
         expected_host: Any,
         conversation_id: str | None,
-        observed_updated_at: int | None,
-        idle_before: int,
+        offline_before: int,
+        within_budget: Callable[[], bool] | None = None,
     ) -> Any | None:
         """
-        Tombstone an idle managed sandbox host and unbind its run's session atomically.
+        Tombstone a managed sandbox host that is offline, and unbind its run's session.
 
-        Checks the session's activity, live status, pending input, side chats, children,
-        and other host bindings under the same locks that admission takes. Returns the
-        tombstone for the caller to terminate, or ``None`` when any check refuses.
-        Honors each database's lock order when the conversation database is separate.
+        Retires only when the host, read under its row lock, is not live and its heartbeat is
+        at or before *offline_before*. Refuses while the session or a satellite has a pending
+        elicitation or pending input, or a satellite has its own satellite. Honors each
+        database's lock order when the conversation database is separate.
 
         :param host_id: The run's sandbox host.
         :param expected_host: The host snapshot the caller read.
         :param conversation_id: The run's session, or ``None``.
-        :param observed_updated_at: The session's ``updated_at`` when the caller read it.
-        :param idle_before: Epoch seconds; a session updated after this is kept.
+        :param offline_before: Epoch seconds; a heartbeat at or after this keeps the host.
+        :param within_budget: Checked immediately before commit; false writes nothing.
         :returns: The tombstone, or ``None``.
         """
 
