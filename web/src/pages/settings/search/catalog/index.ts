@@ -16,6 +16,7 @@ import { IMPORT_SETTINGS } from "./import";
 import { INTEGRATION_SETTINGS } from "./integrations";
 import { MCP_SETTINGS } from "./mcp";
 import { MEMBERS_SETTINGS } from "./members";
+import { NOTIFICATION_SETTINGS } from "./notifications";
 import { POLICIES_SETTINGS } from "./policies";
 import { SHARING_SETTINGS } from "./sharing";
 import { SHORTCUTS_SETTINGS } from "./shortcuts";
@@ -23,6 +24,7 @@ import type { SettingsEntry } from "./types";
 import { UPDATES_SETTINGS } from "./updates";
 
 export const SECTION_CATALOGS: Readonly<Record<SettingsSectionId, readonly SettingsEntry[]>> = {
+  notifications: NOTIFICATION_SETTINGS,
   appearance: APPEARANCE_SETTINGS,
   harnesses: HARNESS_SETTINGS,
   "custom-agents": CUSTOM_AGENTS_SETTINGS,

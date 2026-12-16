@@ -41,8 +41,8 @@ from omnigent.git_providers import (
     resolve_remote,
 )
 from omnigent.host.identity_env import in_managed_sandbox
+from omnigent.runner import github_etag_reads, pr_reports
 from omnigent.runner import github_review_fields as review_fields
-from omnigent.runner import pr_reports
 from omnigent.runner.git_providers import (
     PR_DIFF_OBJECT,
     AccountMergeFacet,
@@ -128,6 +128,11 @@ _PANEL_READ_LOCK = Lock()
 # Only the runner caches; the host serves edits only while it is offline (see drop_panel_reads).
 _panel_read_generation = 0
 
+# The server's ``github_read_budget`` flag for the running request; unset outside one.
+_GITHUB_READ_BUDGET: ContextVar[bool | None] = ContextVar("github_read_budget", default=None)
+# The last stamp a server request brought, for work no request started.
+_last_read_budget = True
+
 _P = ParamSpec("_P")
 _T = TypeVar("_T")
 
@@ -151,6 +156,8 @@ def drop_panel_reads() -> None:
     global _panel_read_generation
     with _PANEL_READ_LOCK:
         _panel_read_generation += 1
+    # A write can change what no ETag probe sees, such as review requests.
+    github_etag_reads.forget_all()
 
 
 def _invalidates_panel_reads(function: Callable[_P, _T]) -> Callable[_P, _T]:
@@ -332,6 +339,46 @@ def _facet(provider_id: str | None) -> PullRequestFacet | None:
 def _serving_facet(root: str, reference: PullRequestRef | None) -> PullRequestFacet | None:
     """Return the facet for ``reference``, else for the workspace's own provider."""
     return _facet(_resolve(root, reference).provider)
+
+
+@contextmanager
+def github_read_budget_scope(stamp: object, etag_reads: object = None) -> Iterator[None]:
+    """Read GitHub in the block as the server's ``github_read_budget`` stamp says.
+
+    :param stamp: The request's ``github_read_budget`` value: ``False`` (``"false"`` or
+        ``"0"`` in a query string) turns it off; anything else, including an older server's
+        missing value, leaves it on.
+    :param etag_reads: The request's ``github_etag_reads`` value, on only when stamped on
+        and with ``github_read_budget`` on; see :func:`github_etag_reads.scope`.
+    """
+    global _last_read_budget
+    off = stamp is False or (isinstance(stamp, str) and stamp.strip().lower() in ("false", "0"))
+    if stamp is not None:
+        _last_read_budget = not off
+    token = _GITHUB_READ_BUDGET.set(not off)
+    try:
+        with github_etag_reads.scope(False if off else etag_reads):
+            yield
+    finally:
+        _GITHUB_READ_BUDGET.reset(token)
+
+
+def github_read_budget_on() -> bool:
+    """Whether GitHub is read sparingly now.
+
+    Inside a server request, as its stamp says (see :func:`github_read_budget_scope`). Work no
+    request started, such as an agent's tool call, a background title lookup or the reconnect
+    catch-up, follows the last stamp any request brought, so the flag turned off reaches it
+    with the server's next GitHub request; before any, it is on, the flag's default.
+    """
+    stamped = _GITHUB_READ_BUDGET.get()
+    return _last_read_budget if stamped is None else stamped
+
+
+def forget_read_budget() -> None:
+    """Forget the last stamp, as before any request; for tests."""
+    global _last_read_budget
+    _last_read_budget = True
 
 
 @contextmanager

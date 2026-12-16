@@ -8,8 +8,11 @@ from omnigent.native.permission_modes import (
     APPROVAL_SKIPPING_PERMISSION_MODES,
     PERMISSION_LAUNCH_ARGS,
     PERMISSION_MODE_CONCEPTS,
+    automatic_review_launch_args,
     created_session_launch_args,
     inherited_permission_mode,
+    manual_review_launch_args,
+    without_codex_permission_args,
 )
 
 _GATED = [
@@ -99,3 +102,87 @@ def test_a_mode_that_skips_approval_is_not_inherited(
     harness: str, mode: str, child_harness: str
 ) -> None:
     assert inherited_permission_mode(harness, mode, child_harness) is None
+
+
+@pytest.mark.parametrize(
+    ("harness", "expected"),
+    [
+        ("claude-native", ["--permission-mode", "auto"]),
+        (
+            "codex-native",
+            [
+                "--sandbox",
+                "workspace-write",
+                "--ask-for-approval",
+                "on-request",
+                "-c",
+                'approvals_reviewer="auto_review"',
+            ],
+        ),
+        ("cursor-native", ["--auto-review"]),
+        ("devin-native", ["--permission-mode", "smart"]),
+        # Antigravity's only other mode skips approval, so it keeps its default.
+        ("antigravity-native", None),
+        ("claude-sdk", None),
+    ],
+)
+def test_automatic_review_launch_args(harness: str, expected: list[str] | None) -> None:
+    assert automatic_review_launch_args(harness) == expected
+
+
+@pytest.mark.parametrize(
+    ("harness", "expected"),
+    [
+        ("claude-native", ["--permission-mode", "default"]),
+        ("codex-native", PERMISSION_LAUNCH_ARGS["codex-native"]["ask-for-approval"]),
+        # No flag names their prompting default, so they keep it.
+        ("cursor-native", None),
+        ("devin-native", None),
+        ("claude-sdk", None),
+    ],
+)
+def test_manual_review_launch_args(harness: str, expected: list[str] | None) -> None:
+    assert manual_review_launch_args(harness) == expected
+
+
+@pytest.mark.parametrize(
+    "mode", [mode for mode, args in PERMISSION_LAUNCH_ARGS["codex-native"].items() if args]
+)
+def test_every_codex_mode_preset_is_dropped(mode: str) -> None:
+    preset = PERMISSION_LAUNCH_ARGS["codex-native"][mode]
+    assert without_codex_permission_args([*preset, "--verbose"]) == ["--verbose"]
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        (["--sandbox=read-only", "-a=never", "--model", "opus"], ["--model", "opus"]),
+        (["-s", "read-only", "-a", "never"], []),
+        (["--dangerously-bypass-approvals-and-sandbox"], []),
+        (["--config=approval_policy=never", "-c", "sandbox_mode=read-only"], []),
+        (["-c", "model=gpt-5", "--config=model_reasoning_effort=high"], None),
+        (["-c", "sandbox_mode"], None),
+        (["--config=sandbox_mode", "-c=approval_policy"], None),
+        (["-c", "--verbose"], None),
+        (["-c", "--sandbox", "workspace-write", "--verbose"], ["-c", "--verbose"]),
+        (["--sandbox", "--permission-mode", "plan"], ["--permission-mode", "plan"]),
+        (["-c"], None),
+        (None, []),
+    ],
+    ids=[
+        "joined-forms",
+        "short-forms",
+        "bypass-flag",
+        "permission-config-keys",
+        "other-config-keys-kept",
+        "claude-continue-with-permission-key-prompt",
+        "joined-config-without-assignment-kept",
+        "claude-continue-flag-kept",
+        "claude-continue-before-codex-flag",
+        "valueless-selector-before-option",
+        "trailing-config-flag-kept",
+        "none",
+    ],
+)
+def test_without_codex_permission_args(args: list[str] | None, expected: list[str] | None) -> None:
+    assert without_codex_permission_args(args) == (args if expected is None else expected)

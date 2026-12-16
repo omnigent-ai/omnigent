@@ -16,7 +16,7 @@ import { showToast } from "@/components/ui/toast";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type * as AutomationListPaletteCommandsModule from "@/components/scheduled/automationListPaletteCommands";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
-import { registeredPaletteCommands } from "@/test/paletteCommands";
+import { markupWithoutReactIds as markup, registeredPaletteCommands } from "@/test/paletteCommands";
 
 // Counts renders of the list's ⌘K commands, which render nothing themselves.
 const listPaletteCommands = vi.hoisted(() => ({ renders: 0 }));
@@ -342,7 +342,10 @@ describe("TasksPage list", () => {
     // Paused → the toggle item reads "Resume".
     expect(screen.getByTestId("task-pause-toggle")).toHaveTextContent("Resume");
     fireEvent.click(screen.getByTestId("task-pause-toggle"));
-    expect(mutate).toHaveBeenCalledWith({ id: "st_2", input: { state: "active" } });
+    expect(mutate).toHaveBeenCalledWith(
+      { id: "st_2", input: { state: "active" } },
+      expect.anything(),
+    );
   });
 
   it("shows the empty state when there are no tasks", () => {
@@ -833,7 +836,10 @@ describe("row actions", () => {
     // Active → the toggle item reads "Pause".
     expect(screen.getByTestId("task-pause-toggle")).toHaveTextContent("Pause");
     fireEvent.click(screen.getByTestId("task-pause-toggle"));
-    expect(mutate).toHaveBeenCalledWith({ id: "st_1", input: { state: "paused" } });
+    expect(mutate).toHaveBeenCalledWith(
+      { id: "st_1", input: { state: "paused" } },
+      expect.anything(),
+    );
   });
 
   it("deletes a task via the row menu", () => {
@@ -841,7 +847,7 @@ describe("row actions", () => {
     renderPage();
     fireEvent.pointerDown(screen.getByTestId("task-row-menu"), { button: 0 });
     fireEvent.click(screen.getByTestId("task-delete"));
-    expect(deleteMutate).toHaveBeenCalledWith("st_1");
+    expect(deleteMutate).toHaveBeenCalledWith("st_1", expect.anything());
   });
 });
 
@@ -1182,8 +1188,6 @@ describe("the list's actions in ⌘K", () => {
     ...TRIGGER_INFO,
     features: { ...TRIGGER_INFO.features, quick_pick_palette: on },
   });
-  /** Markup without React's generated ids, which count every `useId` call in the tree. */
-  const markup = (element: HTMLElement) => element.innerHTML.replace(/:r[0-9a-z]+:/g, ":id:");
   const command = (label: string) =>
     registeredPaletteCommands().find((candidate) => candidate.label === label);
 
@@ -1210,7 +1214,10 @@ describe("the list's actions in ⌘K", () => {
     setTasks([task()]);
     renderPage("/tasks", "", withQuickPick(true));
     act(() => command("Pause “Nightly triage”")!.run());
-    expect(mutate).toHaveBeenCalledWith({ id: "st_1", input: { state: "paused" } });
+    expect(mutate).toHaveBeenCalledWith(
+      { id: "st_1", input: { state: "paused" } },
+      expect.anything(),
+    );
     expect(command("Delete “Nightly triage”")).toBeUndefined();
     act(() => command("New automation…")!.run());
     expect(screen.getByTestId("manual-dialog-open")).toBeInTheDocument();

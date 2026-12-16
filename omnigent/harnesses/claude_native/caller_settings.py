@@ -77,6 +77,7 @@ async def prepare_claude_caller_settings(
     args_start: int,
     active_harnesses: Collection[str] | None = None,
     selected_command: str | None = None,
+    shell_launch_env: Mapping[str, str] | None = None,
 ) -> None:
     """Compose into the new terminal's private directory without changing its baseline."""
     from omnigent.harnesses.claude_native.bridge import (
@@ -211,7 +212,31 @@ async def prepare_claude_caller_settings(
         baseline = json.loads(_read_caller_settings(baseline_path, nofollow=True))
         if not isinstance(baseline, dict):
             raise ValueError("Claude bridge settings are unavailable")
+        if shell_launch_env is not None:
+            from omnigent.harnesses.claude_native.shell_stdin import REAL_SHELL_ENV
+
+            if REAL_SHELL_ENV in baseline.get("env", {}):
+                # A framework selection must not mask the caller's own shell.
+                baseline["env"] = {
+                    key: value
+                    for key, value in baseline.get("env", {}).items()
+                    if key not in {"CLAUDE_CODE_SHELL", REAL_SHELL_ENV}
+                }
         merged = _merge_caller_settings(baseline, callers, bridge_dir)
+        if shell_launch_env is not None:
+            from omnigent.harnesses.claude_native.shell_stdin import (
+                claude_empty_stdin_env,
+                claude_shell_launch_env,
+            )
+
+            settings_env = merged.get("env", {})
+            shell_env = claude_empty_stdin_env(
+                claude_shell_launch_env(
+                    shell_launch_env, cwd=workspace, claude_args=args, flag_env=settings_env
+                ),
+                cwd=workspace,
+            )
+            merged["env"] = {**settings_env, **shell_env}
         # Inherited discovery already ran for this baseline; reapply saved denials
         # after caller composition so neither source can replace the other.
         merged = apply_claude_settings(
@@ -265,44 +290,93 @@ async def prepare_claude_caller_settings(
 _CLAUDE_REQUIRED_VALUE_FLAGS = frozenset(
     {
         "--add-dir",
+        "--advisor",
         "--agent",
+        "--agent-color",
+        "--agent-id",
         "--agent-name",
+        "--agent-type",
         "--agents",
         "--allowedTools",
         "--allowed-tools",
         "--append-subagent-system-prompt",
+        "--append-subagent-system-prompt-file",
         "--append-system-prompt",
         "--append-system-prompt-file",
+        "--attach-serve",
         "--autocompact",
         "--betas",
+        "--channels",
+        "--client-data-url",
+        "--correlation-id",
+        "--dangerously-load-development-channels",
         "--debug-file",
+        "--deep-link-cwd-b64",
+        "--deep-link-last-fetch",
+        "--deep-link-repo",
         "--disallowedTools",
         "--disallowed-tools",
         "--effort",
         "--environment",
         "--fallback-model",
+        "--fast-mode",
         "--file",
+        "--forward-home-settings",
+        "--inherit-permission-mode",
+        "--initialize-fields",
         "--input-format",
+        "--instruction-dirs",
         "--json-schema",
+        "--launch-model-request",
+        "--lead-verify-key",
+        "--managed-settings",
         "--max-budget-usd",
+        "--max-thinking-tokens",
+        "--max-turns",
         "--mcp-config",
+        "--messaging-socket-path",
+        "--metadata",
         "--model",
         "--name",
         "-n",
+        "--on-branch",
         "--output-format",
+        "--parent-session-id",
         "--permission-mode",
+        "--permission-prompt-tool",
         "--permission-prompts",
         "--plan-mode-instructions",
         "--plugin-dir",
+        "--plugin-dir-no-mcp",
         "--plugin-url",
+        "--pool",
         "--prefill",
+        "--prefill-b64",
+        "--proactivity",
+        "--project-config-root",
+        "--ref",
         "--remote-control-session-name-prefix",
+        "--resume-drops-turn",
+        "--resume-session-at",
+        "--rewind-files",
+        "--runner-declares",
+        "--sdk-url",
+        "--session-began-as-copy",
         "--session-id",
         "--setting-sources",
         "--system-prompt",
         "--system-prompt-file",
         "--system-prompt-snapshot",
+        "--task-budget",
+        "--team-name",
+        "--teammate-mode",
+        "--thinking",
+        "--thinking-display",
         "--tools",
+        "--tree-ready-file",
+        "--watch-artifact",
+        "--watch-artifact-no-autoreact",
+        "--workload",
     }
 )
 

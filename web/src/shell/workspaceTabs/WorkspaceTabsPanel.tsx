@@ -166,8 +166,8 @@ import {
   type StripEntry,
   type TerminalGroup,
 } from "@/lib/terminalGroups";
-import { useFloatingPanesShown } from "../useFloatingPanes";
-import { WorkspaceRailEdgeHandle, WorkspaceRailGutterHandle } from "../WorkspaceRailResizeHandle";
+import { useWideTabsSidebar } from "../useTabsSidebar";
+import { WorkspaceRailEdgeHandle } from "../WorkspaceRailResizeHandle";
 import { WorkspaceTabTooltip } from "../WorkspacePanel";
 import { NewTabPage, type NewTabRecent } from "./NewTabPage";
 import type { NewTabSpace } from "./newTabEntries";
@@ -592,8 +592,6 @@ function WorkspaceTabsPanelImpl({
   const shellTabsSignature = shellTabKeys.join("\n");
   const liveShellTabsSignature = liveShellTabKeys.join("\n");
   const [attachedShells, setAttachedShells] = useState<ReadonlySet<string>>(() => new Set());
-  // The shown shell split into floating pane cards: the body drops its own card around them.
-  const [shellCardsShown, setShellCardsShown] = useState(false);
   useEffect(() => {
     const openShells = new Set(shellTabsSignature ? shellTabsSignature.split("\n") : []);
     const live = liveShellTabsSignature ? liveShellTabsSignature.split("\n") : [];
@@ -858,9 +856,8 @@ function WorkspaceTabsPanelImpl({
     onReveal?.();
   };
   const inDrawer = placement === "drawer";
-  // Where the panes float now: the flag on and 48rem or wider. The drawer keeps its classic strip.
-  // A grid cell keeps its own layout, as the floating styles leave it.
-  const floatingPanes = useFloatingPanesShown() && !inDrawer && !contained;
+  // The wide strip's controls apply 48rem and wider. The drawer and a grid cell keep the classic strip.
+  const wideStrip = useWideTabsSidebar() && !inDrawer && !contained;
   // Hotkeys and ⌘K rows act only while this panel is the keyboard target.
   const commandsActive = !pending && keyboardTarget;
   useNewBrowserHotkey(() => addBrowser(), showBrowserTab && commandsActive);
@@ -1670,7 +1667,7 @@ function WorkspaceTabsPanelImpl({
       }
       case "space":
         // A space runs once: in the sidebar, never as a pane too.
-        return inPane ? null : spaceTabs.render(tab, selected, spaceToolbar);
+        return inPane ? null : spaceTabs.render(tab, selected, active, spaceToolbar);
       case "agent":
         return (
           <SubagentTabPane
@@ -1682,11 +1679,11 @@ function WorkspaceTabsPanelImpl({
     }
   };
 
-  // All tabs: before the tabs in the classic strip; with floating panes the strip starts with the
-  // tabs, and the list opens from beside Full screen.
+  // All tabs: before the tabs in the classic strip; in the wide strip it starts with the tabs, and
+  // the list opens from beside Full screen.
   const tabSearch = !pending && tabs.length > 0 && (
     <WorkspaceTabSearch
-      trailing={floatingPanes}
+      trailing={wideStrip}
       open={tabSearchOpen}
       onOpenChange={setTabSearchOpen}
       entries={tabSearchEntries}
@@ -1710,10 +1707,8 @@ function WorkspaceTabsPanelImpl({
   );
 
   const selectedUnknown = tabs.find((tab) => tab.id === selectedTabId && isUnknownTab(tab));
-  // Floating panes leave a gutter beside the rail; dragging it resizes the rail too.
-  const gutterHandle = floatingPanes && !maximized;
 
-  const rail = (
+  return (
     <aside
       aria-label="Workspace"
       {...commandRegionProps("workspace")}
@@ -1758,11 +1753,7 @@ function WorkspaceTabsPanelImpl({
         style={{ width: maximized || inDrawer ? "100%" : `calc(${width}px - 1px)` }}
       >
         {!maximized && !inDrawer && (
-          <WorkspaceRailEdgeHandle
-            handleProps={handleProps}
-            pending={pending}
-            bare={gutterHandle}
-          />
+          <WorkspaceRailEdgeHandle handleProps={handleProps} pending={pending} />
         )}
         <WorkspaceSidebarFrame
           stripWidth={stripWidth}
@@ -1776,7 +1767,7 @@ function WorkspaceTabsPanelImpl({
                 {!pending && onHistoryGo && (
                   <WorkspaceHistoryChevrons commands={historyCommands} onGo={onHistoryGo} />
                 )}
-                {!floatingPanes && tabSearch}
+                {!wideStrip && tabSearch}
               </div>
             )
           }
@@ -1911,7 +1902,7 @@ function WorkspaceTabsPanelImpl({
             !pending &&
             !spaceTabs.fullScreen && (
               <div className="contents @max-[160px]/rail:hidden">
-                <NewTabButton onClick={newTab} divider={!floatingPanes} />
+                <NewTabButton onClick={newTab} divider={!wideStrip} />
               </div>
             )
           }
@@ -1926,7 +1917,7 @@ function WorkspaceTabsPanelImpl({
                   className="text-muted-foreground hover:text-foreground"
                 />
               )}
-              {!spaceTabs.fullScreen && floatingPanes && tabSearch ? (
+              {!spaceTabs.fullScreen && wideStrip && tabSearch ? (
                 <>
                   <StripDivider />
                   {tabSearch}
@@ -1968,13 +1959,13 @@ function WorkspaceTabsPanelImpl({
                     onClick={onHide}
                     size="icon-xs"
                     // A narrow strip leaves room to "+" while the header's toggle beside it also closes
-                    // the sidebar. Floating panes hide that toggle, so this one stays.
+                    // the sidebar. A wide window hides that toggle, so this one stays.
                     className={cn(
                       "flex size-6 text-muted-foreground hover:text-foreground",
-                      !floatingPanes && "@max-[240px]/rail:hidden",
+                      !wideStrip && "@max-[240px]/rail:hidden",
                     )}
                   >
-                    {floatingPanes ? (
+                    {wideStrip ? (
                       <PanelRightCloseIcon className="size-4" />
                     ) : (
                       <XIcon className="size-4" />
@@ -1994,7 +1985,6 @@ function WorkspaceTabsPanelImpl({
             )
           }
           contentRef={contentRef}
-          panesFloat={shellCardsShown && selectedShellKey !== null}
         >
           {pending ? (
             <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 text-muted-foreground">
@@ -2020,7 +2010,7 @@ function WorkspaceTabsPanelImpl({
                   data-workspace-terminal-host=""
                   className={cn(
                     "absolute inset-0 flex min-h-0 flex-col",
-                    !shellCardsShown && "bg-card",
+                    "bg-card",
                     selectedShellKey === null && "invisible",
                   )}
                 >
@@ -2032,8 +2022,6 @@ function WorkspaceTabsPanelImpl({
                     visible={selectedShellKey !== null && open && !inert}
                     autoFocusKey={autoFocusTerminalKey}
                     onFocusShell={selectFocusedShell}
-                    floatingCards={floatingPanes}
-                    onCardsChange={setShellCardsShown}
                   />
                 </div>
               )}
@@ -2046,19 +2034,6 @@ function WorkspaceTabsPanelImpl({
       </div>
       {masked && <WorkspaceMaskPlaceholder ref={maskPlaceholderRef} />}
     </aside>
-  );
-  return (
-    <>
-      {rail}
-      {gutterHandle && (
-        <WorkspaceRailGutterHandle
-          onMouseDown={handleProps.onMouseDown}
-          pending={pending}
-          railWidth={width}
-          shown={open}
-        />
-      )}
-    </>
   );
 }
 

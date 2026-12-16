@@ -1,3 +1,4 @@
+// Guards file transports, retries and cache refresh behavior across viewer lifetimes.
 import { focusManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, render, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -42,6 +43,10 @@ import {
 } from "./useFileContent";
 import type { FileContentResponse } from "./useFileContent";
 import { useWriteFileContent } from "./useWriteFileContent";
+import {
+  ProjectFileScopeContext,
+  type ProjectFileScope,
+} from "@/projectHome/projectFileViewerScope";
 
 const onlineMock = vi.mocked(useSessionRunnerOnline);
 const hostOnlineMock = vi.mocked(useSessionHostOnline);
@@ -619,6 +624,50 @@ function stableWrap(qc: QueryClient) {
     return <QueryClientProvider client={qc}>{children}</QueryClientProvider>;
   };
 }
+
+const projectReadScope: ProjectFileScope = {
+  projectId: "project",
+  level: 2,
+  owner: "reader",
+  onReadDenied: () => {},
+  onReadRefusal: () => {},
+  file: {
+    id: "file",
+    filename: "notes.md",
+    title: "Notes",
+    description: "",
+    kind: "upload",
+    content_type: "text/markdown",
+    bytes: 10,
+    ticket_id: null,
+    session_id: null,
+    user_id: "reader",
+    folder: "",
+    created_at: 0,
+    url: "/v1/projects/project/files/file/content",
+  },
+};
+
+// A global retry policy must not delay a confirmed project-file refusal.
+it("does not automatically retry refused project content reads", async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: 2, retryDelay: 0 } } });
+  fetchMock.mockResolvedValue(new Response("Forbidden", { status: 403 }));
+
+  const { result } = renderHook(
+    () => useFileContent("temp:project-file:project:file", "notes.md"),
+    {
+      wrapper: ({ children }) => (
+        <QueryClientProvider client={client}>
+          <ProjectFileScopeContext.Provider value={projectReadScope}>
+            {children}
+          </ProjectFileScopeContext.Provider>
+        </QueryClientProvider>
+      ),
+    },
+  );
+  await waitFor(() => expect(result.current.isError).toBe(true));
+  expect(result.current.failureCount).toBe(1);
+});
 
 describe("useFileContent trailing invalidation", () => {
   it("refetches once when session transitions from running to idle", async () => {

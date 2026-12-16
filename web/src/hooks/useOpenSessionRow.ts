@@ -7,7 +7,22 @@ import { authenticatedFetch } from "@/lib/identity";
 import { muteReadMarker, reconcileMuteLabel } from "@/lib/sessionMute";
 import { isOwnerLevel } from "@/lib/permissionsApi";
 import { sessionRoutingHostId, setSessionHost, setSessionParent } from "@/lib/sessionHost";
-import { findCachedListRow, LIST_ROW_QUERY_ROOTS } from "@/lib/sessionListCache";
+import {
+  findCachedListRow,
+  LIST_ROW_QUERY_ROOTS,
+  sessionReadPatches,
+} from "@/lib/sessionListCache";
+
+// Only GET outcomes establish readability; optimistic row writes cannot change it.
+const sessionReadOutcomes = new WeakMap<object, boolean>();
+const sessionReadGenerations = new WeakMap<object, number>();
+
+export function sessionReadSucceeded(queryClient: QueryClient, id: string | null): boolean {
+  const query = queryClient
+    .getQueryCache()
+    .find({ queryKey: ["conversation-backfill", id], exact: true });
+  return query !== undefined && sessionReadOutcomes.get(query) === true;
+}
 
 /**
  * Fetch a single session as a sidebar-shaped ``Conversation`` object.
@@ -21,12 +36,26 @@ export async function fetchConversationById(
   id: string,
   queryClient?: QueryClient,
 ): Promise<Conversation | null> {
+  const query = queryClient
+    ?.getQueryCache()
+    .find({ queryKey: ["conversation-backfill", id], exact: true });
+  const generation = query ? (sessionReadGenerations.get(query) ?? 0) + 1 : 0;
+  if (query) sessionReadGenerations.set(query, generation);
+  const streamed = query?.meta?.sessionUpdates ? ({} as Partial<Conversation>) : undefined;
+  if (query) sessionReadPatches.set(query, streamed);
+  const recordOutcome = (readable: boolean) => {
+    if (query && sessionReadGenerations.get(query) === generation) {
+      sessionReadOutcomes.set(query, readable);
+    }
+  };
   const params = new URLSearchParams({ include_items: "false", include_usage: "false" });
   const readMarker = muteReadMarker();
   const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(id)}?${params}`);
+  if ([401, 403, 404].includes(res.status)) recordOutcome(false);
   if (res.status === 404) return null;
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
   const wire = await res.json();
+  recordOutcome(true);
   // This row can be the only way the session enters client state, and
   // session-scoped requests key their replica off the host map.
   setSessionHost(wire.id, sessionRoutingHostId(wire.host_id, wire.labels));
@@ -56,12 +85,15 @@ export async function fetchConversationById(
         ? wire.pending_elicitations.length
         : 0,
       status: wire.status ?? "idle",
+      background_work_running: wire.background_work_running ?? undefined,
+      blocked_on: wire.blocked_on ?? null,
       runner_online: wire.runner_online ?? undefined,
       host_online: wire.host_online ?? undefined,
       git_branch: wire.git_branch ?? null,
       archived: wire.archived ?? false,
       parent_session_id: wire.parent_session_id ?? null,
       project_id: wire.project_id ?? null,
+      ...streamed,
     },
     readMarker,
   );

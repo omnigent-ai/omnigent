@@ -68,6 +68,7 @@ from omnigent.spec.types import (
     ToolsConfig,
 )
 from omnigent.spec.validator import _SKILL_NAME_MAX_LEN, _SKILL_NAME_PATTERN
+from omnigent.util import yaml_load
 from omnigent.util.env_credentials import _ENV_REF_RE, env_names_with_omnigent_prefix
 
 _log = logging.getLogger(__name__)
@@ -231,7 +232,7 @@ def parse(root: Path, *, expand_env: bool = True) -> AgentSpec:
     if not config_path.exists():
         raise AgentImageConfigMissingError(root)
 
-    raw = yaml.load(config_path.read_text(encoding="utf-8"), Loader=_ConfigYamlLoader)
+    raw = yaml_load.load(config_path.read_text(encoding="utf-8"), _ConfigYamlLoader)
     if not isinstance(raw, dict):
         raise OmnigentError(
             f"config.yaml must be a YAML mapping, got {type(raw).__name__}",
@@ -1239,6 +1240,12 @@ def _parse_os_env_sandbox(
             f"os_env.sandbox must be a YAML mapping, got {type(raw).__name__}",
             code=ErrorCode.INVALID_INPUT,
         )
+    from omnigent.inner.datamodel import parse_docker_build
+
+    try:
+        docker_build = parse_docker_build(raw.get("docker_build", False))
+    except ValueError as exc:
+        raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
     read_paths_raw = raw.get("read_paths")
     write_paths_raw = raw.get("write_paths")
     write_files_raw = raw.get("write_files")
@@ -1328,6 +1335,7 @@ def _parse_os_env_sandbox(
         )
     return OSEnvSandboxSpec(
         type=sandbox_type,
+        docker_build=docker_build,
         read_paths=[str(p) for p in read_paths_raw] if read_paths_raw is not None else None,
         write_paths=parsed_write_paths,
         write_files=[str(p) for p in write_files_raw] if write_files_raw is not None else None,
@@ -2910,11 +2918,11 @@ def _parse_skill(skill_md: Path) -> SkillSpec:
         )
     frontmatter_str, content = match.groups()
     try:
-        frontmatter = yaml.safe_load(frontmatter_str)
+        frontmatter = yaml_load.load(frontmatter_str)
     except yaml.YAMLError as exc:
         # Retry prose containing colons; diagnostics must not include file contents.
         try:
-            frontmatter = yaml.safe_load(_quote_description_with_colon(frontmatter_str))
+            frontmatter = yaml_load.load(_quote_description_with_colon(frontmatter_str))
         except yaml.YAMLError:
             raise OmnigentError(
                 f"SKILL.md has invalid YAML frontmatter: {skill_md} ({type(exc).__name__})",

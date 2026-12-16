@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import pytest
+
+from omnigent.host import workspace_text_priority
 from omnigent.host.workspace_text_priority import (
     MAX_CHANGED_DIRECTORIES,
     ordered_directories,
@@ -41,3 +44,43 @@ def test_at_most_the_cap_of_changed_folders() -> None:
 
 def test_ordered_folders_drop_the_root_repeats_and_what_was_searched() -> None:
     assert ordered_directories(["", "a/b", "a/b", "a/b/c", "a", "d"], ["d"]) == ["a/b", "a"]
+
+
+@pytest.mark.parametrize("limit", [0, 1, 2, 10])
+def test_ordered_folders_limit_the_kept_directories(limit: int) -> None:
+    directories = ["", "a/b", "a/b", "a/b/c", "a", "d", "e"]
+
+    assert ordered_directories(directories, ["d"], limit=limit) == ["a/b", "a", "e"][:limit]
+
+
+def test_changed_folders_fill_the_cap_after_skipping_descendants() -> None:
+    changes = [
+        ("src/top.py", 100),
+        *[(f"src/d{index:03}/file.py", 50) for index in range(100)],
+        *[(f"other{index:03}/file.py", 1) for index in range(MAX_CHANGED_DIRECTORIES + 1)],
+    ]
+
+    assert weighted_change_directories(changes) == [
+        "src",
+        *[f"other{index:03}" for index in range(MAX_CHANGED_DIRECTORIES - 1)],
+    ]
+
+
+@pytest.mark.parametrize("directory_count", [100, 1000])
+def test_changed_folders_stop_comparing_after_the_cap(
+    monkeypatch: pytest.MonkeyPatch, directory_count: int
+) -> None:
+    comparisons = 0
+    original_beneath = workspace_text_priority.beneath
+
+    def counted_beneath(path: str, directory: str) -> bool:
+        nonlocal comparisons
+        comparisons += 1
+        return original_beneath(path, directory)
+
+    monkeypatch.setattr(workspace_text_priority, "beneath", counted_beneath)
+    directories = [f"d{index:04}" for index in range(directory_count)]
+    changes = [(f"{directory}/file.py", 1) for directory in directories]
+
+    assert weighted_change_directories(changes) == directories[:MAX_CHANGED_DIRECTORIES]
+    assert comparisons <= MAX_CHANGED_DIRECTORIES * (MAX_CHANGED_DIRECTORIES - 1) // 2

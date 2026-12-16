@@ -42,8 +42,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { paneCornersSetting, pullRequestOpenDestinationSetting } from "@/shell/settingsCommands";
-import { usePaneCorners } from "@/shell/useFloatingPanes";
+import { pullRequestOpenDestinationSetting } from "@/shell/settingsCommands";
 import { useViewerId } from "@/hooks/useViewerId";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
 import { useProactiveAgentSettings } from "@/hooks/useProactiveAgentSettings";
@@ -81,6 +80,7 @@ import {
 import { useTheme } from "next-themes";
 import { PageScroll } from "@/components/PageScroll";
 import { SettingsGroup } from "@/components/SettingsGroup";
+import { SettingsNotificationsSection } from "./settings/SettingsNotificationsSection";
 import { SettingsLabel } from "@/components/SettingsLabel";
 import { ProactiveAgentSettingControl } from "@/components/ProactiveAgentSettingControl";
 import { LOCAL_CLI_ENTRY } from "@/pages/settings/search/catalog/cli";
@@ -117,6 +117,7 @@ import {
   OPEN_IN_DESKTOP_APP_ENTRY,
   OPEN_LINKS_IN_APP_ENTRY,
   PULL_REQUEST_OPEN_DESTINATION_ENTRY,
+  PULL_REQUEST_REFRESH_ENTRY,
   DEFAULT_BROWSER_ENTRY,
   OPEN_SUBAGENTS_IN_PANEL_ENTRY,
   PROACTIVE_AGENT_ENTRY,
@@ -133,13 +134,13 @@ import {
   HIDE_UNCONFIGURED_HARNESSES_ENTRY,
   PEER_SESSION_MESSAGES_ENTRY,
   SHOW_FINAL_ANSWER_ENTRY,
-  PANE_CORNERS_ENTRY,
   TERMINAL_THEME_ENTRY,
   THEME_MODE_ENTRY,
   TRANSCRIPT_VIEW_DEFAULT_ENTRY,
   DEFAULT_WORKSPACE_TAB_ENTRY,
   PROJECT_FOLDER_PAGINATION_ENTRY,
   SESSION_ROW_QUICK_ACTIONS_ENTRY,
+  NESTED_AGENTS_PLACEMENT_ENTRY,
   UI_FONT_FAMILY_ENTRY,
   UI_FONT_SIZE_ENTRY,
   WORKSPACE_PANEL_DEFAULT_ENTRY,
@@ -322,6 +323,13 @@ import {
   writeSessionRowQuickActions,
 } from "@/lib/sessionRowQuickActionsPreferences";
 import {
+  DEFAULT_NESTED_AGENTS_PLACEMENT,
+  NESTED_AGENTS_PLACEMENT_STORAGE_KEY,
+  useNestedAgentsPlacement,
+  writeNestedAgentsPlacement,
+  type NestedAgentsPlacement,
+} from "@/lib/nestedAgentsPlacementPreferences";
+import {
   DEFAULT_WORKSPACE_TAB,
   defaultWorkspaceTabs,
   PINNED_WORKSPACE_TABS_STORAGE_KEY,
@@ -429,6 +437,12 @@ import {
   type DefaultBrowser,
 } from "@/lib/linkOpenPreferences";
 import { usePullRequestOpenDestinationState } from "@/lib/pullRequestOpenDestination";
+import {
+  isPullRequestRefreshChoice,
+  PULL_REQUEST_REFRESH_CHOICES,
+  PULL_REQUEST_REFRESH_LABELS,
+  pullRequestRefreshPreference,
+} from "@/lib/pullRequestRefreshPreference";
 import { PROACTIVE_AGENT_DISPLAY_NAME } from "@/lib/proactiveInbox";
 import { cn } from "@/lib/utils";
 import {
@@ -436,6 +450,7 @@ import {
   writeBackgroundSessionTitlesEnabled,
 } from "@/lib/backgroundSessionTitlesPreferences";
 import { SettingsHarnessesSection } from "./settings/SettingsHarnessesSection";
+import { ChromeBrowserSettingsGroup } from "./settings/ChromeBrowserSettingsGroup";
 import { SettingsCustomAgentsSection } from "./settings/SettingsCustomAgentsSection";
 import { SearchableShortcutsList } from "./settings/SearchableShortcutsList";
 import { PickerVisibilitySetting } from "./settings/PickerVisibilitySetting";
@@ -515,6 +530,7 @@ export function SettingsPage() {
     >
       {section === "appearance" && <AppearanceSection />}
       {section === "general" && <GeneralSection />}
+      {section === "notifications" && isElectronShell() && <SettingsNotificationsSection />}
       {section === "harnesses" && <SettingsHarnessesSection />}
       {section === "custom-agents" && <SettingsCustomAgentsSection />}
       {section === "git" && <GitSection />}
@@ -718,54 +734,6 @@ function TerminalThemeControl() {
         />
       </SettingsOwner>
     </SettingsItem>
-  );
-}
-
-/** Floating panes or sharp corners on this device; the same setting ⌘K's Pane corners row offers. */
-function PaneCornersControl() {
-  const paneCorners = usePaneCorners();
-  const setting = paneCornersSetting(paneCorners);
-  const current = setting.choices.find((choice) => choice.value === setting.current);
-  return (
-    <SettingsItem entry={PANE_CORNERS_ENTRY} className="flex items-center justify-between gap-4">
-      <SettingsEntryLabel entry={PANE_CORNERS_ENTRY} className="flex-1" />
-      <SettingsOwner entry={PANE_CORNERS_ENTRY}>
-        <Select
-          value={setting.current}
-          onValueChange={(next) => void setting.choose(next)}
-          componentId="settings.appearance.pane_corners"
-          valueHasNoPii
-        >
-          <SelectTrigger
-            {...settingsControlProps(PANE_CORNERS_ENTRY)}
-            data-testid="pane-corners-select"
-            className="w-full sm:w-56"
-          >
-            <SelectValue>{current?.label}</SelectValue>
-          </SelectTrigger>
-          <SelectContent {...settingsOverlayProps(PANE_CORNERS_ENTRY)}>
-            {setting.choices.map((choice) => (
-              <SelectItem
-                key={choice.value}
-                value={choice.value}
-                data-testid={`pane-corners-${choice.value}`}
-              >
-                {choice.label}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-      </SettingsOwner>
-    </SettingsItem>
-  );
-}
-
-function PaneCornersRow() {
-  if (!usePaneCorners().available) return null;
-  return (
-    <div className="mt-4 border-t border-border pt-4">
-      <PaneCornersControl />
-    </div>
   );
 }
 
@@ -1299,6 +1267,55 @@ function SessionRowQuickActionsControl() {
   );
 }
 
+const nestedAgentsPlacementChoices: { value: NestedAgentsPlacement; label: string }[] = [
+  { value: "sidebar", label: "In the sidebar" },
+  { value: "title", label: "In the session title" },
+];
+
+/** Where to switch between a session and its nested agents: the sidebar, or a title menu. */
+function NestedAgentsPlacementControl() {
+  const placement = useNestedAgentsPlacement();
+  const current = nestedAgentsPlacementChoices.find((choice) => choice.value === placement);
+  return (
+    <SettingsItem
+      entry={NESTED_AGENTS_PLACEMENT_ENTRY}
+      className="flex items-center justify-between gap-4"
+    >
+      <SettingsEntryLabel entry={NESTED_AGENTS_PLACEMENT_ENTRY} className="flex-1" />
+      <SettingsOwner entry={NESTED_AGENTS_PLACEMENT_ENTRY}>
+        <Select
+          value={placement}
+          onValueChange={(next) => {
+            const choice = nestedAgentsPlacementChoices.find((option) => option.value === next);
+            if (choice) writeNestedAgentsPlacement(choice.value);
+          }}
+          componentId="settings.appearance.nested_agents_placement"
+          valueHasNoPii
+        >
+          <SelectTrigger
+            {...settingsControlProps(NESTED_AGENTS_PLACEMENT_ENTRY)}
+            data-testid="nested-agents-placement-select"
+            className="w-full sm:w-56"
+          >
+            <SelectValue>{current?.label}</SelectValue>
+          </SelectTrigger>
+          <SelectContent {...settingsOverlayProps(NESTED_AGENTS_PLACEMENT_ENTRY)}>
+            {nestedAgentsPlacementChoices.map((choice) => (
+              <SelectItem
+                key={choice.value}
+                value={choice.value}
+                data-testid={`nested-agents-placement-${choice.value}`}
+              >
+                {choice.label}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </SettingsOwner>
+    </SettingsItem>
+  );
+}
+
 function AppearanceSection() {
   const { setTheme } = useTheme();
   const [resetKey, setResetKey] = useState(0);
@@ -1330,6 +1347,7 @@ function AppearanceSection() {
     writeProjectFolderCollapse(DEFAULT_PROJECT_FOLDER_COLLAPSE);
     writeProjectFolderPageSize(PROJECT_FOLDER_PAGE_SIZE);
     writeSessionRowQuickActions(DEFAULT_SESSION_ROW_QUICK_ACTIONS);
+    writeNestedAgentsPlacement(DEFAULT_NESTED_AGENTS_PLACEMENT);
 
     applyUiFontFamily(UI_FONT_FAMILY_DEFAULT);
 
@@ -1363,6 +1381,7 @@ function AppearanceSection() {
           PROJECT_FOLDER_COLLAPSE_STORAGE_KEY,
           PROJECT_FOLDER_PAGE_SIZE_STORAGE_KEY,
           SESSION_ROW_QUICK_ACTIONS_STORAGE_KEY,
+          NESTED_AGENTS_PLACEMENT_STORAGE_KEY,
           HIDDEN_PICKER_AGENTS_STORAGE_KEY,
         ]) {
           window.localStorage.removeItem(key);
@@ -1424,7 +1443,6 @@ function AppearanceSection() {
             <div className="mt-4 border-t border-border pt-4">
               <ColorThemeControl />
             </div>
-            <PaneCornersRow />
           </SettingsGroup>
 
           <SettingsGroup title="Chat defaults" testId="settings-group-chat">
@@ -1454,6 +1472,9 @@ function AppearanceSection() {
             <SessionRowQuickActionsControl />
             <div className="mt-4 border-t border-border pt-4">
               <ProjectFolderPaginationControl />
+            </div>
+            <div className="mt-4 border-t border-border pt-4">
+              <NestedAgentsPlacementControl />
             </div>
           </SettingsGroup>
 
@@ -2095,6 +2116,44 @@ function OpenLinksInAppControl() {
   );
 }
 
+/** How often the open pull request refreshes on this device, with the read budget on. */
+function PullRequestRefreshControl() {
+  const choice = pullRequestRefreshPreference.use();
+  return (
+    <SettingsItem
+      entry={PULL_REQUEST_REFRESH_ENTRY}
+      className="flex items-center justify-between gap-4"
+    >
+      <SettingsEntryLabel entry={PULL_REQUEST_REFRESH_ENTRY} className="flex-1" />
+      <SettingsOwner entry={PULL_REQUEST_REFRESH_ENTRY}>
+        <Select
+          value={choice}
+          onValueChange={(next) => {
+            if (isPullRequestRefreshChoice(next)) pullRequestRefreshPreference.write(next);
+          }}
+          componentId="settings.general.pull_request_refresh"
+          valueHasNoPii
+        >
+          <SelectTrigger
+            {...settingsControlProps(PULL_REQUEST_REFRESH_ENTRY)}
+            data-testid="pull-request-refresh-select"
+            className="w-full sm:w-56"
+          >
+            <SelectValue>{PULL_REQUEST_REFRESH_LABELS[choice]}</SelectValue>
+          </SelectTrigger>
+          <SelectContent {...settingsOverlayProps(PULL_REQUEST_REFRESH_ENTRY)}>
+            {PULL_REQUEST_REFRESH_CHOICES.map((value) => (
+              <SelectItem key={value} value={value} data-testid={`pull-request-refresh-${value}`}>
+                {PULL_REQUEST_REFRESH_LABELS[value]}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </SettingsOwner>
+    </SettingsItem>
+  );
+}
+
 /** Where a click on a chat's pull request link opens it; the same setting as ⌘K's row. */
 function PullRequestOpenDestinationControl() {
   const setting = pullRequestOpenDestinationSetting(usePullRequestOpenDestinationState());
@@ -2401,6 +2460,7 @@ function GeneralSection() {
   const globalShortcut = supportsGlobalShortcut();
   const widenWindowForRightSidebar = supportsWidenWindowForRightSidebar();
   const pullRequestsV2 = usePullRequestsV2();
+  const githubReadBudget = isFeatureEnabled(info, "github_read_budget");
   return (
     <Section title="General" description="Configure general Omnigent behavior.">
       <div className="flex flex-col gap-6">
@@ -2443,6 +2503,12 @@ function GeneralSection() {
             {pullRequestsV2 && <PullRequestOpenDestinationControl />}
           </SettingsGroup>
         )}
+        {githubReadBudget && (
+          <SettingsGroup title="Pull requests" testId="settings-group-pull-requests">
+            <PullRequestRefreshControl />
+          </SettingsGroup>
+        )}
+        {chromeBrowserOffered && <ChromeBrowserSettingsGroup />}
         {desktopAppHandoffSupported() && (
           <SettingsGroup title="Conversation links" testId="settings-group-conversation-links">
             <OpenInDesktopAppControl />
@@ -2888,7 +2954,7 @@ function StepperButton({
         onClick();
       }}
       className={cn(
-        "flex w-9 items-center justify-center text-muted-foreground transition-colors",
+        "flex w-9 cursor-pointer items-center justify-center text-muted-foreground transition-colors",
         "hover:bg-muted hover:text-foreground dark:hover:bg-muted/50",
         "disabled:pointer-events-none disabled:opacity-40",
       )}

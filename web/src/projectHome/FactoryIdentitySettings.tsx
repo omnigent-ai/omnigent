@@ -126,6 +126,11 @@ export function sameOverrides(first: SessionOverrides, second: SessionOverrides)
 
 const INHERIT = "__inherit__";
 
+/** A role's stored permission mode from the server; absent from servers that predate it. */
+export interface IdentityPermissionView {
+  saved_permission_mode?: string | null;
+}
+
 /** Managers edit open settings; hidden owner settings pass through unchanged. */
 export function IdentitySessionSettings({
   projectId,
@@ -135,6 +140,7 @@ export function IdentitySessionSettings({
   onAgentChange,
   agentSelectionSupported,
   ownerSet,
+  permission,
   owner,
   canEdit,
   className,
@@ -146,6 +152,7 @@ export function IdentitySessionSettings({
   onAgentChange: (next: string | null) => void;
   agentSelectionSupported: boolean;
   ownerSet?: string[];
+  permission?: IdentityPermissionView;
   owner: boolean;
   canEdit: boolean;
   className?: string;
@@ -154,6 +161,11 @@ export function IdentitySessionSettings({
     ...(agentId !== null ? ["agent_id"] : []),
     ...OWNER_ONLY_OVERRIDE_KEYS.filter((key) => key in overrides),
   ];
+  // A server that sends the permission fields shows the mode in its own row, not in this list.
+  const permissionShown = permission?.saved_permission_mode !== undefined;
+  const ownerLines = permissionShown
+    ? configuredByOwner.filter((key) => key !== "permission_mode")
+    : configuredByOwner;
   const set = (key: string, value: unknown) => onChange(withOverride(overrides, key, value));
   const text = (key: string) => (typeof overrides[key] === "string" ? overrides[key] : "");
   return (
@@ -165,14 +177,17 @@ export function IdentitySessionSettings({
     >
       <legend className="px-1 font-medium">Session settings</legend>
       <p className="text-muted-foreground">Leave a setting empty to use the project’s default.</p>
-      {!owner && configuredByOwner.length > 0 && (
+      {!owner && ownerLines.length > 0 && (
         <p className="text-muted-foreground">
           Set by owner:{" "}
-          {configuredByOwner
+          {ownerLines
             .map((key) => OWNER_SETTING_LABELS[key] ?? key.replaceAll("_", " "))
             .join(", ")}
           .
         </p>
+      )}
+      {!owner && permission && permissionShown && (
+        <PermissionReadOnly saved={permission.saved_permission_mode ?? null} />
       )}
       <div className="grid gap-3 sm:grid-cols-2">
         <TextSetting
@@ -313,6 +328,17 @@ function SwitchSetting({
         { value: "off", label: "Off" },
       ]}
     />
+  );
+}
+
+/** A non-owner's read-only view of a role's saved permission mode. */
+function PermissionReadOnly({ saved }: { saved: string | null }) {
+  return (
+    <div className="flex flex-col gap-1 text-muted-foreground">
+      <p className="font-medium text-foreground">Permission mode</p>
+      <p>Saved: {saved ?? "inherited"}</p>
+      <p>Only the project owner can change this.</p>
+    </div>
   );
 }
 

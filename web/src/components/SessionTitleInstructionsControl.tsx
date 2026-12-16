@@ -7,6 +7,7 @@ import {
   getSessionTitleInstructions,
   saveSessionTitleInstructions,
 } from "@/lib/sessionTitleInstructionsApi";
+import { isSupersededWrite } from "@/lib/supersededWrite";
 import { cn } from "@/lib/utils";
 import { SettingsEntryLabel, SettingsItem } from "@/pages/settings/search/SettingsItem";
 import { SESSION_TITLE_INSTRUCTIONS_ENTRY } from "@/pages/settings/search/catalog/general";
@@ -68,6 +69,8 @@ export function SessionTitleInstructionsControl() {
         result.instructions ? "Title instructions saved" : "Title instructions cleared",
       );
     } catch (error) {
+      // A newer save, maybe from a reopened Settings, replaced this one while it waited out a 429.
+      if (isSupersededWrite(error)) return;
       const reason = error instanceof Error ? error.message : String(error);
       toast.error(`Couldn't save title instructions: ${reason}`);
     } finally {

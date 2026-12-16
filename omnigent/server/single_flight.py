@@ -20,12 +20,19 @@ SINGLE_FLIGHT_ENV = "OMNIGENT_POLL_SINGLE_FLIGHT"
 HOT_POLL_ROUTES: tuple[re.Pattern[str], ...] = tuple(
     re.compile(pattern)
     for pattern in (
+        r"^/health$",
+        r"^/v1/hosts$",
+        r"^/v1/hosts/[^/]+$",
         r"^/v1/projects/[^/]+$",
         r"^/v1/projects/[^/]+/identities$",
         r"^/v1/projects/[^/]+/tickets$",
         r"^/v1/projects/[^/]+/tickets/(summary|stages|lanes|counts)$",
+        r"^/v1/scheduled-tasks/[^/]+/(runs|run-steps|run-pull-requests|run-stats)$",
+        r"^/v1/workflows/[^/]+/runs$",
+        r"^/v1/workflows/[^/]+/runs/[^/]+/descendant_runs$",
         r"^/v1/sessions$",
         r"^/v1/sessions/[^/]+$",
+        r"^/v1/sessions/[^/]+/(child_sessions|descendants|agent_costs)$",
         r"^/v1/sessions/[^/]+/labels$",
         r"^/v1/sessions/[^/]+/resources/environments/[^/]+/changes$",
         r"^/v1/sessions/[^/]+/resources/github/changes$",

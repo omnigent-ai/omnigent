@@ -30,7 +30,9 @@ from omnigent.entities import USER_SESSION_TITLE_MAX_CHARS, Conversation
 from omnigent.entities.pagination import PagedList
 from omnigent.harnesses.opencode_native.app_server import OpenCodeNativeServer
 from omnigent.runner import create_runner_app
+from omnigent.runtime import pending_inputs
 from omnigent.server.routes import sessions as sessions_module
+from omnigent.server.startup_inputs import SENT_AT_LABEL
 from omnigent.spec.types import AgentSpec
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store import SIDE_CHAT_LABEL_KEY
@@ -497,6 +499,38 @@ def test_side_chat_reread_skipped_when_page_hides_no_side_chats() -> None:
     assert (page.first_id, page.last_id, page.has_more) == ("only", "only", True)
 
 
+def test_side_chat_reread_skipped_when_store_returns_short_page() -> None:
+    """A store-bounded page with a side chat is read exactly once."""
+    from omnigent.server.routes.sessions import routes_core
+
+    def conversation(conversation_id: str, *, side_chat: bool = False) -> Conversation:
+        labels = {SIDE_CHAT_LABEL_KEY: "1"} if side_chat else {}
+        return Conversation(
+            id=conversation_id,
+            created_at=1,
+            updated_at=1,
+            root_conversation_id=conversation_id,
+            labels=labels,
+        )
+
+    bounded = PagedList(
+        data=[conversation("kept"), conversation("hidden", side_chat=True)],
+        first_id="kept",
+        last_id="hidden",
+        has_more=True,
+    )
+    limits: list[int] = []
+
+    def read_page(limit: int) -> PagedList[Conversation]:
+        limits.append(limit)
+        return bounded
+
+    page = routes_core._list_page_without_side_chats(read_page, 3, allow_reread=True)
+    assert limits == [3]
+    assert [conv.id for conv in page.data] == ["kept"]
+    assert (page.first_id, page.last_id, page.has_more) == ("kept", "hidden", True)
+
+
 def test_side_chat_reread_stops_when_wider_read_hides_no_new_side_chats() -> None:
     """A wider read that comes back short without new side chats ends the re-reads."""
     from omnigent.server.routes.sessions import routes_core
@@ -640,6 +674,28 @@ async def test_get_session_survives_agent_row_read_failure(
     assert body["harness"] == "pi"
     assert body.get("agent_name") is None
     assert body.get("llm_model") is None
+
+
+async def test_get_session_reports_input_dropped_past_the_cap(
+    client: httpx.AsyncClient,
+    session_id: str,
+) -> None:
+    """Three messages past the cap are counted in the snapshot, and a drain clears the count."""
+    cap = pending_inputs._MAX_ENTRIES_PER_CONVERSATION
+    try:
+        for i in range(cap + 3):
+            pending_inputs.record(session_id, [{"type": "input_text", "text": f"m{i}"}])
+        resp = await client.get(f"/v1/sessions/{session_id}")
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["dropped_pending_inputs"] == 3
+        assert len(body["pending_inputs"]) == cap
+        # Draining the queue through a resolve path clears the count without another access.
+        while pending_inputs.resolve_oldest(session_id) is not None:
+            pass
+        assert pending_inputs.dropped_count(session_id) == 0
+    finally:
+        pending_inputs.reset_for_tests()
 
 
 _OWNER = {"X-Forwarded-Email": "owner@example.test"}
@@ -1742,6 +1798,37 @@ async def test_native_clear_replacement_of_a_muted_session_stays_muted(
     assert "omnigent.muted" not in replacement.labels
 
 
+async def test_native_clear_replacement_drops_the_send_time_label(
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """A ``/clear`` snapshot hides the send time; a create still carrying one succeeds."""
+    from omnigent.native._native_supersession import clear_replacement_create_body
+
+    store = SqlAlchemyConversationStore(db_uri)
+    agent = await create_test_agent(client, name="clear-send-time")
+    source_id = agent["_session_id"]
+    store.set_labels(source_id, {SENT_AT_LABEL: f"item_1:{time.time()}"})
+    old = (await client.get(f"/v1/sessions/{source_id}")).json()
+    assert SENT_AT_LABEL not in old["labels"]
+
+    body = clear_replacement_create_body(old, agent_id=agent["id"], labels=dict(old["labels"]))
+    response = await client.post("/v1/sessions", json=body)
+    assert response.status_code == 201, response.text
+    replacement = store.get_conversation(response.json()["id"])
+    assert replacement is not None
+    assert SENT_AT_LABEL not in replacement.labels
+
+    # A snapshot from a server that still exposed the key copies it into the create body.
+    stale = {**old, "labels": {**old["labels"], SENT_AT_LABEL: f"item_2:{time.time()}"}}
+    body = clear_replacement_create_body(stale, agent_id=agent["id"], labels=dict(stale["labels"]))
+    response = await client.post("/v1/sessions", json=body)
+    assert response.status_code == 201, response.text
+    stale_replacement = store.get_conversation(response.json()["id"])
+    assert stale_replacement is not None
+    assert SENT_AT_LABEL not in stale_replacement.labels
+
+
 async def test_create_rejects_client_supplied_per_user_mute_key(
     client: httpx.AsyncClient,
 ) -> None:
@@ -1806,6 +1893,27 @@ async def test_patch_rejects_client_supplied_side_chat_thread_id_label(
     conv = conv_store.get_conversation(session_id)
     assert conv is not None
     assert "omnigent.codex_native.subagent_thread_id" not in conv.labels
+
+
+async def test_patch_rejects_client_supplied_startup_send_time_label(
+    client: httpx.AsyncClient,
+    session_id: str,
+    db_uri: str,
+) -> None:
+    """``omnigent.startup.sent`` records when a saved input was last sent, and the drain
+    holds later inputs behind it. A client seed could hold a session's queue, so the
+    label must be rejected and nothing persisted."""
+    conv_store = SqlAlchemyConversationStore(db_uri)
+
+    resp = await client.patch(
+        f"/v1/sessions/{session_id}",
+        json={"labels": {SENT_AT_LABEL: "item:1797028163"}},
+        headers={"Content-Type": "application/json"},
+    )
+    assert resp.status_code == 400
+    conv = conv_store.get_conversation(session_id)
+    assert conv is not None
+    assert SENT_AT_LABEL not in conv.labels
 
 
 async def test_patch_rejects_client_supplied_archived_at_label(
