@@ -3238,6 +3238,61 @@ describe("fetchPinnedConversations partial results", () => {
       queryClient.clear();
     }
   });
+
+  it("backs off repeated partial pin reads and resets after recovering both scopes", async () => {
+    vi.useFakeTimers();
+    const client = new QueryClient();
+    onTestFinished(() => {
+      client.clear();
+      vi.useRealTimers();
+    });
+    let sharedDown = true;
+    fetchMock.mockImplementation(async (url: string) => {
+      if (!url.includes("pinned=true")) return mockResponse({});
+      const shared = url.includes("visibility=shared");
+      if (shared && sharedDown) return mockResponse({}, { ok: false, status: 500 });
+      return mockResponse({ data: [pinnedRow(shared ? "conv_s" : "conv_a")] });
+    });
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client }, children);
+    renderHook(() => usePinnedConversations(), { wrapper });
+    const pins = () => client.getQueryData<PinnedConversationsResult>(PINNED_CONVERSATIONS_KEY);
+    const advance = async (ms: number, expectedReads: number) => {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(ms);
+      });
+      const reads = fetchMock.mock.calls.filter(([url]) => String(url).includes("pinned=true"));
+      expect(reads).toHaveLength(expectedReads);
+    };
+
+    await advance(5_000, 4);
+    expect(pins()?.conversations.map((row) => row.id)).toEqual(["conv_a"]);
+    await advance(5_000, 4);
+    // Live patches to the surviving rows must not postpone the missing scope's retry.
+    client.setQueryData(PINNED_CONVERSATIONS_KEY, pins());
+    await advance(5_000, 6);
+    await advance(20_000, 8);
+
+    // A full failure leaves the last partial result in the cache.
+    const failure = mockResponse({}, { ok: false, status: 400 });
+    fetchMock.mockResolvedValueOnce(failure).mockResolvedValueOnce(failure);
+    await advance(29_999, 8);
+    await advance(1, 10);
+    expect(pins()?.partial).toBe(true);
+    sharedDown = false;
+    await advance(29_999, 10);
+    await advance(1, 12);
+    expect(
+      pins()
+        ?.conversations.map((row) => row.id)
+        .sort(),
+    ).toEqual(["conv_a", "conv_s"]);
+    await advance(60_000, 12);
+
+    sharedDown = true;
+    await client.invalidateQueries({ queryKey: PINNED_CONVERSATIONS_KEY });
+    await advance(5_000, 16);
+  });
 });
 
 describe("useStopSession invalidation", () => {

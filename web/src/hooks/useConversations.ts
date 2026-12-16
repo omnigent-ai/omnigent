@@ -2067,6 +2067,8 @@ export { PINNED_LABEL_KEY };
 // would be swept into those loops — the throw aborted the toggle's cache patch,
 // so a pinned row didn't move until a refetch. A sibling key keeps it isolated.
 export const PINNED_CONVERSATIONS_KEY = ["pinned-conversations"] as const;
+const PINNED_STALE_MS = 30_000;
+const PINNED_RETRY_MS = 5_000;
 
 /**
  * Result of the pinned-session query. `conversations` includes authorized
@@ -2096,6 +2098,8 @@ export interface PinnedConversationsResult {
    * instead so the query's retry policy and error UI apply.
    */
   partial?: boolean;
+  /** Last partial read, independent of live updates to the cached rows. */
+  partialRetry?: { readAt: number; delayMs: number };
 }
 
 /**
@@ -2240,7 +2244,14 @@ export function usePinnedConversations(sharedEnabled = true, limit = sidebarConf
   const query = useQuery<PinnedConversationsResult>({
     queryKey: PINNED_CONVERSATIONS_KEY,
     retry: retryListFetch,
-    queryFn: () => fetchPinnedConversations(sharedEnabled, limit),
+    queryFn: async ({ client, queryKey }) => {
+      const pins = await fetchPinnedConversations(sharedEnabled, limit);
+      if (!pins.partial) return pins;
+      // A partial result counts as a success, so the normal retry policy never runs.
+      const previous = client.getQueryData<PinnedConversationsResult>(queryKey)?.partialRetry;
+      const delayMs = previous ? Math.min(previous.delayMs * 2, PINNED_STALE_MS) : PINNED_RETRY_MS;
+      return { ...pins, partialRetry: { readAt: Date.now(), delayMs } };
+    },
     select: (data) =>
       sharedEnabled
         ? data
@@ -2248,11 +2259,18 @@ export function usePinnedConversations(sharedEnabled = true, limit = sidebarConf
             ...data,
             conversations: filterSessionScope(data.conversations, "mine", viewerId),
           },
-    staleTime: 30_000,
-    // A partial result is a success with a scope missing, so the retry policy
-    // never ran for the failed scope — keep refetching (briefly paused) until
-    // the full set lands, instead of silently hiding that scope's pins.
-    refetchInterval: (q) => (q.state.data?.partial ? 5_000 : false),
+    staleTime: PINNED_STALE_MS,
+    refetchInterval: ({ state }) => {
+      if (!state.data?.partial) return false;
+      const retry = state.data.partialRetry;
+      if (!retry) return PINNED_RETRY_MS;
+      if (state.fetchStatus !== "idle") return false;
+      // Live patches reset the timer. Only a network read (including a full failure)
+      // should move the deadline for recovering the missing scope.
+      const lastRead = Math.max(retry.readAt, state.errorUpdatedAt);
+      const elapsed = Math.max(0, Date.now() - lastRead);
+      return Math.max(1, retry.delayMs - elapsed);
+    },
   });
   const { refetch } = query;
   const previousSharedEnabled = useRef(sharedEnabled);
