@@ -1538,16 +1538,34 @@ async def test_the_owner_cache_serves_only_when_the_provider_attests_the_write_f
     assert answer.json()["result"]["value"] == {"title": seen}
 
 
+class _UnknownFor(_Ownership):
+    """Owns every space but those in ``unknown``, whose ownership it cannot tell."""
+
+    def __init__(self) -> None:
+        super().__init__(True, attested=True)
+        self.unknown: set[str] = set()
+
+    def owns(self, space_id: str) -> bool | None:
+        self.asked.append(space_id)
+        return None if space_id in self.unknown else self.answer
+
+
+@pytest.mark.parametrize("first_after_return", ["a-read", "a-refused-write"])
 async def test_withdrawn_attestation_stops_cached_serving_until_a_warm_up_after_it_returns(
-    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    stores: SimpleNamespace,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    first_after_return: str,
 ) -> None:
     # The warm-up is shorter than an entry's max age, so only the drop when attestation returns
-    # keeps a space nobody read while it was withdrawn from serving its old value.
+    # keeps a space nobody read while it was withdrawn from serving its old value. The first
+    # request after it returns may be a write refused because its own space's owner is unknown:
+    # the drop it carries still runs, with the epoch unchanged and with a higher one.
     from omnigent.server import spaces as spaces_routes
 
     offset = _shifted_clock(monkeypatch)
     monkeypatch.setattr(spaces_routes, "SPACE_OWNER_FLAG_WARMUP_SECONDS", 10.0)
-    owner = _Ownership(True, attested=True)
+    owner = _UnknownFor()
     owner_app = _app(
         stores, tmp_path / "owner", features="spaces,space_owner_cache", ownership=owner
     )
@@ -1560,7 +1578,11 @@ async def test_withdrawn_attestation_stops_cached_serving_until_a_warm_up_after_
             transport=httpx.ASGITransport(app=other_app), base_url="http://test"
         ) as other,
     ):
-        spaces = {"read": await _published(owned), "untouched": await _published(owned)}
+        spaces = {
+            "read": await _published(owned),
+            "untouched": await _published(owned),
+            "unknown": await _published(owned),
+        }
         offset[0] += 11  # the first warm-up is over
         records: dict[str, dict] = {}
         for which, space in spaces.items():
@@ -1597,6 +1619,18 @@ async def test_withdrawn_attestation_stops_cached_serving_until_a_warm_up_after_
             assert replaced.status_code == 200, replaced.text
             record["version"] = replaced.json()["result"]["version"]
 
+        async def first_request_after_return() -> None:
+            if first_after_return == "a-read":
+                return
+            unknown = spaces["unknown"]["id"]
+            owner.unknown.add(unknown)
+            refused = await owned.patch(
+                f"/v1/spaces/{unknown}", json={"name": "Renamed"}, headers=_as(ALICE)
+            )
+            owner.unknown.discard(unknown)
+            assert refused.status_code == 503, refused.text
+            assert refused.json()["error"]["details"]["reason"] == "ownership_unknown"
+
         await read()  # the owner caches v1 of both spaces
         await read("untouched")
         await write_elsewhere("v2")
@@ -1605,6 +1639,7 @@ async def test_withdrawn_attestation_stops_cached_serving_until_a_warm_up_after_
         assert await read() == {"title": "v2"}  # withdrawn: read from the store
         await write_elsewhere("u2", "untouched")  # a write the owner never sees
         owner.attested = True  # attestation returns and restarts the warm-up
+        await first_request_after_return()
         assert await read() == {"title": "v2"}
         await write_elsewhere("v3")
         assert await read() == {"title": "v3"}  # still uncached during the warm-up
@@ -1624,6 +1659,7 @@ async def test_withdrawn_attestation_stops_cached_serving_until_a_warm_up_after_
         await write_elsewhere("v5")
         owner.epoch += 1
         owner.attested = True
+        await first_request_after_return()
         assert await read() == {"title": "v5"}
         await write_elsewhere("v6")
         assert await read() == {"title": "v6"}  # uncached during the new warm-up
