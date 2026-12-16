@@ -1083,6 +1083,10 @@ class ConversationStore(ABC):
         """
         ...
 
+    def get_parent_launch_context(self, parent: Conversation) -> tuple[Conversation, Agent | None]:
+        """Refresh the authorized parent's inference snapshot with its agent when available."""
+        return parent, None
+
     @abstractmethod
     def find_conversation_by_external_session_id(
         self,

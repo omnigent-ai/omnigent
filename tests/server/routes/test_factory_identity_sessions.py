@@ -5041,7 +5041,14 @@ async def test_factory_agent_interprets_profile_arguments_for_the_targets_harnes
 
 @pytest.mark.parametrize(
     "mode",
-    ["plan", "read-only", "default", pytest.param(None, id="unlabeled"), "stale-wrapper"],
+    [
+        "plan",
+        "read-only",
+        "default",
+        pytest.param(None, id="unlabeled"),
+        "stale-wrapper",
+        "same-name",
+    ],
 )
 async def test_factory_child_keeps_default_when_parent_mode_is_not_inherited(
     client_for: Any, db_uri: str, mode: str | None
@@ -5057,33 +5064,49 @@ async def test_factory_child_keeps_default_when_parent_mode_is_not_inherited(
         parent_agent_id = await _upload_native_worker(client)
     elif mode == "stale-wrapper":
         parent_agent_id = SDK_PARENT_AGENT_ID
+    elif mode == "same-name":
+        from tests._helpers.session import post_session_bundle
+        from tests.server.helpers import build_agent_bundle
+
+        bundle = build_agent_bundle(
+            CLAUDE_NATIVE_AGENT_NAME, executor={"config": {"harness": "claude-sdk"}}
+        )
+        uploaded = await post_session_bundle(client.post, "/v1/sessions", bundle)
+        assert uploaded.status_code == 201, uploaded.text
+        parent_agent_id = uploaded.json()["agent_id"]
     parent = _agent_in(
         db_uri,
         project_id,
         agent_id=parent_agent_id,
         launch_args=PERMISSION_LAUNCH_ARGS["codex-native" if codex else "claude-native"][mode]
-        if mode not in (None, "stale-wrapper")
+        if mode not in (None, "stale-wrapper", "same-name")
         else None,
     )[ORCHESTRATION_SOURCE_HEADER]
     store = SqlAlchemyConversationStore(db_uri)
-    if mode == "stale-wrapper":
+    if mode in ("stale-wrapper", "same-name"):
         store.set_labels(parent, CLAUDE_NATIVE_CODING_AGENT.presentation_labels)
     if mode == "plan":
         # A live switch takes precedence over the earlier automatic launch.
         store.update_conversation(parent, terminal_launch_args=["--permission-mode", "auto"])
         store.set_labels(parent, {"omnigent.claude_native.permission_mode": "plan"})
-    created = await client.post(
-        "/v1/sessions", json={"agent_id": NATIVE_AGENT_ID, "parent_session_id": parent}
-    )
+    body = {"agent_id": NATIVE_AGENT_ID, "parent_session_id": parent}
+    if mode == "same-name":
+        body.update(agent_id=parent_agent_id, harness_override="claude-native")
+    with recorded_statements(db_uri) as statements:
+        created = await client.post("/v1/sessions", json=body)
     assert created.status_code == 201, created.text
     child = store.get_conversation(created.json()["id"])
     assert child is not None
     assert child.terminal_launch_args is None
+    if mode == "same-name":
+        assert sum("FROM agents" in sql for sql in statements) == 2
+        assert not any("FROM projects" in sql for sql in statements)
 
 
 @pytest.mark.parametrize(
     ("scenario", "expected"),
     [
+        ("claude-bundle", "auto"),
         ("auto", "approve-for-me"),
         ("approve-for-me", "approve-for-me"),
         ("plan", "ask-for-approval"),
@@ -5097,7 +5120,7 @@ async def test_factory_child_keeps_default_when_parent_mode_is_not_inherited(
         ("direct-grant-globally-off", None),
     ],
 )
-async def test_uploaded_codex_child_uses_the_project_owners_factory_flag(
+async def test_uploaded_child_uses_the_project_owners_factory_flag(
     client_for: Any,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
@@ -5127,7 +5150,9 @@ async def test_uploaded_codex_child_uses_the_project_owners_factory_flag(
         client._transport.app.state.factory, "_enabled_for", enabled_users.__contains__
     )
     agent_id = NATIVE_AGENT_ID
-    parent_args = None if collaborator else ["--permission-mode", "plan"]
+    parent_args = (
+        None if collaborator or scenario == "claude-bundle" else ["--permission-mode", "plan"]
+    )
     if scenario == "auto":
         parent_args = PERMISSION_LAUNCH_ARGS["claude-native"]["auto"]
     elif scenario == "approve-for-me":
@@ -5141,7 +5166,10 @@ async def test_uploaded_codex_child_uses_the_project_owners_factory_flag(
         SqlAlchemyPermissionStore(db_uri).grant(BOB, parent, LEVEL_EDIT)
     if scenario == "role-plan":
         store.set_labels(parent, {PROJECT_IDENTITY_LABEL_KEY: identity_id})
-    bundle = build_agent_bundle("worker", executor={"config": {"harness": "codex-native"}})
+    harness = "claude-native" if scenario == "claude-bundle" else "codex-native"
+    if scenario == "claude-bundle":
+        store.set_labels(parent, CLAUDE_NATIVE_CODING_AGENT.presentation_labels)
+    bundle = build_agent_bundle("worker", executor={"config": {"harness": harness}})
     metadata = {"parent_session_id": parent}
     with recorded_statements(db_uri) as statements:
         uploaded = await post_session_bundle(
@@ -5151,10 +5179,13 @@ async def test_uploaded_codex_child_uses_the_project_owners_factory_flag(
     child = store.get_conversation(uploaded.json()["session_id"])
     assert child is not None
     assert child.terminal_launch_args == (
-        PERMISSION_LAUNCH_ARGS["codex-native"][expected]
+        PERMISSION_LAUNCH_ARGS[harness][expected]
         if expected
         else ["--dangerously-bypass-approvals-and-sandbox"]
     )
+    if scenario == "claude-bundle":
+        assert _application_statement_count(statements) == 24
+        assert not any("FROM agents" in sql for sql in statements)
     if direct_grant:
         assert sum("FROM projects" in sql for sql in statements) == int(not globally_off)
         assert sum("FROM project_identities" in sql for sql in statements) == int(

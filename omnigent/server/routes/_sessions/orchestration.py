@@ -14306,24 +14306,18 @@ def _factory_worker_launch_args(
     source: Conversation | None,
     *,
     headless: bool,
-    bound_agent: Agent | None = None,
+    source_harness: str | None,
 ) -> list[str] | None:
     """An unset SDK parent or an unlabeled parent gets no Factory default for Claude."""
     from omnigent.factory.role_launch import factory_default_launch_args
 
     if harness == "claude-native" and source is not None:
-        # Legacy labels alone cannot establish the parent's harness. Reuse the
-        # bound agent only when it is also the parent's; otherwise fail closed.
+        # A legacy wrapper must agree with the parent's own harness. The child's
+        # override and the agent's display name say nothing about that harness.
         wrapper = source.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY)
-        native = native_coding_agent_for_harness(source.harness_override)
-        if (
-            not source.harness_override
-            and wrapper
-            and bound_agent is not None
-            and source.agent_id == bound_agent.id
-            and source.sub_agent_name is None
-        ):
-            native = native_coding_agent_for_agent_name(bound_agent.name)
+        native = native_coding_agent_for_harness(
+            source.harness_override or (source_harness if wrapper else None)
+        )
         if native is None or (wrapper is not None and wrapper != native.wrapper_label):
             return None
     return factory_default_launch_args(harness, source=source, headless=headless)
@@ -15357,7 +15351,17 @@ async def _create_session_from_existing_agent(
         and _spec_leaves_permission_mode_open(sub_spec or own_spec or approval_spec)
     ):
         default_args = _factory_worker_launch_args(
-            selected_harness, worker_source, headless=sub_spec is not None, bound_agent=agent
+            selected_harness,
+            worker_source,
+            headless=sub_spec is not None,
+            source_harness=(
+                _spec_harness(root_spec)
+                if worker_source is not None
+                and worker_source.agent_id == agent.id
+                and worker_source.sub_agent_name is None
+                and root_spec is not None
+                else None
+            ),
         )
         if default_args and factory_active is None:
             factory_active = await asyncio.to_thread(
@@ -15951,6 +15955,7 @@ def _create_session_from_bundle(
     parent: Conversation | None = None,
     request: Request | None = None,
     project: Project | None = None,
+    parent_harness: str | None = None,
 ) -> CreatedSessionResponse:
     """
     Validate, store, and persist a bundled session request.
@@ -15983,6 +15988,7 @@ def _create_session_from_bundle(
         gives every upload its own row.
     :param parent: The authorized parent session row of a child upload. A
         child whose spec sets no launch args starts in its current mode.
+    :param parent_harness: Harness resolved from the authorized parent's agent.
     :param request: Request for checking a child upload's Factory project.
     :param project: Project already loaded for this upload, if any.
     :returns: Response with the new session id.
@@ -16024,7 +16030,9 @@ def _create_session_from_bundle(
         and metadata.terminal_launch_args is None
         and _spec_leaves_permission_mode_open(spec)
     ):
-        default_args = _factory_worker_launch_args(_spec_harness(spec), parent, headless=True)
+        default_args = _factory_worker_launch_args(
+            _spec_harness(spec), parent, headless=True, source_harness=parent_harness
+        )
         if default_args and _worker_factory_active(request, project, parent):
             factory_args = default_args
     if parent is not None and role_requires_approval(parent.labels):

@@ -250,6 +250,7 @@ from omnigent.server.routes._sessions.helpers import (
     _session_status_cache,
     _session_status_from_cache,
     _set_read_state,
+    _spec_harness,
     _start_managed_launch_task,
     _stop_superseded_loops,
     _surface_model_change_forward_failure,
@@ -285,6 +286,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _session_is_starting,
     _settle_orphaned_running_rows,
     _spawn_archive_stop,
+    _spec_leaves_permission_mode_open,
     _validate_session_model_selection,
     agent_home_factory_active,
     ensure_runner_connected,
@@ -2872,10 +2874,10 @@ def register_core_routes(
 
         inherited_runner_id: str | None = None
         parent_conv = None
+        factory = getattr(request.app.state, "factory", None)
         if parsed_metadata.parent_session_id is not None:
             from omnigent.factory.runtime import capture_parent_project
 
-            factory = getattr(request.app.state, "factory", None)
             with capture_parent_project(request):
                 (
                     parent_conv,
@@ -3009,12 +3011,38 @@ def register_core_routes(
 
         from omnigent.server.routes.sandbox_inference import prepare_create_inference
 
+        # Verify a Claude wrapper against the parent's spec in the same read
+        # that supplies the child's inherited inference settings.
+        inference_parent = None
+        parent_harness = None
+        if (
+            parent_conv is not None
+            and parent_conv.agent_id is not None
+            and not parent_conv.harness_override
+            and parent_conv.sub_agent_name is None
+            and parent_conv.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY)
+            == _CLAUDE_NATIVE_WRAPPER_LABEL_VALUE
+            and _spec_harness(spec) == "claude-native"
+            and parsed_metadata.terminal_launch_args is None
+            and _spec_leaves_permission_mode_open(spec)
+            and factory is not None
+            and factory.may_be_enabled()
+        ):
+            inference_parent, parent_agent = await asyncio.to_thread(
+                conversation_store.get_parent_launch_context, parent_conv
+            )
+            if parent_agent is not None:
+                parent_harness = await asyncio.to_thread(
+                    _resolve_harness, parent_conv, agent=parent_agent, agent_cache=agent_cache
+                )
+
         inference_snapshot, inference_model = await prepare_create_inference(
             request,
             parsed_metadata,
             spec,
             user_id,
             conversation_store,
+            parent=inference_parent,
             model_override=parsed_metadata.model_override,
         )
         from omnigent.models.model_catalog import spec_harness
@@ -3117,6 +3145,7 @@ def register_core_routes(
                         created_by=user_id,
                         agent_store=agent_store,
                         parent=parent_conv,
+                        parent_harness=parent_harness,
                         request=request,
                         project=project_resolution.project,
                     )
