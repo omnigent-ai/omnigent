@@ -379,7 +379,8 @@ class _TunneledWSConn:
         """
         assert self._state is not None, "recv() called before __aenter__"
         item = await self._state.inbound_queue.get()
-        self._state.buffered_bytes -= ws_item_size(item)
+        if self._state.max_buffered_bytes is not None:
+            self._state.buffered_bytes -= ws_item_size(item)
         if item is None:
             raise _connection_closed(1006, "tunnel aborted")
         tag, payload = item

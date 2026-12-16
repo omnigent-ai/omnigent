@@ -251,35 +251,38 @@ WS_ITEM_MIN_ACCOUNTED_BYTES = 256
 def ws_item_size(item: WSInboundItem) -> int:
     """Bytes one inbound item counts for against ``max_buffered_bytes``.
 
-    Payload bytes (text counted as UTF-8), at least :data:`WS_ITEM_MIN_ACCOUNTED_BYTES`.
-    Close items and the end-of-stream marker count nothing.
+    Binary payloads count their length. Text counts four bytes a character, the UTF-8
+    upper bound, so the charge is constant-time and never encodes the payload on the
+    event loop. Every item counts at least :data:`WS_ITEM_MIN_ACCOUNTED_BYTES`; close
+    items and the end-of-stream marker count nothing.
     """
     if item is None or item[0] == "close":
         return 0
     payload = item[1]
     if isinstance(payload, str):
-        return max(len(payload.encode("utf-8")), WS_ITEM_MIN_ACCOUNTED_BYTES)
-    if isinstance(payload, (bytes, bytearray)):
-        return max(len(payload), WS_ITEM_MIN_ACCOUNTED_BYTES)
-    return WS_ITEM_MIN_ACCOUNTED_BYTES
+        size = 4 * len(payload)
+    elif isinstance(payload, (bytes, bytearray)):
+        size = len(payload)
+    else:
+        size = 0
+    return max(size, WS_ITEM_MIN_ACCOUNTED_BYTES)
 
 
 def _deliver_ws_item(channel: WSChannelState, item: WSInboundItem) -> None:
     """Queue *item* on its channel, on the channel's loop, within its byte bound."""
     if channel.overflowed.is_set():
         return
-    size = ws_item_size(item)
     limit = channel.max_buffered_bytes
+    if limit is None:
+        # Unbounded channels don't account: nothing to measure, nothing to charge.
+        channel.inbound_queue.put_nowait(item)
+        return
+    size = ws_item_size(item)
     # A frame arriving at an empty queue is admitted whatever its size: a fresh attach's
     # seed (the pane's screen and retained history) can be one large frame, and rejecting
     # it would make every reattach fail the same way. It stays bounded by the tunnel's
     # maximum message size, and the next frame overflows the bound unless it's consumed.
-    if (
-        limit is not None
-        and size
-        and channel.buffered_bytes
-        and channel.buffered_bytes + size > limit
-    ):
+    if size and channel.buffered_bytes and channel.buffered_bytes + size > limit:
         # The consumer can't keep up (a frozen or slow viewer). Holding more only grows
         # this process; drop the backlog and end the channel so the viewer resyncs.
         while not channel.inbound_queue.empty():

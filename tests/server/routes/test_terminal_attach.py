@@ -1098,7 +1098,10 @@ async def test_a_frozen_viewer_that_fell_behind_is_reset_not_closed_behind_its_b
         url = f"ws://127.0.0.1:{port}{_TERMINAL_URL_PATH}"
         async with connect(url, max_size=None, max_queue=1) as ws:
             await runner.wait_for_attach()
-            # The viewer takes nothing while the pane floods, as a frozen tab does.
+            # The relay is sending: one frame reaches the viewer before it freezes.
+            runner.pour(64 * 1024)
+            await asyncio.wait_for(ws.recv(), timeout=budget(10.0))
+            # Then the viewer takes nothing while the pane floods, as a frozen tab does.
             runner.pour(_FALL_BEHIND_BYTES)
             await asyncio.sleep(1.0)
             assert runner.channel.overflowed.is_set(), "the flood never reached the bound"
@@ -1130,6 +1133,9 @@ async def test_without_the_reset_hook_a_viewer_that_fell_behind_gets_a_1013_clos
         url = f"ws://127.0.0.1:{port}{_TERMINAL_URL_PATH}"
         async with connect(url, max_size=None, max_queue=1) as ws:
             await runner.wait_for_attach()
+            # The relay is sending: one frame reaches the viewer before it freezes.
+            runner.pour(64 * 1024)
+            await asyncio.wait_for(ws.recv(), timeout=budget(10.0))
             runner.pour(_FALL_BEHIND_BYTES)
             await asyncio.sleep(1.0)
             assert runner.channel.overflowed.is_set(), "the flood never reached the bound"
