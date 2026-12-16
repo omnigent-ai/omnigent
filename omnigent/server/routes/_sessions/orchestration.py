@@ -14300,11 +14300,29 @@ def _factory_project_active(factory: Any, project_id: str | None) -> bool:
     return project is not None and factory.project_active(project)
 
 
+def _factory_worker_launch_args(
+    harness: str | None, source: Conversation | None, *, headless: bool
+) -> list[str] | None:
+    """Keep Claude's previous fallback when the source may have an SDK-only mode."""
+    from omnigent.factory.role_launch import factory_default_launch_args
+
+    if harness == "claude-native" and source is not None:
+        # An SDK spec can set a restrictive mode without native labels or arguments.
+        wrapper = source.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY)
+        native = (
+            native_coding_agent_for_harness(source.harness_override)
+            if source.harness_override
+            else native_coding_agent_for_wrapper_label(wrapper)
+        )
+        if native is None:
+            return None
+    return factory_default_launch_args(harness, source=source, headless=headless)
+
+
 def _worker_factory_active(
     request: Request,
     project: Project | None,
     parent: Conversation | None,
-    caller_id: str | None,
 ) -> bool:
     """Use the resolved project or the child's existing scope, without walking ancestry."""
     factory = getattr(request.app.state, "factory", None)
@@ -14322,7 +14340,8 @@ def _worker_factory_active(
     if project_id in owners:
         # Access through a project already checked its opt-in and Lead. Recheck the live flag.
         return factory.enabled_for(owners[project_id])
-    return factory.enabled_for(caller_id) and _factory_project_active(factory, project_id)
+    # A direct session grant can authorize the parent without loading its project.
+    return _factory_project_active(factory, project_id)
 
 
 def agent_home_factory_active(request: Request) -> bool:
@@ -15134,16 +15153,8 @@ async def _create_session_from_existing_agent(
 
     # Native-terminal pass-through args.
     #
-    # Named sub-agent creates (``body.sub_agent_name`` set) DERIVE these
-    # from the trusted, server-loaded sub-spec only — any caller-supplied
-    # ``body.terminal_launch_args`` is ignored. This is the YOLO seam:
-    # claude-native maps ``permission_mode`` to ``--permission-mode``,
-    # codex-native defaults to full bypass
-    # (``--dangerously-bypass-approvals-and-sandbox``), and cursor-native
-    # defaults to ``--yolo`` so a headless worker can edit/run unattended
-    # without stalling on native approval prompts (opt out with
-    # ``yolo: false``). A caller cannot inject launch wiring by smuggling
-    # args through the spawn body.
+    # A named worker takes launch args only from its trusted sub-spec. Defer its
+    # headless defaults until Factory has had a chance to choose a safer mode.
     #
     # Sessions that resolve their own agent (top-level sessions and the
     # manual Add Agent child flow where ``sub_agent_name`` is null) keep
@@ -15158,19 +15169,7 @@ async def _create_session_from_existing_agent(
     sub_spec: AgentSpec | None = None
     if body.sub_agent_name:
         sub_spec = selection_spec
-        try:
-            validated_launch_args = (
-                _derive_terminal_launch_args_from_spec(
-                    sub_spec, headless_defaults=not approval_required
-                )
-                if sub_spec is not None and _spec_harness(sub_spec) == selected_harness
-                else None
-            )
-        except ValueError as exc:
-            raise OmnigentError(
-                f"invalid terminal_launch_args in sub-agent spec: {exc}",
-                code=ErrorCode.INVALID_INPUT,
-            ) from exc
+        validated_launch_args = None
     elif body.permission_mode is not None:
         validated_launch_args = permission_launch_args
     else:
@@ -15345,15 +15344,30 @@ async def _create_session_from_existing_agent(
         and creator_launch_options is None
         and _spec_leaves_permission_mode_open(sub_spec or own_spec or approval_spec)
     ):
-        from omnigent.factory.role_launch import factory_default_launch_args
-
-        default_args = factory_default_launch_args(selected_harness, source=worker_source)
+        default_args = _factory_worker_launch_args(
+            selected_harness, worker_source, headless=sub_spec is not None
+        )
         if default_args and factory_active is None:
             factory_active = await asyncio.to_thread(
-                _worker_factory_active, request, launch_project, _parent_for_routing, user_id
+                _worker_factory_active, request, launch_project, _parent_for_routing
             )
         if factory_active:
             validated_launch_args = default_args
+
+    if (
+        sub_spec is not None
+        and validated_launch_args is None
+        and _spec_harness(sub_spec) == selected_harness
+    ):
+        try:
+            validated_launch_args = _derive_terminal_launch_args_from_spec(
+                sub_spec, headless_defaults=not approval_required
+            )
+        except ValueError as exc:
+            raise OmnigentError(
+                f"invalid terminal_launch_args in sub-agent spec: {exc}",
+                code=ErrorCode.INVALID_INPUT,
+            ) from exc
 
     if approval_required or inherits_factory_mode:
         from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
@@ -15987,7 +16001,7 @@ def _create_session_from_bundle(
         )
         metadata = metadata.model_copy(update={"reasoning_effort": seeded_effort})
 
-    from omnigent.factory.role_launch import factory_default_launch_args, role_requires_approval
+    from omnigent.factory.role_launch import role_requires_approval
 
     if metadata.parent_session_id is not None and parent is None:
         parent = conversation_store.get_conversation(metadata.parent_session_id)
@@ -15998,10 +16012,8 @@ def _create_session_from_bundle(
         and metadata.terminal_launch_args is None
         and _spec_leaves_permission_mode_open(spec)
     ):
-        default_args = factory_default_launch_args(
-            _spec_harness(spec), source=parent, headless=True
-        )
-        if default_args and _worker_factory_active(request, project, parent, created_by):
+        default_args = _factory_worker_launch_args(_spec_harness(spec), parent, headless=True)
+        if default_args and _worker_factory_active(request, project, parent):
             factory_args = default_args
     if parent is not None and role_requires_approval(parent.labels):
         from omnigent.factory.agent_rules import role_spec_launch_args

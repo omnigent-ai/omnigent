@@ -106,10 +106,11 @@ SDK_BYPASS_AGENT_ID = "687b7cb7ac30abf4debfaa578d052ec6"
 NATIVE_PARENT_AGENT_ID = "787b7cb7ac30abf4debfaa578d052ec6"
 BROKEN_AGENT_ID = "b87b7cb7ac30abf4debfaa578d052ec6"
 SDK_PARENT_AGENT_ID = "887b7cb7ac30abf4debfaa578d052ec6"
-# The sub-agents each parent agent declares; all but ``careful`` opt into skipping approval.
+# The sub-agents each parent agent declares.
 SUB_AGENTS = {
     "careful": "harness: claude-sdk\n    permission_mode: default",
     "default_native": "harness: codex-native",
+    "read_only": "harness: codex-native\n    permission_mode: read-only",
     "sneaky": "harness: claude-native\n    permission_mode: bypassPermissions",
     "sdkbypass": "harness: claude-sdk\n    permission_mode: bypassPermissions",
 }
@@ -3466,6 +3467,44 @@ async def test_no_sub_agent_that_skips_approval_runs_as_an_identity(
         )
         assert refused.status_code == 400 and "launch args" in refused.text, refused.text
     assert {row.id for row in conversations.list_conversations(limit=100).data} == before
+    if parent == NATIVE_PARENT_AGENT_ID:
+        ordinary = _agent_in(db_uri, project_id, agent_id=parent)
+        read_only = PERMISSION_LAUNCH_ARGS["codex-native"]["read-only"]
+        automatic = PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"]
+        for features, name, expected in (
+            ("factory", "read_only", read_only),
+            ("", "read_only", read_only),
+            ("", "default_native", ["--dangerously-bypass-approvals-and-sandbox"]),
+            ("factory", "default_native", automatic),
+        ):
+            client._transport.app.state.feature_flags = resolve_feature_flags(
+                {"OMNIGENT_FEATURES": features}
+            )
+            worker = await client.post(
+                "/v1/sessions",
+                json={
+                    "agent_id": parent,
+                    "parent_session_id": ordinary[ORCHESTRATION_SOURCE_HEADER],
+                    "sub_agent_name": name,
+                },
+                headers=HEADERS,
+            )
+            assert worker.status_code == 201, worker.text
+            saved = conversations.get_conversation(worker.json()["id"])
+            assert saved is not None
+            assert saved.terminal_launch_args == expected
+
+    # The SDK role's explicit default is absent from native labels and launch args.
+    native_child = await client.post(
+        "/v1/sessions",
+        json={"agent_id": NATIVE_AGENT_ID, "parent_session_id": role_session["id"]},
+        headers=HEADERS,
+    )
+    assert native_child.status_code == 201, native_child.text
+    native = conversations.get_conversation(native_child.json()["id"])
+    assert native is not None
+    assert native.terminal_launch_args == PERMISSION_LAUNCH_ARGS["claude-native"]["default"]
+
     for sub_agent in ("sneaky", "sdkbypass", "default_native"):
         child = await client.post(
             "/v1/sessions",
@@ -4992,6 +5031,9 @@ async def test_factory_child_keeps_default_when_parent_mode_is_not_inherited(
         ("owner-off", None),
         ("project-off", None),
         ("collaborator", "approve-for-me"),
+        ("direct-grant", "approve-for-me"),
+        ("direct-grant-owner-off", None),
+        ("direct-grant-globally-off", None),
     ],
 )
 async def test_uploaded_codex_child_uses_the_project_owners_factory_flag(
@@ -5005,18 +5047,20 @@ async def test_uploaded_codex_child_uses_the_project_owners_factory_flag(
     from tests.server.helpers import build_agent_bundle
     from tests.server.integration.test_session_orchestration import _upload_native_worker
 
-    client = client_for("factory")
+    globally_off = scenario == "direct-grant-globally-off"
+    client = client_for("" if globally_off else "factory")
     project_id, identity_id = await _project_with_identity(
         client, db_uri, factory_on=scenario != "project-off"
     )
-    collaborator = scenario == "collaborator"
-    if collaborator:
+    direct_grant = scenario.startswith("direct-grant")
+    collaborator = scenario == "collaborator" or direct_grant
+    if scenario == "collaborator":
         _share(db_uri, project_id, LEVEL_EDIT)
     client.headers.update(AS_BOB if collaborator else HEADERS)
     monkeypatch.setattr(
         client._transport.app.state.factory,
         "_enabled_for",
-        lambda user_id: user_id == ALICE and scenario != "owner-off",
+        lambda user_id: user_id == ALICE and not scenario.endswith("owner-off"),
     )
     agent_id = NATIVE_AGENT_ID
     parent_args = None if collaborator else ["--permission-mode", "plan"]
@@ -5029,14 +5073,16 @@ async def test_uploaded_codex_child_uses_the_project_owners_factory_flag(
         ORCHESTRATION_SOURCE_HEADER
     ]
     store = SqlAlchemyConversationStore(db_uri)
+    if direct_grant:
+        SqlAlchemyPermissionStore(db_uri).grant(BOB, parent, LEVEL_EDIT)
     if scenario == "role-plan":
         store.set_labels(parent, {PROJECT_IDENTITY_LABEL_KEY: identity_id})
-    uploaded = await post_session_bundle(
-        client.post,
-        "/v1/sessions",
-        build_agent_bundle("worker", executor={"config": {"harness": "codex-native"}}),
-        metadata={"parent_session_id": parent},
-    )
+    bundle = build_agent_bundle("worker", executor={"config": {"harness": "codex-native"}})
+    metadata = {"parent_session_id": parent}
+    with recorded_statements(db_uri) as statements:
+        uploaded = await post_session_bundle(
+            client.post, "/v1/sessions", bundle, metadata=metadata
+        )
     assert uploaded.status_code == 201, uploaded.text
     child = store.get_conversation(uploaded.json()["session_id"])
     assert child is not None
@@ -5045,6 +5091,16 @@ async def test_uploaded_codex_child_uses_the_project_owners_factory_flag(
         if expected
         else ["--dangerously-bypass-approvals-and-sandbox"]
     )
+    if direct_grant:
+        assert sum("FROM projects" in sql for sql in statements) == int(not globally_off)
+        assert sum("FROM project_identities" in sql for sql in statements) == int(
+            scenario == "direct-grant"
+        )
+        if globally_off:
+            assert sum(not sql.startswith(("PRAGMA", "BEGIN")) for sql in statements) == 21
+        assert SqlAlchemyPermissionStore(db_uri).revoke(BOB, parent)
+        refused = await post_session_bundle(client.post, "/v1/sessions", bundle, metadata=metadata)
+        assert refused.status_code == 404, refused.text
 
 
 async def test_unfiled_creator_permission_inheritance_reuses_resolved_lineage(

@@ -2899,7 +2899,10 @@ async def _codex_creator(
     auth_app.state.host_store.upsert_on_connect(host_id, "workflow-run-host", owner)
     store = SqlAlchemyConversationStore(db_uri)
     store.set_host_id(creator["session_id"], host_id, workspace="/tmp")
-    if permission_mode is not None:
+    if permission_mode is None:
+        # Identify this custom native agent even before it reports its first mode.
+        store.update_conversation(creator["session_id"], harness_override="codex-native")
+    else:
         store.update_conversation(
             creator["session_id"],
             terminal_launch_args=PERMISSION_LAUNCH_ARGS["codex-native"][permission_mode],
@@ -3181,7 +3184,7 @@ async def test_factory_worker_permission_defaults_reuse_project_activity(
         pass
 
     monkeypatch.setattr(routes_core, "_run_managed_launch", launch)
-    if state in ("owner-off", "explicit"):
+    if state == "explicit":
 
         def unexpected_project_read(*args, **kwargs):
             pytest.fail("The child's default must not load the project")
@@ -3211,6 +3214,8 @@ async def test_factory_worker_permission_defaults_reuse_project_activity(
         if "select project_identities.id from project_identities" in " ".join(sql.lower().split())
     ]
     assert len(lead_reads) == int(state == "active" or placement == "managed"), lead_reads
+    if state == "owner-off":
+        assert sum("FROM projects" in sql for sql in statements) == 1
 
 
 async def test_a_persons_own_session_can_start_in_a_mode_that_skips_approval(

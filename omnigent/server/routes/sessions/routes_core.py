@@ -2874,6 +2874,7 @@ def register_core_routes(
         if parsed_metadata.parent_session_id is not None:
             from omnigent.factory.runtime import capture_parent_project
 
+            factory = getattr(request.app.state, "factory", None)
             with capture_parent_project(request):
                 (
                     parent_conv,
@@ -2884,6 +2885,7 @@ def register_core_routes(
                     permission_store=permission_store,
                     conversation_store=conversation_store,
                     runner_router=runner_router,
+                    reuse_authorized_parent=factory is not None and factory.may_be_enabled(),
                 )
 
         sandbox_profile = await prepare_profile(
