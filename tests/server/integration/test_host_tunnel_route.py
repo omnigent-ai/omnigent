@@ -790,6 +790,7 @@ async def test_older_duplicate_host_cannot_replace_live_newer_host(
         ("diagnostics_blocked", "scope"),
         ("callback_blocked", "scope"),
         ("cleanup_blocked", "scope"),
+        ("close_hook_cancelled", "task"),
     ],
 )
 async def test_host_tunnel_cancel_during_connect_callback_cleans_up_workers(
@@ -805,6 +806,7 @@ async def test_host_tunnel_cancel_during_connect_callback_cleans_up_workers(
     store = HostStore(db_uri)
     app = FastAPI()
     entered = asyncio.Event()
+    close_hook_entered = asyncio.Event()
     cleanup_completed = asyncio.Event()
     receive_cancelled = asyncio.Event()
     real_monitoring = TunnelDiagnostics.monitoring
@@ -871,9 +873,18 @@ async def test_host_tunnel_cancel_during_connect_callback_cleans_up_workers(
         if offline_result == "callback_blocked":
             await asyncio.Event().wait()
 
+    async def on_close(_connection) -> None:
+        if offline_result == "close_hook_cancelled":
+            close_hook_entered.set()
+            await asyncio.Event().wait()
+
     app.include_router(
         create_host_tunnel_router(
-            registry, store, on_host_connect=on_connect, on_host_disconnect=on_disconnect
+            registry,
+            store,
+            on_host_connect=on_connect,
+            on_host_disconnect=on_disconnect,
+            on_connection_closed=on_close,
         ),
         prefix="/v1",
     )
@@ -917,6 +928,10 @@ async def test_host_tunnel_cancel_during_connect_callback_cleans_up_workers(
         else:
             # ASGI middleware can keep cancelling at every await during teardown.
             cancel_scopes[0].cancel()
+        if offline_result == "close_hook_cancelled":
+            # A second native cancel lands while the close hook awaits.
+            await poll_until_async(close_hook_entered.is_set, timeout_s=budget(2.0))
+            comm.future.cancel()
         # This wait catches a hang even when the cleanup scopes have no deadline.
         done, _ = await asyncio.wait({comm.future}, timeout=budget(2.0))
         assert done, "Host tunnel cleanup did not finish within the outer wait"
@@ -926,7 +941,9 @@ async def test_host_tunnel_cancel_during_connect_callback_cleans_up_workers(
         else:
             comm.future.result()
         assert cleanup_completed.is_set() == (offline_result != "diagnostics_blocked")
-        assert disconnected == [_HOST_ID]
+        # A native cancel during teardown skips the disconnect callback, as it does for any await.
+        expected_disconnected = [] if offline_result == "close_hook_cancelled" else [_HOST_ID]
+        assert disconnected == expected_disconnected
         assert all(task.done() for task in helpers)
         assert registry.get(_HOST_ID) is None
         if offline_result == "cleanup_blocked":

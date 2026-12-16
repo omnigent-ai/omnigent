@@ -665,20 +665,23 @@ def create_host_tunnel_router(
                             cleanup_tasks.append(account_probe_task)
                         for task in cleanup_tasks:
                             task.cancel()
-                        # Before the join: a cancelled recovery pass cannot reach its next enqueue.
-                        if on_connection_closed is not None:
-                            with anyio.move_on_after(
-                                _DISCONNECT_CLEANUP_TIMEOUT_S, shield=True
-                            ) as closed_scope:
-                                try:
-                                    await on_connection_closed(conn)
-                                except Exception:
-                                    _logger.exception(
-                                        "on_connection_closed failed for %s", host_id
-                                    )
-                            if closed_scope.cancel_called:
-                                _logger.warning("on_connection_closed timed out for %s", host_id)
                         try:
+                            # Runs before the join: a cancelled recovery pass cannot
+                            # reach its next enqueue.
+                            if on_connection_closed is not None:
+                                with anyio.move_on_after(
+                                    _DISCONNECT_CLEANUP_TIMEOUT_S, shield=True
+                                ) as closed_scope:
+                                    try:
+                                        await on_connection_closed(conn)
+                                    except Exception:
+                                        _logger.exception(
+                                            "on_connection_closed failed for %s", host_id
+                                        )
+                                if closed_scope.cancel_called:
+                                    _logger.warning(
+                                        "on_connection_closed timed out for %s", host_id
+                                    )
                             with anyio.move_on_after(
                                 _DISCONNECT_CLEANUP_TIMEOUT_S, shield=True
                             ) as cleanup_scope:

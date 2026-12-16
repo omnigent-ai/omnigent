@@ -7326,6 +7326,7 @@ async def _note_workspace_recreated_on_host(
 
 def _remember_relaunch_attempt(conversation_id: str, attempt: _HostLaunchAttempt) -> None:
     """Remember the latest relaunch attempt, evicting the oldest beyond the cap."""
+    # Re-insert so the dict stays newest-last; eviction from the front drops the oldest.
     _relaunch_last_attempt.pop(conversation_id, None)
     _relaunch_last_attempt[conversation_id] = attempt
     while len(_relaunch_last_attempt) > _RELAUNCH_MEMO_MAX:
