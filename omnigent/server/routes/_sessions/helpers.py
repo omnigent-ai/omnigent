@@ -13280,6 +13280,7 @@ def _latest_message_preview(
     :returns: Truncated single-line preview text, e.g.
         ``"I'll search the codebase for references…"``, or ``None``.
     """
+    probe_chars = 2 * limit_chars
     for item in items:
         if not isinstance(item.data, MessageData) or item.data.is_meta:
             continue
@@ -13288,10 +13289,17 @@ def _latest_message_preview(
             block_type = block.get("type")
             text = block.get("text")
             if block_type == "input_text" and isinstance(text, str):
-                parts.append(humanize_mention_markers(text))
+                parts.extend(humanize_mention_markers(text).split())
             elif block_type == "output_text" and isinstance(text, str):
-                parts.append(text)
-        collapsed = " ".join(" ".join(parts).split())
+                # Allow room for whitespace. Only a strictly overlong prefix
+                # proves that the rest of the reply cannot affect truncation.
+                if 0 < probe_chars < len(text):
+                    prefix = " ".join(text[:probe_chars].split())
+                    if len(prefix) > limit_chars:
+                        parts.append(prefix)
+                        break
+                parts.extend(text.split())
+        collapsed = " ".join(parts)
         if not collapsed:
             continue
         if len(collapsed) <= limit_chars:
