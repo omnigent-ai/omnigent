@@ -2001,8 +2001,11 @@ async def test_private_source_forward_preserves_manager_author_and_cap(
 async def test_private_source_continuation_refuses_lost_privacy(
     source_intake: Any, damage: str
 ) -> None:
+    from starlette.datastructures import Headers
+
     from omnigent.factory.source_intake import INTAKE_TARGET_LABEL, forwarding_destination
-    from omnigent.server.startup_inputs import _unlinked_manager_input
+    from omnigent.server.schemas import SessionEventInput
+    from omnigent.server.startup_inputs import STARTUP_LABEL, session_inputs
 
     env = source_intake
     await _fire(env, env.intake_id)
@@ -2035,17 +2038,36 @@ async def test_private_source_continuation_refuses_lost_privacy(
         env.tasks.update(task.id, base_branch="main")
     current = env.tasks.get(task.id)
     source = env.conversations.get_conversation(source_id)
-    assert _unlinked_manager_input(env.app, source)
+    inputs = session_inputs(env.app)
+    assert inputs is not None
+    entry = await inputs.enqueue(
+        source_id,
+        SessionEventInput(
+            type="message",
+            data={"role": "user", "content": [{"type": "input_text", "text": "Poll source"}]},
+        ),
+        user_id=BOB,
+        headers=Headers(),
+        first=False,
+    )
+    await inputs._deliver(env.app, source_id, entry, label_keys=(STARTUP_LABEL,))
+    assert env.conversations.get_item(source_id, entry.id).status == "failed"
     with pytest.raises(OmnigentError):
         forwarding_destination(env.factory, current, source, input_available=True)
     await _fire(env, task.id)
     assert env.launched == [(task.id, source_id)]
 
 
-async def test_private_source_preflight_bounds_repository_labels(source_intake: Any) -> None:
+async def test_private_source_preflight_bounds_repository_labels(
+    source_intake: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from starlette.datastructures import Headers
+
     from omnigent.factory.source_intake import INTAKE_SESSION_LABEL_LIMIT, require_private_task
     from omnigent.server.managed_hosts import MANAGED_REPO_LABEL_KEY
     from omnigent.server.scheduled.fire import continued_sandbox_host_id
+    from omnigent.server.schemas import SessionEventInput
+    from omnigent.server.startup_inputs import STARTUP_LABEL, session_inputs
 
     env = source_intake
     await _fire(env, env.intake_id)
@@ -2055,6 +2077,7 @@ async def test_private_source_preflight_bounds_repository_labels(source_intake: 
     env.conversations.set_host_id(
         task.session_id, continued_sandbox_host_id(task.id, task.workspace_id)
     )
+    env.conversations.set_labels(task.session_id, {STARTUP_LABEL: "ready"})
     prefix = MANAGED_REPO_LABEL_KEY + "."
     existing = len(env.conversations.get_conversation(task.session_id).labels)
     # Every physical row counts, regardless of its key's collation or suffix.
@@ -2068,16 +2091,52 @@ async def test_private_source_preflight_bounds_repository_labels(source_intake: 
     assert len(label_reads) == 1 and "LIMIT" in label_reads[0]
     bounded = [query for query in label_reads if "LIMIT" in query]
     assert len(bounded) == 1 and "key >=" not in bounded[0] and "key <" not in bounded[0]
-    env.conversations.set_labels(task.session_id, {prefix + "overflow": "ignored"})
-    with pytest.raises(OmnigentError, match="Too many intake session labels"):
-        require_private_task(env.factory, task)
-    env.conversations.delete_label(task.session_id, prefix + "overflow")
-    env.conversations.delete_label(task.session_id, "unrelated.0")
-    env.conversations.set_labels(
-        task.session_id, {prefix + "10000": "https://example.com/repository.git"}
-    )
-    with pytest.raises(OmnigentError, match="must remain private"):
-        require_private_task(env.factory, task)
+    inputs = session_inputs(env.app)
+    assert inputs is not None
+    _bind_runner(env.db_uri, task.session_id)
+    sent: list[dict[str, Any]] = []
+
+    async def deliver() -> tuple[Any, list[str]]:
+        entry = await inputs.enqueue(
+            task.session_id,
+            SessionEventInput(
+                type="message",
+                data={"role": "user", "content": [{"type": "input_text", "text": "Poll source"}]},
+            ),
+            user_id=BOB,
+            headers=Headers(),
+            first=False,
+        )
+        with recorded_statements(env.db_uri, own_work_only=True) as statements:
+            await inputs._deliver(env.app, task.session_id, entry, label_keys=(STARTUP_LABEL,))
+        return entry, [query.replace('"', "") for query in statements]
+
+    async with _fake_runner(monkeypatch, sent):
+        env.conversations.set_labels(task.session_id, {prefix + "overflow": "ignored"})
+        refused, refusal_sql = await deliver()
+        assert env.conversations.get_item(task.session_id, refused.id).status == "failed"
+        assert not sent
+        assert len([query for query in refusal_sql if "FROM conversations" in query]) == 1
+        bounded = [
+            query
+            for query in refusal_sql
+            if "FROM conversation_labels" in query and "LIMIT" in query
+        ]
+        assert len(bounded) == 1
+        env.conversations.delete_label(task.session_id, prefix + "overflow")
+        env.conversations.delete_label(task.session_id, "unrelated.0")
+        env.conversations.set_labels(
+            task.session_id, {prefix + "10000": "https://example.com/repository.git"}
+        )
+        with pytest.raises(OmnigentError, match="must remain private"):
+            require_private_task(env.factory, task)
+        env.conversations.delete_label(task.session_id, prefix + "10000")
+        env.conversations.set_labels(task.session_id, {"unrelated.0": "ignored"})
+        entry, delivery_sql = await deliver()
+        conversation_reads = [query for query in delivery_sql if "FROM conversations" in query]
+        assert len(conversation_reads) == 4, conversation_reads
+        assert len([event for event in sent if event.get("type") == "message"]) == 1
+        assert env.conversations.get_item(task.session_id, entry.id).status != "failed"
 
 
 async def test_private_source_preflight_honors_live_claude_permission_mode(

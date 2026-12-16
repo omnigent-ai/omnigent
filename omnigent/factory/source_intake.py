@@ -160,11 +160,15 @@ def _authorize_task(factory: FactoryRuntime | None, task: ScheduledTask) -> Inta
     return _authorize_project(factory, target, task.user_id)
 
 
-def fire_problem(factory: FactoryRuntime | None, task: ScheduledTask) -> tuple[str, str] | None:
+def fire_problem(
+    factory: FactoryRuntime | None, task: ScheduledTask, *, source: Conversation | None = None
+) -> tuple[str, str] | None:
     try:
         validate_task(factory, task)
         assert factory is not None
-        require_private_task(factory, task, allow_missing_session=True)
+        if source is not None and task.execution_target == "managed_sandbox":
+            source = _bounded_intake_source(factory, source)
+        require_private_task(factory, task, source=source, allow_missing_session=True)
     except OmnigentError as error:
         return error.message, "project_intake_unavailable"
     return None
@@ -193,6 +197,42 @@ def pause_unavailable_task(
             raise
 
 
+def intake_validation_label_keys() -> tuple[str, ...]:
+    """Labels required when a loaded conversation is reused for intake validation."""
+    from omnigent.server.managed_hosts import MANAGED_REPO_LABEL_KEY
+    from omnigent.server.routes._host_worktree import WORKTREE_ROOT_LABEL_KEY
+    from omnigent.stores.conversation_store import (
+        CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
+        CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
+        LAST_TASK_ERROR_CODE_LABEL_KEY,
+        LAST_TASK_ERROR_MESSAGE_LABEL_KEY,
+        SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+        SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
+    )
+
+    return (
+        INTAKE_TARGET_LABEL,
+        SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+        CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
+        CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
+        WORKTREE_ROOT_LABEL_KEY,
+        SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
+        LAST_TASK_ERROR_CODE_LABEL_KEY,
+        LAST_TASK_ERROR_MESSAGE_LABEL_KEY,
+        MANAGED_REPO_LABEL_KEY,
+    )
+
+
+def _bounded_intake_source(factory: FactoryRuntime, source: Conversation) -> Conversation:
+    assert factory.conversation_store is not None
+    labels, overflow = factory.conversation_store.get_labels_bounded(
+        source.id, limit=INTAKE_SESSION_LABEL_LIMIT
+    )
+    if overflow:
+        raise OmnigentError("Too many intake session labels", code=ErrorCode.FORBIDDEN)
+    return replace(source, labels=labels)
+
+
 def require_private_task(
     factory: FactoryRuntime,
     task: ScheduledTask,
@@ -201,7 +241,6 @@ def require_private_task(
     allow_missing_session: bool = False,
 ) -> None:
     from omnigent.factory.beta.slack_manager import usable_private_manager_session
-    from omnigent.server.managed_hosts import MANAGED_REPO_LABEL_KEY
     from omnigent.server.routes.scheduled_task_permissions import has_scheduled_task_grants
 
     permissions = factory.slack_manager_permissions
@@ -210,40 +249,14 @@ def require_private_task(
     if task.session_id is None:
         return
     if source is None and factory.conversation_store is not None:
-        from omnigent.server.routes._host_worktree import WORKTREE_ROOT_LABEL_KEY
-        from omnigent.stores.conversation_store import (
-            CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
-            CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
-            LAST_TASK_ERROR_CODE_LABEL_KEY,
-            LAST_TASK_ERROR_MESSAGE_LABEL_KEY,
-            SCHEDULED_TASK_ORIGIN_LABEL_KEY,
-            SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
-        )
-
         source = factory.conversation_store.get_conversation(
             task.session_id,
             label_keys=()
             if task.execution_target == "managed_sandbox"
-            else (
-                INTAKE_TARGET_LABEL,
-                SCHEDULED_TASK_ORIGIN_LABEL_KEY,
-                CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
-                CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
-                WORKTREE_ROOT_LABEL_KEY,
-                SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
-                LAST_TASK_ERROR_CODE_LABEL_KEY,
-                LAST_TASK_ERROR_MESSAGE_LABEL_KEY,
-                MANAGED_REPO_LABEL_KEY,
-            ),
+            else intake_validation_label_keys(),
         )
         if source is not None and task.execution_target == "managed_sandbox":
-            labels, overflow = factory.conversation_store.get_labels_bounded(
-                task.session_id,
-                limit=INTAKE_SESSION_LABEL_LIMIT,
-            )
-            if overflow:
-                raise OmnigentError("Too many intake session labels", code=ErrorCode.FORBIDDEN)
-            source.labels.update(labels)
+            source = _bounded_intake_source(factory, source)
     if source is None and allow_missing_session:
         return
     if (

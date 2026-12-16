@@ -32,7 +32,7 @@ from omnigent.entities.conversation import (
 )
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
-from omnigent.factory.source_intake import INTAKE_TARGET_LABEL
+from omnigent.factory.source_intake import INTAKE_TARGET_LABEL, intake_validation_label_keys
 from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
 from omnigent.runtime import pending_inputs
 from omnigent.server.feature_flags import Feature, factory_may_be_enabled, resolve_feature_flags
@@ -122,7 +122,7 @@ def _unlinked_manager_input(app: Any, conv: Any) -> bool:
             task is None
             or task.state != "active"
             or task.session_id != conv.id
-            or fire_problem(getattr(app.state, "factory", None), task) is not None
+            or fire_problem(getattr(app.state, "factory", None), task, source=conv) is not None
         )
     # Factory switched off while the sandbox started: the prompt is failed, and the next poll
     # with Factory on replaces the session so its first start carries any saved record.
@@ -1568,7 +1568,9 @@ class ManagedStartupInputs:
             conv = await asyncio.to_thread(
                 self.conversations.get_conversation,
                 session_id,
-                label_keys=None if label_keys is None else (*label_keys, *_MANAGER_LABELS),
+                label_keys=None
+                if label_keys is None
+                else (*label_keys, *_MANAGER_LABELS, *intake_validation_label_keys()),
             )
             current = await asyncio.to_thread(self.conversations.get_item, session_id, item.id)
             if (
