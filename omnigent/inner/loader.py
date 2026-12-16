@@ -27,6 +27,7 @@ from .policies import (
     Policy,
     PromptPolicy,
 )
+from .sandbox import has_unresolved_symlink
 from .tools import (
     AgentTool,
     CancellableFunctionTool,
@@ -206,7 +207,11 @@ def _read_contained_file(root: Path, value: str) -> str | None:
     candidate = root / value
     try:
         resolved = candidate.resolve()
-        if resolved.is_relative_to(root.resolve()) and resolved.is_file():
+        if (
+            resolved.is_relative_to(root.resolve())
+            and not has_unresolved_symlink(str(resolved))
+            and resolved.is_file()
+        ):
             return resolved.read_text()
     except OSError:
         # Path too long or invalid characters — fall through to inline text.

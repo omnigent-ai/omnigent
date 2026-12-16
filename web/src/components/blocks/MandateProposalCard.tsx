@@ -18,11 +18,12 @@ import {
   getMandateProposalState,
   listMandateProposals,
   writeErrorMessage,
-  type MandateProposal,
+  type MandateProposalsPage,
   type MandateProposalState,
   type MandateProposalStatus,
 } from "@/lib/factoryApi";
 import { copyText } from "@/lib/clipboard";
+import { partitionProposals } from "@/lib/mandateProposals";
 import { countHiddenCharacters } from "@/lib/hiddenCharacters";
 import { isRetryableRequestError } from "@/lib/queryRetry";
 import { ApiError } from "@/lib/sessionsApi";
@@ -37,32 +38,11 @@ import { FilePathAwareMessageResponse } from "./ChatMarkdown";
 import { TOOL_SURFACE_WIDTH_CLASS } from "./toolSurface";
 import { useFenceCardProject } from "./useFenceCardProject";
 
-interface ProposalsPage {
-  items: MandateProposal[];
-  next_cursor: string | null;
-}
-
 /**
- * What an older server adds to a listed proposal: it sends the stored document whole, with the
- * row's time, which a "replaced" mark moves. The document keeps the mark and when it was proposed.
+ * Where the card's proposal stands. `gone` left the pending list while shown, with no record
+ * of how.
  */
-interface StoredProposalFields {
-  proposed_ns?: unknown;
-  proposed_at?: unknown;
-  replaced_by?: unknown;
-}
-
-/** When *item* was proposed, in seconds, whatever marks it has had since. */
-function proposedAt(item: MandateProposal & StoredProposalFields): number {
-  if (typeof item.proposed_ns === "number") return item.proposed_ns / 1e9;
-  return typeof item.proposed_at === "number" ? item.proposed_at : item.updated_at;
-}
-
-/**
- * Where the card's proposal stands. `replaced` is pending with a newer pending proposal;
- * `gone` left the pending list while shown, with no record of how.
- */
-type CardState = MandateProposalState | "replaced" | "gone";
+type CardState = MandateProposalState | "gone";
 
 const STATUS_LABEL: Record<CardState, string> = {
   pending: "Waiting for review",
@@ -96,21 +76,29 @@ export function MandateProposalCard({
     queryFn: () => listMandateProposals(tracked!),
     enabled: tracked !== null,
     staleTime: 30_000,
+    // Away from the project page nothing else re-reads it, so coming back to the chat does:
+    // another viewer's outcome or a newer proposal shows without a reload.
+    refetchOnWindowFocus: true,
     retry: (failures, error) => failures < 3 && isRetryableRequestError(error),
   });
   const listed = proposals.data?.items.find((item) => item.id === proposalId);
+  // An older server still lists one its session replaced; the list sets it apart.
+  const listedReplaced = proposals.data?.replaced?.find((item) => item.id === proposalId);
+  const unlisted = listed === undefined && listedReplaced === undefined;
   const status = useQuery({
     queryKey: factoryKeys.mandateProposalState(tracked ?? "", proposalId),
     queryFn: () => getMandateProposalState(tracked!, proposalId),
     // Only a proposal that has left the pending list needs its own read.
-    enabled: tracked !== null && proposals.isSuccess && listed === undefined,
+    enabled: tracked !== null && proposals.isSuccess && unlisted,
     // A resolution never changes; a stale list can still find it pending.
     staleTime: (query) => (query.state.data?.state === "pending" ? 0 : Infinity),
     retry: (failures, error) => failures < 3 && isRetryableRequestError(error),
   });
   const client = useQueryClient();
-  // Read before the list caught up with a new proposal: read the list again.
-  const pendingButUnlisted = status.data?.state === "pending" && listed === undefined;
+  // Read before the list caught up with a new proposal: read the list again. One still stored
+  // after it was replaced reads pending, and says so.
+  const pendingButUnlisted =
+    status.data?.state === "pending" && status.data.replaced !== true && unlisted;
   useEffect(() => {
     if (pendingButUnlisted && tracked !== null)
       void client.invalidateQueries({ queryKey: factoryKeys.mandateProposals(tracked) });
@@ -119,7 +107,9 @@ export function MandateProposalCard({
   // A proposal shown waiting that then leaves with no outcome on record, such as one
   // another server resolved mid-rollout, says so rather than turning back into code.
   const [seenText, setSeenText] = useState<string | null>(null);
-  if (listed !== undefined && seenText !== listed.text) setSeenText(listed.text);
+  const shown =
+    listed ?? listedReplaced ?? (status.data?.state === "pending" ? status.data : undefined);
+  if (shown !== undefined && seenText !== shown.text) setSeenText(shown.text);
   const missing = status.error instanceof ApiError && status.error.status === 404;
 
   let cardState: CardState | null = null;
@@ -130,25 +120,15 @@ export function MandateProposalCard({
     cardState = resolution.state;
     text = resolution.text;
   } else if (listed !== undefined) {
-    // The server says whether its session has proposed since; an older server can't, and a
-    // mark can fail to save, so compare with the same session's other waiting proposals too.
-    const newer =
-      listed.replaced === true ||
-      typeof (listed as StoredProposalFields).replaced_by === "string" ||
-      (listed.source_session_id !== null &&
-        proposals.data!.items.some(
-          (item) =>
-            item.id !== listed.id &&
-            item.source_session_id === listed.source_session_id &&
-            proposedAt(item) > proposedAt(listed),
-        ));
-    cardState = newer ? "replaced" : "pending";
+    cardState = "pending";
     text = listed.text;
+  } else if (listedReplaced !== undefined) {
+    cardState = "replaced";
+    text = listedReplaced.text;
   } else if (status.data !== undefined) {
-    cardState =
-      status.data.state === "pending" && status.data.replaced === true
-        ? "replaced"
-        : status.data.state;
+    // One still stored after it was replaced reads pending and says so; unmarked, it can wait
+    // again once the newer one is resolved, so it isn't cached as resolved.
+    cardState = status.data.replaced === true ? "replaced" : status.data.state;
     text = status.data.text;
   } else if (missing && seenText !== null) {
     cardState = "gone";
@@ -156,7 +136,7 @@ export function MandateProposalCard({
   }
 
   const canAccept = known && teamAccess(owner, settings.data?.permission_level ?? 0).canManage;
-  const open = cardState === "pending" || cardState === "replaced";
+  const open = cardState === "pending";
   const current = settings.data?.mandate ?? null;
   const [editingOpen, setEditing] = useState(false);
   // Only a waiting proposal takes an edit: one replaced or resolved mid-edit closes it.
@@ -177,10 +157,15 @@ export function MandateProposalCard({
       factoryKeys.mandateProposalState(tracked, proposalId),
       { id: proposalId, state: next, text: proposed },
     );
-    client.setQueryData<ProposalsPage>(
-      factoryKeys.mandateProposals(tracked),
-      (page) => page && { ...page, items: page.items.filter((item) => item.id !== proposalId) },
-    );
+    client.setQueryData<MandateProposalsPage>(factoryKeys.mandateProposals(tracked), (page) => {
+      if (!page) return page;
+      // An older server's earlier proposal set apart as replaced by this one waits again.
+      const rest = [...page.items, ...(page.replaced ?? [])].filter(
+        (item) => item.id !== proposalId,
+      );
+      const { waiting, replaced } = partitionProposals(rest);
+      return { ...page, items: waiting, replaced };
+    });
     if (next !== "dismissed")
       void client.invalidateQueries({ queryKey: factoryKeys.settings(tracked) });
   };
@@ -220,13 +205,10 @@ export function MandateProposalCard({
   }
 
   // Nothing to show here: another session, another project, Factory off or an unknown id.
-  // A disabled read stays pending, so the state read only counts while it fetches: a failed
-  // list never enables it, and the block falls back to code.
+  // A read counts only while a request is out (`isLoading`): a disabled one, one a failed
+  // list never enables, or one paused while the browser is offline leaves the block as code.
   const loading =
-    projectLoading ||
-    (tracked !== null &&
-      (proposals.isPending ||
-        (listed === undefined && status.isPending && status.fetchStatus !== "idle")));
+    projectLoading || (tracked !== null && (proposals.isLoading || (unlisted && status.isLoading)));
   if (cardState === null && !loading) return fallback;
 
   // Once resolved, the proposed text folds away: an edited accept saved something else.
@@ -387,30 +369,26 @@ export function MandateProposalCard({
               >
                 Dismiss
               </Button>
-              {cardState === "pending" && (
-                <>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    disabled={resolve.isPending}
-                    onClick={() => {
-                      setDraft(text ?? "");
-                      setEditing(true);
-                    }}
-                  >
-                    Edit
-                  </Button>
-                  <Button
-                    type="button"
-                    size="sm"
-                    loading={resolve.isPending}
-                    onClick={() => resolve.mutate({ accept: true })}
-                  >
-                    Accept
-                  </Button>
-                </>
-              )}
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={resolve.isPending}
+                onClick={() => {
+                  setDraft(text ?? "");
+                  setEditing(true);
+                }}
+              >
+                Edit
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                loading={resolve.isPending}
+                onClick={() => resolve.mutate({ accept: true })}
+              >
+                Accept
+              </Button>
             </>
           )}
         </div>

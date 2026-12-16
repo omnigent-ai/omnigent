@@ -1108,6 +1108,7 @@ async def test_without_a_cipher_factory_settings_are_stored_in_plain_text(
     assert _stored_config(db_uri, project_id)["factory"] == {
         "enabled": True,
         "mandate": "Plain mandate.",
+        "reviewer_choice_open": True,
     }
 
 
@@ -1439,7 +1440,9 @@ async def test_a_cold_project_list_opens_sealed_settings_in_page_sized_key_calls
     assert key_service.batch_sizes == batch_sizes
     factory = {item["id"]: item["config"]["factory"] for item in listed.json()["data"]}
     expected = {
-        project_id: {"enabled": True} if outage else {"enabled": True, "mandate": mandate}
+        project_id: {"enabled": True}
+        if outage
+        else {"enabled": True, "mandate": mandate, "reviewer_choice_open": True}
         for project_id, mandate in mandates.items()
     }
     assert {project_id: factory[project_id] for project_id in mandates} == expected

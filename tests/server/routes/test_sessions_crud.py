@@ -14,7 +14,8 @@ import logging
 import signal
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
@@ -54,6 +55,20 @@ async def session_id(db_uri: str) -> str:
     agent_store.create(agent_id, name="test-agent", bundle_location="test:///bundle")
     conv = conv_store.create_conversation(agent_id=agent_id)
     return conv.id
+
+
+@contextmanager
+def _read_state_for_removal(session_id: str) -> Iterator[tuple[str, int]]:
+    """Keep lifecycle tests independent while exercising multiple viewers and sessions."""
+    other_id = f"{session_id}_other"
+    for viewer in (None, "viewer@example.test"):
+        sessions_module._set_read_state(viewer, session_id, 100, True)
+    other_revision = sessions_module._set_read_state(None, other_id, 200, False)
+    try:
+        yield other_id, other_revision
+    finally:
+        sessions_module._prune_session_read_state(session_id)
+        sessions_module._prune_session_read_state(other_id)
 
 
 # ── GET /v1/sessions (list) ─────────────────────────────────────────
@@ -309,6 +324,71 @@ async def test_list_sessions_pagination(
     assert resp.status_code == 200
     body = resp.json()
     assert len(body["data"]) == 1
+
+
+@pytest.mark.parametrize("count", [0, 30])
+@pytest.mark.usefixtures("distinct_store_clock")
+async def test_list_sessions_renders_json_ready_rows_without_reencoding(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    count: int,
+) -> None:
+    from fastapi import routing
+    from fastapi.responses import JSONResponse
+
+    agent_id = generate_agent_id()
+    SqlAlchemyAgentStore(db_uri).create(
+        agent_id, name="encoding-agent", bundle_location="test:///bundle"
+    )
+    store = SqlAlchemyConversationStore(db_uri)
+    labels = {
+        "note": 'caf\u00e9 \u2603 "quoted" \\ slash\nnew line',
+        "_sa_hidden": "omitted",
+        "_sample": "also omitted",
+        "_SA_visible": "kept",
+    }
+    created = [
+        store.create_conversation(
+            agent_id=agent_id, title=f"Review \u00e9quipe {index}", labels=labels
+        )
+        for index in range(count)
+    ]
+    encoded: list[object] = []
+    encode = routing.jsonable_encoder
+
+    def record_encoding(value: object, **kwargs: Any) -> Any:
+        encoded.append(value)
+        return encode(value, **kwargs)
+
+    # Spy on the real encoder: every extra traversal multiplies with page size.
+    monkeypatch.setattr(routing, "jsonable_encoder", record_encoding)
+    response = await client.get("/v1/sessions", params={"limit": 20})
+    assert response.status_code == 200, response.text
+    assert response.headers["content-type"] == "application/json"
+    page = response.json()
+    expected = list(reversed(created))[:20]
+    assert [row["id"] for row in page["data"]] == [conv.id for conv in expected]
+    assert page["object"] == "list"
+    assert page["first_id"] == (expected[0].id if expected else None)
+    assert page["last_id"] == (expected[-1].id if expected else None)
+    assert page["has_more"] is (count > 20)
+    assert page["page_boundary"] == (
+        {
+            "id": expected[-1].id,
+            "created_at": expected[-1].created_at,
+            "updated_at": expected[-1].updated_at,
+        }
+        if expected
+        else None
+    )
+    for row, conv in zip(page["data"], expected, strict=True):
+        assert row["title"] == conv.title
+        assert row["labels"] == {"note": labels["note"], "_SA_visible": "kept"}
+        assert "runner_id" not in row
+        assert "family" not in row
+    assert response.content == JSONResponse(page).body
+    assert encoded == []
 
 
 _SIDEBAR_LIST_PARAMS = {"order": "desc", "sort_by": "updated_at", "visibility": "mine"}
@@ -816,11 +896,16 @@ async def test_delete_session(
     client: httpx.AsyncClient,
     session_id: str,
 ) -> None:
-    """Deleting a session returns 200 with deleted: true."""
-    resp = await client.delete(f"/v1/sessions/{session_id}")
-    assert resp.status_code == 200
-    body = resp.json()
-    assert body["deleted"] is True
+    """Deleting a session removes its viewers' read state without touching other sessions."""
+    with _read_state_for_removal(session_id) as (other_id, other_revision):
+        resp = await client.delete(f"/v1/sessions/{session_id}")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["deleted"] is True
+        assert sessions_module._read_state_revision.get(session_id) is None
+        for viewer in (None, "viewer@example.test"):
+            assert sessions_module._read_state_entry(viewer, session_id) == (None, False, None)
+        assert sessions_module._read_state_entry(None, other_id) == (200, False, other_revision)
 
 
 async def test_delete_session_survives_blob_delete_failure(
@@ -1627,16 +1712,21 @@ async def test_archiving_clears_the_callers_pin(
     assert conv is not None
     assert conv.labels.get(user_key) == "1721760000000"
 
-    resp = await client.patch(
-        f"/v1/sessions/{session_id}",
-        json={"archived": True},
-        headers={"Content-Type": "application/json"},
-    )
-    assert resp.status_code == 200
-    conv = conv_store.get_conversation(session_id)
-    assert conv is not None
-    assert conv.archived is True
-    assert user_key not in conv.labels
+    with _read_state_for_removal(session_id) as (other_id, other_revision):
+        resp = await client.patch(
+            f"/v1/sessions/{session_id}",
+            json={"archived": True},
+            headers={"Content-Type": "application/json"},
+        )
+        assert resp.status_code == 200
+        conv = conv_store.get_conversation(session_id)
+        assert conv is not None
+        assert conv.archived is True
+        assert user_key not in conv.labels
+        assert sessions_module._read_state_revision.get(session_id) is None
+        for viewer in (None, "viewer@example.test"):
+            assert sessions_module._read_state_entry(viewer, session_id) == (None, False, None)
+        assert sessions_module._read_state_entry(None, other_id) == (200, False, other_revision)
 
 
 async def test_archiving_wins_over_a_same_request_pin(
