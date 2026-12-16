@@ -358,6 +358,7 @@ _TRANSIENT_TMUX_PROCESS_START_ERRNOS = frozenset(
         errno.ENFILE,
     }
 )
+_TERMINAL_LAUNCH_RETRY_DELAYS_S = (0.15, 0.3)
 
 
 class _TmuxCommandError(RuntimeError):
@@ -2070,12 +2071,27 @@ class TerminalInstance:
                         ),
                     )
             tmux_started_at = time.monotonic()
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=env,
-            )
+            proc: asyncio.subprocess.Process | None = None
+            for retry_delay_s in (*_TERMINAL_LAUNCH_RETRY_DELAYS_S, None):
+                try:
+                    proc = await asyncio.create_subprocess_exec(
+                        *cmd,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                        env=env,
+                    )
+                    break
+                except OSError as exc:
+                    if retry_delay_s is None or not _is_transient_tmux_process_start_error(exc):
+                        raise
+                    logger.warning(
+                        "tmux launch hit transient %s (errno=%s); retrying in %.2fs",
+                        type(exc).__name__,
+                        exc.errno,
+                        retry_delay_s,
+                    )
+                    await asyncio.sleep(retry_delay_s)
+            assert proc is not None
             stdout, stderr = await proc.communicate()
             self.tmux_exec_ms = round((time.monotonic() - tmux_started_at) * 1000)
             if proc.returncode != 0:
