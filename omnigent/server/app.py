@@ -2538,6 +2538,7 @@ def create_app(
     session_events: "SessionEvents | None" = None,
     role_sessions: "RoleSessions | None" = None,
     chrome_browser_profile_setup: ChromeBrowserProfileSetup | None = None,
+    mount_factory_gateway: bool = False,
 ) -> FastAPI:
     """
     Build and return the FastAPI application with all routes mounted.
@@ -2602,6 +2603,10 @@ def create_app(
         needs a managed sign-in, sent to capable hosts while the ``chrome_browser``
         feature is on. ``None`` reads ``OMNIGENT_CHROME_BROWSER_PROFILE_SETUP``
         (JSON); unset or invalid sends nothing, so hosts use their own variable.
+    :param mount_factory_gateway: Mount the Factory MCP gateway (``/v1/factory/mcp``)
+        whenever Factory exists, even if Factory reads off when the app is built. For a
+        deployment that turns Factory on per request, where nothing is known at build
+        time; each call is still refused unless Factory is on for its project's owner.
     :param automations: Whether this request's caller can use automations. A static
         bool or a zero-arg callable resolved per request; ``None`` enables them.
         When off, the ``/v1/scheduled-tasks`` routes return 404 and ``GET /v1/info``
@@ -5432,7 +5437,8 @@ def create_app(
     app.include_router(
         create_mcp_gateway_router(
             McpPolicyAdapter(conversation_store, agent_store, auth_provider, permission_store),
-            factory_enabled=app.state.factory is not None and app.state.factory.may_be_enabled(),
+            factory_enabled=app.state.factory is not None
+            and (mount_factory_gateway or app.state.factory.may_be_enabled()),
         ),
         prefix="/v1",
         tags=["mcp_gateway"],
