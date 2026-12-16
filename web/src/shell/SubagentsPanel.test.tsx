@@ -117,11 +117,13 @@ function renderPanel({
   rootSessionId = "conv_parent",
   initialEntries,
 }: RenderOptions & { initialEntries?: string[] } = {}) {
-  return render(
+  const panel = () => (
     <MemoryRouter initialEntries={initialEntries}>
       <SubagentsPanel conversationId={conversationId} rootSessionId={rootSessionId} />
-    </MemoryRouter>,
+    </MemoryRouter>
   );
+  const view = render(panel());
+  return { ...view, rerenderPanel: () => view.rerender(panel()) };
 }
 
 /** Build a full ChildSessionInfo, defaulting the fields a given test
@@ -237,7 +239,7 @@ describe("SubagentsPanel", () => {
       ["conv_b", { costUsd: null, estimated: false }],
       ["conv_c", { costUsd: 0.25, estimated: true }],
     ]);
-    const { container } = renderPanel();
+    const { container, rerenderPanel } = renderPanel();
 
     const costOf = (element: Element | null) =>
       element?.querySelector('[data-testid="subagent-cost"]')?.textContent ?? null;
@@ -245,6 +247,32 @@ describe("SubagentsPanel", () => {
     expect(costOf(childRow(container, "conv_a"))).toBe("$0.40");
     expect(costOf(childRow(container, "conv_b"))).toBeNull();
     expect(costOf(childRow(container, "conv_c"))).toBe("~$0.25");
+
+    useChildSessionsMock.mockClear();
+    agentCosts.current = new Map([["conv_c", { costUsd: 0.5, estimated: false }]]);
+    rerenderPanel();
+    expect(costOf(childRow(container, "conv_a"))).toBeNull();
+    expect(costOf(childRow(container, "conv_c"))).toBe("$0.50");
+    expect(useChildSessionsMock.mock.calls.map(([id]) => id)).toEqual(["conv_parent"]);
+  });
+
+  it("updates a child's status without redrawing its sibling or its own children", () => {
+    const sibling = childInfo({ id: "conv_b" });
+    const tree = {
+      conv_parent: [childInfo({ id: "conv_a" }), sibling],
+      conv_a: [childInfo({ id: "conv_c" })],
+    };
+    mockChildTree(tree);
+    const { container, rerenderPanel } = renderPanel();
+    expect(childRow(container, "conv_c")).toBeInTheDocument();
+
+    useChildSessionsMock.mockClear();
+    tree.conv_parent = [childInfo({ id: "conv_a", busy: true }), sibling];
+    rerenderPanel();
+
+    expect(within(childRow(container, "conv_a")).getByLabelText("Working")).toBeInTheDocument();
+    // Each rendered row reads its own child list, even when it's a leaf.
+    expect(useChildSessionsMock.mock.calls.map(([id]) => id)).toEqual(["conv_parent", "conv_a"]);
   });
 
   it("always renders a 'main' row linking to the root session", () => {
