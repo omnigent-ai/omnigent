@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import secrets
 from collections.abc import AsyncIterator, Awaitable, Callable
 
 import pytest
@@ -18,6 +19,7 @@ from omnigent.host.desktop_bridge import (
     pump_desktop_bridge,
 )
 from omnigent.host.frames import DESKTOP_TICKET_HEADER
+from omnigent.process_logging import redact_log_text
 
 _GREETING = b"RFB 003.008\n"
 
@@ -256,3 +258,12 @@ async def test_an_unreachable_vnc_server_closes_with_a_reason() -> None:
         code, reason = await asyncio.wait_for(closes.get(), 2)
 
     assert (code, reason) == (WS_CLOSE_VNC_UNREACHABLE, "VNC server not reachable")
+
+
+def test_the_ticket_header_is_redacted_from_websocket_debug_logs() -> None:
+    # websockets.client logs each request header at DEBUG as "> Name: value".
+    ticket = secrets.token_urlsafe(32)
+
+    redacted = redact_log_text(f"> {DESKTOP_TICKET_HEADER}: {ticket}")
+
+    assert ticket not in redacted
