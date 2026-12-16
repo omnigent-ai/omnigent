@@ -2273,16 +2273,35 @@ async def test_requests_for_many_spaces_leave_no_ownership_state_behind(
     assert after_http == before
 
 
-@pytest.mark.parametrize("admitted", ["before-the-notification", "while-it-is-stalled"])
+@pytest.mark.parametrize(
+    "admitted", ["before-the-notification", "while-it-is-stalled", "queued-at-its-fence"]
+)
 async def test_a_notifier_stalled_part_way_leaves_the_loop_serving_and_the_fence_closed(
-    stores: SimpleNamespace, tmp_path: Path, admitted: str
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, admitted: str
 ) -> None:
     # A loss notification stalls on its own thread after it has stamped the space and before
     # its change is queued. The event loop never waits on it: a read of the space is served at
     # once. A write admitted before the notification is refused by its fence while it is still
     # stalled; one admitted during the stall, so holding its stamp, is refused once the loss is
-    # applied, though the provider still answers that it owns the space.
+    # applied, though the provider still answers that it owns the space. With
+    # "queued-at-its-fence", that write's fence is checked once the loss is queued and before
+    # the loop applies it: only the queued change refuses it.
     import sys
+    from concurrent.futures import ThreadPoolExecutor
+
+    loop = asyncio.get_running_loop()
+    executor = ThreadPoolExecutor(max_workers=1)  # one worker: a job behind it runs after it
+    loop.set_default_executor(executor)
+    paused, write_resume = threading.Event(), threading.Event()
+    record_id: list[str] = []
+    real_open = io.open
+
+    def pause_in_the_write(file: Any, *args: Any, **kwargs: Any) -> Any:
+        # The write's own worker reads the record before its fence: hold it there once.
+        if record_id and record_id[0] in str(file) and not paused.is_set():
+            paused.set()
+            write_resume.wait(10)
+        return real_open(file, *args, **kwargs)
 
     gate = asyncio.Event()
     owner = _Ownership(True)
@@ -2362,12 +2381,27 @@ async def test_a_notifier_stalled_part_way_leaves_the_loop_serving_and_the_fence
                 await asyncio.to_thread(notifier.join, 10)
                 # A request for the space applies its queued change: the loss is applied now.
                 await client.get(f"/v1/spaces/{space['id']}", headers=_as(ALICE))
+            elif admitted == "queued-at-its-fence":
+                monkeypatch.setattr(io, "open", pause_in_the_write)
+                record_id.append(record["id"])
+                gate.set()
+                await _reached(paused, write)  # bounded; a write failing first raises here
+
+                def hold_the_loop() -> None:
+                    # On the event loop thread: no queued change is applied until this returns.
+                    resume.set()
+                    notifier.join(10)  # the loss is queued
+                    write_resume.set()  # the write goes on to its fence
+                    executor.submit(lambda: None).result(timeout=10)  # and has finished
+
+                loop.call_soon(hold_the_loop)
             gate.set()
             refused = await asyncio.wait_for(write, timeout=10)
         finally:
             resume.set()
+            write_resume.set()
             gate.set()
-            await asyncio.to_thread(notifier.join, 10)
+            notifier.join(10)  # the per-test loop shuts its default executor down at the end
         readback = await uncached.post(
             base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
         )
@@ -2378,98 +2412,58 @@ async def test_a_notifier_stalled_part_way_leaves_the_loop_serving_and_the_fence
     assert readback.json()["result"]["value"] == {"title": "v1"}
 
 
-@pytest.mark.parametrize("notifications", ["applied", "still-queued", "loss-only"])
+@pytest.mark.parametrize("notifications", ["applied", "loss-only"])
 async def test_a_write_admitted_before_a_reacquisition_is_refused_after_it(
-    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, notifications: str
+    stores: SimpleNamespace, tmp_path: Path, notifications: str
 ) -> None:
     # Ownership is lost and taken back while the body is still to arrive: the write was admitted
     # under the earlier acquisition, so it is refused even though ownership is confirmed now.
-    # With "still-queued", the notifications are queued but not applied when the write reaches
-    # its fence. With "loss-only", a space owned from the start (no acquisition notice) is lost
-    # while owns() still answers True, and the loss is applied first.
-    from concurrent.futures import ThreadPoolExecutor
-
+    # With "loss-only", a space owned from the start (no acquisition notice) is lost while
+    # owns() still answers True, and the loss is applied first. A change still queued when the
+    # write reaches its fence is the stalled-notifier test's.
     gate = asyncio.Event()
     owner = _Ownership(True)
     app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
     held = _HeldBodies(app, gate)
-    loop = asyncio.get_running_loop()
-    executor = ThreadPoolExecutor(max_workers=1)  # one worker: a job behind it runs after it
-    loop.set_default_executor(executor)
-    paused, resume = threading.Event(), threading.Event()
-    record_id: list[str] = []
-    real_open = io.open
-
-    def pause_in_the_write(file: Any, *args: Any, **kwargs: Any) -> Any:
-        # The write's own worker reads the record before it writes: hold it there once.
-        if record_id and record_id[0] in str(file) and not paused.is_set():
-            paused.set()
-            resume.wait(10)
-        return real_open(file, *args, **kwargs)
-
-    try:
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=held), base_url="http://test"
-        ) as client:
-            space = await _published(client)
-            base = f"/v1/spaces/{space['id']}/rpc"
-            created = await client.post(
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=held), base_url="http://test"
+    ) as client:
+        space = await _published(client)
+        base = f"/v1/spaces/{space['id']}/rpc"
+        created = await client.post(
+            base,
+            json=_rpc(space, "create", value={"title": "v1"}, operation_id="c1"),
+            headers=_as(ALICE),
+        )
+        record = created.json()["result"]
+        write = asyncio.create_task(
+            client.post(
                 base,
-                json=_rpc(space, "create", value={"title": "v1"}, operation_id="c1"),
-                headers=_as(ALICE),
+                json=_rpc(
+                    space,
+                    "replace",
+                    id=record["id"],
+                    if_version=record["version"],
+                    value={"title": "v2"},
+                    operation_id="r2",
+                ),
+                headers={**_as(ALICE), "X-Delay-Body": "1"},
             )
-            record = created.json()["result"]
-            write = asyncio.create_task(
-                client.post(
-                    base,
-                    json=_rpc(
-                        space,
-                        "replace",
-                        id=record["id"],
-                        if_version=record["version"],
-                        value={"title": "v2"},
-                        operation_id="r2",
-                    ),
-                    headers={**_as(ALICE), "X-Delay-Body": "1"},
-                )
-            )
-            await held.entered.wait()
-            if notifications == "applied":
-                await _notified(owner.notify_lost, space["id"])
-                await _notified(owner.notify_acquired, space["id"])
-                gate.set()
-            elif notifications == "loss-only":
-                await _notified(owner.notify_lost, space["id"])  # owns() keeps answering True
-                applied = await client.get(f"/v1/spaces/{space['id']}", headers=_as(ALICE))
-                assert applied.status_code == 200  # a request of the space applied the loss
-                gate.set()
-            else:
-                monkeypatch.setattr(io, "open", pause_in_the_write)
-                record_id.append(record["id"])
-                gate.set()
-                await _reached(paused, write)  # bounded; a write failing first raises here
-
-                def hold_the_loop() -> None:
-                    # On the event loop thread: no queued change can be applied until this returns.
-                    notifier = threading.Thread(
-                        target=lambda: (
-                            owner.notify_lost(space["id"]),
-                            owner.notify_acquired(space["id"]),
-                        )
-                    )
-                    notifier.start()
-                    notifier.join()  # both notifications are done, and wait in the queue
-                    resume.set()  # the write goes on to its fence
-                    executor.submit(lambda: None).result(timeout=10)  # and has finished
-
-                loop.call_soon(hold_the_loop)
-            refused = await write
-            readback = await client.post(
-                base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
-            )
-    finally:
-        resume.set()
-        executor.shutdown(wait=True)  # the loop is per-test, so its default executor goes with it
+        )
+        await held.entered.wait()
+        if notifications == "applied":
+            await _notified(owner.notify_lost, space["id"])
+            await _notified(owner.notify_acquired, space["id"])
+            gate.set()
+        else:
+            await _notified(owner.notify_lost, space["id"])  # owns() keeps answering True
+            applied = await client.get(f"/v1/spaces/{space['id']}", headers=_as(ALICE))
+            assert applied.status_code == 200  # a request of the space applied the loss
+            gate.set()
+        refused = await write
+        readback = await client.post(
+            base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
+        )
 
     assert refused.status_code == 503, refused.text
     assert refused.json()["error"]["code"] == "WRITE_DEADLINE"
