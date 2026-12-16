@@ -480,13 +480,16 @@ def test_a_slow_listing_cannot_restore_state_a_write_has_superseded(
     answers: list[list[str]] = []
     reader = threading.Thread(target=lambda: answers.append(files.list_paths("data/cards")))
     reader.start()
-    assert hold.reached.wait(10)
+    try:
+        assert hold.reached.wait(10)
+        # The reader holds ["one.json"]; the owner's write invalidates before the reader fills.
+        files.create_json("data/cards/two.json", {"title": "Next"})
+    finally:
+        hold.release.set()
+        reader.join(10)
 
-    # The reader holds ["one.json"]; the owner's write invalidates before the reader fills.
-    files.create_json("data/cards/two.json", {"title": "Next"})
-    hold.release.set()
-    reader.join(10)
-
+    assert not reader.is_alive()
+    assert answers == [["one.json"]]  # what the slow listing read, before the write
     assert files.list_paths("data/cards") == ["one.json", "two.json"]
 
 

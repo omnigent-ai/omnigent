@@ -351,12 +351,7 @@ async def test_losses_applied_before_their_notifier_returns_leave_no_bookkeeping
 async def test_the_off_path_makes_no_ownership_call(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, history: str
 ) -> None:
-    # With the feature off, writes and reads reach the store's files, the provider is never asked,
-    # and responses carry no routing key. The write deadline is already over, and writes still
-    # succeed: nothing is fenced with the feature off. Also after the feature was on with a
-    # provider that gives no epoch, attested for the first time (which owes a reset), withdrew
-    # its attestation, and moved the space: the reset waits for the feature, and no drain
-    # follows, since nothing was ever cached.
+    # Off requests perform no ownership calls or fencing, including after an earlier attestation.
     from omnigent.server import spaces as spaces_routes
 
     monkeypatch.setattr(spaces_routes, "SPACE_WRITE_DEADLINE_SECONDS", 0.0)
@@ -2103,11 +2098,7 @@ async def test_a_delayed_body_uses_up_the_deadline_the_write_was_admitted_with(
     write: str,
     admitted: str,
 ) -> None:
-    # The deadline runs from admission: a body that arrives after it refuses the write before any
-    # file is created, even though ownership is confirmed. That holds for a request that names no
-    # space too, such as a create or a template use, also when it is the first request after the
-    # feature turns off, which starts the drain, and when the provider does not attest, so nothing
-    # is cached but writes are still fenced.
+    # The deadline starts at admission, including creates and requests that start the drain.
     from omnigent.stores.space_store import deadline as deadline_module
 
     real_monotonic = time.monotonic
@@ -2390,15 +2381,13 @@ async def test_a_notifier_stalled_part_way_leaves_the_loop_serving_and_the_fence
     assert readback.json()["result"]["value"] == {"title": "v1"}
 
 
-@pytest.mark.parametrize("notifications", ["applied", "loss-only"])
 async def test_a_write_admitted_before_a_reacquisition_is_refused_after_it(
-    stores: SimpleNamespace, tmp_path: Path, notifications: str
+    stores: SimpleNamespace, tmp_path: Path
 ) -> None:
     # Ownership is lost and taken back while the body is still to arrive: the write was admitted
-    # under the earlier acquisition, so it is refused even though ownership is confirmed now.
-    # With "loss-only", a space owned from the start (no acquisition notice) is lost while
-    # owns() still answers True, and the loss is applied first. A change still queued when the
-    # write reaches its fence is the stalled-notifier test's.
+    # under the earlier acquisition, so it is refused even though ownership is confirmed now. A
+    # loss alone is the unknown-owner test's; a change still queued when the write reaches its
+    # fence is the stalled-notifier test's.
     gate = asyncio.Event()
     owner = _Ownership(True)
     app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
@@ -2429,15 +2418,9 @@ async def test_a_write_admitted_before_a_reacquisition_is_refused_after_it(
             )
         )
         await held.entered.wait()
-        if notifications == "applied":
-            await _notified(owner.notify_lost, space["id"])
-            await _notified(owner.notify_acquired, space["id"])
-            gate.set()
-        else:
-            await _notified(owner.notify_lost, space["id"])  # owns() keeps answering True
-            applied = await client.get(f"/v1/spaces/{space['id']}", headers=_as(ALICE))
-            assert applied.status_code == 200  # a request of the space applied the loss
-            gate.set()
+        await _notified(owner.notify_lost, space["id"])
+        await _notified(owner.notify_acquired, space["id"])
+        gate.set()
         refused = await write
         readback = await client.post(
             base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
