@@ -1384,7 +1384,15 @@ def _settled_record(
         now = int(time.time())
         run = tasks.get_in_flight_run_for_conversation(
             session_id, running_since=now - STALE_RUN_MAX_AGE_SECONDS
-        ) or _unfinished_run(tasks, task.id, now - STALE_RUN_MAX_AGE_SECONDS)
+        )
+        # A continued start may not name the conversation until dispatch finishes.
+        unfinished = _unfinished_run(tasks, task.id, now - STALE_RUN_MAX_AGE_SECONDS)
+        if unfinished is not None and (
+            run is None
+            or (unfinished.fired_at or unfinished.scheduled_at)
+            > (run.fired_at or run.scheduled_at)
+        ):
+            run = unfinished
         if run is not None or session.live_status in ("running", "waiting"):
             began = (run.fired_at or run.scheduled_at) if run is not None else session.updated_at
             if now - began < SETTLE_SECONDS:

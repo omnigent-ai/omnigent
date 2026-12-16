@@ -377,15 +377,16 @@ async def test_after_a_crash_a_later_repair_restores_one_watcher_from_the_saved_
     assert len(_lead_inputs(app, project)) == 1
     first = None
     if crash == "hour_old_check":
+        from omnigent.server.scheduled.schedule import manual_trigger_key, occurrence_host_id
         from omnigent.stores.scheduled_task_store.sqlalchemy_store import _RUNNING_RUN_READ_LIMIT
 
-        # A full page exercises the read-time stale-run backstop as well as the start guard.
+        # A full page of hour-old runs remains inside the lookup's freshness window.
         in_flight_runs = [
             tasks.create_run(
                 uuid.uuid4().hex,
                 watcher.id,
                 "running",
-                int(time.time()),
+                int(time.time()) - 3600,
                 fired_at=int(time.time()) - 3600,
                 conversation_id=watcher.session_id,
             )
@@ -405,6 +406,35 @@ async def test_after_a_crash_a_later_repair_restores_one_watcher_from_the_saved_
             conversations.set_session_live_status(session_id, "idle")
 
         monkeypatch.setattr(app.state, "session_interrupt", interrupt_old_check, raising=False)
+        now = int(time.time())
+        trigger_key = manual_trigger_key()
+        requested = tasks.request_manual_run(
+            watcher,
+            now=now,
+            trigger_key=trigger_key,
+            host_id=occurrence_host_id(watcher, trigger_key),
+        )
+        assert requested is not None
+        claimed = tasks.claim_pending_run(requested, now=now, lease_seconds=120)
+        assert claimed is not None
+        _, continued_start = claimed
+        assert continued_start.conversation_id is None
+        assert _binding_payload(app, project, binding["id"])["manager_initializing"] == watcher.id
+        refused = await _repair(client, project, binding)
+        assert refused.status_code == 409 and "still running" in refused.text, refused.text
+        assert settled_runs == []
+        assert conversations.get_conversation(watcher.session_id).live_status == "running"
+        assert tasks.get(watcher.id).state == "active"
+        assert tasks.get_run(continued_start.id).status == "starting"
+        assert (
+            tasks.transition_starting_run(
+                continued_start,
+                now=time.time,
+                status="succeeded",
+                conversation_id=watcher.session_id,
+            )
+            is not None
+        )
     elif crash == "no_watcher":
         # A link saved by a server that could not start a sandbox manager has no watcher.
         app.state.factory.beta.update_claim_metadata(
