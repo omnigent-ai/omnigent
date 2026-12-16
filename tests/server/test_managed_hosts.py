@@ -7465,6 +7465,62 @@ async def test_registration_database_failure_still_attempts_provider_cleanup(db_
     assert fake.host_starts == []
 
 
+@pytest.mark.parametrize("succeeded", [True, False])
+async def test_shared_recovery_backs_off_but_checks_again_before_timeout(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, succeeded: bool
+) -> None:
+    from omnigent.server import managed_hosts
+
+    store = HostStore(db_uri)
+    host = _register_capture_host(store, uuid.uuid4().hex)
+    assert store.claim_managed_recovery(host, "remote")
+    elapsed = 0.0
+    reads: list[float] = []
+    read_result = store.managed_recovery_result
+
+    async def pause(delay: float) -> None:
+        nonlocal elapsed
+        elapsed += delay
+
+    # A different replica finishes half a second before the waiter's deadline.
+    def observe_result(host_id: str) -> tuple[str, str] | None:
+        reads.append(elapsed)
+        if elapsed >= 6.5:
+            assert store.update_managed_recovery(
+                host_id,
+                "remote",
+                finished=True,
+                workspace="/work" if succeeded else None,
+                sandbox_id=host.sandbox_id if succeeded else None,
+            )
+        return read_result(host_id)
+
+    monkeypatch.setattr(store, "managed_recovery_result", observe_result)
+    monkeypatch.setattr(managed_hosts, "MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S", 7)
+    monkeypatch.setattr(managed_hosts, "time", SimpleNamespace(monotonic=lambda: elapsed))
+    monkeypatch.setattr(
+        managed_hosts,
+        "asyncio",
+        SimpleNamespace(
+            sleep=pause,
+            timeout=asyncio.timeout,
+            to_thread=asyncio.to_thread,
+            get_running_loop=asyncio.get_running_loop,
+        ),
+    )
+    request = relaunch_managed_host(
+        config=_injected_config(FakeSandboxLauncher()), host=host, host_store=store
+    )
+    if succeeded:
+        result = await request
+        assert (result.workspace, result.sandbox_id) == ("/work", host.sandbox_id)
+    else:
+        with pytest.raises(HTTPException, match="recovery failed or expired") as error:
+            await request
+        assert error.value.status_code == 409
+    assert reads == [0, 0.5, 1.5, 3.5, 5.5, 6.5]
+
+
 @pytest.mark.parametrize("waiter_timeout", [False, True])
 @pytest.mark.parametrize("started_sandbox_id", [None, "microvm-recovered"])
 async def test_siblings_share_one_recovery_across_host_stores(
@@ -7474,6 +7530,8 @@ async def test_siblings_share_one_recovery_across_host_stores(
         monkeypatch.setattr(
             "omnigent.server.managed_hosts.MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S", 0.05
         )
+    # Only a local wake can beat the test deadline once the sibling has read the lease.
+    monkeypatch.setattr("omnigent.server.managed_hosts._RECOVERY_POLL_INTERVAL_S", 30.0)
     monkeypatch.setattr("omnigent.server.managed_hosts.MANAGED_HOST_ONLINE_TIMEOUT_S", 1)
     store = HostStore(db_uri)
     host = store.register_managed_host(
@@ -7538,28 +7596,27 @@ async def test_siblings_share_one_recovery_across_host_stores(
     first = asyncio.create_task(recover(0, store))
     second_store = HostStore(db_uri)
     joined = asyncio.Event()
-    original = second_store.claim_managed_recovery
+    read_result = second_store.managed_recovery_result
     loop = asyncio.get_running_loop()
 
-    def claim(snapshot: Host, token: str) -> bool:
-        result = original(snapshot, token)
-        assert not result
-        loop.call_soon_threadsafe(joined.set)
+    def observe_result(host_id: str) -> tuple[str, str] | None:
+        result = read_result(host_id)
+        if result is None:
+            loop.call_soon_threadsafe(joined.set)
         return result
 
-    monkeypatch.setattr(second_store, "claim_managed_recovery", claim)
+    monkeypatch.setattr(second_store, "managed_recovery_result", observe_result)
     second = None
     try:
         async with asyncio.timeout(10):
             while not fake.prepared:
                 await asyncio.sleep(0.01)
             second = asyncio.create_task(recover(1, second_store))
-            await joined.wait()
             if waiter_timeout:
                 await second
                 assert not first.done()
             else:
-                await asyncio.sleep(1.1)
+                await joined.wait()
                 assert not second.done()
             gate.set()
             await asyncio.gather(first, second)
