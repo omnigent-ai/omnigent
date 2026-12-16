@@ -2031,11 +2031,11 @@ def _ensure_default_native_agents(
         try:
             bundle_bytes = _build_native_bundle(provider)
         except (NotImplementedError, OmnigentError) as exc:
-            # Not every native agent is seedable from a built-in spec: omp, for
-            # one, is user-installed via an agent bundle and its materializer
-            # raises NotImplementedError on purpose. Skipping keeps one such
-            # harness from taking the whole server down at startup; the agent is
-            # still resolvable for sessions bound to it by id.
+            # Not every native agent is seedable from a built-in spec: a
+            # materializer that raises NotImplementedError on purpose, or a
+            # missing hook, is skipped rather than taking the whole server down
+            # at startup; such an agent is still resolvable for sessions bound
+            # to it by id. (omp now seeds — its materializer was implemented.)
             _logger.warning(
                 "Skipping seed of native agent %r: %s", agent.agent_name, exc
             )

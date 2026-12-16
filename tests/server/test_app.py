@@ -1617,10 +1617,11 @@ def test_ensure_default_native_agents_seeds_every_seedable_native_agent(
     name-derived :func:`builtin_agent_id`, with a retrievable bundle. A harness
     dropped from the loop — or seeded under the wrong name/id — is caught here.
 
-    Agents whose materializer cannot produce a bundle (``omp-native``, which is
-    user-installed via an agent bundle and raises ``NotImplementedError``) are
-    skipped rather than crashing startup, and must stay absent — a skipped
-    agent that reappears as a half-seeded row would be a regression.
+    A harness whose materializer cannot produce a bundle (it raises
+    ``NotImplementedError`` or omits the hook) is skipped rather than crashing
+    startup, and must stay absent — a skipped agent that reappears as a
+    half-seeded row would be a regression. omp now seeds (its materializer was
+    implemented), so it is covered by the seeded branch above.
     """
     from omnigent.db.utils import builtin_agent_id
     from omnigent.errors import OmnigentError
@@ -1640,8 +1641,8 @@ def test_ensure_default_native_agents_seeds_every_seedable_native_agent(
             server_app._build_native_bundle(provider)
             seedable = True
         except (NotImplementedError, OmnigentError):
-            # omp's materializer raises NotImplementedError by design; a missing
-            # hook raises OmnigentError. Neither is seedable.
+            # A materializer that raises NotImplementedError or a missing hook
+            # (OmnigentError) is not seedable.
             seedable = False
 
         seeded = seed_stores.agent_store.get_by_name(agent.agent_name)
