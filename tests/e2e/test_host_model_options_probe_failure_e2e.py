@@ -112,7 +112,11 @@ def _host_stack(
 
 def _ask(client: httpx.Client, host_id: str, harness: str, started: float) -> _Answer:
     sent = time.monotonic()
-    response = client.get(f"/v1/hosts/{host_id}/harnesses/{harness}/model-options")
+    # Ask as the web picker does: it re-asks after "still checking".
+    response = client.get(
+        f"/v1/hosts/{host_id}/harnesses/{harness}/model-options",
+        headers={"X-Omnigent-Accepts-Pending": "1"},
+    )
     try:
         body: object = response.json()
     except ValueError:
