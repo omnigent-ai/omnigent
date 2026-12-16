@@ -6,7 +6,10 @@ from pathlib import Path
 import pytest
 
 from omnigent.harnesses.codex_native import app_server as codex_native_app_server
-from omnigent.harnesses.codex_native.app_server import codex_model_window_overrides
+from omnigent.harnesses.codex_native.app_server import (
+    codex_auto_compact_launch_args,
+    codex_model_window_overrides,
+)
 
 
 @pytest.mark.parametrize(
@@ -96,3 +99,104 @@ def test_build_carries_launch_window_into_the_app_server(
         ],
     )
     assert server.config_overrides == ["model_context_window=872000", 'model="gpt-5.5"']
+
+
+@pytest.mark.parametrize(
+    ("args", "window", "expected"),
+    [
+        (["--model", "gpt-6"], None, ["--model", "gpt-6"]),
+        (
+            ["--model", "gpt-6"],
+            250_000,
+            ["-c", "model_auto_compact_token_limit=250000", "--model", "gpt-6"],
+        ),
+        (
+            ["-c", "model_auto_compact_token_limit=90000"],
+            250_000,
+            ["-c", "model_auto_compact_token_limit=90000"],
+        ),
+    ],
+)
+def test_auto_compact_limit_is_added_unless_the_args_set_one(
+    args: list[str], window: int | None, expected: list[str]
+) -> None:
+    assert codex_auto_compact_launch_args(args, window) == expected
+
+
+@pytest.mark.asyncio
+async def test_a_legacy_window_label_without_the_identity_binding_sets_no_codex_arg(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A legacy snapshot's copied window never reaches Codex, from a snapshot or a fallback."""
+    from omnigent.runner.native import orchestration
+    from omnigent.stores.conversation_store import (
+        AUTO_COMPACT_WINDOW_LABEL_KEY,
+        auto_compact_window_from_labels,
+    )
+
+    legacy_labels = {AUTO_COMPACT_WINDOW_LABEL_KEY: "120000"}
+    args = ["--model", "gpt-6"]
+    assert (
+        codex_auto_compact_launch_args(args, auto_compact_window_from_labels(legacy_labels))
+        == args
+    )
+
+    async def legacy_snapshot(**_kwargs: object) -> dict[str, object]:
+        return {
+            "workspace": str(tmp_path),
+            "external_session_id": "ext-legacy",
+            "labels": legacy_labels,
+            "terminal_launch_args": args,
+            "model_override": None,
+            "reasoning_effort": None,
+            "harness_override": None,
+            "cost_control_mode_override": None,
+        }
+
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://runner.example")
+    monkeypatch.setattr(orchestration, "_fetch_native_launch_snapshot", legacy_snapshot)
+    config = await orchestration._codex_native_launch_config(
+        session_id="conv_legacy", server_client=None, session_init=None
+    )
+    assert config.terminal_launch_args == args
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("identity", [True, False])
+async def test_a_request_window_reaches_codex_only_for_an_identity_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, identity: bool
+) -> None:
+    """An older server forwards a window unchecked; only a trusted identity session takes it."""
+    import httpx
+
+    from omnigent.runner.native import orchestration
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+    labels = {PROJECT_IDENTITY_LABEL_KEY: "role-id"} if identity else {}
+    snapshot = {
+        "workspace": str(tmp_path),
+        "external_session_id": "ext-request",
+        "labels": labels,
+        "terminal_launch_args": [],
+        "model_override": None,
+        "reasoning_effort": None,
+        "harness_override": None,
+        "cost_control_mode_override": None,
+    }
+    client = httpx.AsyncClient(
+        base_url="http://server.example",
+        transport=httpx.MockTransport(lambda _request: httpx.Response(200, json=snapshot)),
+    )
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://server.example")
+    try:
+        config = await orchestration._codex_native_launch_config(
+            session_id="conv_request",
+            server_client=client,
+            session_init=None,
+            auto_compact_window=120_000,
+        )
+    finally:
+        await client.aclose()
+    assert (
+        "model_auto_compact_token_limit=120000" in (config.terminal_launch_args or [])
+    ) is identity

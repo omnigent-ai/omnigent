@@ -315,7 +315,7 @@ export function FactoryTicketDecision({
           className="h-auto self-start px-0 text-muted-foreground hover:text-foreground"
           onClick={onReply}
         >
-          {options.length > 0 ? "Or reply in your own words" : "Reply in your own words"}
+          {options.length > 0 ? "Or reply in your own words" : "Reply"}
         </Button>
       )}
       {seeFullAsk}

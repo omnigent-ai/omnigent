@@ -339,6 +339,7 @@ const PAGE_CONTEXT: ShortcutPageContext = {
 };
 
 const SHOWN: SettingsAvailability = {
+  notificationSettings: true,
   globalShortcut: true,
   floatingComposerShortcut: true,
   widenWindowForRightSidebar: true,
@@ -352,9 +353,9 @@ const SHOWN: SettingsAvailability = {
   integrationProviders: { github: true, databricks: true },
   projectKanban: true,
   sessionTitleInstructions: true,
-  floatingPanes: true,
   proactiveAgent: true,
   pullRequestsV2: true,
+  githubReadBudget: true,
 };
 
 describe("chord results in Settings search", () => {

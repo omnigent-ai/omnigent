@@ -3,6 +3,7 @@
 import { chooseSidebarOwners } from "@/test/sidebarMockHelpers";
 import { afterEach, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Link, MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -10,7 +11,8 @@ import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
 import { sidebarConfig } from "@/lib/sidebarConfig";
-import { writeSidebarOwnerFilter } from "@/lib/sessionFilterPreferences";
+import { projectByIdKey } from "@/lib/projectsApi";
+import { readSidebarOwnerFilter, writeSidebarOwnerFilter } from "@/lib/sessionFilterPreferences";
 import { ProjectHomeTitle, ProjectNewSessionButton } from "@/projectHome/ProjectHomeHeader";
 import { ProjectHomePage } from "@/pages/ProjectHomePage";
 import { resetLandingDraft } from "./NewChatDialog";
@@ -22,18 +24,24 @@ const activeHighlight = SIDEBAR_ACTIVE_HIGHLIGHT.split(" ");
 
 function OpenProject() {
   const location = useLocation();
-  const project = useFactoryProject("Shared launch plan");
   return (
     <>
       <output data-testid="opened-location">
         {location.pathname + location.search + location.hash}
       </output>
-      <output data-testid="opened-project">
-        {location.pathname.startsWith("/projects/")
-          ? `${project.projectId}:${project.owner}:${project.canCreateSession}`
-          : ""}
-      </output>
+      <Routes>
+        <Route path="/projects/:projectName" element={<OpenProjectDetails />} />
+      </Routes>
     </>
+  );
+}
+
+function OpenProjectDetails() {
+  const project = useFactoryProject("Shared launch plan");
+  return (
+    <output data-testid="opened-project">
+      {`${project.projectId}:${project.owner}:${project.canCreateSession}`}
+    </output>
   );
 }
 
@@ -46,11 +54,12 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function renderSharedProjects(ownerFilter?: "mine" | "shared") {
+function renderSharedProjects(ownerFilter?: "mine" | "shared" | "all", factoryOn = false) {
   localStorage.clear();
   if (ownerFilter) writeSidebarOwnerFilter(ownerFilter);
   const sharing = {
     shared: true,
+    sharedListRequests: 0,
     sharedListFails: false,
     sharedListFailures: 0,
     sharedTwin: false,
@@ -63,6 +72,7 @@ function renderSharedProjects(ownerFilter?: "mine" | "shared") {
     config: {},
     shared: true,
     permission_level: 1,
+    owner_id: "casey.morgan@example.test",
   };
   const mine = {
     id: "conv_mine",
@@ -116,7 +126,11 @@ function renderSharedProjects(ownerFilter?: "mine" | "shared") {
         body = namesake;
       } else if (url.pathname === "/v1/projects/order")
         body = { sort_mode: "name", ordered_project_ids: [] };
-      else if (url.pathname === "/v1/factory/shared-projects") {
+      else if (url.pathname === `/v1/projects/${other.id}`) {
+        status = sharing.shared ? 200 : 404;
+        body = sharing.shared ? other : { error: { message: "Project not found" } };
+      } else if (url.pathname === "/v1/factory/shared-projects") {
+        sharing.sharedListRequests += 1;
         if (sharing.sharedListFails) {
           sharing.sharedListFailures += 1;
           return new Response("{}", { status: 500 });
@@ -127,6 +141,8 @@ function renderSharedProjects(ownerFilter?: "mine" | "shared") {
           data: sharing.shared ? (sharing.sharedTwin ? [other, twin] : [other]) : [],
           next_cursor: null,
         };
+      } else if (url.pathname === `/v1/projects/${namesake.id}/factory`) {
+        body = { enabled: false, permission_level: 4, stages: { stages: [] } };
       } else if (url.pathname === `/v1/projects/${other.id}/factory`) {
         status = sharing.shared ? 200 : 404;
         body = sharing.shared
@@ -142,35 +158,184 @@ function renderSharedProjects(ownerFilter?: "mine" | "shared") {
     }),
   );
   client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
-  render(
+  const content = (
+    <>
+      <Sidebar open onClose={() => {}} />
+      <OpenProject />
+      <Link to="/projects/Shared%20launch%20plan">Name-only project link</Link>
+      <Link to={`/projects/Shared%20launch%20plan?projectId=${other.id}`}>Open shared project</Link>
+      <Link to="/c/shared_session">Open shared session</Link>
+      <Link to="/">Leave project</Link>
+      <Routes>
+        <Route path="/projects/:projectName" element={<ProjectHomePage />} />
+      </Routes>
+    </>
+  );
+  const features = { sidebar_grouping_ui: true, project_kanban: true, factory: factoryOn };
+  const sidebar = (overrides: Record<string, boolean> = {}) => (
     <QueryClientProvider client={client}>
       <CapabilitiesProvider
         info={{
           ...FALLBACK_SERVER_INFO,
           factory_available: true,
-          features: { sidebar_grouping_ui: true, project_kanban: true },
+          features: { ...features, ...overrides },
         }}
       >
         <SidebarDataProvider config={{ ...sidebarConfig, sharedAvailable: true }}>
           <TooltipProvider>
             <MemoryRouter>
-              <Sidebar open onClose={() => {}} />
-              <OpenProject />
-              <Link to="/projects/Shared%20launch%20plan">Name-only project link</Link>
               <Routes>
-                <Route path="/projects/:projectName" element={<ProjectHomePage />} />
+                <Route path="/c/:conversationId/*" element={content} />
+                <Route path="*" element={content} />
               </Routes>
             </MemoryRouter>
           </TooltipProvider>
         </SidebarDataProvider>
       </CapabilitiesProvider>
-    </QueryClientProvider>,
+    </QueryClientProvider>
   );
-  return { own, other, mine, theirs, namesake, sharing };
+  const view = render(sidebar());
+  const updateDefault = (enabled: boolean) =>
+    view.rerender(sidebar({ sidebar_owner_filter_all_default: enabled }));
+  const remount = () => {
+    view.unmount();
+    render(sidebar());
+  };
+  return { own, other, mine, theirs, namesake, sharing, remount, updateDefault };
 }
 
+it.each([true, false])("defaults to mine with Factory enabled=%s", async (factoryOn) => {
+  const projects = renderSharedProjects(undefined, factoryOn);
+  const { own, other, mine, theirs, sharing, updateDefault } = projects;
+  await screen.findByRole("button", { name: own.name });
+  await screen.findByText(mine.title);
+  const sharedTitle = `Shared project: ${other.name}`;
+  expect(screen.queryByTitle(sharedTitle)).toBeNull();
+  expect(screen.queryByText(theirs.title)).toBeNull();
+  expect(sharing.sharedListRequests).toBe(0);
+  updateDefault(false);
+  expect(sharing.sharedListRequests).toBe(0);
+  updateDefault(true);
+  await screen.findByTitle(sharedTitle);
+  expect(screen.getByRole("button", { name: own.name })).toBeInTheDocument();
+  updateDefault(false);
+  expect(screen.queryByTitle(sharedTitle)).toBeNull();
+  expect(readSidebarOwnerFilter(true)).toBeNull();
+});
+
+it("keeps shared rows and their owners after reloading a saved filter", async () => {
+  const { own, other, remount } = renderSharedProjects("shared", true);
+  await screen.findByTitle(`Shared project: ${other.name}`);
+  remount();
+  const shared = await screen.findByTitle(`Shared project: ${other.name}`);
+  expect(screen.queryByRole("button", { name: own.name })).toBeNull();
+  expect(shared).toHaveTextContent(`${other.name}Casey Morgan`);
+  expect(within(shared).getByLabelText("Shared project")).toBeInTheDocument();
+});
+
+it("keeps shared projects listed after New session from all", async () => {
+  const { other } = renderSharedProjects("all", true);
+  await screen.findByTitle(`Shared project: ${other.name}`);
+  fireEvent.click(screen.getByTestId("new-chat-button"));
+  expect(readSidebarOwnerFilter(true)).toBe("all");
+  expect(screen.getByTitle(`Shared project: ${other.name}`)).toBeInTheDocument();
+});
+
+it.each(["project home", "Factory Lead session"])(
+  "temporarily shows only the open shared project in mine on a %s without listing shared projects",
+  async (page) => {
+    const { own, other, sharing } = renderSharedProjects("mine", true);
+    await screen.findByRole("button", { name: own.name });
+    if (page === "Factory Lead session") {
+      // The session header has already loaded this project's display record.
+      client.setQueryData(projectByIdKey(other.id), other);
+      client.setQueryData(["session", "shared_session"], {
+        id: "shared_session",
+        projectId: other.id,
+        parentSessionId: null,
+        labels: { "omnigent.project_identity_id": "00000000000000000000000000000001" },
+      });
+    }
+    fireEvent.click(
+      screen.getByRole("link", {
+        name: page === "Factory Lead session" ? "Open shared session" : "Open shared project",
+      }),
+    );
+    const shared = await screen.findByTitle(`Shared project: ${other.name}`);
+    expect(shared).toHaveTextContent(`${other.name}Casey Morgan`);
+    const action = within(shared.parentElement!).getByRole("button", {
+      name: "Show shared",
+    });
+    expect(action).toHaveTextContent(/^Show shared$/);
+    expect(action.closest("a")).toBeNull();
+    if (page === "Factory Lead session") fireEvent.focus(action);
+    else await userEvent.hover(action);
+    expect(await screen.findByRole("tooltip", {}, { timeout: 2000 })).toHaveTextContent(
+      /^Show projects shared with me$/,
+    );
+    expect(shared).not.toContainElement(action);
+    expect(screen.getAllByRole("button", { name: "Show shared" })).toEqual([action]);
+    expect(screen.getAllByTitle(/^Shared project:/)).toHaveLength(1);
+    expect(readSidebarOwnerFilter(true)).toBe("mine");
+    expect(sharing.sharedListRequests).toBe(0);
+    fireEvent.click(screen.getByRole("link", { name: "Leave project" }));
+    await waitFor(() => expect(screen.queryByTitle(`Shared project: ${other.name}`)).toBeNull());
+    expect(sharing.sharedListRequests).toBe(0);
+  },
+);
+
+it("does not reveal a cached shared project from an ordinary session", async () => {
+  const { own, other, sharing } = renderSharedProjects("mine", true);
+  await screen.findByRole("button", { name: own.name });
+  client.setQueryData(projectByIdKey(other.id), other);
+  client.setQueryData(["session", "shared_session"], {
+    id: "shared_session",
+    projectId: other.id,
+    parentSessionId: null,
+    labels: {},
+  });
+  fireEvent.click(screen.getByRole("link", { name: "Open shared session" }));
+  await act(async () => {});
+  expect(screen.getByTestId("opened-location")).toHaveTextContent("/c/shared_session");
+  expect(screen.queryByTitle(`Shared project: ${other.name}`)).toBeNull();
+  expect(sharing.sharedListRequests).toBe(0);
+});
+
+it("remembers the open shared project's quick action after reloading", async () => {
+  const { own, other, sharing, remount } = renderSharedProjects("mine", true);
+  await screen.findByRole("button", { name: own.name });
+  fireEvent.click(screen.getByRole("link", { name: "Open shared project" }));
+  await screen.findByTitle(`Shared project: ${other.name}`);
+  expect(sharing.sharedListRequests).toBe(0);
+  const action = screen.getByRole("button", { name: "Show shared" });
+  expect.soft(action.closest("a")).toBeNull();
+  expect.soft(action).toHaveTextContent(/^Show shared$/);
+  const propagatedClick = vi.fn();
+  document.addEventListener("click", propagatedClick);
+  const location = screen.getByTestId("opened-location").textContent;
+  expect(fireEvent.click(action)).toBe(false);
+  document.removeEventListener("click", propagatedClick);
+  expect
+    .soft({
+      owner: readSidebarOwnerFilter(true),
+      location: screen.getByTestId("opened-location").textContent,
+      propagatedClicks: propagatedClick.mock.calls.length,
+    })
+    .toEqual({ owner: "all", location, propagatedClicks: 0 });
+  await waitFor(() => expect(sharing.sharedListRequests).toBeGreaterThan(0));
+  expect.soft(screen.queryByRole("button", { name: own.name })).toBeVisible();
+  fireEvent.pointerDown(screen.getByTestId("session-filter"), { button: 0, ctrlKey: false });
+  fireEvent.keyDown(screen.getByTestId("session-display-menu"), { key: "ArrowRight" });
+  expect(screen.getByTestId("session-owner-mine")).toHaveAttribute("aria-checked", "true");
+  expect(screen.getByTestId("session-owner-shared")).toHaveAttribute("aria-checked", "true");
+  remount();
+  await screen.findByTitle(`Shared project: ${other.name}`);
+  expect.soft(screen.queryByRole("button", { name: own.name })).toBeVisible();
+  expect(readSidebarOwnerFilter(true)).toBe("all");
+});
+
 it("lists the server's shared projects only in the selected owner scope", async () => {
-  const { own, other, mine, theirs } = renderSharedProjects();
+  const { own, other, mine, theirs } = renderSharedProjects("mine");
   const conversations = within(await screen.findByTestId("sidebar-conversation-list"));
   await conversations.findByRole("button", { name: own.name });
   await screen.findByText(mine.title);
@@ -193,9 +358,7 @@ it("lists the server's shared projects only in the selected owner scope", async 
   await screen.findByText(theirs.title);
   expect(screen.queryByText(mine.title)).toBeNull();
   openOwners();
-  fireEvent.click(screen.getByTestId("session-owner-mine"));
-  fireEvent.keyDown(document.activeElement!, { key: "Escape" });
-  fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+  chooseSidebarOwners("all");
   await conversations.findByRole("button", { name: own.name });
   await screen.findByText(mine.title);
   expect(screen.getByTitle(`Shared project: ${other.name}`)).toBeInTheDocument();
@@ -224,9 +387,7 @@ it("opens shared boards by ID or name and removes revoked access", async () => {
   expect(screen.queryByTestId("project-floating-composer")).toBeNull();
   fireEvent.pointerDown(screen.getByTestId("session-filter"), { button: 0, ctrlKey: false });
   fireEvent.keyDown(screen.getByTestId("session-display-menu"), { key: "ArrowRight" });
-  fireEvent.click(screen.getByTestId("session-owner-mine"));
-  fireEvent.keyDown(document.activeElement!, { key: "Escape" });
-  fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+  chooseSidebarOwners("all");
   const ownedNamesake = await screen.findByRole("button", { name: namesake.name });
   expect(ownedNamesake).not.toHaveAttribute("aria-current", "page");
   expect(sharedLink).toHaveAttribute("aria-current", "page");

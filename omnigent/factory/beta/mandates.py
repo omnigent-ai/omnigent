@@ -1,17 +1,22 @@
 """Mandate proposals that an agent may suggest and a person must accept."""
 
 import asyncio
+import json
+import logging
+import time
 import uuid
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any, Literal, get_args
 
 from fastapi import APIRouter, Depends, Query, Request
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy.exc import SQLAlchemyError
 
+from omnigent.db.envelope import EnvelopeCipherUnavailableError
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.beta.routes import BetaCaller, BetaGate
-from omnigent.factory.beta.store import PAGE_MAX, BetaStoreError, Doc
+from omnigent.factory.beta.store import PAGE_MAX, BetaCapError, BetaStoreError, Doc
 from omnigent.factory.instructions import UNTRUSTED_INPUT_NOTICE, WRAPPER_TAGS, defuse_tags
-from omnigent.factory.project_settings import validate_mandate
+from omnigent.factory.project_settings import PROJECT_MANDATE_MAX_BYTES, validate_mandate
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE
 from omnigent.server.project_text_refresh import refresh_after_project_text_edit
 
@@ -19,12 +24,27 @@ if TYPE_CHECKING:
     from omnigent.factory.beta.tools import BetaToolCall
     from omnigent.factory.runtime import FactoryRuntime
 
+_log = logging.getLogger(__name__)
+
+Outcome = Literal["accepted", "edited", "dismissed", "replaced"]
+
+# Failures that only cost a card its outcome, or leave a replaced proposal stored.
+_BEST_EFFORT_ERRORS = (BetaStoreError, SQLAlchemyError, EnvelopeCipherUnavailableError)
+
 
 class ProposalInput(BaseModel):
     """The complete mandate to suggest as a replacement."""
 
     model_config = ConfigDict(extra="forbid")
     text: str
+
+
+class EditedAcceptInput(BaseModel):
+    """The mandate a person edited a proposal into, to save in its place. No character takes
+    less than a byte, so text past the byte limit is refused before anything encodes it."""
+
+    model_config = ConfigDict(extra="forbid")
+    text: str = Field(max_length=PROJECT_MANDATE_MAX_BYTES)
 
 
 def _proposal_text(doc: Doc) -> str | None:
@@ -37,26 +57,174 @@ def _proposal_text(doc: Doc) -> str | None:
 
 
 def proposal_view(doc: Doc) -> dict[str, Any]:
-    """A proposal for a person's inbox."""
-    return {"id": doc.key, **doc.payload, "updated_at": doc.updated_at}
+    """A waiting proposal for a person's inbox. ``updated_at`` is when it was proposed, which
+    an older server's "replaced" mark didn't move."""
+    return {
+        "id": doc.key,
+        "v": doc.payload.get("v"),
+        "text": doc.payload.get("text"),
+        "source_session_id": doc.payload.get("source_session_id"),
+        "updated_at": doc.payload.get("proposed_at", doc.updated_at),
+    }
+
+
+def _order(doc: Doc) -> tuple[int, str]:
+    """Where a proposal falls among its session's: when it was proposed, in nanoseconds,
+    then its id, so two proposed at the same moment still have one order. One an older
+    server made has only the second it was proposed, kept if that server marked it."""
+    proposed_ns, proposed_at = doc.payload.get("proposed_ns"), doc.payload.get("proposed_at")
+    if isinstance(proposed_ns, int):
+        return proposed_ns, doc.key
+    seconds = proposed_at if isinstance(proposed_at, int) else doc.updated_at
+    return seconds * 1_000_000_000, doc.key
+
+
+def _replaced_among(docs: list[Doc]) -> set[str]:
+    """Keys of *docs* that a newer proposal from their session replaced: one waits among
+    them, or an older server marked it so."""
+    latest: dict[str, tuple[int, str]] = {}
+    for doc in docs:
+        if isinstance(session := doc.payload.get("source_session_id"), str):
+            latest[session] = max(latest.get(session, _order(doc)), _order(doc))
+    return {
+        doc.key
+        for doc in docs
+        if isinstance(doc.payload.get("replaced_by"), str)
+        or (
+            isinstance(session := doc.payload.get("source_session_id"), str)
+            and latest[session] > _order(doc)
+        )
+    }
+
+
+def _readable_proposals(runtime: "FactoryRuntime", project_id: str) -> list[Doc]:
+    # The cap is below a page, so this reads every waiting proposal.
+    page = runtime.beta.list_docs(project_id, "mandate_proposal", limit=PAGE_MAX)
+    return [doc for doc in page.items if _proposal_text(doc) is not None]
+
+
+def _replaced(runtime: "FactoryRuntime", doc: Doc) -> bool:
+    """Whether *doc* is a replaced proposal still stored, because resolving it failed or an
+    older server only marked it. It can't be accepted, and reads pending with ``replaced``:
+    unmarked, it waits again once the newer one is resolved."""
+    if isinstance(doc.payload.get("replaced_by"), str):
+        return True
+    if not isinstance(doc.payload.get("source_session_id"), str):
+        return False
+    return doc.key in _replaced_among(_readable_proposals(runtime, doc.project_id))
+
+
+def _resolve_replaced(runtime: "FactoryRuntime", project_id: str, newer: Doc | None) -> int:
+    """Resolve every waiting proposal that a newer one from its session replaced, counting
+    *newer* among them even once someone accepted or dismissed it. As with an accept or
+    dismiss, only the request whose delete removes one records its outcome, so a race leaves
+    one. Two proposed at once leave the later one waiting. Best effort: readers leave out one
+    still stored, and the next proposal resolves it. Returns how many this removed."""
+    removed = 0
+    try:
+        docs = _readable_proposals(runtime, project_id)
+        if newer is not None and all(doc.key != newer.key for doc in docs):
+            replaced = _replaced_among([*docs, newer])
+        else:
+            replaced = _replaced_among(docs)
+        for doc in docs:
+            text = _proposal_text(doc)
+            if doc.key not in replaced or text is None:
+                continue
+            if runtime.beta.delete_doc(project_id, "mandate_proposal", doc.key):
+                removed += 1
+                _record_outcome(runtime, project_id, doc.key, "replaced", text)
+    except _BEST_EFFORT_ERRORS:
+        _log.warning("Could not resolve replaced mandate proposals", exc_info=True)
+    return removed
+
+
+def _record_outcome(
+    runtime: "FactoryRuntime", project_id: str, proposal_id: str, outcome: Outcome, text: str
+) -> None:
+    """Note how the proposal was resolved, and its text, for its chat card. A refused write
+    only costs the card its outcome, so it never fails the accept or dismiss."""
+    try:
+        runtime.beta.put_doc(
+            project_id,
+            "mandate_outcome",
+            proposal_id,
+            {"v": 1, "outcome": outcome, "text": text},
+        )
+    except _BEST_EFFORT_ERRORS:
+        # The mandate is already saved; a lost record only costs the card its outcome.
+        _log.warning("Could not record a mandate proposal's outcome", exc_info=True)
+
+
+def proposal_state(
+    runtime: "FactoryRuntime", project_id: str, proposal_id: str
+) -> dict[str, Any] | None:
+    """The proposal's text and ``pending`` or how it was resolved; ``None`` when it's
+    unknown here, from another project or past its outcome's TTL."""
+    pending = runtime.beta.get_doc(project_id, "mandate_proposal", proposal_id)
+    if pending is not None and (text := _proposal_text(pending)) is not None:
+        replaced = _replaced(runtime, pending)
+        return {"id": proposal_id, "state": "pending", "text": text, "replaced": replaced}
+    resolved = runtime.beta.get_doc(project_id, "mandate_outcome", proposal_id)
+    if resolved is None or resolved.payload.get("v") != 1:
+        return None
+    outcome, text = resolved.payload.get("outcome"), resolved.payload.get("text")
+    if outcome not in get_args(Outcome) or not isinstance(text, str):
+        return None
+    return {"id": proposal_id, "state": outcome, "text": text}
 
 
 def propose(
     runtime: "FactoryRuntime", project_id: str, text: object, *, session_id: str | None = None
 ) -> Doc:
-    """Validate and save one proposal, subject to the project's cap of 50."""
+    """Validate and save one proposal, subject to the project's cap of 50, then resolve any
+    waiting proposal a newer one from its session replaced, such as this session's last."""
     try:
         text = validate_mandate(text)
     except OmnigentError as exc:
         raise BetaStoreError(str(exc)) from exc
     key = uuid.uuid4().hex
-    payload = {"v": 1, "text": text, "source_session_id": session_id}
-    if not runtime.beta.put_doc(project_id, "mandate_proposal", key, payload):
+    proposed_ns = time.time_ns()
+    payload = {
+        "v": 1,
+        "text": text,
+        "source_session_id": session_id,
+        "proposed_at": proposed_ns // 1_000_000_000,
+        "proposed_ns": proposed_ns,
+    }
+    try:
+        saved = runtime.beta.put_doc(project_id, "mandate_proposal", key, payload)
+    except BetaCapError:
+        # Replaced proposals still stored, which no one can act on, may hold the places.
+        if not _resolve_replaced(runtime, project_id, None):
+            raise
+        saved = runtime.beta.put_doc(project_id, "mandate_proposal", key, payload)
+    if not saved:
         raise BetaStoreError("Factory is off for this project")
     doc = runtime.beta.get_doc(project_id, "mandate_proposal", key)
     if doc is None:
-        raise BetaStoreError("The proposal is no longer available")
+        # Saved, then resolved before this read, as when the session's next proposal
+        # replaced it: it was still proposed, so its card shows how it ended.
+        doc = Doc(
+            project_id=project_id,
+            kind="mandate_proposal",
+            key=key,
+            payload=payload,
+            updated_at=payload["proposed_at"],
+            expires_day=None,
+        )
+    _resolve_replaced(runtime, project_id, doc)
     return doc
+
+
+#: The chat renders this fenced block as the proposal's card. Its format is pinned with
+#: the web client's in ``web/src/lib/factoryFences.ts``.
+MANDATE_PROPOSAL_FENCE = "factory-mandate-proposal"
+
+
+def mandate_proposal_fence(proposal_id: str) -> str:
+    """The fenced block that shows proposal *proposal_id* as a card in the chat."""
+    return f"```{MANDATE_PROPOSAL_FENCE}\n{json.dumps({'id': proposal_id})}\n```"
 
 
 def proposal_for_agent(doc: Doc) -> str:
@@ -67,7 +235,9 @@ def proposal_for_agent(doc: Doc) -> str:
     safe = defuse_tags(str(doc.payload.get("text", "")), (*WRAPPER_TAGS, tag))
     return (
         f"{UNTRUSTED_INPUT_NOTICE}\n\nProposal {doc.key} (data for review):\n"
-        f"<{tag}>\n{safe}\n</{tag}>"
+        f"<{tag}>\n{safe}\n</{tag}>\n\n"
+        "To let the person review it in this chat, put this block in your reply:\n"
+        f"{mandate_proposal_fence(doc.key)}"
     )
 
 
@@ -113,10 +283,61 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             after=after,
             limit=limit,
         )
+        items = [doc for doc in page.items if _proposal_text(doc) is not None]
+        # One still stored after it was replaced isn't waiting; the next proposal resolves it.
+        replaced = _replaced_among(items)
         return {
-            "items": [proposal_view(doc) for doc in page.items if _proposal_text(doc) is not None],
+            "items": [proposal_view(doc) for doc in items if doc.key not in replaced],
             "next_cursor": page.next_cursor,
         }
+
+    @router.get(path + "/{proposal_id}")
+    async def get_state(
+        request: Request,
+        proposal_id: str,
+        caller: Annotated[BetaCaller, Depends(gate.project())],
+    ) -> dict[str, Any]:
+        state = await asyncio.to_thread(
+            proposal_state, request.app.state.factory, caller.project.id, proposal_id
+        )
+        if state is None:
+            raise OmnigentError("Proposal not found", code=ErrorCode.NOT_FOUND)
+        return state
+
+    def resolve_accept(
+        request: Request, caller: BetaCaller, proposal_id: str, edited: str | None
+    ) -> tuple[Outcome, Any]:
+        """Make the proposal, or *edited* text in its place, the mandate. One its session
+        has replaced is refused, so only the newest can be accepted.
+
+        The mandate is saved first and the proposal deleted after, so a failed save leaves
+        the proposal exactly as it was. Only the request whose delete removes it records
+        the outcome. Nothing serializes an accept with a concurrent dismiss of the same
+        proposal.
+        """
+        runtime = request.app.state.factory
+        project_id = caller.project.id
+        doc = runtime.beta.get_doc(project_id, "mandate_proposal", proposal_id)
+        if doc is None or (text := _proposal_text(doc)) is None:
+            raise OmnigentError("Proposal not found", code=ErrorCode.NOT_FOUND)
+        if _replaced(runtime, doc):
+            raise OmnigentError(
+                "A newer proposal from the same session replaced this one",
+                code=ErrorCode.CONFLICT,
+            )
+        mandate = text if edited is None else edited
+        project = runtime.settings.update(
+            project_id,
+            actor_user_id=caller.user_id,
+            actor_level=caller.level,
+            changes={"mandate": mandate},
+        )
+        if project is None:
+            raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+        outcome: Outcome = "accepted" if mandate == text else "edited"
+        if runtime.beta.delete_doc(project_id, "mandate_proposal", proposal_id):
+            _record_outcome(runtime, project_id, proposal_id, outcome, text)
+        return outcome, project
 
     @router.post(path + "/{proposal_id}/accept")
     async def accept(
@@ -124,26 +345,26 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         proposal_id: str,
         caller: Annotated[BetaCaller, Depends(gate.project(min_level=LEVEL_MANAGE))],
     ) -> dict[str, bool]:
-        def save() -> Any:
-            runtime = request.app.state.factory
-            doc = runtime.beta.get_doc(caller.project.id, "mandate_proposal", proposal_id)
-            if doc is None or (text := _proposal_text(doc)) is None:
-                raise OmnigentError("Proposal not found", code=ErrorCode.NOT_FOUND)
-            project = runtime.settings.update(
-                caller.project.id,
-                actor_user_id=caller.user_id,
-                actor_level=caller.level,
-                changes={"mandate": text},
-            )
-            if project is None:
-                raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
-            runtime.beta.delete_doc(caller.project.id, "mandate_proposal", proposal_id)
-            return project
-
-        project = await asyncio.to_thread(save)
+        _, project = await asyncio.to_thread(resolve_accept, request, caller, proposal_id, None)
         # Running sessions get the accepted mandate, as with a settings edit.
         refresh_after_project_text_edit(request.app, project)
         return {"accepted": True}
+
+    # Its own route, so a server without it refuses an edit instead of accepting the
+    # proposal as written.
+    @router.post(path + "/{proposal_id}/accept-edited")
+    async def accept_edited(
+        request: Request,
+        proposal_id: str,
+        body: EditedAcceptInput,
+        caller: Annotated[BetaCaller, Depends(gate.project(min_level=LEVEL_MANAGE))],
+    ) -> dict[str, bool]:
+        edited = validate_mandate(body.text)
+        outcome, project = await asyncio.to_thread(
+            resolve_accept, request, caller, proposal_id, edited
+        )
+        refresh_after_project_text_edit(request.app, project)
+        return {"accepted": True, "edited": outcome == "edited"}
 
     @router.post(path + "/{proposal_id}/dismiss")
     async def dismiss(
@@ -151,12 +372,21 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         proposal_id: str,
         caller: Annotated[BetaCaller, Depends(gate.project(min_level=LEVEL_MANAGE))],
     ) -> dict[str, bool]:
-        deleted = await asyncio.to_thread(
-            request.app.state.factory.beta.delete_doc,
-            caller.project.id,
-            "mandate_proposal",
-            proposal_id,
-        )
-        if not deleted:
+        def drop() -> bool:
+            runtime = request.app.state.factory
+            project_id = caller.project.id
+            doc = runtime.beta.get_doc(project_id, "mandate_proposal", proposal_id)
+            if not runtime.beta.delete_doc(project_id, "mandate_proposal", proposal_id):
+                # An older web still offers Dismiss on one already resolved as replaced, which
+                # leaves nothing to do; its outcome stays as it is.
+                state = proposal_state(runtime, project_id, proposal_id)
+                return state is not None and state["state"] == "replaced"
+            # Only the request whose delete removed it says how it ended.
+            text = _proposal_text(doc) if doc is not None else None
+            if text is not None:
+                _record_outcome(runtime, project_id, proposal_id, "dismissed", text)
+            return True
+
+        if not await asyncio.to_thread(drop):
             raise OmnigentError("Proposal not found", code=ErrorCode.NOT_FOUND)
         return {"dismissed": True}

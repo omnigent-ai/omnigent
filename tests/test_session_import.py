@@ -6,7 +6,7 @@ import contextlib
 import json
 import os
 import sqlite3
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -3007,6 +3007,52 @@ def test_codex_discovery_includes_configured_and_private_homes(
     assert _codex_item_texts(newest_duplicate) == ["regular newest"]
     scoped_duplicate = load_codex_session(duplicate_id, codex_home=private_home)
     assert _codex_item_texts(scoped_duplicate) == ["private older"]
+
+
+@pytest.mark.parametrize("home_count", [1, 32])
+@pytest.mark.parametrize("with_thread_store", [False, True])
+def test_codex_thread_location_scans_rollout_candidates_at_most_once(
+    tmp_path: Path, home_count: int, with_thread_store: bool
+) -> None:
+    """Private homes must not each rescan every other home's rollout candidates."""
+
+    class CountedRollouts(list[local_import._CodexRolloutFile]):
+        visited = 0
+
+        def __iter__(self) -> Iterator[local_import._CodexRolloutFile]:
+            for rollout in super().__iter__():
+                self.visited += 1
+                yield rollout
+
+    homes = tuple(tmp_path / f"home-{index}" for index in range(home_count))
+    session_id = "019f7777-0001-7000-8000-000000000000"
+    newest = None
+    for index, home in enumerate(homes):
+        thread_id = (
+            session_id if index in (0, len(homes) - 1) else f"019f7777-0001-7000-8000-{index:012d}"
+        )
+        newest = _write_codex_rollout(home, thread_id, first_message=f"question {index}")
+        os.utime(newest, (index + 1, index + 1))
+    if with_thread_store:
+        _write_codex_threads_db(
+            homes[-1],
+            session_id,
+            title="Newest thread",
+            first_user_message=f"question {home_count - 1}",
+            rollout_path=newest,
+        )
+    rollouts = CountedRollouts(local_import._codex_rollout_candidates(homes))
+
+    selected = local_import._codex_thread_location(homes, session_id, rollouts)
+
+    assert selected is not None
+    assert selected[:2] == (newest, homes[-1])
+    if with_thread_store:
+        assert selected[2] is not None
+        assert selected[2]["title"] == "Newest thread"
+    else:
+        assert selected[2] is None
+    assert rollouts.visited == (0 if home_count == 1 and with_thread_store else len(rollouts))
 
 
 @pytest.mark.parametrize("named_rollout", [True, False], ids=["named-rollout", "store-only"])
