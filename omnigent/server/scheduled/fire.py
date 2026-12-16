@@ -1030,7 +1030,12 @@ async def _run_fire_for_task(
 
             # Stop automatic retries until the creator restores access and resumes.
             await recorder.check()
-            await asyncio.to_thread(pause_unavailable_task, deps.scheduled_task_store, task)
+            await asyncio.to_thread(
+                pause_unavailable_task,
+                getattr(deps.app_state, "factory", None),
+                deps.scheduled_task_store,
+                task,
+            )
         await recorder.finish("skipped", error=manager_problem[0], error_code=manager_problem[1])
         return
     if is_proactive_task(task):

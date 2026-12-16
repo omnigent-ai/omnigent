@@ -316,6 +316,7 @@ async def _old_watcher(
         (None, False, True),
         ("origin", False, True),
         ("owner", False, True),
+        ("second-grant", False, True),
         (None, True, False),
         (None, True, True),
     ],
@@ -348,6 +349,10 @@ async def test_manager_repairs_only_the_links_bound_private_sandbox_watcher(
         permissions = app.state.permission_store
         assert permissions.revoke(ALICE, watcher.session_id)
         permissions.grant(BOB, watcher.session_id, LEVEL_OWNER)
+    elif damage == "second-grant":
+        from omnigent.server.auth import LEVEL_READ
+
+        app.state.permission_store.grant(BOB, watcher.session_id, LEVEL_READ)
     facts = _seed_record(app, watcher.session_id)
     if context_full:
         factory.conversation_store.set_labels(

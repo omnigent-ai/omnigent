@@ -1,6 +1,7 @@
 """Owner-authorized orchestration with same-project Factory peer messaging."""
 
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from fastapi import Request
@@ -252,6 +253,12 @@ def require_named_source_private(
     )
 
 
+@dataclass(frozen=True)
+class OrchestrationAuthorization:
+    source: Conversation
+    destination: ForwardingDestination | None
+
+
 def require_orchestration_source(
     request: Request,
     user_id: str | None,
@@ -261,6 +268,26 @@ def require_orchestration_source(
     target_id: str | None = None,
     manager_alias: bool = False,
 ) -> Conversation:
+    return require_orchestration_authorization(
+        request,
+        user_id,
+        conversations,
+        permissions,
+        target_id=target_id,
+        manager_alias=manager_alias,
+    ).source
+
+
+def require_orchestration_authorization(
+    request: Request,
+    user_id: str | None,
+    conversations: ConversationStore,
+    permissions: PermissionStore | None,
+    *,
+    target_id: str | None = None,
+    manager_alias: bool = False,
+    input_available: bool = True,
+) -> OrchestrationAuthorization:
     """Check the bound runner, private sender and optional destination.
 
     The destination accepts the caller's own session or one they can edit.
@@ -280,6 +307,7 @@ def require_orchestration_source(
     target_root: Conversation | None = None
     project_message = False
     ownership_cache: dict[str, Conversation | None] = {}
+    destination: ForwardingDestination | None = None
 
     def destination_root() -> Conversation:
         nonlocal target_root
@@ -354,7 +382,9 @@ def require_orchestration_source(
             )
         # Resolve the manager's live router before checking a stale destination,
         # so a stopped router produces the dedicated, retryable refusal.
-        destination = peer_message_destination(request.app.state, source, target_id)
+        destination = peer_message_destination(
+            request.app.state, source, target_id, input_available=input_available
+        )
         if intake:
             from omnigent.server.routes._auth_helpers import require_access_and_level_sync
 
@@ -383,7 +413,7 @@ def require_orchestration_source(
             # Only the cap gate uses the project owner; the Manager remains the sender.
             request.state.factory_intake_project_owner = authorization.project.user_id
             request.state.factory_same_project_message = False
-            return source
+            return OrchestrationAuthorization(source, destination)
         target = destination_root()
         if source.id == normalize_uuid(target_id):
             raise OmnigentError("Choose another session", code=ErrorCode.INVALID_INPUT)
@@ -393,7 +423,7 @@ def require_orchestration_source(
             and source_root.project_id
             and source_root.project_id == target.project_id
         )
-    return source
+    return OrchestrationAuthorization(source, destination)
 
 
 def orchestration_message(

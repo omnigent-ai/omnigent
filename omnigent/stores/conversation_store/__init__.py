@@ -1905,13 +1905,13 @@ class ConversationStore(ABC):
             return {}
         return {key: conversation.labels[key] for key in keys if key in conversation.labels}
 
-    def get_labels_with_prefix(
-        self, conversation_id: str, prefix: str, *, limit: int
+    def get_labels_bounded(
+        self, conversation_id: str, *, limit: int
     ) -> tuple[dict[str, str], bool]:
         """Read at most ``limit + 1`` physical label rows; report overflow separately.
 
-        The nonempty prefix must end in an ASCII character. Implementations must
-        bound the indexed key range in SQL, before materializing any labels.
+        Bound the whole conversation's label partition before filtering. This
+        must not depend on key collation or silently discard overflow rows.
         """
         raise NotImplementedError
 

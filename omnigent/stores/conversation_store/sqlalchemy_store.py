@@ -5315,21 +5315,13 @@ class SqlAlchemyConversationStore(ConversationStore):
         with self._conv_session("read_labels_by_key") as session:
             return _fetch_labels(session, conversation_id, keys=keys)
 
-    def get_labels_with_prefix(
-        self, conversation_id: str, prefix: str, *, limit: int
+    def get_labels_bounded(
+        self, conversation_id: str, *, limit: int
     ) -> tuple[dict[str, str], bool]:
-        if not prefix or ord(prefix[-1]) >= 127 or limit < 1:
-            raise ValueError("A nonempty ASCII-ended prefix and positive limit are required")
-        upper = prefix[:-1] + chr(ord(prefix[-1]) + 1)
-        statement = (
-            _SELECT_LABELS.where(
-                _CONVERSATION_LABELS.c.key >= prefix,
-                _CONVERSATION_LABELS.c.key < upper,
-            )
-            .order_by(_CONVERSATION_LABELS.c.key)
-            .limit(limit + 1)
-        )
-        with self._conv_session("read_bounded_label_prefix") as session:
+        if limit < 1:
+            raise ValueError("A positive label limit is required")
+        statement = _SELECT_LABELS.order_by(_CONVERSATION_LABELS.c.key).limit(limit + 1)
+        with self._conv_session("read_bounded_session_labels") as session:
             rows = (
                 session.execute(
                     statement,

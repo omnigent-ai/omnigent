@@ -1754,22 +1754,40 @@ async def test_private_source_fire_keeps_creator_privacy_and_live_authority(
 
 @pytest.mark.parametrize("change", ["resume", "edit", "delete"])
 async def test_private_source_refusal_preserves_concurrent_task_changes(
-    source_intake: Any, change: str
+    source_intake: Any, change: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from omnigent.factory.source_intake import pause_unavailable_task
+    from dataclasses import replace
+
+    from omnigent.factory.source_intake import fire_problem, pause_unavailable_task
+    from omnigent.server.auth import LEVEL_MANAGE
+    from omnigent.stores.scheduled_task_store import sqlalchemy_store
 
     env = source_intake
-    if change == "resume":
-        env.tasks.update(env.intake_id, state="paused")
+    fixed = int(time.time())
+    monkeypatch.setattr(sqlalchemy_store, "now_epoch", lambda: fixed)
+    env.tasks.update(env.intake_id, name="Source polling")
+    project = env.factory.project(env.project)
+    env.shares.grant(project, BOB, LEVEL_EDIT, actor=ALICE)
     refused = env.tasks.get(env.intake_id)
+    assert refused.state == "active" and fire_problem(env.factory, refused) is not None
     if change == "resume":
-        env.tasks.update(refused.id, state="active")
+        env.shares.grant(project, BOB, LEVEL_MANAGE, actor=ALICE)
+        for state in ("paused", "active"):
+            response = await env.client.patch(
+                f"/v1/scheduled-tasks/{refused.id}",
+                headers={"X-Forwarded-Email": BOB},
+                json={"state": state},
+            )
+            assert response.is_success, response.text
     elif change == "edit":
         env.tasks.update(refused.id, name="Repaired source")
     else:
         env.tasks.delete(refused.id)
     changed = env.tasks.get(refused.id)
-    await asyncio.to_thread(pause_unavailable_task, env.tasks, refused)
+    if change == "resume":
+        assert changed.state == "active" and changed.updated_at == refused.updated_at == fixed
+        assert changed == replace(refused, next_run_at=changed.next_run_at)
+    await asyncio.to_thread(pause_unavailable_task, env.factory, env.tasks, refused)
     assert env.tasks.get(refused.id) == changed
 
 
@@ -1900,7 +1918,7 @@ async def test_private_source_forward_preserves_manager_author_and_cap(
     if condition == "allowed":
         from omnigent.server.routes.sessions import routes_events
 
-        authorize = routes_events.require_orchestration_source
+        authorize = routes_events.require_orchestration_authorization
         get_conversation = env.conversations.get_conversation
         lead_read_count = 0
 
@@ -1926,18 +1944,21 @@ async def test_private_source_forward_preserves_manager_author_and_cap(
                 )
             return result
 
-        monkeypatch.setattr(routes_events, "require_orchestration_source", observed_authorize)
+        monkeypatch.setattr(
+            routes_events, "require_orchestration_authorization", observed_authorize
+        )
     runner = _stub_runner(monkeypatch)
     try:
         target = env.router if condition == "concrete-id" else "lead"
-        response = await env.client.post(
-            f"/v1/sessions/{target}/events",
-            headers=headers,
-            json={
-                "type": "session_message",
-                "data": {"message": "Investigate https://example.com/issue/1"},
-            },
-        )
+        with recorded_statements(env.db_uri, own_work_only=True) as whole_post_sql:
+            response = await env.client.post(
+                f"/v1/sessions/{target}/events",
+                headers=headers,
+                json={
+                    "type": "session_message",
+                    "data": {"message": "Investigate https://example.com/issue/1"},
+                },
+            )
         if condition not in ("allowed", "beta-unready"):
             assert response.status_code in (403, 404), response.text
             assert not env.conversations.list_pending_inputs(env.router)
@@ -1947,6 +1968,12 @@ async def test_private_source_forward_preserves_manager_author_and_cap(
             # Destination access reuses this hop's project and grant, including joined reads.
             assert project_reads and set(project_reads) == {1}
             assert lead_reads and set(lead_reads) == {1}
+            whole_project_reads = sum(
+                len(re.findall(r'\b(?:FROM|JOIN)\s+"?projects\b', query, re.IGNORECASE))
+                for query in whole_post_sql
+            )
+            # Alias resolution plus fresh acceptance and enqueue authorization; no context rereads.
+            assert len(project_reads) == 2 and whole_project_reads == 3
         [saved] = env.conversations.list_pending_inputs(env.router)
         assert saved.data.startup_options.factory_level_cap == LEVEL_EDIT
         assert saved.data.startup_options.factory_source_session_id is None
@@ -2016,7 +2043,7 @@ async def test_private_source_continuation_refuses_lost_privacy(
 
 
 async def test_private_source_preflight_bounds_repository_labels(source_intake: Any) -> None:
-    from omnigent.factory.source_intake import INTAKE_REPOSITORY_LABEL_LIMIT, require_private_task
+    from omnigent.factory.source_intake import INTAKE_SESSION_LABEL_LIMIT, require_private_task
     from omnigent.server.managed_hosts import MANAGED_REPO_LABEL_KEY
     from omnigent.server.scheduled.fire import continued_sandbox_host_id
 
@@ -2029,29 +2056,49 @@ async def test_private_source_preflight_bounds_repository_labels(source_intake: 
         task.session_id, continued_sandbox_host_id(task.id, task.workspace_id)
     )
     prefix = MANAGED_REPO_LABEL_KEY + "."
-    # Nonnumeric keys still consume physical work; unrelated labels must not be loaded.
+    existing = len(env.conversations.get_conversation(task.session_id).labels)
+    # Every physical row counts, regardless of its key's collation or suffix.
     env.conversations.set_labels(
         task.session_id,
-        {
-            **{f"unrelated.{i}": "ignored" for i in range(150)},
-            **{f"{prefix}unused{i}": "ignored" for i in range(INTAKE_REPOSITORY_LABEL_LIMIT)},
-        },
+        {f"unrelated.{i}": "ignored" for i in range(INTAKE_SESSION_LABEL_LIMIT - existing)},
     )
     with recorded_statements(env.db_uri, own_work_only=True) as sql:
         require_private_task(env.factory, task)
     label_reads = [query.replace('"', "") for query in sql if "FROM conversation_labels" in query]
-    assert label_reads and all(" IN (" in query or "LIMIT" in query for query in label_reads)
-    assert any(
-        "LIMIT" in query and "key >=" in query and "key <" in query for query in label_reads
-    )
+    assert len(label_reads) == 1 and "LIMIT" in label_reads[0]
+    bounded = [query for query in label_reads if "LIMIT" in query]
+    assert len(bounded) == 1 and "key >=" not in bounded[0] and "key <" not in bounded[0]
     env.conversations.set_labels(task.session_id, {prefix + "overflow": "ignored"})
-    with pytest.raises(OmnigentError, match="Too many intake repository labels"):
+    with pytest.raises(OmnigentError, match="Too many intake session labels"):
         require_private_task(env.factory, task)
     env.conversations.delete_label(task.session_id, prefix + "overflow")
-    env.conversations.delete_label(task.session_id, prefix + "unused0")
+    env.conversations.delete_label(task.session_id, "unrelated.0")
     env.conversations.set_labels(
-        task.session_id, {prefix + "0": "https://example.com/repository.git"}
+        task.session_id, {prefix + "10000": "https://example.com/repository.git"}
     )
+    with pytest.raises(OmnigentError, match="must remain private"):
+        require_private_task(env.factory, task)
+
+
+async def test_private_source_preflight_honors_live_claude_permission_mode(
+    source_intake: Any,
+) -> None:
+    from omnigent.factory.source_intake import require_private_task
+    from omnigent.stores.conversation_store import CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY
+
+    env = source_intake
+    await _fire(env, env.intake_id)
+    task = env.tasks.update(env.intake_id, permission_mode="default")
+    env.conversations.update_conversation(
+        task.session_id,
+        harness_override="claude-native",
+        terminal_launch_args=["--dangerously-skip-permissions"],
+    )
+    env.conversations.set_labels(
+        task.session_id, {CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY: "default"}
+    )
+    require_private_task(env.factory, task)
+    env.conversations.delete_label(task.session_id, CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
     with pytest.raises(OmnigentError, match="must remain private"):
         require_private_task(env.factory, task)
 

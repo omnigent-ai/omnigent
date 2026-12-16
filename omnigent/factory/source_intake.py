@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 
 INTAKE_TARGET_LABEL = "omnigent.factory_intake_target"
 INTAKE_PROVIDERS = frozenset(("jira", "linear", "github", "pagerduty"))
-INTAKE_REPOSITORY_LABEL_LIMIT = 100
+INTAKE_SESSION_LABEL_LIMIT = 512
 
 
 @dataclass(frozen=True)
@@ -170,7 +170,9 @@ def fire_problem(factory: FactoryRuntime | None, task: ScheduledTask) -> tuple[s
     return None
 
 
-def pause_unavailable_task(tasks: ScheduledTaskStore, task: ScheduledTask) -> None:
+def pause_unavailable_task(
+    factory: FactoryRuntime | None, tasks: ScheduledTaskStore, task: ScheduledTask
+) -> None:
     """Pause the refused snapshot without overwriting a concurrent edit or resume."""
     if task.state != "active":
         return
@@ -179,6 +181,10 @@ def pause_unavailable_task(tasks: ScheduledTaskStore, task: ScheduledTask) -> No
         # A persistent claim advances the cursor without changing the automation.
         if current != replace(task, next_run_at=current.next_run_at):
             raise OmnigentError("The automation changed during its fire", code=ErrorCode.CONFLICT)
+        # Resume uses this same task lock. Recheck after acquiring it so a restored
+        # prerequisite and same-second resume cannot be overwritten by stale refusal.
+        if fire_problem(factory, current) is None:
+            raise OmnigentError("The intake is available again", code=ErrorCode.CONFLICT)
 
     try:
         tasks.update(task.id, state="paused", guard=unchanged)
@@ -216,7 +222,9 @@ def require_private_task(
 
         source = factory.conversation_store.get_conversation(
             task.session_id,
-            label_keys=(
+            label_keys=()
+            if task.execution_target == "managed_sandbox"
+            else (
                 INTAKE_TARGET_LABEL,
                 SCHEDULED_TASK_ORIGIN_LABEL_KEY,
                 CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
@@ -229,14 +237,13 @@ def require_private_task(
             ),
         )
         if source is not None and task.execution_target == "managed_sandbox":
-            repositories, overflow = factory.conversation_store.get_labels_with_prefix(
+            labels, overflow = factory.conversation_store.get_labels_bounded(
                 task.session_id,
-                MANAGED_REPO_LABEL_KEY + ".",
-                limit=INTAKE_REPOSITORY_LABEL_LIMIT,
+                limit=INTAKE_SESSION_LABEL_LIMIT,
             )
             if overflow:
-                raise OmnigentError("Too many intake repository labels", code=ErrorCode.FORBIDDEN)
-            source.labels.update(repositories)
+                raise OmnigentError("Too many intake session labels", code=ErrorCode.FORBIDDEN)
+            source.labels.update(labels)
     if source is None and allow_missing_session:
         return
     if (
