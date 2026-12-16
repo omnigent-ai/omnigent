@@ -112,3 +112,17 @@ def test_reject_non_drafts(raw):
 async def test_reopen_latest_reply(scenario):
     scenario.items[0].created_at -= 3 * 3600
     assert (await scenario.predict()).json() == {"text": "Run the tests"}
+
+
+async def test_retry_after_runner_recovers(scenario):
+    scenario.post.side_effect = TimeoutError
+    assert (await scenario.predict()).json() == {"text": None}
+    scenario.post.side_effect = None
+    assert (await scenario.predict()).json() == {"text": "Run the tests"}
+
+
+async def test_cache_model_abstention(scenario):
+    scenario.post.return_value.json.return_value["title"] = "NONE"
+    for _ in range(2):
+        assert (await scenario.predict()).json() == {"text": None}
+    scenario.post.assert_awaited_once()

@@ -82,17 +82,20 @@ class PromptSuggestions:
                 if finished is None:
                     return None
                 del self.tasks[finished]
-            task = asyncio.create_task(self._predict(self.runners, session, exchange))
+            task = asyncio.create_task(self._predict(self.runners, key, exchange))
             self.tasks[key] = task
         result = await asyncio.shield(task)
         return None if _session_is_running(session) else result
 
-    @staticmethod
-    async def _predict(runners: RunnerRouter, session: str, exchange: str) -> str | None:
+    async def _predict(
+        self, runners: RunnerRouter, key: tuple[int, str, str], exchange: str
+    ) -> str | None:
+        session = key[1]
         try:
             async with asyncio.timeout(14):
                 routed = await asyncio.to_thread(runners.client_for_existing_conversation, session)
                 if routed is None:
+                    self.tasks.pop(key, None)
                     return None
                 response = await routed.client.post(
                     f"/v1/sessions/{session}/background-title",
@@ -104,5 +107,7 @@ class PromptSuggestions:
                 if payload.get("status") == "generated":
                     return clean_prediction(payload.get("title"))
         except Exception:  # noqa: BLE001 - The runner can disappear at any time. Never log the exchange.
-            return None
+            pass
+        # Only cache a model decision. A later visit can retry after a runner outage.
+        self.tasks.pop(key, None)
         return None
