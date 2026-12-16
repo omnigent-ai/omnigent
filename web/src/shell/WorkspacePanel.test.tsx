@@ -2106,27 +2106,32 @@ describe('WorkspacePanel "+" new-tab menu', () => {
     expect(screen.getByRole("button", { name: "Open new" })).not.toHaveFocus();
   });
 
-  it("opens a Side chat tab from the menu with its composer asked to take focus", async () => {
+  it("replaces the previous side chat immediately and focuses the new one after menu close", async () => {
     const previousHarness = useChatStore.getState().sessionHarness;
     useChatStore.setState({ sessionHarness: "openai-agents", sideChatComposers: {} });
     try {
+      writeSessionWorkspaceState("conv_ws", {
+        openSideChats: ["previous"],
+        selectedSideChatId: "previous",
+      });
       const { onRightRailTabChange } = renderWorkspace({
         rightRailTab: "sidechat",
         toolStripHost: document.createElement("div"),
       });
+      expect(screen.getByTestId("side-chat-pane-stub")).toHaveTextContent("previous");
 
       fireEvent.pointerDown(await screen.findByRole("button", { name: "Open new" }), { button: 0 });
       fireEvent.click(await screen.findByRole("menuitem", { name: "Side chat" }));
-      // Radix still owns focus until its close callback runs.
-      expect(onRightRailTabChange).not.toHaveBeenCalledWith("sidechat");
 
-      const pendingId =
-        (await screen.findByTestId("side-chat-pane-stub")).firstChild?.textContent ?? "";
+      const pendingId = screen.getByTestId("side-chat-pane-stub").firstChild?.textContent ?? "";
       expect(pendingId).toMatch(/^pending:/);
       expect(onRightRailTabChange).toHaveBeenCalledWith("sidechat");
-      expect(useChatStore.getState().sideChatComposers).toEqual({
-        [pendingId]: { text: "", files: [], autoFocus: true },
-      });
+      expect(useChatStore.getState().sideChatComposers[pendingId]?.autoFocus).toBeFalsy();
+      await waitFor(() =>
+        expect(useChatStore.getState().sideChatComposers).toEqual({
+          [pendingId]: { text: "", files: [], autoFocus: true },
+        }),
+      );
     } finally {
       useChatStore.setState({ sessionHarness: previousHarness, sideChatComposers: {} });
     }
