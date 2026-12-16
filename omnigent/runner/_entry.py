@@ -1911,7 +1911,7 @@ async def _resolve_agent_spec_from_server(
             raise AgentSpecFetchError(
                 f"spec_resolver: GET {path} failed ({type(error).__name__})"
             ) from error
-        if resp.status_code in {502, 503, 504} and retry_delay_s is not None:
+        if resp.status_code in {499, 502, 503, 504} and retry_delay_s is not None:
             _logger.warning(
                 "spec_resolver: GET %s returned HTTP %s; retrying in %.1fs",
                 path,
@@ -1932,7 +1932,7 @@ async def _resolve_agent_spec_from_server(
         return None
     if resp.status_code != 200:
         message = f"spec_resolver: GET {path} failed with HTTP {resp.status_code}"
-        if resp.is_server_error or resp.status_code == 429:
+        if resp.is_server_error or resp.status_code in {429, 499}:
             raise AgentSpecFetchError(message)
         raise RuntimeError(message)
     if resp.headers.get("X-Agent-Bundle-Redacted", "false").strip().lower() != "false":
