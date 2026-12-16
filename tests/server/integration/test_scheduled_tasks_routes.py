@@ -72,6 +72,7 @@ from tests.budgets import budget
 from tests.debug_log_helpers import capture_debug_rows
 from tests.server.conftest import ControllableMockClient
 from tests.server.helpers import FakeSandboxLauncher
+from tests.server.test_single_flight import _Poll
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("frozen_recurrence_clock")]
 
@@ -6896,6 +6897,29 @@ async def test_changing_where_a_task_runs_starts_a_new_session(
 
     assert moved.status_code == 200, moved.text
     assert (moved.json()["session_mode"], moved.json()["session_id"]) == ("continue", None)
+
+
+@pytest.mark.parametrize(
+    ("page", "table", "items"),
+    [("inbox", "scheduled_tasks", "data"), ("shared", "scheduled_task_shares", "scheduled_tasks")],
+)
+async def test_automation_polls_share_only_identical_inflight_pages(
+    auth_app: FastAPI, db_uri: str, page: str, table: str, items: str
+) -> None:
+    path = f"/v1/scheduled-tasks/{page}"
+    for features, expected_reads in (("serving_capacity", 2), ("-serving_capacity", 6)):
+        auth_app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": features})
+        polls = [_Poll(auth_app, path, query_string=b"limit=10") for _ in range(5)]
+        polls.append(_Poll(auth_app, path, query_string=b"limit=20"))
+        with recorded_statements(db_uri, own_work_only=True) as statements:
+            await asyncio.gather(*(poll.run() for poll in polls))
+            assert all(poll.body()[items] == [] for poll in polls)
+            assert sum(f"FROM {table} " in sql for sql in statements) == expected_reads
+
+            later = _Poll(auth_app, path, query_string=b"limit=10")
+            await later.run()
+            assert later.body() == polls[0].body()
+            assert sum(f"FROM {table} " in sql for sql in statements) == expected_reads + 1
 
 
 async def test_automation_inbox_owner_scope_and_cursor(auth_client, db_uri):
