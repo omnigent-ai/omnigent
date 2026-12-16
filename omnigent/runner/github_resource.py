@@ -133,17 +133,19 @@ class GhCallCount:
 
 _gh_call_count: ContextVar[GhCallCount | None] = ContextVar("gh_call_count", default=None)
 
-# Always pass --json (bare gh pr view opens a pager); body, comments,
-# reviews, labels, and the merge fields feed the Summary and Comments tabs.
+# Always pass --json (bare gh pr view opens a pager); body, comments, reviews,
+# labels, projects, milestone, and the merge fields feed the Summary and Comments tabs.
 _PR_VIEW_FIELDS = (
     "number,title,state,url,isDraft,author,baseRefName,headRefName,statusCheckRollup,body,comments"
-    ",reviews,reviewRequests,latestReviews,labels,mergeStateStatus,autoMergeRequest"
-    ",additions,deletions,changedFiles,updatedAt"
+    ",reviews,reviewRequests,latestReviews,labels,projectItems,milestone"
+    ",mergeStateStatus,autoMergeRequest,additions,deletions,changedFiles,updatedAt"
 )
 _PR_REVIEW_FIELDS = frozenset({"reviewRequests", "latestReviews"})
 _PR_COMMENTS_FIELD = "reviews"
 # Older ``gh`` releases lack these; :func:`_gh_pr_view` retries without them.
 _PR_MERGE_FIELDS = frozenset({"mergeStateStatus", "autoMergeRequest"})
+# Older ``gh`` lacks ``projectItems``; without the ``read:project`` scope gh reports none.
+_PR_PLANNING_FIELDS = frozenset({"projectItems", "milestone"})
 # Reading check runs needs the Checks permission, which a fine-grained personal
 # access token cannot hold; GitHub refuses just this field and ``gh`` fails the
 # whole call, so :func:`_gh_pr_view` retries without it.
@@ -947,6 +949,32 @@ def _classify_check(check: dict[str, Any]) -> str:
     return "passing" if conclusion in ("SUCCESS", "NEUTRAL") else "failing"
 
 
+def _check_started_at(check: dict[str, Any]) -> str:
+    """Return a sortable start time; a queued run (no start yet) sorts as newest."""
+    started = check.get("startedAt")
+    if not isinstance(started, str) or not started or started.startswith("0001-"):
+        return "9999"
+    return started
+
+
+def _latest_checks(rollup: list[Any]) -> list[dict[str, Any]]:
+    """Keep only the newest run of each check, as GitHub's PR checks list does.
+
+    The rollup holds every workflow run on the head commit, so a workflow re-triggered
+    on the same commit (e.g. by a label change) would otherwise list each job twice.
+    """
+    latest: dict[tuple[Any, ...], dict[str, Any]] = {}
+    for index, check in enumerate(rollup):
+        if not isinstance(check, dict):
+            continue
+        identity = (check.get("context"), check.get("workflowName"), check.get("name"))
+        key = identity if any(identity) else ("unnamed", index)
+        current = latest.get(key)
+        if current is None or _check_started_at(check) >= _check_started_at(current):
+            latest[key] = check
+    return list(latest.values())
+
+
 def _summarize_checks(rollup: Any) -> dict[str, Any]:
     """Summarize a ``statusCheckRollup`` into bucket counts + per-check details.
 
@@ -956,9 +984,7 @@ def _summarize_checks(rollup: Any) -> dict[str, Any]:
     counts = {"passing": 0, "failing": 0, "pending": 0, "cancelled": 0, "skipped": 0}
     runs: list[dict[str, Any]] = []
     if isinstance(rollup, list):
-        for check in rollup:
-            if not isinstance(check, dict):
-                continue
+        for check in _latest_checks(rollup):
             bucket = _classify_check(check)
             counts[bucket] += 1
             if len(runs) < _MAX_CHECK_RUNS:
@@ -1234,6 +1260,57 @@ def _shape_labels(raw: Any) -> list[dict[str, str | None]]:
             }
         )
     return shaped
+
+
+def _shape_projects(raw: Any) -> list[dict[str, str | None]]:
+    """Shape ``gh pr view --json projectItems`` into ``{title, status}``, skipping bad ones."""
+    shaped: list[dict[str, str | None]] = []
+    for item in raw if isinstance(raw, list) else []:
+        title = item.get("title") if isinstance(item, dict) else None
+        if not isinstance(title, str) or not title:
+            continue
+        status = item.get("status")
+        name = status.get("name") if isinstance(status, dict) else None
+        shaped.append({"title": title, "status": name if isinstance(name, str) and name else None})
+    return shaped
+
+
+def _shape_milestone(raw: Any, reference: PullRequestRef | None) -> dict[str, str | None] | None:
+    """Shape ``gh pr view --json milestone`` into ``{title, due_on, url}``; None when unset."""
+    title = raw.get("title") if isinstance(raw, dict) else None
+    if not isinstance(title, str) or not title:
+        return None
+    due_on = raw.get("dueOn")
+    number = raw.get("number")
+    has_number = isinstance(number, int) and not isinstance(number, bool) and number > 0
+    return {
+        "title": title,
+        "due_on": due_on if isinstance(due_on, str) and due_on else None,
+        "url": f"https://{reference.host}/{reference.repository}/milestone/{number}"
+        if reference is not None and has_number
+        else None,
+    }
+
+
+def _planning_fields(data: dict[str, Any], reference: PullRequestRef | None) -> dict[str, Any]:
+    """The PR's ``projects`` and ``milestone``, each only when gh reported it."""
+    fields: dict[str, Any] = {}
+    if "projectItems" in data:
+        fields["projects"] = _shape_projects(data["projectItems"])
+    if "milestone" in data:
+        fields["milestone"] = _shape_milestone(data["milestone"], reference)
+    return fields
+
+
+def _github_reference(url: object) -> PullRequestRef | None:
+    """The GitHub PR a ``gh``-reported URL names, or None when it names none."""
+    if not isinstance(url, str):
+        return None
+    try:
+        reference = PullRequestRef.from_url(url)
+    except ValueError:
+        return None
+    return reference if reference.provider == "github" else None
 
 
 def _head_commit_shas(root: str) -> list[str]:
@@ -1516,8 +1593,8 @@ def _gh_pr_view_outcome(
 ) -> tuple[dict[str, Any] | None, PrReadOutcome]:
     """Return ``gh pr view <args> --json <fields>`` as a dict or ``None``, and how it ended.
 
-    Retry without optional checks, reviewer, or merge fields only when the error
-    names them. Each retry removes fields, so unrelated failures never retry here;
+    Retry without optional checks, reviewer, planning, or merge fields only when the
+    error names them. Each retry removes fields, so unrelated failures never retry here;
     the outcome is the last call's.
 
     :param expected_host: The host the PR and *token* are for. The conversation is read
@@ -1529,7 +1606,12 @@ def _gh_pr_view_outcome(
     rc, out, err = _gh(["pr", "view", *args, "--json", fields], cwd=cwd, token=token)
     while rc != 0:
         refused = _refused_pr_fields(err) & set(fields.split(","))
-        refused &= _PR_REVIEW_FIELDS | _PR_MERGE_FIELDS | {_PR_CHECKS_FIELD, _PR_COMMENTS_FIELD}
+        refused &= (
+            _PR_REVIEW_FIELDS
+            | _PR_MERGE_FIELDS
+            | _PR_PLANNING_FIELDS
+            | {_PR_CHECKS_FIELD, _PR_COMMENTS_FIELD}
+        )
         if refused & _PR_REVIEW_FIELDS:
             refused.update(_PR_REVIEW_FIELDS)
         remaining = ",".join(field for field in fields.split(",") if field not in refused)
@@ -1909,6 +1991,7 @@ def _workspace_github_info(root: str) -> dict[str, Any]:
             payload["pr"]["reviewers"] = _shape_reviewers(data)
         if "labels" in data:
             payload["pr"]["labels"] = _shape_labels(data["labels"])
+        payload["pr"].update(_planning_fields(data, _github_reference(data.get("url"))))
         payload["authenticated"] = True
         payload["base_ref"] = data.get("baseRefName")
         payload["repo"] = _repo_payload(_owner_repo_from_pr_url(data.get("url")), data.get("url"))
@@ -2300,6 +2383,7 @@ def _reference_info(root: str, reference: PullRequestRef) -> dict[str, Any]:
         info["pr"]["reviewers"] = _shape_reviewers(data)
     if "labels" in data:
         info["pr"]["labels"] = _shape_labels(data["labels"])
+    info["pr"].update(_planning_fields(data, reference))
     return info
 
 

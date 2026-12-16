@@ -39,7 +39,10 @@ function URLState() {
   return <output data-testid="url">{useLocation().search}</output>;
 }
 
-afterEach(() => onlineManager.setOnline(true));
+afterEach(() => {
+  onlineManager.setOnline(true);
+  vi.unstubAllGlobals();
+});
 
 const paths: string[] = [];
 const navigation = {
@@ -51,7 +54,214 @@ const navigation = {
   workspaceHome: null,
 };
 
+function stubIntersectionObservers() {
+  const observers: {
+    active: boolean;
+    callback: IntersectionObserverCallback;
+    root: Element | Document | null;
+  }[] = [];
+  vi.stubGlobal(
+    "IntersectionObserver",
+    class {
+      private record: (typeof observers)[number];
+      constructor(callback: IntersectionObserverCallback, options?: IntersectionObserverInit) {
+        this.record = { active: true, callback, root: options?.root ?? null };
+        observers.push(this.record);
+      }
+      observe() {}
+      disconnect() {
+        this.record.active = false;
+      }
+    },
+  );
+  const active = () => observers.findLast((observer) => observer.active);
+  return {
+    active,
+    intersect: () =>
+      active()?.callback(
+        [{ isIntersecting: true } as IntersectionObserverEntry],
+        {} as IntersectionObserver,
+      ),
+  };
+}
+
 describe("Factory files", () => {
+  it("bounds automatic loading and preserves a fallback after a sparse page", async () => {
+    const observer = stubIntersectionObservers();
+    const state = await serve();
+    let releaseFailedPage!: () => void;
+    const failedPageHeld = new Promise<void>((resolve) => {
+      releaseFailedPage = resolve;
+    });
+    let secondPageRequests = 0;
+    state.onRequest = async (request) => {
+      if (!request.url.pathname.endsWith("/files")) return undefined;
+      const after = request.url.searchParams.get("after");
+      if (!after) return json(page([state.file], "second"));
+      if (after === "second") {
+        secondPageRequests += 1;
+        if (secondPageRequests === 1) {
+          await failedPageHeld;
+          return json({ error: { code: "unavailable", message: "Page unavailable" } }, 500);
+        }
+        return json(page([{ ...state.file, id: "second", title: "Second file" }], "third"));
+      }
+      if (after === "third")
+        return json(
+          page([{ ...state.file, id: "sparse", title: "Other folder", folder: "other" }], "fourth"),
+        );
+      return json(page([{ ...state.file, id: "third", title: "Third file" }]));
+    };
+    mount(<ProjectFilesView projectId="project" projectName="Example" canEdit={false} level={2} />);
+    await screen.findByRole("button", { name: /Design notes/ });
+    expect(screen.getByRole("button", { name: "Load more files" })).toHaveClass("sr-only");
+    await waitFor(() => expect(observer.active()).toBeDefined());
+    const filesRegion = screen.getByRole("region", { name: "Project files" });
+    const scrollRoot = within(filesRegion).getByRole("navigation", {
+      name: "Folder path",
+    }).parentElement;
+    expect(scrollRoot).toHaveClass("overflow-auto");
+    expect(observer.active()!.root).toBe(scrollRoot);
+
+    act(observer.intersect);
+    await waitFor(() => expect(secondPageRequests).toBe(1));
+    await act(async () => {
+      observer.intersect();
+      await Promise.resolve();
+    });
+    expect(secondPageRequests).toBe(1);
+    await act(async () => releaseFailedPage());
+    await screen.findByRole("button", { name: "Retry files" });
+
+    scrollRoot!.scrollTop = 20;
+    await act(async () => {
+      fireEvent.scroll(scrollRoot!);
+      observer.intersect();
+      await Promise.resolve();
+    });
+    expect(secondPageRequests).toBe(1);
+    click("Retry files");
+    await screen.findByRole("button", { name: /Second file/ });
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Load more files" })).not.toHaveClass("sr-only"),
+    );
+    expect(secondPageRequests).toBe(2);
+
+    Object.defineProperties(scrollRoot!, {
+      clientHeight: { configurable: true, value: 100 },
+      scrollHeight: { configurable: true, value: 200 },
+    });
+    expect(screen.getByRole("button", { name: "Load more files" })).not.toHaveClass("sr-only");
+    Object.defineProperty(scrollRoot!, "clientHeight", { configurable: true, value: 300 });
+    expect(screen.getByRole("button", { name: "Load more files" })).not.toHaveClass("sr-only");
+
+    const observerBeforeUpwardScroll = observer.active();
+    scrollRoot!.scrollTop = 10;
+    fireEvent.scroll(scrollRoot!);
+    expect(observer.active()).toBe(observerBeforeUpwardScroll);
+
+    scrollRoot!.scrollTop = 30;
+    fireEvent.scroll(scrollRoot!);
+    await waitFor(() => expect(observer.active()).not.toBe(observerBeforeUpwardScroll));
+    act(observer.intersect);
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Load more files" })).not.toHaveClass("sr-only"),
+    );
+    expect(screen.queryByRole("button", { name: /Other folder/ })).toBeNull();
+
+    click("Load more files");
+    await screen.findByRole("button", { name: /Third file/ });
+    const fileRequests = () =>
+      state.requests.filter((request) => request.url.pathname.endsWith("/files"));
+    expect(fileRequests()).toHaveLength(5);
+    await act(async () => {
+      observer.intersect();
+      await Promise.resolve();
+    });
+    expect(fileRequests()).toHaveLength(5);
+    expect(screen.queryByRole("button", { name: "Load more files" })).toBeNull();
+  });
+
+  it("keeps access-loss paging errors explicitly retryable without automatic retry", async () => {
+    const observer = stubIntersectionObservers();
+    const state = await serve();
+    let pageStatus = 403;
+    let pageRequests = 0;
+    state.onRequest = (request) => {
+      if (!request.url.pathname.endsWith("/files")) return undefined;
+      if (!request.url.searchParams.has("after")) return json(page([state.file], "next"));
+      pageRequests += 1;
+      return pageStatus === 200
+        ? json(page([{ ...state.file, id: "recovered", title: "Recovered file" }]))
+        : json({ error: { code: "forbidden", message: "Access refused" } }, pageStatus);
+    };
+    mount(<ProjectFilesView projectId="project" projectName="Example" canEdit={false} level={2} />);
+    await screen.findByRole("button", { name: /Design notes/ });
+    await waitFor(() => expect(observer.active()).toBeDefined());
+
+    act(observer.intersect);
+    expect(await screen.findByRole("button", { name: "Retry files" })).not.toHaveClass("sr-only");
+    expect(pageRequests).toBe(1);
+    await act(async () => {
+      observer.intersect();
+      await Promise.resolve();
+    });
+    expect(pageRequests).toBe(1);
+
+    click("Retry files");
+    await waitFor(() => expect(pageRequests).toBe(2));
+    expect(await screen.findByRole("button", { name: "Retry files" })).not.toHaveClass("sr-only");
+    pageStatus = 200;
+    click("Retry files");
+    await screen.findByRole("button", { name: /Recovered file/ });
+    expect(pageRequests).toBe(3);
+  });
+
+  it("resets rows, cursors and observer scope when the project changes", async () => {
+    const observer = stubIntersectionObservers();
+    const state = await serve();
+    state.onRequest = (request) => {
+      if (!request.url.pathname.endsWith("/files")) return undefined;
+      const projectId = request.url.pathname.split("/")[3];
+      const after = request.url.searchParams.get("after");
+      const title = projectId === "project-a" ? "Project A file" : "Project B file";
+      if (!after)
+        return json(
+          page([{ ...state.file, id: `${projectId}-first`, title }], `${projectId}-next`),
+        );
+      return json(page([{ ...state.file, id: `${projectId}-second`, title: `${title} 2` }]));
+    };
+    let selectProject!: (projectId: string) => void;
+    function Surface() {
+      const [projectId, setProjectId] = useState("project-a");
+      selectProject = setProjectId;
+      return (
+        <ProjectFilesView projectId={projectId} projectName={projectId} canEdit={false} level={2} />
+      );
+    }
+    mount(<Surface />);
+    await screen.findByRole("button", { name: /Project A file/ });
+    await waitFor(() => expect(observer.active()).toBeDefined());
+    act(observer.intersect);
+    await screen.findByRole("button", { name: /Project A file 2/ });
+
+    act(() => selectProject("project-b"));
+    await screen.findByRole("button", { name: /Project B file/ });
+    expect(screen.queryByRole("button", { name: /Project A file/ })).toBeNull();
+    await waitFor(() => expect(observer.active()).toBeDefined());
+    act(observer.intersect);
+    await screen.findByRole("button", { name: /Project B file 2/ });
+
+    const projectBRequests = state.requests.filter(
+      (request) =>
+        request.url.pathname === "/v1/projects/project-b/files" && request.method === "GET",
+    );
+    expect(projectBRequests.map((request) => request.url.searchParams.get("after"))).toEqual([
+      null,
+      "project-b-next",
+    ]);
+  });
+
   // Persisted Edit preferences must never enable document writes or suppress comment permissions.
   // Held HTTP reads expose link effects that otherwise miss readiness or outlive a refusal.
   it.each(["content", "refusal"] as const)(

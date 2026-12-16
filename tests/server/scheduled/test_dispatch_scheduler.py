@@ -3871,10 +3871,10 @@ async def test_a_wake_claims_pending_runs_without_a_full_poll(
     )
     await scheduler.start()
     try:
-        # The first poll runs at start and reads the due tasks; the next is an hour away.
+        # Include the initial poll's final page before counting the wake's reads.
         await poll_until_async(lambda: due_reads, timeout_s=10)
-        await asyncio.sleep(0.2)
-        polled = len(due_reads)
+        async with scheduler._poll_lock:
+            polled = len(due_reads)
         _record_events(store, task, ["s1"], int(clock.now()))
         # Woken from another thread, as the trigger worker does.
         await asyncio.to_thread(scheduler.wake)

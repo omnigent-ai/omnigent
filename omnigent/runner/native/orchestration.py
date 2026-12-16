@@ -6579,37 +6579,43 @@ async def _auto_create_codex_terminal(
     )
     # Adopt the thread the fresh TUI creates and run the forwarder in the
     # background, so session creation never blocks on TUI startup.
+    forwarder = (
+        _codex_discover_thread_and_forward(
+            session_id=session_id,
+            bridge_dir=bridge_dir,
+            codex_ws_url=codex_ws_url,
+            codex_home=codex_home,
+            workspace=workspace,
+            event_client=event_client,
+            app_server=app_server,
+            terminal_instance=terminal_instance,
+            routing_summary=_codex_launch.summary,
+            login_required=_codex_launch.login_required,
+            thread_start_timeout_seconds=thread_start_timeout_seconds,
+            apply_plan_mode=apply_plan_mode,
+            subagent_router=_codex_router,
+            turn_router=_codex_turn_router,
+            relaunch_terminal=relaunch_terminal,
+        )
+        if launch_config.external_session_id is None
+        else _codex_forward_known_thread(
+            session_id=session_id,
+            bridge_dir=bridge_dir,
+            codex_ws_url=codex_ws_url,
+            thread_id=launch_config.external_session_id,
+            client=retained_resume_client,
+            app_server=app_server,
+            subagent_router=_codex_router,
+            turn_router=_codex_turn_router,
+            relaunch_terminal=relaunch_terminal,
+        )
+    )
     _forwarder_task = asyncio.create_task(
-        (
-            _codex_discover_thread_and_forward(
-                session_id=session_id,
-                bridge_dir=bridge_dir,
-                codex_ws_url=codex_ws_url,
-                codex_home=codex_home,
-                workspace=workspace,
-                event_client=event_client,
-                app_server=app_server,
-                terminal_instance=terminal_instance,
-                routing_summary=_codex_launch.summary,
-                login_required=_codex_launch.login_required,
-                thread_start_timeout_seconds=thread_start_timeout_seconds,
-                apply_plan_mode=apply_plan_mode,
-                subagent_router=_codex_router,
-                turn_router=_codex_turn_router,
-                relaunch_terminal=relaunch_terminal,
-            )
-            if launch_config.external_session_id is None
-            else _codex_forward_known_thread(
-                session_id=session_id,
-                bridge_dir=bridge_dir,
-                codex_ws_url=codex_ws_url,
-                thread_id=launch_config.external_session_id,
-                client=retained_resume_client,
-                app_server=app_server,
-                subagent_router=_codex_router,
-                turn_router=_codex_turn_router,
-                relaunch_terminal=relaunch_terminal,
-            )
+        _run_codex_forwarder_with_hook_review(
+            forwarder,
+            session_id=session_id,
+            server_client=server_client,
+            terminal_instance=terminal_instance,
         ),
         name=f"codex-forwarder-{session_id}",
     )
@@ -6874,6 +6880,35 @@ def _codex_forwarder_auth_headers(auth_token: str | None) -> dict[str, str]:
     if binding_token is not None:
         headers[RUNNER_TUNNEL_TOKEN_HEADER] = binding_token
     return headers
+
+
+async def _run_codex_forwarder_with_hook_review(
+    forwarder: Awaitable[None],
+    *,
+    session_id: str,
+    server_client: httpx.AsyncClient | None,
+    terminal_instance: TerminalInstance | None,
+) -> None:
+    """Keep startup hook approval mirrored for as long as the Codex forwarder runs."""
+    review_task: asyncio.Task[None] | None = None
+    if server_client is not None and terminal_instance is not None:
+        from omnigent.harnesses.codex_native.permissions import supervise_codex_hook_review_mirror
+
+        review_task = asyncio.create_task(
+            supervise_codex_hook_review_mirror(
+                client=server_client,
+                session_id=session_id,
+                terminal=terminal_instance,
+            ),
+            name=f"codex-hook-review-{session_id}",
+        )
+    try:
+        await forwarder
+    finally:
+        if review_task is not None:
+            review_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await review_task
 
 
 async def _codex_discover_thread_and_forward(

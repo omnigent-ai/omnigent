@@ -144,7 +144,9 @@ import {
   PullRequestDescription,
   PullRequestTitle,
 } from "./PullRequestDetails";
+import { PullRequestAuthorAvatar, pullRequestAuthorHues } from "./PullRequestAvatar";
 import { PullRequestLabels } from "./PullRequestLabels";
+import { PullRequestMilestoneSection, PullRequestProjects } from "./PullRequestPlanning";
 import { mergeButtonState, PullRequestMerge } from "./PullRequestMerge";
 import { PullRequestReviewers } from "./PullRequestReviewers";
 import { PanelMessage, PullRequestChangesTab } from "./PullRequestChangesTab";
@@ -483,56 +485,19 @@ function CheckPill({
 // ── Summary and Comments tabs ────────────────────────────────────────────
 // Reviewer assignments, CI checks, the PR description, and conversation comments.
 
-/**
- * Space colors evenly and group shared suffixes without provider-specific rules.
- * The same author set keeps its colors; adding or removing authors can shift them.
- */
-function pullRequestAuthorHues(comments: PullRequestComment[]): Map<string, number> {
-  const identities = comments.flatMap(({ author }) => (author ? [author.toLowerCase()] : []));
-  const authors = [...new Set(identities)].sort((a, b) => {
-    const reversedA = [...a].reverse().join("");
-    const reversedB = [...b].reverse().join("");
-    return reversedA < reversedB ? -1 : reversedA > reversedB ? 1 : 0;
-  });
-  return new Map(authors.map((author, index) => [author, (index * 360) / authors.length]));
-}
-
-function PullRequestAuthorAvatar({
-  author,
-  hue,
-}: {
-  author: string | null | undefined;
-  hue: number | undefined;
-}) {
-  return (
-    <span
-      aria-hidden
-      className={cn(
-        "inline-flex size-4 shrink-0 items-center justify-center rounded-full text-[9px] font-semibold",
-        hue === undefined && "bg-muted text-muted-foreground",
-      )}
-      style={
-        // Uniform perceptual lightness keeps white initials legible across the hue wheel.
-        hue === undefined
-          ? undefined
-          : { backgroundColor: `oklch(0.48 0.13 ${hue})`, color: "#fff" }
-      }
-    >
-      {author?.[0]?.toUpperCase() ?? "?"}
-    </span>
-  );
-}
-
 // The PR's description and its conversation comments (from `gh pr view`) are both
 // rendered as GitHub-flavored markdown via the shared MessageResponse.
 /** One comment card: an author + relative-time header over the markdown body. */
 function PullRequestCommentCard({
   comment,
   providerLabel,
+  host,
   authorHue,
 }: {
   comment: PullRequestComment;
   providerLabel: string;
+  /** The pull request's host, which picks the commenter's avatar source. */
+  host: string | undefined;
   authorHue: number | undefined;
 }) {
   const ts = comment.created_at ? Date.parse(comment.created_at) : NaN;
@@ -540,7 +505,7 @@ function PullRequestCommentCard({
   return (
     <li className="pull-request-comment-surface rounded-lg border border-border p-3">
       <div className="mb-1.5 flex items-center gap-2 text-xs">
-        <PullRequestAuthorAvatar author={comment.author} hue={authorHue} />
+        <PullRequestAuthorAvatar author={comment.author} hue={authorHue} host={host} />
         <span className="min-w-0 truncate font-medium text-foreground">
           {comment.author ?? "unknown"}
         </span>
@@ -682,12 +647,14 @@ function PullRequestCheckCounts({
   );
 }
 
-/** The Summary tab body: reviewers beside labels (stacked when narrow), then CI checks with the
- *  Merge button, then the PR description, with dividers between. When the token can't read
- *  check runs, the Checks area says so instead of counts. */
+/** The Summary tab body: reviewers beside labels, projects, and milestone (stacked when
+ *  narrow), then CI checks with the Merge button, then the PR description, with dividers
+ *  between. When the token can't read check runs, the Checks area says so instead of counts. */
 function PullRequestSummaryTab({
   reviewers,
   labels,
+  projects,
+  milestone,
   merge,
   checks,
   checksSupported,
@@ -696,6 +663,8 @@ function PullRequestSummaryTab({
 }: {
   reviewers: React.ReactNode;
   labels: React.ReactNode;
+  projects: React.ReactNode;
+  milestone: React.ReactNode;
   merge: React.ReactNode;
   checks: PullRequestChecks;
   checksSupported: boolean;
@@ -704,7 +673,8 @@ function PullRequestSummaryTab({
 }) {
   const showChecks = checks.total > 0 || checks.partial || !checksSupported;
   const showReviewers = !!reviewers;
-  const showPeople = showReviewers || !!labels;
+  const showTriage = !!labels || !!projects || !!milestone;
+  const showPeople = showReviewers || showTriage;
   const showStatus = showChecks || !!merge;
   return (
     // Blocks carry their own padding so the dividers between them span the full width.
@@ -712,14 +682,16 @@ function PullRequestSummaryTab({
       {showPeople && (
         <div className="flex @max-[480px]:flex-col">
           {showReviewers && <div className="min-w-0 flex-1 p-3">{reviewers}</div>}
-          {labels && (
+          {showTriage && (
             <div
               className={cn(
-                "min-w-0 flex-1 p-3",
+                "min-w-0 flex-1 space-y-3 p-3",
                 showReviewers && "border-l @max-[480px]:border-t @max-[480px]:border-l-0",
               )}
             >
               {labels}
+              {projects}
+              {milestone}
             </div>
           )}
         </div>
@@ -776,8 +748,12 @@ function PullRequestCommentsTab({
   providerLabel: string;
 }) {
   const commentKeys = listKeys(comments, (c) => [c.url, c.created_at, c.author_id ?? c.author]);
-  const authorHues = useMemo(() => pullRequestAuthorHues(comments), [comments]);
-  const prHref = parseHttpUrl(prUrl)?.href;
+  const authorHues = useMemo(
+    () => pullRequestAuthorHues(comments.map((comment) => comment.author)),
+    [comments],
+  );
+  const prLink = parseHttpUrl(prUrl);
+  const prHref = prLink?.href;
   const entries = [
     ...comments.map((comment, index) => ({
       created_at: comment.created_at,
@@ -786,6 +762,7 @@ function PullRequestCommentsTab({
           key={commentKeys[index]}
           comment={comment}
           providerLabel={providerLabel}
+          host={prLink?.host}
           authorHue={authorHues.get(comment.author?.toLowerCase() ?? "")}
         />
       ),
@@ -2199,6 +2176,10 @@ export function PullRequestPanelDetails({
                   editable={canEdit && !!data.capabilities.label_editing}
                 />
               )
+            }
+            projects={pr.projects !== undefined && <PullRequestProjects projects={pr.projects} />}
+            milestone={
+              pr.milestone !== undefined && <PullRequestMilestoneSection milestone={pr.milestone} />
             }
             merge={
               canEdit &&
