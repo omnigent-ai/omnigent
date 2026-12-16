@@ -14,7 +14,7 @@ from __future__ import annotations
 import errno
 import functools
 import inspect
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from enum import Enum
 from typing import Any, Literal, LiteralString, ParamSpec, TypeVar, cast
 
@@ -529,6 +529,7 @@ class OmnigentError(Exception):
         impact: ErrorImpact | None = None,
         phase: ErrorPhase | None = None,
         details: dict[str, Any] | None = None,
+        fields: Mapping[str, object] | None = None,
     ) -> None:
         """
         Create a new application error.
@@ -548,12 +549,19 @@ class OmnigentError(Exception):
             ``code`` (see :func:`phase_for_code`); pass it where the raise site
             knows the stage better than the code does.
         :param details: Optional structured data a client can act on, sent as
-            ``error.details``; omitted from the response when unset.
+            ``error.details``; omitted from the response when unset. For one
+            feature's payload, such as whom to ask about a linked channel.
+        :param fields: Extra machine-readable fields added to the response's
+            ``error`` object next to ``code``/``message``, e.g.
+            ``{"retryable": True}``. For what any client decides on, as it does
+            on ``code``, such as ``retryable`` or ``import_code``. They never
+            override ``code`` or ``message``.
         """
         super().__init__(message)
         self.code = code
         self.message = message
         self.details = details
+        self.fields: dict[str, object] = dict(fields or {})
         self._category_override = category
         self._impact_override = impact
         self._phase_override = phase

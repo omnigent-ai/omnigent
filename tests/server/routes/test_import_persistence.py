@@ -119,7 +119,7 @@ def _app(
     async def _handle(_request: Request, exc: OmnigentError) -> JSONResponse:
         return JSONResponse(
             status_code=exc.http_status,
-            content={"error": {"code": exc.code, "message": exc.message}},
+            content={"error": {**exc.fields, "code": exc.code, "message": exc.message}},
         )
 
     return app
@@ -394,10 +394,16 @@ async def test_a_half_written_row_is_a_conflict_until_forced(
     (failure,) = tally["failures"]
     assert failure["external_session_id"] == external
     assert "did not finish" in failure["reason"] and hint in failure["reason"]
+    assert (failure["code"], failure["retryable"]) == ("import_incomplete", False)
     async with _client(app) as http:
         plain = await http.post("/v1/imports", json=_body(external, "fresh"))
         assert plain.status_code == 409, plain.text
-        assert plain.json()["error"] == {"code": "conflict", "message": failure["reason"]}
+        assert plain.json()["error"] == {
+            "code": "conflict",
+            "message": failure["reason"],
+            "import_code": "import_incomplete",
+            "retryable": False,
+        }
         assert _texts(store, conversation_id) == left
         assert store.find_conversation_by_external_session_id(external) is None
         forced = await http.post("/v1/imports", json=_body(external, "fresh", force=True))
