@@ -1365,19 +1365,24 @@ def register_events_routes(
     async def _startup_input_sender(
         sender_session_id: str,
         conversation_store: ConversationStore,
+        ancestry: dict[str, Conversation | None],
         loaded: Any = None,
     ) -> str:
         """Name the verified session that sent a saved input, or no one if it is gone.
 
         The source was verified when the input was saved. Only the note reads this id.
         """
-        if loaded is not None and loaded.id == sender_session_id:
-            return parent_session_sender(loaded)
-        source = await asyncio.to_thread(
-            conversation_store.get_conversation,
-            sender_session_id,
-            label_keys=parent_sender_label_keys(),
-        )
+        if sender_session_id not in ancestry:
+            ancestry[sender_session_id] = (
+                loaded
+                if loaded is not None and loaded.id == sender_session_id
+                else await asyncio.to_thread(
+                    conversation_store.get_conversation,
+                    sender_session_id,
+                    label_keys=(*parent_sender_label_keys(), AUTO_HARNESS_LABEL_KEY),
+                )
+            )
+        source = ancestry[sender_session_id]
         return parent_session_sender(source) if source is not None else NO_SENDER_NOTE
 
     async def _runner_sender_context(
@@ -1385,6 +1390,7 @@ def register_events_routes(
         conv: Any,
         body: Any,
         conversation_store: ConversationStore,
+        ancestry: dict[str, Conversation | None],
     ) -> tuple[str | None, Conversation | None]:
         """Return the sender note identity and the stored parent for routing.
 
@@ -1393,14 +1399,15 @@ def register_events_routes(
         else gets no note: the runner's credentials don't say who wrote the text, and
         a relayed person's prompt must not be labelled as a system message.
         """
-        # A person's own post, with no parent claim, is named as its owner.
-        if not body.from_session_id and not _has_runner_created_by_authority(request, conv):
+        # An unverified session claim cannot suppress an authenticated person's identity.
+        if not _has_runner_created_by_authority(request, conv):
             return (NO_SENDER_NOTE if _reporting_runner_id(request) is not None else None), None
         parent, verified = await _claimed_parent(
             request,
             conv,
             body,
             conversation_store,
+            ancestry,
             label_keys=(*parent_sender_label_keys(), AUTO_HARNESS_LABEL_KEY),
         )
         if parent is None or not verified:
@@ -1412,6 +1419,7 @@ def register_events_routes(
         conv: Any,
         body: Any,
         conversation_store: ConversationStore,
+        ancestry: dict[str, Conversation | None],
         *,
         label_keys: tuple[str, ...],
     ) -> tuple[Conversation | None, bool]:
@@ -1421,11 +1429,13 @@ def register_events_routes(
             return None, False
         if not _has_runner_created_by_authority(request, conv):
             return None, False
-        parent = await asyncio.to_thread(
-            conversation_store.get_conversation,
-            claimed,
-            label_keys=label_keys,
-        )
+        if claimed not in ancestry:
+            ancestry[claimed] = await asyncio.to_thread(
+                conversation_store.get_conversation,
+                claimed,
+                label_keys=label_keys,
+            )
+        parent = ancestry[claimed]
         return parent, parent is not None and _has_bound_runner_authority(request, parent)
 
     async def _admitted_sender_session_id(
@@ -1434,6 +1444,7 @@ def register_events_routes(
         body: Any,
         conversation_store: ConversationStore,
         peer_source: Any,
+        ancestry: dict[str, Conversation | None],
     ) -> str | None:
         """The verified session that sent an input saved during startup, or None.
 
@@ -1442,7 +1453,7 @@ def register_events_routes(
         if peer_source is not None:
             return peer_source.id
         parent, verified = await _claimed_parent(
-            request, conv, body, conversation_store, label_keys=()
+            request, conv, body, conversation_store, ancestry, label_keys=()
         )
         return parent.id if parent is not None and verified else None
 
@@ -1477,6 +1488,7 @@ def register_events_routes(
         external_transcript: bool = False,
         label_keys: tuple[str, ...] | None = None,
         acting_user_id: str | None = None,
+        ancestry: dict[str, Conversation | None] | None = None,
     ) -> tuple[str | None, Any]:
         """Authorize event writes, reserving transcripts for owners and bound runners."""
         user_id = acting_user_id or (
@@ -1508,6 +1520,8 @@ def register_events_routes(
                 if source is None or source.project_id != project.id:
                     raise _session_not_found()
                 request.authorized_source = source
+                if ancestry is not None:
+                    ancestry[source.id] = source
                 caller = await asyncio.to_thread(
                     agent_caller,
                     factory,
@@ -1548,6 +1562,7 @@ def register_events_routes(
             permission_store,
             conversation_store,
             label_keys=label_keys,
+            ancestry=ancestry,
         )
         conv = access.conversation or conv
         if conv is None:
@@ -1990,6 +2005,7 @@ def register_events_routes(
         """
         # A report must not land on a replica that hands the session off before it is written.
         handoffs_at_request = handoff_count(session_id)
+        ancestry: dict[str, Conversation | None] = {}
         start_fire_stage("owner_authorization", session_id=session_id)
         if delta_authorization is not None and body.type in _STREAM_DELTA_EVENT_TYPES:
             user_id, conv = delta_authorization
@@ -2008,6 +2024,7 @@ def register_events_routes(
                 ),
                 label_keys=() if body.type in _STREAM_DELTA_EVENT_TYPES else None,
                 acting_user_id=acting_user_id,
+                ancestry=ancestry,
             )
         if not scope_checked:
             await require_session_events(request, session_id, [body])
@@ -2100,6 +2117,7 @@ def register_events_routes(
                 manager_alias=manager_alias,
             )
             peer_source = source
+            ancestry.setdefault(source.id, source)
             factory_message_actor = getattr(request.state, "factory_message_actor", None)
             if factory_message_actor is not None and not getattr(
                 request.state, "factory_message_project_active", False
@@ -2110,6 +2128,7 @@ def register_events_routes(
                     LEVEL_EDIT,
                     permission_store,
                     conversation_store,
+                    ancestry=ancestry,
                 )
             from omnigent.server.session_orchestration import (
                 orchestration_message,
@@ -2160,7 +2179,12 @@ def register_events_routes(
         ):
             # Direct native shell bypasses tool policies, like the environment shell route.
             await _require_access_and_level(
-                user_id, session_id, LEVEL_OWNER, permission_store, conversation_store
+                user_id,
+                session_id,
+                LEVEL_OWNER,
+                permission_store,
+                conversation_store,
+                ancestry=ancestry,
             )
             native_shell_authorized = True
         if body.type == "message" and await native_terminal(conv):
@@ -2182,7 +2206,12 @@ def register_events_routes(
         } and not _has_bound_runner_authority(request, conv):
             # Owner-authenticated local forwarders also report native settings.
             await _require_access_and_level(
-                user_id, session_id, LEVEL_OWNER, permission_store, conversation_store
+                user_id,
+                session_id,
+                LEVEL_OWNER,
+                permission_store,
+                conversation_store,
+                ancestry=ancestry,
             )
         starts_turn = body.type in _TURN_STARTING_EVENT_TYPES or (
             body.type == _COMPACT_TYPE
@@ -2224,6 +2253,7 @@ def register_events_routes(
                     LEVEL_EDIT,
                     permission_store,
                     conversation_store,
+                    ancestry=ancestry,
                 )
             except OmnigentError:
                 pass
@@ -2547,7 +2577,7 @@ def register_events_routes(
                 factory_level_cap=forwarding_cap,
                 factory_source_session_id=factory_source_session_id,
                 sender_session_id=await _admitted_sender_session_id(
-                    request, current, body, conversation_store, peer_source
+                    request, current, body, conversation_store, peer_source, ancestry
                 ),
                 sender_is_person=human_input,
             )
@@ -5071,7 +5101,7 @@ def register_events_routes(
                 factory_level_cap=forwarding_cap,
                 factory_source_session_id=factory_source_session_id,
                 sender_session_id=await _admitted_sender_session_id(
-                    request, conv, body, conversation_store, peer_source
+                    request, conv, body, conversation_store, peer_source, ancestry
                 ),
                 sender_is_person=human_input,
             )
@@ -5081,7 +5111,7 @@ def register_events_routes(
                 "pending_id": pending_inputs.make_pending_id(session_id, saved.id),
             }
         runner_sender, routing_parent = (
-            await _runner_sender_context(request, conv, body, conversation_store)
+            await _runner_sender_context(request, conv, body, conversation_store, ancestry)
             if peer_source is None and not isinstance(request, StartupInputContext)
             else (None, None)
         )
@@ -5090,7 +5120,7 @@ def register_events_routes(
             parent_session_sender(peer_source)
             if peer_source is not None
             else await _startup_input_sender(
-                request.sender_session_id, conversation_store, request.authorized_source
+                request.sender_session_id, conversation_store, ancestry, request.authorized_source
             )
             if isinstance(request, StartupInputContext) and request.sender_session_id
             else _attribution_user(request.user_id)
@@ -5099,6 +5129,8 @@ def register_events_routes(
             if isinstance(request, StartupInputContext)
             else runner_sender
         )
+        if conv.parent_conversation_id is not None:
+            routing_parent = ancestry.get(conv.parent_conversation_id) or routing_parent
         # The agent is already loaded above, so only a message needs its harness read.
         notice_harness = (
             await asyncio.to_thread(_resolve_harness, conv, agent=_agent, agent_cache=agent_cache)

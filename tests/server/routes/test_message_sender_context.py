@@ -22,7 +22,6 @@ from omnigent.harnesses.claude_native.main import _claude_transcript_records_fro
 from omnigent.inner.claude_native_executor import _content_to_text
 from omnigent.inner.native_attachments import framework_notices, framework_text_notice_block
 from omnigent.runner.app import _prompt_wait_expired_failure
-from omnigent.runner.subagent_routing import AUTO_HARNESS_LABEL_KEY
 from omnigent.runtime import pending_inputs
 from omnigent.runtime.prompt import (
     sender_notice,
@@ -43,17 +42,6 @@ from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStor
 from tests._helpers.statements import recorded_statements
 from tests.server.test_factory_access import _app, _set_opt_in
 from tests.server.test_project_access_provider import ALICE, BOB, _seed_session
-
-
-def _label_reads(statements: list[str], *, filtered: bool) -> list[str]:
-    """Label-table reads, split by whether they filter on label keys."""
-    return [
-        statement
-        for statement in statements
-        if re.match(r"\s*SELECT", statement, re.I)
-        and "conversation_labels" in statement
-        and (" IN (" in statement) == filtered
-    ]
 
 
 def _runner_read(store: Any, conversation_id: str) -> dict[str, str]:
@@ -896,8 +884,9 @@ def test_claude_sdk_notices_stop_at_compact() -> None:
 
 # One shared session, three kinds of sender: the agent must name each one, with Factory off.
 # Fails on main, where the note needed Factory on and runner posts named no one.
+@pytest.mark.parametrize("session_claim", [False, True], ids=["no-claim", "unverified-claim"])
 async def test_each_sender_reaches_the_agent_input_in_one_shared_session(
-    sender_session: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+    sender_session: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, session_claim: bool
 ) -> None:
     from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
     from omnigent.server.auth import LEVEL_EDIT
@@ -953,7 +942,9 @@ async def test_each_sender_reaches_the_agent_input_in_one_shared_session(
             base_url="http://server",
             headers={"X-Forwarded-Email": BOB},
         ) as bob:
-            bob_response = await bob.post(posts, json=person)
+            bob_response = await bob.post(
+                posts, json={**person, "from_session_id": conv.id if session_claim else None}
+            )
         assert bob_response.is_success, bob_response.text
         # A session message is dispatched with its principal as created_by, as the peer route does.
         await _dispatch_session_event_to_runner_impl(
@@ -1058,16 +1049,11 @@ async def test_creation_inputs_do_not_name_a_person_but_live_messages_do(
         assert sent[-1]["content"] == with_notice(typed, ALICE)
 
 
-_LIVE_PARENT_KEYS = {PROJECT_IDENTITY_LABEL_KEY, _TURN_ACTOR_LABEL, AUTO_HARNESS_LABEL_KEY}
-
-
-def _record_dispatch_parent_reads(
-    monkeypatch: pytest.MonkeyPatch, db_uri: str, parent_id: str
-) -> list[tuple[tuple[str, ...] | None, list[str]]]:
+def _record_dispatch_parent_reads(monkeypatch: pytest.MonkeyPatch, parent_id: str) -> list[str]:
     """Record parent lookups after access checks, including sender verification and routing."""
     from omnigent.server.routes.sessions import routes_events as events_mod
 
-    reads: list[tuple[tuple[str, ...] | None, list[str]]] = []
+    reads: list[str] = []
 
     async def relay_ready(
         _session_id: str, _runner_id: str, _client: Any, store: Any, **_kwargs: Any
@@ -1075,26 +1061,14 @@ def _record_dispatch_parent_reads(
         get_conversation = store.get_conversation
 
         def record(conversation_id: str, **kwargs: Any) -> Any:
-            if conversation_id != parent_id:
-                return get_conversation(conversation_id, **kwargs)
-            with recorded_statements(db_uri, own_work_only=True) as statements:
-                reads.append((kwargs.get("label_keys"), statements))
-                return get_conversation(conversation_id, **kwargs)
+            if conversation_id == parent_id:
+                reads.append(conversation_id)
+            return get_conversation(conversation_id, **kwargs)
 
         monkeypatch.setattr(store, "get_conversation", record)
 
     monkeypatch.setattr(events_mod, "_ensure_runner_relay_ready", relay_ready)
     return reads
-
-
-def _assert_parent_read(
-    reads: list[tuple[tuple[str, ...] | None, list[str]]], expected_keys: set[str]
-) -> None:
-    assert len(reads) == 1
-    keys, statements = reads[0]
-    assert keys is not None and set(keys) == expected_keys
-    assert not _label_reads(statements, filtered=False)
-    assert len(_label_reads(statements, filtered=True)) == int(bool(expected_keys))
 
 
 # A parent session's message to its child names the parent's id, role and principal, read from
@@ -1141,7 +1115,7 @@ async def test_parent_message_to_child_names_the_parent_session(
         "from_session_id": claimed,
         "data": {"role": "user", "content": [{"type": "input_text", "text": "status?"}]},
     }
-    parent_reads = _record_dispatch_parent_reads(monkeypatch, db_uri, parent.id)
+    parent_reads = _record_dispatch_parent_reads(monkeypatch, parent.id)
     runner_headers = {RUNNER_TUNNEL_TOKEN_HEADER: "runner-token"}
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://server"
@@ -1158,11 +1132,7 @@ async def test_parent_message_to_child_names_the_parent_session(
     )
     assert framework_notices(sent[-1]["content"]) == expected
 
-    if claim == "parent":
-        _assert_parent_read(parent_reads, _LIVE_PARENT_KEYS)
-    else:
-        routing_keys = {AUTO_HARNESS_LABEL_KEY} if harness == "claude-native" else set()
-        _assert_parent_read(parent_reads, routing_keys)
+    assert parent_reads == []  # The author access check already loaded the parent.
 
 
 # SDK history replay after a runner restart carries no sender note, with Factory on or off, and
@@ -1325,7 +1295,7 @@ async def test_unverified_parent_claim_never_names_the_owner(
     child = store.create_conversation(title="Child", parent_conversation_id=parent.id)
     store.update_conversation(child.id, harness_override="openai-agents")
     store.set_task_summary(child.id, "Child task")
-    parent_reads = _record_dispatch_parent_reads(monkeypatch, db_uri, parent.id)
+    parent_reads = _record_dispatch_parent_reads(monkeypatch, parent.id)
     permissions = SqlAlchemyPermissionStore(db_uri)
     for session in (parent, child):
         permissions.grant(ALICE, session.id, LEVEL_OWNER)
@@ -1368,8 +1338,7 @@ async def test_unverified_parent_claim_never_names_the_owner(
     assert response.is_success, response.text
     expected_statuses = [202] if child_runner == "runner-token" else [403, 202]
     assert (statuses, framework_notices(sent[-1]["content"])) == (expected_statuses, [])
-    expected_keys = _LIVE_PARENT_KEYS if child_runner == "runner-token" else set()
-    _assert_parent_read(parent_reads, expected_keys)
+    assert parent_reads == []  # Authorization already loaded the parent.
 
 
 # The source session of a saved input is set by the server only. A client-sent value is dropped

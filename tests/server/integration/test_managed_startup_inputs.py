@@ -1611,6 +1611,7 @@ async def test_queued_parent_runner_message_names_the_parent_on_first_delivery(
         return None
 
     monkeypatch.setattr("omnigent.server.routes.sessions._ensure_runner_relay_ready", relay_ready)
+    auth_app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "-factory"})
 
     auth_client.headers["X-Forwarded-Email"] = "alice"
     agent = await create_test_agent(auth_client)
@@ -1620,32 +1621,36 @@ async def test_queued_parent_runner_message_names_the_parent_on_first_delivery(
     child = startup.conversations.create_conversation(
         agent_id=agent["id"], title="Child", parent_conversation_id=parent["id"]
     )
+    startup.conversations.set_task_summary(child.id, "Child task")
     startup.conversations.set_labels(child.id, {STARTUP_LABEL: "pending"})
     headers = {**_bind_runner(db_uri, parent["id"]), **_bind_runner(db_uri, child.id)}
 
-    accepts = startup.accepts
+    parent_statements: list[str] = []
+    get_conversation = SqlAlchemyConversationStore.get_conversation
 
-    async def admit(*args: Any) -> bool:
-        accepted = await accepts(*args)
-        # Authorization walks the parent chain before startup admission.
-        statements.clear()
-        return accepted
+    def record(store: Any, conversation_id: str, **kwargs: Any) -> Any:
+        if conversation_id != parent["id"]:
+            return get_conversation(store, conversation_id, **kwargs)
+        with recorded_statements(db_uri, own_work_only=True) as statements:
+            result = get_conversation(store, conversation_id, **kwargs)
+        parent_statements.extend(sql for sql in statements if "FROM conversations" in sql)
+        return result
 
-    monkeypatch.setattr(startup, "accepts", admit)
-    with recorded_statements(db_uri, own_work_only=True) as statements:
-        response = await auth_client.post(
-            f"/v1/sessions/{child.id}/events",
-            json={**_INPUT, "from_session_id": parent["id"]},
-            headers=headers,
-        )
+    monkeypatch.setattr(SqlAlchemyConversationStore, "get_conversation", record)
+    response = await auth_client.post(
+        f"/v1/sessions/{child.id}/events",
+        json={**_INPUT, "from_session_id": parent["id"]},
+        headers=headers,
+    )
     assert response.status_code == 202, response.text
-    assert not [
-        sql for sql in statements if "FROM conversation_labels" in sql and " IN (" not in sql
-    ]
+    admission_reads = len(parent_statements)
     turn = await _first_turn(auth_app, monkeypatch, child.id)
+    replay_reads = len(parent_statements) - admission_reads
     [notice] = framework_notices(turn["content"])
     assert f"session {parent['id']}" in notice
     assert "alice" not in notice
+    # Authorization, attribution and routing share one parent row per hop.
+    assert (admission_reads, replay_reads) == (1, 1), parent_statements
 
 
 async def _pending_session(auth_app: FastAPI, auth_client: httpx.AsyncClient) -> str:
