@@ -18,7 +18,10 @@ from omnigent.entities import (
     Agent,
 )
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.native.native_coding_agents import native_coding_agent_for_agent_name
+from omnigent.native.native_coding_agents import (
+    native_coding_agent_for_agent_name,
+    native_coding_agent_for_harness,
+)
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
 from omnigent.server._elicitation_registry import (
@@ -452,10 +455,19 @@ def _to_agent_object(
                 description = loaded.spec.description
             # Declared terminal names, in spec order — the Web UI
             # gates its "new terminal" affordance on this list.
+            # Apply the host's shell inventory to a native harness session. Resolve
+            # by the spec's name first, then by its harness: a user-installed native
+            # agent (e.g. ``my-omp`` on the ``omp-native`` harness) is not named
+            # after the built-in ``*-native-ui`` row, so the name lookup misses; the
+            # harness lookup still identifies it.
             terminals = (
                 list(terminals_override)
                 if terminals_override is not None
-                and native_coding_agent_for_agent_name(loaded.spec.name) is not None
+                and (
+                    native_coding_agent_for_agent_name(loaded.spec.name) is not None
+                    or native_coding_agent_for_harness(loaded.spec.executor.harness_kind)
+                    is not None
+                )
                 else list(loaded.spec.terminals or {})
             )
             # Bundled suggestions stay available while the host catalog loads.

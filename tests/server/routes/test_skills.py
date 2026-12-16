@@ -14,6 +14,7 @@ import pytest
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.responses import JSONResponse
 
+from omnigent.entities.agent import Agent
 from omnigent.errors import OmnigentError
 from omnigent.host.frames import (
     CAP_MEMORY_IMPORT_SKILL,
@@ -34,7 +35,7 @@ from omnigent.server.host_registry import HostRegistry
 from omnigent.server.routes.sessions.routes_agent import register_agent_routes
 from omnigent.server.routes.skills import create_skills_router
 from omnigent.spec.skill_sources import resolve_session_skills
-from omnigent.spec.types import SkillSpec
+from omnigent.spec.types import AgentSpec, ExecutorSpec, SkillSpec
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -427,6 +428,62 @@ async def test_discovery_requires_one_complete_target(skills_app, params: dict[s
         response = await client.get("/v1/skills", params=params, headers={"x-test-user": "owner"})
     assert response.status_code == 422
     assert conn.outbound_queue.empty()
+
+
+def test_session_agent_object_applies_terminals_override_to_user_native_agent() -> None:
+    """A user-installed native agent (my-omp) gets the host's shell inventory.
+
+    The session-agent endpoint resolves the session's canonical harness and, for a
+    native harness, passes the host's ``interactive_shells`` as ``terminals_override``.
+    The override must be applied even though the agent's spec name (``my-omp``) is
+    not the built-in ``omp-native-ui`` row — the harness lookup is what identifies it.
+    """
+    from omnigent.server.routes.sessions.routes_permissions import _to_agent_object
+
+    agent = Agent(
+        id="ag_my_omp",
+        created_at=1,
+        name="my-omp",
+        bundle_location="bundle.tar.gz",
+        kind="user",
+    )
+    spec = AgentSpec(
+        spec_version=1,
+        name="my-omp",
+        executor=ExecutorSpec(type="omnigent", config={"harness": "omp-native"}),
+        terminals={},
+    )
+    cache = SimpleNamespace(load=lambda *a, **kw: SimpleNamespace(spec=spec))
+
+    obj = _to_agent_object(
+        agent, cache, mcp_servers_editable=False, terminals_override=["zsh", "bash"]
+    )
+    # The host shell inventory wins over the (empty) spec terminals.
+    assert obj.terminals == ["zsh", "bash"]
+    assert obj.harness == "omp-native"
+
+
+def test_session_agent_object_keeps_spec_terminals_without_override() -> None:
+    """Without a host override, a native agent reports its spec's own terminals."""
+    from omnigent.server.routes.sessions.routes_permissions import _to_agent_object
+
+    agent = Agent(
+        id="ag_my_omp",
+        created_at=1,
+        name="my-omp",
+        bundle_location="bundle.tar.gz",
+        kind="user",
+    )
+    spec = AgentSpec(
+        spec_version=1,
+        name="my-omp",
+        executor=ExecutorSpec(type="omnigent", config={"harness": "omp-native"}),
+        terminals={"bash": object()},
+    )
+    cache = SimpleNamespace(load=lambda *a, **kw: SimpleNamespace(spec=spec))
+
+    obj = _to_agent_object(agent, cache, mcp_servers_editable=False, terminals_override=None)
+    assert obj.terminals == ["bash"]
 
 
 @pytest.mark.parametrize(
