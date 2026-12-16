@@ -412,10 +412,14 @@ class Fixture:
 @pytest.fixture
 def spaces(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Fixture]:
     """The service over the local store, or the backend a case selects with
-    :data:`ON_EACH_STORE`."""
-    if getattr(request, "param", "local") == "local":
-        store: SpaceStore = HookedStore(str(tmp_path / "spaces"))
-        layout = StoreLayout(root=tmp_path / "spaces")
+    :data:`ON_EACH_STORE` or :data:`ON_PRODUCTION_HANDLES`."""
+    backend = getattr(request, "param", "local")
+    if backend in ("local", "local-production"):
+        root = tmp_path / "spaces"
+        store: SpaceStore = (
+            HookedStore(str(root)) if backend == "local" else LocalSpaceStore(str(root))
+        )
+        layout = StoreLayout(root=root)
     else:
         # The Databricks extra is needed only for the volume cases; local
         # cases collect and run without it.
@@ -452,6 +456,12 @@ def spaces(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Fixture]:
 # suite, and the user-scope lifecycle. Everything else stays on the local
 # store, keeping the input matrix at the layer each scenario tests.
 ON_EACH_STORE = pytest.mark.parametrize("spaces", ["local", "volume"], indirect=True)
+
+
+# Runs a case on the local store's own file handles, without the test hooks above: for a
+# scenario whose asserted reads and writes must be the store's, with faults only at the OS or
+# the clock.
+ON_PRODUCTION_HANDLES = pytest.mark.parametrize("spaces", ["local-production"], indirect=True)
 
 
 def watch(hub: SpaceUpdateHub, space_id: str, viewer: SpaceViewer) -> Cursor:

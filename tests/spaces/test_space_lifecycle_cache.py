@@ -14,7 +14,7 @@ from omnigent.spaces.service import SpaceService, SpaceViewer
 from omnigent.stores.space_store import NotFound
 from omnigent.stores.space_store.cache import SpaceCache
 from omnigent.stores.space_store.deadline import WriteDeadlineExceeded, write_fence
-from tests.spaces.conftest import Fixture, person
+from tests.spaces.conftest import ON_PRODUCTION_HANDLES, Fixture, person
 from tests.spaces.test_space_templates import revision
 
 
@@ -56,6 +56,7 @@ def _owner_with_cache(spaces: Fixture, cache: SpaceCache) -> Callable[[], SpaceS
     )
 
 
+@ON_PRODUCTION_HANDLES
 @pytest.mark.parametrize("unbuilt", [False, True], ids=["unconditional", "conditional"])
 def test_a_deleted_space_leaves_no_cached_copy_when_its_delete_raises_after_committing(
     spaces: Fixture, monkeypatch: pytest.MonkeyPatch, unbuilt: bool
@@ -88,6 +89,7 @@ def test_a_deleted_space_leaves_no_cached_copy_when_its_delete_raises_after_comm
     assert spaces.store.get(app["id"]) is None
 
 
+@ON_PRODUCTION_HANDLES
 def test_a_discard_checks_the_publication_the_store_holds_not_a_cached_absence(
     spaces: Fixture,
 ) -> None:
@@ -105,6 +107,7 @@ def test_a_discard_checks_the_publication_the_store_holds_not_a_cached_absence(
     assert owner.get(app["id"])["name"] == "Board"
 
 
+@ON_PRODUCTION_HANDLES
 def test_a_rename_to_the_cached_name_renames_what_the_store_holds(spaces: Fixture) -> None:
     # The owner's cache holds Alpha; a write elsewhere (a former owner's late one) stored Beta.
     # Renaming back to Alpha must compare with the stored name, not take the cached one for a
@@ -123,6 +126,7 @@ def test_a_rename_to_the_cached_name_renames_what_the_store_holds(spaces: Fixtur
     assert spaces.service(1).get(app["id"])["name"] == "Alpha"  # an uncached read agrees
 
 
+@ON_PRODUCTION_HANDLES
 @pytest.mark.parametrize("operation", ["create", "copy"])
 def test_a_creation_whose_write_passes_its_deadline_leaves_no_space(
     spaces: Fixture, db_uri: str, monkeypatch: pytest.MonkeyPatch, operation: str
@@ -167,6 +171,7 @@ def test_a_creation_whose_write_passes_its_deadline_leaves_no_space(
         SpaceService(spaces.store, access, SpaceViewer(person(1)), cache=cache).get(warmed[0])
 
 
+@ON_PRODUCTION_HANDLES
 def test_two_viewers_records_stay_their_own_through_one_owner_cache(spaces: Fixture) -> None:
     # Viewer-scoped records live in each viewer's own files. Through one owner cache, two viewers
     # whose records share an ID keep their own answers, cached and stored, when one replaces it.

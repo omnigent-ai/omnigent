@@ -16,7 +16,7 @@ from omnigent.stores.space_store import (
     NotFound,
 )
 from tests._helpers.file_access import posix_path
-from tests.spaces.conftest import READ, Fixture, person
+from tests.spaces.conftest import ON_PRODUCTION_HANDLES, READ, Fixture, person
 
 COLLECTIONS = {
     "courses": {"type": "object", "properties": {"title": {"type": "string"}}},
@@ -879,6 +879,7 @@ def test_shared_templates_page_without_skipping_when_one_becomes_unavailable(
     assert seen == [b, c]
 
 
+@ON_PRODUCTION_HANDLES
 def test_a_rename_whose_settings_write_fails_leaves_the_name_where_it_was(
     spaces: Fixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -908,6 +909,7 @@ def test_a_rename_whose_settings_write_fails_leaves_the_name_where_it_was(
     assert owner.template(app["template_id"])["name"] == "First name"
 
 
+@ON_PRODUCTION_HANDLES
 def test_a_rename_whose_metadata_write_fails_after_its_settings_is_repaired_on_the_next_read(
     spaces: Fixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
