@@ -18,9 +18,9 @@ disables it. Explicit disables win regardless of order, so appending
 Unknown names, including unknown negative overrides, fail startup. Retired names
 (`custom_agents_settings_ui`) are ignored with a startup warning, with or without `-`.
 The former `OMNIGENT_HARNESS_INSTALL_ENABLED` switch is rejected with a
-migration hint; use `OMNIGENT_FEATURES=harness_install` instead. The server resolves the set once at startup and publishes frontend-visible
-values in `GET /v1/info` under `features`. Users must reload the web app after a
-flag change because server capabilities are cached at page boot.
+migration hint; use `OMNIGENT_FEATURES=harness_install` instead. The built-in provider resolves
+the set once at startup. Each `GET /v1/info` returns frontend-visible values
+under `features`. Reloading the web app requests the latest values.
 
 `omnigent/server/feature_flags.py` is the source of truth for known keys and
 lifecycle metadata.
@@ -61,6 +61,7 @@ when people should be able to try it before it ramps;
 | `sidebar_grouping_ui` | On | Web | 0.23.0 | Adds Grouping, Ordering and Show options to the sidebar filter menu, moves that menu to the Projects header, splits Shared sessions into their own section, lets a Status or Updated grouping replace the Projects, Shared and Sessions sections, and expands the session tooltip with Repo, PR and Created by. Append `-sidebar_grouping_ui` to restore the previous sidebar until the flag is removed in 0.23.0. |
 | `grid_sessions_display_ui` | On | Web | 0.25.0 | Lets desktop users drag sidebar sessions into a conversation to build a local grid of up to four live chats at `/grid/<id>`, saved only in this browser. Append `-grid_sessions_display_ui` to hide grids until the flag is removed in 0.25.0. |
 | `workspace_content_search` | On | Web | 0.25.0 | Adds the Workspace panel's Content search tab, the mobile Content search drawer, the Cmd/Ctrl+Shift+F shortcut and the session content-search route. Append `-workspace_content_search` to hide them until the flag is removed in 0.25.0. |
+| `sidebar_owner_filter_all_default` | Off | Web | 0.33.0 | Defaults Owner to All instead of Mine when no choice is saved. All loads shared projects without polling. With an older server the default stays Mine. |
 | `sidebar_windowed_rows` | Off | Web | 0.24.0 | Mounts only the sidebar session rows near the viewport, plus any row that is focused, has an open menu, or is being dragged, so long session lists stay responsive. Off keeps every loaded row mounted. |
 | `workflows` | On | Server | 0.25.0 | Gates saved workflows, session journals, workflow run steps, workflow UI and the `sys_workflow_*` / `sys_journal_*` tools. Append `-workflows` to disable them. Runners use the server's flag for tool discovery. The server refuses direct API and tool calls while off. |
 | `session_overview` | Off | Web | 0.25.0 | On desktop, moves the session cost and per-model token usage from Agent info into a sidebar beside chat, toggled by a header cost chip. Wide windows with the workspace collapsed dock it open; narrower windows open it over chat. Mobile, and the flag off, keep cost in Agent info. |
@@ -109,6 +110,14 @@ launch; existing terminals retain their chosen shell. Keep the new flag name out
 of older process configurations, which reject unknown names. Enable it only for
 upgraded runners; old runners and new runners with the flag off keep the prior
 behavior. This adds no database work or shared-state format changes.
+
+The OSS server uses the `sidebar_owner_filter_all_default` value from
+`OMNIGENT_FEATURES` at startup. Restart the server after changing the environment.
+No production caller in this repository passes a callable. An embedding deployment
+can pass a callable to `create_app(sidebar_owner_filter_all_default=...)` for a
+live value evaluated on each `GET /v1/info`. Errors turn the gate off. A boolean
+sets a fixed override. Reload the page to apply a changed default. An explicit
+owner choice still wins.
 
 Nested agents are enabled by default. Set `OMNIGENT_FEATURES=-sibling_sessions`
 to disable them. Both `features.sibling_sessions` and the `sibling_sessions`

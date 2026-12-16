@@ -521,13 +521,14 @@ async def test_info_harness_install_gate_overrides_feature_snapshot(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Static and callable gates keep both info fields synchronized."""
-    monkeypatch.setenv("OMNIGENT_FEATURES", "harness_install")
+    monkeypatch.setenv("OMNIGENT_FEATURES", "harness_install,sidebar_owner_filter_all_default")
     env_app = _build_branding_app(db_uri, tmp_path, "install-env")
     static_off_app = _build_branding_app(
         db_uri,
         tmp_path,
         "install-off",
         harness_install=False,
+        sidebar_owner_filter_all_default=False,
     )
     monkeypatch.setenv("OMNIGENT_FEATURES", "")
     static_on_app = _build_branding_app(
@@ -537,11 +538,13 @@ async def test_info_harness_install_gate_overrides_feature_snapshot(
         harness_install=True,
     )
     values = iter([False, True])
+    default_all = False
     callable_app = _build_branding_app(
         db_uri,
         tmp_path,
         "install-callable",
         harness_install=lambda: next(values),
+        sidebar_owner_filter_all_default=lambda: default_all,
     )
 
     async def info(app: FastAPI) -> dict[str, Any]:
@@ -551,15 +554,18 @@ async def test_info_harness_install_gate_overrides_feature_snapshot(
             return (await client.get("/v1/info")).json()
 
     env_info = await info(env_app)
+    assert env_info["features"]["sidebar_owner_filter_all_default"] is True
     assert env_info["features"]["harness_install"] is True
     assert env_info["harness_install_enabled"] is True
 
     off_info = await info(static_off_app)
+    assert off_info["features"]["sidebar_owner_filter_all_default"] is False
     assert off_info["features"]["harness_install"] is False
     assert off_info["harness_install_enabled"] is False
     assert off_info["installable_harnesses"] == []
 
     on_info = await info(static_on_app)
+    assert on_info["features"]["sidebar_owner_filter_all_default"] is False
     assert on_info["features"]["harness_install"] is True
     assert on_info["harness_install_enabled"] is True
 
@@ -567,7 +573,10 @@ async def test_info_harness_install_gate_overrides_feature_snapshot(
         transport=httpx.ASGITransport(app=callable_app), base_url="http://test"
     ) as client:
         first = (await client.get("/v1/info")).json()
+        default_all = True
         second = (await client.get("/v1/info")).json()
+    assert first["features"]["sidebar_owner_filter_all_default"] is False
+    assert second["features"]["sidebar_owner_filter_all_default"] is True
     assert first["features"]["harness_install"] is first["harness_install_enabled"] is False
     assert second["features"]["harness_install"] is second["harness_install_enabled"] is True
     assert second["installable_harnesses"]

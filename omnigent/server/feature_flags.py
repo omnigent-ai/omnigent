@@ -61,6 +61,7 @@ class Feature(StrEnum):
     SESSION_LOOPS = "session_loops"
     SPLITTABLE_TERMINAL_VIEW_UI = "splittable_terminal_view_ui"
     SIDEBAR_WINDOWED_ROWS = "sidebar_windowed_rows"
+    SIDEBAR_OWNER_FILTER_ALL_DEFAULT = "sidebar_owner_filter_all_default"
     CHAT_COMPOSER_CODEMIRROR = "chat_composer_codemirror"
     WORKFLOWS = "workflows"
     SESSION_OVERVIEW = "session_overview"
@@ -453,6 +454,12 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description="Mount only the sidebar session rows near the viewport",
         owner="web",
         review_by_release="0.24.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.SIDEBAR_OWNER_FILTER_ALL_DEFAULT,
+        description="Default the sidebar owner filter to All when no choice is saved",
+        owner="web",
+        review_by_release="0.33.0",
     ),
     FeatureDefinition(
         feature=Feature.CHAT_COMPOSER_CODEMIRROR,
