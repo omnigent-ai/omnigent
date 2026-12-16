@@ -1358,8 +1358,14 @@ async def test_background_title_dispatch_leaves_unmapped_harness_on_session_mode
     assert context.title_model is None
 
 
+@pytest.mark.parametrize(
+    ("title_model", "expected"),
+    [("gpt-5.6-luna", "gpt-5.6-luna"), (None, "provider/session-model")],
+)
 @pytest.mark.asyncio
-async def test_sdk_title_event_carries_title_model_as_model_override() -> None:
+async def test_sdk_title_event_uses_title_model_then_session_override(
+    title_model: str | None, expected: str
+) -> None:
     harness_client = _FakeHarnessClient()
     process_manager = _FakeProcessManager(harness_client)
 
@@ -1369,13 +1375,14 @@ async def test_sdk_title_event_carries_title_model_as_model_override() -> None:
             harness="codex",
             spawn_env={},
             process_manager=process_manager,  # type: ignore[arg-type]
-            title_model="gpt-5.6-luna",
+            title_model=title_model,
+            model_override="provider/session-model",
         )
     )
 
     assert title == "Debug authentication timeout"
     [(_url, body)] = harness_client.requests
-    assert body["model_override"] == "gpt-5.6-luna"
+    assert body["model_override"] == expected
     assert body["model"] == "session-title"
 
 
