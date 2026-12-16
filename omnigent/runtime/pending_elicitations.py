@@ -44,7 +44,6 @@ import copy
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
 from typing import Any, Literal
 
 from cachetools import LRUCache
@@ -112,35 +111,16 @@ _count_notification_revision: contextvars.ContextVar[int] = contextvars.ContextV
 )
 
 
-@dataclass
-class _CountNotification:
-    latest_revision: int
-    in_flight: int
-
-
-# Retain the newest revision until every older callback has returned.
-_count_notifications: WorkspaceScopedCache[str, _CountNotification] = WorkspaceScopedCache()
-
-
 def set_count_persist_hook(hook: Callable[[str, int], None] | None) -> None:
     """
     Register (or clear) the pending-count persist hook.
 
     :param hook: Callback invoked as ``hook(conversation_id, count)``
         after an index mutation, with the session's outstanding count.
-        Concurrent mutations may suppress an older callback. Pass ``None`` to clear.
+        Pass ``None`` to clear.
     """
     global _count_persist_hook
     _count_persist_hook = hook
-
-
-def _begin_count_notification_locked(conversation_id: str, revision: int) -> None:
-    notification = _count_notifications.get(conversation_id)
-    if notification is None:
-        _count_notifications[conversation_id] = _CountNotification(revision, 1)
-    else:
-        notification.latest_revision = revision
-        notification.in_flight += 1
 
 
 def count_notification_revision() -> int:
@@ -148,30 +128,15 @@ def count_notification_revision() -> int:
     return _count_notification_revision.get()
 
 
-def count_notification_is_current(conversation_id: str, revision: int) -> bool:
-    """Check a revision against any in-flight notification for this conversation."""
-    with _lock:
-        notification = _count_notifications.get(conversation_id)
-        if revision == 0:
-            return notification is None
-        return notification is not None and notification.latest_revision == revision
-
-
 def _notify_count_hook(conversation_id: str, count: int, revision: int) -> None:
-    """Fire a current count callback without holding the index lock."""
-    token = _count_notification_revision.set(revision)
-    try:
-        hook = _count_persist_hook
-        if hook is not None and count_notification_is_current(conversation_id, revision):
+    """Fire the count callback outside the index lock with its captured revision."""
+    hook = _count_persist_hook
+    if hook is not None:
+        token = _count_notification_revision.set(revision)
+        try:
             hook(conversation_id, count)
-    finally:
-        _count_notification_revision.reset(token)
-        with _lock:
-            notification = _count_notifications.get(conversation_id)
-            if notification is not None:
-                notification.in_flight -= 1
-                if not notification.in_flight:
-                    _count_notifications.pop(conversation_id, None)
+        finally:
+            _count_notification_revision.reset(token)
 
 
 def record_publish(conversation_id: str, event: dict[str, Any]) -> None:
@@ -221,7 +186,6 @@ def record_publish(conversation_id: str, event: dict[str, Any]) -> None:
             _native_resolutions.pop((conversation_id, elicitation_id), None)
             revision = _bump_revision_locked(conversation_id)
             count = len(ids)
-            _begin_count_notification_locked(conversation_id, revision)
         _notify_count_hook(conversation_id, count, revision)
         _notify_observer(conversation_id, event)
         return
@@ -297,7 +261,6 @@ def resolve(conversation_id: str, elicitation_id: str) -> None:
             _roots.pop(conversation_id, None)
         if removed:
             revision = _bump_revision_locked(conversation_id)
-            _begin_count_notification_locked(conversation_id, revision)
     if removed:
         _notify_count_hook(conversation_id, count, revision)
 
@@ -580,5 +543,4 @@ def reset_for_tests() -> None:
         _roots.clear()
         _native_resolutions.clear()
         _revisions.clear()
-        _count_notifications.clear()
     _observer = None

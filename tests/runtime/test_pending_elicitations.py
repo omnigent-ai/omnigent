@@ -879,3 +879,24 @@ def test_counts_and_revisions_come_from_one_read() -> None:
         "conv_x": pending_elicitations.revision_for("conv_x"),
         "conv_none": 0,
     }
+
+
+def test_count_callback_revision_is_scoped_and_monotonic_across_sessions() -> None:
+    seen: list[tuple[str, int, int]] = []
+
+    def capture(conversation_id: str, count: int) -> None:
+        seen.append((conversation_id, count, pending_elicitations.count_notification_revision()))
+        if conversation_id == "failing":
+            raise RuntimeError("callback failed")
+
+    pending_elicitations.set_count_persist_hook(capture)
+    try:
+        pending_elicitations.record_publish("first", _elicit_event("a"))
+        pending_elicitations.record_publish("second", _elicit_event("b"))
+        with pytest.raises(RuntimeError, match="callback failed"):
+            pending_elicitations.record_publish("failing", _elicit_event("c"))
+        assert [entry[:2] for entry in seen] == [("first", 1), ("second", 1), ("failing", 1)]
+        assert 0 < seen[0][2] < seen[1][2] < seen[2][2]
+        assert pending_elicitations.count_notification_revision() == 0
+    finally:
+        pending_elicitations.set_count_persist_hook(None)
