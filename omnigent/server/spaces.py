@@ -19,6 +19,7 @@ import collections
 import contextlib
 import itertools
 import json
+import threading
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
@@ -58,7 +59,13 @@ from omnigent.spaces.documents import WriteOutcome
 from omnigent.spaces.frame_errors import ReportRateLimiter, frame_error_fields
 from omnigent.spaces.ownership import SingleProcessOwnership, SpaceOwnership
 from omnigent.spaces.progress import SessionStateReader
-from omnigent.spaces.service import SpaceError, SpaceService, SpaceViewer, canonical_bytes
+from omnigent.spaces.service import (
+    DATA_WRITE_METHODS,
+    SpaceError,
+    SpaceService,
+    SpaceViewer,
+    canonical_bytes,
+)
 from omnigent.spaces.telemetry import note
 from omnigent.stores import ConversationStore
 from omnigent.stores.permission_store import PermissionStore
@@ -410,12 +417,6 @@ class _SpaceRoute(APIRoute):
         return guarded
 
 
-# RPC writes are classified in the handler; these posts never write space storage.
-_WRITE_RPC_METHODS: frozenset[str] = frozenset(
-    {"data.v1.create", "data.v1.replace", "data.v1.delete"}
-)
-
-
 def _route_path(request: Request) -> str:
     """The matched route's path template, so a path parameter, such as a principal named
     ``group/rpc``, never reads as the route itself; empty when no route matched."""
@@ -673,6 +674,10 @@ def create_spaces_router(
     attested_seen: list[bool | None] = [None]
     # Set when attestation comes back: the next request drops everything cached before it.
     attestation_returned: list[bool] = [False]
+    # Whole-cache resets decided but not yet run (each runs on a worker before its request).
+    # Nothing is served from the cache meanwhile, however short the warm-up.
+    resets_pending = [0]
+    resets_lock = threading.Lock()
     # Loop-owned; notifier threads only queue changes. Keep state only for held spaces or active
     # requests, and retire only the generation a catch-up started for.
     acquired_at: dict[str, tuple[int, float]] = {}
@@ -757,13 +762,18 @@ def create_spaces_router(
 
     def _rewarming_decision(space_id: str) -> _OwnerDecision:
         """Serve uncached, drop everything cached, and let cached serving start only once the
-        warm-up that has restarted is over."""
-        return replace(
-            _uncached_decision(space_id),
-            drop=lambda _space_id: owner_cache.drop_all(),
-            watched=owner_cache,
-            warming=True,
-        )
+        warm-up that has restarted is over and the drop has run."""
+        with resets_lock:
+            resets_pending[0] += 1
+
+        def reset(_space_id: str) -> None:
+            try:
+                owner_cache.drop_all()
+            finally:
+                with resets_lock:
+                    resets_pending[0] -= 1
+
+        return replace(_uncached_decision(space_id), drop=reset, watched=owner_cache, warming=True)
 
     def _decide(enabled: bool, space_id: str | None) -> _OwnerDecision:
         """How a space request meets the owner cache.
@@ -807,6 +817,11 @@ def create_spaces_router(
             # change: nothing cached before it returned is served, whatever the warm-up's length.
             attestation_returned[0] = False
             return _rewarming_decision(space_id)
+        with resets_lock:
+            resetting = resets_pending[0] > 0
+        if resetting:
+            # A whole-cache reset is decided and still to run: what it drops is not served.
+            return replace(_uncached_decision(space_id), watched=owner_cache, warming=True)
         if current != owner_cache.epoch_value:
             if current == 0:
                 flag_on_since[0] = None
@@ -1630,10 +1645,10 @@ def create_spaces_router(
         if not isinstance(method, str):
             raise InvalidInput("RPC method must be a string")
         note(space_rpc_method=method)
-        if getattr(request.state, "space_owner_unknown", False) and method in _WRITE_RPC_METHODS:
+        if getattr(request.state, "space_owner_unknown", False) and method in DATA_WRITE_METHODS:
             raise _ownership_unknown()
         params = body.get("params", {})
-        if method not in _WRITE_RPC_METHODS:
+        if method not in DATA_WRITE_METHODS:
             # A read: the barrier it was admitted with, before its method was known, goes back
             # now, with nothing to drop.
             reservation = getattr(request.state, "space_release", None)
