@@ -17,7 +17,7 @@ export type SidebarOwnerFilter = Exclude<SessionFilter, "archived">;
 
 export const DEFAULT_SESSION_FILTER = "mine" as const satisfies SessionFilter;
 
-/** The combined key still owns Archived, including the previous automatic-owner variant. */
+/** The combined key records Archived with either a saved or an automatic owner. */
 export function readSidebarArchived(): boolean {
   try {
     const value = window.localStorage.getItem(ARCHIVED_STORAGE_KEY);
@@ -27,10 +27,30 @@ export function readSidebarArchived(): boolean {
   }
 }
 
+// Older builds also saved Mine on automatic tab switches. Only carry over explicit choices.
+function readLegacyOwner(): "all" | "shared" | null {
+  const owner = window.localStorage.getItem(LEGACY_OWNER_STORAGE_KEY);
+  if (owner === "none") return "all";
+  const value = owner ?? window.localStorage.getItem(ARCHIVED_STORAGE_KEY);
+  // Before the owner key existed, Archived showed sessions from every owner.
+  if (owner === null && value === "archived") return "all";
+  return value === "all" || value === "shared" ? value : null;
+}
+
 export function writeSidebarArchived(show: boolean): void {
   try {
-    if (show) window.localStorage.setItem(ARCHIVED_STORAGE_KEY, "archived");
-    else window.localStorage.removeItem(ARCHIVED_STORAGE_KEY);
+    let owner = window.localStorage.getItem(OWNER_STORAGE_KEY);
+    if (owner === null) {
+      owner = readLegacyOwner();
+      if (owner) {
+        // Let a failed write abort the toggle so the combined key stays intact.
+        window.localStorage.setItem(OWNER_STORAGE_KEY, owner);
+      }
+    }
+    if (show) {
+      const value = owner === null ? "archived-auto" : "archived";
+      window.localStorage.setItem(ARCHIVED_STORAGE_KEY, value);
+    } else window.localStorage.removeItem(ARCHIVED_STORAGE_KEY);
   } catch {
     /* Local preference only. */
   }
@@ -39,14 +59,7 @@ export function writeSidebarArchived(show: boolean): void {
 /** Keep an absent preference distinct so the default can follow server info updates. */
 export function readSidebarOwnerFilter(multiUser: boolean): SidebarOwnerFilter | null {
   try {
-    let value = window.localStorage.getItem(OWNER_STORAGE_KEY);
-    if (value === null) {
-      const owner = window.localStorage.getItem(LEGACY_OWNER_STORAGE_KEY);
-      if (owner === "none") return "all";
-      value = owner ?? window.localStorage.getItem(ARCHIVED_STORAGE_KEY);
-      // Older builds also saved Mine on automatic tab switches.
-      if (value === "mine") return null;
-    }
+    const value = window.localStorage.getItem(OWNER_STORAGE_KEY) ?? readLegacyOwner();
     if (value === "all" || value === "mine") return value;
     return value === "shared" && multiUser ? value : null;
   } catch {

@@ -29,12 +29,22 @@ describe("sessionFilterPreferences", () => {
     ["session-filter", "mine", "mine"],
     ["session-filter", "all", "all"],
     ["session-filter", "shared", "shared"],
+    ["session-filter", "archived", "all"],
   ])("reads old %s=%s with either default", (key, value, expected) => {
     localStorage.setItem(`omnigent:${key}`, value);
     expect(ownerWithDefault(false)).toBe(expected);
     expect(ownerWithDefault(true)).toBe(value === "mine" ? "all" : expected);
+    writeSidebarArchived(false);
+    expect(ownerWithDefault(false)).toBe(expected);
     writeSidebarOwnerFilter("mine");
     expect(ownerWithDefault(true)).toBe("mine");
+  });
+
+  it("keeps legacy Others when Archived replaces the combined preference", () => {
+    localStorage.setItem("omnigent:session-filter", "shared");
+    writeSidebarArchived(true);
+    expect(ownerWithDefault(true)).toBe("shared");
+    expect(ownerWithDefault(false)).toBe("shared");
   });
 
   it.each([null, "mine", "all", "shared"] as const)("keeps %s on archive and rollback", (owner) => {

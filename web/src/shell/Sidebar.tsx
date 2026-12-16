@@ -1255,13 +1255,16 @@ function SidebarImpl({
     previousPath.current = location.pathname;
     if (!temporaryMine || from === location.pathname) return;
 
-    const composer = rebasePath("/");
-    if (location.pathname === composer && navigationType !== "POP") return;
-    // First send can open a temporary session before replacing it with the server ID.
-    const promotesDraft =
-      navigationType === "REPLACE" && isTempConvId(sessionIdAtPath(from, rebasePath));
-    if ((from === composer || promotesDraft) && sessionIdAtPath(location.pathname, rebasePath))
-      return;
+    if (navigationType !== "POP") {
+      const composer = rebasePath("/");
+      if (location.pathname === composer) return;
+      // First send can open a temporary session before replacing it with the server ID.
+      const promotesDraft =
+        navigationType === "REPLACE" && isTempConvId(sessionIdAtPath(from, rebasePath));
+      if ((from === composer || promotesDraft) && sessionIdAtPath(location.pathname, rebasePath)) {
+        return;
+      }
+    }
     setTemporaryMine(false);
   }, [location.pathname, navigationType, rebasePath, temporaryMine]);
   const openProjectHome = useStableCallback(

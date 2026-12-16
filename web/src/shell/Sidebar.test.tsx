@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 vi.mock("@/hooks/useScopeCache", () => import("@/test/mockScopeCache"));
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
 import { chooseSidebarOwners, conversationPage } from "@/test/sidebarMockHelpers";
+import { renderSidebar as renderSidebarAt } from "@/test/sidebarTestHelpers";
 import * as automationInboxHook from "@/hooks/useAutomationInbox";
 import * as proactiveInboxHook from "@/hooks/useProactiveInbox";
 import { rememberForkSource, takeListedForkSources } from "@/lib/forkSources";
@@ -48,7 +49,7 @@ import { FileViewerContext } from "./FileViewerContext";
 import { GridSessionsProvider } from "@/grid/GridSessionsContext";
 import * as readStateHooks from "@/hooks/useUnseenConversations";
 import { getOmnigentServerIdentity } from "@/lib/host";
-import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { ARIA_MOD_KEY, MOD_KEY, SHIFT_KEY } from "@/components/KeyboardShortcut";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type { Conversation } from "@/hooks/useConversations";
@@ -6844,6 +6845,21 @@ describe("sidebar_grouping_ui release flag", () => {
       expect(screen.getByText(restoredRow)).toBeInTheDocument();
     },
   );
+
+  it("restores Others on Back from New session without sending", () => {
+    function Back() {
+      const navigate = useNavigate();
+      return <button type="button" aria-label="Go back" onClick={() => navigate(-1)} />;
+    }
+    writeSidebarOwnerFilter("shared");
+    mockConversations(SHARED_AND_OWNED);
+    renderSidebarAt({ route: "/c/conv_shared", children: <Back /> });
+    fireEvent.click(screen.getByTestId("new-chat-button"));
+    expect(screen.queryByText("conv_shared")).toBeNull();
+    fireEvent.click(screen.getByLabelText("Go back"));
+    expect(screen.getByText("conv_shared")).toBeInTheDocument();
+    expect(screen.queryByText("conv_mine")).toBeNull();
+  });
 
   it("lists other owners' sessions in a Shared section above Sessions", () => {
     mockConversations(SHARED_AND_OWNED);
