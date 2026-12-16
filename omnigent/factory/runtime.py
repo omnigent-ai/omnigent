@@ -202,6 +202,9 @@ class TicketActivityChange:
 
     :param events: The events the write recorded, when its writer has them. The
         project plane plans these right after commit; other listeners ignore them.
+    :param push_only: Whether only the write's push delivers it. No ticket listener sees
+        such a change and it records no automation occurrence, so a write that moves many
+        tickets at once (a stage edit) adds no per-ticket automation matching.
     """
 
     workspace_id: int
@@ -209,6 +212,7 @@ class TicketActivityChange:
     ticket_id: str
     position: int
     events: tuple[TicketEvent, ...] = ()
+    push_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -1075,6 +1079,26 @@ class FactoryRuntime:
                 listener(change)
             except Exception:
                 _logger.exception("A Factory ticket listener failed")
+
+    def ticket_events_pushed(self, event: TicketEvent, events: Sequence[TicketEvent]) -> None:
+        """Hand a ticket write's *events* to the write's push only.
+
+        Unlike :meth:`ticket_events_written`, no ticket listener is told and no automation
+        occurrence is recorded; outside a collecting write this does nothing.
+        """
+        collected = _TICKET_WRITE_CHANGES.get()
+        if collected is None or not events:
+            return
+        collected.append(
+            TicketActivityChange(
+                current_workspace_id(),
+                event.project_id,
+                event.ticket_id,
+                event.position,
+                tuple(events),
+                push_only=True,
+            )
+        )
 
     @staticmethod
     def _has_eligible_hooks(callbacks: list[_SessionCallback[_EventT]]) -> bool:
