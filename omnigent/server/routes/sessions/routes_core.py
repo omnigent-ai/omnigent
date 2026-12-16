@@ -27,8 +27,8 @@ from fastapi import (
     WebSocketException,
     status,
 )
-from fastapi.responses import JSONResponse, Response
-from pydantic import ValidationError
+from fastapi.responses import Response
+from pydantic import TypeAdapter, ValidationError
 from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.requests import HTTPConnection
 from starlette.websockets import WebSocketState
@@ -291,7 +291,6 @@ from omnigent.server.schemas import (
     AutomaticSessionRenameRequest,
     AutomaticSessionRenameResponse,
     CreatedSessionResponse,
-    PaginatedList,
     ProjectSessionCreateRequest,
     ReadStatePutRequest,
     ResetSessionModelOverrideRequest,
@@ -306,6 +305,7 @@ from omnigent.server.schemas import (
     SessionList,
     SessionListItem,
     SessionManagedHostRequest,
+    SessionPageBoundary,
     SessionProjectSummary,
     SessionPullRequestSummary,
     SessionResponse,
@@ -402,6 +402,7 @@ RoleSessionReplace = Callable[
     Awaitable[tuple[str, bool]],
 ]
 _SESSION_LIST_BATCH_SIZE = 1000
+_SESSION_LIST_ADAPTER = TypeAdapter(SessionList)
 # How many exact label keys one labels read may ask for.
 _MAX_LABEL_KEYS = 16
 # Wider re-reads one session-list page may spend making room for dropped side
@@ -909,7 +910,7 @@ class _SessionPageReads:
     """Store reads behind one ``GET /sessions`` page, taken in a single read burst."""
 
     page: PagedList[Conversation]
-    page_boundary: dict[str, Any] | None = None
+    page_boundary: SessionPageBoundary | None = None
     family_info: dict[str, SessionFamily] = dataclasses.field(default_factory=dict)
     user_is_admin: bool = False
     batches: list[_SessionBatchReads] = dataclasses.field(default_factory=list)
@@ -3685,11 +3686,11 @@ def register_core_routes(
                 )
                 boundary_row = page.data[-1] if page.data else None
                 page_boundary = (
-                    {
-                        "id": boundary_row.id,
-                        "created_at": boundary_row.created_at,
-                        "updated_at": boundary_row.updated_at,
-                    }
+                    SessionPageBoundary(
+                        id=boundary_row.id,
+                        created_at=boundary_row.created_at,
+                        updated_at=boundary_row.updated_at,
+                    )
                     if boundary_row
                     else None
                 )
@@ -3820,6 +3821,10 @@ def register_core_routes(
             item.family = family_info.get(item.id)
             if item.family and item.family.pinned and item.family.representative_id == item.id:
                 item.labels[PINNED_LABEL_KEY] = item.family.pinned_at or "1"
+            # Preserve FastAPI's SQLAlchemy-prefix filter on the response's copy of the labels.
+            for key in tuple(item.labels):
+                if key.startswith("_sa"):
+                    del item.labels[key]
         # Apart from the bounded orphan-suspect probe above, the list does not
         # compute per-item liveness
         # (runner_online / host_online). No list consumer reads it: the
@@ -3835,22 +3840,19 @@ def register_core_routes(
                 request.app.state.agent_session_scope.hidden_ids, request, listed
             )
             items = [item for item in items if item.id not in hidden]
-        result = PaginatedList(
-            # Preserve FastAPI's SQLAlchemy-prefix label filtering without
-            # recursively re-encoding every field of these JSON-ready rows.
-            data=[
-                item.model_dump(
-                    exclude_none=True,
-                    exclude={"labels": {key for key in item.labels if key.startswith("_sa")}},
-                )
-                for item in items
-            ],
+        result = SessionList(
+            data=items,
             first_id=page.first_id,
             last_id=page.last_id,
             has_more=page.has_more,
-        ).model_dump()
-        result["page_boundary"] = reads.page_boundary
-        return JSONResponse(content=result)
+            page_boundary=reads.page_boundary,
+        )
+        # Encode straight to bytes. Populated pages omit null row fields; empty
+        # pages still carry explicit null cursors and a null page boundary.
+        return Response(
+            content=_SESSION_LIST_ADAPTER.dump_json(result, exclude_none=bool(items)),
+            media_type="application/json",
+        )
 
     def _comments_fingerprints_sync(
         conv_ids: list[str],

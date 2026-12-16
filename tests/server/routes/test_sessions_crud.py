@@ -322,6 +322,8 @@ async def test_list_sessions_renders_json_ready_rows_without_reencoding(
     from fastapi import routing
     from fastapi.responses import JSONResponse
 
+    from omnigent.server.schemas import SessionListItem
+
     agent_id = generate_agent_id()
     SqlAlchemyAgentStore(db_uri).create(
         agent_id, name="encoding-agent", bundle_location="test:///bundle"
@@ -341,13 +343,19 @@ async def test_list_sessions_renders_json_ready_rows_without_reencoding(
     ]
     encoded: list[object] = []
     encode = routing.jsonable_encoder
+    dump_row = SessionListItem.model_dump
 
     def record_encoding(value: object, **kwargs: Any) -> Any:
         encoded.append(value)
         return encode(value, **kwargs)
 
-    # Spy on the real encoder: every extra traversal multiplies with page size.
+    def record_row_dump(row: SessionListItem, **kwargs: Any) -> dict[str, Any]:
+        encoded.append(row.id)
+        return dump_row(row, **kwargs)
+
+    # Neither FastAPI's recursive encoder nor a Python dict per row should precede the page dump.
     monkeypatch.setattr(routing, "jsonable_encoder", record_encoding)
+    monkeypatch.setattr(SessionListItem, "model_dump", record_row_dump)
     response = await client.get("/v1/sessions", params={"limit": 20})
     assert response.status_code == 200, response.text
     assert response.headers["content-type"] == "application/json"
