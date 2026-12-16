@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 from starlette.testclient import TestClient
 
 from omnigent import cli as omnigent_cli
+from omnigent.automations_availability import USER_INBOX_HEADER
 from omnigent.db.account_authority import account_checks_scope
 from omnigent.db.db_models import SqlSessionPermission, workspace_scope
 from omnigent.db.preference_rows import upsert_preference_row
@@ -324,8 +325,8 @@ def test_memory_owner_scan_is_bounded_and_overflow_fails_closed(memory_settings_
         for statement in statements
         if "FROM session_permissions" in statement and "JOIN users" in statement
     ]
-    assert len(owner_queries) == 1
-    assert "LIMIT" in owner_queries[0]
+    assert len(owner_queries) == 2
+    assert all("LIMIT" in query for query in owner_queries)
 
     server.gate.on = False
     with recorded_statements(server.metadata) as statements:
@@ -360,6 +361,8 @@ def test_memory_owner_scan_is_bounded_and_overflow_fails_closed(memory_settings_
         response = server.client.get(bundle)
         assert response.headers[MEMORY_HEADER] == "0"
         assert response.headers[MEMORY_OPT_OUT_HEADER] == "1"
+        assert response.headers[USER_INBOX_HEADER] == "1"
+        assert inbox_owners == [_EMAIL, _EMAIL, _EMAIL]
     assert not any("preferences" in statement.lower() for statement in statements)
     assert server.client.get(path).json() == {"enabled": False}
     assert server.client.get("/v1/memory/entries").json()["entries"][0]["path"] == "/note"
@@ -563,7 +566,7 @@ def test_bundle_only_advertises_usable_preferences_and_survives_errors(memory_se
         response = server.client.get(path)
         assert response.headers[MEMORY_HEADER] == "0"
         assert response.headers[MEMORY_OPT_OUT_HEADER] == "1"
-        assert len(owner_attempts) == 1
+        assert len(owner_attempts) == 2
     finally:
         event.remove(engine, "before_cursor_execute", fail_owner_read)
 
