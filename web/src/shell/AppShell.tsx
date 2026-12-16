@@ -4328,7 +4328,7 @@ function AppShellListObservers({ conversationId }: { conversationId: string | un
     () => conversationsData?.pages.flatMap((p) => p.data),
     [conversationsData],
   );
-  useSeedReadState(allConversations);
+  useSeedReadState(allConversations, conversationId);
   return null;
 }
 
