@@ -101,10 +101,7 @@ async def test_refresh_replaces_an_expired_host_bootstrap_bearer(
         return bridge.read_permission_hook_config(bridge_dir)["ap_auth_headers"]["Authorization"]
 
     try:
-        for _ in range(100):
-            if snapshot() == "Bearer renewed":
-                break
-            await asyncio.sleep(0.01)
+        await poll_until_async(lambda: snapshot() == "Bearer renewed", timeout_s=5)
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
