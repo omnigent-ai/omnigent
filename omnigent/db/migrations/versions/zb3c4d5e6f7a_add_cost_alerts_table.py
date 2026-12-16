@@ -27,7 +27,17 @@ depends_on: str | Sequence[str] | None = None
 
 
 def upgrade() -> None:
-    """Create the ``cost_alerts`` table."""
+    """Create the ``cost_alerts`` table when it is missing.
+
+    Retryable against committed, unstamped DDL: recovery flows rewind
+    ``alembic_version`` below this revision while the table (created by a
+    previous head) is still in place, then upgrade again. Mirrors the
+    existence checks of the surrounding index migrations.
+    """
+    bind = op.get_bind()
+    inspector = sa.inspect(bind)
+    if inspector.has_table("cost_alerts"):
+        return
     op.create_table(
         "cost_alerts",
         sa.Column("workspace_id", sa.BigInteger(), nullable=False, server_default="0"),
@@ -48,5 +58,8 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     """Drop the ``cost_alerts`` table."""
-    op.drop_index("ix_cost_alerts_user", table_name="cost_alerts")
-    op.drop_table("cost_alerts")
+    bind = op.get_bind()
+    inspector = sa.inspect(bind)
+    if inspector.has_table("cost_alerts"):
+        op.drop_index("ix_cost_alerts_user", table_name="cost_alerts")
+        op.drop_table("cost_alerts")
