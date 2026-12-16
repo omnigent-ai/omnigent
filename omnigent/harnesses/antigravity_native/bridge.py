@@ -1730,8 +1730,11 @@ _SUBMIT_VERIFY_TIMEOUT_S = 5.0
 _MAX_SUBMIT_ATTEMPTS = 3
 # How long a mid-turn Alt+M is given to take the draft before falling back to Enter.
 _STEER_VERIFY_TIMEOUT_S = 2.0
-# How long a draft in agy's input box is re-read, in case agy is still redrawing it away.
+# How long agy's input box is re-read while agy may still be redrawing it: a draft it is
+# clearing before a paste, or a box a redraw hid after one.
 _DRAFT_RECHECK_TIMEOUT_S = 1.0
+# Fewest re-reads after a paste's box was hidden, so a stalled capture cannot use up the wait.
+_MIN_HIDDEN_BOX_REREADS = 2
 # How much of a refused draft's first row its error quotes, cut at a word.
 _DRAFT_QUOTE_CHARS = 40
 # A run this long in a quoted draft may be a token of a shape the secret patterns lack.
@@ -2087,6 +2090,10 @@ _NO_INPUT_BOX_AFTER_SUBMIT = (
 )
 
 
+class _AgyInputBoxHiddenError(RuntimeError):
+    """agy's pane was read, but showed a menu or another screen instead of its input box."""
+
+
 def _pane_before_typing(
     bridge_dir: Path,
     socket_path: str,
@@ -2113,17 +2120,92 @@ def _pane_before_typing(
     :param interaction: Only an explicit interaction verdict can target a menu.
     :param pasted: First line of the message Omnigent pasted, see :func:`_agy_prompt_row_at`.
     :returns: The pane text, which does not show agy's trust menu.
+    :raises _AgyInputBoxHiddenError: Unless *interaction*, when agy's input box is not on
+        screen or a menu is drawn in or under it.
     :raises RuntimeError: When the capture fails, since keys sent blind could answer the
-        trust menu, when the menu is up, or, unless *interaction*, when agy's input box is
-        not on screen or a menu is drawn in or under it.
+        trust menu, or when the menu is up.
     """
     pane = _capture_pane(socket_path, tmux_target)
     if pane is None:
         raise RuntimeError(unreadable)
     _raise_if_agy_trust_prompt(bridge_dir, socket_path, tmux_target, pane)
     if not interaction and not _agy_input_box_showing(pane, pasted=pasted):
-        raise RuntimeError(f"{no_input_box}; pane_tail:\n{_format_pane_debug_tail(pane)}")
+        raise _AgyInputBoxHiddenError(
+            f"{no_input_box}; pane_tail:\n{_format_pane_debug_tail(pane)}"
+        )
     return pane
+
+
+def _pane_after_paste(
+    bridge_dir: Path,
+    socket_path: str,
+    tmux_target: str,
+    *,
+    draft_seen: bool,
+    needle: str = "",
+    baseline_region: str = "",
+    extra_needles: tuple[str, ...] = (),
+    pasted: str = "",
+) -> str:
+    """
+    Read agy's pane before the first submit key, re-reading a screen without its input box.
+
+    agy can draw a blank frame while redrawing a draft it already showed. From the first
+    such frame, a seen draft gets :data:`_DRAFT_RECHECK_TIMEOUT_S`, and at least
+    :data:`_MIN_HIDDEN_BOX_REREADS` re-reads, for the box to come back. A box that comes
+    back must show the draft on two reads in a row, since a menu can still be drawing in
+    the first. With no hidden frame, the first read is returned as is. Every read keeps
+    :func:`_pane_before_typing`'s trust-menu, menu and unreadable-pane checks.
+
+    :param bridge_dir: Native Antigravity bridge directory.
+    :param socket_path: tmux server socket path.
+    :param tmux_target: tmux pane target.
+    :param draft_seen: Whether the pasted draft showed in agy's input box.
+    :param needle: See :func:`_draft_in_input_region`.
+    :param baseline_region: See :func:`_draft_in_input_region`.
+    :param extra_needles: See :func:`_draft_in_input_region`.
+    :param pasted: First line of the message Omnigent pasted, see :func:`_agy_prompt_row_at`.
+    :returns: A pane that shows agy's input box with no menu in or under it. After a hidden
+        frame it shows the draft too, unless the draft was still missing at the deadline.
+    :raises _AgyInputBoxHiddenError: When agy's input box is still not showing at the deadline.
+    :raises RuntimeError: When the pane cannot be read or shows agy's trust menu.
+    """
+    deadline: float | None = None  # set at the first hidden frame
+    rereads = 0
+    confirming = False  # the last read, after a hidden frame, showed the box with the draft
+    while True:
+        try:
+            pane = _pane_before_typing(
+                bridge_dir,
+                socket_path,
+                tmux_target,
+                unreadable=_UNREADABLE_AFTER_PASTE,
+                no_input_box=_NO_INPUT_BOX_AFTER_PASTE,
+                pasted=pasted,
+            )
+        except _AgyInputBoxHiddenError:
+            if not draft_seen:
+                raise
+            if deadline is None:
+                deadline = time.monotonic() + _DRAFT_RECHECK_TIMEOUT_S
+            elif rereads >= _MIN_HIDDEN_BOX_REREADS and time.monotonic() >= deadline:
+                raise
+            confirming = False
+        else:
+            if deadline is None:
+                return pane
+            if _draft_in_input_region(
+                pane, needle, baseline_region, extra_needles=extra_needles, pasted=pasted
+            ):
+                if confirming:
+                    return pane
+                confirming = True
+            elif rereads >= _MIN_HIDDEN_BOX_REREADS and time.monotonic() >= deadline:
+                return pane  # the draft is gone; the caller reports it as maybe sent
+            else:
+                confirming = False
+        time.sleep(_TMUX_POLL_INTERVAL_S)
+        rereads += 1
 
 
 def _drop_agy_trust_note(bridge_dir: Path) -> None:
@@ -2830,7 +2912,8 @@ def _submit_and_verify(
 
     **Menus.** Every submit key needs agy's input box on screen, since a tool-approval
     menu in its place would take Enter as its highlighted choice. Enter also needs the
-    draft on screen; a steer whose paste never showed gets only Alt+M.
+    draft on screen; a steer whose paste never showed gets only Alt+M. A seen draft's box
+    is re-read for a short while first, since agy can draw a blank frame while redrawing.
 
     :param bridge_dir: Native Antigravity bridge directory.
     :param socket_path: tmux server socket path.
@@ -2850,12 +2933,14 @@ def _submit_and_verify(
                 "restart the session"
             )
         # A submit key on agy's trust menu or a tool menu would answer its highlighted "Yes".
-        pane = _pane_before_typing(
+        pane = _pane_after_paste(
             bridge_dir,
             socket_path,
             tmux_target,
-            unreadable=_UNREADABLE_AFTER_PASTE,
-            no_input_box=_NO_INPUT_BOX_AFTER_PASTE,
+            draft_seen=draft_seen,
+            needle=needle,
+            baseline_region=baseline_region,
+            extra_needles=extra_needles,
             pasted=pasted,
         )
         running = _agy_turn_running(pane)
