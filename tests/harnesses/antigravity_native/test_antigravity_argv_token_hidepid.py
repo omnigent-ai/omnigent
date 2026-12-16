@@ -42,6 +42,16 @@ def test_hidepid_is_read_from_the_proc_mount(tmp_path, text, expected) -> None:
     assert launch.proc_hides_other_users_cmdlines(mountinfo(tmp_path, text)) is expected
 
 
+@pytest.mark.parametrize("protected_first", [True, False])
+def test_stacked_proc_mounts_report_the_least_protected(tmp_path, protected_first) -> None:
+    # Path lookup may see either of two stacked /proc mounts, so one unprotected mount
+    # means command lines may be readable.
+    protected = PROC_WITH_HIDEPID.replace("22 28", "30 28")
+    unprotected = PROC_WITHOUT_HIDEPID.splitlines(keepends=True)[0]
+    text = protected + unprotected if protected_first else unprotected + protected
+    assert launch.proc_hides_other_users_cmdlines(mountinfo(tmp_path, text)) is False
+
+
 def test_an_unreadable_mountinfo_is_unknown(tmp_path) -> None:
     assert launch.proc_hides_other_users_cmdlines(tmp_path / "missing") is None
 

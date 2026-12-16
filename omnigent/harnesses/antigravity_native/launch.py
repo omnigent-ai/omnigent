@@ -82,7 +82,7 @@ _PROC_ROOT = Path("/proc")
 
 def _proc_mount_options(mountinfo: Path | None = None) -> dict[str, str] | None:
     """
-    Mount options of the first /proc mount listed in ``mountinfo``.
+    Mount options of the /proc mount in ``mountinfo``, the least protective if stacked.
 
     :param mountinfo: The mountinfo file to read; ``None`` reads this process's.
     :returns: The options, e.g. ``{"hidepid": "invisible", "gid": "0"}``, or ``None``
@@ -94,6 +94,7 @@ def _proc_mount_options(mountinfo: Path | None = None) -> dict[str, str] | None:
         text = (mountinfo or _PROC_MOUNTINFO).read_text(errors="surrogateescape")
     except OSError:
         return None
+    records: list[dict[str, str]] = []
     for line in text.splitlines():
         mount_fields, separator, fs_fields = line.partition(" - ")
         mount_parts = mount_fields.split()
@@ -107,8 +108,22 @@ def _proc_mount_options(mountinfo: Path | None = None) -> dict[str, str] | None:
             if option:
                 key, _, value = option.partition("=")
                 options[key] = value
-        return options
-    return None
+        records.append(options)
+    # Stacked /proc mounts don't say which one path lookup sees, so the least
+    # protective of them is reported.
+    for options in records:
+        if not _options_hide_other_users_cmdlines(options):
+            return options
+    return records[0] if records else None
+
+
+def _options_hide_other_users_cmdlines(options: dict[str, str]) -> bool:
+    """Whether one /proc mount's options hide other users' command lines."""
+    # Members of a non-root gid= group read other users' cmdlines as though hidepid
+    # were off, so hidepid alone does not hide the token from them.
+    if options.get("gid", "0") != "0":
+        return False
+    return options.get("hidepid", "0") in _HIDEPID_PROTECTED_VALUES
 
 
 def proc_hides_other_users_cmdlines(mountinfo: Path | None = None) -> bool | None:
@@ -124,11 +139,7 @@ def proc_hides_other_users_cmdlines(mountinfo: Path | None = None) -> bool | Non
     options = _proc_mount_options(mountinfo)
     if options is None:
         return None
-    # Members of a non-root gid= group read other users' cmdlines as though hidepid
-    # were off, so hidepid alone does not hide the token from them.
-    if options.get("gid", "0") != "0":
-        return False
-    return options.get("hidepid", "0") in _HIDEPID_PROTECTED_VALUES
+    return _options_hide_other_users_cmdlines(options)
 
 
 def _current_uid() -> int:

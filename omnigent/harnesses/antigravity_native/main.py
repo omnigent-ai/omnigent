@@ -164,7 +164,7 @@ _TERMINAL_SESSION_KEY = "main"
 _ANTIGRAVITY_TERMINAL_SCROLLBACK_LINES = 100_000
 # Literal copies of the server's label keys. Importing them from the server
 # package loads its models into every CLI start. Pinned to the server constants
-# by a test in tests/harnesses/antigravity_native/test_refusal_keeps_state.py.
+# by a test in tests/harnesses/antigravity_native/test_antigravity_refusal_keeps_state.py.
 _LAST_TASK_ERROR_AT_LABEL_KEY = "omnigent.last_task_error_at"
 _LAST_TASK_ERROR_RUNNER_ID_LABEL_KEY = "omnigent.last_task_error_runner_id"
 _SESSION_LABELS = {
