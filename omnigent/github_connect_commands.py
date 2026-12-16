@@ -72,8 +72,19 @@ def _token_from_gh() -> str:
     return token
 
 
+# Accepted before or after the subcommand; the subcommand's value wins.
+_server_option = click.option(
+    "--server", help="Server API URL; defaults to your configured server."
+)
+
+
+def _target(group_server: str | None, server: str | None) -> str:
+    """The server to call: the subcommand's ``--server``, else the group's, else configured."""
+    return selected_server_url(server or group_server)
+
+
 @click.group("github", cls=ServerCommandGroup)
-@click.option("--server", help="Server API URL; defaults to your configured server.")
+@_server_option
 @click.pass_context
 def github(ctx: click.Context, server: str | None) -> None:
     """Connect your GitHub account to the server with your own token."""
@@ -86,10 +97,11 @@ def github(ctx: click.Context, server: str | None) -> None:
     is_flag=True,
     help="Read a personal access token from stdin instead of using your gh login.",
 )
+@_server_option
 @click.pass_obj
-def connect(server: str | None, with_token: bool) -> None:
+def connect(group_server: str | None, with_token: bool, server: str | None) -> None:
     """Send your gh login (or a token on stdin) to the server as your GitHub account."""
-    target = selected_server_url(server)
+    target = _target(group_server, server)
     token = sys.stdin.read().strip() if with_token else _token_from_gh()
     if not token:
         raise ValueError("No token on stdin.")
@@ -98,16 +110,18 @@ def connect(server: str | None, with_token: bool) -> None:
 
 
 @github.command("status")
+@_server_option
 @click.pass_obj
-def status(server: str | None) -> None:
+def status(group_server: str | None, server: str | None) -> None:
     """Show which GitHub account the server holds for you."""
-    body = asyncio.run(_call(selected_server_url(server), "GET", "/status"))
+    body = asyncio.run(_call(_target(group_server, server), "GET", "/status"))
     click.echo(_describe(body) if body.get("connected") else "Not connected.")
 
 
 @github.command("disconnect")
+@_server_option
 @click.pass_obj
-def disconnect(server: str | None) -> None:
+def disconnect(group_server: str | None, server: str | None) -> None:
     """Remove your GitHub account from the server."""
-    body = asyncio.run(_call(selected_server_url(server), "POST", "/disconnect"))
+    body = asyncio.run(_call(_target(group_server, server), "POST", "/disconnect"))
     click.echo("Disconnected." if body.get("disconnected") else "Not connected.")

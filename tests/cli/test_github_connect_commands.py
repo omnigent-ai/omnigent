@@ -113,6 +113,21 @@ def test_connect_reports_server_refusal(
     assert message in result.output
 
 
+@pytest.mark.parametrize("args", [["connect", "--with-token"], ["status"], ["disconnect"]])
+def test_server_option_after_subcommand(server: FakeServer, args: list[str]) -> None:
+    result = CliRunner().invoke(commands.github, [*args, "--server", _SERVER], input="gho_ok")
+    assert result.exit_code == 0, result.output
+    assert len(server.requests) == 1
+
+
+def test_subcommand_server_option_wins(server: FakeServer) -> None:
+    result = CliRunner().invoke(
+        commands.github, ["--server", "https://other.example.com", "status", "--server", _SERVER]
+    )
+    assert result.exit_code == 0, result.output
+    assert len(server.requests) == 1
+
+
 def test_status_and_disconnect(server: FakeServer) -> None:
     status = _run("status")
     assert status.exit_code == 0, status.output
