@@ -110,6 +110,9 @@ async def test_only_terminal_attach_sockets_offer_the_reset_hook(
         def abort(self) -> None:
             self.aborted = True
 
+        def get_extra_info(self, name: str, default: object = None) -> object:
+            return default
+
     transport = _Transport()
     protocol.transport = transport  # type: ignore[assignment]
     await protocol.run_asgi()
@@ -118,3 +121,41 @@ async def test_only_terminal_attach_sockets_offer_the_reset_hook(
     if offered:
         seen[0][TRANSPORT_ABORT_EXTENSION]["abort"]()  # type: ignore[index]
         assert transport.aborted
+
+
+async def test_the_reset_hook_closes_a_tcp_viewer_with_a_reset() -> None:
+    """On TCP the hook sets a zero linger before aborting, so close() drops unsent output."""
+    import socket
+    import struct
+
+    config = uvicorn.Config(_app, **uvicorn_tunnel_kwargs())
+    config.load()
+    protocol = config.ws_protocol_class(config=config, server_state=ServerState(), app_state={})
+    listener = socket.create_server(("127.0.0.1", 0))
+    client = socket.create_connection(listener.getsockname())
+    server_side, _ = listener.accept()
+    lingers: list[tuple[int, int]] = []
+
+    class _Transport:
+        aborted = False
+
+        def is_closing(self) -> bool:
+            return self.aborted
+
+        def abort(self) -> None:
+            lingers.append(
+                struct.unpack("ii", server_side.getsockopt(socket.SOL_SOCKET, socket.SO_LINGER, 8))
+            )
+            self.aborted = True
+
+        def get_extra_info(self, name: str, default: object = None) -> object:
+            return server_side if name == "socket" else default
+
+    try:
+        protocol.transport = _Transport()  # type: ignore[assignment]
+        protocol._abort_transport()
+    finally:
+        for sock in (server_side, client, listener):
+            sock.close()
+
+    assert lingers == [(1, 0)]

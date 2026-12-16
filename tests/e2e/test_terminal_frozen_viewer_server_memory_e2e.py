@@ -14,21 +14,25 @@ own typing included) appears.
 This boots a real ``omnigent server`` on SQLite and a real runner connected over
 the runner tunnel, whose terminals are real tmux panes. One viewer attaches to a
 bash terminal through the server's attach route, starts ``yes`` for
-``FLOOD_S`` seconds, and stops reading for the whole flood, the way a frozen tab
-does (its socket fills and the server's sends to it block). The test samples the
-server process's resident memory during the flood. Then the viewer resumes
-reading and types a command, behaving like the web client: when the server
-closes the attach with a transport-shaped code (``1006``/``1011``/``1013``...),
-it re-dials at once, as a thawed tab does, and types the command on the new
-attach, which tmux repaints with the current screen. It measures how long the
-command's output takes to appear.
+``FLOOD_S`` seconds, and stops reading for the whole flood, the way a client
+whose machine went to sleep or whose link stalled does (its socket fills and the
+server's sends to it block). The test samples the server process's resident
+memory during the flood. Then the viewer resumes reading, first without typing
+anything for up to ``_QUIET_RESUME_S``, and counts what the frozen attach still
+delivers. Then it types a command, behaving like the web client: when the server
+ends the attach with a transport-shaped close (``1006``/``1011``/``1013``...), it
+re-dials at once and types the command on the new attach, which tmux repaints
+with the current screen. It measures how long the command's output takes to
+appear.
 
 Both budgets are constants, identical on every branch:
 
 - the server's resident memory may grow at most ``MAX_SERVER_RSS_GROWTH_MB``
   during the flood (an unbounded relay grows by hundreds of MB);
+- the frozen attach may deliver at most ``MAX_DRAINED_AFTER_RESUME_MB`` once the
+  viewer resumes (an unbounded relay replays the whole backlog);
 - the typed command's output must appear within ``MAX_ECHO_AFTER_RESUME_S`` of
-  the viewer resuming (an unbounded relay replays the whole backlog first).
+  the viewer resuming.
 
 Run it with::
 
@@ -85,6 +89,12 @@ FLOOD_LINE = (
 )
 MAX_SERVER_RSS_GROWTH_MB = 64.0
 MAX_ECHO_AFTER_RESUME_S = 1.0
+# Pane output the frozen attach may still deliver after resuming: at most what already
+# reached the viewer's own socket, not the server's backlog.
+MAX_DRAINED_AFTER_RESUME_MB = 32.0
+# How long the resumed viewer reads before it types, so a server that only stops
+# sending (without discarding what it already queued) still shows up as a replay.
+_QUIET_RESUME_S = 2.0
 # The flood must have produced real output while the viewer was frozen, or the budget
 # passed on a window that observed nothing.
 MIN_FLOOD_OUTPUT_MB = 100.0
@@ -294,6 +304,11 @@ async def _measure(base_url: str, session_id: str, terminal_id: str, server_pid:
         held_bytes = len(viewer.received)
         frozen = viewer
         viewer.resume()
+        # Read without typing first: input on a reset connection would make the server's
+        # kernel reset it anyway, hiding a server that only flushed and closed.
+        quiet_deadline = resumed_at + _QUIET_RESUME_S
+        while not frozen.closed and time.monotonic() < quiet_deadline:
+            await asyncio.sleep(0.01)
         # Type a command the way the user would on coming back, re-dialing like the web
         # client whenever the server ends the attach with a transport-shaped close.
         close_codes: list[int | None] = []
@@ -390,6 +405,15 @@ def test_a_frozen_viewer_does_not_grow_server_memory(measured: Measured) -> None
     assert measured.rss_growth_mb <= MAX_SERVER_RSS_GROWTH_MB, (
         f"server memory grew {measured.rss_growth_mb:.0f} MB while one terminal viewer was "
         f"frozen for {FLOOD_S} s (budget {MAX_SERVER_RSS_GROWTH_MB:.0f} MB); "
+        f"{json.dumps(measured.report)}"
+    )
+
+
+def test_a_resumed_viewer_does_not_replay_the_backlog(measured: Measured) -> None:
+    """Coming back doesn't stream the output the viewer missed; it gets the current screen."""
+    assert measured.drained_after_resume_mb <= MAX_DRAINED_AFTER_RESUME_MB, (
+        f"the frozen attach delivered {measured.drained_after_resume_mb:.0f} MB after the "
+        f"viewer resumed (budget {MAX_DRAINED_AFTER_RESUME_MB:.0f} MB); "
         f"{json.dumps(measured.report)}"
     )
 

@@ -13,7 +13,11 @@ together with the output already buffered for it (see ``terminal_attach``).
 
 from __future__ import annotations
 
+import contextlib
 import re
+import socket
+import struct
+import sys
 from collections.abc import Sequence
 from typing import Final
 
@@ -33,6 +37,9 @@ _TERMINAL_ATTACH_EXTENSIONS: Final[Sequence[ServerExtensionFactory]] = (
 # resets the connection at once, discarding output still buffered for the viewer,
 # where a close frame would queue behind all of it.
 TRANSPORT_ABORT_EXTENSION: Final[str] = "omnigent.websocket.abort"
+# ``struct linger {l_onoff=1, l_linger=0}``: close() sends a reset and drops unsent data.
+# Windows declares its fields as u_short.
+_RESET_ON_CLOSE: Final[bytes] = struct.pack("HH" if sys.platform == "win32" else "ii", 1, 0)
 
 
 class OmnigentWebSocketProtocol(WebSocketProtocol):
@@ -49,8 +56,16 @@ class OmnigentWebSocketProtocol(WebSocketProtocol):
 
     def _abort_transport(self) -> None:
         transport = self.transport
-        if transport is not None and not transport.is_closing():
-            transport.abort()
+        if transport is None or transport.is_closing():
+            return
+        sock = transport.get_extra_info("socket")
+        if sock is not None and sock.family in (socket.AF_INET, socket.AF_INET6):
+            # A zero linger makes the close a reset: the kernel discards what it still
+            # holds for the viewer instead of flushing it ahead of the FIN. Behind TLS,
+            # the TCP socket underneath is reset the same way.
+            with contextlib.suppress(OSError):
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, _RESET_ON_CLOSE)
+        transport.abort()
 
     def process_extensions(  # type: ignore[override]
         self,

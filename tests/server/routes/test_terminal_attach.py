@@ -1105,6 +1105,7 @@ async def test_a_frozen_viewer_that_fell_behind_is_reset_not_closed_behind_its_b
             runner.pour(_FALL_BEHIND_BYTES)
             await asyncio.sleep(1.0)
             assert runner.channel.overflowed.is_set(), "the flood never reached the bound"
+            # Resume without typing anything: only reading, as a woken laptop's tab does.
             resumed = time.monotonic()
             with pytest.raises(ConnectionClosed) as closed:
                 while True:
@@ -1113,6 +1114,11 @@ async def test_a_frozen_viewer_that_fell_behind_is_reset_not_closed_behind_its_b
 
     # A reset: no close frame, so the client reports 1006 and re-dials at once.
     assert closed.value.rcvd is None, f"got a close frame {closed.value.rcvd} behind the backlog"
+    # And a TCP reset, not a FIN after the server's kernel flushed what it still held: the
+    # viewer gets only what had already reached its own socket, not the server's backlog.
+    assert isinstance(closed.value.__cause__, ConnectionResetError), (
+        f"the connection ended with {closed.value.__cause__!r}, not a reset"
+    )
     assert ended_after < budget(2.0), (
         f"the reset reached the viewer only after {ended_after:.1f} s"
     )
