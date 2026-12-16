@@ -255,7 +255,12 @@ async def _recheck(
 ) -> tuple[int, str]:
     while True:
         await asyncio.sleep(interval_s)
-        verdict = await still_allowed()
+        try:
+            verdict = await still_allowed()
+        except Exception:
+            # Can't confirm the viewer may still watch: end cleanly rather than abort.
+            _logger.warning("Desktop stream re-check failed; closing the stream", exc_info=True)
+            return 1011, "desktop stream ended"
         if verdict is not None:
             return verdict
 

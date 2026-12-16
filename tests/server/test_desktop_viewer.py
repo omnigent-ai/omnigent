@@ -256,3 +256,17 @@ async def test_the_recheck_closes_a_stream_that_is_no_longer_allowed() -> None:
 
     assert browser.closed == (4404, "desktop viewer turned off")
     assert data.closed == (4404, "desktop viewer turned off")
+
+
+async def test_a_failing_recheck_closes_both_sockets_cleanly() -> None:
+    browser, data = _FakeSocket(), _FakeSocket()
+
+    async def still_allowed() -> tuple[int, str] | None:
+        raise RuntimeError("database unavailable")
+
+    splice = _start(browser, data, still_allowed=still_allowed, recheck_interval_s=0.01)
+    end = await asyncio.wait_for(splice, 2)
+
+    assert browser.closed == (1011, "desktop stream ended")
+    assert data.closed == (1011, "desktop stream ended")
+    assert end.browser_code == 1011
