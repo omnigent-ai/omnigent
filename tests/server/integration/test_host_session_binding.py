@@ -1998,13 +1998,14 @@ async def test_cancelled_relaunch_holds_the_lock_until_its_binding_write_commits
 ) -> None:
     """
     A relaunch cancelled while its binding write runs in a worker thread keeps the
-    session's relaunch lock until that write commits. A launch that follows reads
-    the new binding and rides it, instead of racing the abandoned write and failing
-    its compare-and-set with ``session_binding_changed``.
+    session's relaunch lock until that write commits, and its own cancellation still
+    propagates. A launch that follows reads the committed binding, finds its runner
+    was never started, and relaunches under a new runner id instead of riding it.
     """
     import threading
     from typing import cast
 
+    from omnigent.runner.identity import token_bound_runner_id
     from omnigent.server.routes._sessions import helpers
     from omnigent.server.routes._sessions.helpers import _launch_runner_on_host_impl
 
@@ -2014,39 +2015,66 @@ async def test_cancelled_relaunch_holds_the_lock_until_its_binding_write_commits
     assert seen is not None
     writing, release = threading.Event(), threading.Event()
     replace_runner_id = env.conv_store.replace_runner_id
+    bound_runner_ids: list[str] = []
 
     def write_held_until_released(conversation_id: str, runner_id: str, **kwargs: Any) -> Any:
         if not writing.is_set():
             writing.set()
             release.wait(timeout=10)
+        bound_runner_ids.append(runner_id)
         return replace_runner_id(conversation_id, runner_id, **kwargs)
 
     monkeypatch.setattr(env.conv_store, "replace_runner_id", write_held_until_released)
+    sent_frames: list[HostLaunchRunnerFrame] = []
 
     class _Registry:
         async def admit_launch(self, conn: object, conversation_id: str, **_: object) -> None:
             return None
+
+        def mcp_disabled_servers_active_harnesses(self) -> tuple[str, ...]:
+            return ()
+
+        def send_text(self, conn: Any, text: str) -> None:
+            frame = decode_host_frame(text)
+            assert isinstance(frame, HostLaunchRunnerFrame)
+            sent_frames.append(frame)
+            # The host answers at once; the answer itself isn't under test.
+            conn.pending_launches[frame.request_id].set_result({"status": "launched"})
 
     registry = cast(Any, _Registry())
     host_conn = SimpleNamespace(host_id=_LAPTOP_HOST_ID, pending_launches={})
     first = asyncio.create_task(
         _launch_runner_on_host_impl(seen, env.conv_store, registry, host_conn)
     )
-    assert await asyncio.to_thread(writing.wait, 10)
-    first.cancel()
-    await asyncio.sleep(0)
-    # The abandoned launch still holds the lock while its worker thread writes.
-    assert helpers._relaunch_locks[session_id].locked()
+    try:
+        assert await asyncio.to_thread(writing.wait, 10)
+        first.cancel()
+        await asyncio.sleep(0)
+        # The abandoned launch still holds the lock while its worker thread writes.
+        lock = helpers._relaunch_locks.get(session_id)
+        assert lock is not None and lock.locked()
 
-    second = asyncio.create_task(
-        _launch_runner_on_host_impl(seen, env.conv_store, registry, host_conn)
-    )
-    release.set()
-    attempt = await second
+        second = asyncio.create_task(
+            _launch_runner_on_host_impl(seen, env.conv_store, registry, host_conn)
+        )
+        release.set()
+        attempt = await second
+        await asyncio.wait({first}, timeout=10)
+        assert first.cancelled()
+    finally:
+        release.set()
+        first.cancel()
+        await asyncio.wait({first}, timeout=10)
 
+    ghost_runner_id = bound_runner_ids[0]
     conv = env.conv_store.get_conversation(session_id)
-    assert conv is not None and conv.runner_id is not None
-    assert (attempt.error_code, attempt.runner_id) == (None, conv.runner_id)
+    assert conv is not None
+    assert attempt.error_code is None
+    assert attempt.runner_id != ghost_runner_id
+    assert conv.runner_id == attempt.runner_id
+    assert [token_bound_runner_id(frame.binding_token) for frame in sent_frames] == [
+        attempt.runner_id
+    ]
 
 
 @pytest.mark.parametrize("runner_id", ["", "runner_other_tab"])

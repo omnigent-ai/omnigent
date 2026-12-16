@@ -7324,6 +7324,20 @@ async def _note_workspace_recreated_on_host(
         _publish_external_conversation_item(conv.id, persisted[0])
 
 
+def _remember_relaunch_attempt(conversation_id: str, attempt: _HostLaunchAttempt) -> None:
+    """
+    Record *attempt* as the conversation's latest relaunch, evicting the oldest past the cap.
+
+    :param conversation_id: Conversation the attempt launched for.
+    :param attempt: The most recent relaunch outcome.
+    """
+    # Re-insert so the plain dict's insertion order is newest-last, then evict from the front.
+    _relaunch_last_attempt.pop(conversation_id, None)
+    _relaunch_last_attempt[conversation_id] = attempt
+    while len(_relaunch_last_attempt) > _RELAUNCH_MEMO_MAX:
+        del _relaunch_last_attempt[next(iter(_relaunch_last_attempt))]
+
+
 async def _launch_runner_on_host_impl(
     conv: Conversation,
     conversation_store: ConversationStore,
@@ -7398,15 +7412,23 @@ async def _launch_runner_on_host_impl(
             and last.runner_id == fresh.runner_id
             and last.error_code == "recovery_cancelled"
         )
+        # A launch cancelled after its binding committed never sent its frame, so
+        # the bound runner was never started; relaunch it instead of riding it.
+        retry_cancelled_bind = (
+            last is not None
+            and last.runner_id == fresh.runner_id
+            and last.error_code == "launch_cancelled"
+        )
+        retry_cancelled = retry_cancelled_recovery or retry_cancelled_bind
         # A waiter may already have read the active flight's replacement binding.
         if (
-            not retry_cancelled_recovery
+            not retry_cancelled
             and last is not None
             and last is not previous_attempt
             and last.runner_id == fresh.runner_id
         ):
             return last
-        if not retry_cancelled_recovery and fresh.runner_id and fresh.runner_id != conv.runner_id:
+        if not retry_cancelled and fresh.runner_id and fresh.runner_id != conv.runner_id:
             if last is not None and last.runner_id == fresh.runner_id:
                 return last
             return _HostLaunchAttempt(runner_id=fresh.runner_id)
@@ -7419,12 +7441,7 @@ async def _launch_runner_on_host_impl(
             recovery=recovery,
             recovery_allowed=recovery_allowed,
         )
-        # Re-insert so the plain dict's insertion order is newest-last, then
-        # evict from the front once past the cap.
-        _relaunch_last_attempt.pop(conv.id, None)
-        _relaunch_last_attempt[conv.id] = attempt
-        while len(_relaunch_last_attempt) > _RELAUNCH_MEMO_MAX:
-            del _relaunch_last_attempt[next(iter(_relaunch_last_attempt))]
+        _remember_relaunch_attempt(conv.id, attempt)
         return attempt
 
 
@@ -7524,195 +7541,217 @@ async def _launch_runner_on_host_locked(
                 error="Recovery was superseded before runner launch",
             )
         recovery = launching
-    try:
-        # Only while the runner is still the one this launch read, so a claim a
-        # move took meanwhile isn't overwritten. The host may have changed: an
-        # admitted launch still goes ahead after its host is revoked.
-        bound_conv = await to_thread_joined(
-            conversation_store.replace_runner_id,
-            conv.id,
-            new_runner_id,
-            expected_runner=conv,
-        )
-    except ValueError:
-        return _HostLaunchAttempt(
-            runner_id=conv.runner_id or "",
-            error_code="session_binding_changed",
-            error="the session's host or runner changed before the runner could start",
-        )
-    _notify_runner_rebound(conv.id)
-    if recovery:
-        rebound_recovery = replace(recovery, runner_id=new_runner_id)
-        if not await to_thread_joined(
-            conversation_store.replace_session_recovery,
-            conv.id,
-            recovery,
-            rebound_recovery,
-        ):
-            return _HostLaunchAttempt(
-                runner_id=new_runner_id,
-                error_code="recovery_cancelled",
-                error="Recovery was superseded before runner launch",
-            )
-        recovery = rebound_recovery
-    if bound_conv.runner_last_seen is not None:
-        # The new token has not reached the host, so this stamp can only
-        # belong to the previous runner. Clear it before launching.
-        await to_thread_joined(conversation_store.clear_runner_liveness, new_runner_id)
-    _logger.info(
-        "Session bound to runner",
-        extra=debug_event(
-            "session_runner_bound",
-            session_id=conv.id,
-            runner_id=new_runner_id,
-            operation="replace" if superseded_runner_id else "launch",
-            stage="runner_launch",
-        ),
-    )
-    with runner_log_scope(conv.id, new_runner_id):
-        if reap_superseded and superseded_runner_id and conv.host_id is not None:
-            # The old runner is unbound as of the replace above; reap it so it
-            # doesn't idle on the host. A sub-agent's inherited runner stays up
-            # for the ancestor that owns it.
-            _spawn_superseded_runner_stop(
-                conv.id, conv.host_id, superseded_runner_id, host_registry
-            )
+    # Filled by the worker thread, so a cancel that discards the CAS return still sees the commit.
+    committed: list[Conversation] = []
 
-        # Pull workspace from the session row — populated and validated
-        # at session create per designs/SESSION_WORKSPACE_SELECTION.md.
-        # The check constraint guarantees workspace is non-NULL when
-        # host_id is set, so this assertion is a tripwire for any path
-        # that bypassed the validation.
-        if conv.workspace is None:  # pragma: no cover — constraint guards
-            _logger.error(
-                "session %s has host_id=%s but workspace is NULL — schema "
-                "constraint should have prevented this",
-                conv.id,
-                conv.host_id,
-                extra=debug_event(
-                    "runner_launch_failed",
-                    session_id=conv.id,
-                    stage="runner_launch",
-                    error_code="host_launch_failed",
-                ),
-            )
-            return _HostLaunchAttempt(runner_id=new_runner_id)
-        request_id = secrets.token_hex(8)
-        # Canonical harness for the host's create-time configuration check, read from
-        # the agent store in a worker. None (agent not resolvable) skips the host-side
-        # check — fail open.
-        harness = await asyncio.to_thread(_resolve_harness, conv)
-        launch_frame = encode_host_frame(
-            HostLaunchRunnerFrame(
-                request_id=request_id,
-                binding_token=binding_token,
-                scheduled_run=current_scheduled_run(),
-                workspace=conv.workspace,
-                session_id=conv.id,
-                harness=harness,
-                mcp_disabled_servers_active_harnesses=host_registry.mcp_disabled_servers_active_harnesses(),
-                inference_config=(
-                    conv.inference_snapshot["runtime_config"] if conv.inference_snapshot else None
-                ),
-                # Only the binding we just replaced: an unbound session's old
-                # runner may now serve its /clear or /switch successor.
-                superseded_runner_ids=(superseded_runner_id,) if superseded_runner_id else (),
-                recovery=recovery is not None,
-            )
+    def commit_binding() -> None:
+        committed.append(
+            conversation_store.replace_runner_id(conv.id, new_runner_id, expected_runner=conv)
         )
-        if recovery is not None and (
-            recovery_allowed is None
-            or not await asyncio.to_thread(recovery_allowed)
-            or await asyncio.to_thread(conversation_store.get_session_recovery, conv.id)
-            != recovery
-        ):
+
+    frame_sent = False
+    try:
+        try:
+            # Only while the runner is still the one this launch read, so a claim a
+            # move took meanwhile isn't overwritten. The host may have changed: an
+            # admitted launch still goes ahead after its host is revoked.
+            await to_thread_joined(commit_binding)
+        except ValueError:
             return _HostLaunchAttempt(
+                runner_id=conv.runner_id or "",
+                error_code="session_binding_changed",
+                error="the session's host or runner changed before the runner could start",
+            )
+        bound_conv = committed[0]
+        _notify_runner_rebound(conv.id)
+        if recovery:
+            rebound_recovery = replace(recovery, runner_id=new_runner_id)
+            if not await to_thread_joined(
+                conversation_store.replace_session_recovery,
+                conv.id,
+                recovery,
+                rebound_recovery,
+            ):
+                return _HostLaunchAttempt(
+                    runner_id=new_runner_id,
+                    error_code="recovery_cancelled",
+                    error="Recovery was superseded before runner launch",
+                )
+            recovery = rebound_recovery
+        if bound_conv.runner_last_seen is not None:
+            # The new token has not reached the host, so this stamp can only
+            # belong to the previous runner. Clear it before launching.
+            await to_thread_joined(conversation_store.clear_runner_liveness, new_runner_id)
+        _logger.info(
+            "Session bound to runner",
+            extra=debug_event(
+                "session_runner_bound",
+                session_id=conv.id,
                 runner_id=new_runner_id,
-                error_code="recovery_cancelled",
-                error="Recovery was superseded before runner launch",
-            )
-        for enqueue_attempt in range(2):
-            launch_future: asyncio.Future[HostLaunchResult] = (
-                asyncio.get_running_loop().create_future()
-            )
-            host_conn.pending_launches[request_id] = launch_future
-            try:
-                host_registry.send_text(host_conn, launch_frame)
-            except ConnectionError:
-                host_conn.pending_launches.pop(request_id, None)
-                launch_future.cancel()
-                replacement = host_registry.get(host_conn.host_id)
-                # A replacement must request recovery under its own capability and policy.
-                if (
-                    recovery is None
-                    and enqueue_attempt == 0
-                    and replacement is not None
-                    and replacement is not host_conn
-                ):
-                    # send_text rejected before enqueue; reuse this binding and frame once.
-                    await host_registry.admit_launch(replacement, conv.id)
-                    host_conn = replacement
-                    continue
-                _logger.warning(
-                    "Host %s connection lost while launching runner for %s",
-                    conv.host_id,
+                operation="replace" if superseded_runner_id else "launch",
+                stage="runner_launch",
+            ),
+        )
+        with runner_log_scope(conv.id, new_runner_id):
+            if reap_superseded and superseded_runner_id and conv.host_id is not None:
+                # The old runner is unbound as of the replace above; reap it so it
+                # doesn't idle on the host. A sub-agent's inherited runner stays up
+                # for the ancestor that owns it.
+                _spawn_superseded_runner_stop(
+                    conv.id, conv.host_id, superseded_runner_id, host_registry
+                )
+
+            # Pull workspace from the session row — populated and validated
+            # at session create per designs/SESSION_WORKSPACE_SELECTION.md.
+            # The check constraint guarantees workspace is non-NULL when
+            # host_id is set, so this assertion is a tripwire for any path
+            # that bypassed the validation.
+            if conv.workspace is None:  # pragma: no cover — constraint guards
+                _logger.error(
+                    "session %s has host_id=%s but workspace is NULL — schema "
+                    "constraint should have prevented this",
                     conv.id,
+                    conv.host_id,
                     extra=debug_event(
                         "runner_launch_failed",
                         session_id=conv.id,
                         stage="runner_launch",
                         error_code="host_launch_failed",
-                        enqueue_attempt=enqueue_attempt + 1,
                     ),
                 )
                 return _HostLaunchAttempt(runner_id=new_runner_id)
-            break
-        try:
-            result = await asyncio.wait_for(
-                launch_future,
-                timeout=_HOST_LAUNCH_RESULT_TIMEOUT_S,
-            )
-        except TimeoutError:
-            # No result yet — fall through to the caller's connect wait, which
-            # preserves the prior fire-and-forget timing for a slow-but-fine host.
-            # A slow host, not a refusal: the launch may still land.
-            _logger.warning(
-                "Host launch acknowledgement timed out",
-                extra=debug_event(
-                    "runner_launch_failed",
-                    stage="runner_launch",
-                    error_code="host_launch_timeout",
-                    error_category=ErrorCategory.HOST.value,
-                    error_impact=ErrorImpact.TRANSIENT.value,
-                    error_phase=ErrorPhase.RUNNER_LAUNCH.value,
-                ),
-            )
-            return _HostLaunchAttempt(runner_id=new_runner_id)
-        finally:
-            host_conn.pending_launches.pop(request_id, None)
-            if not launch_future.done():
-                launch_future.cancel()
-        if result.get("status") == "failed":
-            _log_host_launch_refusal(result.get("error_code"))
-            return _HostLaunchAttempt(
-                runner_id=new_runner_id,
-                error_code=result.get("error_code"),
-                error=result.get("error"),
-            )
-        if result.get("workspace_recreated"):
-            _logger.warning(
-                "Host recreated the missing workspace for session %s",
-                conv.id,
-                extra=debug_event(
-                    "workspace_recreated",
-                    session_id=conv.id,
-                    runner_id=new_runner_id,
-                    stage="runner_launch",
+            request_id = secrets.token_hex(8)
+            # Canonical harness for the host's create-time configuration check, read from
+            # the agent store in a worker. None (agent not resolvable) skips the host-side
+            # check — fail open.
+            harness = await asyncio.to_thread(_resolve_harness, conv)
+            launch_frame = encode_host_frame(
+                HostLaunchRunnerFrame(
+                    request_id=request_id,
+                    binding_token=binding_token,
+                    scheduled_run=current_scheduled_run(),
                     workspace=conv.workspace,
+                    session_id=conv.id,
+                    harness=harness,
+                    mcp_disabled_servers_active_harnesses=host_registry.mcp_disabled_servers_active_harnesses(),
+                    inference_config=(
+                        conv.inference_snapshot["runtime_config"]
+                        if conv.inference_snapshot
+                        else None
+                    ),
+                    # Only the binding we just replaced: an unbound session's old
+                    # runner may now serve its /clear or /switch successor.
+                    superseded_runner_ids=(superseded_runner_id,) if superseded_runner_id else (),
+                    recovery=recovery is not None,
+                )
+            )
+            if recovery is not None and (
+                recovery_allowed is None
+                or not await asyncio.to_thread(recovery_allowed)
+                or await asyncio.to_thread(conversation_store.get_session_recovery, conv.id)
+                != recovery
+            ):
+                return _HostLaunchAttempt(
+                    runner_id=new_runner_id,
+                    error_code="recovery_cancelled",
+                    error="Recovery was superseded before runner launch",
+                )
+            for enqueue_attempt in range(2):
+                launch_future: asyncio.Future[HostLaunchResult] = (
+                    asyncio.get_running_loop().create_future()
+                )
+                host_conn.pending_launches[request_id] = launch_future
+                try:
+                    host_registry.send_text(host_conn, launch_frame)
+                except ConnectionError:
+                    host_conn.pending_launches.pop(request_id, None)
+                    launch_future.cancel()
+                    replacement = host_registry.get(host_conn.host_id)
+                    # A replacement must request recovery under its own capability and policy.
+                    if (
+                        recovery is None
+                        and enqueue_attempt == 0
+                        and replacement is not None
+                        and replacement is not host_conn
+                    ):
+                        # send_text rejected before enqueue; reuse this binding and frame once.
+                        await host_registry.admit_launch(replacement, conv.id)
+                        host_conn = replacement
+                        continue
+                    _logger.warning(
+                        "Host %s connection lost while launching runner for %s",
+                        conv.host_id,
+                        conv.id,
+                        extra=debug_event(
+                            "runner_launch_failed",
+                            session_id=conv.id,
+                            stage="runner_launch",
+                            error_code="host_launch_failed",
+                            enqueue_attempt=enqueue_attempt + 1,
+                        ),
+                    )
+                    return _HostLaunchAttempt(runner_id=new_runner_id)
+                frame_sent = True
+                break
+            try:
+                result = await asyncio.wait_for(
+                    launch_future,
+                    timeout=_HOST_LAUNCH_RESULT_TIMEOUT_S,
+                )
+            except TimeoutError:
+                # No result yet — fall through to the caller's connect wait, which
+                # preserves the prior fire-and-forget timing for a slow-but-fine host.
+                # A slow host, not a refusal: the launch may still land.
+                _logger.warning(
+                    "Host launch acknowledgement timed out",
+                    extra=debug_event(
+                        "runner_launch_failed",
+                        stage="runner_launch",
+                        error_code="host_launch_timeout",
+                        error_category=ErrorCategory.HOST.value,
+                        error_impact=ErrorImpact.TRANSIENT.value,
+                        error_phase=ErrorPhase.RUNNER_LAUNCH.value,
+                    ),
+                )
+                return _HostLaunchAttempt(runner_id=new_runner_id)
+            finally:
+                host_conn.pending_launches.pop(request_id, None)
+                if not launch_future.done():
+                    launch_future.cancel()
+            if result.get("status") == "failed":
+                _log_host_launch_refusal(result.get("error_code"))
+                return _HostLaunchAttempt(
+                    runner_id=new_runner_id,
+                    error_code=result.get("error_code"),
+                    error=result.get("error"),
+                )
+            if result.get("workspace_recreated"):
+                _logger.warning(
+                    "Host recreated the missing workspace for session %s",
+                    conv.id,
+                    extra=debug_event(
+                        "workspace_recreated",
+                        session_id=conv.id,
+                        runner_id=new_runner_id,
+                        stage="runner_launch",
+                        workspace=conv.workspace,
+                    ),
+                )
+                await _note_workspace_recreated_on_host(conv, conversation_store)
+            return _HostLaunchAttempt(runner_id=new_runner_id, acknowledged=True)
+    except asyncio.CancelledError:
+        # Cancelled after the binding committed but before the frame was sent: nothing
+        # runs for the new runner id, so the next launch must relaunch it.
+        if committed and not frame_sent:
+            _remember_relaunch_attempt(
+                conv.id,
+                _HostLaunchAttempt(
+                    runner_id=new_runner_id,
+                    error_code="launch_cancelled",
+                    error="the launch was cancelled before its frame reached the host",
                 ),
             )
-            await _note_workspace_recreated_on_host(conv, conversation_store)
-        return _HostLaunchAttempt(runner_id=new_runner_id, acknowledged=True)
+        raise
 
 
 def _start_managed_launch_task(
