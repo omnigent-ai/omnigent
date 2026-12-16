@@ -107,3 +107,8 @@ def test_reject_non_drafts(raw):
     from omnigent.server.prompt_suggestions import clean_prediction
 
     assert clean_prediction(raw) is None
+
+
+async def test_reopen_latest_reply(scenario):
+    scenario.items[0].created_at -= 3 * 3600
+    assert (await scenario.predict()).json() == {"text": "Run the tests"}

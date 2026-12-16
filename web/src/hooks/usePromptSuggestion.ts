@@ -52,8 +52,6 @@ export function latestReply(blocks: readonly AnyBlock[]): string | null {
       block.phase === "partial_answer"
     )
       return null;
-    if (block.ctx.createdAtS !== undefined && Date.now() / 1000 - block.ctx.createdAtS > 180)
-      return null;
     return block.ctx.itemId;
   }
   return null;
@@ -100,11 +98,19 @@ export function usePromptSuggestion(session: string | null, reply: string | null
       }
     };
     // Let queued sends, native idle transitions and restored drafts settle first.
-    const timer = window.setTimeout(() => {
-      if (!document.hidden) void fetchHint();
-    }, 650);
+    // A minimized desktop window may still be hidden when the delay expires.
+    const fetchWhenVisible = () => {
+      if (document.hidden) {
+        document.addEventListener("visibilitychange", fetchWhenVisible);
+        return;
+      }
+      document.removeEventListener("visibilitychange", fetchWhenVisible);
+      void fetchHint();
+    };
+    const timer = window.setTimeout(fetchWhenVisible, 650);
     return () => {
       window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", fetchWhenVisible);
       controller.abort();
     };
   }, [key, session, reply]);

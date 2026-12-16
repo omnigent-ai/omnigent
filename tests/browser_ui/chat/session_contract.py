@@ -267,6 +267,7 @@ class ChatSessionContract:
     agent_id: str = DEFAULT_AGENT_ID
     host_id: str = DEFAULT_HOST_ID
     harness: str = "openai-agents"
+    features: dict[str, bool] = field(default_factory=dict)
     selected_model: str = "browser-model"
     models: list[dict[str, Any]] = field(
         default_factory=lambda: [model_option("browser-model", is_default=True)]
@@ -468,7 +469,7 @@ def install_chat_session_routes(handle: ChatSessionContract) -> None:
             "server_version": "browser-chat-contract",
             "smart_routing_enabled": False,
             "smart_routing_sources": {"external": False, "oss": False},
-            "features": {},
+            "features": handle.features,
             "harness_install_enabled": False,
             "installable_harnesses": [],
             "dictation_available": False,

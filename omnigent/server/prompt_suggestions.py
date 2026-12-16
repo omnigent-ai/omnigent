@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import time
 from collections import OrderedDict
 
 from omnigent.db.db_models import current_workspace_id
@@ -44,7 +43,6 @@ def _exchange(store: ConversationStore, session: str, reply_id: str) -> str | No
                 or data.role != "assistant"
                 or data.interrupted
                 or data.phase in {"commentary", "partial_answer"}
-                or time.time() - item.created_at > 180
             ):
                 return None
             reply = _message_text(data.content)
