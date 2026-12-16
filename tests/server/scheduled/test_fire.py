@@ -4460,6 +4460,72 @@ async def test_a_continue_waits_for_the_first_sandbox_still_provisioning(
 
 
 @pytest.mark.asyncio
+async def test_sandbox_continue_wakes_on_a_local_launch_without_polling_the_store(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.server.managed_hosts import ManagedLaunchTracker
+
+    tracker = ManagedLaunchTracker()
+    conv = _continued_session(host_id=None, workspace=None)
+    store = _ExistingConversationStore(_continued_session())
+    read = Mock(wraps=store.get_conversation)
+    monkeypatch.setattr(store, "get_conversation", read)
+    deps = _deps(FakeScheduledTaskStore(), conversation_store=store, managed_launches=tracker)
+
+    # The launch starts and leaves the tracker before the waiting task can resume.
+    monkeypatch.setattr(fire_mod, "_LAUNCH_START_POLL_S", 30.0)
+    loop = asyncio.get_running_loop()
+    loop.call_soon(tracker.begin, conv.id)
+    loop.call_soon(tracker.finish, conv.id)
+    async with asyncio.timeout(2):
+        _, launch = await fire_mod._await_launch_start(deps, conv)
+
+    assert launch is not None and launch.settled.is_set()
+    read.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("bind_at", "expected_reads"), [(3.75, 4), (30.0, 18), (None, 18)])
+async def test_sandbox_continue_backs_off_store_reads_until_binding_or_deadline(
+    monkeypatch: pytest.MonkeyPatch, bind_at: float | None, expected_reads: int
+) -> None:
+    from omnigent.server.managed_hosts import ManagedLaunchTracker
+    from tests.server.scheduled.test_scheduler import FakeClock
+
+    clock = FakeClock(0)
+    conv = _continued_session(host_id=None, workspace=None)
+    bound = _continued_session()
+    reads: list[float] = []
+
+    def read(session_id: str) -> _FakeConversation:
+        assert session_id == conv.id
+        reads.append(clock.now())
+        return bound if bind_at is not None and clock.now() >= bind_at else conv
+
+    # Expire just this wait on the next loop tick, leaving the event loop clock alone.
+    def timeout(delay: float) -> asyncio.Timeout:
+        clock.advance(delay)
+        return asyncio.timeout(0)
+
+    monkeypatch.setattr(fire_mod, "time", SimpleNamespace(monotonic=clock.now))
+    monkeypatch.setattr(
+        fire_mod, "asyncio", SimpleNamespace(timeout=timeout, to_thread=asyncio.to_thread)
+    )
+    deps = _deps(
+        FakeScheduledTaskStore(),
+        conversation_store=SimpleNamespace(get_conversation=read),
+        managed_launches=ManagedLaunchTracker(),
+    )
+    result, launch = await fire_mod._await_launch_start(deps, conv)
+
+    assert launch is None
+    assert result is (bound if bind_at is not None else conv)
+    assert reads[:4] == [0.25, 0.75, 1.75, 3.75]
+    assert reads[-1] == (bind_at or 30.0)
+    assert len(reads) == expected_reads
+
+
+@pytest.mark.asyncio
 async def test_a_sandbox_continue_never_reaches_a_runner_outside_its_sandbox(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
