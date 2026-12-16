@@ -158,6 +158,9 @@ SHUTDOWN_FLUSH_SECONDS = 5.0
 _STALE_TASK_RETRIES = 2
 # Tasks of any kind read per query while finding a workspace's omnigent-triggered tasks.
 _TASK_PAGE_SIZE = 500
+# Most scheduled tasks one refill of the event-trigger list reads. Past this, the list keeps
+# what it read and logs the count, rather than scanning a whole workspace per request.
+_MAX_TRIGGER_SCAN_TASKS = 2000
 # Longer occurrence IDs are hashed so the occurrence key fits its column.
 _MAX_OCCURRENCE_CHARS = 128
 # Events waiting for the worker; past this, new events are dropped and logged.
@@ -556,6 +559,9 @@ class _Wiring:
     factory_runtime: FactoryRuntime | None = None
     is_enabled: Callable[[], bool] | None = None
     unsubscribe_tickets: Callable[[], None] | None = None
+    # Whether this recorder's executor delivers event runs grouped; None follows the
+    # scheduler wake's answer, as a session plane does.
+    groups_events: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -612,6 +618,7 @@ def configure(
     factory_runtime: FactoryRuntime | None = None,
     is_enabled: Callable[[], bool] | None = None,
     listen_for_tickets: bool = True,
+    groups_events: bool | None = None,
 ) -> None:
     """Turn omnigent event triggers on with the server's stores, or off with ``None``.
 
@@ -657,6 +664,7 @@ def configure(
         factory_runtime=factory_runtime,
         is_enabled=is_enabled,
         unsubscribe_tickets=unsubscribe,
+        groups_events=groups_events,
     )
 
 
@@ -676,7 +684,13 @@ def install_scheduler_wake(
 
 def max_event_runs_per_minute(task: ScheduledTask) -> int:
     """The per-minute cap on *task*'s event runs on this server."""
-    if _groups_events and events_share_hosts(task):
+    wiring = _wiring
+    grouped = (
+        wiring.groups_events
+        if wiring is not None and wiring.groups_events is not None
+        else _groups_events
+    )
+    if grouped and events_share_hosts(task):
         return MAX_EVENT_RUNS_PER_MINUTE
     return MAX_UNGROUPED_EVENT_RUNS_PER_MINUTE
 
@@ -1104,6 +1118,14 @@ def _session_triggered_tasks(wiring: _Wiring) -> _TriggerTasks:
         )
         tasks.extend(page)
         if after is None:
+            break
+        if len(tasks) >= _MAX_TRIGGER_SCAN_TASKS:
+            _logger.warning(
+                "Event-trigger scan stopped after %d scheduled tasks in workspace %s; "
+                "automations past them don't match until the list next refills",
+                len(tasks),
+                current_workspace_id(),
+            )
             break
     by_event: dict[str, list[tuple[ScheduledTask, SessionTriggerConfig]]] = {}
     for task in tasks:

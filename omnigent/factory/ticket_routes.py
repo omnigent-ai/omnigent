@@ -263,9 +263,17 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         Elsewhere the ticket listener records triggers, and the outbox delivers events.
         """
         factory = factory_for(request, caller.project.user_id)
-        with collect_ticket_writes() as changes:
-            result = await asyncio.to_thread(action, factory, caller, *args, **kwargs)
         push = request.app.state.factory_push
+        with collect_ticket_writes() as changes:
+            try:
+                result = await asyncio.to_thread(action, factory, caller, *args, **kwargs)
+            except BaseException:
+                # The write may have committed before the failure. An error response carries no
+                # background tasks, so its triggers and push run now, bounded, before it goes out.
+                if changes and push is not None:
+                    await _record_triggers(list(changes))
+                    await push.after_write(list(changes))
+                raise
         if changes and push is not None:
             background.add_task(_record_triggers, list(changes))
             background.add_task(push.after_write, list(changes))

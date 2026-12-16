@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import hashlib
 import logging
 import time
@@ -98,7 +99,7 @@ from omnigent.factory.ticket_store import (
     notification_batch,
     notification_singleton_recipient,
 )
-from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.runtime.telemetry import telemetry_guarded
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
@@ -188,6 +189,18 @@ PUSH_TIMEOUT_SECONDS = 5.0
 PUSH_DELIVERY_TIMEOUT_SECONDS = 4.0
 #: Pushes admitted at once, waiting or running; beyond this a push is skipped.
 PUSH_QUEUE_MAX = 8
+#: The network deadline for deliveries started in the current context; a push sets it.
+_DELIVERY_DEADLINE: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "factory_delivery_deadline", default=None
+)
+
+
+def _delivery_deadline() -> float:
+    """The deadline for one network delivery started now."""
+    deadline = _DELIVERY_DEADLINE.get()
+    return DELIVERY_TIMEOUT_SECONDS if deadline is None else deadline
+
+
 #: Most comments relayed on one ticket in review per window, so two agents can't loop.
 RELAY_LIMIT = 30
 RELAY_WINDOW_SECONDS = 3600.0
@@ -363,6 +376,7 @@ class FactoryNotifications:
         owner_scope: Callable[[str | None], AbstractContextManager[object]] = (
             owner_account_scope
         ),
+        background_enabled: Callable[[], bool] = lambda: True,
         clock: Callable[[], float] = time.time,
         monotonic: Callable[[], float] = time.monotonic,
         elect_scanner: Callable[[], bool] = lambda: False,
@@ -407,6 +421,7 @@ class FactoryNotifications:
         # Pushes run one at a time, in write order, as the outbox plans its events.
         self._push_lock = asyncio.Lock()
         self._push_admitted = 0
+        self._background_enabled = background_enabled
         self._stops: list[Callable[[], None]] = []
         self._enabled: Callable[[], bool] = lambda: True
 
@@ -444,11 +459,15 @@ class FactoryNotifications:
         """Plan and deliver the events one request's ticket writes recorded.
 
         Runs as a request-scoped background task, after the response, so it ends with its
-        request and never outlives it. The deadline covers the wait for the push lock and
-        the planning; each network delivery has its own shorter deadline inside
-        :meth:`_event`. A push that can't start in time, or finds the queue full, is
-        skipped, and its events stay PENDING for the outbox.
+        request. The deadline covers the wait for the push lock and the planning, which
+        stops at its next await once it expires; ordered writes already started are joined
+        first, so the lock is released only after they finish. Each network delivery has
+        its own shorter deadline. A push that can't start in time, finds the queue full, or
+        runs while the background gate is closed is skipped, and its events stay PENDING
+        for the outbox.
         """
+        if not await asyncio.to_thread(self._background_enabled):
+            return
         if self._push_admitted >= PUSH_QUEUE_MAX:
             _logger.warning(
                 "Skipped %d ticket activity pushes: the queue is full; the outbox delivers them",
@@ -456,17 +475,16 @@ class FactoryNotifications:
             )
             return
         self._push_admitted += 1
+        token = _DELIVERY_DEADLINE.set(PUSH_DELIVERY_TIMEOUT_SECONDS)
         try:
-            async with asyncio.timeout(PUSH_TIMEOUT_SECONDS):
-                async with self._push_lock:
-                    # Cancellation waits for in-flight writes, so the lock is released only
-                    # after the work has finished, never while a thread still writes.
-                    await await_joined(self._deliver_written(changes))
+            async with asyncio.timeout(PUSH_TIMEOUT_SECONDS), self._push_lock:
+                await self._deliver_written(changes)
         except TimeoutError:
             _logger.warning("Ticket activity push timed out; the outbox delivers it")
         except Exception as error:  # noqa: BLE001 - Logged by kind; the events stay pending.
             _log_push_failure(changes[0].ticket_id, error)
         finally:
+            _DELIVERY_DEADLINE.reset(token)
             self._push_admitted -= 1
 
     async def _deliver_written(self, changes: Sequence[TicketActivityChange]) -> None:
@@ -507,11 +525,7 @@ class FactoryNotifications:
                                 if event is None:
                                     continue
                                 if event.notification_state in _IMMEDIATE_STATES:
-                                    state = await self._event(
-                                        project,
-                                        event,
-                                        delivery_timeout=PUSH_DELIVERY_TIMEOUT_SECONDS,
-                                    )
+                                    state = await self._event(project, event)
                                     if state is None:
                                         continue
                                     await self._settle_all([event], state)
@@ -530,6 +544,15 @@ class FactoryNotifications:
                     _log_push_failure(project_id, error)
                 finally:
                     self._pass_roles.pop(project.id, None)
+
+    async def _deliver_bounded(
+        self, session: Conversation, text: str, **options: Any
+    ) -> bool | None:
+        """One digest delivery, bounded by the push's network deadline when a push runs it."""
+        deadline = _DELIVERY_DEADLINE.get()
+        if deadline is None:
+            return await self._deliver(session, text, **options)
+        return await asyncio.wait_for(self._deliver(session, text, **options), deadline)
 
     async def _current(self, event: TicketEvent) -> TicketEvent | None:
         """The event as stored now, or ``None`` when it can't be read."""
@@ -921,7 +944,7 @@ class FactoryNotifications:
         ):
             return True
         try:
-            batch = await asyncio.to_thread(
+            batch = await to_thread_joined(
                 self._runtime.tickets.reserve_notification_batch,
                 events,
                 session_id=session_id,
@@ -939,7 +962,7 @@ class FactoryNotifications:
                 return again
             event = events[0]
             try:
-                reserved = await asyncio.to_thread(
+                reserved = await to_thread_joined(
                     self._runtime.tickets.reserve_notification_singleton,
                     event,
                     session_id=session_id,
@@ -996,7 +1019,7 @@ class FactoryNotifications:
             recipient = None
         if recipient is None:
             if expired:
-                settled = await asyncio.to_thread(
+                settled = await to_thread_joined(
                     self._runtime.tickets.set_notification_state,
                     event,
                     NOTIFICATION_SKIPPED,
@@ -1015,7 +1038,7 @@ class FactoryNotifications:
         except TicketValueTooLargeError:
             # No digest can hold this event, so retrying would fail on every pass.
             _logger.warning("Skipped digest activity %s: too large for a digest", event.id)
-            settled = await asyncio.to_thread(
+            settled = await to_thread_joined(
                 self._runtime.tickets.set_notification_state,
                 event,
                 NOTIFICATION_SKIPPED,
@@ -1040,11 +1063,11 @@ class FactoryNotifications:
         self, batch: NotificationBatch, state: int, singleton: TicketEvent | None
     ) -> bool:
         if singleton is None:
-            settled = await asyncio.to_thread(
+            settled = await to_thread_joined(
                 self._runtime.tickets.settle_notification_batch, batch, state
             )
         else:
-            settled = await asyncio.to_thread(
+            settled = await to_thread_joined(
                 self._runtime.tickets.set_notification_state,
                 singleton,
                 state,
@@ -1130,7 +1153,7 @@ class FactoryNotifications:
         self._defer_batch(input_id)
         if session is not None:
             try:
-                accepted = await self._deliver(
+                accepted = await self._deliver_bounded(
                     session,
                     batch.text,
                     actor=actor,
@@ -1168,8 +1191,6 @@ class FactoryNotifications:
         project: Project,
         event: TicketEvent,
         load_roles: _HopRoles | None = None,
-        *,
-        delivery_timeout: float | None = None,
     ) -> int | None:
         """Deliver *event*; its new state, or ``None`` while nobody could take it."""
         if self._clock() - event.created_at >= PENDING_MAX_AGE_SECONDS:
@@ -1200,7 +1221,7 @@ class FactoryNotifications:
                 # Claim router comments too, so a concurrent pair cannot also own them.
                 workers = [delivery.session.id for delivery in tier if delivery.worker]
                 if workers or await asyncio.to_thread(self._batch_writes_enabled):
-                    handoff_started = await asyncio.to_thread(
+                    handoff_started = await to_thread_joined(
                         self._runtime.tickets.set_notification_state,
                         event,
                         NOTIFICATION_HANDOFF_PENDING if workers else NOTIFICATION_ROUTER_PENDING,
@@ -1228,9 +1249,7 @@ class FactoryNotifications:
                 try:
                     accepted = await asyncio.wait_for(
                         asyncio.shield(attempt),
-                        timeout=DELIVERY_TIMEOUT_SECONDS
-                        if delivery_timeout is None
-                        else delivery_timeout,
+                        timeout=_delivery_deadline(),
                     )
                 except TimeoutError:
                     _logger.warning("Ticket event delivery timed out for %s", event.id)
@@ -1374,7 +1393,7 @@ class FactoryNotifications:
             return False, first_comment
         names = _sender_names(roles)
         try:
-            batch = await asyncio.to_thread(
+            batch = await to_thread_joined(
                 self._runtime.tickets.reserve_notification_batch,
                 [creation_event, comment_event],
                 session_id=router.id,
@@ -1391,7 +1410,7 @@ class FactoryNotifications:
         ):
             # Combining failed; deliver each event on its own lane now.
             _logger.warning("Could not reserve creation handoff for event %s", created.id)
-            standalone = await asyncio.to_thread(
+            standalone = await to_thread_joined(
                 self._runtime.tickets.set_notification_state,
                 comment_event,
                 NOTIFICATION_ROUTER_PENDING,

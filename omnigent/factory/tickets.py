@@ -948,7 +948,7 @@ def create_ticket(
         return stage.id, {"stage": stage.snapshot()}
 
     with _store_errors():
-        ticket = factory.tickets.create_ticket(
+        ticket, recorded = factory.tickets.create_ticket_recording(
             caller.project.id,
             title=title,
             description=description,
@@ -963,8 +963,7 @@ def create_ticket(
             payload=created,
             events=[*_ask_events(settled), *linked],
         )
-    # A fresh ticket's events are its creation and any linked or ask events, all recorded now.
-    recorded = factory.tickets.list_events(caller.project.id, ticket.id).items
+    # Published as soon as the commit returns, before any read that could still fail.
     factory.ticket_events_written(ticket, recorded)
     factory.queue_usage(
         "ticket.filed",

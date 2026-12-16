@@ -1416,3 +1416,34 @@ def test_a_task_whose_events_go_out_alone_keeps_the_lower_cap(
     assert len([run for run in runs if run.status == "scheduled"]) == recorded
     skips = [run.error_code for run in runs if run.status == "skipped"]
     assert skips == ([] if recorded == 11 else ["rate_limited"])
+
+
+def test_a_refill_stops_at_its_scan_cap_and_logs_what_it_missed(
+    stores: _Stores, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # A cold refill reads at most the cap per refill; the list keeps what it read and says so.
+    for _ in range(5):
+        stores.task(events=["ticket.created"])
+    monkeypatch.setattr(session_triggers, "_TASK_PAGE_SIZE", 2)
+    monkeypatch.setattr(session_triggers, "_MAX_TRIGGER_SCAN_TASKS", 3)
+    session_triggers.invalidate_tasks()
+    with caplog.at_level("WARNING", logger=session_triggers.__name__):
+        listed = session_triggers._session_triggered_tasks(session_triggers._wiring)
+    assert len(listed.task_ids) == 4
+    assert any("stopped after 4 scheduled tasks" in record.message for record in caplog.records)
+
+
+def test_the_recorders_grouping_is_independent_of_the_scheduler_wake(stores: _Stores) -> None:
+    # The project recorder sizes its cap to the build's grouped executor, while a session
+    # scheduler that doesn't group keeps the ungrouped cap, whatever the recorder says.
+    task = stores.task(events=["ticket.created"])
+    session_triggers.configure(
+        stores.tasks, stores.conversations, stores.permissions, groups_events=True
+    )
+    assert session_triggers.max_event_runs_per_minute(task) == 60
+    session_triggers.configure(stores.tasks, stores.conversations, stores.permissions)
+    session_triggers.install_scheduler_wake(lambda: None, groups_events=False)
+    try:
+        assert session_triggers.max_event_runs_per_minute(task) == 10
+    finally:
+        session_triggers.install_scheduler_wake(None)

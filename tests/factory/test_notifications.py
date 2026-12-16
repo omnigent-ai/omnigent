@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import random
+import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
@@ -4645,3 +4646,139 @@ async def test_a_full_push_queue_skips_the_push_and_leaves_the_event_pending(
     assert board.states(project, ticket) == [NOTIFICATION_PENDING]
     await board.worker.run_pass()
     assert board.sent.to() == [lead]
+
+
+@pytest.mark.asyncio
+async def test_expiry_stops_planning_before_the_next_event(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = board.project()
+    board.lead(project)
+    ticket = board.ticket(project)
+    monkeypatch.setattr(notifications, "PUSH_TIMEOUT_SECONDS", 0.05)
+    changes = [
+        *_written(lambda: board.comment(project, ticket, "one")),
+        *_written(lambda: board.comment(project, ticket, "two")),
+    ]
+    planned: list[str] = []
+    original = board.worker._event
+
+    async def slow(project_arg: Project, event: TicketEvent, *args: Any) -> int | None:
+        planned.append(event.id)
+        await asyncio.sleep(0.2)
+        return await original(project_arg, event, *args)
+
+    monkeypatch.setattr(board.worker, "_event", slow)
+    await board.worker.after_write(changes)
+    # The first event's planning was cut short; the second never started.
+    assert len(planned) == 1
+
+
+@pytest.mark.asyncio
+async def test_expiry_joins_an_in_flight_write_before_releasing_the_lock(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = board.project()
+    board.lead(project)
+    ticket = board.ticket(project)
+    monkeypatch.setattr(notifications, "PUSH_TIMEOUT_SECONDS", 0.3)
+    changes = _written(lambda: board.comment(project, ticket, "Ship it?"))
+    started = threading.Event()
+    release = threading.Event()
+    settled: list[int] = []
+    store = board.factory.tickets
+    original = store.set_notification_state
+
+    def blocking(event: Any, state: int, **options: Any) -> bool:
+        started.set()
+        release.wait(5)
+        result = original(event, state, **options)
+        settled.append(state)
+        return result
+
+    monkeypatch.setattr(store, "set_notification_state", blocking)
+    task = asyncio.create_task(board.worker.after_write(changes))
+    await asyncio.wait_for(asyncio.to_thread(started.wait, 5), 5)
+    # The deadline passes while the write is still in its thread.
+    await asyncio.sleep(0.5)
+    assert board.worker._push_lock.locked()
+    release.set()
+    await asyncio.wait_for(task, 5)
+    assert settled and not board.worker._push_lock.locked()
+
+
+@pytest.mark.asyncio
+async def test_a_digest_delivery_is_bounded_by_the_push_deadline(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = board.project()
+    lead = board.lead(project)
+    monkeypatch.setattr(notifications, "PUSH_DELIVERY_TIMEOUT_SECONDS", 0.05)
+    attempts: list[float] = []
+
+    async def stuck(session: Any, text: str, **options: Any) -> bool:
+        attempts.append(1)
+        await asyncio.sleep(0.5)
+        return True
+
+    board.worker._deliver = stuck
+    # A person's new ticket is due at once, so the push delivers it as a digest.
+    changes = _written(
+        lambda: tickets.create_ticket(board.factory, board.person(project), title="Stuck")
+    )
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    await board.worker.after_write(changes)
+    assert attempts and loop.time() - started < 0.4
+    assert board.sent.to() == []
+    # The outbox delivers it once the network is back; the failed attempt left a retry backoff
+    # that this test skips rather than waits out.
+    board.worker._deliver = board.sent
+    board.worker._retry_at.clear()
+    await board.worker.run_pass()
+    assert board.sent.to() == [lead]
+
+
+@pytest.mark.asyncio
+async def test_a_closed_background_gate_skips_the_push_and_leaves_the_outbox_its_events(
+    board: _Board,
+) -> None:
+    project = board.project()
+    lead = board.lead(project)
+    ticket = board.ticket(project)
+    gated = FactoryNotifications(
+        board.factory,
+        board.sent,
+        background_enabled=lambda: False,
+        batch_writes_enabled=lambda: board.flags.enabled(Feature.FACTORY_DIGEST_WRITES),
+    )
+    changes = _written(lambda: board.comment(project, ticket, "Ship it?"))
+    await gated.after_write(changes)
+    assert board.sent.to() == []
+    assert board.states(project, ticket) == [NOTIFICATION_PENDING]
+    await board.worker.run_pass()
+    assert board.sent.to() == [lead]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_read_after_creation_still_publishes_its_events(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = board.project()
+
+    def unavailable(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("read after commit failed")
+
+    monkeypatch.setattr(tickets, "_with_ask", unavailable)
+    published: list[Any] = []
+    remove = board.factory.on_ticket_events(published.append)
+    try:
+        with pytest.raises(RuntimeError, match="read after commit failed"):
+            tickets.create_ticket(board.factory, board.person(project), title="Committed")
+    finally:
+        remove()
+    # The ticket is committed, and its creation reached the listeners before the read failed.
+    [change] = published
+    assert [event.kind for event in change.events] == ["created"]
+    committed = board.factory.tickets.list_events(project.id, change.ticket_id).items
+    assert [event.kind for event in committed] == ["created"]

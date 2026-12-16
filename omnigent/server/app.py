@@ -3003,6 +3003,8 @@ def create_app(
                 factory_runtime=app_inst.state.factory,
                 is_enabled=lambda: app_inst.state.feature_flags.enabled(Feature.SESSION_TRIGGERS),
                 listen_for_tickets=False,
+                # This build's default executor delivers event groups; the cap follows it.
+                groups_events=True,
             )
             try:
                 with monitor_event_loop():
@@ -3794,6 +3796,9 @@ def create_app(
             batch_writes_enabled=lambda: deployment_gate_enabled(
                 lambda: app.state.feature_flags.enabled(Feature.FACTORY_DIGEST_WRITES),
                 "factory_digest_writes",
+            ),
+            background_enabled=lambda: deployment_gate_enabled(
+                app.state.factory_background_gate, "factory_background_gate"
             ),
         )
         if plane == "project" and app.state.factory is not None

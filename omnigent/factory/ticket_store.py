@@ -856,7 +856,12 @@ class SqlAlchemyProjectTicketStore:
 
     # ── Tickets ─────────────────────────────────────────────────────────────
 
-    def create_ticket(
+    def create_ticket(self, project_id: str, **fields: Any) -> Ticket:
+        """Create a ticket; see :meth:`create_ticket_recording`, which also returns its events."""
+        ticket, _ = self.create_ticket_recording(project_id, **fields)
+        return ticket
+
+    def create_ticket_recording(
         self,
         project_id: str,
         *,
@@ -871,8 +876,11 @@ class SqlAlchemyProjectTicketStore:
         requested_by: str | None = None,
         payload: dict[str, Any] | None = None,
         events: Sequence[tuple[str, dict[str, Any]]] = (),
-    ) -> Ticket:
+    ) -> tuple[Ticket, list[TicketEvent]]:
         """Create a ticket with its ``created`` event at position 0, in one transaction.
+
+        Returns the ticket and the events it recorded, read from the committed rows so no
+        later read is needed to know them.
 
         Give its stage as *stage_id*, or *choose_stage* to pick it with the project row
         locked first, the order a stage edit locks in, so the stage can't be removed
@@ -891,7 +899,7 @@ class SqlAlchemyProjectTicketStore:
         numbers_ready = self._ticket_numbers_ready()
 
         # Rows are built per attempt: a retried transaction must add fresh objects.
-        def write(session: Session) -> Ticket:
+        def write(session: Session) -> tuple[Ticket, list[TicketEvent]]:
             project = _lock_project(session, project_id)
             if project is None:
                 raise TicketProjectNotFoundError("project not found")
@@ -932,9 +940,14 @@ class SqlAlchemyProjectTicketStore:
             if numbers_ready:
                 session.add(row)
             created = {**(payload or {}), **recorded}
-            session.add(_event_row(row, 0, "created", created, actor, now, self._session_ids))
+            event_rows = [_event_row(row, 0, "created", created, actor, now, self._session_ids)]
+            session.add(event_rows[0])
             for kind, event_payload in events:
-                _append(session, row, kind, event_payload, actor, session_ids=self._session_ids)
+                event_rows.append(
+                    _append(
+                        session, row, kind, event_payload, actor, session_ids=self._session_ids
+                    )
+                )
             if not numbers_ready:
                 with session.no_autoflush:
                     session.execute(
@@ -959,7 +972,7 @@ class SqlAlchemyProjectTicketStore:
                         )
                     )
             flush_envelope_rows(session)
-            return _ticket(row)
+            return _ticket(row), [_event(event, self._session_ids) for event in event_rows]
 
         try:
             return _sized(
