@@ -44,6 +44,7 @@ from omnigent.harness_aliases import canonicalize_harness, harness_account_key
 from omnigent.host.disk_status import DISK_STATUS_INTERVAL_S, disk_level
 from omnigent.host.frames import (
     CAP_CLONE_REPOSITORY,
+    CAP_GENIE_PERMISSION_MODES,
     CAP_HARNESS_ACCOUNTS,
     CAP_HARNESS_LOGIN,
     CAP_LONG_SESSION_MESSAGES,
@@ -1099,6 +1100,10 @@ def create_hosts_router(
                 "long_session_messages_supported": bool(
                     conn is not None and CAP_LONG_SESSION_MESSAGES in conn.hello.capabilities
                 ),
+                # An older host's runners ignore a Genie mode and run with full access.
+                "genie_permission_modes_supported": bool(
+                    conn is not None and CAP_GENIE_PERMISSION_MODES in conn.hello.capabilities
+                ),
             }
             if (
                 harness_setup_enabled
@@ -1164,6 +1169,10 @@ def create_hosts_router(
             "workspace_file_mentions": conn.hello.workspace_file_mentions if conn else None,
             "long_session_messages_supported": bool(
                 conn is not None and CAP_LONG_SESSION_MESSAGES in conn.hello.capabilities
+            ),
+            # An older host's runners ignore a Genie mode and run with full access.
+            "genie_permission_modes_supported": bool(
+                conn is not None and CAP_GENIE_PERMISSION_MODES in conn.hello.capabilities
             ),
             "runners": [],
         }
