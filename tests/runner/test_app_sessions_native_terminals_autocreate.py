@@ -7300,23 +7300,22 @@ async def test_codex_tui_resume_omits_permission_overrides_for_configured_launch
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("wrapper_version", "app_server_version"),
+    ("wrapper_version", "app_server_version", "bypasses_hook_trust"),
     [
-        ((0, 130, 0), (0, 153, 4)),
-        ((0, 154, 0), (0, 130, 0)),
-        (None, (0, 130, 0)),
+        ((0, 130, 0), (0, 153, 4), False),
+        ((0, 154, 0), (0, 130, 0), True),
+        (None, (0, 130, 0), False),
     ],
-    ids=["older-wrapper", "newer-wrapper", "failed-wrapper-probe"],
+    ids=["older-wrapper", "newer-wrapper", "failed-probe-uses-app-server"],
 )
-@pytest.mark.parametrize("thread_id", [None, "thread-resume"], ids=["fresh", "resume"])
-async def test_codex_tui_keeps_hook_trust_explicit(
+async def test_codex_tui_resume_gates_hook_trust_on_wrapper_version(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     wrapper_version: tuple[int, int, int] | None,
     app_server_version: tuple[int, int, int],
-    thread_id: str | None,
+    bypasses_hook_trust: bool,
 ) -> None:
-    """A web session never bypasses Codex's hook-trust review."""
+    """A wrapped resume gates hook trust on the wrapper's Codex, or the app-server's if unknown."""
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     config_home = tmp_path / "config-home"
@@ -7336,11 +7335,11 @@ async def test_codex_tui_keeps_hook_trust_explicit(
     spec = await _launch_recorded_codex_tui(
         tmp_path,
         workspace=workspace,
-        thread_id=thread_id,
+        thread_id="thread-resume",
         codex_cli_version=app_server_version,
     )
 
-    assert "--dangerously-bypass-hook-trust" not in spec.args, spec.args
+    assert ("--dangerously-bypass-hook-trust" in spec.args) is bypasses_hook_trust, spec.args
 
 
 @pytest.mark.asyncio

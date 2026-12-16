@@ -6,9 +6,11 @@ import asyncio
 import re
 from typing import Any
 
+import httpx
 import pytest
 
 from omnigent.harnesses.codex_native.permissions import (
+    _post_external_elicitation_resolved,
     _request_hook_review,
     parse_codex_hook_review_prompt,
 )
@@ -115,7 +117,6 @@ async def test_web_verdict_selects_codex_hook_review_option(
     assert terminal.sent == expected_keys
     url, payload = client.posts[0]
     assert url == "/v1/sessions/conv_test/hooks/native-permission-request"
-    assert payload["interrupt_on_decline"] is False
     assert payload["policy_name"] == "codex_native_hook_review"
 
 
@@ -135,6 +136,64 @@ async def test_verdict_does_not_send_keys_after_terminal_prompt_changes() -> Non
 
     assert not delivered
     assert terminal.sent == []
+
+
+@pytest.mark.parametrize("stale", [False, True])
+async def test_rate_limited_review_retries_only_while_prompt_is_present(
+    monkeypatch: pytest.MonkeyPatch, stale: bool
+) -> None:
+    import omnigent.util.http_retry as retry
+
+    calls = 0
+
+    async def no_wait(_delay: float) -> None:
+        pass
+
+    async def respond(_request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(429)
+        return httpx.Response(200, json={"action": "accept"})
+
+    monkeypatch.setattr(retry, "_sleep", no_wait)
+    terminal = _Terminal("Codex is ready" if stale else _HOOK_REVIEW)
+    prompt = parse_codex_hook_review_prompt(_HOOK_REVIEW)
+    assert prompt is not None
+    async with httpx.AsyncClient(
+        base_url="https://example.test", transport=httpx.MockTransport(respond)
+    ) as client:
+        delivered = await _request_hook_review(
+            client,
+            session_id="conv_test",
+            terminal=terminal,  # type: ignore[arg-type]
+            prompt=prompt,
+            elicitation_id="elicit_test",
+        )
+    assert delivered is not stale
+    assert calls == (1 if stale else 2)
+    assert terminal.sent == ([] if stale else ["Down", "Enter"])
+
+
+async def test_rate_limited_resolution_is_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+    import omnigent.util.http_retry as retry
+
+    calls = 0
+
+    async def no_wait(_delay: float) -> None:
+        pass
+
+    async def respond(_request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(429 if calls == 1 else 200)
+
+    monkeypatch.setattr(retry, "_sleep", no_wait)
+    async with httpx.AsyncClient(
+        base_url="https://example.test", transport=httpx.MockTransport(respond)
+    ) as client:
+        await _post_external_elicitation_resolved(client, "conv_test", "elicit_test")
+    assert calls == 2
 
 
 async def test_supervisor_clears_card_after_terminal_resolution(

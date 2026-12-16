@@ -5379,6 +5379,7 @@ async def _launch_codex_native_tui(
 ) -> _CodexNativeTuiLaunch:
     """Attach a terminal to an app-server without owning its lifecycle."""
     from omnigent.harnesses.codex_native.app_server import (
+        _MIN_BYPASS_HOOK_TRUST_CODEX_VERSION,
         _format_codex_version,
         build_codex_remote_args,
         codex_terminal_env,
@@ -5399,6 +5400,8 @@ async def _launch_codex_native_tui(
         terminal_cli = await _resolve_codex_terminal_cli(
             workspace=workspace, app_server=app_server, resume=thread_id is not None
         )
+    # A wrapper whose version probe failed keeps the app-server's hook-trust decision.
+    hook_trust_version = terminal_cli.codex_cli_version or app_server.codex_cli_version
     codex_remote_args = build_codex_remote_args(
         codex_args=tuple(launch_config.terminal_launch_args or ()),
         thread_id=thread_id,
@@ -5410,6 +5413,12 @@ async def _launch_codex_native_tui(
             "check_for_update_on_startup=false",
         ),
         codex_cli_version=terminal_cli.codex_cli_version,
+        # The runner provisions and trusts these hooks. An unknown CLI version
+        # must not strand a headless session behind an interactive trust prompt.
+        bypass_hook_trust=(
+            hook_trust_version is None
+            or hook_trust_version >= _MIN_BYPASS_HOOK_TRUST_CODEX_VERSION
+        ),
         configured_codex_args=terminal_cli.codex_args,
     )
     configured_codex_command = terminal_cli.command
@@ -6296,6 +6305,12 @@ async def _auto_create_codex_terminal(
         # creating a thread. This TUI runs detached for the web UI, so persist
         # the runner-owned acknowledgements in the private session config.
         trust_project=True,
+        # Codex ignores --dangerously-bypass-hook-trust for the startup
+        # hook-review screen on a persistent ``resume`` attach, which strands a
+        # resumed web session behind the interactive "Hooks need review" prompt.
+        # Persist trust for every merged hook so the review finds nothing to
+        # review. See trust_all_codex_hooks.
+        trust_all_hooks=True,
         # The host-global background janitor reconciles crash-leftover
         # app-servers. A targeted same-session reap remains synchronous only
         # for the resume path where an old writer can block correctness.

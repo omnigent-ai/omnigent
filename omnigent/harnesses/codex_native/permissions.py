@@ -12,6 +12,8 @@ from typing import TYPE_CHECKING
 
 import httpx
 
+from omnigent.util.http_retry import wait_out_rate_limits
+
 if TYPE_CHECKING:
     from omnigent.inner.terminal import TerminalInstance
 
@@ -23,6 +25,10 @@ _POST_TIMEOUT_S = 86400.0
 _HOOK_COUNT_RE = re.compile(r"(?im)^\s*(\d+)\s+hooks?\s+are\s+new\s+or\s+changed\.")
 _OPTION_RE = re.compile(r"(?m)^\s*(?:(?:›|>|❯)\s*)?(\d+)\.\s*(.*?)\s*$")
 _SELECTED_OPTION_RE = re.compile(r"(?m)^\s*[›>❯]\s*(\d+)\.")
+
+
+class _HookReviewGone(Exception):
+    pass
 
 
 @dataclass(frozen=True)
@@ -113,13 +119,15 @@ async def _post_external_elicitation_resolved(
 ) -> None:
     """Clear the chat card when the user resolves Codex's prompt in the terminal."""
     try:
-        response = await client.post(
-            f"/v1/sessions/{session_id}/events",
-            json={
-                "type": "external_elicitation_resolved",
-                "data": {"elicitation_id": elicitation_id},
-            },
-            timeout=10.0,
+        response = await wait_out_rate_limits(
+            lambda: client.post(
+                f"/v1/sessions/{session_id}/events",
+                json={
+                    "type": "external_elicitation_resolved",
+                    "data": {"elicitation_id": elicitation_id},
+                },
+                timeout=10.0,
+            )
         )
         if response.status_code >= 400:
             _logger.warning(
@@ -140,8 +148,14 @@ async def _request_hook_review(
     elicitation_id: str,
 ) -> bool:
     """Park the prompt in chat and return the selected choice to the TUI."""
-    try:
-        response = await client.post(
+    attempts = 0
+
+    async def send_request() -> httpx.Response:
+        nonlocal attempts
+        if attempts and parse_codex_hook_review_prompt(await _read_screen(terminal) or "") is None:
+            raise _HookReviewGone
+        attempts += 1
+        return await client.post(
             f"/v1/sessions/{session_id}/hooks/native-permission-request",
             json={
                 "elicitation_id": elicitation_id,
@@ -152,10 +166,14 @@ async def _request_hook_review(
                 "content_preview": (
                     "Trust all and continue, or continue without trusting the hooks."
                 ),
-                "interrupt_on_decline": False,
             },
             timeout=_POST_TIMEOUT_S,
         )
+
+    try:
+        response = await wait_out_rate_limits(send_request)
+    except _HookReviewGone:
+        return False
     except httpx.HTTPError:
         _logger.exception("codex hook-review request failed; session=%s", session_id)
         return False
@@ -244,6 +262,11 @@ async def supervise_codex_hook_review_mirror(
                 return
 
             if elicitation_id is not None and screen is not None and prompt is None:
+                if request_task is not None and not request_task.done():
+                    request_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await request_task
+                    request_task = None
                 await _post_external_elicitation_resolved(client, session_id, elicitation_id)
                 elicitation_id = None
 
