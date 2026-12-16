@@ -1,13 +1,18 @@
 // Guards the re-read pass for reads that gave up on a transient failure: what it re-reads, how often, and when it stops.
-import { QueryClient, QueryObserver } from "@tanstack/react-query";
+import { InfiniteQueryObserver, QueryClient, QueryObserver } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type * as CapabilitiesModule from "./capabilities";
 
 import { ApiError } from "./apiError";
-import { QUERY_QUICK_RETRIES, readTransientReadRetriesFrom, shouldRetryQuery } from "./queryRetry";
+import {
+  narrowSharedRetry,
+  QUERY_QUICK_RETRIES,
+  readTransientReadRetriesFrom,
+  shouldRetryQuery,
+} from "./queryRetry";
 import { noteRateLimited, resetRateLimitWindowForTests } from "./throttleWindow";
-import { startTransientReadRecovery } from "./transientReadRecovery";
+import { recoverTransientRead, startTransientReadRecovery } from "./transientReadRecovery";
 
 const flag = vi.hoisted(() => ({ on: true, listeners: new Set<() => void>() }));
 vi.mock("./capabilities", async (importOriginal) => ({
@@ -60,7 +65,11 @@ afterEach(() => {
 });
 
 /** Watch a query the way a panel on screen does; returns its fetcher. */
-function onScreen(key: string, fetcher: () => Promise<string>, retry?: false) {
+function onScreen(
+  key: string,
+  fetcher: () => Promise<string>,
+  retry?: false | ((failureCount: number, error: unknown) => boolean),
+) {
   const queryFn = vi.fn(fetcher);
   const options = retry === undefined ? {} : { retry };
   const observer = new QueryObserver(client, { queryKey: [key], queryFn, ...options });
@@ -364,5 +373,118 @@ describe("startTransientReadRecovery", () => {
     await settle(3 * PASS_MS);
     expect(read).toHaveBeenCalledTimes(GAVE_UP);
     expect(scans).not.toHaveBeenCalled();
+  });
+
+  it("reads again a read whose own retry narrows the shared rule", async () => {
+    let up = false;
+    const read = onScreen(
+      "search",
+      async () => {
+        if (!up) throw new Error("502 Bad Gateway");
+        return "data";
+      },
+      narrowSharedRetry(() => false),
+    );
+    await settle(GIVE_UP_MS);
+    expect(read).toHaveBeenCalledTimes(GAVE_UP);
+    up = true;
+    await settle(PASS_MS);
+    expect(client.getQueryData(["search"])).toBe("data");
+  });
+
+  it("leaves a search that timed out on the client to its own Retry", async () => {
+    const read = onScreen(
+      "search",
+      async () => {
+        throw new DOMException("The operation timed out.", "TimeoutError");
+      },
+      narrowSharedRetry((error) => error instanceof DOMException && error.name === "TimeoutError"),
+    );
+    await settle(GIVE_UP_MS);
+    expect(read).toHaveBeenCalledTimes(1);
+    await settle(3 * PASS_MS);
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(client.getQueryState(["search"])?.status).toBe("error");
+  });
+
+  it("reads again only the next page of a list whose next page gave up", async () => {
+    let up = true;
+    const queryFn = vi.fn(async ({ pageParam }: { pageParam: number }) => {
+      if (!up) throw new Error("502 Bad Gateway");
+      return pageParam;
+    });
+    const observer = new InfiniteQueryObserver(client, {
+      queryKey: ["pages"],
+      queryFn,
+      initialPageParam: 1,
+      getNextPageParam: (last: number) => (last < 3 ? last + 1 : undefined),
+    });
+    unobserve.push(observer.subscribe(() => {}));
+    await settle(GIVE_UP_MS);
+    up = false;
+    void observer.fetchNextPage();
+    await settle(GIVE_UP_MS);
+    expect(observer.getCurrentResult().isFetchNextPageError).toBe(true);
+    queryFn.mockClear();
+
+    up = true;
+    await settle(PASS_MS);
+    // One request, for page 2, not a re-read of page 1 too.
+    expect(queryFn.mock.calls.map(([context]) => context.pageParam)).toEqual([2]);
+    expect(client.getQueryData<{ pages: number[] }>(["pages"])?.pages).toEqual([1, 2]);
+  });
+
+  it("reads again a read handed over that isn't a query, until it's withdrawn", async () => {
+    const reread = vi.fn(async () => {});
+    const withdraw = recoverTransientRead(new Error("502 Bad Gateway"), reread);
+    await settle(PASS_MS);
+    expect(reread).toHaveBeenCalledTimes(1);
+    withdraw();
+    await settle(3 * PASS_MS);
+    expect(reread).toHaveBeenCalledTimes(1);
+  });
+
+  it("takes a handed-over read in failure order, one request per pass", async () => {
+    const query = onScreen("list", badGateway);
+    await settle(GIVE_UP_MS);
+    const reread = vi.fn(async () => {});
+    const withdraw = recoverTransientRead(new Error("502 Bad Gateway"), reread);
+    await settle(PASS_MS);
+    // The query failed first and fails again, which ends the pass.
+    expect(query).toHaveBeenCalledTimes(GAVE_UP + 1);
+    expect(reread).not.toHaveBeenCalled();
+    await settle(PASS_MS);
+    expect(reread).toHaveBeenCalledTimes(1);
+    withdraw();
+  });
+
+  it("lets a handed-over read go once a re-read goes through", async () => {
+    // Its owner hasn't withdrawn it yet, e.g. a list with nothing left to send.
+    const reread = vi.fn(async () => {});
+    recoverTransientRead(new Error("502 Bad Gateway"), reread);
+    await settle(PASS_MS);
+    expect(reread).toHaveBeenCalledTimes(1);
+    await settle(3 * PASS_MS);
+    expect(reread).toHaveBeenCalledTimes(1);
+  });
+
+  it("doesn't take a handed-over read that failed for good", async () => {
+    const notFound = vi.fn(async () => {});
+    const withdraw = recoverTransientRead(new ApiError("gone", 404, null), notFound);
+    await settle(3 * PASS_MS);
+    expect(notFound).not.toHaveBeenCalled();
+    withdraw();
+  });
+
+  it("sends a handed-over read only once the flag is on", async () => {
+    flag.on = false;
+    const reread = vi.fn(async () => {});
+    const withdraw = recoverTransientRead(new Error("502 Bad Gateway"), reread);
+    await settle(3 * PASS_MS);
+    expect(reread).not.toHaveBeenCalled();
+    setFlag(true);
+    await settle(PASS_MS);
+    expect(reread).toHaveBeenCalledTimes(1);
+    withdraw();
   });
 });

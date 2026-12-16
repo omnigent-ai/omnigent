@@ -78,7 +78,7 @@ import {
 } from "@/shell/sidebarNav";
 import { ApiError, apiErrorFromResponse, stopSession } from "@/lib/sessionsApi";
 import { isStaleCursorError, useRestartOnStaleCursor } from "@/lib/staleCursor";
-import { isRetryableRequestError } from "@/lib/queryRetry";
+import { narrowSharedRetry } from "@/lib/queryRetry";
 import { sessionRoutingHostId, setSessionHost, setSessionParent } from "@/lib/sessionHost";
 import {
   createProject as apiCreateProject,
@@ -124,9 +124,9 @@ export const SEARCH_FETCH_TIMEOUT_MS = 10_000;
  * or stalled backend could otherwise hold the sidebar's spinner open for
  * minutes (the fetch has no timeout of its own). Matches the search deadline:
  * 10 s is generous headroom over the happy path while still ending a hung
- * request, and combined with `retryListFetch`'s ≤3 retries the whole failure
- * window stays bounded — at most four requests times the deadline plus the
- * retry backoff, then the query settles into its normal error/retry UI.
+ * request, and combined with `retryListFetch`'s bounded retries (the shared read
+ * rule) the whole failure window stays bounded — the read budget at most, then
+ * the query settles into its normal error/retry UI.
  * Unlike a search timeout, which is terminal (see
  * {@link SEARCH_FETCH_TIMEOUT_MS}), a list timeout surfaces as a retryable
  * gateway-timeout `ApiError` so a transient stall recovers through the
@@ -192,18 +192,13 @@ function isAbortTimeout(error: unknown): boolean {
 }
 
 /**
- * Retry policy for session-list fetches: up to 3 retries, and only for failures
- * a retry can fix. A client-side search timeout and a stale cursor are
- * terminal, and so is a 4xx the same request would hit again.
+ * Retry policy for session-list fetches: the shared read rule (`shouldRetryQuery`),
+ * except that a client-side search timeout and a stale cursor are terminal. A list
+ * read that gave up on a transient failure is re-read by the recovery pass.
  */
-export function retryListFetch(failureCount: number, error: unknown): boolean {
-  return (
-    failureCount < 3 &&
-    !isAbortTimeout(error) &&
-    !isStaleCursorError(error) &&
-    isRetryableRequestError(error)
-  );
-}
+export const retryListFetch = narrowSharedRetry(
+  (error) => isAbortTimeout(error) || isStaleCursorError(error),
+);
 
 /**
  * Query key for the archived-project-names scan (see `useArchivedProjectNames`).

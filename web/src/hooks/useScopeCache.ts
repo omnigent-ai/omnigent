@@ -16,6 +16,7 @@ import { useSessionUpdatesConnected } from "./useSessionUpdatesConnected";
 import { isStaleCursorError } from "@/lib/staleCursor";
 import { ApiError } from "@/lib/sessionsApi";
 import { rateLimitRefusalCount, registerRateLimitRecovery } from "@/lib/throttleWindow";
+import { recoverTransientRead } from "@/lib/transientReadRecovery";
 import {
   fetchConversationsPage,
   retryListFetch,
@@ -139,7 +140,7 @@ export function useScopeCache(
     }
   }, [enabled, entryKey, data, client, queryKey, refreshHead]);
   const pagination = useMutation({
-    mutationFn: async ({ controller }: { controller: AbortController }) => {
+    mutationFn: async ({ controller }: { controller: AbortController; list: string }) => {
       let refreshing = client.getQueryCache().find({ queryKey, exact: true });
       while (refreshing?.state.fetchStatus === "fetching" && refreshing.promise) {
         // A replacement refresh can start while the previous one is being cancelled.
@@ -191,21 +192,27 @@ export function useScopeCache(
   }, [enabled, visibility, sortBy]);
 
   const { mutateAsync } = pagination;
+  // The list a next page is read for.
+  const list = `${visibility}:${sortBy}`;
   const fetchNextPage = useCallback(async () => {
     const tail = client.getQueryData<ScopeCacheData>(queryKey)?.pages.at(-1);
     if (!enabled || pendingPage.current || !tail?.has_more || !tail.last_id) return;
     const controller = new AbortController();
     pendingPage.current = controller;
     try {
-      await mutateAsync({ controller });
+      await mutateAsync({ controller, list });
     } finally {
       if (pendingPage.current === controller) {
         pendingPage.current = null;
       }
     }
-  }, [client, queryKey, enabled, mutateAsync]);
+  }, [client, queryKey, enabled, mutateAsync, list]);
+  // A page that failed for another scope or order isn't this list's: neither shown
+  // nor read again for the list now on screen.
   const pageError =
-    pagination.variables?.controller.signal.aborted || isStaleCursorError(pagination.error)
+    pagination.variables?.controller.signal.aborted ||
+    pagination.variables?.list !== list ||
+    isStaleCursorError(pagination.error)
       ? null
       : pagination.error;
   // A next page refused with 429 isn't in the query cache; the page's recovery retries it.
@@ -218,6 +225,12 @@ export function useScopeCache(
       return rateLimitRefusalCount() > refusalsBefore;
     });
   }, [pageRateLimited, fetchNextPage]);
+  // One that gave up on another transient failure (a gateway's 502) is re-read by
+  // the transient-read recovery pass, with the queries, once the server answers.
+  useEffect(() => {
+    if (!enabled || pageError === null || pageRateLimited) return undefined;
+    return recoverTransientRead(pageError, fetchNextPage);
+  }, [enabled, pageError, pageRateLimited, fetchNextPage]);
   const { isError: pageFailed, reset: resetPage } = pagination;
   const refetch = useCallback(() => {
     if (!enabled) return Promise.resolve();
