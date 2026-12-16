@@ -685,7 +685,11 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
     async def _ensure_relay(sid: str, **kwargs: Any) -> None:
         nonlocal relay_ready
         assert sid == session_id
-        assert kwargs == {"explicit_bridge_dir": bridge_dir, "await_notify": False}
+        assert kwargs == {
+            "explicit_bridge_dir": bridge_dir,
+            "await_notify": False,
+            "memory_suppressed": False,
+        }
         relay_ready = True
 
     class _FakeCodexAppServer:
