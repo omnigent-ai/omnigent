@@ -319,6 +319,7 @@ def _managed_host_online_timeout_s() -> int:
 MANAGED_HOST_ONLINE_TIMEOUT_S = _managed_host_online_timeout_s()
 _MANAGED_RECOVERY_HEARTBEAT_S = 20
 _ONLINE_POLL_INTERVAL_S = 1.0
+_ONLINE_POLL_MAX_INTERVAL_S = 5.0
 
 # Provider defaults; sandbox.token_ttl_s can override these windows.
 # Authenticated hosts renew halfway through their TTL.
@@ -5130,7 +5131,7 @@ async def _wait_for_host_online(
     host_store: HostStore, host_id: str, *, observed_after: int | None = None
 ) -> None:
     """
-    Poll the hosts table until the sandbox host registers, or time out.
+    Wait for registration, backing off database checks for hosts on other replicas.
 
     :param host_store: Persistent host registrations.
     :param host_id: The launched host's identifier.
@@ -5143,6 +5144,7 @@ async def _wait_for_host_online(
 
     registry = get_server_host_registry()
     deadline = time.monotonic() + MANAGED_HOST_ONLINE_TIMEOUT_S
+    poll_interval_s = _ONLINE_POLL_INTERVAL_S
     while time.monotonic() < deadline:
         # A tunnel landing on this replica wakes the wait at once; the DB poll
         # still covers tunnels that land on another replica.
@@ -5156,12 +5158,17 @@ async def _wait_for_host_online(
                 host = await asyncio.to_thread(host_store.get_host, host_id)
                 if host is not None and host_is_live(host) and host.updated_at > observed_after:
                     return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            delay = min(poll_interval_s, remaining)
             if registered is None:
-                await asyncio.sleep(_ONLINE_POLL_INTERVAL_S)
+                await asyncio.sleep(delay)
             else:
                 with suppress(TimeoutError):
-                    async with asyncio.timeout(_ONLINE_POLL_INTERVAL_S):
+                    async with asyncio.timeout(delay):
                         await registered.wait()
+            poll_interval_s = min(poll_interval_s * 2, _ONLINE_POLL_MAX_INTERVAL_S)
     raise HTTPException(
         status_code=502,
         detail=(
