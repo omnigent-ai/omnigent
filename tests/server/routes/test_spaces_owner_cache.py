@@ -406,7 +406,24 @@ async def test_the_off_path_makes_no_ownership_call(
             await cached.post(base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE))
             await cached.post(base, json=_rpc(space, "list"), headers=_as(ALICE))
     assert not any(is_write_statement(statement) for statement in off_statements)
-    assert len(on_statements) == len(off_statements), (on_statements, off_statements)
+
+    def inventory(statements: list[str]) -> collections.Counter[str]:
+        """The read pair's queries by what they ask, without a dialect's connection setup."""
+        shapes: collections.Counter[str] = collections.Counter()
+        for statement in statements:
+            if statement.lstrip().upper().startswith("PRAGMA"):
+                continue  # SQLite's per-connection setup
+            if "users.created_at" in statement:
+                shapes["account registration"] += 1
+            elif "deleted_at IS NOT NULL" in statement:
+                shapes["deleted account check"] += 1
+            else:
+                shapes[statement] += 1
+        return shapes
+
+    # A fixed budget for the get and list pair, on and off: a query added to both shows here.
+    expected = {"account registration": 4, "deleted account check": 2}
+    assert inventory(off_statements) == inventory(on_statements) == expected
 
     assert readback.json()["result"]["value"] == {"title": "v2"}
     assert "routing_key" not in readback.json()

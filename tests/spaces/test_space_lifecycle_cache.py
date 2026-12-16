@@ -169,3 +169,45 @@ def test_a_creation_whose_write_passes_its_deadline_leaves_no_space(
     with pytest.raises(NotFound):
         reader.get(warmed[0])
     assert grants.list_for_space(warmed[0]) == ([], None)
+
+
+def test_two_viewers_records_stay_their_own_through_one_owner_cache(spaces: Fixture) -> None:
+    # Viewer-scoped records live in each viewer's own files. Through one owner cache, two viewers
+    # whose records share an ID keep their own answers, cached and stored, when one replaces it.
+    from tests.spaces.conftest import READ
+    from tests.spaces.test_space_viewer_scope import call, publish
+
+    cache = SpaceCache()
+
+    def cached(user: int) -> SpaceService:
+        return SpaceService(spaces.store, spaces.access, SpaceViewer(person(user)), cache=cache)
+
+    app = publish(cached(1))
+    spaces.access.share(app, 2, READ)
+    first = call(
+        cached(1), app, "create", "progress", id="p", value={"state": "done"}, operation_id="a"
+    )
+    call(
+        cached(2), app, "create", "progress", id="p", value={"state": "started"}, operation_id="b"
+    )
+    for user in (1, 2):
+        call(cached(user), app, "get", "progress", id="p")  # both now cached
+    call(
+        cached(1),
+        app,
+        "replace",
+        "progress",
+        id="p",
+        if_version=first["version"],
+        value={"state": "redone"},
+        operation_id="c",
+    )
+
+    answers = {
+        user: call(cached(user), app, "get", "progress", id="p")["value"] for user in (1, 2)
+    }
+    stored = {
+        user: call(spaces.service(user), app, "get", "progress", id="p")["value"]
+        for user in (1, 2)
+    }
+    assert answers == stored == {1: {"state": "redone"}, 2: {"state": "started"}}
