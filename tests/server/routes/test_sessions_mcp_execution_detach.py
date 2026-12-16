@@ -15,8 +15,16 @@ from omnigent.runner.mcp_execution_registry import (
     RUNNER_MCP_EXECUTION_DETACHED_MESSAGE,
 )
 from omnigent.server.routes import sessions as sessions_mod
+from omnigent.server.routes._sessions import orchestration
 from omnigent.server.routes.sessions import _handle_mcp_tools_call
 from omnigent.spec.types import PolicyAction
+
+
+@pytest.fixture(autouse=True)
+def _policies_apply(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The engine these tests patch in stands for the session's policies: never skip it."""
+    monkeypatch.setattr(orchestration, "any_policies_apply", lambda **_kwargs: True)
+
 
 _SESSION_ID = "conv_mcp_detach"
 

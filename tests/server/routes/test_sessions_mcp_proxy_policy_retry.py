@@ -32,6 +32,13 @@ from omnigent.server.routes.sessions import (
 from omnigent.spec.types import LabelDef, Phase, PolicyAction, StateUpdate, StateUpdateAction
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 
+
+@pytest.fixture(autouse=True)
+def _policies_apply(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The engine these tests patch in stands for the session's policies: never skip it."""
+    monkeypatch.setattr(orchestration, "any_policies_apply", lambda **_kwargs: True)
+
+
 # ---------------------------------------------------------------------------
 # Stubs — real types, no MagicMock
 # ---------------------------------------------------------------------------

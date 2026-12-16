@@ -19,6 +19,7 @@ from omnigent.entities import Conversation, ConversationItem
 from omnigent.entities.agent import Agent, LoadedAgent
 from omnigent.entities.conversation import FunctionCallData
 from omnigent.policies.types import EvaluationContext, PolicyAction, PolicyResult
+from omnigent.server.routes._sessions import orchestration
 from omnigent.server.routes._sessions.orchestration import (
     _evaluate_policy_with_fresh_engine,
 )
@@ -33,6 +34,13 @@ from omnigent.server.schemas import SessionEventInput
 from omnigent.spec import AgentSpec
 from omnigent.spec.types import Phase, PolicySpec
 from omnigent.stores.conversation_store import DeliveryClaim
+
+
+@pytest.fixture(autouse=True)
+def _policies_apply(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The engine these tests patch in stands for the session's policies: never skip it."""
+    monkeypatch.setattr(orchestration, "any_policies_apply", lambda **_kwargs: True)
+
 
 # ── Stub stores ──────────────────────────────────────────────
 

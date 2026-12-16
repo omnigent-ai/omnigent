@@ -145,6 +145,7 @@ from omnigent.runtime.policies.approval import (
 from omnigent.runtime.policies.builder import (
     _sum_subtree_usage,
     ancestor_ids_from_tree,
+    any_policies_apply,
     load_session_tree,
     load_session_usage,
     load_session_usage_and_tree_usage,
@@ -12793,6 +12794,30 @@ async def _evaluate_policy_with_fresh_engine(
     ctx: EvaluationContext,
 ) -> tuple[PolicyEngine, PolicyResult]:
     """Build and evaluate atomically against persisted policy state."""
+    # Most tool calls meet no policy. Skip the engine build (a spawn-tree walk and
+    # fresh label, state and usage reads) when none can fire, as
+    # ``POST /policies/evaluate`` does; the check keeps the approval guards' tools.
+    if not await asyncio.to_thread(
+        any_policies_apply,
+        spec=spec,
+        conversation_id=session_id,
+        default_policies=get_caps().default_policies,
+        policy_store=get_policy_store(),
+        phase=ctx.phase,
+        tool_name=ctx.tool_name,
+        conversation=conv,
+    ):
+        # With no policies the engine allows and writes nothing, so its state is unused.
+        engine = PolicyEngine(
+            policies=[],
+            label_defs={},
+            ask_timeout=0,
+            conversation_id=session_id,
+            initial_labels=dict(conv.labels or {}),
+            conversation_store=conversation_store,
+            root_conversation_id=conv.root_conversation_id,
+        )
+        return engine, await engine.evaluate(ctx, run_writes=to_thread_joined)
     async with _policy_evaluation_lock(session_id):
         engine = await asyncio.to_thread(
             _build_policy_engine_for_context, spec, session_id, conversation_store, conv, ctx
