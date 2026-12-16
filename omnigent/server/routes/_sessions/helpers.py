@@ -10302,7 +10302,8 @@ async def _relay_persist_error_once(
                 and existing.data.message == item.data.message
             ):
                 return "duplicate"
-        persisted_items = await asyncio.to_thread(
+        # Joined: a cancelled send must not release its dispatch turn mid-write.
+        persisted_items = await to_thread_joined(
             conversation_store.append,
             session_id,
             [item],
@@ -11301,7 +11302,7 @@ async def _persist_policy_deny_sentinel(
             },
         ),
     )
-    persisted = await asyncio.to_thread(conversation_store.append, session_id, [item])
+    persisted = await to_thread_joined(conversation_store.append, session_id, [item])
     if persisted:
         done_event = OutputItemDoneEvent(
             type="response.output_item.done",

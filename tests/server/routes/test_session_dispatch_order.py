@@ -133,3 +133,57 @@ async def test_a_cancelled_skill_command_finishes_its_append_before_releasing_it
     with pytest.raises(asyncio.CancelledError):
         await task
     assert appended == [2]
+
+
+async def test_a_later_input_waits_for_a_cancelled_inputs_error_append() -> None:
+    # A holds the turn and is storing its launch-failure error when it is
+    # cancelled. B must not get the turn until A's append has finished.
+    import threading
+    from types import SimpleNamespace
+
+    from omnigent.entities.conversation import ErrorData, NewConversationItem
+    from omnigent.server.routes._sessions.helpers import _relay_persist_error_once
+
+    started, release = threading.Event(), threading.Event()
+    appended: list[str] = []
+
+    class _Store:
+        def list_items(self, *_args: object, **_kwargs: object) -> SimpleNamespace:
+            return SimpleNamespace(data=[])
+
+        def append(self, session_id: str, items: list[object]) -> list[object]:
+            started.set()
+            release.wait(5)
+            appended.append("A")
+            return [SimpleNamespace(id="item_a")]
+
+    order = _DispatchOrder()
+    first, second = order.take(), order.take()
+
+    async def send_a() -> None:
+        try:
+            await order.wait_for_turn(first)
+            await _relay_persist_error_once(
+                _Store(),  # type: ignore[arg-type]
+                "conv_a",
+                NewConversationItem(
+                    type="error",
+                    response_id="turn_a",
+                    data=ErrorData(source="harness", code="launch_failed", message="no harness"),
+                ),
+            )
+        finally:
+            # The route releases the ticket from the request's exit stack.
+            order.finish(first)
+
+    task_a = asyncio.create_task(send_a())
+    await asyncio.to_thread(started.wait, 5)
+    task_a.cancel()
+    assert not await _has_turn(order, second)
+    assert appended == []
+
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task_a
+    assert appended == ["A"]
+    assert await _has_turn(order, second)
