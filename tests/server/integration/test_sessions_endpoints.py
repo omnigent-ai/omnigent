@@ -26,7 +26,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, Response
 from starlette.datastructures import Headers
 
 from omnigent.entities import (
@@ -5399,6 +5399,7 @@ async def test_list_session_items_404_for_nonexistent(
 
 async def test_list_session_items_round_trips_unicode_floats_nested_keys_and_aliases(
     client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The items page returns item values as stored, with aliased fields under their alias."""
     agent = await create_test_agent(client)
@@ -5429,10 +5430,22 @@ async def test_list_session_items_round_trips_unicode_floats_nested_keys_and_ali
     )
     assert posted.status_code in (200, 201, 202), posted.text
 
+    # A single non-BMP character can widen the entire page if it becomes a Python str.
+    rendered: list[tuple[int, type]] = []
+    render = Response.render
+
+    def record_render(response: Response, body: Any) -> bytes | memoryview:
+        if response.media_type == "application/json":
+            rendered.append((threading.get_ident(), type(body)))
+        return render(response, body)
+
+    monkeypatch.setattr(Response, "render", record_render)
     resp = await client.get(f"/v1/sessions/{session['id']}/items", params={"order": "desc"})
 
     assert resp.status_code == 200
     assert resp.headers["content-type"] == "application/json"
+    assert rendered
+    assert all(thread != threading.get_ident() and kind is bytes for thread, kind in rendered)
     page = resp.json()
     item = next(i for i in page["data"] if i.get("content") == content)
     assert item["model"] == "worker"

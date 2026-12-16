@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
+from typing import Any
 
 from fastapi import (
     APIRouter,
@@ -12,15 +13,17 @@ from fastapi import (
     Request,
     Response,
 )
+from pydantic import TypeAdapter
 
 from omnigent.db.utils import shared_read_scope
-from omnigent.entities import Conversation, ConversationItem
+from omnigent.entities import Conversation
 from omnigent.entities.conversation import ITEM_TYPE_TO_DATA_CLS
 from omnigent.entities.pagination import PagedList
 from omnigent.errors import StaleCursorError
 from omnigent.harness_aliases import canonicalize_harness, is_native_harness
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
+from omnigent.runtime.prompt import sender_context_lookup
 from omnigent.server._elicitation_registry import (
     _harness_elicitation_owners,
     _harness_elicitation_registry,
@@ -39,7 +42,7 @@ from omnigent.server.auth import (
     LEVEL_READ,
     AuthProvider,
 )
-from omnigent.server.message_sender import runner_message_content, session_sender_context
+from omnigent.server.message_sender import runner_message_content
 from omnigent.server.permissions import check_session_access
 from omnigent.server.routes._auth_helpers import SessionAccess, require_access_and_level_sync
 from omnigent.server.routes._auth_helpers import (
@@ -88,6 +91,7 @@ _MAX_DESCENDANT_DEPTH = 10
 _SPAWN_TREE_READ_CAP = SPAWN_TREE_READ_CAP
 # The item types ``GET /sessions/{id}/items`` can filter by.
 _ITEM_TYPE_PATTERN = f"^({'|'.join(ITEM_TYPE_TO_DATA_CLS)})$"
+_ITEM_PAGE_ADAPTER = TypeAdapter(PaginatedList)
 
 
 def _is_settle_candidate(conv: Conversation) -> bool:
@@ -187,6 +191,29 @@ def register_items_routes(
             may_settle=lambda _conv: True,
         )
 
+    def _add_replay_sender_context(
+        request: Request, conv: Conversation, data: list[dict[str, Any]]
+    ) -> None:
+        lookup = sender_context_lookup(getattr(request.app.state, "factory", None), conv)
+        if lookup is None:
+            return
+        messages = [
+            item for item in data if item.get("type") == "message" and item.get("role") == "user"
+        ]
+        if not messages or not lookup():
+            return
+        harness = canonicalize_harness(
+            _resolve_harness(conv, agent_store=agent_store, agent_cache=agent_cache)
+        )
+        # Only SDK replay reads this; native transcripts replay what was typed.
+        if harness in {None, "auto"} or is_native_harness(harness):
+            return
+        for item in messages:
+            content = item.get("content", [])
+            rendered = runner_message_content(content, item.get("created_by"), harness)
+            if rendered != content:
+                item["agent_content"] = rendered
+
     @router.get(
         "/sessions/{session_id}/items",
         response_model=None,
@@ -228,7 +255,7 @@ def register_items_routes(
         before = before or None
         user_id = _get_user_id(request, auth_provider)
 
-        def _read_page() -> tuple[Conversation, PagedList[ConversationItem]]:
+        def _read_page() -> Response:
             # One worker hop and one pool checkout: the access check, the
             # session row and the page.
             with shared_read_scope():
@@ -238,7 +265,7 @@ def register_items_routes(
                 conv = access.conversation or conversation_store.get_conversation(session_id)
                 if conv is None:
                     raise _session_not_found()
-                return conv, conversation_store.list_items(
+                page = conversation_store.list_items(
                     session_id,
                     limit=limit,
                     after=after,
@@ -247,36 +274,22 @@ def register_items_routes(
                     type=type,
                 )
 
-        conv, page = await asyncio.to_thread(_read_page)
-        data = [m.to_api_dict() for m in page.data]
-        if await session_sender_context(request.app, conv):
-            harness = canonicalize_harness(
-                await asyncio.to_thread(
-                    _resolve_harness, conv, agent_store=agent_store, agent_cache=agent_cache
-                )
-            )
-            # Only SDK replay reads this; native transcripts replay what was typed.
-            if harness not in {None, "auto"} and not is_native_harness(harness):
-                for item in data:
-                    content = item.get("content", [])
-                    if item.get("type") != "message" or item.get("role") != "user":
-                        continue
-                    # The same rendering as live delivery: the sender beside the text.
-                    rendered = runner_message_content(content, item.get("created_by"), harness)
-                    if rendered != content:
-                        item["agent_content"] = rendered
-        # Serialize in pydantic's core: returned as a model, a response_model=None
-        # route runs FastAPI's jsonable_encoder, a Python walk of every node on the
-        # event loop. by_alias matches jsonable_encoder's field names.
-        return Response(
-            content=PaginatedList(
+            # Release the connection before resolving bundles or rendering the page.
+            data = [item.to_api_dict() for item in page.data]
+            _add_replay_sender_context(request, conv, data)
+            result = PaginatedList(
                 data=data,
                 first_id=page.first_id,
                 last_id=page.last_id,
                 has_more=page.has_more,
-            ).model_dump_json(by_alias=True),
-            media_type="application/json",
-        )
+            )
+            # Avoid decoding a whole UTF-8 page to str only for Starlette to encode it again.
+            return Response(
+                content=_ITEM_PAGE_ADAPTER.dump_json(result, by_alias=True),
+                media_type="application/json",
+            )
+
+        return await asyncio.to_thread(_read_page)
 
     # ── GET /sessions/{session_id}/agent_costs ───────────────────
 

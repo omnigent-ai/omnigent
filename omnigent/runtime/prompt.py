@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -28,11 +28,17 @@ from omnigent.runtime.tool_result_replay import (
 from omnigent.spec import AgentSpec
 
 
+def sender_context_lookup(factory: Any, conversation: Any) -> Callable[[], bool] | None:
+    """Return the blocking project check only when the live gate permits sender-context I/O."""
+    if factory is None or conversation.project_id is None or not factory.may_be_enabled():
+        return None
+    return lambda: bool(factory.session_active(conversation, None))
+
+
 async def sender_context_enabled(factory: Any, conversation: Any) -> bool:
     """Use Factory's live project gate before scheduling any sender-context I/O."""
-    if factory is None or conversation.project_id is None or not factory.may_be_enabled():
-        return False
-    return bool(await asyncio.to_thread(factory.session_active, conversation, None))
+    lookup = sender_context_lookup(factory, conversation)
+    return lookup is not None and await asyncio.to_thread(lookup)
 
 
 _SENDER_PREFIX = "Message sender: "

@@ -313,6 +313,13 @@ async def test_history_gate_adds_zero_statements_while_off_and_no_per_message_qu
         assert off.json() == ordinary.json()
         assert disabled == baseline
         app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+        # With no user messages to annotate, even an enabled project needs no lookup.
+        with recorded_statements(db_uri) as without_messages:
+            empty = await client.get(
+                f"/v1/sessions/{conv.id}/items", headers={"X-Forwarded-Email": ALICE}
+            )
+        assert empty.status_code == 200 and empty.json()["data"] == []
+        assert without_messages == baseline
         counts = []
         for total in (1, 20):
             store.append(
