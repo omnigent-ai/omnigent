@@ -295,6 +295,22 @@ export function hostModelCheckRecheckMs(
   return Math.min(wait * spread, HOST_MODEL_CHECK_RECHECK_MAX_MS);
 }
 
+// One jitter draw per answer. refetchInterval runs on every render and a changed
+// interval restarts the timer, so a fresh draw each time would postpone the re-ask.
+const recheckJitterDraws = new WeakMap<object, number>();
+
+function recheckJitterFor(answer: unknown): () => number {
+  if (typeof answer !== "object" || answer === null) return Math.random;
+  return () => {
+    let draw = recheckJitterDraws.get(answer);
+    if (draw === undefined) {
+      draw = Math.random();
+      recheckJitterDraws.set(answer, draw);
+    }
+    return draw;
+  };
+}
+
 /** Wait until the page's rate-limit window ends, including extensions made meanwhile. */
 async function waitOutRateLimitWindow(signal?: AbortSignal): Promise<void> {
   const throttledMs = rateLimitWaitMs();
@@ -491,10 +507,10 @@ export function useHostModelOptions(
       const { error } = catalogQuery.state;
       // Every enabled lookup follows "still checking" to its outcome, polling or not.
       if (enabled && hostId !== null && isHostModelCheckPending(error)) {
-        return hostModelCheckRecheckMs(error) as number;
+        return hostModelCheckRecheckMs(error, recheckJitterFor(error)) as number;
       }
       if (!canRefresh) return false;
-      return hostModelCheckRecheckMs(error) ?? 15_000;
+      return hostModelCheckRecheckMs(error, recheckJitterFor(error)) ?? 15_000;
     },
     ...(poll
       ? { refetchOnWindowFocus: stillListable, refetchOnReconnect: stillListable }

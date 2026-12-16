@@ -1338,6 +1338,30 @@ describe("host model check answers", () => {
     vi.useRealTimers();
   });
 
+  it.each([
+    ["still checking", () => checking(5)],
+    ["a failed check", () => failed(5)],
+  ])("re-asks after %s while the picker keeps re-rendering", async (_answer, noCatalogYet) => {
+    // Real jitter: each render must see the same re-ask delay, or the timer restarts.
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    fetchMock.mockResolvedValueOnce(noCatalogYet()).mockResolvedValue(ready());
+    const { result, rerender } = renderHook(
+      ({ keystroke }: { keystroke: number }) => {
+        void keystroke;
+        return useHostModelOptions("host_1", "claude-native");
+      },
+      { wrapper, initialProps: { keystroke: 0 } },
+    );
+    await waitFor(() => expect(result.current.error).toBeInstanceOf(HostModelCatalogUnavailable));
+    // The user types for 10 s; the re-ask is due 4–6 s after the answer.
+    for (let keystroke = 1; keystroke <= 10; keystroke += 1) {
+      act(() => vi.advanceTimersByTime(1_000));
+      rerender({ keystroke });
+    }
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
   it("re-asks within ±20% of the host's wait, never later than its 10 min backoff cap", () => {
     const pending = new HostModelCatalogUnavailable("", "pending", "probe_pending", 5_000);
     expect(hostModelCheckRecheckMs(pending, () => 0)).toBeCloseTo(4_000);
