@@ -80,10 +80,7 @@ from omnigent.inner._subprocess_lifecycle import (
 from omnigent.models.model_override import validate_model_override
 from omnigent.native._native_supersession import supersession_notice_text
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
-from omnigent.native.permission_modes import (
-    APPROVAL_SKIPPING_PERMISSION_MODES,
-    PERMISSION_LAUNCH_ARGS,
-)
+from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
 from omnigent.onboarding.sandboxes.registry import SandboxRegistryError
 from omnigent.planes.api import RoleSessionRequest
 from omnigent.runner.identity import (
@@ -216,7 +213,6 @@ from omnigent.server.routes._sessions.helpers import (
     _is_codex_native_subagent,
     _live_settings_change,
     _LiveSettingsChange,
-    _merge_codex_permission_launch_args,
     _multipart_missing_detail,
     _native_coding_agent_for_agent,
     _native_coding_agent_for_session,
@@ -5899,20 +5895,19 @@ def register_core_routes(
         if (
             requested_permission_mode is not None
             and live_forward
-            and updated.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY)
-            == _CLAUDE_NATIVE_WRAPPER_LABEL_VALUE
-            and await _save_mode_for_native_launch(
-                session_id,
-                updated,
-                _pin_claude_permission_launch_args(
-                    updated.terminal_launch_args, requested_permission_mode
-                ),
-                runner_router,
-                conversation_store,
+            and not (
+                updated.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY)
+                == _CLAUDE_NATIVE_WRAPPER_LABEL_VALUE
+                and await _save_mode_for_native_launch(
+                    session_id,
+                    updated,
+                    "claude-native",
+                    requested_permission_mode,
+                    runner_router,
+                    conversation_store,
+                )
             )
         ):
-            labels_to_set[_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY] = requested_permission_mode
-        elif requested_permission_mode is not None and live_forward:
             _mode_result = await _forward_session_change_to_runner(
                 session_id,
                 runner_router,
@@ -5949,20 +5944,18 @@ def register_core_routes(
         if (
             requested_codex_approval_mode is not None
             and live_forward
-            and updated.labels.get(_CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY) != "1"
-            and await _save_mode_for_native_launch(
-                session_id,
-                updated,
-                _merge_codex_permission_launch_args(
-                    updated.terminal_launch_args,
-                    PERMISSION_LAUNCH_ARGS["codex-native"][requested_codex_approval_mode],
-                ),
-                runner_router,
-                conversation_store,
+            and not (
+                updated.labels.get(_CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY) != "1"
+                and await _save_mode_for_native_launch(
+                    session_id,
+                    updated,
+                    "codex-native",
+                    requested_codex_approval_mode,
+                    runner_router,
+                    conversation_store,
+                )
             )
         ):
-            labels_to_set[_CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY] = requested_codex_approval_mode
-        elif requested_codex_approval_mode is not None and live_forward:
             _approval_result = await _forward_session_change_to_runner(
                 session_id,
                 runner_router,

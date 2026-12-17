@@ -3745,33 +3745,39 @@ def _pin_claude_permission_launch_args(
     return [*stripped, "--permission-mode", mode]
 
 
+# Pre-launch picks write the args and the label in separate stores, so a lock per
+# session keeps one pick's pair from interleaving with another's.
+# custom-lint: disable-next=workspace-scoped-cache -- session ids are globally unique
+_native_launch_mode_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
+    weakref.WeakValueDictionary()
+)
+
+
 async def _save_mode_for_native_launch(
     session_id: str,
     conv: Conversation,
-    launch_args: list[str],
+    harness: Literal["claude-native", "codex-native"],
+    mode: str,
     runner_router: RunnerRouter | None,
     conversation_store: ConversationStore,
 ) -> bool:
     """
-    Save a mode picked before a host-bound native CLI first launches into its launch args.
+    Save a mode picked before a host-bound native CLI first launches, for it to start in.
 
     Until a runner is up there is no pane to switch, and the host launches the CLI from
-    ``terminal_launch_args``. The args are written before the runner check, so a runner
-    that registers later reads them. If one came up meanwhile, the pane must be switched
-    live, so the previous args are restored unless a newer pick has replaced these.
+    ``terminal_launch_args``. Picks for a session are ordered, so its args and label name
+    the same mode. A runner that read the args just before they were written starts the
+    CLI in the previous mode, and the pane's startup report then corrects both.
 
     :param session_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
     :param conv: The session row after the request's other writes.
-    :param launch_args: Launch args that select the requested mode.
+    :param harness: The session's native harness, e.g. ``"claude-native"``.
+    :param mode: The requested mode, e.g. ``"plan"``.
     :param runner_router: The session's ``RunnerRouter``, or ``None`` in-process.
-    :param conversation_store: Store the args are saved to.
-    :returns: Whether the CLI will start in the mode, with no runner up to switch live.
+    :param conversation_store: Store the args and label are saved to.
+    :returns: Whether the mode was saved; ``False`` when it must be switched live.
     """
     from omnigent.runtime import get_runner_client
-
-    async def runner_reachable() -> bool:
-        client = await _get_runner_client(session_id, runner_router) or get_runner_client()
-        return client is not None
 
     if (
         conv.host_id is None
@@ -3780,25 +3786,37 @@ async def _save_mode_for_native_launch(
             runner_router is not None
             and await asyncio.to_thread(runner_router.host_is_on_another_replica, conv.host_id)
         )
-        or await runner_reachable()
     ):
         return False
-    if conv.terminal_launch_args == launch_args:
-        return not await runner_reachable()
-    await asyncio.to_thread(
-        conversation_store.update_conversation, session_id, terminal_launch_args=launch_args
-    )
-    if not await runner_reachable():
-        return True
-    current = await asyncio.to_thread(conversation_store.get_conversation, session_id)
-    if current is not None and current.terminal_launch_args == launch_args:
-        # ``None`` leaves the args unchanged; runners launch ``[]`` the same way.
-        await asyncio.to_thread(
-            conversation_store.update_conversation,
-            session_id,
-            terminal_launch_args=conv.terminal_launch_args or [],
-        )
-    return False
+    lock = _native_launch_mode_locks.get(session_id)
+    if lock is None:
+        lock = _native_launch_mode_locks[session_id] = asyncio.Lock()
+    async with lock:
+        if await _get_runner_client(session_id, runner_router) or get_runner_client():
+            return False
+        current = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        if current is None or current.external_session_id is not None:
+            return False
+        if harness == "codex-native":
+            launch_args = _merge_codex_permission_launch_args(
+                current.terminal_launch_args, PERMISSION_LAUNCH_ARGS[harness][mode]
+            )
+            label_key, publish = (
+                _CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY,
+                _publish_codex_approval_mode,
+            )
+        else:
+            launch_args = _pin_claude_permission_launch_args(current.terminal_launch_args, mode)
+            label_key, publish = _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY, _publish_permission_mode
+        if current.terminal_launch_args != launch_args:
+            await asyncio.to_thread(
+                conversation_store.update_conversation,
+                session_id,
+                terminal_launch_args=launch_args,
+            )
+        await asyncio.to_thread(conversation_store.set_labels, session_id, {label_key: mode})
+        publish(session_id, mode)
+    return True
 
 
 async def _handle_external_session_todos(
@@ -14702,7 +14720,6 @@ __all__ = [
     "_mcp_ok_response",
     "_mcp_tool_result",
     "_merge_claude_permission_launch_args",
-    "_merge_codex_permission_launch_args",
     "_merge_pending_file_blocks",
     "_message_text",
     "_model_options_from_wire",
