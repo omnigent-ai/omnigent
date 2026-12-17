@@ -3890,9 +3890,9 @@ async def _persist_external_conversation_item_unlocked(
         logged and never fails the persist.
     :param created_by: Authenticated identity of the actor whose
         request triggered the forwarder POST, e.g.
-        ``"alice@example.com"``. Used to attribute user messages typed
-        directly in the native terminal (no pending-input entry exists
-        for those). ``None`` in single-user / unauthenticated mode —
+        ``"alice@example.com"``. Used to attribute user messages and slash
+        commands typed directly in the native terminal (no pending-input
+        entry exists for those). ``None`` in single-user / unauthenticated mode —
         no label is stamped in that case.
     :returns: Store-assigned conversation item id.
     """
@@ -4044,6 +4044,12 @@ async def _persist_external_conversation_item_unlocked(
         match_method = matched.match_method
         if drained is not None:
             cleared_pending_id = drained.pending_id
+            # Commands match their entry by text, never by position, so its sender typed this one.
+            if drained.created_by is not None and item.created_by is None:
+                item = item.model_copy(update={"created_by": drained.created_by})
+        elif item.created_by is None and created_by is not None:
+            # Typed in the terminal: attribute it to the forwarder's authenticated caller.
+            item = item.model_copy(update={"created_by": created_by})
         held_older = [*matched.skipped, *matched.uncertain]
     elif (shell_command := _shell_command_input(item)) is not None:
         drained = pending_inputs.resolve_shell_command(session_id, shell_command, hold=True)
