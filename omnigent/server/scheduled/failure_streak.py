@@ -28,11 +28,18 @@ PAUSE_ENABLED_ENV = "OMNIGENT_SCHEDULED_FAILURE_PAUSE"
 PAUSE_AFTER_SECONDS_ENV = "OMNIGENT_SCHEDULED_FAILURE_PAUSE_SECONDS"
 
 
-def failure_pause_enabled(feature_on: bool) -> bool:
+def failure_pause_enabled(intent: str | None, feature_on: bool) -> bool:
     """Whether runs count failures and pause their automation.
 
-    :param feature_on: Whether the server's current flags enable ``automation_failure_pause``.
+    The ``automation_failure_pause`` feature decides; :data:`PAUSE_ENABLED_ENV` turns it
+    on only while the feature is left to its default, so an explicit ``off`` still wins.
+
+    :param intent: The deployment's intent for the feature (``"on"``, ``"off"`` or
+        ``"automatic"``), or ``None`` without flags.
+    :param feature_on: Whether the server's current flags enable it.
     """
+    if intent == "off":
+        return False
     return feature_on or os.environ.get(PAUSE_ENABLED_ENV, "").strip().lower() in {
         "1",
         "true",

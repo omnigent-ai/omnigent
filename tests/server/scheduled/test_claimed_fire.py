@@ -3979,3 +3979,45 @@ async def test_the_feature_turns_the_pause_on_and_a_cancelled_fire_still_records
     # The fire was cancelled mid-pause, yet the pause and its reason both landed.
     assert store.get(task.id).state == "paused"
     assert recorder.finish.await_args.kwargs["error_code"] == "continued_session_failing"
+
+
+async def test_an_explicit_off_wins_over_the_environment_override(store, failure_pause_on) -> None:
+    from omnigent.server.feature_flags import resolve_feature_flags
+
+    session = _SessionLabels(_SESSION_OLD)
+    task = _continuing_task(store, _SESSION_OLD)
+    deps = _deps(
+        store,
+        conversation_store=session,
+        app_state=SimpleNamespace(
+            feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": "-automation_failure_pause"})
+        ),
+    )
+    for index in range(6):
+        session.fail(1000 + 900 * index)
+        assert not await fire_mod._pause_after_repeated_failures(
+            deps, task, session.conv, AsyncMock()
+        )
+    assert store.get(task.id).state == "active"
+
+
+async def test_a_run_that_loses_the_pause_to_another_keeps_its_mark(
+    store, failure_pause_on
+) -> None:
+    session = _SessionLabels(_SESSION_OLD)
+    task = _continuing_task(store, _SESSION_OLD)
+    for index in range(4):
+        session.fail(1000 + 900 * index)
+        assert await _fire_checks(store, session, task) is None
+    session.fail(1000 + 900 * 4)
+    before = dict(session.conv.labels)
+    # Two runs of the task reach the threshold together; the first pauses it.
+    assert await _fire_checks(store, session, task) is not None
+    marked = dict(session.conv.labels)
+    session.conv.labels = before
+    assert await _fire_checks(store, session, task) is None
+    # The second leaves the first's mark, so a resumed task needs fresh failures.
+    key = next(key for key in marked if key.startswith("omnigent.scheduled_failure_streak."))
+    assert session.conv.labels[key] == marked[key]
+    resumed = store.update(task.id, state="active")
+    assert await _fire_checks(store, session, resumed) is None

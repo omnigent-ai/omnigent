@@ -1752,7 +1752,8 @@ async def _pause_after_repeated_failures(
     """
     flags = getattr(deps.app_state, "feature_flags", None)
     if not failure_pause_enabled(
-        flags is not None and flags.enabled(Feature.AUTOMATION_FAILURE_PAUSE)
+        str(flags.intent(Feature.AUTOMATION_FAILURE_PAUSE)) if flags is not None else None,
+        flags is not None and flags.enabled(Feature.AUTOMATION_FAILURE_PAUSE),
     ):
         return False
     key = streak_label_key(task.id)
@@ -1797,8 +1798,11 @@ async def _pause_after_repeated_failures(
             why=f"failed {streak.count} turns in a row in its session ({reason})",
             same_session=True,
         ):
-            # Not paused: keep counting, so the next run tries again.
-            await save(streak.label_value(), previous=mark)
+            # Another run of the task may have paused it with the same mark; keep that.
+            current = await asyncio.to_thread(deps.scheduled_task_store.get, task.id)
+            if current is None or current.state != "paused":
+                # Not paused: keep counting, so the next run tries again.
+                await save(streak.label_value(), previous=mark)
             return False
         message = error_message.strip()
         await recorder.finish(
