@@ -45,7 +45,17 @@ from omnigent.runner._entry import _apply_host_credential_sources
 from omnigent.server.bundles import validate_agent_bundle
 from omnigent.spec.parser import _parse_credential_proxy, _parse_os_env_sandbox
 from tests._helpers.egress_ca import prepare_isolated_egress_ca
-from tests._helpers.egress_h2 import h2_client_exchange, resolve_to_ips
+from tests._helpers.egress_h2 import (
+    h2_client_exchange,
+    resolve_to_ips,
+    unused_tcp_port,
+)
+from tests._helpers.egress_h2 import (
+    https_connect_request as _https_connect_request,
+)
+from tests._helpers.egress_h2 import (
+    plain_http_proxy_request as _plain_http_proxy_request,
+)
 from tests._helpers.egress_pki import (
     generate_mtls_ca,
     issue_mtls_leaf,
@@ -62,54 +72,6 @@ def _make_bundle(yaml_text: str) -> bytes:
         info.size = len(data)
         tar.addfile(info, io.BytesIO(data))
     return buf.getvalue()
-
-
-def _https_connect_request(
-    proxy_port: int,
-    connect_target: str,
-    server_hostname: str,
-    ca_bundle_path: Path,
-    request: bytes,
-) -> bytes:
-    sock = socket.create_connection(("127.0.0.1", proxy_port), timeout=10)
-    try:
-        sock.sendall(
-            f"CONNECT {connect_target} HTTP/1.1\r\nHost: {connect_target}\r\n\r\n".encode()
-        )
-        head = b""
-        while b"\r\n\r\n" not in head:
-            chunk = sock.recv(4096)
-            if not chunk:
-                break
-            head += chunk
-        if not head.startswith(b"HTTP/1.1 200"):
-            return head
-        ctx = ssl.create_default_context(cafile=str(ca_bundle_path))
-        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-        ctx.set_alpn_protocols(["http/1.1"])
-        tls = ctx.wrap_socket(sock, server_hostname=server_hostname)
-        try:
-            tls.sendall(request)
-            out = bytearray()
-            while chunk := tls.recv(4096):
-                out.extend(chunk)
-            return bytes(out)
-        finally:
-            tls.close()
-    finally:
-        sock.close()
-
-
-def _plain_http_proxy_request(proxy_port: int, request: bytes) -> bytes:
-    sock = socket.create_connection(("127.0.0.1", proxy_port), timeout=10)
-    try:
-        sock.sendall(request)
-        out = bytearray()
-        while chunk := sock.recv(4096):
-            out.extend(chunk)
-        return bytes(out)
-    finally:
-        sock.close()
 
 
 # ------------------------------------------------------------------
@@ -1336,10 +1298,7 @@ async def test_proxy_h2_upstream_dial_errors_and_goaway_and_reset(
     host = "grpc-err.internal.example.com"
 
     # 1. Upstream dial failure (connection refused on closed port) maps to 502 + grpc-status: 14.
-    closed_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    closed_sock.bind(("127.0.0.1", 0))
-    dead_port = closed_sock.getsockname()[1]
-    closed_sock.close()
+    dead_port = unused_tcp_port()
 
     proxy = EgressProxy(
         parse_rules([{"grpc": f"{host}:{dead_port}", "methods": ["pkg.Svc/*"]}]),

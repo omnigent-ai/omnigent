@@ -29,6 +29,66 @@ def resolve_to_ips(ips: Sequence[str]):
     return _fake_getaddrinfo
 
 
+def unused_tcp_port() -> int:
+    """Bind an ephemeral loopback port and close it so tests can exercise refused dials."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+    finally:
+        sock.close()
+
+
+def https_connect_request(
+    proxy_port: int,
+    connect_target: str,
+    server_hostname: str,
+    ca_bundle_path: Path,
+    request: bytes,
+) -> bytes:
+    """Send one HTTP/1.1 request over a CONNECT MITM TLS tunnel."""
+    sock = socket.create_connection(("127.0.0.1", proxy_port), timeout=10)
+    try:
+        sock.sendall(
+            f"CONNECT {connect_target} HTTP/1.1\r\nHost: {connect_target}\r\n\r\n".encode()
+        )
+        head = b""
+        while b"\r\n\r\n" not in head:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            head += chunk
+        if not head.startswith(b"HTTP/1.1 200"):
+            return head
+        ctx = ssl.create_default_context(cafile=str(ca_bundle_path))
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.set_alpn_protocols(["http/1.1"])
+        tls = ctx.wrap_socket(sock, server_hostname=server_hostname)
+        try:
+            tls.sendall(request)
+            out = bytearray()
+            while chunk := tls.recv(4096):
+                out.extend(chunk)
+            return bytes(out)
+        finally:
+            tls.close()
+    finally:
+        sock.close()
+
+
+def plain_http_proxy_request(proxy_port: int, request: bytes) -> bytes:
+    """Send one raw HTTP/1.1 request directly to the proxy TCP port."""
+    sock = socket.create_connection(("127.0.0.1", proxy_port), timeout=10)
+    try:
+        sock.sendall(request)
+        out = bytearray()
+        while chunk := sock.recv(4096):
+            out.extend(chunk)
+        return bytes(out)
+    finally:
+        sock.close()
+
+
 def h2_client_exchange(
     proxy_port: int,
     connect_target: str,
