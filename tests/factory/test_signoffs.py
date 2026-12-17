@@ -591,7 +591,7 @@ def test_configured_kind_policy_grid(board: tuple[FactoryRuntime, str]) -> None:
             assert not decision.may_land
 
 
-def test_configurable_sign_offs_journey(board: tuple[FactoryRuntime, str]) -> None:
+def test_configurable_sign_offs_journey(board: tuple[FactoryRuntime, str], db_uri: str) -> None:
     from omnigent.factory.project_settings import factory_settings
     from omnigent.factory.sign_off_config import sign_off_list
     from omnigent.factory.signoffs import land_gate
@@ -606,6 +606,13 @@ def test_configurable_sign_offs_journey(board: tuple[FactoryRuntime, str]) -> No
         "givers": {"managers": False, "people": [EDITOR]},
         "required_when_label": "privacy",
     }
+    from tests._helpers.statements import recorded_statements
+
+    extra_approver = "tail-approver@example.com"
+    project = factory.project(project_id)
+    assert project is not None
+    factory.access_provider.grant(project, extra_approver, LEVEL_READ, actor=OWNER)
+    custom["givers"]["people"].append(extra_approver)
     stale_editor = _caller(board, EDITOR)
     trigger_ticket = tickets.create_ticket(factory, _caller(board, OWNER), title="Policy race")[
         "id"
@@ -638,16 +645,31 @@ def test_configurable_sign_offs_journey(board: tuple[FactoryRuntime, str]) -> No
         factory.access_provider.grant(
             owner.project, f"early-{number:03}@example.com", LEVEL_READ, actor=OWNER
         )
-    assert EDITOR not in factory.project_members(owner.project, limit=ASK_MEMBERS_MAX)
-    ticket = tickets.create_ticket(
-        factory,
-        owner,
-        title="Private change",
-        labels=[{"key": "privacy"}, {"key": "needs-human", "value": "Privacy accepted?"}],
-    )["id"]
+    assert {EDITOR, extra_approver}.isdisjoint(
+        factory.project_members(owner.project, limit=ASK_MEMBERS_MAX)
+    )
+    with recorded_statements(db_uri) as statements:
+        ticket = tickets.create_ticket(
+            factory,
+            owner,
+            title="Private change",
+            labels=[
+                {"key": "kind", "value": "bug"},
+                {"key": "privacy"},
+                {"key": "needs-human", "value": "Privacy accepted?"},
+            ],
+        )["id"]
+    # One project-active witness, then one for each pre-lock and locked routing pass.
+    assert (
+        sum(
+            "FROM project_identities" in sql and "project_identities.id =" in sql
+            for sql in statements
+        )
+        == 3
+    )
     current = tickets.get_ticket(factory, owner, ticket)
     assert current["ask"]["reason"] == "privacy-ok"
-    assert set(current["ask"]["responders"]) == {EDITOR}
+    assert set(current["ask"]["responders"]) == {EDITOR, extra_approver}
     with pytest.raises(OmnigentError, match="configured approver"):
         tickets.update_ticket(factory, manager, ticket, add_labels=[{"key": "privacy-ok"}])
     with pytest.raises(OmnigentError, match="remove or change privacy"):

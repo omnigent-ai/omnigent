@@ -26,6 +26,7 @@ from omnigent.server.auth import LEVEL_READ, SharingMode, workspace_sharing_bloc
 from omnigent.stores.conversation_store import ConversationStore
 from omnigent.stores.project_store.access import (
     GRANTABLE_LEVELS,
+    MAX_LEVELS_BATCH,
     Grant,
     Page,
     ProjectAccessProvider,
@@ -126,6 +127,40 @@ class SharingPolicyProvider:
             # The owner is never capped on their own project.
             return level
         return self._project_level(level, factory_sharing_mode(self._state))
+
+    def member_levels(
+        self, project: Project, user_ids: Sequence[str], *, session: Session | None = None
+    ) -> dict[str, int]:
+        """Preserve live deployment caps on bounded provider member lookups."""
+        if len(user_ids) > MAX_LEVELS_BATCH:
+            raise ValueError(f"at most {MAX_LEVELS_BATCH} user ids per call")
+        mode = factory_sharing_mode(self._state)
+        wanted = list(
+            dict.fromkeys(
+                user for user in user_ids if user == project.user_id or mode != SharingMode.OFF
+            )
+        )
+        if not wanted:
+            return {}
+        reader = getattr(self.inner, "member_levels", None)
+        individual = getattr(self.inner, "level_in_transaction", None)
+        levels = (
+            reader(project, wanted, session=session)
+            if reader is not None
+            else {
+                user: individual(project, user, session=session)
+                if session is not None and individual is not None
+                else self.inner.level(project, user)
+                for user in wanted
+            }
+        )
+        return {
+            user: capped
+            for user, level in levels.items()
+            if user in wanted
+            and (capped := level if user == project.user_id else self._project_level(level, mode))
+            is not None
+        }
 
     def cleanup_level(self, project: Project, user_id: str | None) -> int | None:
         """Keep administrative sharing caps when cleanup ignores feature rollout flags."""

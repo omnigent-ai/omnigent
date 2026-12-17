@@ -97,10 +97,20 @@ def test_a_deployment_s_wider_read_only_set_is_the_cap(
     shares.grant(project, BOB, LEVEL_MANAGE, actor=ALICE)
     policy = _policy(db_uri, shares, MODES["read_only"])
 
+    from tests._helpers.statements import recorded_statements
+
+    with recorded_statements(db_uri) as statements:
+        assert policy.member_levels(project, [ALICE, BOB]) == {
+            ALICE: LEVEL_MANAGE,
+            BOB: LEVEL_EDIT,
+        }
+    assert sum("FROM project_identities" in sql for sql in statements) == 1
+    assert sum("FROM project_shares" in sql for sql in statements) == 1
     assert policy.level(project, BOB) == LEVEL_EDIT
     assert policy.levels([project.id], BOB) == {project.id: LEVEL_EDIT}
     with shares._session_immediate("check_locked_project_access") as session:
         assert policy.level_in_transaction(project, BOB, session=session) == LEVEL_EDIT
+        assert policy.member_levels(project, [BOB], session=session) == {BOB: LEVEL_EDIT}
     assert _granted(policy, project, LEVEL_EDIT) and not _granted(policy, project, LEVEL_MANAGE)
 
 
@@ -246,6 +256,14 @@ def test_lifting_the_cap_leaves_project_session_access_as_it_was(
     asked = [*sessions, uuid.uuid4().hex]
     inner = SqlProjectShareProvider(db_uri) if kind == "default" else _InjectedProvider(project)
     uncapped = _policy(db_uri, inner, MODES[mode], cap=_uncapped)
+    assert uncapped.member_levels(project, [ALICE, BOB]) == {ALICE: LEVEL_MANAGE, BOB: LEVEL_EDIT}
+    assert _policy(db_uri, inner, MODES[mode]).member_levels(project, [ALICE, BOB]) == {
+        ALICE: LEVEL_MANAGE,
+        BOB: LEVEL_READ,
+    }
+    assert _policy(db_uri, inner, MODES["off"]).member_levels(project, [ALICE, BOB]) == {
+        ALICE: LEVEL_MANAGE
+    }
 
     if mode == "restricted_read_only":
         expected = {sessions[0]: LEVEL_READ}
@@ -279,6 +297,7 @@ def test_an_unknown_project_level_gives_nothing_in_any_mode(
     policy = _policy(db_uri, _UnknownLevelProvider(project), MODES[mode], cap=cap)
 
     assert policy.level(project, BOB) is None
+    assert policy.member_levels(project, [ALICE, BOB]) == {ALICE: LEVEL_MANAGE}
     assert policy.levels([project.id], BOB) == {}
     assert policy.level(project, ALICE) == LEVEL_MANAGE
     with SqlProjectShareProvider(db_uri)._session_immediate(

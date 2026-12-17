@@ -1636,6 +1636,35 @@ class FactoryRuntime:
         )
         return level if level in GRANTABLE_LEVELS else None
 
+    def project_member_levels(
+        self, project: Project, user_ids: Sequence[str], *, session: Session | None = None
+    ) -> dict[str, int]:
+        """Resolve bounded named members while reusing provider authorization witnesses."""
+        if len(user_ids) > MAX_LEVELS_BATCH:
+            raise ValueError(f"at most {MAX_LEVELS_BATCH} user ids per call")
+        owners = {user: LEVEL_MANAGE for user in user_ids if user == project.user_id}
+        wanted = list(
+            dict.fromkeys(
+                user for user in user_ids if user != project.user_id and self._sharing_on_for(user)
+            )
+        )
+        if not wanted:
+            return owners
+        reader = getattr(self._access_provider, "member_levels", None)
+        levels = (
+            reader(project, wanted, session=session)
+            if reader is not None
+            else {user: self.project_level(project, user, session=session) for user in wanted}
+        )
+        return {
+            **owners,
+            **{
+                user: level
+                for user, level in levels.items()
+                if user in wanted and level in GRANTABLE_LEVELS
+            },
+        }
+
     def project_cleanup_level(self, project: Project, user_id: str | None) -> int | None:
         """Stored access for cleanup, independent of Factory flags and encrypted roles."""
         if project.user_id == user_id:

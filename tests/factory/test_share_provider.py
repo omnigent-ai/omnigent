@@ -133,6 +133,9 @@ def test_listings_page_by_key_and_skip_grants_that_dont_apply(
     with pytest.raises(ValueError):
         provider.levels([uuid.uuid4().hex] * (MAX_LEVELS_BATCH + 1), VIEWER)
     with pytest.raises(ValueError):
+        provider.member_levels(project, [VIEWER] * (MAX_LEVELS_BATCH + 1))
+    assert provider.member_levels(dark, [OWNER, VIEWER]) == {OWNER: LEVEL_MANAGE}
+    with pytest.raises(ValueError):
         provider.session_levels(VIEWER, [uuid.uuid4().hex] * (MAX_LEVELS_BATCH + 1))
     with pytest.raises(ValueError):
         provider.shared_with_me(VIEWER, after=None, limit=0)
@@ -227,6 +230,7 @@ def test_share_identity_is_exact_for_project_and_session_access(
     for scope, actual, wanted in [
         ("level", provider.level(project, user), expected),
         ("cleanup", provider.cleanup_level(project, user), expected),
+        ("members", provider.member_levels(project, [user]), {user: expected} if expected else {}),
         ("levels", provider.levels([project.id], user), shared),
         ("shared", provider.shared_with_me(user, after=None, limit=1).items, list(shared)),
         ("sessions", provider.session_levels(user, [conversation.id]), sessions),
@@ -267,6 +271,10 @@ def test_the_owners_manage_is_not_a_grant(
     # A stray stored row naming the owner neither lowers their MANAGE nor gets listed.
     _store_share(provider, project, OWNER, LEVEL_READ)
     assert provider.level(project, OWNER) == LEVEL_MANAGE
+    assert provider.member_levels(project, [OWNER, MANAGER]) == {
+        OWNER: LEVEL_MANAGE,
+        MANAGER: LEVEL_MANAGE,
+    }
     assert provider.levels([project.id], OWNER) == {}
     assert provider.shared_with_me(OWNER, after=None, limit=10).items == []
     assert [grant.user_id for grant in provider.grants(project, after=None, limit=10).items] == [

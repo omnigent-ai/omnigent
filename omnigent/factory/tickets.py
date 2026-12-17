@@ -711,15 +711,14 @@ def _reads(
     role_names: tuple[str, ...] = ()
     if NEEDS_HUMAN_LABEL in keys:
         members = factory.project_members(caller.project, limit=ASK_MEMBERS_MAX)
-        for person in {
+        named = {
             person
             for entry in sign_off_list(sign_off_policy(factory_settings(caller.project.config)))
             for person in entry.givers.people
-        } - members.keys():
-            if (
-                level := factory.project_level(caller.project, person, session=session)
-            ) is not None:
-                members[person] = level
+        } - members.keys()
+        members.update(
+            factory.project_member_levels(caller.project, sorted(named), session=session)
+        )
         role_names = tuple(project_roles(factory.identities, caller.project).names.values())
     acting_as = None
     triggers = {

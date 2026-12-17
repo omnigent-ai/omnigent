@@ -168,6 +168,48 @@ class SqlProjectShareProvider:
             return None
         return self.cleanup_level(project, user_id)
 
+    def member_levels(
+        self, project: Project, user_ids: Sequence[str], *, session: Session | None = None
+    ) -> dict[str, int]:
+        """Resolve bounded people using one shared Lead witness and one grant read."""
+        if len(user_ids) > MAX_LEVELS_BATCH:
+            raise ValueError(f"at most {MAX_LEVELS_BATCH} user ids per call")
+        result = {user: LEVEL_MANAGE for user in user_ids if user == project.user_id}
+        wanted = set(user_ids) - {project.user_id}
+        if not wanted or not factory_enabled(project.config):
+            return result
+
+        def read(connection: Session) -> dict[str, int]:
+            lead = connection.scalar(
+                select(SqlProjectIdentity.id).where(
+                    SqlProjectIdentity.workspace_id == current_workspace_id(),
+                    SqlProjectIdentity.project_id == project.id,
+                    SqlProjectIdentity.id == LEAD_IDENTITY_UUID,
+                )
+            )
+            if lead is None:
+                return result
+            rows = connection.scalars(
+                select(SqlProjectShare).where(
+                    SqlProjectShare.workspace_id == current_workspace_id(),
+                    SqlProjectShare.project_id == project.id,
+                    SqlProjectShare.user_id.in_(wanted),
+                )
+            )
+            return {
+                **result,
+                **{
+                    row.user_id: row.level
+                    for row in rows
+                    if row.user_id in wanted and row.level in GRANTABLE_LEVELS
+                },
+            }
+
+        if session is not None:
+            return read(session)
+        with self._session("resolve_project_member_levels") as connection:
+            return read(connection)
+
     def cleanup_level(self, project: Project, user_id: str | None) -> int | None:
         """Read an existing grant for cleanup without opening encrypted role data."""
         if project.user_id == user_id:
