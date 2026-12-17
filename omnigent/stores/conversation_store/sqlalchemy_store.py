@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 import uuid
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import asdict, fields, replace
 from itertools import batched
@@ -353,6 +353,51 @@ def _is_agent_output(item: NewConversationItem) -> bool:
 # bound keeps the archived-filter query's ``IN`` list small and caps the work a
 # pathological directory can impose on a delete. Hitting it answers "in use".
 _WORKSPACE_SHARER_SCAN_LIMIT = 32
+
+
+# Metadata columns read by ``get_conversation_fingerprints``: all but the
+# compressed blobs, the heartbeat stamp and deferred columns, which no list row
+# reads (a deferred column is also unloaded on a whole-row metadata read).
+_DEFERRED_METADATA_COLUMN_NAMES = {
+    prop.columns[0].name
+    for prop in SqlConversationMetadata.__mapper__.column_attrs
+    if prop.deferred
+}
+_FINGERPRINT_METADATA_COLUMNS = [
+    column
+    for column in SqlConversationMetadata.__table__.c
+    if column.name
+    not in {
+        "session_state",
+        "session_usage",
+        "inference_snapshot",
+        "terminal_launch_args",
+        "runner_last_seen",
+        *_DEFERRED_METADATA_COLUMN_NAMES,
+    }
+]
+
+
+def _conversation_fingerprint(
+    conversation_values: Iterable[object],
+    metadata_values: Iterable[object] | None,
+    labels: Iterable[tuple[str, str]],
+) -> object:
+    """
+    Combine one conversation's fingerprinted values into a comparable value.
+
+    :param conversation_values: Every ``conversations`` column value, in
+        table order.
+    :param metadata_values: The ``_FINGERPRINT_METADATA_COLUMNS`` values, in
+        that order, or ``None`` when the metadata row is missing.
+    :param labels: ``(key, value)`` label pairs in any order.
+    :returns: An opaque value compared with ``==``.
+    """
+    return (
+        tuple(conversation_values),
+        None if metadata_values is None else tuple(metadata_values),
+        tuple(sorted(labels)),
+    )
 
 
 class _RowCountResult(Protocol):
@@ -872,6 +917,10 @@ _SELECT_METADATA_ROW = select(*_row_columns(SqlConversationMetadata)).where(
     _CONVERSATION_METADATA.c.id == bindparam("conversation_id"),
 )
 _SELECT_METADATA_ROWS = select(*_row_columns(SqlConversationMetadata)).where(
+    _CONVERSATION_METADATA.c.workspace_id == bindparam("workspace_id"),
+    _CONVERSATION_METADATA.c.id.in_(bindparam("conversation_ids", expanding=True)),
+)
+_SELECT_FINGERPRINT_METADATA_ROWS = select(*_FINGERPRINT_METADATA_COLUMNS).where(
     _CONVERSATION_METADATA.c.workspace_id == bindparam("workspace_id"),
     _CONVERSATION_METADATA.c.id.in_(bindparam("conversation_ids", expanding=True)),
 )
@@ -2238,8 +2287,57 @@ class SqlAlchemyConversationStore(ConversationStore):
         :returns: Mapping ``{conversation_id: Conversation}`` for the
             ids that resolved to a row.
         """
+        rows, meta_by_id, labels_by_conv = self._load_conversation_rows(
+            conversation_ids, label_keys=label_keys
+        )
+        return {
+            row.id: _to_conversation(row, meta_by_id.get(row.id), labels_by_conv.get(row.id, {}))
+            for row in rows
+        }
+
+    def get_conversations_with_fingerprints(
+        self, conversation_ids: list[str]
+    ) -> dict[str, tuple[object, Conversation]]:
+        """
+        Load conversations with fingerprints taken from the same row reads.
+
+        See the abstract method for the contract.
+
+        :param conversation_ids: Conversation ids to fetch,
+            e.g. ``["conv_abc123"]``.
+        :returns: Mapping ``{conversation_id: (fingerprint, Conversation)}``;
+            ids without a row are omitted.
+        """
+        rows, meta_by_id, labels_by_conv = self._load_conversation_rows(conversation_ids)
+        result: dict[str, tuple[object, Conversation]] = {}
+        for row in rows:
+            meta = meta_by_id.get(row.id)
+            labels = labels_by_conv.get(row.id, {})
+            fingerprint = _conversation_fingerprint(
+                row,
+                None
+                if meta is None
+                else (getattr(meta, column.key) for column in _FINGERPRINT_METADATA_COLUMNS),
+                labels.items(),
+            )
+            result[row.id] = (fingerprint, _to_conversation(row, meta, labels))
+        return result
+
+    def _load_conversation_rows(
+        self, conversation_ids: list[str], *, label_keys: tuple[str, ...] | None = None
+    ) -> tuple[Sequence[Any], dict[str, Any], dict[str, dict[str, str]]]:
+        """
+        Read conversation, metadata and label rows for a batch of ids.
+
+        Core rows read by attribute like ORM rows, but have no deferred columns.
+
+        :param conversation_ids: Conversation ids to read; duplicates are
+            tolerated and empty input skips the database.
+        :param label_keys: Exact label keys to load; ``None`` loads all labels.
+        :returns: The conversation rows, metadata rows by id, and labels by id.
+        """
         if not conversation_ids:
-            return {}
+            return [], {}, {}
         workspace_id = current_workspace_id()
         with self._conv_session("get_conversations") as session:
             rows = session.execute(
@@ -2257,13 +2355,40 @@ class SqlAlchemyConversationStore(ConversationStore):
                     _SELECT_METADATA_ROWS,
                     {"workspace_id": workspace_id, "conversation_ids": [row.id for row in rows]},
                 ).all()
+        return rows, {meta.id: meta for meta in meta_rows}, labels_by_conv
+
+    def get_conversation_fingerprints(self, conversation_ids: list[str]) -> dict[str, object]:
+        """
+        Fingerprint conversations without reading or decoding their blobs.
+
+        Same three reads as :meth:`get_conversations` minus the metadata blob
+        columns. See the abstract method for the contract.
+
+        :param conversation_ids: Conversation ids to fingerprint,
+            e.g. ``["conv_abc123"]``.
+        :returns: Mapping ``{conversation_id: fingerprint}``; ids without a
+            row are omitted.
+        """
+        if not conversation_ids:
+            return {}
+        workspace_id = current_workspace_id()
+        with self._conv_session("get_conversation_fingerprints") as session:
+            rows = session.execute(
+                _SELECT_CONVERSATION_ROWS,
+                {"workspace_id": workspace_id, "conversation_ids": list(set(conversation_ids))},
+            ).all()
+            labels_by_conv = _fetch_labels_bulk(session, [row.id for row in rows])
+        if not rows:
+            return {}
+        with self._session("get_conversation_fingerprints") as meta_sess:
+            meta_rows = meta_sess.execute(
+                _SELECT_FINGERPRINT_METADATA_ROWS,
+                {"workspace_id": workspace_id, "conversation_ids": [row.id for row in rows]},
+            ).all()
         meta_by_id = {meta.id: meta for meta in meta_rows}
-        # Core rows read by attribute like ORM rows, but have no deferred columns.
         return {
-            row.id: _to_conversation(
-                cast(SqlConversation, row),
-                cast(SqlConversationMetadata | None, meta_by_id.get(row.id)),
-                labels_by_conv.get(row.id, {}),
+            row.id: _conversation_fingerprint(
+                row, meta_by_id.get(row.id), labels_by_conv.get(row.id, {}).items()
             )
             for row in rows
         }
