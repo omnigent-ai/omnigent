@@ -134,7 +134,8 @@ from omnigent.runner.session_instructions import (
     claim_instructions_publication,
     latest_session_instructions,
     latest_session_skills,
-    remember_given_instructions,
+    launch_session_instructions,
+    remember_launched_instructions,
 )
 from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
 from omnigent.spec.types import AgentSpec
@@ -2207,7 +2208,7 @@ async def _auto_create_opencode_terminal(
 
     # opencode 2.0 ignores config ``instructions``; the per-session global AGENTS.md is read.
     agents_md = _opencode_session_instructions_from_spec(agent_spec)
-    if (session_instructions := latest_session_instructions(session_id)) is not None:
+    if (session_instructions := launch_session_instructions(session_id)) is not None:
         agents_md = "\n\n".join(part for part in (agents_md, session_instructions) if part)
     instructions_path = write_opencode_instructions(xdg_config_home, agents_md)
     config = build_opencode_config(
@@ -4511,7 +4512,7 @@ async def _auto_create_devin_terminal(
     rule_is_live = write_devin_agent_rule(workspace_path, authored, session_id=session_id)
     preamble = (
         build_native_startup_instructions(None if rule_is_live else spec),
-        latest_session_instructions(session_id),
+        launch_session_instructions(session_id),
     )
     write_agent_instructions_preamble(bridge_dir, "\n\n".join(part for part in preamble if part))
     if rule_is_live:
@@ -8483,7 +8484,7 @@ async def _native_startup_instructions(
 
     Joins :func:`_native_startup_instructions_from_spec`, any launch notes (e.g.
     the routed spawn note), the memory guidance, and the session instructions the
-    server last sent for *session_id*, skipping empty parts.
+    server last sent for *session_id* with their update nonce note, skipping empty parts.
 
     :param agent_spec: The session's agent spec, or ``None``.
     :param server_client: The runner's client for the Omnigent server, used to
@@ -8511,7 +8512,7 @@ async def _native_startup_instructions(
         _native_startup_instructions_from_spec(agent_spec),
         *launch_notes,
         memory_guidance,
-        latest_session_instructions(session_id),
+        launch_session_instructions(session_id),
     ]
     return "\n\n".join(part for part in parts if part)
 
@@ -11417,7 +11418,7 @@ async def _auto_create_claude_terminal(
             await asyncio.to_thread(ClaudeDebugLogFollower(bridge_dir).close, session_id)
         raise
     # Recorded before the barrier await, so a cancelled launch keeps its record.
-    remember_given_instructions(session_id, given_project_instructions)
+    remember_launched_instructions(session_id, given_project_instructions, prompt=False)
     # Older in-flight publications to this bridge are skipped, so none can land after the launch.
     await to_thread_joined(
         advance_publication_barrier,

@@ -155,6 +155,11 @@ from omnigent.runtime.policies.builder import (
     load_session_usage_and_tree_usage,
 )
 from omnigent.runtime.policies.engine import PolicyEngine
+from omnigent.runtime.project_instructions_notice import (
+    CAP_PROJECT_INSTRUCTION_NOTICE,
+    normalize_person_text,
+    strip_instructions_update_content,
+)
 from omnigent.runtime.workflow import _find_spec_by_name
 from omnigent.scheduled_context import scheduled_run_scope
 from omnigent.server import session_live_state, shutdown_state
@@ -3894,6 +3899,18 @@ async def _persist_external_conversation_item_serialized(
         )
 
 
+# Stages of an input the runner may have led with a project-instructions notice.
+_NOTICE_DISPATCHED_STAGES = frozenset(
+    {
+        "forward_requested",
+        "forward_accepted",
+        "native_turn_started",
+        "native_turn_accepted",
+        "native_turn_completed",
+    }
+)
+
+
 async def _persist_external_conversation_item_unlocked(
     session_id: str,
     conv: Conversation,
@@ -3990,15 +4007,56 @@ async def _persist_external_conversation_item_unlocked(
         text = _message_text(item.data.content) or ""
         agent_message_candidate = body.data.get("agent_message_candidate") is True
         native_agent = _native_coding_agent_for_session(conv)
+        claude_commands = native_agent is not None and native_agent.harness == "claude-native"
+        router = get_server_runner_router()
+        # Such a runner neutralized the person's text and may have led it with a notice.
+        notice_runner = bool(
+            conv.runner_id
+            and router is not None
+            and router.runner_has_capability(conv.runner_id, CAP_PROJECT_INSTRUCTION_NOTICE)
+        )
+        text_normalizer = normalize_person_text if notice_runner else None
         matched = pending_inputs.resolve_matching_text(
             session_id,
             text,
             hold=True,
-            claude_commands=native_agent is not None and native_agent.harness == "claude-native",
+            claude_commands=claude_commands,
+            text_normalizer=text_normalizer,
             **({"report_ambiguity": True} if on_input_receipt is not None else {}),
         )
         drained = matched.matched
         match_method = matched.match_method
+        unmatched_notice = False
+        if drained is None and notice_runner:
+            stripped = strip_instructions_update_content(item.data.content)
+            if stripped is not item.data.content:
+                matched = pending_inputs.resolve_matching_text(
+                    session_id,
+                    _message_text(stripped) or "",
+                    hold=True,
+                    claude_commands=claude_commands,
+                    report_ambiguity=True,
+                    text_normalizer=text_normalizer,
+                )
+                drained = matched.matched
+                # Strip only for the one input already dispatched to the runner.
+                if (
+                    drained is not None
+                    and drained.stable_id is not None
+                    and drained.last_delivery_stage in _NOTICE_DISPATCHED_STAGES
+                    and matched.match_method in {"normalized_text", "attachment_normalized_text"}
+                ):
+                    match_method = matched.match_method
+                    item = item.model_copy(
+                        update={"data": item.data.model_copy(update={"content": stripped})}
+                    )
+                else:
+                    _restore_drained_inputs(
+                        session_id, [*matched.skipped, *matched.uncertain], drained
+                    )
+                    matched = pending_inputs.MatchedDrain(matched=None, skipped=[])
+                    drained = None
+                    unmatched_notice = True
         if agent_message_candidate:
             # Ambiguous markup can be direct terminal input. Only its exact
             # pending match is evidence of a web submission; preserve others.
@@ -4023,7 +4081,12 @@ async def _persist_external_conversation_item_unlocked(
             # message would brand everything queued in between undelivered.
             # Leave the older entries queued for a later mirror instead.
             held_older = [*matched.skipped, *matched.uncertain]
-        if drained is None and not agent_message_candidate and not _is_kiro_native_session(conv):
+        if (
+            drained is None
+            and not unmatched_notice
+            and not agent_message_candidate
+            and not _is_kiro_native_session(conv)
+        ):
             drained = pending_inputs.resolve_oldest(session_id, hold=True)
             if drained is not None:
                 match_method = "fifo_fallback"

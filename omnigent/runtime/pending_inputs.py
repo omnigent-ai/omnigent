@@ -113,7 +113,7 @@ import re
 import threading
 import time
 import uuid
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
@@ -1030,6 +1030,7 @@ def resolve_matching_text(
     shell_command: bool = False,
     claude_commands: bool = False,
     report_ambiguity: bool = False,
+    text_normalizer: Callable[[str], str] | None = None,
 ) -> MatchedDrain:
     """
     Drain through the first pending entry whose text matches ``text``.
@@ -1058,6 +1059,8 @@ def resolve_matching_text(
         when a later match jumps over them; see :func:`_is_command_entry`.
     :param report_ambiguity: Mark duplicate normalized matches in ``match_method``
         without changing normal queue consumption. This is checked under the queue lock.
+    :param text_normalizer: A transport's text transformation, applied to both the
+        mirror and each entry before the whitespace and attachment-marker comparisons.
     :param hold: Keep the matched and skipped entries in place, marked held,
         instead of removing them; the caller settles each with
         :func:`release` or :func:`restore`. Entries already held are skipped.
@@ -1070,7 +1073,11 @@ def resolve_matching_text(
         nothing carries this text (e.g. it was typed directly in the TUI).
         The matched entry is reported as such even when it was interrupted.
     """
-    exact_needle = _collapse_whitespace(text)
+
+    def comparable_text(value: str) -> str:
+        return _collapse_whitespace(text_normalizer(value) if text_normalizer else value)
+
+    exact_needle = comparable_text(text)
     if not exact_needle:
         return MatchedDrain(matched=None, skipped=[])
     with _lock:
@@ -1090,7 +1097,7 @@ def resolve_matching_text(
         texts = [
             _shell_command_text(entry.content)
             if shell_command
-            else _collapse_whitespace(_content_text(entry.content))
+            else comparable_text(_content_text(entry.content))
             for _pid, entry in ordered
         ]
         # Two passes. An exact (whitespace-collapsed) match first, so two
@@ -1109,10 +1116,7 @@ def resolve_matching_text(
                 attachments = 0 if shell_command else _attachment_count(entry.content)
                 if attachments == 0 or not texts[index]:
                     continue
-                if (
-                    _collapse_whitespace(_strip_generated_markers(text, attachments))
-                    == texts[index]
-                ):
+                if comparable_text(_strip_generated_markers(text, attachments)) == texts[index]:
                     marker_matches.append(index)
             match_index = _prefer_live(marker_matches, interrupted)
         if match_index is None:
@@ -1120,12 +1124,12 @@ def resolve_matching_text(
         if report_ambiguity:
             matches = 0
             for _pid, entry in candidates:
-                plain = _collapse_whitespace(_content_text(entry.content))
+                plain = comparable_text(_content_text(entry.content))
                 attachments = _attachment_count(entry.content)
                 if plain == exact_needle or (
                     attachments
                     and plain
-                    and _collapse_whitespace(_strip_generated_markers(text, attachments)) == plain
+                    and comparable_text(_strip_generated_markers(text, attachments)) == plain
                 ):
                     matches += 1
             if matches > 1:
@@ -1376,7 +1380,12 @@ def _is_command_entry(entry: _Entry, *, claude_commands: bool) -> bool:
         exit words; ``/``-led text counts for every harness.
     :returns: Whether the entry is such a command.
     """
-    text = _collapse_whitespace(_content_text(entry.content))
+    return is_command_text(_content_text(entry.content), claude_commands=claude_commands)
+
+
+def is_command_text(text: str, *, claude_commands: bool) -> bool:
+    """Whether *text* is a ``/`` command, or with *claude_commands* a ``!`` shell or exit word."""
+    text = _collapse_whitespace(text)
     if text.startswith("/"):
         return True
     return claude_commands and (text.startswith("!") or text.lower() in _CLAUDE_EXIT_WORDS)
