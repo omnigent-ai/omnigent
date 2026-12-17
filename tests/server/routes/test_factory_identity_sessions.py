@@ -5752,9 +5752,14 @@ async def test_restart_stopped_role_sandbox(
             hosts.heartbeat(old.host_id, observed_at=heartbeat)
         _registering_host(hosts)(invocation)
 
-    launcher = FakeSandboxLauncher(on_host_start=register, can_resume=True)
-    if state != "stop_when_archived":
-        monkeypatch.setattr(launcher, "stop_when_archived", None)
+    class ArchiveStoppingLauncher(FakeSandboxLauncher):
+        def stop_when_archived(self, *, owner: str, configured: bool) -> bool:
+            return True
+
+    launcher_type = (
+        ArchiveStoppingLauncher if state == "stop_when_archived" else FakeSandboxLauncher
+    )
+    launcher = launcher_type(on_host_start=register, can_resume=True)
     app.state.sandbox_config = ManagedSandboxDeployment.single(
         ManagedSandboxConfig(
             "https://sandbox.example.test",
@@ -5852,7 +5857,6 @@ async def test_restart_stopped_role_sandbox(
         )
     if state in {
         "offline",
-        "stop_when_archived",
         "release-fails",
         "release-raises",
         "cancel-release",

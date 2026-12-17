@@ -17,6 +17,7 @@ from omnigent.server.managed_hosts import (
     ManagedLaunchTracker,
     ManagedSandboxConfig,
     ManagedSandboxDeployment,
+    archive_stop_policy,
     launch_managed_host,
     managed_repo_labels,
     parse_repo_workspace,
@@ -112,6 +113,8 @@ async def test_stops_the_sandbox_of_its_only_session_and_the_next_message_resume
 
 async def test_leaves_the_sandbox_running_when_not_enabled(db_uri):
     fake, host_store, conversations, conv = await _archived_session_on_a_sandbox(db_uri)
+    host = host_store.get_host(conv.host_id)
+    assert archive_stop_policy(host, _deployment(fake, stop_on_archive=False)) is None
     assert await _stop(fake, host_store, conversations, conv, stop_on_archive=False) is False
     assert fake.stopped == []
 

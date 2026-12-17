@@ -230,6 +230,7 @@ from omnigent.onboarding.sandboxes.base import (
     OwnerCredentialMissingError,
     SandboxCapabilityError,
     SandboxGoneError,
+    SandboxLifecycle,
     resolve_managed_keepalive_interval_s,
 )
 from omnigent.onboarding.sandboxes.profiles import PROFILE_ID_PATTERN
@@ -5640,8 +5641,10 @@ def archive_stop_policy(
     if launcher is None or not launcher.capabilities.resume_stopped:
         return None
     configured = config.recorded(host.sandbox_provider).stop_on_archive
-    # Only archive runs the hook. A restart must allow for either outcome.
     decide = getattr(launcher, "stop_when_archived", None)
+    if getattr(decide, "__func__", None) is SandboxLifecycle.stop_when_archived:
+        decide = None
+    # Only archive runs provider overrides. A restart must allow for either outcome.
     if not configured and decide is None:
         return None
     return launcher, configured, decide
