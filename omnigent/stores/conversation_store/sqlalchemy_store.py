@@ -68,6 +68,7 @@ from omnigent.db.enum_codecs import (
     decode_session_live_status,
     encode_agent_kind,
     encode_conversation_kind,
+    encode_host_status,
     encode_item_status,
     encode_item_type,
     encode_policy_scope,
@@ -150,6 +151,7 @@ from omnigent.stores.conversation_store import (
     STARTUP_LABEL,
     STUCK_LABEL_KEY,
     STUCK_NOTIFIED_LABEL_KEY,
+    BoundedSessionOwner,
     ConcurrentLabelInsert,
     ConversationAlreadyExistsError,
     ConversationNotFoundError,
@@ -184,7 +186,13 @@ from omnigent.stores.conversation_store.overrides import (
 from omnigent.stores.conversation_store.overrides import (
     encode_session_overrides as _encode_session_overrides,
 )
-from omnigent.stores.host_store import delete_unused_host_in_session, lock_host_for_binding
+from omnigent.stores.host_store import (
+    HOST_LIVENESS_TTL_S,
+    delete_host_in_session,
+    delete_unused_host_in_session,
+    host_has_bindings_in_session,
+    lock_host_for_binding,
+)
 from omnigent.stores.sandbox_profile_store import (
     PROFILE_LABEL_KEYS,
     PROFILE_LABEL_PREFIX,
@@ -1428,6 +1436,18 @@ def _latest_message_items_query(
     )
 
 
+# Side chats and children read per run by a sandbox retirement; more refuses (fails closed).
+_SATELLITE_LIMIT = 100
+
+
+def _satellite_metadata_blocks(rows: Sequence[Any], now: int) -> bool:
+    """Whether a locked side-chat or child row has an approval or a fresh runner stamp."""
+    return any(
+        row.pending_elicitation_count or runner_seen_is_fresh(row.runner_last_seen, now)
+        for row in rows
+    )
+
+
 class SqlAlchemyConversationStore(ConversationStore):
     """
     SQLAlchemy-backed implementation of :class:`ConversationStore`.
@@ -2559,6 +2579,252 @@ class SqlAlchemyConversationStore(ConversationStore):
             examined=len(rows),
             next_after=ids[-1] if full_page else None,
         )
+
+    def retire_idle_run_sandbox(
+        self,
+        host_id: str,
+        *,
+        expected_host: Any,
+        conversation_id: str | None,
+        offline_before: int,
+        within_budget: Callable[[], bool] | None = None,
+    ) -> Any | None:
+        """
+        Tombstone a managed sandbox host that is offline, and unbind its run.
+
+        Retires only when the host, read under its row lock, is not live and its heartbeat is at
+        or before *offline_before*. The session and every side chat or child of it are refused
+        while one has a pending elicitation, a fresh runner stamp, or pending input, or while a
+        satellite has a satellite of its own. Other sessions and retained tasks bound to the host
+        also refuse.
+
+        Locks are taken in this order: the host row, the session's metadata row, the listed
+        side-chat rows, the listed child metadata rows (all main database), then the session's
+        conversation row, the listed child rows, and their pending input (conversation database).
+        The listed satellite rows are locked unconditionally, so a concurrent approval on one of
+        them waits for this decision. Runs through :func:`run_write_transaction`.
+
+        *within_budget* is checked immediately before the commit. When it is false, nothing is
+        written. The tombstone keeps the sandbox ids and clears every host binding in one commit,
+        so teardown responsibility is recorded before any provider call.
+
+        :param host_id: The run's sandbox host.
+        :param expected_host: The host snapshot the caller read; a replaced generation is refused.
+        :param conversation_id: The run's session, or ``None``.
+        :param offline_before: Epoch seconds; a heartbeat at or after this keeps the host.
+        :param within_budget: Returns whether the caller's time budget still holds.
+        :returns: The tombstone to terminate, or ``None``.
+        """
+        same_engine = self._conv_engine is self._engine
+
+        def attempt(main: Session) -> Any | None:
+            host = main.execute(
+                select(SqlHost)
+                .where(
+                    SqlHost.workspace_id == current_workspace_id(),
+                    SqlHost.host_id == host_id,
+                )
+                .with_for_update()
+            ).scalar_one_or_none()
+            if (
+                host is None
+                or host.deleted_at is not None
+                or host.sandbox_provider is None
+                or host.sandbox_provider != expected_host.sandbox_provider
+                or host.sandbox_id != expected_host.sandbox_id
+            ):
+                return None
+            now = now_epoch()
+            if host.status == encode_host_status("online") and host.updated_at >= (
+                now - HOST_LIVENESS_TTL_S
+            ):
+                return None
+            if host.updated_at > offline_before:
+                return None
+            side_chat_rows: list[Any] = []
+            child_ids: list[str] = []
+            child_rows: list[Any] = []
+            listed_ids: list[str] = []
+            if conversation_id is not None:
+                parent = main.execute(
+                    select(
+                        SqlConversationMetadata.pending_elicitation_count,
+                        SqlConversationMetadata.runner_last_seen,
+                    )
+                    .where(
+                        SqlConversationMetadata.workspace_id == current_workspace_id(),
+                        SqlConversationMetadata.id == conversation_id,
+                    )
+                    .with_for_update()
+                ).one_or_none()
+                if parent is not None and _satellite_metadata_blocks([parent], now):
+                    return None
+                # Locks every listed side chat's metadata row, whatever its state.
+                side_chat_rows = list(
+                    main.execute(
+                        select(
+                            SqlConversationMetadata.id,
+                            SqlConversationMetadata.pending_elicitation_count,
+                            SqlConversationMetadata.runner_last_seen,
+                        )
+                        .where(
+                            SqlConversationMetadata.workspace_id == current_workspace_id(),
+                            SqlConversationMetadata.side_chat_parent_id == conversation_id,
+                        )
+                        .limit(_SATELLITE_LIMIT + 1)
+                        .with_for_update()
+                    )
+                )
+                if len(side_chat_rows) > _SATELLITE_LIMIT:
+                    return None
+                # Child ids are read without a lock here, and verified under the conversation lock
+                # below. Their metadata rows are locked in the main database now.
+                hint = (
+                    nullcontext(main)
+                    if same_engine
+                    else self._conv_session("list_retirement_children")
+                )
+                with hint as hint_session:
+                    child_ids = list(
+                        hint_session.scalars(
+                            select(SqlConversation.id)
+                            .where(
+                                SqlConversation.workspace_id == current_workspace_id(),
+                                SqlConversation.parent_conversation_id == conversation_id,
+                            )
+                            .limit(_SATELLITE_LIMIT + 1)
+                        )
+                    )
+                if len(child_ids) > _SATELLITE_LIMIT:
+                    return None
+                if child_ids:
+                    child_rows = list(
+                        main.execute(
+                            select(
+                                SqlConversationMetadata.id,
+                                SqlConversationMetadata.pending_elicitation_count,
+                                SqlConversationMetadata.runner_last_seen,
+                            )
+                            .where(
+                                SqlConversationMetadata.workspace_id == current_workspace_id(),
+                                SqlConversationMetadata.id.in_(child_ids),
+                            )
+                            .with_for_update()
+                        )
+                    )
+                satellite_rows = [*side_chat_rows, *child_rows]
+                if _satellite_metadata_blocks(satellite_rows, now):
+                    return None
+                listed_ids = [row.id for row in satellite_rows]
+                if listed_ids and (
+                    main.scalar(
+                        select(SqlConversationMetadata.id)
+                        .where(
+                            SqlConversationMetadata.workspace_id == current_workspace_id(),
+                            SqlConversationMetadata.side_chat_parent_id.in_(listed_ids),
+                        )
+                        .limit(1)
+                        .with_for_update()
+                    )
+                    is not None
+                ):
+                    return None
+            conversation_context = (
+                nullcontext(main)
+                if same_engine
+                else self._conv_session_immediate("retire_idle_run_sandbox")
+            )
+            with conversation_context as conv_session:
+                if conversation_id is not None:
+                    conv_session.execute(
+                        select(SqlConversation.id)
+                        .where(
+                            SqlConversation.workspace_id == current_workspace_id(),
+                            SqlConversation.id == conversation_id,
+                        )
+                        .with_for_update()
+                    ).one_or_none()
+                    # Side chats and children are locked by primary key, in id order, before the
+                    # pending-input checks. An append to one of them locks only its own row.
+                    if listed_ids:
+                        list(
+                            conv_session.scalars(
+                                select(SqlConversation.id)
+                                .where(
+                                    SqlConversation.workspace_id == current_workspace_id(),
+                                    SqlConversation.id.in_(sorted(listed_ids)),
+                                )
+                                .order_by(SqlConversation.id)
+                                .with_for_update()
+                            )
+                        )
+                    pending = conv_session.scalar(
+                        select(SqlConversationItem.id)
+                        .where(
+                            SqlConversationItem.workspace_id == current_workspace_id(),
+                            SqlConversationItem.conversation_id == conversation_id,
+                            SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
+                        )
+                        .limit(1)
+                        .with_for_update()
+                    )
+                    if pending is not None:
+                        return None
+                    locked_child_ids = list(
+                        conv_session.scalars(
+                            select(SqlConversation.id)
+                            .where(
+                                SqlConversation.workspace_id == current_workspace_id(),
+                                SqlConversation.parent_conversation_id == conversation_id,
+                            )
+                            .limit(_SATELLITE_LIMIT + 1)
+                            .with_for_update()
+                        )
+                    )
+                    # A child added after the unlocked read is not in the locked set: refuse.
+                    if set(locked_child_ids) != set(child_ids):
+                        return None
+                    if listed_ids:
+                        if (
+                            conv_session.scalar(
+                                select(SqlConversationItem.conversation_id)
+                                .where(
+                                    SqlConversationItem.workspace_id == current_workspace_id(),
+                                    SqlConversationItem.conversation_id.in_(listed_ids),
+                                    SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
+                                )
+                                .limit(1)
+                                .with_for_update()
+                            )
+                            is not None
+                        ):
+                            return None
+                        if (
+                            conv_session.scalar(
+                                select(SqlConversation.id)
+                                .where(
+                                    SqlConversation.workspace_id == current_workspace_id(),
+                                    SqlConversation.parent_conversation_id.in_(listed_ids),
+                                )
+                                .limit(1)
+                                .with_for_update()
+                            )
+                            is not None
+                        ):
+                            return None
+                if host_has_bindings_in_session(
+                    main, host, except_conversation_id=conversation_id
+                ):
+                    return None
+                if within_budget is not None and not within_budget():
+                    main.rollback()
+                    return None
+                tombstone = delete_host_in_session(main, host)
+                # Commit while the conversation locks are still held.
+                main.commit()
+                return tombstone
+
+        return run_write_transaction(self._session_immediate, "retire_idle_run_sandbox", attempt)
 
     def list_side_chat_ids(
         self,
@@ -3714,6 +3980,43 @@ class SqlAlchemyConversationStore(ConversationStore):
         """
         owner = self.get_session_owner_authority(conversation_id, owner_only=owner_only)
         return owner.user_id if owner is not None else None
+
+    def get_session_owner_bounded(self, conversation_id: str) -> BoundedSessionOwner:
+        from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_PUBLIC
+
+        max_grants = 100
+        grants = (
+            select(SqlSessionPermission.user_id, SqlSessionPermission.level)
+            .where(SqlSessionPermission.workspace_id == current_workspace_id())
+            .where(SqlSessionPermission.conversation_id == conversation_id)
+            .order_by(SqlSessionPermission.user_id)
+            .limit(max_grants + 1)
+            .subquery()
+        )
+        query = select(grants.c.user_id, grants.c.level, SqlUser.deleted_at).outerjoin(
+            SqlUser,
+            and_(
+                SqlUser.workspace_id == current_workspace_id(),
+                SqlUser.id == grants.c.user_id,
+            ),
+        )
+        with self._session("select_session_owner_bounded") as session:
+            rows = session.execute(query).all()
+        if len(rows) > max_grants:
+            return BoundedSessionOwner(user_id=None, complete=False)
+        return BoundedSessionOwner(
+            user_id=next(
+                (
+                    row.user_id
+                    for row in rows
+                    if row.level >= LEVEL_OWNER
+                    and row.user_id != RESERVED_USER_PUBLIC
+                    and row.deleted_at is None
+                ),
+                None,
+            ),
+            complete=True,
+        )
 
     def get_session_owner_authority(
         self, conversation_id: str, *, owner_only: bool = False
@@ -5855,23 +6158,22 @@ class SqlAlchemyConversationStore(ConversationStore):
                 # EITHER the first-class membership (metadata.project_id → the
                 # owner's project of that name) OR the legacy ``omni_project``
                 # label. The label is colocated on the AP DB (inline subquery);
-                # projects + metadata are on the Omnigent DB, so member ids are
-                # resolved there first, then combined with the label subquery.
+                # projects + metadata are on the Omnigent DB.
                 label_filed = select(SqlConversationLabel.conversation_id).where(
                     SqlConversationLabel.workspace_id == current_workspace_id(),
                     SqlConversationLabel.key == PROJECT_LABEL_KEY,
                 )
                 if project == "":
-                    # Unfiled: no first-class membership AND no label.
+                    # Unfiled: probe each candidate's keys instead of building
+                    # exclusion lists for every filed session in the workspace.
                     first_class_stmt = select(SqlConversationMetadata.id).where(
                         SqlConversationMetadata.workspace_id == current_workspace_id(),
                         SqlConversationMetadata.project_id.is_not(None),
                     )
                     if self._conv_engine is self._engine:
-                        # Single-DB: metadata is colocated with conversations, so
-                        # push the exclusion down as a NOT IN subquery — no need to
-                        # pull every filed id into Python.
-                        first_class_filed: Any = first_class_stmt
+                        filed: ColumnElement[bool] = first_class_stmt.where(
+                            SqlConversationMetadata.id == SqlConversation.id
+                        ).exists()
                     else:
                         # Split-DB: metadata lives elsewhere, so prefetch the ids.
                         # Bound to qualifying_ids (when permission-scoped) so the
@@ -5881,11 +6183,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                                 SqlConversationMetadata.id.in_(qualifying_ids)
                             )
                         with self._session("list_conversations") as meta_sess:
-                            first_class_filed = list(meta_sess.execute(first_class_stmt).scalars())
-                    stmt = stmt.where(
-                        SqlConversation.id.not_in(first_class_filed),
-                        SqlConversation.id.not_in(label_filed),
-                    )
+                            filed_ids = list(meta_sess.execute(first_class_stmt).scalars())
+                        filed = SqlConversation.id.in_(filed_ids)
+                    labelled = label_filed.where(
+                        SqlConversationLabel.conversation_id == SqlConversation.id
+                    ).exists()
+                    stmt = stmt.where(~filed, ~labelled)
                 else:
                     # Resolve the owner's project of this name → its member ids
                     # (one join). No such project yields an empty match, so the

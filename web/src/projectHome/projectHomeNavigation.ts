@@ -25,6 +25,17 @@ export function projectLeadHomePath(projectName: string, projectId?: string): st
   return `${path}?${projectOpenLeadSearch(new URLSearchParams(query))}`;
 }
 
+/** Without a session the board resolves the Lead request or offers recovery in Team. */
+export function projectLeadLandingPath(
+  projectName: string,
+  projectId: string,
+  sessionId: string | undefined,
+  projectKanban: boolean,
+): string | null {
+  if (sessionId) return `/c/${encodeURIComponent(sessionId)}`;
+  return projectKanban ? projectLeadHomePath(projectName, projectId) : null;
+}
+
 /** A relative link that opens a session in the project home's side panel. */
 export function projectSessionPanelSearch(sessionId: string): string {
   return `?${new URLSearchParams({ [PROJECT_PANEL_SESSION_PARAM]: sessionId })}`;

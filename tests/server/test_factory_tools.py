@@ -66,7 +66,7 @@ pytestmark = pytest.mark.asyncio
 #: How a native harness names a Factory tool.
 NATIVE_PREFIX = f"mcp__omnigent__{FACTORY_MCP_SERVICE}__"
 #: The owner-in-person identity actions no tool may offer.
-OWNER_IN_PERSON = ("delete", "retire", "restore", "router", "reviewer")
+OWNER_IN_PERSON = ("delete", "retire", "restore", "router")
 SHA = "0123456789abcdef0123456789abcdef01234567"
 
 
@@ -148,6 +148,8 @@ async def test_tool_names_fit_native_harnesses_and_leave_owner_actions_out() -> 
         assert re.fullmatch(r"[a-z][a-z_]*", name) and not name.startswith("sys_"), name
         assert len(NATIVE_PREFIX + name) <= 64, name
         assert not any(action in name for action in OWNER_IN_PERSON), name
+    # Choosing reviewers stays a person's too, but for the Lead's one first choice.
+    assert [name for name in names if "reviewer" in name] == ["reviewer_set"]
     for tool in TOOLS:
         if tool.name.startswith("identity_") and tool.name != "identity_session":
             text = tool.description + json.dumps(tool.arguments.model_json_schema())
@@ -198,6 +200,27 @@ async def test_gated_off_sessions_are_offered_no_tools_and_run_no_factory_query(
     assert listed.status_code == (403 if features else 404)
     assert not any(table in statement for statement in statements for table in FACTORY_TABLES)
     assert not any(re.search(r"\b(files|comments)\b", statement) for statement in statements)
+
+
+@pytest.mark.parametrize("cap", [None, LEVEL_EDIT], ids=["uncapped", "capped"])
+async def test_a_gateway_mounted_with_factory_off_still_refuses_every_call(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    cap: int | None,
+) -> None:
+    """A deployment that turns Factory on per request mounts the gateway at build; each
+    call is still refused while Factory is off for the project's owner."""
+    client = client_for("", mount_factory_gateway=True)
+    _with_tools(client, db_uri)
+    project_id, _identity = await _project_with_identity(client, db_uri, factory_on=True)
+    with recorded_statements(db_uri) as statements:
+        agent = await _created_session(client, db_uri, project_id, cap)
+        listed = await _rpc(client, agent, "tools/list")
+        called = await _rpc(client, agent, "tools/call", {"name": "ticket_list", "arguments": {}})
+    assert any(route.path == "/v1/factory/mcp" for route in client._transport.app.routes)
+    assert listed.status_code == 403, listed.text
+    assert called.status_code == 403, called.text
+    assert not any(table in statement for statement in statements for table in FACTORY_TABLES)
 
 
 async def test_tools_call_the_board_in_process_as_the_session(

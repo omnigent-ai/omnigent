@@ -396,7 +396,7 @@ async def test_a_shared_project_is_readable_without_its_defaults_but_not_writabl
     assert [response.status_code for response in writes] == [404, 404]
     assert renamed.status_code == 200, renamed.text
     assert [(entry["id"], "shared" in entry, entry["config"]) for entry in owned] == [
-        (project_id, False, {"factory": {"enabled": True}})
+        (project_id, False, {"factory": {"enabled": True, "reviewer_choice_open": True}})
     ]
 
 

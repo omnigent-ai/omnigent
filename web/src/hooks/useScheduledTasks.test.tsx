@@ -13,6 +13,7 @@ import { TICK_MS } from "./useNow";
 import {
   hasUnsettledRun,
   SCHEDULED_TASKS_KEY,
+  SHARED_SCHEDULED_TASKS_KEY,
   scheduledTaskKey,
   scheduledTaskRunsKey,
   useCloneScheduledTask,
@@ -120,6 +121,69 @@ describe("useScheduledTasks", () => {
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
     expect(result.current.data).toEqual([TASK]);
   });
+
+  it("pauses off the owner's tab and refreshes a stale list as soon as it returns", async () => {
+    vi.useFakeTimers();
+    try {
+      const { wrapper } = makeWrapper();
+      const { result, rerender } = renderHook(useScheduledTasks, {
+        wrapper,
+        initialProps: { active: true },
+      });
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      expect(result.current.data).toEqual([TASK]);
+      rerender({ active: false });
+      vi.mocked(api.listScheduledTasks).mockResolvedValue([]);
+      await act(() => vi.advanceTimersByTimeAsync(5 * 60_000));
+      expect(api.listScheduledTasks).toHaveBeenCalledTimes(1);
+
+      rerender({ active: true });
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      expect(api.listScheduledTasks).toHaveBeenCalledTimes(2);
+      expect(result.current.data).toEqual([]);
+      await act(() => vi.advanceTimersByTimeAsync(60_000));
+      expect(api.listScheduledTasks).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("loads a missing list for the guide without keeping its poll alive", async () => {
+    vi.useFakeTimers();
+    try {
+      const { wrapper } = makeWrapper();
+      const { result, rerender } = renderHook(useScheduledTasks, {
+        wrapper,
+        initialProps: { active: false, loadIfMissing: false },
+      });
+      await act(() => vi.advanceTimersByTimeAsync(2 * 60_000));
+      expect(api.listScheduledTasks).not.toHaveBeenCalled();
+      rerender({ active: false, loadIfMissing: true });
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      expect(result.current.data).toEqual([TASK]);
+      await act(() => vi.advanceTimersByTimeAsync(2 * 60_000));
+      expect(api.listScheduledTasks).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reuses a fresh list on a quick return unless it was invalidated", async () => {
+    const { wrapper, queryClient } = makeWrapper();
+    queryClient.setQueryData(SCHEDULED_TASKS_KEY, []);
+    const { result, rerender } = renderHook(useScheduledTasks, {
+      wrapper,
+      initialProps: { active: false },
+    });
+    rerender({ active: true });
+    expect(api.listScheduledTasks).not.toHaveBeenCalled();
+    rerender({ active: false });
+    await queryClient.invalidateQueries({ queryKey: SCHEDULED_TASKS_KEY });
+    expect(api.listScheduledTasks).not.toHaveBeenCalled();
+    rerender({ active: true });
+    await waitFor(() => expect(result.current.data).toEqual([TASK]));
+    expect(api.listScheduledTasks).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("useSharedScheduledTasks", () => {
@@ -138,10 +202,10 @@ describe("useSharedScheduledTasks", () => {
     const { wrapper } = makeWrapper();
     const { result } = renderHook(() => useSharedScheduledTasks(true), { wrapper });
     await waitFor(() => expect(result.current.hasNextPage).toBe(true));
-    expect(api.listSharedScheduledTasks).toHaveBeenLastCalledWith(null);
+    expect(api.listSharedScheduledTasks).toHaveBeenLastCalledWith(null, expect.any(AbortSignal));
     await act(() => result.current.fetchNextPage());
     await waitFor(() => expect(result.current.hasNextPage).toBe(false));
-    expect(api.listSharedScheduledTasks).toHaveBeenLastCalledWith("st_0");
+    expect(api.listSharedScheduledTasks).toHaveBeenLastCalledWith("st_0", expect.any(AbortSignal));
     expect(result.current.data?.pages.flatMap((page) => page.tasks)).toEqual([SHARED]);
 
     const detail = renderHook(() => useScheduledTask("st_shared"), { wrapper });
@@ -154,6 +218,64 @@ describe("useSharedScheduledTasks", () => {
     const { wrapper } = makeWrapper();
     renderHook(() => useSharedScheduledTasks(false), { wrapper });
     expect(api.listSharedScheduledTasks).not.toHaveBeenCalled();
+  });
+
+  it("stops paging an abandoned poll and refreshes the retained list on return", async () => {
+    vi.useFakeTimers();
+    const visibility = vi.spyOn(document, "visibilityState", "get");
+    const list = vi.mocked(api.listSharedScheduledTasks);
+    try {
+      const { queryClient, wrapper } = makeWrapper();
+      const pageParams = [null, "st_1", "st_2", "st_3", "st_4"];
+      const pages = pageParams.map((_, index) => ({
+        tasks: [{ ...SHARED, id: `st_${index + 1}` }],
+        nextCursor: pageParams[index + 1] ?? null,
+      }));
+      queryClient.setQueryData(SHARED_SCHEDULED_TASKS_KEY, { pages, pageParams });
+      let release!: () => void;
+      const pending = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      list.mockImplementation(async (after) => {
+        await pending;
+        return { ...pages[pageParams.indexOf(after)], tasks: [] };
+      });
+      const tab = renderHook(useSharedScheduledTasks, { wrapper, initialProps: true });
+      const panel = renderHook(() => useSharedScheduledTasks(true), { wrapper });
+      await act(() => vi.advanceTimersByTimeAsync(60_000));
+      expect(list).toHaveBeenCalledTimes(1);
+
+      const [, signal] = list.mock.calls[0];
+      tab.rerender(false);
+      expect(signal?.aborted).toBe(false);
+      panel.unmount();
+      expect(signal?.aborted).toBe(true);
+      // A buffered first page can still arrive after the last reader leaves.
+      release();
+      await act(() => vi.advanceTimersByTimeAsync(60_000));
+      expect(list).toHaveBeenCalledTimes(1);
+      expect(queryClient.getQueryData(SHARED_SCHEDULED_TASKS_KEY)).toEqual({ pages, pageParams });
+
+      list
+        .mockReset()
+        .mockResolvedValueOnce({ tasks: [], nextCursor: "new" })
+        .mockResolvedValue({ tasks: [SHARED], nextCursor: null });
+      tab.rerender(true);
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      expect(list.mock.calls.map(([after]) => after)).toEqual([null, "new"]);
+      expect(tab.result.current.data?.pages.flatMap((page) => page.tasks)).toEqual([SHARED]);
+
+      visibility.mockReturnValue("hidden");
+      await act(() => vi.advanceTimersByTimeAsync(60_000));
+      expect(list).toHaveBeenCalledTimes(2);
+      visibility.mockReturnValue("visible");
+      await act(() => vi.advanceTimersByTimeAsync(60_000));
+      expect(list).toHaveBeenCalledTimes(3);
+    } finally {
+      list.mockReset();
+      visibility.mockRestore();
+      vi.useRealTimers();
+    }
   });
 });
 

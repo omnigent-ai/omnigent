@@ -76,6 +76,7 @@ from omnigent.harness_plugins import (
     model_env_keys,
     spawn_env_builders,
 )
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.inner.databricks_executor import DatabricksAuthError
 from omnigent.inner.executor import NativeTurnAcceptance
 from omnigent.llms.errors import detect_request_size_overflow
@@ -191,10 +192,17 @@ from omnigent.runner.session_init_protocol import (
     parse_runner_session_init_envelope,
 )
 from omnigent.runner.session_instructions import (
+    claim_instructions_publication,
+    deliver_in_claim_order,
     forget_session_instructions,
+    latest_session_instructions,
     latest_session_skills,
+    mark_delivery_unresolved,
+    remember_given_instructions,
+    remember_pending_instructions,
     remember_session_instructions,
     remember_session_skills,
+    session_instructions_update,
 )
 from omnigent.runner.sign_in_watch import build_sign_in_watch
 from omnigent.runner.subagent_recovery import build_subagent_recovery
@@ -6349,6 +6357,7 @@ def create_runner_app(
         await_notify: bool = False,
         session_labels: Mapping[str, str] | None = None,
         effective_spec_entry: _SpecEntry | None = None,
+        memory_suppressed: bool | None = None,
     ) -> None:
         import json as _json
 
@@ -6377,7 +6386,11 @@ def create_runner_app(
             # Keep it: once resolution recovers, the resolved spec differs
             # from the stored one and the relay rebuilds then.
             binding = _session_comment_relays.get(session_id)
-            if binding is not None and binding.workflows_enabled == workflows_enabled:
+            if (
+                binding is not None
+                and binding.workflows_enabled == workflows_enabled
+                and (memory_suppressed is None or binding.memory_suppressed == memory_suppressed)
+            ):
                 return
             spec_entry = binding.spec_entry if binding is not None else None
 
@@ -6410,12 +6423,20 @@ def create_runner_app(
         # can reassign it independently — the terminal-launch and per-harness
         # startup paths — all pass a bridge hint and take the branch below.
         current = _session_comment_relays.get(session_id)
+        if memory_suppressed is None:
+            cached_spec = _unwrap_spec_entry(spec_entry)
+            memory_suppressed = (
+                current.memory_suppressed
+                if current is not None
+                else bool(cached_spec is not None and cached_spec.memory_opted_out)
+            )
         if (
             current is not None
             and current.spec_entry is spec_entry
             and current.workflows_enabled == workflows_enabled
             and current.routing_available == routing_stamp()
             and current.host_chrome == host_chrome
+            and current.memory_suppressed == memory_suppressed
             and known_bridge_dir is None
         ):
             return
@@ -6440,6 +6461,7 @@ def create_runner_app(
             and current.workflows_enabled == workflows_enabled
             and current.routing_available == routing_stamp()
             and current.host_chrome == host_chrome
+            and current.memory_suppressed == memory_suppressed
             and current.bridge_dir == bridge_dir
         ):
             return
@@ -6451,6 +6473,16 @@ def create_runner_app(
         from omnigent.spec.types import MEMORY_TOOL_NAMES
 
         relay_spec = _unwrap_spec_entry(spec_entry)
+        if relay_spec is not None:
+            from omnigent.memory_availability import (
+                with_authored_memory_tools,
+                without_memory_tools,
+            )
+
+            if memory_suppressed:
+                relay_spec = without_memory_tools(relay_spec)
+            elif relay_spec.memory_opted_out and relay_spec.memory_preference_available:
+                relay_spec = with_authored_memory_tools(relay_spec)
         relay_routing = routing_stamp()
         relay_schemas: list[_JsonObject] = filter_workflow_tool_schemas(
             build_native_relay_tool_schemas(relay_spec),
@@ -6486,6 +6518,7 @@ def create_runner_app(
                 and current.workflows_enabled == workflows_enabled
                 and current.routing_available == routing_stamp()
                 and current.host_chrome == host_chrome
+                and current.memory_suppressed == memory_suppressed
                 and current.bridge_dir == bridge_dir
             ):
                 return
@@ -6635,6 +6668,7 @@ def create_runner_app(
             spec_entry=spec_entry,
             bridge_dir=bridge_dir,
             workflows_enabled=workflows_enabled,
+            memory_suppressed=memory_suppressed,
             routing_available=relay_routing,
             host_chrome=host_chrome,
         )
@@ -7780,6 +7814,51 @@ def create_runner_app(
             if not _owns_live_turn():
                 return
             event_body = _wrap_as_message_event(_instr_body)
+            instructions_update = None
+            given_instructions = None
+            if harness_name == "claude-native" and body.get("role", "user") == "user":
+                given_instructions = latest_session_instructions(conv_id)
+                instructions_update = session_instructions_update(conv_id)
+                if instructions_update:
+                    from omnigent.harnesses.claude_native.bridge import (
+                        BRIDGE_DIR_ENV_VAR,
+                        bridge_dir_for_bridge_id,
+                    )
+
+                    bridge_dir = Path(
+                        (spawn_env or {}).get(BRIDGE_DIR_ENV_VAR)
+                        or bridge_dir_for_bridge_id(conv_id)
+                    )
+                    # Unresolved until the write returns, so a cancelled or failed write retries.
+                    mark_delivery_unresolved(conv_id)
+                    publication = claim_instructions_publication()
+                    try:
+                        # Joined, so a cancelled turn keeps its slot until the write lands.
+                        await to_thread_joined(
+                            deliver_in_claim_order,
+                            bridge_dir,
+                            given_instructions,
+                            publication=publication,
+                        )
+                    except asyncio.CancelledError:
+                        # Nothing reached the harness, so no finalizer will settle this turn.
+                        if _owns_live_turn():
+                            _on_proxy_stream_end(
+                                conv_id, owner_response_id=_response_id, cancelled=True
+                            )
+                        raise
+                    except OSError:
+                        _logger.warning(
+                            "Could not deliver changed project instructions for session=%s",
+                            conv_id,
+                            exc_info=True,
+                            extra={"session_id": conv_id},
+                        )
+                        instructions_update = None
+                    else:
+                        remember_pending_instructions(conv_id, given_instructions)
+            if not _owns_live_turn():
+                return
             _inject_mcp_schemas(event_body, _mcp_schemas)
             _response_data: _JsonObject = {}
             _terminal_response_type: str | None = None
@@ -7848,6 +7927,14 @@ def create_runner_app(
                     _held_refusal = None
                 if lifecycle_event is not None:
                     _publish_event(conv_id, lifecycle_event)
+                if (
+                    instructions_update
+                    and _terminal_response_type == "response.completed"
+                    and not cancelled
+                    and lifecycle_error is None
+                    and _stream_failed_error is None
+                ):
+                    remember_given_instructions(conv_id, given_instructions)
                 _on_proxy_stream_end(
                     conv_id,
                     error=lifecycle_error
@@ -9613,10 +9700,17 @@ def create_runner_app(
             pi_dialog = str(_data.get("elicitation_id", "")).startswith("elicit_pi_")
             # MCP form verdicts belong to the awaiting tool, including stale replies.
             claude_mcp_form = str(_data.get("elicitation_id", "")).startswith("elicit_claude_mcp_")
+            # Declining hook trust continues the Codex session without the hooks.
+            codex_hook_review = str(_data.get("elicitation_id", "")).startswith(
+                "elicit_codex_hooks_"
+            )
             if (
                 _elicit_action == "decline"
                 and not answer_by_message
-                and (runner_owned_approval or not (pi_dialog or claude_mcp_form))
+                and (
+                    runner_owned_approval
+                    or not (pi_dialog or claude_mcp_form or codex_hook_review)
+                )
             ):
                 try:
                     _int_client = await process_manager.get_client(conversation_id, "any")
@@ -10412,6 +10506,20 @@ def create_runner_app(
             },
         )
 
+    def _memory_dispatch_spec(
+        session_id: str, entry: _SpecEntry | None, spec: AgentSpec
+    ) -> AgentSpec:
+        binding = _session_comment_relays.get(session_id)
+        if binding is None or binding.spec_entry is not entry:
+            return spec
+        from omnigent.memory_availability import with_authored_memory_tools, without_memory_tools
+
+        if binding.memory_suppressed:
+            return without_memory_tools(spec)
+        if spec.memory_opted_out and spec.memory_preference_available:
+            return with_authored_memory_tools(spec)
+        return spec
+
     register_mcp_routes(
         app,
         _publish_event=_publish_event,
@@ -10437,6 +10545,7 @@ def create_runner_app(
         terminal_registry=terminal_registry,
         wake_on_async_result=_wake_on_async_result,
         request_compaction=_request_session_compaction,
+        memory_dispatch_spec=_memory_dispatch_spec,
     )
 
     async def _catch_up_scan() -> None:

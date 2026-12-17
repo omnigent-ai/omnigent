@@ -143,6 +143,7 @@ const DESIGNER = identity({
 function serve({
   owned,
   optedIn = true,
+  mandate = "Keep payments safe.",
   level = OWNER,
   identities = [LEAD, REVIEWER, DESIGNER],
   reviewerIds: initialReviewerIds,
@@ -160,6 +161,7 @@ function serve({
   /** Each role's own KPI values, by identity id; a role left out has none. */
   roleKpis?: Record<string, FactoryKpiValue[]>;
   optedIn?: boolean;
+  mandate?: string;
   level?: number;
   identities?: unknown[];
   reviewerIds?: string[];
@@ -186,7 +188,7 @@ function serve({
   const settings = {
     project_id: PROJECT_ID,
     enabled: true,
-    mandate: "Keep payments safe.",
+    mandate,
     stages: { stages: [{ id: "open", name: "Open" }], initial_stage_id: "open" },
     ...(reviewStage !== undefined && { review_stage: reviewStage }),
     permission_level: owned ? MANAGER : level,
@@ -404,7 +406,10 @@ function renderOptIn(factory: boolean) {
       <CapabilitiesProvider
         info={{ ...FALLBACK_SERVER_INFO, factory_available: true, features: { factory } }}
       >
-        <FactoryOptInField projectId={PROJECT_ID} />
+        <MemoryRouter>
+          <FactoryOptInField projectId={PROJECT_ID} />
+          <LocationProbe />
+        </MemoryRouter>
       </CapabilitiesProvider>
     </QueryClientProvider>,
   );
@@ -2785,6 +2790,34 @@ describe("Factory routing and opt-in", () => {
     await within(dialog).findByRole("button", { name: "Retire…" });
     expect(within(dialog).queryByText("Retired: Paused")).toBeNull();
   });
+
+  it.each([true, false])(
+    "uses only known setup state for the Lead landing (first enable: %s)",
+    async (firstEnable) => {
+      const recorded = serve({
+        owned: true,
+        optedIn: false,
+        projectConfig: {
+          factory: firstEnable ? undefined : { enabled: false },
+          host_id: "host-1",
+          workspace: "/work/repo",
+        },
+        mandate: "",
+      });
+      renderOptIn(true);
+      const toggle = await screen.findByRole("switch", { name: "Factory" });
+      await waitFor(() => expect(toggle).toBeEnabled());
+      fireEvent.click(toggle);
+      await waitFor(() => {
+        expect(toggle).toBeChecked();
+        expect(toggle).toBeEnabled();
+      });
+      expect(screen.getByTestId("location").textContent).toBe(
+        firstEnable ? `/c/${NEW_SESSION}` : "/",
+      );
+      expect(recorded.filter(({ path }) => path.includes("/identities"))).toHaveLength(1);
+    },
+  );
 
   it("uses the server opt-in rather than stale project config and enables Factory", async () => {
     const recorded = serve({

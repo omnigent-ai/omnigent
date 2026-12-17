@@ -290,10 +290,10 @@ describe("FactoryProjectAutomations", () => {
       ),
     ).toEqual(["Open First", "Open Second", "Open Third"]);
     expect(vi.mocked(api.listSharedScheduledTasks).mock.calls).toEqual([
-      [null],
-      ["cursor_1"],
-      ["cursor_2"],
-      ["cursor_3"],
+      [null, expect.any(AbortSignal)],
+      ["cursor_1", expect.any(AbortSignal)],
+      ["cursor_2", expect.any(AbortSignal)],
+      ["cursor_3", expect.any(AbortSignal)],
     ]);
   });
 
@@ -315,7 +315,10 @@ describe("FactoryProjectAutomations", () => {
     expect(screen.queryByText("No automations are filed in this project yet.")).toBeNull();
     // A failed page stops the reading until Try again, rather than retrying on its own.
     await act(() => Promise.resolve());
-    expect(vi.mocked(api.listSharedScheduledTasks).mock.calls).toEqual([[null], ["cursor_1"]]);
+    expect(vi.mocked(api.listSharedScheduledTasks).mock.calls).toEqual([
+      [null, expect.any(AbortSignal)],
+      ["cursor_1", expect.any(AbortSignal)],
+    ]);
     fireEvent.click(within(alert).getByRole("button", { name: "Try again" }));
     expect(await screen.findByRole("button", { name: "Open Second" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Open First" })).toBeInTheDocument();
