@@ -80,8 +80,11 @@ emit these input-delivery events.
 - `skipped_without_native_record`: an older unmatched input was saved with a
   missing-message error. The row includes the saved message and error IDs,
   the later `matched_item_id` and `matched_pending_id`, and `match_method`.
-- `prior_fifo_match_uncertain`: an earlier FIFO attribution prevents treating
-  this older input as definitely missing.
+- `prior_fifo_match_uncertain`: an earlier FIFO attribution, or a match on
+  another queued input with the same text, prevents treating this older input
+  as definitely missing. Queue order cannot tell which same-text input a
+  transcript record belongs to; when a person resends a message the agent
+  never recorded, the resend's record settles the older copy.
 - `user_interrupted`: the person pressed Stop while this input was queued.
   A later transcript match clears it without saving a missing-message error.
 - `reported_undelivered`: the runner explicitly reported that this particular
@@ -99,6 +102,10 @@ Skipped inputs also carry a bounded `cause_class`:
 - `reconciliation_ambiguity`: FIFO or source-less attribution prevents a delivery claim.
 - `rejected_by_native`: reserved for an identity-linked native refusal.
 - `unknown`: the available identity-linked evidence cannot distinguish the cause.
+
+The saved error item's `cause` repeats this classification for readers without
+the logs: one plain sentence followed by `(cause=<cause_class> reason=<reason_code>
+stage=<last_delivery_stage>)`.
 
 `reason_code` is a bounded machine code such as an error code or
 `completed_without_native_record`; it never contains prompt or terminal text.
