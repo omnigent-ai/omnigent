@@ -238,6 +238,9 @@ class DrainedInput:
         hidden and settles quietly as an uncertain entry.
     :param uncertain: Whether a positional drain may already have mirrored
         this entry. Restore must preserve that evidence even after eviction.
+    :param text_matched_elsewhere: Whether a transcript record with this
+        entry's text settled another queued entry, so the agent did record the
+        text. A later drain clears its bubble instead of leaving it queued.
     """
 
     pending_id: str
@@ -256,6 +259,7 @@ class DrainedInput:
     native_turn_id: str | None = None
     lifecycle_response_id: str | None = None
     uncertain: bool = False
+    text_matched_elsewhere: bool = False
     created_at: float | None = None
     recorded_at: float | None = None
     delivery_held_at: float | None = None
@@ -320,6 +324,8 @@ class _Entry:
     :param uncertain: ``True`` once an unmatched mirror drained by position
         while this entry was queued. That mirror may have been this entry's
         own, so a later match that jumps over it must not call it undelivered.
+    :param text_matched_elsewhere: ``True`` once a transcript record with this
+        entry's text settled another queued entry; it is then also ``uncertain``.
     :param interrupted: ``True`` once the person interrupted the session's turn
         while this entry was queued, so they cancelled it. It stops counting as
         pending, is left out of the snapshot, and a later match that jumps over
@@ -339,6 +345,7 @@ class _Entry:
     recorded_at: float = field(default_factory=lambda: _now())
     held: bool = False
     uncertain: bool = False
+    text_matched_elsewhere: bool = False
     interrupted: bool = False
     input_enqueued_at_ms: int | None = field(default_factory=lambda: int(time.time() * 1000))
     delivery_attempt_id: str | None = field(default_factory=lambda: uuid.uuid4().hex)
@@ -951,6 +958,7 @@ def restore(conversation_id: str, drained: DrainedInput) -> None:
         background_titles_enabled=drained.background_titles_enabled,
         interrupted=drained.interrupted,
         uncertain=drained.uncertain,
+        text_matched_elsewhere=drained.text_matched_elsewhere,
         input_enqueued_at_ms=drained.input_enqueued_at_ms,
         delivery_attempt_id=drained.delivery_attempt_id,
         last_delivery_stage=drained.last_delivery_stage,
@@ -1124,6 +1132,7 @@ def resolve_matching_text(
             for index, (_pid, entry) in enumerate(ordered):
                 if index != match_index and texts[index] == texts[match_index]:
                     entry.uncertain = True
+                    entry.text_matched_elsewhere = True
         for pending_id, entry in [*skipped_entries, (matched_id, matched_entry)]:
             if hold:
                 entry.held = True
@@ -1271,6 +1280,7 @@ def _drained_input(entry: _Entry) -> DrainedInput:
         background_titles_enabled=entry.background_titles_enabled,
         interrupted=entry.interrupted,
         uncertain=entry.uncertain,
+        text_matched_elsewhere=entry.text_matched_elsewhere,
         input_enqueued_at_ms=entry.input_enqueued_at_ms,
         delivery_attempt_id=entry.delivery_attempt_id,
         last_delivery_stage=entry.last_delivery_stage,

@@ -647,3 +647,67 @@ def test_running_turn_heartbeats_keep_queued_input_alive_until_they_stop(
     clock[0] += 1
     _record_native_input_lifecycle("conv", heartbeat)
     assert live_ids() == []
+
+
+@pytest.mark.asyncio
+async def test_resend_left_behind_by_its_twins_record_settles_without_an_error(
+    db_uri: str, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A resend whose text was recorded under the older copy clears its bubble quietly.
+
+    The old copy is first in the queue, so the resend's transcript record
+    settles it. When a later message is recorded, the left-behind resend is
+    neither saved as undelivered nor left pending in live clients.
+    """
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(title="Test", labels={"omnigent.wrapper": "claude-native-ui"})
+    texts = ["run the tests", "run the tests", "later"]
+    old_copy, resend, later = (
+        pending_inputs.record(
+            conv.id,
+            [{"type": "input_text", "text": text}],
+            stable_id=letter * 32,
+            background_titles_enabled=False,
+        )
+        for text, letter in zip(texts, "abc", strict=True)
+    )
+    published = Mock()
+    monkeypatch.setattr(session_stream, "publish", published)
+    caplog.set_level(logging.INFO)
+
+    for index, text in enumerate(["run the tests", "later"]):
+        await _persist_external_conversation_item(
+            conv.id,
+            conv,
+            SessionEventInput(
+                type="external_conversation_item",
+                data={
+                    "item_type": "message",
+                    "item_data": {
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": text}],
+                    },
+                    "source_id": f"native:record-{index}:0",
+                },
+            ),
+            store,
+        )
+
+    saved = store.list_items(conv.id).data
+    assert [item.type for item in saved] == ["message", "message"]
+    settled = {
+        r.attributes["pending_id"]: r.attributes
+        for r in caplog.records
+        if getattr(r, "event_name", None) == "native_input_settled"
+    }
+    assert settled[old_copy]["outcome"] == "native_transcript_matched"
+    assert settled[later]["outcome"] == "native_transcript_matched"
+    assert settled[resend]["outcome"] == "prior_fifo_match_uncertain"
+    assert settled[resend]["reason_code"] == "same_text_recorded"
+    cleared = [
+        call.args[1]["data"]["cleared_pending_id"]
+        for call in published.call_args_list
+        if call.args[1].get("type") == "session.input.consumed"
+    ]
+    assert resend in cleared
+    assert pending_inputs.pending_ids(conv.id) == []

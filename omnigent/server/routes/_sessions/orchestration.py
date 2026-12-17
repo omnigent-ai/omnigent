@@ -4187,7 +4187,13 @@ async def _persist_external_conversation_item_unlocked(
             outcome="user_interrupted" if uncertain.interrupted else "prior_fifo_match_uncertain",
             cause_class=cause_class,
             reason_code=uncertain.reason_code
-            or ("turn_interrupted" if uncertain.interrupted else "prior_fifo_attribution"),
+            or (
+                "turn_interrupted"
+                if uncertain.interrupted
+                else "same_text_recorded"
+                if uncertain.text_matched_elsewhere
+                else "prior_fifo_attribution"
+            ),
             matched_item_id=persisted.id,
             matched_response_id=persisted.response_id,
             matched_pending_id=cleared_pending_id,
@@ -4199,6 +4205,10 @@ async def _persist_external_conversation_item_unlocked(
     _publish_persisted_external_item(
         session_id, body, persisted, cleared_pending_id=cleared_pending_id
     )
+    for uncertain in uncertain_pending:
+        if uncertain.text_matched_elsewhere and not uncertain.interrupted:
+            # Its text is already in the transcript under another entry; clear its bubble.
+            _publish_input_consumed(session_id, persisted, cleared_pending_id=uncertain.pending_id)
     await _drive_terminal_resolved_elicitation_from_store(
         session_id, persisted, conversation_store
     )
