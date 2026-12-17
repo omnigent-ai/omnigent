@@ -2333,6 +2333,7 @@ def test_inject_user_message_via_tui_redelivers_while_account_verifying(
         ("before-paste", 0, 0),
         ("while-waiting-for-agy", 0, 0),
         ("after-paste", 1, 0),
+        ("during-liveness-probe-before-enter", 1, 0),
         ("after-rejected-submit", 1, 1),
         ("during-enter-retries", 1, 1),
         ("before-steer-fallback", 1, 1),
@@ -2361,6 +2362,7 @@ def test_inject_user_message_via_tui_stops_before_submitting_a_stopped_turn(
     tui = {"pane": "Loading..." if stop_at == "while-waiting-for-agy" else f"> \n{footer}"}
     stop = threading.Event()
     typed: list[list[str]] = []
+    probes_after_paste: list[list[str]] = []
     if stop_at == "before-paste":
         stop.set()
 
@@ -2368,6 +2370,11 @@ def test_inject_user_message_via_tui_stops_before_submitting_a_stopped_turn(
         """agy answers the first submit with its account-verification notice."""
         del kwargs
         if "has-session" in cmd:
+            if any("paste-buffer" in typed_cmd for typed_cmd in typed):
+                probes_after_paste.append(cmd)
+            # The second liveness probe after the paste is the last one before Enter.
+            if stop_at == "during-liveness-probe-before-enter" and len(probes_after_paste) == 2:
+                stop.set()
             return SimpleNamespace(returncode=0, stdout="", stderr="")
         if "capture-pane" in cmd:
             if stop_at == "while-waiting-for-agy":
