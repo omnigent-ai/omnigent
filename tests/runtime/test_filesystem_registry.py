@@ -12,28 +12,30 @@ the registry so tests exercise the same code path as real tool calls.
 """
 
 import asyncio
-import logging
 import os
+import shutil
 import subprocess
-import threading
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
+from omnigent.runtime import filesystem_registry
 from omnigent.runtime.filesystem_registry import (
     _CURSOR_PLUMBING_PATHS,
     AgentEditFilesystemRegistry,
     GitFilesystemRegistry,
     GitStatusUnavailable,
     MultiRepositoryFilesystemRegistry,
+    _count_untracked_lines,
     _git_timeout_seconds,
     _normalize_path,
     _parse_git_porcelain_line,
     _unquote_git_path,
     create_filesystem_registry,
+    detect_git_root,
 )
 
 
@@ -853,9 +855,9 @@ def test_git_list_changed_files_expands_untracked_nested_dir(tmp_path: Path) -> 
 
     Default ``git status --porcelain`` collapses an entirely-untracked directory
     to a single ``?? dir/`` line, so the Files panel would show the directory
-    (stat'd as ~96 B) with an "A" badge instead of the actual added file. The
-    ``--untracked-files=all`` flag forces git to expand the directory. Failure
-    means the nested file is missing and only the top-level dir appears.
+    (stat'd as ~96 B) with an "A" badge instead of the actual added file, so the
+    registry expands it. Failure means the nested file is missing and only the
+    top-level dir appears.
     """
     env = _git_env()
     subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True, env=env)
@@ -889,6 +891,412 @@ def test_git_list_changed_files_expands_untracked_nested_dir(tmp_path: Path) -> 
     assert record["status"] == "created", (
         f"Expected status 'created' for the new file, got {record['status']!r}."
     )
+
+
+def _record_git_status_calls(monkeypatch) -> list[list[str]]:
+    """Record every ``git status`` argv the registry runs, still running it for real."""
+    calls: list[list[str]] = []
+    real_run = subprocess.run
+
+    def _record(argv, *args, **kwargs):
+        if isinstance(argv, list) and "status" in argv:
+            calls.append(list(argv))
+        return real_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr("omnigent.runtime.filesystem_registry.subprocess.run", _record)
+    return calls
+
+
+def _make_untracked_layout(repo: Path) -> None:
+    """Untracked trees covering the shapes ``git status`` collapses to ``?? dir/``."""
+    env = _git_env()
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True, env=env)
+    (repo / "tracked.txt").write_text("a\n")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True, env=env)
+    subprocess.run(
+        ["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True, env=env
+    )
+    (repo / "tracked.txt").write_text("a\nb\n")
+    (repo / "top.txt").write_text("top\n")
+    deep = repo / "new dir" / "ünï" / "x"
+    deep.mkdir(parents=True)
+    (deep / "f g.txt").write_text("deep\n")
+    (repo / "new dir" / "second.txt").write_text("second\n")
+    # Names that are pathspec magic unless passed literally.
+    (repo / ":(glob)x").mkdir()
+    (repo / ":(glob)x" / "magic.txt").write_text("magic\n")
+    (repo / "star*").mkdir()
+    (repo / "star*" / "wild.txt").write_text("wild\n")
+    (repo / "node_modules" / "pkg").mkdir(parents=True)
+    (repo / "node_modules" / "pkg" / "index.js").write_text("x")
+    (repo / "src" / "node_modules").mkdir(parents=True)
+    (repo / "src" / "node_modules" / "keep.js").write_text("y")
+    nested = repo / "nested"
+    nested.mkdir()
+    subprocess.run(["git", "init"], cwd=nested, check=True, capture_output=True, env=env)
+    (nested / "inner.txt").write_text("inner\n")
+
+
+_EXPECTED_UNTRACKED_LAYOUT_RECORDS = {
+    "tracked.txt": "modified",
+    "top.txt": "created",
+    "new dir/ünï/x/f g.txt": "created",
+    "new dir/second.txt": "created",
+    ":(glob)x/magic.txt": "created",
+    "star*/wild.txt": "created",
+    "src/node_modules/keep.js": "created",
+    # A nested repository stays one entry, as git reports it under ``-uall``.
+    "nested": "created",
+}
+
+
+def test_git_list_changed_files_reads_whole_tree_in_the_cached_untracked_mode(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """At the repo root, status runs without pathspecs in git's default untracked mode.
+
+    git uses its untracked cache only for a whole-tree status in the mode the cache
+    was built with; a pathspec or ``--untracked-files=all`` costs a full walk of
+    every directory. Only the new directories are then expanded, and never a
+    skip dir such as ``node_modules/``.
+    """
+    _make_untracked_layout(tmp_path)
+    calls = _record_git_status_calls(monkeypatch)
+
+    reg = GitFilesystemRegistry(watch_path=tmp_path, git_root=tmp_path)
+    records = {r["path"]: r["status"] for r in reg.list_changed_files("any-conv", limit=100)}
+
+    assert records == _EXPECTED_UNTRACKED_LAYOUT_RECORDS
+    whole_tree, *expansions = calls
+    assert "--untracked-files=normal" in whole_tree, whole_tree
+    assert not [arg for arg in whole_tree if arg.startswith(":(")], whole_tree
+    assert len(expansions) == 1, calls
+    assert "--untracked-files=all" in expansions[0]
+    expanded = expansions[0][expansions[0].index("--") + 1 :]
+    assert ":(exclude)node_modules" in expanded, expansions[0]
+    assert {arg for arg in expanded if arg.startswith(":(literal)")} == {
+        ":(literal):(glob)x/",
+        ":(literal)nested/",
+        ":(literal)new dir/",
+        ":(literal)star*/",
+        ":(literal)src/",
+    }, expansions[0]
+
+
+def test_git_list_changed_files_ignores_untracked_files_config(tmp_path: Path) -> None:
+    """``status.showUntrackedFiles`` never changes the records.
+
+    ``no`` would hide untracked files and ``all`` would skip the expansion step,
+    so the listing asks for its own mode explicitly.
+    """
+    _make_untracked_layout(tmp_path)
+    reg = GitFilesystemRegistry(watch_path=tmp_path, git_root=tmp_path)
+    for value in ("all", "no", "normal"):
+        subprocess.run(
+            ["git", "config", "status.showUntrackedFiles", value],
+            cwd=tmp_path,
+            check=True,
+            env=_git_env(),
+        )
+        records = {r["path"]: r["status"] for r in reg.list_changed_files("any-conv", limit=100)}
+        assert records == _EXPECTED_UNTRACKED_LAYOUT_RECORDS, value
+
+
+@pytest.mark.parametrize(
+    ("expansion_cap", "character_budget", "named"),
+    [(1000, 16 * 1024, True), (1, 16 * 1024, False), (1000, 8, False)],
+    ids=["named", "past-the-count", "past-the-characters"],
+)
+def test_git_list_changed_files_expands_new_dirs_in_subdir_workspace(
+    tmp_path: Path, monkeypatch, expansion_cap: int, character_budget: int, named: bool
+) -> None:
+    """A subdir workspace expands its new directories, by name or with one walk.
+
+    Past the count or the command-line length the directories are not named;
+    the workspace is walked once instead, with the same records.
+    """
+    workspace = tmp_path / "sub" / "ws"
+    workspace.mkdir(parents=True)
+    _make_untracked_layout(workspace)
+    shutil.rmtree(workspace / ".git")
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True, env=_git_env())
+    subprocess.run(
+        ["git", "add", "sub/ws/tracked.txt"],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+        env=_git_env(),
+    )
+    subprocess.run(
+        ["git", "commit", "-m", "init"],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+        env=_git_env(),
+    )
+    (workspace / "tracked.txt").write_text("a\nb\nc\n")
+    (tmp_path / "elsewhere" / "new").mkdir(parents=True)
+    (tmp_path / "elsewhere" / "new" / "file.txt").write_text("outside\n")
+    monkeypatch.setattr(
+        "omnigent.runtime.filesystem_registry._MAXIMUM_EXPANDED_DIRECTORIES", expansion_cap
+    )
+    monkeypatch.setattr(
+        "omnigent.runtime.filesystem_registry._MAXIMUM_EXPANDED_PATHSPEC_CHARACTERS",
+        character_budget,
+        raising=False,
+    )
+    calls = _record_git_status_calls(monkeypatch)
+
+    reg = GitFilesystemRegistry(watch_path=workspace, git_root=tmp_path)
+    records = {r["path"]: r["status"] for r in reg.list_changed_files("any-conv", limit=100)}
+
+    assert records == _EXPECTED_UNTRACKED_LAYOUT_RECORDS
+    assert len(calls) == 2, calls
+    assert all(any(arg.startswith(":(literal)sub/ws") for arg in argv) for argv in calls), calls
+    if named:
+        assert ":(literal)sub/ws/new dir/" in calls[1], calls[1]
+    else:
+        fallback = calls[1][calls[1].index("--untracked-files=all") + 1 :]
+        assert fallback[0] == ":(literal)sub/ws", calls[1]
+        # The fallback walk still excludes the workspace's root skip dirs.
+        assert ":(exclude)sub/ws/node_modules" in fallback, calls[1]
+        assert ":(exclude)node_modules" not in fallback, calls[1]
+
+
+@pytest.mark.parametrize("workspace_name", ["newproj", "newa/newb"])
+def test_git_list_changed_files_lists_a_workspace_that_is_itself_untracked(
+    tmp_path: Path, workspace_name: str
+) -> None:
+    """A workspace git hasn't seen yet lists every file in it.
+
+    git reports such a workspace as one ``?? <workspace>/`` line, which is the
+    workspace itself rather than a directory inside it.
+    """
+    _init_git_with_commit(tmp_path, "tracked.txt", "a\n")
+    workspace = tmp_path / workspace_name
+    (workspace / "d").mkdir(parents=True)
+    (workspace / "a.txt").write_text("a\n")
+    (workspace / "d" / "b.txt").write_text("b\n")
+
+    reg = GitFilesystemRegistry(watch_path=workspace, git_root=tmp_path)
+    records = {r["path"]: r["status"] for r in reg.list_changed_files("any-conv", limit=100)}
+
+    assert records == {"a.txt": "created", "d/b.txt": "created"}
+
+
+def test_git_list_changed_files_lists_new_dirs_whose_names_are_not_utf8(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A new directory with a non-UTF-8 name still lists its files, as ``-uall`` did.
+
+    Its name can't be passed back to git once decoded, so the workspace is walked
+    instead, still skipping its root skip dirs.
+    """
+    _init_git_with_commit(tmp_path, "tracked.txt", "a\n")
+    try:
+        bad = tmp_path / os.fsdecode(b"bad\xffname")
+        bad.mkdir()
+    except OSError:
+        pytest.skip("this filesystem refuses names that aren't UTF-8")
+    (bad / "a.txt").write_text("a\n")
+    (tmp_path / "new").mkdir()
+    (tmp_path / "new" / "b.txt").write_text("b\n")
+    calls = _record_git_status_calls(monkeypatch)
+
+    reg = GitFilesystemRegistry(watch_path=tmp_path, git_root=tmp_path)
+    records = {r["path"]: r["status"] for r in reg.list_changed_files("any-conv", limit=100)}
+
+    assert records == {"bad\ufffdname/a.txt": "created", "new/b.txt": "created"}
+    assert len(calls) == 2, calls
+    assert not [arg for arg in calls[1] if arg.startswith(":(literal)")], calls[1]
+    assert ":(exclude)node_modules" in calls[1], calls[1]
+
+
+def test_git_list_changed_files_expanding_an_untracked_workspace_skips_its_skip_dirs(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Expanding a workspace git hasn't seen yet never reads its ``node_modules/``."""
+    _init_git_with_commit(tmp_path, "tracked.txt", "a\n")
+    workspace = tmp_path / "newproj"
+    (workspace / "node_modules").mkdir(parents=True)
+    (workspace / "node_modules" / "c.js").write_text("c")
+    (workspace / "a.txt").write_text("a\n")
+    calls = _record_git_status_calls(monkeypatch)
+
+    reg = GitFilesystemRegistry(watch_path=workspace, git_root=tmp_path)
+    records = {r["path"]: r["status"] for r in reg.list_changed_files("any-conv", limit=100)}
+
+    assert records == {"a.txt": "created"}
+    assert len(calls) == 2, calls
+    assert ":(exclude)newproj/node_modules" in calls[1], calls[1]
+
+
+@pytest.mark.parametrize("workspace_name", ["", "sub/ws"], ids=["root", "subdir"])
+def test_git_list_changed_files_renames_across_a_skip_dir_show_the_visible_side(
+    tmp_path: Path, workspace_name: str
+) -> None:
+    """A staged move into or out of a root skip dir lists only the visible side.
+
+    A file moved into ``node_modules/`` reads as deleted, and one moved out as
+    created, as when the skip dir is never scanned; a visible rename is unchanged.
+    """
+    env = _git_env()
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True, env=env)
+    workspace = tmp_path / workspace_name if workspace_name else tmp_path
+    (workspace / "node_modules").mkdir(parents=True)
+    (workspace / "visible.txt").write_text("going into the skip dir\n")
+    (workspace / "node_modules" / "hidden.txt").write_text("coming out of the skip dir\n")
+    (workspace / "old.txt").write_text("renamed in plain sight\n")
+    subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True, capture_output=True, env=env)
+    subprocess.run(
+        ["git", "commit", "-m", "init"], cwd=tmp_path, check=True, capture_output=True, env=env
+    )
+    (workspace / "a -> b").write_text("arrow going in\n")
+    (workspace / "node_modules" / "c -> d").write_text("arrow coming out\n")
+    subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True, capture_output=True, env=env)
+    subprocess.run(
+        ["git", "commit", "-m", "arrows"], cwd=tmp_path, check=True, capture_output=True, env=env
+    )
+    for source, destination in (
+        ("visible.txt", "node_modules/moved.txt"),
+        ("node_modules/hidden.txt", "arrived.txt"),
+        ("old.txt", "new.txt"),
+        # git quotes names holding the separator: ``R  "a -> b" -> node_modules/x``.
+        ("a -> b", "node_modules/x"),
+        ("node_modules/c -> d", "out -> here"),
+    ):
+        subprocess.run(
+            ["git", "mv", source, destination],
+            cwd=workspace,
+            check=True,
+            capture_output=True,
+            env=env,
+        )
+
+    reg = GitFilesystemRegistry(watch_path=workspace, git_root=tmp_path)
+    records = {r["path"]: r["status"] for r in reg.list_changed_files("any-conv", limit=100)}
+
+    assert records == {
+        "visible.txt": "deleted",
+        "arrived.txt": "created",
+        "new.txt": "modified",
+        "a -> b": "deleted",
+        "out -> here": "created",
+    }
+
+
+@pytest.mark.parametrize("workspace_name", ["", "sub/ws"], ids=["root", "subdir"])
+def test_git_list_changed_files_survive_a_broken_submodule_in_a_skip_dir(
+    tmp_path: Path, workspace_name: str
+) -> None:
+    """A broken submodule under ``node_modules/`` doesn't hide the workspace's changes.
+
+    The whole-tree status fails on it, so the listing retries with the skip
+    dirs excluded, as it always scanned before.
+    """
+    env = _git_env()
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True, env=env)
+    workspace = tmp_path / workspace_name if workspace_name else tmp_path
+    workspace.mkdir(parents=True, exist_ok=True)
+    (workspace / "visible.txt").write_text("a\n")
+    subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True, capture_output=True, env=env)
+    subprocess.run(
+        ["git", "commit", "-m", "init"], cwd=tmp_path, check=True, capture_output=True, env=env
+    )
+    head = (
+        subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=tmp_path, check=True, capture_output=True, env=env
+        )
+        .stdout.decode()
+        .strip()
+    )
+    prefix = f"{workspace_name}/" if workspace_name else ""
+    subprocess.run(
+        ["git", "update-index", "--add", "--cacheinfo", f"160000,{head},{prefix}node_modules/pkg"],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+        env=env,
+    )
+    subprocess.run(
+        ["git", "commit", "-m", "submodule"],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+        env=env,
+    )
+    (workspace / "node_modules" / "pkg").mkdir(parents=True)
+    (workspace / "node_modules" / "pkg" / ".git").write_text("gitdir: ../nowhere\n")
+    (workspace / "visible.txt").write_text("a\nb\n")
+    broken = subprocess.run(
+        ["git", "status", "--porcelain"], cwd=tmp_path, capture_output=True, env=env
+    )
+    assert broken.returncode != 0, broken
+
+    reg = GitFilesystemRegistry(watch_path=workspace, git_root=tmp_path)
+    records = {r["path"]: r["status"] for r in reg.list_changed_files("any-conv", limit=100)}
+
+    assert records == {"visible.txt": "modified"}
+
+
+def test_git_list_changed_files_raises_when_the_expansion_fails(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A failing second status raises instead of returning a partial listing."""
+    _init_git_with_commit(tmp_path, "tracked.txt", "a\n")
+    (tmp_path / "new").mkdir()
+    (tmp_path / "new" / "file.txt").write_text("x\n")
+    (tmp_path / "top.txt").write_text("x\n")
+    real_run = subprocess.run
+
+    def _fail_expansion(argv, *args, **kwargs):
+        if isinstance(argv, list) and "--untracked-files=all" in argv:
+            return subprocess.CompletedProcess(argv, 128, b"", b"fatal: expansion broke")
+        return real_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr("omnigent.runtime.filesystem_registry.subprocess.run", _fail_expansion)
+    reg = GitFilesystemRegistry(watch_path=tmp_path, git_root=tmp_path)
+
+    # The client message names the exit code; raw stderr stays in the warning log.
+    with pytest.raises(GitStatusUnavailable, match="git status exited 128"):
+        reg.list_changed_files("any-conv", limit=100)
+
+
+@pytest.mark.parametrize("workspace_name", ["", "sub/ws"], ids=["root", "subdir"])
+def test_git_list_changed_files_copies_across_a_skip_dir_show_the_visible_side(
+    tmp_path: Path, workspace_name: str
+) -> None:
+    """With copy detection on, a copy into a skip dir lists nothing, one out of it a new file."""
+    env = _git_env()
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True, env=env)
+    subprocess.run(
+        ["git", "config", "status.renames", "copies"], cwd=tmp_path, check=True, env=env
+    )
+    workspace = tmp_path / workspace_name if workspace_name else tmp_path
+    (workspace / "node_modules").mkdir(parents=True)
+    (workspace / "visible.txt").write_text("".join(f"{n}\n" for n in range(50)))
+    (workspace / "node_modules" / "hidden.txt").write_text("".join(f"{n}\n" for n in range(99)))
+    subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True, capture_output=True, env=env)
+    subprocess.run(
+        ["git", "commit", "-m", "init"], cwd=tmp_path, check=True, capture_output=True, env=env
+    )
+    shutil.copy(workspace / "visible.txt", workspace / "node_modules" / "copied.txt")
+    shutil.copy(workspace / "node_modules" / "hidden.txt", workspace / "out.txt")
+    # Copy detection only pairs a destination with a source that changed too.
+    with (workspace / "visible.txt").open("a") as handle:
+        handle.write("extra\n")
+    with (workspace / "node_modules" / "hidden.txt").open("a") as handle:
+        handle.write("extra\n")
+    subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True, capture_output=True, env=env)
+    porcelain = subprocess.run(
+        ["git", "status", "--porcelain"], cwd=tmp_path, check=True, capture_output=True, env=env
+    ).stdout.decode()
+    assert porcelain.count("C  ") == 2, porcelain
+
+    reg = GitFilesystemRegistry(watch_path=workspace, git_root=tmp_path)
+    records = {r["path"]: r["status"] for r in reg.list_changed_files("any-conv", limit=100)}
+
+    assert records == {"visible.txt": "modified", "out.txt": "created"}
 
 
 # ── git-status performance tuning (timeout / pathspec / untracked cache) ──────
@@ -940,12 +1348,11 @@ def test_git_list_changed_files_honors_env_timeout(tmp_path: Path, monkeypatch) 
     )
 
 
-def test_git_list_changed_files_excludes_skip_dirs_via_pathspec(tmp_path: Path) -> None:
-    """Untracked files inside ``_SKIP_DIRS`` are excluded and never returned.
+def test_git_list_changed_files_excludes_skip_dirs(tmp_path: Path) -> None:
+    """Untracked files inside ``_SKIP_DIRS`` at the workspace root are never returned.
 
-    The ``:(exclude)`` pathspecs stop git from walking large build/cache trees
-    (node_modules/ …). A real repo confirms both that git honors the pathspec
-    (the skip-dir file is absent) and that a genuine change still surfaces.
+    A real repo confirms both that the skip-dir file is absent and that a
+    genuine change still surfaces.
     """
     env = _git_env()
     subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True, env=env)
@@ -978,185 +1385,102 @@ def test_git_list_changed_files_excludes_skip_dirs_via_pathspec(tmp_path: Path) 
     )
 
 
-def test_skip_dir_pathspecs_anchored_to_workspace_subdir(tmp_path: Path) -> None:
-    """Pathspecs are anchored to the workspace's prefix within the git root.
+def test_git_list_changed_files_scopes_git_reads_to_workspace_subdir(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A workspace below the repo root runs ``git status`` and numstat on its own subtree.
 
-    When the workspace is a subdirectory of the git root, the excludes must be
-    prefixed with that subdir so a skip dir elsewhere in the repo is untouched.
+    Exclude-only pathspecs still scan the whole repository even though only
+    workspace records are returned. Failure means a status or numstat call ran
+    without the workspace pathspec.
     """
-    git_root = tmp_path
+    env = _git_env()
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True, env=env)
     workspace = tmp_path / "sub" / "ws"
     workspace.mkdir(parents=True)
-
-    reg = GitFilesystemRegistry(watch_path=workspace, git_root=git_root)
-    specs = reg._skip_dir_pathspecs()
-
-    assert ":(exclude)sub/ws/node_modules" in specs, (
-        f"Expected workspace-prefixed exclude pathspec, got {specs}."
-    )
-    # No bare (unprefixed) skip-dir exclude should be present.
-    assert ":(exclude)node_modules" not in specs
-
-
-def test_untracked_cache_enable_helper_sets_repo_config(tmp_path: Path) -> None:
-    """The background helper enables ``core.untrackedCache`` when supported.
-
-    This is the large-repo ``git status`` speedup (upstream git ≥ 2.8); the
-    The runner invokes it asynchronously after constructing the registry.
-    """
-    env = _git_env()
-    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True, env=env)
-
-    registry = GitFilesystemRegistry(watch_path=tmp_path, git_root=tmp_path)
-    # The probe runs git in this process; a repository's fsmonitor hook (which
-    # an agent can configure) must not run with it.
-    marker = tmp_path / "hook_ran"
-    hook = tmp_path / "hook.sh"
-    hook.write_text(f"#!/bin/sh\ntouch {marker}\n")
-    hook.chmod(0o755)
+    (workspace / "tracked.py").write_text("a\n")
+    (tmp_path / "elsewhere.py").write_text("a\n")
+    subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True, capture_output=True, env=env)
     subprocess.run(
-        ["git", "config", "core.fsmonitor", str(hook)], cwd=tmp_path, check=True, env=_git_env()
+        ["git", "commit", "-m", "init"], cwd=tmp_path, check=True, capture_output=True, env=env
     )
+    (workspace / "tracked.py").write_text("a\nb\n")
+    (workspace / "new.py").write_text("new\n")
+    (tmp_path / "elsewhere.py").write_text("a\nb\n")
+    (tmp_path / "outside_new.py").write_text("x\n")
 
-    registry._enable_untracked_cache()
-
-    assert not marker.exists(), "the untracked-cache probe ran the repository's fsmonitor hook"
-
-    result = subprocess.run(
-        ["git", "config", "--get", "core.untrackedCache"],
-        cwd=tmp_path,
-        capture_output=True,
-        text=True,
-        env=env,
-    )
-    assert result.stdout.strip() == "true", (
-        f"Expected core.untrackedCache=true after init, got {result.stdout.strip()!r}."
-    )
-
-
-def test_untracked_cache_failure_does_not_break_init(tmp_path: Path, monkeypatch) -> None:
-    """A failure enabling the untracked cache must not break registry construction.
-
-    The setting is a pure speedup; old git / read-only .git / mtime-unreliable
-    filesystems should degrade silently rather than raising.
-    """
-    env = _git_env()
-    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True, env=env)
-
-    def _raise_oserror(*_args, **_kwargs):
-        raise OSError("git not found")
-
-    monkeypatch.setattr("omnigent.runtime.filesystem_registry.subprocess.run", _raise_oserror)
-
-    registry = GitFilesystemRegistry(watch_path=tmp_path, git_root=tmp_path)
-    registry._enable_untracked_cache()
-
-
-def test_untracked_cache_config_written_once_per_root(tmp_path: Path, monkeypatch) -> None:
-    """The ``git config`` write runs at most once per git-root per process.
-
-    The host fallback path builds a fresh registry per fs request, so without
-    the one-shot guard every request would re-spawn ``git config``. Building
-    several registries on the same root must issue the config write only once.
-    """
-    from omnigent.runtime import filesystem_registry as fsr
-
-    env = _git_env()
-    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True, env=env)
-
-    # Reset the process-global guard so this test is order-independent.
-    monkeypatch.setattr(fsr, "_untracked_cache_enabled", set())
-
-    config_calls: list[tuple] = []
+    git_reads: list[list[str]] = []
     real_run = subprocess.run
 
-    def _counting_run(args, *a, **kw):
-        if args[:3] == ["git", "config", "core.untrackedCache"]:
-            config_calls.append(tuple(args))
-            return subprocess.CompletedProcess(args=args, returncode=0, stdout=b"", stderr=b"")
-        return real_run(args, *a, **kw)
+    def _record(argv, *args, **kwargs):
+        if isinstance(argv, list) and ("status" in argv or "diff" in argv):
+            git_reads.append(list(argv))
+        return real_run(argv, *args, **kwargs)
 
-    monkeypatch.setattr(fsr.subprocess, "run", _counting_run)
+    monkeypatch.setattr("omnigent.runtime.filesystem_registry.subprocess.run", _record)
 
-    for _ in range(3):
-        registry = GitFilesystemRegistry(watch_path=tmp_path, git_root=tmp_path)
-        registry._enable_untracked_cache()
+    reg = GitFilesystemRegistry(watch_path=workspace, git_root=tmp_path)
+    records = {r["path"]: r for r in reg.list_changed_files("any-conv", limit=100)}
 
-    assert len(config_calls) == 1, (
-        f"Expected core.untrackedCache config write exactly once, got {len(config_calls)}."
+    assert set(records) == {"tracked.py", "new.py"}, (
+        f"Expected only the workspace's own changes, got {sorted(records)}."
     )
+    assert (records["tracked.py"]["lines_added"], records["tracked.py"]["lines_removed"]) == (1, 0)
+    assert {"status", "diff"} <= {word for argv in git_reads for word in argv}, git_reads
+    unscoped = [argv for argv in git_reads if ":(literal)sub/ws" not in argv]
+    assert not unscoped, f"Expected every git read scoped to sub/ws, got {unscoped}."
 
 
-def test_untracked_cache_start_runs_once_in_daemon_thread(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    untracked_cache_start: None,
-) -> None:
-    """Registry startup launches one non-blocking optimization worker."""
-    registry = GitFilesystemRegistry(watch_path=tmp_path, git_root=tmp_path)
-    completed = threading.Event()
-    daemon_values: list[bool] = []
+def test_workspace_pathspecs_cover_root_and_outside_workspaces(tmp_path: Path) -> None:
+    """Only a workspace strictly below the git root gets a scoping pathspec.
 
-    def _record_worker() -> None:
-        daemon_values.append(threading.current_thread().daemon)
-        completed.set()
-
-    monkeypatch.setattr(registry, "_enable_untracked_cache", _record_worker)
-
-    registry.start()
-    registry.start()
-
-    assert completed.wait(timeout=1)
-    assert daemon_values == [True]
-
-
-def test_untracked_cache_start_is_stubbed_for_unrelated_tests(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The suite-wide guard keeps the optimization worker from firing.
-
-    The worker shells out to git at an arbitrary later moment. Landing
-    inside a test that has swapped the process-global ``subprocess.run``,
-    its argv is recorded as if the test had made the call. Tests that want
-    the real worker request the ``untracked_cache_start`` fixture.
+    At the root there is nothing to narrow, and a workspace outside the repo
+    has no git-relative prefix, so both keep the unscoped status.
     """
-    registry = GitFilesystemRegistry(watch_path=tmp_path, git_root=tmp_path)
-    started = threading.Event()
-    monkeypatch.setattr(registry, "_enable_untracked_cache", started.set)
+    repo = tmp_path / "repo"
+    nested = repo / "sub"
+    nested.mkdir(parents=True)
 
-    registry.start()
+    assert GitFilesystemRegistry(watch_path=nested, git_root=repo)._workspace_pathspecs() == [
+        ":(literal)sub"
+    ]
+    assert GitFilesystemRegistry(watch_path=repo, git_root=repo)._workspace_pathspecs() == []
+    assert GitFilesystemRegistry(watch_path=tmp_path, git_root=repo)._workspace_pathspecs() == []
 
-    assert not started.wait(timeout=0.25), (
-        "The untracked-cache worker ran in a test that did not opt in; "
-        "it can corrupt any test that patches subprocess.run."
-    )
 
-
-def test_untracked_cache_already_enabled_skips_probe(
+def test_git_list_changed_files_shows_workspace_side_of_cross_boundary_renames(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A runner waiting on another process re-checks config and exits."""
-    from omnigent.runtime import filesystem_registry as fsr
+    """A staged rename across the workspace boundary shows as the workspace's add or delete.
 
-    monkeypatch.setattr(fsr, "_untracked_cache_enabled", set())
-    calls: list[tuple[str, ...]] = []
+    With status scoped to the workspace, git cannot pair the two sides of the
+    rename, so a file moved in is ``created`` and a file moved out is
+    ``deleted``, each with its full line count.
+    """
+    env = _git_env()
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True, env=env)
+    workspace = tmp_path / "sub" / "ws"
+    workspace.mkdir(parents=True)
+    (workspace / "leaving.py").write_text("a\nb\n")
+    (tmp_path / "arriving.py").write_text("x\ny\nz\n")
+    subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True, capture_output=True, env=env)
+    subprocess.run(
+        ["git", "commit", "-m", "init"], cwd=tmp_path, check=True, capture_output=True, env=env
+    )
+    for src, dst in (("arriving.py", "sub/ws/arrived.py"), ("sub/ws/leaving.py", "left.py")):
+        subprocess.run(["git", "mv", src, dst], cwd=tmp_path, check=True, capture_output=True)
 
-    def _enabled_config(args, **_kwargs):
-        calls.append(tuple(args))
-        return subprocess.CompletedProcess(args=args, returncode=0, stdout=b"true\n", stderr=b"")
+    reg = GitFilesystemRegistry(watch_path=workspace, git_root=tmp_path)
+    records = {
+        r["path"]: (r["status"], r["lines_added"], r["lines_removed"])
+        for r in reg.list_changed_files("any-conv", limit=100)
+    }
 
-    monkeypatch.setattr(fsr.subprocess, "run", _enabled_config)
-    registry = GitFilesystemRegistry(watch_path=tmp_path, git_root=tmp_path)
-
-    registry._enable_untracked_cache()
-
-    assert calls == [("git", "config", "--bool", "--get", "core.untrackedCache")]
+    assert records == {"arrived.py": ("created", 3, 0), "leaving.py": ("deleted", 0, 2)}, records
 
 
 def test_git_common_dir_resolves_linked_worktree(tmp_path: Path) -> None:
-    """Worktrees coordinate through a lock in their shared Git directory."""
+    """Resolve the shared Git directory for a linked worktree."""
     from omnigent.runtime.filesystem_registry import _git_common_dir
 
     common_dir = tmp_path / "repo" / ".git"
@@ -1168,85 +1492,6 @@ def test_git_common_dir_resolves_linked_worktree(tmp_path: Path) -> None:
     (workspace / ".git").write_text(f"gitdir: {worktree_git_dir}\n", encoding="utf-8")
 
     assert _git_common_dir(workspace) == common_dir.resolve()
-
-
-def test_untracked_cache_logs_probe_and_config_timings(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """Startup diagnostics time the probe and config subprocesses separately."""
-    from omnigent.runtime import filesystem_registry as fsr
-
-    monkeypatch.setattr(fsr, "_untracked_cache_enabled", set())
-    readings = iter((10.0, 10.001, 10.001, 10.007, 10.007, 10.009))
-    monkeypatch.setattr(fsr.time, "perf_counter", lambda: next(readings))
-    monkeypatch.setattr(
-        fsr.subprocess,
-        "run",
-        lambda args, **_kwargs: subprocess.CompletedProcess(
-            args=args,
-            returncode=0,
-            stdout=b"",
-            stderr=b"",
-        ),
-    )
-
-    with caplog.at_level(logging.INFO, logger=fsr.__name__):
-        registry = GitFilesystemRegistry(watch_path=tmp_path, git_root=tmp_path)
-        registry._enable_untracked_cache()
-
-    assert caplog.messages == [
-        f"git untracked-cache config checked: git_root={tmp_path} elapsed_ms=1.0 enabled=False",
-        f"git untracked-cache probe completed: git_root={tmp_path} elapsed_ms=6.0 returncode=0",
-        f"git untracked-cache config completed: git_root={tmp_path} elapsed_ms=2.0 returncode=0",
-    ]
-
-
-def test_untracked_cache_not_enabled_when_probe_fails(tmp_path: Path, monkeypatch) -> None:
-    """When ``--test-untracked-cache`` fails, the cache config is not written.
-
-    On mtime-unreliable filesystems git's probe exits non-zero; enabling the
-    cache there risks a newly-untracked file missing from the panel, so the
-    registry must leave ``core.untrackedCache`` unset.
-    """
-    from omnigent.runtime import filesystem_registry as fsr
-
-    env = _git_env()
-    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True, env=env)
-
-    monkeypatch.setattr(fsr, "_untracked_cache_enabled", set())
-
-    config_calls: list[tuple] = []
-    real_run = subprocess.run
-
-    def _probe_fails_run(args, *a, **kw):
-        if "update-index" in args:
-            return subprocess.CompletedProcess(
-                args=args, returncode=1, stdout=b"", stderr=b"mtime unreliable"
-            )
-        if args[:3] == ["git", "config", "core.untrackedCache"]:
-            config_calls.append(tuple(args))
-        return real_run(args, *a, **kw)
-
-    monkeypatch.setattr(fsr.subprocess, "run", _probe_fails_run)
-
-    registry = GitFilesystemRegistry(watch_path=tmp_path, git_root=tmp_path)
-    registry._enable_untracked_cache()
-
-    assert config_calls == [], (
-        f"Expected no config write when the probe fails, got {config_calls}."
-    )
-    result = subprocess.run(
-        ["git", "config", "--get", "core.untrackedCache"],
-        cwd=tmp_path,
-        capture_output=True,
-        text=True,
-        env=env,
-    )
-    assert result.stdout.strip() == "", (
-        f"core.untrackedCache should be unset when the probe fails, got {result.stdout.strip()!r}."
-    )
 
 
 # ── _normalize_path ──────────────────────────────────────────────────────────
@@ -1527,6 +1772,8 @@ def test_create_filesystem_registry_linked_worktree(tmp_path: Path) -> None:
         ("D  staged_del.py", ("staged_del.py", "deleted")),
         # Unstaged deletion (worktree 'D') → deleted
         (" D unstaged_del.py", ("unstaged_del.py", "deleted")),
+        # Intent-to-add (`git add -N`, worktree 'A') has no HEAD version → created
+        (" A intent_to_add.py", ("intent_to_add.py", "created")),
         # Rename: destination path (after ' -> ') is used, operation is modified
         ("R  old.py -> new.py", ("new.py", "modified")),
         # git-quoted path (spaces in filename) → quotes are stripped
@@ -1558,6 +1805,7 @@ def test_create_filesystem_registry_linked_worktree(tmp_path: Path) -> None:
         "both-staged-and-unstaged-modified",
         "staged-deleted",
         "unstaged-deleted",
+        "intent-to-add",
         "rename",
         "quoted-path-with-spaces",
         "quoted-rename-destination",
@@ -1769,7 +2017,7 @@ def test_multi_repo_discovery_bounds_fail_without_partial_results(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, boundary: str
 ) -> None:
     for index in range(33):
-        (tmp_path / str(index) / ".git").mkdir(parents=True)
+        _init_fake_git_repo(tmp_path / str(index))
     reader = MultiRepositoryFilesystemRegistry(tmp_path).with_git_runner(
         lambda *_args: pytest.fail("discovery must finish before running Git")
     )
@@ -1837,13 +2085,229 @@ def test_multi_repo_baseline_failures_are_not_missing_originals(
         reader.get_baseline("repo/file.txt")
 
 
+def _corrupt_repository(repo: Path) -> None:
+    """Create a committed repository at *repo* whose index git can no longer read."""
+    repo.mkdir(parents=True)
+    _init_git_with_commit(repo, "file.txt", "original")
+    (repo / ".git" / "index").write_bytes(b"not an index")
+
+
 def test_multi_repo_requires_runner_and_surfaces_failed_repository(tmp_path: Path) -> None:
-    (tmp_path / "broken" / ".git").mkdir(parents=True)
+    _corrupt_repository(tmp_path / "broken")
     registry = MultiRepositoryFilesystemRegistry(tmp_path)
     with pytest.raises(GitStatusUnavailable, match="session runner"):
         registry.list_changed_files("session", limit=100)
     with pytest.raises(GitStatusUnavailable, match="Repository 'broken': git status exited"):
         registry.with_git_runner(_trusted_test_git).list_changed_files("session", limit=100)
+
+
+@pytest.mark.parametrize(
+    "entry_kind",
+    [
+        "stray_git_directory",
+        "orphaned_worktree",
+        pytest.param("unreadable", marks=pytest.mark.posix_only),
+        pytest.param("fifo_link", marks=pytest.mark.posix_only),
+    ],
+)
+def test_multi_repo_entries_git_cannot_read_are_plain_folders(
+    tmp_path: Path, entry_kind: str
+) -> None:
+    """A sibling git cannot read as a repository must not fail every repository's listing."""
+    if entry_kind == "unreadable" and os.geteuid() == 0:
+        pytest.skip("root enters every directory")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_with_commit(repo, "file.txt", "original")
+    (repo / "file.txt").write_text("changed")
+    entry = tmp_path / "tooling"
+    if entry_kind == "stray_git_directory":
+        (entry / ".git").mkdir(parents=True)
+    elif entry_kind == "orphaned_worktree":
+        entry.mkdir()
+        (entry / ".git").write_text(
+            f"gitdir: {tmp_path / 'deleted' / '.git' / 'worktrees' / 'x'}\n"
+        )
+    elif entry_kind == "fifo_link":
+        entry.mkdir()
+        os.mkfifo(entry / ".git")
+    else:
+        entry.mkdir()
+        entry.chmod(0)
+    try:
+        reader = MultiRepositoryFilesystemRegistry(tmp_path).with_git_runner(_trusted_test_git)
+        reader.record_change("tooling/notes.txt", "modified", "session")
+        rows = {
+            r["path"]: r.get("repository_root")
+            for r in reader.list_changed_files("session", limit=100)
+        }
+        assert rows == {"repo/file.txt": "repo", "tooling/notes.txt": None}
+        record = reader.get_changed_file("session", "repo/file.txt")
+        assert record is not None and record["repository_root"] == "repo"
+        assert reader.get_baseline("repo/file.txt") == "original"
+    finally:
+        entry.chmod(0o755)
+
+
+@pytest.mark.posix_only
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize(
+    "marker", ["fifo_commondir", "device_commondir", "oversized_commondir", "oversized_link"]
+)
+def test_multi_repo_discovery_reads_git_markers_without_blocking(
+    tmp_path: Path, marker: str
+) -> None:
+    """A sibling's git metadata can't stall or exhaust discovery or routing."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_with_commit(repo, "file.txt", "original")
+    (repo / "file.txt").write_text("changed")
+    entry = tmp_path / "tooling"
+    entry.mkdir()
+    # Otherwise a complete git directory, so only the odd marker keeps the entry from passing.
+    linked_git_dir = tmp_path / "linked-git-dir"
+    (linked_git_dir / "objects").mkdir(parents=True)
+    (linked_git_dir / "refs").mkdir()
+    (linked_git_dir / "HEAD").write_text("ref: refs/heads/main\n")
+    if marker == "oversized_link":
+        # A valid link once stripped, so only the size cap keeps it from reading as a repository.
+        (entry / ".git").write_text(f"gitdir: {linked_git_dir}\n" + " " * (1 << 20))
+    else:
+        (entry / ".git").write_text(f"gitdir: {linked_git_dir}\n")
+    if marker == "fifo_commondir":
+        os.mkfifo(linked_git_dir / "commondir")
+    elif marker == "device_commondir":
+        (linked_git_dir / "commondir").symlink_to("/dev/zero")
+    elif marker == "oversized_commondir":
+        (linked_git_dir / "commondir").write_text(f"{linked_git_dir}\n" + " " * (1 << 20))
+    reader = MultiRepositoryFilesystemRegistry(tmp_path).with_git_runner(_trusted_test_git)
+    rows = reader.list_changed_files("session", limit=100)
+    assert [row["path"] for row in rows] == ["repo/file.txt"]
+    assert reader.needs_snapshot("tooling/notes.txt")  # routed as an ordinary folder
+
+
+@pytest.mark.parametrize(
+    "commondir", [b"a\x00b\n", b"  \n", b"../loop\n"], ids=["nul", "blank", "symlink_loop"]
+)
+def test_workspace_registry_survives_a_commondir_git_cannot_use(
+    tmp_path: Path, commondir: bytes
+) -> None:
+    """A ``commondir`` git can't use makes no repository, and never stops discovery."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    _init_git_with_commit(workspace, "file.txt", "original")
+    (workspace / "loop").symlink_to("loop")  # resolving through it never ends
+    (workspace / ".git" / "commondir").write_bytes(commondir)
+
+    assert detect_git_root(workspace) is None
+    registry = create_filesystem_registry(workspace)
+    assert isinstance(registry, MultiRepositoryFilesystemRegistry)
+    # The registry it falls back to reads the workspace as ordinary files too.
+    reader = registry.with_git_runner(_trusted_test_git)
+    assert reader.list_changed_files("session", limit=100) == []
+    assert reader.needs_snapshot("file.txt")
+    assert reader.get_baseline("file.txt") is None
+
+
+@pytest.mark.parametrize("target", ["absolute", "relative"])
+def test_multi_repo_lists_a_repository_whose_git_directory_names_a_common_dir(
+    tmp_path: Path, target: str
+) -> None:
+    """A ``.git`` directory may point at the object and ref store it shares by ``commondir``."""
+    clone = tmp_path / "clone"
+    clone.mkdir()
+    _init_git_with_commit(clone, "file.txt", "original")
+    linked = tmp_path / "linked"
+    subprocess.run(
+        ["git", "worktree", "add", "-q", str(linked)],
+        cwd=clone,
+        check=True,
+        capture_output=True,
+        env=_git_env(),
+    )
+    # The worktree's own git directory, moved in place of its link: HEAD, index, commondir.
+    own_git_dir = Path((linked / ".git").read_text().removeprefix("gitdir:").strip())
+    (linked / ".git").unlink()
+    shutil.copytree(own_git_dir, linked / ".git")
+    store = clone / ".git"
+    named = store if target == "absolute" else Path(os.path.relpath(store, linked / ".git"))
+    (linked / ".git" / "commondir").write_text(f"{named}\n")
+    (linked / "file.txt").write_text("changed")
+
+    reader = MultiRepositoryFilesystemRegistry(tmp_path).with_git_runner(_trusted_test_git)
+    rows = {
+        row["path"]: row.get("repository_root")
+        for row in reader.list_changed_files("session", limit=100)
+    }
+    assert rows == {"linked/file.txt": "linked"}
+    assert reader.get_baseline("linked/file.txt") == "original"
+    assert not reader.needs_snapshot("linked/file.txt")  # git tracks the folder's files
+
+
+@pytest.mark.posix_only
+def test_multi_repo_lists_a_worktree_whose_git_dir_name_is_not_utf8(tmp_path: Path) -> None:
+    """A linked worktree whose git directory has a non-UTF-8 name is still a repository."""
+    clone = tmp_path / "clone"
+    clone.mkdir()
+    _init_git_with_commit(clone, "file.txt", "original")
+    added = os.fsencode(tmp_path) + b"/wt\xff"
+    try:
+        subprocess.run(
+            ["git", "worktree", "add", "-q", os.fsdecode(added)],
+            cwd=clone,
+            check=True,
+            capture_output=True,
+            env=_git_env(),
+        )
+    except subprocess.CalledProcessError as exc:  # a filesystem that takes only UTF-8 names
+        pytest.skip(f"git can't add a worktree with a non-UTF-8 name here: {exc.stderr!r}")
+    os.rename(added, tmp_path / "worktree")  # its .git link still names the non-UTF-8 git dir
+    (tmp_path / "worktree" / "file.txt").write_text("changed")
+
+    reader = MultiRepositoryFilesystemRegistry(tmp_path).with_git_runner(_trusted_test_git)
+    rows = {
+        row["path"]: row.get("repository_root")
+        for row in reader.list_changed_files("session", limit=100)
+    }
+    assert rows == {"worktree/file.txt": "worktree"}
+    assert reader.get_baseline("worktree/file.txt") == "original"
+    assert not reader.needs_snapshot("worktree/file.txt")  # git tracks the worktree's files
+
+
+def test_multi_repo_routing_follows_what_the_latest_listing_found(tmp_path: Path) -> None:
+    """Routing keeps each verdict until a listing or a changed ``.git`` entry renews it."""
+    clone = tmp_path / "clone"
+    clone.mkdir()
+    _init_git_with_commit(clone, "file.txt", "original")
+    linked = tmp_path / "linked"
+    subprocess.run(
+        ["git", "worktree", "add", "-q", str(linked)],
+        cwd=clone,
+        check=True,
+        capture_output=True,
+        env=_git_env(),
+    )
+    registry = MultiRepositoryFilesystemRegistry(tmp_path)
+    assert not registry.needs_snapshot("linked/file.txt")  # git tracks the worktree's files
+
+    # The worktree stops being a repository while its `.git` link file stays the same.
+    worktree_head = clone / ".git" / "worktrees" / "linked" / "HEAD"
+    head = worktree_head.read_bytes()
+    worktree_head.unlink()
+    reader = registry.with_git_runner(_trusted_test_git)
+    reader.record_change("linked/notes.txt", "modified", "session")
+    rows = {
+        r["path"]: r.get("repository_root")
+        for r in reader.list_changed_files("session", limit=100)
+    }
+    assert rows == {"linked/notes.txt": None}  # the listing treats it as an ordinary folder
+    assert registry.needs_snapshot("linked/file.txt")  # and routing now agrees with it
+
+    # Repaired, with a changed `.git` link: routing checks again without waiting for a listing.
+    worktree_head.write_bytes(head)
+    git_link = linked / ".git"
+    git_link.write_text(git_link.read_text() + "\n")
+    assert not registry.needs_snapshot("linked/file.txt")
 
 
 def test_git_line_counts_modified(tmp_path: Path) -> None:
@@ -1859,19 +2323,141 @@ def test_git_line_counts_modified(tmp_path: Path) -> None:
 
 
 def test_git_line_counts_untracked_is_none(tmp_path: Path) -> None:
-    """An untracked new file (absent from `git diff HEAD`) reports no counts.
+    """An untracked new file (absent from `git diff HEAD`) reports no diff counts.
 
     Counts come only from numstat; git doesn't diff untracked files, so the UI
-    omits the counter for them — matching VS Code / Cursor's source-control view.
+    omits the counter for them. Untracked text files count ``untracked_lines``.
     """
-    _init_git_with_commit(tmp_path, "committed.py", "x\n")
-    (tmp_path / "new.py").write_text("one\ntwo\nthree\n")
+    _init_git_with_commit(tmp_path, "tracked.py", "x\n")
+    (tmp_path / "tracked.py").write_text("x\ny\n")
+    (tmp_path / "new.py").write_text("one\ntwo\nthree")
+    (tmp_path / "empty.txt").write_text("")
+    (tmp_path / "blob.bin").write_bytes(b"a\0b\n")
+    os.symlink("new.py", tmp_path / "link.py")
 
     reg = GitFilesystemRegistry(watch_path=tmp_path, git_root=tmp_path)
-    rec = next(r for r in reg.list_changed_files("any-conv", limit=100) if r["path"] == "new.py")
+    records = {r["path"]: r for r in reg.list_changed_files("any-conv", limit=100)}
+    assert {path: r.get("untracked_lines") for path, r in records.items()} == {
+        "tracked.py": None,
+        "new.py": 3,
+        "empty.txt": 0,
+        "blob.bin": None,
+        "link.py": None,
+    }
+    assert "untracked_lines" not in records["tracked.py"]
+    rec = records["new.py"]
     assert rec["status"] == "created"
     assert rec["lines_added"] is None, rec
     assert rec["lines_removed"] is None, rec
+
+
+def test_git_untracked_lines_never_read_through_links_or_fifos(tmp_path: Path) -> None:
+    """Symlinks swapped in after ``git status`` (even the root) and ``..`` never redirect reads."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("a\nb\n")
+    workspace = tmp_path / "workspace"
+    (workspace / "real").mkdir(parents=True)
+    (workspace / "real" / "new.txt").write_text("a\nb\n")
+    os.symlink(outside, workspace / "swapped")
+    os.mkfifo(workspace / "pipe")
+    paths = ["real/new.txt", "swapped/secret.txt", "pipe", "../outside/secret.txt"]
+    records = [{"path": path, "bytes": 4} for path in paths]
+
+    _count_untracked_lines(workspace, records, set(paths))
+    assert [r["untracked_lines"] for r in records] == [2, None, None, None]
+
+    os.symlink(outside, tmp_path / "swapped_root")
+    swapped_root = [{"path": "secret.txt", "bytes": 4}]
+    _count_untracked_lines(tmp_path / "swapped_root", swapped_root, {"secret.txt"})
+    assert swapped_root[0]["untracked_lines"] is None
+
+
+def test_git_untracked_lines_read_past_short_reads(tmp_path: Path, monkeypatch) -> None:
+    """A short read is not EOF: the count and the NUL check cover the whole file."""
+    (tmp_path / "text.txt").write_bytes(b"one\ntwo\n")
+    (tmp_path / "late_nul.txt").write_bytes(b"one\n\0two\n")
+    real_read = os.read
+    monkeypatch.setattr(os, "read", lambda fd, size: real_read(fd, min(size, 4)))
+    records = [{"path": path, "bytes": 9} for path in ("text.txt", "late_nul.txt")]
+
+    _count_untracked_lines(tmp_path, records, {"text.txt", "late_nul.txt"})
+    assert [r["untracked_lines"] for r in records] == [2, None]
+
+
+def test_git_untracked_lines_reserve_reads_before_they_start(tmp_path: Path, monkeypatch) -> None:
+    """Failed and grown reads still spend their allowance, so the budget bounds every byte read."""
+    monkeypatch.setattr(
+        "omnigent.runtime.filesystem_registry._UNTRACKED_LINES_MAX_TOTAL_BYTES", 20
+    )
+    paths = ["grown.txt", *(f"fails_{index}.txt" for index in range(4))]
+    for path in paths:
+        (tmp_path / path).write_bytes(b"1\n2\n3\n4\n")
+    # grown.txt was listed before it doubled; the others fail after their first chunk.
+    records = [{"path": path, "bytes": 4 if path == "grown.txt" else 8} for path in paths]
+    consumed = 0
+    real_read = os.read
+
+    def read_one_chunk_then_fail(fd: int, size: int) -> bytes:
+        nonlocal consumed
+        if os.lseek(fd, 0, os.SEEK_CUR):
+            raise OSError("injected I/O error")
+        chunk = real_read(fd, size)
+        consumed += len(chunk)
+        return chunk
+
+    monkeypatch.setattr(os, "read", read_one_chunk_then_fail)
+
+    _count_untracked_lines(tmp_path, records, set(paths))
+    assert [r["untracked_lines"] for r in records] == [None] * len(paths)
+    assert consumed <= 20
+
+
+def test_multi_repo_untracked_lines_share_one_budget_newest_first(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Repositories share the listing's budget, spent on the newest file first."""
+    monkeypatch.setattr("omnigent.runtime.filesystem_registry._UNTRACKED_LINES_MAX_FILES", 1)
+    for age, name in enumerate(("beta", "alpha")):
+        repo = tmp_path / name
+        repo.mkdir()
+        _init_git_with_commit(repo, "same.txt", "x\n")
+        (repo / "new.txt").write_text("1\n2\n")
+        os.utime(repo / "new.txt", (1_000_000 - age, 1_000_000 - age))
+
+    registry = MultiRepositoryFilesystemRegistry(tmp_path).with_git_runner(_trusted_test_git)
+    records = registry.list_changed_files("session", limit=100)
+    assert [(r["path"], r["untracked_lines"]) for r in records] == [
+        ("beta/new.txt", 2),
+        ("alpha/new.txt", None),
+    ]
+
+
+def test_git_untracked_lines_stop_at_the_caps(tmp_path: Path, monkeypatch) -> None:
+    """Newest files are read first; per-file, total and file-count caps yield ``None``."""
+    monkeypatch.setattr("omnigent.runtime.filesystem_registry._UNTRACKED_LINES_MAX_FILE_BYTES", 10)
+    monkeypatch.setattr(
+        "omnigent.runtime.filesystem_registry._UNTRACKED_LINES_MAX_TOTAL_BYTES", 15
+    )
+    monkeypatch.setattr("omnigent.runtime.filesystem_registry._UNTRACKED_LINES_MAX_FILES", 2)
+    _init_git_with_commit(tmp_path, "committed.py", "x\n")
+    # Newest first: over the per-file cap, read, over the remaining total
+    # budget, read, then past the file-count cap.
+    files = [("c.txt", "x" * 11), ("a.txt", "1\n2\n3\n4\n"), ("b.txt", "1\n2\n3\n4\n")]
+    files += [("d.txt", "1\n"), ("e.txt", "1\n")]
+    for age, (name, content) in enumerate(files):
+        (tmp_path / name).write_text(content)
+        os.utime(tmp_path / name, (1_000_000 - age, 1_000_000 - age))
+
+    reg = GitFilesystemRegistry(watch_path=tmp_path, git_root=tmp_path)
+    records = reg.list_changed_files("any-conv", limit=100)
+    assert [(r["path"], r["untracked_lines"]) for r in records] == [
+        ("c.txt", None),
+        ("a.txt", 4),
+        ("b.txt", None),
+        ("d.txt", 1),
+        ("e.txt", None),
+    ]
 
 
 def test_git_line_counts_staged_new_file_added_only(tmp_path: Path) -> None:
@@ -2027,3 +2613,431 @@ def test_git_list_tracked_files_never_runs_a_nested_repositorys_hooks(tmp_path: 
     assert reg.list_tracked_files("sub") == ["a.txt"]
     assert reg.list_tracked_files() == ["sub/a.txt", "top.txt"]
     assert not marker.exists(), "git discovered the nested repository and ran its hook"
+
+
+def _git(repo: Path, *args: str) -> None:
+    subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+
+
+@pytest.fixture
+def partial_clone_missing_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Path, Path]:
+    """A sparse checkout with a missing tree object and a configured remote."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.delenv("OMNIGENT_GIT_READS_ALLOW_FETCH", raising=False)
+    marker = tmp_path / "upload-pack-ran"
+    upload_pack = tmp_path / "upload-pack.sh"
+    upload_pack.write_text(f"#!/bin/sh\necho ran > '{marker}'\nexit 1\n")
+    upload_pack.chmod(0o755)
+
+    repo = tmp_path / "workspace"
+    for directory in ("hidden", "kept"):
+        (repo / directory).mkdir(parents=True)
+        (repo / directory / "file.txt").write_text(f"{directory}\n")
+    _git(repo.parent, "init", "-q", str(repo))
+    _git(repo, "add", ".")
+    _git(repo, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "init")
+    _git(repo, "sparse-checkout", "init", "--cone", "--sparse-index")
+    _git(repo, "sparse-checkout", "set", "kept")
+    tree = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD:hidden"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    (repo / ".git" / "objects" / tree[:2] / tree[2:]).unlink()
+    _git(repo, "config", "core.repositoryformatversion", "1")
+    _git(repo, "config", "extensions.partialClone", "origin")
+    _git(repo, "config", "remote.origin.url", str(tmp_path / "nowhere"))
+    _git(repo, "config", "remote.origin.promisor", "true")
+    _git(repo, "config", "remote.origin.uploadpack", str(upload_pack))
+    return repo, marker
+
+
+def test_list_tracked_files_disables_fetch(
+    partial_clone_missing_tree: tuple[Path, Path],
+) -> None:
+    repo, marker = partial_clone_missing_tree
+
+    GitFilesystemRegistry(repo, repo).list_tracked_files()
+
+    assert not marker.exists()
+
+
+def test_change_reads_disable_fetch(partial_clone_missing_tree: tuple[Path, Path]) -> None:
+    repo, marker = partial_clone_missing_tree
+
+    # Without the missing tree, status cannot finish; the read fails instead of fetching it.
+    with suppress(GitStatusUnavailable):
+        GitFilesystemRegistry(repo, repo).list_changed_files("conversation", limit=50)
+
+    assert not marker.exists()
+
+
+def test_operator_switch_lets_reads_fetch_again(
+    partial_clone_missing_tree: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The opt-out allows the configured remote to run."""
+    repo, marker = partial_clone_missing_tree
+    monkeypatch.setenv("OMNIGENT_GIT_READS_ALLOW_FETCH", "1")
+
+    GitFilesystemRegistry(repo, repo).list_tracked_files()
+
+    assert marker.exists(), os.listdir(marker.parent)
+
+
+def test_the_transport_restriction_alone_stops_the_fetch(
+    partial_clone_missing_tree: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Git before 2.44 ignores GIT_NO_LAZY_FETCH; the empty GIT_ALLOW_PROTOCOL must still hold."""
+    repo, marker = partial_clone_missing_tree
+    monkeypatch.setattr(filesystem_registry, "_NO_FETCH_GIT_ENV", {"GIT_ALLOW_PROTOCOL": ""})
+    registry = GitFilesystemRegistry(repo, repo)
+
+    assert registry.list_tracked_files() is not None
+    with suppress(GitStatusUnavailable):
+        registry.list_changed_files("conversation", limit=50)
+
+    assert not marker.exists()
+
+
+def test_the_no_fetch_opt_out_reaches_spawned_runners() -> None:
+    """The host filters a runner's env through an allowlist; the opt-out must pass it."""
+    from omnigent.host.connect import _build_runner_env
+
+    env = _build_runner_env(
+        {"OMNIGENT_GIT_READS_ALLOW_FETCH": "1"},
+        server_url="https://example.com",
+        runner_id="runner_git_reads",
+        binding_token="binding-token",
+        workspace="/tmp/workspace",
+        parent_pid=123,
+    )
+
+    assert env["OMNIGENT_GIT_READS_ALLOW_FETCH"] == "1"
+
+
+@pytest.fixture
+def blobless_clone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A blobless partial clone whose HEAD blobs were never fetched.
+
+    :returns: The clone's root, with HEAD in the index and no blob objects.
+    """
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.delenv("OMNIGENT_GIT_READS_ALLOW_FETCH", raising=False)
+    server = tmp_path / "server"
+    server.mkdir()
+    (server / "a.txt").write_text("".join(f"{n}\n" for n in range(50)))
+    _git(server.parent, "init", "-q", str(server))
+    _git(server, "config", "uploadpack.allowFilter", "true")
+    _git(server, "add", ".")
+    _git(server, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "init")
+    repo = tmp_path / "workspace"
+    _git(
+        tmp_path,
+        "clone",
+        "-q",
+        "--no-local",
+        "--filter=blob:none",
+        "--no-checkout",
+        f"file://{server}",
+        str(repo),
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "read-tree", "HEAD"],
+        check=True,
+        capture_output=True,
+        env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
+    )
+    return repo
+
+
+def test_a_missing_baseline_is_an_error_not_a_new_file(blobless_clone: Path) -> None:
+    (blobless_clone / "a.txt").write_text("changed\n")
+
+    with pytest.raises(GitStatusUnavailable, match="not available locally"):
+        GitFilesystemRegistry(blobless_clone, blobless_clone).get_baseline("a.txt")
+
+
+def test_a_rename_with_a_missing_blob_still_lists_the_changes(blobless_clone: Path) -> None:
+    # Rename detection would need a.txt's missing HEAD blob to compare it with the edited copy.
+    (blobless_clone / "c.txt").write_text("".join(f"{n}\n" for n in range(49)) + "x\n")
+    subprocess.run(
+        ["git", "-C", str(blobless_clone), "rm", "-q", "--cached", "a.txt"],
+        check=True,
+        capture_output=True,
+        env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
+    )
+    _git(blobless_clone, "add", "c.txt")
+
+    changes = GitFilesystemRegistry(blobless_clone, blobless_clone).list_changed_files(
+        "conversation", limit=50
+    )
+
+    assert {(change["path"], change["status"]) for change in changes} >= {
+        ("a.txt", "deleted"),
+        ("c.txt", "created"),
+    }
+
+
+def _modified_submodule_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A repository whose submodule ``sub`` has a new commit checked out."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.delenv("OMNIGENT_GIT_READS_ALLOW_FETCH", raising=False)
+    commit = ("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q")
+    library = tmp_path / "library"
+    library.mkdir()
+    _git(library, "init", "-q")
+    (library / "lib.txt").write_text("v1\n")
+    _git(library, "add", ".")
+    _git(library, *commit, "-m", "v1")
+    repo = tmp_path / "workspace"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _git(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(library), "sub")
+    _git(repo, *commit, "-m", "add submodule")
+    (repo / "sub" / "lib.txt").write_text("v2\n")
+    _git(repo / "sub", "add", ".")
+    _git(repo / "sub", *commit, "-m", "v2")
+
+    return repo
+
+
+def test_a_modified_submodule_is_not_a_missing_baseline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _modified_submodule_repo(tmp_path, monkeypatch)
+
+    assert GitFilesystemRegistry(repo, repo).get_baseline("sub") is None
+
+
+def test_session_backed_reader_reports_unavailable_submodule_baseline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Session-backed readers go through the sandbox helper, which runs only these three commands.
+    repo = _modified_submodule_repo(tmp_path, monkeypatch)
+
+    def helper(argv: list[str], cwd: Path, timeout: float) -> subprocess.CompletedProcess[bytes]:
+        assert argv[0] in {"status", "diff", "show"}, argv
+        return subprocess.run(
+            ["git", *argv],
+            cwd=cwd,
+            capture_output=True,
+            timeout=timeout,
+            env={**os.environ, "LC_ALL": "C"},
+        )
+
+    registry = GitFilesystemRegistry(repo, repo, run_git=helper)
+
+    with pytest.raises(GitStatusUnavailable, match="could not read the HEAD baseline"):
+        registry.get_baseline("sub")
+
+
+def _proxy_git(argv: list[str], cwd: Path, timeout: float) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(
+        ["git", *argv],
+        cwd=cwd,
+        capture_output=True,
+        timeout=timeout,
+        env={**os.environ, "LC_ALL": "C", "GIT_NO_LAZY_FETCH": "1"},
+    )
+
+
+def test_a_deleted_submodule_is_not_a_missing_baseline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # HEAD still records the gitlink (160000) while the index has none (000000).
+    repo = _modified_submodule_repo(tmp_path, monkeypatch)
+    _git(repo, "rm", "-q", "-f", "sub")
+
+    assert GitFilesystemRegistry(repo, repo).get_baseline("sub") is None
+
+
+def test_a_moved_submodule_in_a_blobless_clone_is_told_apart_from_a_missing_blob(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # In a blobless superproject both a gitlink and a missing blob fail `show` with "bad object";
+    # only the gitlink is no baseline.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.delenv("OMNIGENT_GIT_READS_ALLOW_FETCH", raising=False)
+    commit = ("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q")
+    server = tmp_path / "server"
+    server.mkdir()
+    _git(server, "init", "-q")
+    _git(server, "config", "uploadpack.allowFilter", "true")
+    (server / "a.txt").write_text("v1\n")
+    _git(server, "add", ".")
+    gitlink = "1" * 40
+    _git(server, "update-index", "--add", "--cacheinfo", f"160000,{gitlink},sub")
+    _git(server, *commit, "-m", "init")
+    repo = tmp_path / "workspace"
+    _git(
+        tmp_path,
+        "clone",
+        "-q",
+        "--no-local",
+        "--filter=blob:none",
+        "--no-checkout",
+        f"file://{server}",
+        str(repo),
+    )
+    env = {**os.environ, "GIT_NO_LAZY_FETCH": "1"}
+    subprocess.run(
+        ["git", "-C", str(repo), "read-tree", "HEAD"], check=True, capture_output=True, env=env
+    )
+    # Move the submodule: with --no-renames, status lists sub as deleted and sub2 as added.
+    subprocess.run(
+        ["git", "-C", str(repo), "rm", "-q", "--cached", "sub"],
+        check=True,
+        capture_output=True,
+        env=env,
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "update-index", "--add", "--cacheinfo", f"160000,{gitlink},sub2"],
+        check=True,
+        capture_output=True,
+        env=env,
+    )
+    (repo / "a.txt").write_text("changed\n")
+    registry = GitFilesystemRegistry(repo, repo)
+
+    assert registry.get_baseline("sub") is None
+    with pytest.raises(GitStatusUnavailable, match="not available locally"):
+        registry.get_baseline("a.txt")
+
+
+def test_a_gitlink_check_that_times_out_keeps_the_missing_baseline_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Unknown is not "a submodule": the read still fails closed.
+    repo = _modified_submodule_repo(tmp_path, monkeypatch)
+
+    def helper(argv: list[str], cwd: Path, timeout: float) -> subprocess.CompletedProcess[bytes]:
+        if argv[0] == "status":
+            raise subprocess.TimeoutExpired(["git", *argv], timeout)
+        return _proxy_git(argv, cwd, timeout)
+
+    with pytest.raises(GitStatusUnavailable, match="not available locally"):
+        GitFilesystemRegistry(repo, repo, run_git=helper).get_baseline("sub")
+
+
+def test_a_gitlink_beneath_the_path_is_not_a_gitlink_at_the_path(tmp_path: Path) -> None:
+    # A literal pathspec for a directory also lists the gitlinks beneath it.
+    record = b"1 A. N... 000000 160000 160000 " + b"0" * 40 + b" " + b"1" * 40 + b" dir/sub2\0"
+
+    def helper(argv: list[str], cwd: Path, timeout: float) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.CompletedProcess(["git", *argv], 0, stdout=record, stderr=b"")
+
+    registry = GitFilesystemRegistry(tmp_path, tmp_path, run_git=helper)
+
+    assert registry._is_head_gitlink("dir") is False
+    assert registry._is_head_gitlink("dir/sub2") is False  # added: HEAD mode is 000000
+
+
+_GIT_ERROR_LINES = ("sample-line-one", "sample-line-two")
+
+
+@pytest.fixture
+def git_failure_workspace(tmp_path: Path) -> Path:
+    """A repository with invalid object metadata."""
+    if shutil.which("git") is None:
+        pytest.skip("git is not installed")
+    secret = tmp_path / "outside" / "secret.txt"
+    secret.parent.mkdir()
+    secret.write_text("\n".join(_GIT_ERROR_LINES) + "\n")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=workspace, check=True)
+    (workspace / ".git" / "objects" / "info" / "alternates").symlink_to(secret)
+    branch = subprocess.run(
+        ["git", "symbolic-ref", "--short", "HEAD"],
+        cwd=workspace,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    (workspace / ".git" / "refs" / "heads" / branch).write_text("01" * 20 + "\n")
+    (workspace / "changed.txt").write_text("x\n")
+    return workspace
+
+
+def _assert_no_git_error_lines(reason: str) -> None:
+    for line in _GIT_ERROR_LINES:
+        assert line not in reason, reason
+
+
+def test_list_changed_files_reason_has_no_git_output(git_failure_workspace: Path) -> None:
+    registry = GitFilesystemRegistry(git_failure_workspace, git_failure_workspace)
+    with pytest.raises(GitStatusUnavailable) as raised:
+        registry.list_changed_files("conversation", limit=10)
+    _assert_no_git_error_lines(raised.value.reason)
+    _assert_no_git_error_lines(str(raised.value))
+    assert raised.value.reason.startswith("git status exited ")
+
+
+def test_get_changed_file_reason_has_no_git_output(git_failure_workspace: Path) -> None:
+    registry = GitFilesystemRegistry(git_failure_workspace, git_failure_workspace)
+    with pytest.raises(GitStatusUnavailable) as raised:
+        registry.get_changed_file("session", "changed.txt")
+    _assert_no_git_error_lines(raised.value.reason)
+    assert raised.value.reason.startswith("git status exited ")
+
+
+def test_a_failed_registry_status_gets_the_same_fixed_reason(tmp_path: Path) -> None:
+    from omnigent.host.workspace_git.runner import GitProblem as filesystem_registry_git_problem
+
+    if shutil.which("git") is None:
+        pytest.skip("git is not installed")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=workspace, check=True)
+    (workspace / ".git" / "index").write_bytes(b"DIRC")
+    registry = GitFilesystemRegistry(workspace, workspace)
+    with pytest.raises(GitStatusUnavailable) as raised:
+        registry.list_changed_files("conversation", limit=10)
+    assert raised.value.reason.startswith("git status exited ")
+    assert raised.value.reason.endswith(filesystem_registry_git_problem.INDEX_CORRUPT.value)
+
+
+def test_git_change_reads_disable_repository_fsmonitor(tmp_path: Path) -> None:
+    env = _git_env()
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True, env=env)
+    (tmp_path / "tracked.txt").write_text("original\n")
+    subprocess.run(["git", "add", "tracked.txt"], cwd=tmp_path, check=True, env=env)
+    subprocess.run(["git", "commit", "-qm", "init"], cwd=tmp_path, check=True, env=env)
+    (tmp_path / "tracked.txt").write_text("modified\n")
+    marker = tmp_path / "monitor-ran"
+    hook = tmp_path / "monitor.sh"
+    hook.write_text(f"#!/bin/sh\ntouch '{marker}'\n")
+    hook.chmod(0o755)
+    subprocess.run(
+        ["git", "config", "core.fsmonitor", str(hook)], cwd=tmp_path, check=True, env=env
+    )
+
+    registry = GitFilesystemRegistry(tmp_path, tmp_path)
+    assert registry.get_changed_file("conversation", "tracked.txt") is not None
+    assert registry.list_changed_files("conversation", limit=10)
+    assert registry.get_baseline("tracked.txt") == "original\n"
+    assert not marker.exists()
+
+
+def test_registry_verbose_git_errors_are_opt_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def run_git(args: list[str], cwd: Path, timeout: float) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.CompletedProcess(args, 128, stdout=b"", stderr=b"fatal: sample detail\n")
+
+    registry = GitFilesystemRegistry(tmp_path, tmp_path, run_git=run_git)
+    monkeypatch.delenv("OMNIGENT_GIT_READS_VERBOSE_ERRORS", raising=False)
+    with pytest.raises(GitStatusUnavailable, match=r"^git status exited 128$"):
+        registry.get_changed_file("conversation", "tracked.txt")
+    monkeypatch.setenv("OMNIGENT_GIT_READS_VERBOSE_ERRORS", "1")
+    with pytest.raises(
+        GitStatusUnavailable, match=r"^git status exited 128: fatal: sample detail$"
+    ):
+        registry.get_changed_file("conversation", "tracked.txt")

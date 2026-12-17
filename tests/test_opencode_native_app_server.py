@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 import logging
 import subprocess
 from pathlib import Path
@@ -167,6 +168,25 @@ def test_filtered_server_env_honors_runner_passthrough(
     assert "UNLISTED_SECRET" not in env
 
 
+def test_filtered_server_env_keeps_variables_forwarded_for_the_session(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv(
+        "OMNIGENT_RUNNER_SESSION_ENV_NAMES", "ARCATERM_CAPABILITY,ARCATERM_EMPTY,OPENCODE_CONFIG"
+    )
+    monkeypatch.setenv("ARCATERM_CAPABILITY", "capability-for-pane-1")
+    monkeypatch.setenv("ARCATERM_EMPTY", "")
+    monkeypatch.setenv("OPENCODE_CONFIG", "/home/user/.config/opencode/opencode.json")
+    monkeypatch.setenv("UNLISTED_SECRET", "nope")
+
+    env = filtered_server_env(bridge_dir=tmp_path, auth_secret="pw")
+
+    assert env["ARCATERM_CAPABILITY"] == "capability-for-pane-1"
+    assert env["ARCATERM_EMPTY"] == ""
+    assert "OPENCODE_CONFIG" not in env
+    assert "UNLISTED_SECRET" not in env
+
+
 def test_filtered_server_env_drops_global_opencode_config(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -179,18 +199,71 @@ def test_filtered_server_env_drops_global_opencode_config(
     server password we set) are unaffected.
     """
     monkeypatch.setenv("OPENCODE_CONFIG", "/home/user/.config/opencode/opencode.json")
-    monkeypatch.setenv("OPENCODE_CONFIG_CONTENT", '{"model": "evil/model"}')
+    monkeypatch.setenv("OPENCODE_CONFIG_CONTENT", '{"model": "project/model"}')
     monkeypatch.setenv("OPENCODE_DISABLE_AUTOUPDATE", "1")
     monkeypatch.setenv(
         "OMNIGENT_RUNNER_ENV_PASSTHROUGH", "OPENCODE_CONFIG,OPENCODE_CONFIG_CONTENT"
     )
     env = filtered_server_env(bridge_dir=tmp_path, auth_secret="pw")
     assert "OPENCODE_CONFIG" not in env
-    assert "OPENCODE_CONFIG_CONTENT" not in env
+    # The runner pins its own ask-all gate in place of any inherited config content.
+    assert "project/model" not in env["OPENCODE_CONFIG_CONTENT"]
+    assert json.loads(env["OPENCODE_CONFIG_CONTENT"])["permissions"][0]["effect"] == "ask"
     # An unrelated OPENCODE_ var is still passed through (not config leakage).
     assert env["OPENCODE_DISABLE_AUTOUPDATE"] == "1"
     # The per-session XDG dirs remain the only config source.
     assert env["XDG_CONFIG_HOME"] == str(tmp_path / "xdg-config")
+
+
+@pytest.mark.parametrize("host_layout", ["home_config", "xdg_config_home", "gh_config_dir"])
+def test_filtered_server_env_keeps_host_gh_login_visible(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, host_layout: str
+) -> None:
+    """The agent shell must still see the host's `gh auth login`, wherever the
+    host keeps it, despite the per-session XDG isolation."""
+    host_home = tmp_path / "host-home"
+    monkeypatch.setenv("HOME", str(host_home))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.delenv("GH_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("OMNIGENT_RUNNER_ENV_PASSTHROUGH", raising=False)
+    if host_layout == "home_config":
+        gh_config = host_home / ".config" / "gh"
+    elif host_layout == "xdg_config_home":
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "host-xdg"))
+        gh_config = tmp_path / "host-xdg" / "gh"
+    else:
+        gh_config = tmp_path / "host-gh"
+        monkeypatch.setenv("GH_CONFIG_DIR", str(gh_config))
+    gh_config.mkdir(parents=True)
+    (gh_config / "hosts.yml").write_text("github.com:\n    user: octocat\n")
+
+    env = filtered_server_env(bridge_dir=tmp_path / "bridge", auth_secret="pw")
+
+    # gh reads its config from GH_CONFIG_DIR, so pinning it at the host's gh
+    # dir keeps the host login reachable from the agent shell...
+    assert env["GH_CONFIG_DIR"] == str(gh_config)
+    assert (Path(env["GH_CONFIG_DIR"]) / "hosts.yml").is_file()
+    # ...while OpenCode's own config stays isolated in the per-session dir.
+    assert env["XDG_CONFIG_HOME"] == str(tmp_path / "bridge" / "xdg-config")
+
+
+def test_filtered_server_env_without_host_gh_dir_stays_isolated(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """With no resolvable host gh dir, env construction still succeeds and omits
+    GH_CONFIG_DIR rather than raising, keeping the XDG isolation intact."""
+    monkeypatch.delenv("GH_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("OMNIGENT_RUNNER_ENV_PASSTHROUGH", raising=False)
+
+    def _no_host_dir() -> str:
+        raise RuntimeError("host gh config dir unknown")
+
+    monkeypatch.setattr(appsrv, "gh_config_dir", _no_host_dir)
+
+    env = filtered_server_env(bridge_dir=tmp_path / "bridge", auth_secret="pw")
+
+    assert "GH_CONFIG_DIR" not in env
+    assert env["XDG_CONFIG_HOME"] == str(tmp_path / "bridge" / "xdg-config")
 
 
 def test_filtered_server_env_sets_per_session_db(
@@ -551,6 +624,8 @@ async def test_wait_until_ready_polls_api_info_and_records_version(
 ) -> None:
     server = _server(monkeypatch, tmp_path)
     server.process = _FakeProc()  # type: ignore[assignment]
+    # The listener-ownership check has its own tests; this fake process holds no port.
+    monkeypatch.setattr(OpenCodeNativeServer, "_owns_listener", lambda self: True)
     seen: list[tuple[str, str]] = []
     statuses = iter([503, 200])
 
@@ -575,6 +650,8 @@ async def test_wait_until_ready_fails_fast_on_rejected_password(
 ) -> None:
     server = _server(monkeypatch, tmp_path)
     server.process = _FakeProc()  # type: ignore[assignment]
+    # The listener-ownership check has its own tests; this fake process holds no port.
+    monkeypatch.setattr(OpenCodeNativeServer, "_owns_listener", lambda self: True)
     calls: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:

@@ -2,12 +2,20 @@
 
 from __future__ import annotations
 
+import math
+from dataclasses import dataclass
+from enum import Enum
 from typing import Literal, TypeAlias
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from omnigent.entities import Conversation
+from omnigent.runner.identity import EXECUTION_SOURCES
+from omnigent.stores.conversation_store import (
+    AUTO_COMPACT_WINDOW_LABEL_KEY,
+    PROJECT_IDENTITY_LABEL_KEY,
+)
 
 SessionInitProtocolVersion: TypeAlias = Literal[2]
 SESSION_INIT_PROTOCOL_VERSION: SessionInitProtocolVersion = 2
@@ -32,6 +40,27 @@ class RunnerSessionInitSnapshot(BaseModel):  # type: ignore[explicit-any]  # Pyd
     parent_session_id: str | None = None
     root_session_id: str | None = None
     inference_config: dict[str, object] | None = None
+    # Recorded cost of this session alone, excluding sessions it spawned; a
+    # native harness resumes its running cost total from it.
+    own_cost_usd: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+
+
+def _own_cost_usd(conversation: Conversation) -> float | None:
+    """
+    Return the session's own recorded cost for the init snapshot.
+
+    :param conversation: Session whose ``session_usage`` holds its own spend,
+        e.g. ``{"total_cost_usd": 1.25}``.
+    :returns: The positive cost in USD, or ``None`` when none is recorded.
+    """
+    cost = (conversation.session_usage or {}).get("total_cost_usd")
+    if isinstance(cost, bool) or not isinstance(cost, (int, float)):
+        return None
+    try:
+        value = float(cost)
+    except OverflowError:  # an integer too large for a float
+        return None
+    return value if math.isfinite(value) and value > 0 else None
 
 
 class RunnerSessionInitEnvelope(BaseModel):  # type: ignore[explicit-any]  # Pydantic uses Any
@@ -51,12 +80,99 @@ class RunnerSessionInitEnvelope(BaseModel):  # type: ignore[explicit-any]  # Pyd
     # message, so a recovery turn started from history would process it twice
     # (once from the recovery path, once from the buffered forward).
     suppress_recovery_turn: bool = False
-    # Resume an interrupted child task in its existing native session.
+    # Resume an interrupted task in its existing session.
     resume_interrupted_turn: bool = False
     recovery_id: str | None = None
+    recovery_prompt: str | None = None
+    # Admit host recovery against durable input after local setup finishes.
+    require_recovery_admission: bool = False
     # The relay lets a pane-inferred status only annotate a running turn; an older
     # server would let it reopen one a hook just closed.
     accepts_inferred_status: bool = False
+    # The relay records an ``input_only`` failure under its own response id and
+    # keeps the tracked turn; an older server would end that turn instead.
+    accepts_input_only_failures: bool = False
+    # Whether the server can route. The runner holds no routing backends of
+    # its own, so this is how it learns to advertise ``sys_advise_models``.
+    smart_routing_available: bool = False
+    # The server's live answer for agents' browser tools in host Chrome; older servers
+    # leave it out, and the runner then keeps what it knew.
+    chrome_browser_agent_tools: bool | None = None
+    # Extra instructions from registered features, for native launches. The server sends
+    # the text, or "" to clear it. It leaves the field out when a provider read fails, and
+    # older servers never send it; either way, the runner keeps the text it already has.
+    session_instructions: str | None = None
+    # The framework skills a registered feature offers this session, e.g. ["setup-project"]
+    # for a Factory project's Lead; kept and cleared like ``session_instructions``.
+    session_skills: list[str] | None = None
+    # The session's provenance from the server's ancestry walk. Left out by older
+    # servers and by the builder; the runner reads its absence as "unknown".
+    execution_source: str | None = None
+    # The revision the server stamps on this session's turns, for the spec this init
+    # loads. Left out by older servers; the runner then records none, as before.
+    agent_revision: str | None = None
+
+    @field_validator("execution_source", mode="before")
+    @classmethod
+    def _known_execution_source(cls, value: object) -> str | None:
+        """Read a malformed value as unknown rather than reject the whole init."""
+        if value is None:
+            return None
+        return value if isinstance(value, str) and value in EXECUTION_SOURCES else "unknown"
+
+
+def _launch_labels(conversation: Conversation, auto_compact_window: int | None) -> dict[str, str]:
+    """The labels the runner launches with, with only an identity session's window set.
+
+    A stored window label on any other session, copied by a fork or set by an older
+    server, is dropped, so it never applies. An identity session without a resolved
+    window keeps its stored label.
+    """
+    labels = dict(conversation.labels)
+    if auto_compact_window is not None:
+        labels[AUTO_COMPACT_WINDOW_LABEL_KEY] = str(auto_compact_window)
+    elif PROJECT_IDENTITY_LABEL_KEY not in labels:
+        labels.pop(AUTO_COMPACT_WINDOW_LABEL_KEY, None)
+    return labels
+
+
+class LaunchWindowState(Enum):
+    """How a session's launch window was read: not read, resolved, or explicitly off."""
+
+    UNREAD = "unread"
+    RESOLVED = "resolved"
+    DISABLED = "disabled"
+
+
+@dataclass
+class SessionInitLaunch:
+    """Launch settings a provider resolves in the same read as its instructions."""
+
+    state: LaunchWindowState = LaunchWindowState.UNREAD
+    auto_compact_window: int | None = None
+
+
+def with_launch_window(payload: dict[str, object], launch: SessionInitLaunch) -> dict[str, object]:
+    """*payload* with its snapshot labels set to the launch's window, or stripped when off.
+
+    A launch that wasn't read keeps the labels the payload was built with, so a failed
+    lookup falls back to the stored window.
+    """
+    envelope = payload.get(SESSION_INIT_PAYLOAD_KEY)
+    if launch.state is LaunchWindowState.UNREAD or not isinstance(envelope, dict):
+        return payload
+    snapshot = envelope.get("snapshot")
+    if not isinstance(snapshot, dict):
+        return payload
+    labels = dict(snapshot.get("labels", {}))
+    if launch.state is LaunchWindowState.DISABLED or launch.auto_compact_window is None:
+        labels.pop(AUTO_COMPACT_WINDOW_LABEL_KEY, None)
+    else:
+        labels[AUTO_COMPACT_WINDOW_LABEL_KEY] = str(launch.auto_compact_window)
+    return {
+        **payload,
+        SESSION_INIT_PAYLOAD_KEY: {**envelope, "snapshot": {**snapshot, "labels": labels}},
+    }
 
 
 def build_runner_session_init_payload(
@@ -66,12 +182,35 @@ def build_runner_session_init_payload(
     suppress_recovery_turn: bool = False,
     resume_interrupted_turn: bool = False,
     recovery_id: str | None = None,
+    recovery_prompt: str | None = None,
+    require_recovery_admission: bool = False,
+    smart_routing_available: bool | None = None,
+    agent_revision: str | None = None,
+    chrome_browser_agent_tools: bool | None = None,
 ) -> dict[str, object]:
-    """Build the versioned initialization fields appended to the legacy body."""
+    """Build the versioned initialization fields appended to the legacy body.
+
+    :param agent_revision: The revision the session's turns carry, e.g. the
+        value of ``mcp_selection_revision``. ``None`` leaves the field out.
+
+    :param smart_routing_available: The routing answer to stamp. ``None`` stamps
+        this process's own answer: the builder runs on the server, the only
+        process that can route, so no call site has to remember to pass it.
+    :param chrome_browser_agent_tools: The host-Chrome answer to stamp; ``None``
+        stamps this server's live one.
+    """
     from omnigent.inference_config import snapshot_runtime_config
 
     if conversation.agent_id is None:
         raise ValueError("runner session initialization requires an agent_id")
+    if smart_routing_available is None:
+        from omnigent.runtime import routing_stamp
+
+        smart_routing_available = routing_stamp()
+    if chrome_browser_agent_tools is None:
+        from omnigent.server.feature_flags import host_chrome_agent_tools_stamp
+
+        chrome_browser_agent_tools = host_chrome_agent_tools_stamp()
     envelope = RunnerSessionInitEnvelope(
         protocol_version=SESSION_INIT_PROTOCOL_VERSION,
         server_version=server_version,
@@ -81,12 +220,18 @@ def build_runner_session_init_payload(
         suppress_recovery_turn=suppress_recovery_turn,
         resume_interrupted_turn=resume_interrupted_turn,
         recovery_id=(recovery_id or uuid4().hex) if resume_interrupted_turn else None,
+        recovery_prompt=recovery_prompt,
+        require_recovery_admission=require_recovery_admission,
         accepts_inferred_status=True,
+        accepts_input_only_failures=True,
+        smart_routing_available=smart_routing_available,
+        agent_revision=agent_revision,
+        chrome_browser_agent_tools=chrome_browser_agent_tools,
         snapshot=RunnerSessionInitSnapshot(
             created_at=conversation.created_at,
             updated_at=conversation.updated_at,
             workspace=conversation.workspace,
-            labels=conversation.labels,
+            labels=_launch_labels(conversation, None),
             reasoning_effort=conversation.reasoning_effort,
             model_override=conversation.model_override,
             harness_override=conversation.harness_override,
@@ -96,13 +241,21 @@ def build_runner_session_init_payload(
             parent_session_id=conversation.parent_conversation_id,
             root_session_id=conversation.root_conversation_id,
             inference_config=snapshot_runtime_config(conversation.inference_snapshot),
+            own_cost_usd=_own_cost_usd(conversation),
         ),
     )
     return {
         "session_id": conversation.id,
         "agent_id": conversation.agent_id,
         "sub_agent_name": conversation.sub_agent_name,
-        SESSION_INIT_PAYLOAD_KEY: envelope.model_dump(mode="json"),
+        # Leave the field out, so that with no provider registered the init message is
+        # exactly what it was before the field existed. with_session_instructions adds
+        # the field when a provider is registered.
+        SESSION_INIT_PAYLOAD_KEY: envelope.model_dump(
+            mode="json",
+            exclude={"session_instructions", "session_skills", "execution_source"}
+            | ({"agent_revision"} if agent_revision is None else set()),
+        ),
     }
 
 

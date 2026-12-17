@@ -16,21 +16,30 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
+import time
 from datetime import UTC, datetime
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from starlette.websockets import WebSocketDisconnect
+from starlette.websockets import WebSocket, WebSocketDisconnect
 
+import omnigent.db.utils as db_utils
 import omnigent.server.routes.sessions as sessions_routes
+import omnigent.server.session_pull_requests as server_prs
+from omnigent.db.utils import get_or_create_engine
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, UnifiedAuthProvider
 from omnigent.server.routes.sessions import SessionLiveness, create_sessions_router
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests._helpers.statements import recorded_statements
+from tests._helpers.websocket import receive_json_before
+from tests.server.test_session_read_checkout_budget import meter_engine
 
 ALICE = "alice@example.com"
 BOB = "bob@example.com"
@@ -134,6 +143,7 @@ def _seed_session(
     *,
     owner: str,
     title: str,
+    runner_id: str | None = None,
 ) -> str:
     """Create a session-shaped conversation (non-null ``agent_id``) owned
     by ``owner`` and return its id."""
@@ -147,14 +157,16 @@ def _seed_session(
             bundle_location="087b7cb7ac30abf4debfaa578d052ec6/bundle",
         )
     conv = conversation_store.create_conversation(
-        title=title, agent_id="087b7cb7ac30abf4debfaa578d052ec6"
+        title=title, agent_id="087b7cb7ac30abf4debfaa578d052ec6", runner_id=runner_id
     )
     permission_store.ensure_user(owner)
     permission_store.grant(owner, conv.id, LEVEL_OWNER)
     return conv.id
 
 
-def _recv_until(ws: object, wanted: set[str], *, max_frames: int = 50) -> dict[str, object]:
+def _recv_until(
+    ws: Any, wanted: set[str], *, max_frames: int = 50, deadline: float | None = None
+) -> dict[str, Any]:
     """
     Read frames until one whose ``type`` is in ``wanted`` arrives.
 
@@ -163,29 +175,66 @@ def _recv_until(ws: object, wanted: set[str], *, max_frames: int = 50) -> dict[s
 
     :param ws: The connected test WebSocket.
     :param wanted: Frame ``type`` values to stop on, e.g. ``{"changed"}``.
-    :param max_frames: Safety bound so a missing frame fails fast rather
-        than hanging.
+    :param max_frames: Maximum number of frames to inspect, including skipped frames.
+    :param deadline: Optional absolute monotonic deadline, including skipped frames.
     :returns: The first matching frame as a parsed dict.
     """
     for _ in range(max_frames):
-        frame = json.loads(ws.receive_text())  # type: ignore[attr-defined]
+        frame = (
+            receive_json_before(ws, deadline)
+            if deadline is not None
+            else json.loads(ws.receive_text())
+        )
         if frame.get("type") in wanted:
             return frame
     raise AssertionError(f"no frame in {wanted} after {max_frames} frames")
 
 
+def test_timed_receive_cancels_an_idle_read_without_losing_the_socket(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sessions_routes, "_SESSION_UPDATES_RESCAN_INTERVAL_S", 60)
+    with TestClient(app).websocket_connect(
+        "/v1/sessions/updates", headers={"X-Forwarded-Email": ALICE}
+    ) as socket:
+        with pytest.raises(TimeoutError):
+            receive_json_before(socket, time.monotonic() + 0.05)
+        socket.send_json({"type": "watch", "session_ids": []})
+        assert _recv_until(socket, {"snapshot"}, deadline=time.monotonic() + 5) == {
+            "type": "snapshot",
+            "items": [],
+        }
+
+
 def test_watch_returns_snapshot_of_accessible_sessions(
-    app: FastAPI, stores, debug_log_rows: list[dict[str, Any]]
+    app: FastAPI,
+    stores,
+    debug_log_rows: list[dict[str, Any]],
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A ``watch`` for owned ids returns a snapshot containing exactly
     those sessions, with their persisted titles."""
     s1 = _seed_session(stores, owner=ALICE, title="first")
     s2 = _seed_session(stores, owner=ALICE, title="second")
+    # Keep the 4s background rescan out of the single-tick checkout budget under CI load.
+    monkeypatch.setattr(sessions_routes, "_SESSION_UPDATES_RESCAN_INTERVAL_S", 60)
     with TestClient(app).websocket_connect(
         "/v1/sessions/updates", headers={"X-Forwarded-Email": ALICE}
     ) as ws:
-        ws.send_text(json.dumps({"type": "watch", "session_ids": [s1, s2]}))
-        snapshot = _recv_until(ws, {"snapshot"})
+        # Guard checkout fan-out that is invisible in an otherwise correct snapshot.
+        with (
+            meter_engine(get_or_create_engine(db_uri), monkeypatch) as meter,
+            recorded_statements(db_uri) as statements,
+        ):
+            ws.send_text(json.dumps({"type": "watch", "session_ids": [s1, s2]}))
+            snapshot = _recv_until(ws, {"snapshot"})
+        selects = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
+        print(f"updates tick: {len(selects)} SELECTs, {meter.checkouts} checkouts")
+        # The scoped reads reuse a connection; allow initialization reads.
+        assert 1 <= meter.checkouts <= 7, (len(selects), meter.checkouts)
+        # Allow the optional initialization reads seen in a standalone run.
+        assert 1 <= len(selects) <= 15
         items = {item["id"]: item for item in snapshot["items"]}  # type: ignore[index]
         # Both watched, owned sessions are present — proves the snapshot
         # reads real conversation rows for exactly the watched ids.
@@ -209,6 +258,49 @@ def test_watch_returns_snapshot_of_accessible_sessions(
         if row["event_name"] == "session_updates" and row["attributes"].get("phase") == "connected"
     ]
     assert [row["user_id"] for row in connected] == [ALICE]
+
+
+def test_watched_row_reads_share_one_scope(
+    app: FastAPI, stores, comment_store: SqlAlchemyCommentStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session_id = _seed_session(stores, owner=ALICE, title="watched")
+    conversation_store, agent_store, _ = stores
+    pull_requests = server_prs.open_store(conversation_store)
+    assert pull_requests is not None
+    observed: list[tuple[str, bool, int]] = []
+
+    def record(target: object, name: str, label: str) -> None:
+        original = getattr(target, name)
+
+        def read(*args: Any, **kwargs: Any) -> Any:
+            observed.append(
+                (label, db_utils._shared_read_sessions.get() is not None, threading.get_ident())
+            )
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(target, name, read)
+
+    record(conversation_store, "get_conversations", "sessions")
+    record(conversation_store, "list_child_conversation_ids_by_parent", "children")
+    record(agent_store, "get_many", "agents")
+    record(comment_store, "get_comments_fingerprints", "comments")
+    record(pull_requests, "summaries", "pull requests")
+    monkeypatch.setattr(sessions_routes, "_SESSION_UPDATES_RESCAN_INTERVAL_S", 60)
+    with TestClient(app).websocket_connect(
+        "/v1/sessions/updates", headers={"X-Forwarded-Email": ALICE}
+    ) as ws:
+        ws.send_json({"type": "watch", "session_ids": [session_id]})
+        assert _recv_until(ws, {"snapshot"})["items"][0]["id"] == session_id
+
+    assert sorted(label for label, _, _ in observed) == [
+        "agents",
+        "children",
+        "comments",
+        "pull requests",
+        "sessions",
+    ]
+    assert all(in_scope for _, in_scope, _ in observed)
+    assert len({thread for _, _, thread in observed}) == 1
 
 
 def test_child_busy_rollup_flows_through_updates_stream(
@@ -346,6 +438,35 @@ def test_share_change_pushes_owner_shared_flag(app: FastAPI, stores, fast_rescan
         permission_store.revoke(BOB, s1)
         changed = _recv_until(ws, {"changed"})
         assert changed["items"][0]["shared_with_others"] is False  # type: ignore[index]
+
+
+def test_read_state_put_pushes_changed_frame(app: FastAPI, stores, fast_rescan: None) -> None:
+    """A read-state write reaches the writer's other open clients as a
+    ``changed`` frame carrying the new flag and revision."""
+    s1 = _seed_session(stores, owner=ALICE, title="read-state")
+    client = TestClient(app)
+    try:
+        with client.websocket_connect(
+            "/v1/sessions/updates", headers={"X-Forwarded-Email": ALICE}
+        ) as ws:
+            ws.send_text(json.dumps({"type": "watch", "session_ids": [s1]}))
+            snapshot = _recv_until(ws, {"snapshot"})
+            assert snapshot["items"][0]["viewer_read_state_revision"] is None  # type: ignore[index]
+            response = client.put(
+                f"/v1/sessions/{s1}/read-state",
+                json={"last_seen": 4_999, "unread": True},
+                headers={"X-Forwarded-Email": ALICE},
+            )
+            assert response.status_code == 204
+            assert response.content == b""
+            item = {i["id"]: i for i in _recv_until(ws, {"changed"})["items"]}[s1]  # type: ignore[index]
+            assert item["viewer_unread"] is True
+            assert item["viewer_last_seen"] == 4_999
+            assert item["viewer_read_state_revision"] == int(
+                response.headers["X-Omnigent-Read-State-Revision"]
+            )
+    finally:
+        sessions_routes._prune_session_read_state(s1)
 
 
 def test_cleared_field_pushes_explicit_null(app: FastAPI, stores, fast_rescan: None) -> None:
@@ -883,10 +1004,73 @@ def test_runner_reported_pull_requests_are_stored_without_a_read(
     assert client.get(f"/v1/sessions/{sid}/pull-requests", headers=headers).json()["data"] == []
 
 
-def test_listed_sessions_that_need_it_are_refreshed_in_the_background(
-    stores, liveness_state, comment_store, db_uri: str
+def test_pull_requests_a_side_chat_reports_are_linked_to_its_editable_sources(
+    app: FastAPI, stores, db_uri: str
 ) -> None:
-    """Never-imported sessions and stale open PRs are refreshed; fresh ones are not."""
+    """A nested side chat's PR reaches each source it forked from, not one it only views."""
+    from omnigent.stores.conversation_store import (
+        SIDE_CHAT_LABEL_KEY,
+        SIDE_CHAT_SOURCE_LABEL_KEY,
+    )
+
+    conversation_store, _, permission_store = stores
+    root = _seed_session(stores, owner=ALICE, title="main chat")
+    permission_store.grant(BOB, root, LEVEL_READ)
+
+    def side_chat(source_id: str, owner: str) -> str:
+        child = conversation_store.create_conversation(
+            title="side chat",
+            agent_id="087b7cb7ac30abf4debfaa578d052ec6",
+            labels={SIDE_CHAT_LABEL_KEY: "1", SIDE_CHAT_SOURCE_LABEL_KEY: source_id},
+        )
+        permission_store.ensure_user(owner)
+        permission_store.grant(owner, child.id, LEVEL_OWNER)
+        return child.id
+
+    side = side_chat(root, ALICE)
+    nested = side_chat(side, ALICE)
+    viewer_side = side_chat(root, BOB)
+
+    def report(session_id: str, user: str, number: int) -> str:
+        url = f"https://github.com/example/one/pull/{number}"
+        entry = {
+            "url": url,
+            "provider": "github",
+            "host": "github.com",
+            "repository": "example/one",
+            "number": number,
+            "relationship": "created",
+            "first_seen_at": 1.0,
+            "last_seen_at": 1.0,
+        }
+        response = TestClient(app).post(
+            f"/v1/sessions/{session_id}/events",
+            json={"type": "external_pull_requests", "data": {"prs": [entry]}},
+            headers={"X-Forwarded-Email": user},
+        )
+        assert response.status_code == 202, response.text
+        return url
+
+    def linked(session_id: str, user: str) -> list[str]:
+        response = TestClient(app).get(
+            f"/v1/sessions/{session_id}/pull-requests", headers={"X-Forwarded-Email": user}
+        )
+        return [pr["url"] for pr in response.json()["data"]]
+
+    opened = report(nested, ALICE, 7)
+    viewer_opened = report(viewer_side, BOB, 8)
+
+    assert linked(nested, ALICE) == [opened]
+    assert linked(side, ALICE) == [opened]
+    assert linked(root, ALICE) == [opened]
+    assert linked(viewer_side, BOB) == [viewer_opened]
+
+
+def test_listed_sessions_that_need_it_are_refreshed_in_the_background(
+    stores, liveness_state, comment_store, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Never-imported sessions and stale open PRs are refreshed when this replica
+    holds their runner; fresh ones, and sessions whose runner is elsewhere, are not."""
     import time
 
     from omnigent.server.session_pull_requests import PullRequestRefresher
@@ -918,9 +1102,17 @@ def test_listed_sessions_that_need_it_are_refreshed_in_the_background(
         ),
         prefix="/v1",
     )
+
+    class _RunnerRouter:
+        def runner_is_online(self, runner_id: str) -> bool:
+            return runner_id == "runner-here"
+
+    monkeypatch.setattr("omnigent.runtime.get_runner_router", lambda: _RunnerRouter())
     never_imported, fresh, stale = (
-        _seed_session(stores, owner=ALICE, title=title) for title in ("new", "fresh", "stale")
+        _seed_session(stores, owner=ALICE, title=title, runner_id="runner-here")
+        for title in ("new", "fresh", "stale")
     )
+    elsewhere = _seed_session(stores, owner=ALICE, title="elsewhere", runner_id="runner-away")
     url = "https://github.com/example/one/pull/42"
     report = PullRequestReport(
         url=url,
@@ -946,6 +1138,17 @@ def test_listed_sessions_that_need_it_are_refreshed_in_the_background(
     items = {item["id"]: item for item in listed.json()["data"]}
     assert items[never_imported]["pull_requests_synced"] is False
     assert items[fresh]["pull_requests_synced"] is True
+    assert items[elsewhere]["pull_requests_synced"] is False
+    assert sorted(spy.requested) == sorted([never_imported, stale])
+
+    spy.requested.clear()
+    monkeypatch.setattr(sessions_routes, "_SESSION_UPDATES_RESCAN_INTERVAL_S", 60)
+    with TestClient(app).websocket_connect(
+        "/v1/sessions/updates", headers={"X-Forwarded-Email": ALICE}
+    ) as ws:
+        ws.send_json({"type": "watch", "session_ids": [never_imported, fresh, stale, elsewhere]})
+        snapshot = _recv_until(ws, {"snapshot"})
+    assert len(snapshot["items"]) == 4
     assert sorted(spy.requested) == sorted([never_imported, stale])
 
 
@@ -1148,3 +1351,22 @@ def test_projects_changed_event_forwards_to_client(
         sessions_routes.user_session_stream.publish(ALICE, {"type": "projects_changed"})
         frame = _recv_until(ws, {"projects_changed"})
         assert frame["type"] == "projects_changed"
+
+
+def test_updates_disconnect_does_not_close_a_socket_the_client_left(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A pre-handshake client disconnect can leave the protocol without its data task.
+    close = AsyncMock(
+        side_effect=AttributeError(
+            "'WebSocketProtocol' object has no attribute 'transfer_data_task'"
+        )
+    )
+    monkeypatch.setattr(WebSocket, "close", close)
+    with TestClient(app) as client:
+        with client.websocket_connect(
+            "/v1/sessions/updates", headers={"X-Forwarded-Email": ALICE}
+        ) as socket:
+            socket.send_json({"type": "watch", "session_ids": []})
+            assert socket.receive_json()["type"] == "snapshot"
+    close.assert_not_awaited()

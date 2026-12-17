@@ -36,15 +36,19 @@ import base64
 import mimetypes
 import os
 import re
+import stat
 import subprocess
-from collections import deque
+import tempfile
+import threading
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
-from typing import TypeAlias, cast
+from typing import NotRequired, TypeAlias, TypedDict, cast
 
 from omnigent.entities.environment_filesystem import FilesystemEntry, InvalidPath
-from omnigent.entities.pagination import paginate_in_memory
-from omnigent.inner._cwd_scan import _DEFAULT_DEPRIORITIZED_DIRS
+from omnigent.entities.pagination import PagedList, paginate_in_memory
+from omnigent.inner.sandbox import has_unresolved_symlink
+from omnigent.runner import github_review_fields as review_fields
 from omnigent.runner import pr_resource
 from omnigent.runner.environment_filesystem import (
     _SEARCH_SCAN_BUDGET,
@@ -56,16 +60,168 @@ from omnigent.runner.environment_filesystem import (
     split_glob_list,
 )
 from omnigent.runtime.filesystem_registry import (
+    FilesystemRegistry,
     GitStatusUnavailable,
     create_filesystem_registry,
 )
+from omnigent.workspace_file_search import walk_search
 
 # Match the runner's caps so a host-served read is truncated identically.
 _MAX_READ_BYTES = 10 * 1024 * 1024  # 10 MiB
+# Longer than any platform's PATH_MAX, so a real link always fits.
+_MAX_LINK_TEXT_BYTES = 4096
 _REPOSITORY_BRANCH_TIMEOUT_S = 3.0
 _MAX_REPOSITORY_BRANCHES = 10
+# A HEAD file or a ``.git`` pointer file is one short line.
+_MAX_GIT_POINTER_BYTES = 4096
+# Variables that make Git open a particular repository; dropped so ``ls-remote``
+# runs outside any repository.
+_REPOSITORY_SELECTION_VARIABLES = frozenset(
+    {
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
+        "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    }
+)
+# Launch metadata only carries https:// and git@host: (ssh) URLs; file keeps
+# local bare remotes working. Remote helpers and other transports are refused.
+_REPOSITORY_BRANCH_PROTOCOLS = "https:ssh:file"
+# A reftable repository's loose HEAD; its real HEAD is stored in the reftable.
+_REFTABLE_HEAD_PLACEHOLDER = "ref: refs/heads/.invalid"
+# Chains longer than this stop early; the client lists the rest on expand.
+_MAX_DIRECTORY_CHAIN = 64
 
 _WorkspacePayload: TypeAlias = dict[str, object]
+
+
+class ListedEntry(TypedDict):
+    """One directory entry, in the runner's listing shape."""
+
+    id: str
+    object: str
+    name: str
+    path: str
+    type: str
+    bytes: int | None
+    modified_at: int
+    # The deepest directory of a single-child chain, when the listing was asked to collapse them.
+    leaf_directory_path: NotRequired[str]
+
+
+def _read_git_pointer(path: Path) -> str | None:
+    """Read a short regular file without blocking; None when it is missing or not a file."""
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(path, flags)
+    except (OSError, ValueError):
+        # ValueError: a path holding a NUL byte, e.g. from a malformed ``gitdir:`` line.
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            return fh.read(_MAX_GIT_POINTER_BYTES).decode("utf-8", "replace")
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _checkout_branch(checkout: Path) -> str | None:
+    """Read the branch from HEAD; return None for detached or unreadable HEADs."""
+    dot_git = checkout / ".git"
+    if dot_git.is_dir():
+        git_dir = dot_git
+    else:
+        # Linked worktrees and submodules: ``gitdir: <path>``, relative to the checkout.
+        pointer = _read_git_pointer(dot_git)
+        first_line = pointer.splitlines()[0] if pointer else ""
+        if not first_line.startswith("gitdir: "):
+            return None
+        target = first_line.removeprefix("gitdir: ").strip()
+        if not target or "\0" in target:
+            return None
+        git_dir = checkout / target
+    head = _read_git_pointer(git_dir / "HEAD")
+    if head is None:
+        return None
+    ref = head.strip()
+    if ref == _REFTABLE_HEAD_PLACEHOLDER:
+        # Reftable repositories keep this placeholder in HEAD and the real ref in the reftable.
+        ref = _reftable_head(git_dir)
+        if ref is None:
+            return None
+    if not ref.startswith("ref: refs/heads/"):
+        return None
+    branch = ref.removeprefix("ref: refs/heads/")
+    if not branch or branch == ".invalid" or any(ch.isspace() or ord(ch) < 0x20 for ch in branch):
+        return None
+    return branch
+
+
+def _neutral_git_env(neutral: str) -> dict[str, str]:
+    """An environment that runs Git from the empty *neutral* directory, without prompts."""
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in _REPOSITORY_SELECTION_VARIABLES
+    }
+    env.update(
+        {
+            "GIT_TERMINAL_PROMPT": "0",
+            "GCM_INTERACTIVE": "never",
+            "GIT_ALLOW_PROTOCOL": _REPOSITORY_BRANCH_PROTOCOLS,
+            # Stop repository discovery at the empty directory itself.
+            "GIT_CEILING_DIRECTORIES": str(Path(neutral).parent),
+        }
+    )
+    return env
+
+
+def _reftable_head(git_dir: Path) -> str | None:
+    """
+    Read a reftable repository's HEAD as ``"ref: <target>"`` with a local-only Git read.
+
+    ``symbolic-ref`` only reads refs: it runs no hooks, filters or fsmonitor, and never
+    connects out. It runs from an empty directory, naming the repository explicitly.
+
+    :param git_dir: The checkout's git directory, e.g. ``Path("/work/repo/.git")``.
+    :returns: e.g. ``"ref: refs/heads/main"``, or ``None`` when HEAD is detached or unreadable.
+    """
+    try:
+        with tempfile.TemporaryDirectory(prefix="omnigent-symbolic-ref-") as neutral:
+            env = _neutral_git_env(neutral)
+            env.update(
+                {"GIT_ALLOW_PROTOCOL": "", "GIT_NO_LAZY_FETCH": "1", "GIT_OPTIONAL_LOCKS": "0"}
+            )
+            head = subprocess.run(
+                [
+                    "git",
+                    "-c",
+                    "core.fsmonitor=false",
+                    f"--git-dir={git_dir}",
+                    "symbolic-ref",
+                    "--quiet",
+                    "HEAD",
+                ],
+                cwd=neutral,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=_REPOSITORY_BRANCH_TIMEOUT_S,
+                check=False,
+            )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    lines = head.stdout.splitlines()
+    if head.returncode != 0 or len(lines) != 1:
+        return None
+    return f"ref: {lines[0]}"
 
 
 def _repository_branch(url: str, checkout: Path) -> _WorkspacePayload:
@@ -73,26 +229,24 @@ def _repository_branch(url: str, checkout: Path) -> _WorkspacePayload:
     result: _WorkspacePayload = {"url": url, "branch": None, "pushed": None}
     if not (checkout / ".git").exists():
         return result
-
-    def git(*args: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            ["git", *args],
-            cwd=checkout,
-            env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"},
-            capture_output=True,
-            text=True,
-            timeout=_REPOSITORY_BRANCH_TIMEOUT_S,
-            check=False,
-        )
-
+    branch = _checkout_branch(checkout)
+    if branch is None:
+        return result
+    result["branch"] = branch
     try:
-        current = git("symbolic-ref", "--quiet", "HEAD")
-        current_ref = current.stdout.strip()
-        if current.returncode or not current_ref.startswith("refs/heads/"):
-            return result
-        branch = current_ref.removeprefix("refs/heads/")
-        result["branch"] = branch
-        remote = git("ls-remote", "--exit-code", "--heads", "--", url, f"refs/heads/{branch}")
+        # ls-remote needs no repository: the URL is server-owned, so run it from an
+        # empty directory where no checkout configuration applies.
+        with tempfile.TemporaryDirectory(prefix="omnigent-ls-remote-") as neutral:
+            env = _neutral_git_env(neutral)
+            remote = subprocess.run(
+                ["git", "ls-remote", "--exit-code", "--heads", "--", url, f"refs/heads/{branch}"],
+                cwd=neutral,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=_REPOSITORY_BRANCH_TIMEOUT_S,
+                check=False,
+            )
         if remote.returncode == 2:
             result["pushed"] = False
         elif remote.returncode == 0:
@@ -124,6 +278,83 @@ class WorkspaceReaderError(Exception):
         self.message = message
 
 
+@dataclass(frozen=True)
+class FileBytes:
+    """A file's bytes, capped at the read limit, and how to present them.
+
+    :param data: The bytes to serve, at most ``_MAX_READ_BYTES``.
+    :param truncated: Whether the file was longer than the cap.
+    :param is_text: Whether ``data`` is valid UTF-8.
+    :param content_type: MIME type guessed from the name, e.g. ``"text/markdown"``.
+    """
+
+    data: bytes
+    truncated: bool
+    is_text: bool
+    content_type: str | None
+
+
+def guess_content_type(rel: str) -> str | None:
+    """The MIME type a file read reports for ``rel``, from its name alone.
+
+    Uses this machine's MIME table, e.g. ``"text/markdown"`` for ``"notes.md"``.
+    """
+    content_type, _ = mimetypes.guess_type(rel)
+    return content_type
+
+
+def _cap_file_bytes(rel: str, raw: bytes) -> FileBytes:
+    """Cap ``raw`` at the read limit and decide whether it is UTF-8 text."""
+    content_type = guess_content_type(rel)
+    truncated = len(raw) > _MAX_READ_BYTES
+    capped = raw[:_MAX_READ_BYTES] if truncated else raw
+    try:
+        capped.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        # The cap may split a trailing codepoint: drop that partial tail so oversize
+        # text stays text, as the runner does. Earlier invalid bytes mean binary.
+        if not (truncated and exc.start >= len(capped) - 3):
+            return FileBytes(capped, truncated, is_text=False, content_type=content_type)
+        capped = capped[: exc.start]
+    return FileBytes(capped, truncated, is_text=True, content_type=content_type)
+
+
+def is_utf8_encodable(text: str) -> bool:
+    """Return whether ``text`` has no surrogate-escaped bytes, so it encodes as UTF-8."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def single_child_chain(directory: Path) -> list[str]:
+    """Follow ``directory`` while its only entry is a real (non-symlink) directory.
+
+    Stops at a second entry, a file, a symlink, a name that isn't UTF-8, an
+    unreadable directory, or :data:`_MAX_DIRECTORY_CHAIN` levels.
+
+    :param directory: The directory to start from, e.g. ``root / "com"``.
+    :returns: The names traversed, e.g. ``["example", "app"]``; empty when
+        ``directory`` doesn't hold exactly one directory.
+    """
+    names: list[str] = []
+    current = directory
+    while len(names) < _MAX_DIRECTORY_CHAIN:
+        try:
+            with os.scandir(current) as entries:
+                first = next(entries, None)
+                if first is None or next(entries, None) is not None:
+                    break
+                if not is_utf8_encodable(first.name) or not first.is_dir(follow_symlinks=False):
+                    break
+        except OSError:
+            break
+        names.append(first.name)
+        current = current / first.name
+    return names
+
+
 def _resolve_workspace_path(root: Path, path: str) -> Path:
     """Resolve a relative path, including symlinks, within the workspace root."""
     try:
@@ -139,6 +370,10 @@ def _resolve_workspace_path(root: Path, path: str) -> Path:
         raise WorkspaceReaderError(
             400, "invalid_path", f"Path {path!r} escapes the workspace root"
         ) from exc
+    if has_unresolved_symlink(str(full)):
+        raise WorkspaceReaderError(
+            400, "invalid_path", f"Path {path!r} escapes the workspace root"
+        )
     return full
 
 
@@ -162,6 +397,38 @@ def read_repository_branches(root: Path, repositories: list[dict[str, str]]) -> 
     return {"repositories": branches}
 
 
+def _describe_entry(full: Path, name: str, rel: str) -> ListedEntry | None:
+    """Describe one directory entry as the runner's ``list_dir`` does.
+
+    Classifies it by its target's type (following a symlink) and lists a
+    broken symlink as a file with no size, rather than dropping it.
+
+    :returns: The entry, or ``None`` when even ``lstat`` fails.
+    """
+    try:
+        st = full.stat()  # follows symlinks, like the runner
+        entry_type = "directory" if stat.S_ISDIR(st.st_mode) else "file"
+        size = st.st_size if entry_type == "file" else None
+        mtime = int(st.st_mtime)
+    except OSError:
+        try:
+            ls = full.lstat()
+        except OSError:
+            return None
+        entry_type = "file"
+        size = None
+        mtime = int(ls.st_mtime)
+    return {
+        "id": rel,
+        "object": "session.environment.filesystem.entry",
+        "name": name,
+        "path": rel,
+        "type": entry_type,
+        "bytes": size,
+        "modified_at": mtime,
+    }
+
+
 class WorkspaceReader:
     """Read-only view of a workspace directory, confined to its root.
 
@@ -171,11 +438,28 @@ class WorkspaceReader:
 
     def __init__(self, root: Path) -> None:
         self._root = Path(root).resolve()
-        # The change registry (git or edit-tracking) is chosen the same
-        # way the runner chooses it, so git workspaces get git-status
-        # semantics and everything else degrades to an empty list.
-        self._registry = create_filesystem_registry(self._root)
-        self._registry.start()
+        self._started_registry: FilesystemRegistry | None = None
+        self._registry_lock = threading.Lock()
+
+    @property
+    def _registry(self) -> FilesystemRegistry:
+        """The change registry, started on first use by changes, diffs or search.
+
+        Chosen the way the runner chooses it, so git workspaces get git-status
+        semantics and everything else degrades to an empty list. Starting it
+        may write the repository's config, so readers that only list or read
+        files never start it.
+        """
+        with self._registry_lock:
+            if self._started_registry is None:
+                self._started_registry = create_filesystem_registry(self._root)
+                self._started_registry.start()
+            return self._started_registry
+
+    @property
+    def root(self) -> Path:
+        """The workspace directory, resolved."""
+        return self._root
 
     # ── Path confinement ──────────────────────────────────────────
 
@@ -188,6 +472,14 @@ class WorkspaceReader:
             or is otherwise invalid.
         """
         return _resolve_workspace_path(self._root, path)
+
+    def resolve_directory(self, path: str) -> Path:
+        """The confined directory :meth:`list_directory` reads for ``path``, symlinks resolved.
+
+        :param path: Relative directory path (``""`` for the workspace root).
+        :raises WorkspaceReaderError: 400 when the path escapes the root or is invalid.
+        """
+        return self._resolve(path)
 
     # ── Directory listing / file content ──────────────────────────
 
@@ -215,6 +507,121 @@ class WorkspaceReader:
             return self._list_dir(path, resolved, limit, after, before, order)
         return self._read_file(path, resolved)
 
+    def list_directory(
+        self,
+        path: str,
+        *,
+        limit: int,
+        after: str | None,
+        collapse_single_child_directories: bool = False,
+    ) -> PagedList[ListedEntry]:
+        """List a directory in ascending name order, like ``list_or_read``.
+
+        :param path: Relative directory path (``""`` for the workspace root).
+        :param limit: Max entries to return.
+        :param after: Return entries after this entry id. An id whose entry
+            was removed since still resumes at its place in name order.
+        :param collapse_single_child_directories: Give each real (non-symlink)
+            directory whose only entry is a directory a ``leaf_directory_path``,
+            the deepest directory of that chain (see :func:`single_child_chain`).
+        :returns: The page of entries.
+        :raises WorkspaceReaderError: 404 when ``path`` is not a readable directory.
+        """
+        resolved = self._resolve(path)
+        entries = self._list_entries(path, resolved, after=after, limit=limit + 1)
+        page = entries[:limit]
+        if collapse_single_child_directories:
+            for entry in page:
+                child = resolved / entry["name"]
+                if entry["type"] != "directory" or child.is_symlink():
+                    continue
+                chain = single_child_chain(child)
+                if chain:
+                    entry["leaf_directory_path"] = "/".join([entry["path"], *chain])
+        return PagedList(
+            data=page,
+            first_id=page[0]["id"] if page else None,
+            last_id=page[-1]["id"] if page else None,
+            has_more=len(entries) > limit,
+        )
+
+    def read_file_bytes(self, path: str) -> FileBytes:
+        """Read a file's capped bytes, exactly as ``list_or_read`` would serve them.
+
+        :param path: Relative file path.
+        :returns: The capped bytes and their presentation.
+        :raises WorkspaceReaderError: 400 on an invalid path, 404 when ``path``
+            is not a readable regular file.
+        """
+        return _cap_file_bytes(path, self._read_capped(path, self._resolve(path)))
+
+    def stat_entry(self, path: str) -> tuple[ListedEntry, bool]:
+        """Describe one path exactly as listing its parent would.
+
+        The parent must stay inside the workspace; the leaf itself may be a
+        symlink, even one pointing outside, as a listing shows it.
+
+        :param path: Relative path (``""`` for the workspace root).
+        :returns: The entry, and whether the path itself is a symlink.
+        :raises WorkspaceReaderError: 400 on an invalid path or escaping
+            parent, 404 when the path doesn't exist.
+        """
+        leaf, parent = self._leaf_beneath(path)
+        if parent is None:
+            entry = _describe_entry(self._root, self._root.name, "")
+            if entry is None:
+                raise WorkspaceReaderError(404, "not_found", "The workspace is not accessible")
+            return entry, False
+        full = parent / leaf.rsplit("/", 1)[-1]
+        entry = _describe_entry(full, full.name, leaf)
+        if entry is None or not is_utf8_encodable(full.name):
+            raise WorkspaceReaderError(404, "not_found", f"Path {path!r} not found")
+        return entry, full.is_symlink()
+
+    def read_link_text(self, path: str) -> bytes:
+        """Return a symlink's own text, without following it.
+
+        The link may point anywhere, even outside the workspace or nowhere;
+        only its parent must stay inside the workspace.
+
+        :param path: Relative path of the link.
+        :returns: The stored target, at most :data:`_MAX_LINK_TEXT_BYTES`.
+        :raises WorkspaceReaderError: 400 on an invalid path, escaping parent
+            or oversized link, 404 when missing, 412 when not a symlink.
+        """
+        leaf, parent = self._leaf_beneath(path)
+        if parent is None:
+            raise WorkspaceReaderError(412, "not_a_symlink", "The workspace root is not a link")
+        full = parent / leaf.rsplit("/", 1)[-1]
+        try:
+            st = full.lstat()
+        except OSError as exc:
+            raise WorkspaceReaderError(404, "not_found", f"Path {path!r} not found") from exc
+        if not stat.S_ISLNK(st.st_mode):
+            raise WorkspaceReaderError(412, "not_a_symlink", f"Path {path!r} is not a symlink")
+        try:
+            target = os.readlink(os.fsencode(full))
+        except OSError as exc:
+            raise WorkspaceReaderError(404, "not_found", f"Path {path!r} not found") from exc
+        if len(target) > _MAX_LINK_TEXT_BYTES:
+            raise WorkspaceReaderError(400, "link_too_long", f"Link {path!r} is too long")
+        return target
+
+    def _leaf_beneath(self, path: str) -> tuple[str, Path | None]:
+        """Validate *path* and resolve its parent inside the workspace.
+
+        :returns: The validated path, and its resolved parent, or ``None``
+            for the workspace root.
+        """
+        try:
+            leaf = _validate_path(path) if path else ""
+        except InvalidPath as exc:
+            raise WorkspaceReaderError(400, "invalid_path", str(exc)) from exc
+        if not leaf:
+            return "", None
+        parent_rel = leaf.rsplit("/", 1)[0] if "/" in leaf else ""
+        return leaf, self._resolve(parent_rel)
+
     def _list_dir(
         self,
         rel: str,
@@ -224,54 +631,10 @@ class WorkspaceReader:
         before: str | None,
         order: str,
     ) -> _WorkspacePayload:
-        """Build the directory-listing payload for a resolved directory.
-
-        Classifies entries by target type (follows symlinks) and skips
-        per-entry ``OSError`` (e.g. a broken symlink) so one bad entry
-        does not fail the listing — matching the runner's ``list_dir``.
-        """
-        validated = _validate_path(rel) if rel else ""
-        entries: list[_WorkspacePayload] = []
-        try:
-            names = sorted(os.listdir(resolved))
-        except OSError as exc:
-            raise WorkspaceReaderError(
-                404, "not_found", f"Directory {rel!r} not found or not accessible"
-            ) from exc
-        for name in names:
-            full = resolved / name
-            child_rel = os.path.join(validated, name) if validated else name
-            try:
-                st = full.stat()  # follows symlinks, like the runner
-                is_dir = full.is_dir()
-                entry_type = "directory" if is_dir else "file"
-                size = st.st_size if entry_type == "file" else None
-                mtime = int(st.st_mtime)
-            except OSError:
-                # Broken symlink (target gone): fall back to lstat and list it
-                # as a file with no size, matching the runner's list_dir rather
-                # than dropping the entry.
-                try:
-                    ls = full.lstat()
-                except OSError:
-                    continue
-                entry_type = "file"
-                size = None
-                mtime = int(ls.st_mtime)
-            entries.append(
-                {
-                    "id": child_rel,
-                    "object": "session.environment.filesystem.entry",
-                    "name": name,
-                    "path": child_rel,
-                    "type": entry_type,
-                    "bytes": size,
-                    "modified_at": mtime,
-                }
-            )
+        """Build the directory-listing payload for a resolved directory."""
         page = paginate_in_memory(
-            entries,
-            id_fn=lambda entry: cast(str, entry["id"]),
+            self._list_entries(rel, resolved),
+            id_fn=lambda entry: entry["id"],
             limit=limit,
             after=after,
             before=before,
@@ -284,6 +647,46 @@ class WorkspaceReader:
             "last_id": page.last_id,
             "has_more": page.has_more,
         }
+
+    def _list_entries(
+        self,
+        rel: str,
+        resolved: Path,
+        *,
+        after: str | None = None,
+        limit: int | None = None,
+    ) -> list[ListedEntry]:
+        """List a resolved directory's entries in name order.
+
+        Classifies entries by target type (follows symlinks) and skips
+        per-entry ``OSError`` (e.g. a broken symlink) so one bad entry
+        does not fail the listing — matching the runner's ``list_dir``.
+
+        :param after: Skip entry ids through this cursor before reading metadata.
+        :param limit: Stop after this many readable entries, when given.
+        """
+        validated = _validate_path(rel) if rel else ""
+        entries: list[ListedEntry] = []
+        try:
+            names = sorted(os.listdir(resolved))
+        except OSError as exc:
+            raise WorkspaceReaderError(
+                404, "not_found", f"Directory {rel!r} not found or not accessible"
+            ) from exc
+        for name in names:
+            if not is_utf8_encodable(name):
+                # A non-UTF-8 name comes back surrogate-escaped; no JSON or protobuf
+                # answer can carry it, so skip it rather than fail the listing.
+                continue
+            child_rel = os.path.join(validated, name) if validated else name
+            if after and child_rel <= after:
+                continue
+            entry = _describe_entry(resolved / name, name, child_rel)
+            if entry is not None:
+                entries.append(entry)
+                if limit is not None and len(entries) >= limit:
+                    break
+        return entries
 
     def _read_file(
         self,
@@ -300,15 +703,31 @@ class WorkspaceReader:
         Reads at most ``_MAX_READ_BYTES + 1`` from disk, bounding memory
         use before decoding oversized files.
         """
+        return self._file_content_payload(rel, self._read_capped(rel, resolved))
+
+    def _read_capped(self, rel: str, resolved: Path) -> bytes:
+        """Read up to the cap plus one byte of a regular file.
+
+        Opens without blocking and refuses anything but a regular file, so a
+        FIFO or device in the workspace answers "not found" instead of hanging.
+        """
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+        flags |= getattr(os, "O_CLOEXEC", 0)
         try:
-            with resolved.open("rb") as fh:
-                # One extra byte lets us detect (and flag) truncation
-                # without loading the rest of a large file into memory.
-                capped = fh.read(_MAX_READ_BYTES + 1)
+            fd = os.open(resolved, flags)
         except OSError as exc:
             raise WorkspaceReaderError(404, "not_found", f"Path {rel!r} not found") from exc
-
-        return self._file_content_payload(rel, capped)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise WorkspaceReaderError(404, "not_found", f"Path {rel!r} not found")
+            with os.fdopen(fd, "rb", closefd=False) as fh:
+                # One extra byte lets us detect (and flag) truncation
+                # without loading the rest of a large file into memory.
+                return fh.read(_MAX_READ_BYTES + 1)
+        except OSError as exc:
+            raise WorkspaceReaderError(404, "not_found", f"Path {rel!r} not found") from exc
+        finally:
+            os.close(fd)
 
     def _file_content_payload(
         self,
@@ -316,46 +735,18 @@ class WorkspaceReader:
         raw: bytes,
     ) -> _WorkspacePayload:
         """Assemble the file-content dict from raw bytes."""
-        content_type_guess, _ = mimetypes.guess_type(rel)
-        truncated = False
-        capped = raw
-        if len(capped) > _MAX_READ_BYTES:
-            capped = capped[:_MAX_READ_BYTES]
-            truncated = True
-
-        text: str | None = None
-        try:
-            text = capped.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            # A byte-cap truncation can split a multi-byte codepoint at the very
-            # end, which would otherwise flip an oversize *text* file to base64.
-            # When the only invalid bytes are a partial trailing codepoint (the
-            # error starts within the last 3 bytes of the truncated buffer),
-            # drop them and retry — matching the runner's boundary-safe
-            # truncation so the same file serves as text from either side. A
-            # genuinely binary file has invalid bytes earlier in the buffer, so
-            # this guard doesn't rescue it and it falls through to base64.
-            if truncated and exc.start >= len(capped) - 3:
-                capped = capped[: exc.start]
-                text = capped.decode("utf-8")
-
-        payload: _WorkspacePayload = {
+        file = _cap_file_bytes(rel, raw)
+        return {
             "object": "session.environment.filesystem.file_content",
             "path": rel,
-            "content_type": content_type_guess,
+            "content_type": file.content_type,
+            "bytes": len(file.data),
+            "truncated": file.truncated,
+            "encoding": "utf-8" if file.is_text else "base64",
+            "content": file.data.decode("utf-8")
+            if file.is_text
+            else base64.b64encode(file.data).decode(),
         }
-        if text is not None:
-            data = text.encode("utf-8")
-            payload["bytes"] = len(data)
-            payload["truncated"] = truncated
-            payload["encoding"] = "utf-8"
-            payload["content"] = text
-        else:
-            payload["bytes"] = len(capped)
-            payload["truncated"] = truncated
-            payload["encoding"] = "base64"
-            payload["content"] = base64.b64encode(capped).decode()
-        return payload
 
     # ── Search ─────────────────────────────────────────────────────
 
@@ -404,122 +795,9 @@ class WorkspaceReader:
             limit=limit,
         )
 
-        results: list[FilesystemEntry] = []
-        # State the two-pass walk mutates via closures (rebound through the
-        # `nonlocal` in scan()). deferred is a FIFO of noise-dir roots to drain
-        # in pass 2.
-        deferred: deque[str] = deque()
-        scanned = 0
-        truncated = False
-        stop = False
-
-        # os.walk is handed the absolute root, so an entry's path relative to
-        # it is a slice of dirpath -- no per-entry relpath(), whose abspath()
-        # work used to dominate the walk's runtime.
-        # rstrip: a bare root ("/", "C:\\") already ends in the separator the
-        # slice skips.
-        cut = len(str(self._root).rstrip(os.sep)) + 1
-
-        def rel(dirpath: str, name: str) -> str:
-            # Entries always use '/', like the git-index paths they merge with.
-            rel_dir = dirpath[cut:]
-            if os.sep != "/":
-                rel_dir = rel_dir.replace(os.sep, "/")
-            return f"{rel_dir}/{name}" if rel_dir else name
-
-        def match(dirpath: str, name: str, *, is_dir: bool) -> None:
-            # A directory carries no byte size; a file stats for size + mtime.
-            p = rel(dirpath, name)
-            if exc and any(r.match(p) for r in exc):
-                return
-            if inc and not any(r.match(p) for r in inc):
-                return
-            if q not in name.lower() and q not in p.lower():
-                return
-            try:
-                st = (Path(dirpath) / name).stat()
-                size: int | None = None if is_dir else st.st_size
-                mtime: int | None = int(st.st_mtime)
-            except OSError:
-                size = None
-                mtime = None
-            results.append(
-                FilesystemEntry(
-                    id=p,
-                    name=name,
-                    path=p,
-                    type="directory" if is_dir else "file",
-                    bytes=size,
-                    modified_at=mtime,
-                )
-            )
-
-        def scan(root: str, defer: bool) -> None:
-            # A query matching little or nothing never fills the result cap, so
-            # the walk needs its own bound. Counted per entry: a per-directory
-            # check lets one huge directory overshoot before `truncated` trips.
-            nonlocal scanned, truncated, stop
-            for dirpath, dirnames, filenames in os.walk(root):
-                kept = []
-                for d in sorted(dirnames):
-                    if d == ".git":
-                        # Git's own store is never a search target, and in a
-                        # plain clone its reflogs alone can outnumber the tree.
-                        continue
-                    full = os.path.join(dirpath, d)
-                    dp = rel(dirpath, d)
-                    if any(r.match(dp) for r in exc):
-                        continue
-                    if defer and d in _DEFAULT_DEPRIORITIZED_DIRS:
-                        # Match the dir now, but walk its subtree later (pass 2)
-                        # so it can't starve the real tree of scan budget. Never
-                        # defer a symlinked dir: os.walk(root) follows a top-level
-                        # symlink, so a committed 'node_modules -> ..' would let
-                        # pass 2 escape the workspace. os.walk(followlinks=False)
-                        # never crosses symlinks mid-tree; deferring only real
-                        # dirs keeps that boundary intact.
-                        if not os.path.islink(full):
-                            deferred.append(full)
-                    kept.append(d)
-                dirnames[:] = [d for d in kept if not (defer and d in _DEFAULT_DEPRIORITIZED_DIRS)]
-                for dname in kept:
-                    # Count then check `> budget`, not `>= budget`: a tree of
-                    # exactly `budget` entries is fully enumerable and must not
-                    # report truncated.
-                    scanned += 1
-                    if scanned > _SEARCH_SCAN_BUDGET:
-                        truncated = True
-                        stop = True
-                        return
-                    match(dirpath, dname, is_dir=True)
-                    if len(results) >= limit:
-                        stop = True
-                        return
-                for fname in sorted(filenames):
-                    scanned += 1
-                    if scanned > _SEARCH_SCAN_BUDGET:
-                        truncated = True
-                        stop = True
-                        return
-                    match(dirpath, fname, is_dir=False)
-                    if len(results) >= limit:
-                        stop = True
-                        return
-
-        # Pass 1 walks the real tree and defers dependency/cache subtrees;
-        # reordering siblings isn't enough, because a deep node_modules nested
-        # under an earlier-sorted real dir would still swallow the whole budget
-        # before the walk reached a later top-level dir. Pass 2 drains the
-        # deferred roots only if budget remains. Mirrors the runner's walk.
-        scan(str(self._root), True)
-        while deferred and not stop:
-            scan(deferred.popleft(), False)
-        # When the walk stops early it is always because scan() tripped the
-        # budget (which sets truncated) or the result limit (signaled by
-        # has_more); the loop exits only once deferred is drained or stop is
-        # set, so no extra truncation flag is needed here.
-
-        results.sort(key=lambda entry: entry.path)
+        results, truncated = walk_search(
+            self._root, q, inc, exc, limit, budget=_SEARCH_SCAN_BUDGET
+        )
         if indexed is not None:
             results = merge_entries(indexed, results, limit)
         return self._search_payload(results, limit, truncated=truncated)
@@ -570,6 +848,7 @@ class WorkspaceReader:
                 "modified_at": rec.get("modified_at"),
                 "lines_added": rec.get("lines_added"),
                 "lines_removed": rec.get("lines_removed"),
+                "untracked_lines": rec.get("untracked_lines"),
             }
             for rec in raw_changes
         ]
@@ -603,7 +882,10 @@ class WorkspaceReader:
             )
 
         is_deleted = record.get("status") == "deleted"
-        before: str | None = self._registry.get_baseline(relative_path)
+        try:
+            before: str | None = self._registry.get_baseline(relative_path)
+        except GitStatusUnavailable as exc:
+            raise WorkspaceReaderError(500, "git_status_failed", exc.reason) from exc
         after: str | None = None
         if not is_deleted:
             resolved = self._resolve(relative_path)
@@ -630,22 +912,35 @@ class WorkspaceReader:
     # the git provider's CLI or API (``gh`` for GitHub).
 
     def github_info(
-        self, session_id: str | None = None, pr_url: str | None = None
+        self,
+        session_id: str | None = None,
+        pr_url: str | None = None,
+        *,
+        account_rights: bool = False,
     ) -> _WorkspacePayload:
-        """PR context for an explicit session PR or the workspace branch."""
-        return cast(
-            "_WorkspacePayload",
-            pr_resource.pr_info(
-                str(self._root),
-                session_id=session_id,
-                pr_url=pr_url,
-            ),
-        )
+        """PR context for an explicit session PR or the workspace branch.
+
+        :param account_rights: Whether the server asked for the host account's comment rights.
+        """
+        info = pr_resource.pr_info(str(self._root), session_id=session_id, pr_url=pr_url)
+        if not account_rights:
+            info = review_fields.info_without_account_rights(info)
+        return cast("_WorkspacePayload", info)
 
     def github_review_threads(
-        self, session_id: str, pr_url: str, after: str, head_sha: str, base_sha: str
+        self,
+        session_id: str,
+        pr_url: str,
+        after: str,
+        head_sha: str,
+        base_sha: str,
+        *,
+        account_rights: bool = False,
     ) -> _WorkspacePayload:
-        """Published review conversations, optionally paginated at a requested revision."""
+        """Published review conversations, optionally paginated at a requested revision.
+
+        :param account_rights: Whether the server asked for the host account's rights.
+        """
         return cast(
             "_WorkspacePayload",
             pr_resource.pr_review_threads(
@@ -655,13 +950,20 @@ class WorkspaceReader:
                 after=after,
                 head_sha=head_sha,
                 base_sha=base_sha,
+                account_rights=account_rights,
             ),
         )
 
     def github_review_thread_comments(
-        self, session_id: str, pr_url: str, thread_id: str, after: str
+        self,
+        session_id: str,
+        pr_url: str,
+        thread_id: str,
+        after: str,
+        *,
+        account_rights: bool = False,
     ) -> _WorkspacePayload:
-        """Additional replies in a selected-PR review conversation."""
+        """Additional replies in a selected-PR review conversation; see above."""
         return cast(
             "_WorkspacePayload",
             pr_resource.pr_review_thread_comments(
@@ -670,6 +972,7 @@ class WorkspaceReader:
                 pr_url=pr_url,
                 thread_id=thread_id,
                 after=after,
+                account_rights=account_rights,
             ),
         )
 
@@ -774,16 +1077,37 @@ class WorkspaceReader:
             ),
         )
 
-    def github_labels(
-        self, session_id: str | None = None, pr_url: str | None = None
+    def github_compare_diff(
+        self,
+        session_id: str | None = None,
+        pr_url: str | None = None,
+        *,
+        head_sha: str | None = None,
+        from_sha: str | None = None,
     ) -> _WorkspacePayload:
-        """The labels the selected PR's repository offers."""
+        """The selected PR's changes after one of its commits."""
+        return cast(
+            "_WorkspacePayload",
+            pr_resource.pr_compare_diff(
+                str(self._root),
+                session_id=session_id,
+                pr_url=pr_url,
+                head_sha=head_sha,
+                from_sha=from_sha,
+            ),
+        )
+
+    def github_labels(
+        self, session_id: str | None = None, pr_url: str | None = None, text: str = ""
+    ) -> _WorkspacePayload:
+        """The labels the selected PR's repository offers, or those matching ``text``."""
         return cast(
             "_WorkspacePayload",
             pr_resource.pr_labels(
                 str(self._root),
                 session_id=session_id,
                 pr_url=pr_url,
+                text=text,
             ),
         )
 

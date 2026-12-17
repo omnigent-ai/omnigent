@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 import json
 import os
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -208,6 +208,9 @@ class _FakeMcpManager:
         return f"called {tool_name}"
 
 
+_snapshot_json_dumps = json.dumps
+
+
 class _ScriptedHarnessClient:
     """Records every POST body; streams a scripted SSE response on request."""
 
@@ -226,6 +229,9 @@ class _ScriptedHarnessClient:
         :returns: None.
         """
         self.posted_bodies: list[dict[str, Any]] = []
+        # Bodies alias the live history list, so snapshot each POST's exact
+        # JSON at post time for assertions about individual turns.
+        self.posted_snapshots: list[str] = []
         self._sse_frames = sse_frames
         self._stream_finished = stream_finished
         self.patched_events: list[dict[str, Any]] = []
@@ -234,6 +240,7 @@ class _ScriptedHarnessClient:
         """Capture body + return a context manager streaming scripted frames."""
         del method, url, timeout
         self.posted_bodies.append(json)
+        self.posted_snapshots.append(_snapshot_json_dumps(json))
         scripted = self._sse_frames
         stream_finished = self._stream_finished
 
@@ -331,6 +338,10 @@ class _FakeProcessManager:
         """Check if a session was registered via :meth:`get_client`."""
         return conversation_id in self._sessions
 
+    def registered_client(self, conversation_id: str) -> _ScriptedHarnessClient | None:
+        """Return the existing scripted client without creating a session."""
+        return self._client if conversation_id in self._sessions else None
+
     def has_active_turn(self, conversation_id: str) -> bool:
         """Check if a turn is marked active for this conversation."""
         return conversation_id in self._active_turns
@@ -359,7 +370,12 @@ class _FakeProcessManager:
         return True
 
     async def release(
-        self, conversation_id: str, *, only_if_idle_cutoff: float | None = None
+        self,
+        conversation_id: str,
+        *,
+        only_if_idle_cutoff: float | None = None,
+        expected_client: object = ...,
+        can_release: Callable[[], bool] | None = None,
     ) -> None:
         """Record a release and remove the session.
 
@@ -371,6 +387,13 @@ class _FakeProcessManager:
             conversation with an active turn is not torn down.
         """
         self.release_calls.append((conversation_id, only_if_idle_cutoff))
+        if can_release is not None and not can_release():
+            return
+        if (
+            expected_client is not ...
+            and self.registered_client(conversation_id) is not expected_client
+        ):
+            return
         if only_if_idle_cutoff is not None and conversation_id in self._active_turns:
             return
         self.released.append(conversation_id)
@@ -797,6 +820,7 @@ class _BlockingHarnessClient(_ScriptedHarnessClient):
 
 def _build_interrupt_app(
     gate: asyncio.Event,
+    sse_frames: list[str] | None = None,
 ) -> tuple[FastAPI, _FakeProcessManager, _BlockingHarnessClient]:
     """Build a runner app whose harness emits dangling function_calls.
 
@@ -807,6 +831,8 @@ def _build_interrupt_app(
 
     :param gate: Event that unblocks the harness after the
         function_call frames.
+    :param sse_frames: Frames to stream instead; the gate blocks
+        before the second one.
     :returns: ``(app, process_manager, harness_client)`` tuple.
     """
     # Use the test-only harness so _build_spawn_env_from_spec returns None
@@ -817,7 +843,7 @@ def _build_interrupt_app(
         name="t",
         executor=ExecutorSpec(type="omnigent", config={"harness": "runner-test-default"}),
     )
-    sse_frames = [
+    default_frames = [
         _sse({"type": "response.created", "response": {"id": "resp_int"}}),
         _sse(
             {
@@ -844,7 +870,9 @@ def _build_interrupt_app(
         ),
         _sse({"type": "response.completed", "response": {"id": "resp_int"}}),
     ]
-    harness_client = _BlockingHarnessClient(sse_frames, gate)
+    harness_client = _BlockingHarnessClient(
+        default_frames if sse_frames is None else sse_frames, gate
+    )
     pm = _FakeProcessManager(harness_client)
 
     async def _resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
@@ -900,3 +928,13 @@ def pinned_runner_log(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     monkeypatch.setattr("omnigent.process_logging._current_process_log_path", log_path)
     monkeypatch.setenv(PROCESS_LOG_FILE_ENV_VAR, str(log_path))
     return log_path
+
+
+@pytest.fixture
+def latest_instructions(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+    """Give the test an empty map of saved session instructions, keyed by session id."""
+    from omnigent.runner import session_instructions
+
+    latest: dict[str, str] = {}
+    monkeypatch.setattr(session_instructions, "_latest", latest)
+    return latest

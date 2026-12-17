@@ -78,6 +78,8 @@ class HelloFrame:
     :param connection_id: Runner-minted identifier for this connection
         attempt, stamped on both ends' tunnel debug-log rows. ``None``
         from runners that predate it.
+    :param process_age_ms: Age of the runner process at its first hello, e.g.
+        ``850``. ``None`` on a reconnect, or from an older runner.
     """
 
     runner_version: str
@@ -89,11 +91,18 @@ class HelloFrame:
     direct_attach_token: str | None = None
     capabilities: list[str] = field(default_factory=list)
     connection_id: str | None = None
+    process_age_ms: int | None = None
 
 
 @dataclass
 class RequestFrame:
-    """Server → runner: execute this HTTP request locally."""
+    """Server → runner: execute this HTTP request locally.
+
+    With ``encoding="chunks"`` (:data:`CHUNKED_BODY_ENCODING`) the body is not in the
+    frame: ``body_length`` bytes follow as binary body-chunk messages
+    (:func:`encode_body_chunks`), sent only to a runner that advertised
+    :data:`CAP_REQUEST_BODY_CHUNKS`.
+    """
 
     id: str
     method: str
@@ -101,8 +110,10 @@ class RequestFrame:
     headers: list[list[str]] = field(default_factory=list)
     query_string: str = ""
     body: str | None = None
-    encoding: str = "utf-8"  # "utf-8" or "base64"
+    encoding: str = "utf-8"  # "utf-8", "base64" or "chunks"
     stream: bool = False
+    # Bytes that follow as body chunks; set only with ``encoding="chunks"``.
+    body_length: int | None = None
 
 
 @dataclass
@@ -281,6 +292,8 @@ def encode_frame(frame: Frame) -> str:
             payload["capabilities"] = list(frame.capabilities)
         if frame.connection_id:
             payload["connection_id"] = frame.connection_id
+        if frame.process_age_ms is not None:
+            payload["process_age_ms"] = frame.process_age_ms
         # Emitted only when the listener is actually up, so old servers
         # (which ignore unknown keys) and advert-less runners share one
         # wire shape.
@@ -289,19 +302,21 @@ def encode_frame(frame: Frame) -> str:
             payload["direct_attach_token"] = frame.direct_attach_token
         return json.dumps(payload)
     if isinstance(frame, RequestFrame):
-        return json.dumps(
-            {
-                "kind": FrameKind.REQUEST.value,
-                "id": frame.id,
-                "method": frame.method,
-                "path": frame.path,
-                "query_string": frame.query_string,
-                "headers": [list(h) for h in frame.headers],
-                "body": frame.body,
-                "encoding": frame.encoding,
-                "stream": frame.stream,
-            }
-        )
+        request: dict[str, object] = {
+            "kind": FrameKind.REQUEST.value,
+            "id": frame.id,
+            "method": frame.method,
+            "path": frame.path,
+            "query_string": frame.query_string,
+            "headers": [list(h) for h in frame.headers],
+            "body": frame.body,
+            "encoding": frame.encoding,
+            "stream": frame.stream,
+        }
+        # Only chunked requests carry it, so every other frame keeps its wire shape.
+        if frame.body_length is not None:
+            request["body_length"] = frame.body_length
+        return json.dumps(request)
     if isinstance(frame, ResponseHeadFrame):
         return json.dumps(
             {
@@ -535,6 +550,8 @@ def _decode_hello(msg: _JsonObject) -> HelloFrame:
         direct_attach_token=direct_token,
         capabilities=_optional_str_list(msg, "capabilities"),
         connection_id=_optional_str(msg, "connection_id", "") or None,
+        # Diagnostic only: a malformed value must not refuse the runner.
+        process_age_ms=age if type(age := msg.get("process_age_ms")) is int else None,
     )
 
 
@@ -553,7 +570,23 @@ def _decode_request(msg: _JsonObject) -> RequestFrame:
         body=_optional_body(msg),
         encoding=_optional_str(msg, "encoding", "utf-8"),
         stream=_optional_bool(msg, "stream", False),
+        body_length=_optional_body_length(msg),
     )
+
+
+def _optional_body_length(msg: _JsonObject) -> int | None:
+    """Return a request frame's optional ``body_length``.
+
+    :param msg: Decoded request frame object.
+    :returns: The byte count, or ``None`` when absent.
+    :raises ValueError: If present but not a non-negative integer.
+    """
+    val = msg.get("body_length")
+    if val is None:
+        return None
+    if not isinstance(val, int) or isinstance(val, bool) or val < 0:
+        raise ValueError("frame field must be a non-negative integer: 'body_length'")
+    return val
 
 
 def _decode_response_head(msg: _JsonObject) -> ResponseHeadFrame:
@@ -773,10 +806,14 @@ def is_text_content_type(content_type: str) -> bool:
 def encode_body(body: bytes, content_type: str) -> tuple[str, str]:
     """Return ``(encoded_body, encoding)`` for a body+content-type pair.
 
-    Picks utf-8 inline for text-shaped content, base64 otherwise.
+    Picks utf-8 inline for valid text-shaped content, base64 otherwise.
     """
     if is_text_content_type(content_type):
-        return body.decode("utf-8", errors="replace"), "utf-8"
+        try:
+            return body.decode("utf-8"), "utf-8"
+        except UnicodeDecodeError:
+            # Byte ranges and streaming chunks can split a UTF-8 character.
+            pass
     return base64.b64encode(body).decode("ascii"), "base64"
 
 
@@ -787,3 +824,109 @@ def decode_body(body: str, encoding: str) -> bytes:
     if encoding == "base64":
         return base64.b64decode(body)
     raise ValueError(f"unknown body encoding: {encoding!r}")
+
+
+# ── Chunked request bodies ───────────────────────────────
+
+# Hello capability: the runner reassembles request bodies sent as binary chunks.
+CAP_REQUEST_BODY_CHUNKS = "request_body_chunks_v1"
+# ``RequestFrame.encoding`` of a request whose body follows as chunks.
+CHUNKED_BODY_ENCODING = "chunks"
+# Bodies larger than this go as chunks to a runner that accepts them. Each chunk
+# is at most this long: compressing a WebSocket message holds the event loop for
+# about 30 ms per MiB of text, so one chunk stays a few milliseconds.
+BODY_CHUNK_MAX_BYTES = 256 * 1024
+# A body chunk is ``magic + request id + flag + bytes``; the flag marks the last chunk.
+BODY_CHUNK_MAGIC = b"OGRB"
+_REQUEST_ID_BYTES = 32
+_LAST_CHUNK = 1
+_CHUNK_HEADER_BYTES = len(BODY_CHUNK_MAGIC) + _REQUEST_ID_BYTES + 1
+
+
+@dataclass(frozen=True)
+class BodyChunk:
+    """One decoded binary body chunk.
+
+    :param request_id: Tunnel request id the bytes belong to.
+    :param last: Whether this is the request's final chunk.
+    :param data: The chunk's body bytes.
+    """
+
+    request_id: str
+    last: bool
+    data: memoryview
+
+
+@dataclass(frozen=True, slots=True)
+class PendingBodyChunk:
+    """A body-chunk message not yet built: its header and a view of the body.
+
+    Splitting a body this way copies none of it, so queueing a large upload costs
+    the same whatever its size; the sender builds each bounded message just
+    before writing it.
+
+    :param header: The chunk header (magic, request id, last-chunk flag).
+    :param data: A view of this chunk's slice of the request body.
+    """
+
+    header: bytes
+    data: memoryview
+
+    def encode(self) -> bytes:
+        """Build the binary message: the header followed by this chunk's bytes."""
+        return self.header + self.data
+
+
+def body_chunk_slices(request_id: str, body: bytes) -> list[PendingBodyChunk]:
+    """Split *body* into chunk messages for request *request_id*, without copying it.
+
+    :param request_id: Tunnel request id, a 32-character hex string.
+    :param body: The request body; must not be empty.
+    :returns: One chunk per :data:`BODY_CHUNK_MAX_BYTES` slice, the last one flagged.
+    :raises ValueError: If the id isn't 32 ASCII characters or the body is empty.
+    """
+    request_id_bytes = request_id.encode("ascii")
+    if len(request_id_bytes) != _REQUEST_ID_BYTES or not body:
+        raise ValueError("chunked bodies need a 32-character request id and a non-empty body")
+    view = memoryview(body)
+    header = BODY_CHUNK_MAGIC + request_id_bytes
+    last_header = header + bytes((_LAST_CHUNK,))
+    header += b"\x00"
+    return [
+        PendingBodyChunk(
+            last_header if start + BODY_CHUNK_MAX_BYTES >= len(view) else header,
+            view[start : start + BODY_CHUNK_MAX_BYTES],
+        )
+        for start in range(0, len(view), BODY_CHUNK_MAX_BYTES)
+    ]
+
+
+def encode_body_chunks(request_id: str, body: bytes) -> list[bytes]:
+    """Split *body* into built binary chunk messages for request *request_id*.
+
+    :param request_id: Tunnel request id, a 32-character hex string.
+    :param body: The request body; must not be empty.
+    :returns: One message per :data:`BODY_CHUNK_MAX_BYTES` slice, the last one flagged.
+    :raises ValueError: If the id isn't 32 ASCII characters or the body is empty.
+    """
+    return [chunk.encode() for chunk in body_chunk_slices(request_id, body)]
+
+
+def decode_body_chunk(message: bytes) -> BodyChunk | None:
+    """Decode a binary body-chunk message.
+
+    :param message: A binary WebSocket message from the server.
+    :returns: The chunk, or ``None`` when *message* isn't a body chunk.
+    """
+    if len(message) < _CHUNK_HEADER_BYTES or not message.startswith(BODY_CHUNK_MAGIC):
+        return None
+    try:
+        request_id = message[len(BODY_CHUNK_MAGIC) : _CHUNK_HEADER_BYTES - 1].decode("ascii")
+    except UnicodeDecodeError:
+        return None
+    flag = message[_CHUNK_HEADER_BYTES - 1]
+    return BodyChunk(
+        request_id=request_id,
+        last=flag == _LAST_CHUNK,
+        data=memoryview(message)[_CHUNK_HEADER_BYTES:],
+    )

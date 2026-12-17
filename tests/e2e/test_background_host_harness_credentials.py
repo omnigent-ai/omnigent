@@ -225,7 +225,9 @@ def test_background_host_preserves_explicit_harness_credentials(
                     (
                         row
                         for row in response.json()["hosts"]
-                        if row["host_id"] == host_id and row["status"] == "online"
+                        if row["host_id"] == host_id
+                        and row["status"] == "online"
+                        and row.get("configured_harnesses") is not None
                     ),
                     None,
                 )

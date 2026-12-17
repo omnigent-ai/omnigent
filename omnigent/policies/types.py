@@ -29,7 +29,7 @@ and :class:`PolicyResult` from here (or from the
 from __future__ import annotations
 
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol, cast
 
@@ -78,6 +78,16 @@ _log = logging.getLogger(__name__)
 # (``omnigent.runner.app`` and ``omnigent.runtime.harnesses._scaffold``)
 # can't drift if the set of fail-closed phases changes.
 FAIL_CLOSED_PHASES: tuple[str, ...] = ("PHASE_TOOL_CALL", "PHASE_REQUEST")
+
+# Cumulative usage the policy engine reports before a session's first LLM call.
+INITIAL_USAGE: Mapping[str, float] = {
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "total_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0,
+    "total_cost_usd": 0.0,
+}
 
 
 @dataclass(frozen=True)
@@ -314,6 +324,40 @@ class PolicyResult:
         read ``.deciding_policy`` work without change.
         """
         return self.deciding_policies[0] if self.deciding_policies else None
+
+    def _reason_text(self) -> str:
+        """The reason as text; a stored policy may return a non-string such as ``7``."""
+        if self.reason is None:
+            return ""
+        return (self.reason if isinstance(self.reason, str) else str(self.reason)).strip()
+
+    @property
+    def denial_reason(self) -> str:
+        """User-facing denial text that names the deciding policy.
+
+        e.g. ``"Denied by policy 'block_shell': Shell is blocked."``.
+        Falls back to the bare reason (or ``"Denied by policy"``) when
+        no deciding policy is recorded. A reason that is only the
+        generic ``"Denied by policy."`` default is not repeated.
+        """
+        name = self.deciding_policy
+        reason = self._reason_text()
+        if not name:
+            return reason or "Denied by policy"
+        if not reason or reason.rstrip(".") == "Denied by policy":
+            return f"Denied by policy '{name}'."
+        return f"Denied by policy '{name}': {reason}"
+
+    @property
+    def denial_message(self) -> str:
+        """Like :attr:`denial_reason`, but always starts with ``"Denied by policy"``.
+
+        For text that is shown on its own rather than inside a
+        ``[Denied by policy: ...]`` sentinel, e.g. an MCP error message.
+        """
+        if self.deciding_policy:
+            return self.denial_reason
+        return f"Denied by policy: {self._reason_text() or 'no reason given'}"
 
 
 @dataclass(frozen=True)

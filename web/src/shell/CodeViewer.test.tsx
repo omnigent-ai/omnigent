@@ -1,4 +1,5 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { readFileSync } from "node:fs";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { useFileContent } from "@/hooks/useFileContent";
 import type * as fileContentModule from "@/hooks/useFileContent";
@@ -7,7 +8,12 @@ import type { Comment } from "@/hooks/useComments";
 import { CodeViewer, type CodeViewerProps } from "./CodeViewer";
 import { FileViewerContext } from "./FileViewerContext";
 import { ImageLightboxProvider } from "@/components/ImageLightbox";
-import { HTML_PREVIEW_SANDBOX, MAX_RICH_MARKDOWN_BYTES } from "./codeViewerHelpers";
+import {
+  HTML_PREVIEW_SANDBOX,
+  MAX_COMMENTABLE_PREVIEW_MARKDOWN_BYTES,
+  MAX_RICH_MARKDOWN_BYTES,
+  isMarkdownTooLargeForRichView,
+} from "./codeViewerHelpers";
 import { BRIDGE_MSG } from "./htmlCommentBridge";
 import { connectHtmlPreviewBridge, requestedScrollRestore } from "@/test/htmlPreviewBridge";
 import { highlightCode } from "@/components/ai-elements/code-block";
@@ -79,12 +85,18 @@ vi.mock("./ModelViewer", () => ({
 }));
 
 import * as permissions from "@/hooks/usePermissions";
+import { isMacPlatform } from "@/lib/hotkeys";
+import { saveScrollTop } from "./useScrollRestore";
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-function makeFileQuery(content: string, truncated = false): ReturnType<typeof useFileContent> {
+function makeFileQuery(
+  content: string,
+  truncated = false,
+  encoding: "utf-8" | "base64" = "utf-8",
+): ReturnType<typeof useFileContent> {
   return {
-    data: { content, encoding: "utf-8", truncated },
+    data: { content, encoding, truncated },
     isLoading: false,
     isError: false,
     isSuccess: true,
@@ -136,10 +148,17 @@ interface ViewerOptions {
   conversationId?: string;
   viewMode?: "editor" | "preview" | "source" | "diff";
   truncated?: boolean;
+  markdownOverCommentLimit?: boolean;
   markdownSourceFallback?: boolean;
   mediaActive?: boolean;
   position?: { line: number; endLine?: number };
   onRequestEditMode?: () => void;
+  /** How the server sent the content: text, or base64 for a non-UTF-8 or binary file. */
+  encoding?: "utf-8" | "base64";
+  searchOpen?: boolean;
+  setSearchOpen?: (open: boolean) => void;
+  ownsFindShortcut?: () => boolean;
+  tocOpen?: boolean;
 }
 
 function renderViewer(
@@ -159,23 +178,51 @@ function viewerElement(content: string, panelOpen: boolean, path: string, opts: 
   return (
     <CodeViewer
       markdownSourceFallback={opts.markdownSourceFallback ?? false}
+      markdownOverCommentLimit={opts.markdownOverCommentLimit}
       position={opts.position}
       conversationId={opts.conversationId ?? "conv_1"}
       path={path}
-      fileQuery={makeFileQuery(content, opts.truncated)}
+      fileQuery={makeFileQuery(content, opts.truncated, opts.encoding)}
       comments={[]}
       activeSelection={null}
       onSetActiveSelection={() => {}}
       panelOpen={panelOpen}
       mediaActive={opts.mediaActive}
-      searchOpen={false}
-      setSearchOpen={() => {}}
+      searchOpen={opts.searchOpen ?? false}
+      setSearchOpen={opts.setSearchOpen ?? (() => {})}
+      ownsFindShortcut={opts.ownsFindShortcut}
       searchInputRef={noopRef}
       viewMode={opts.viewMode ?? "source"}
+      tocOpen={opts.tocOpen}
       onRequestEditMode={opts.onRequestEditMode}
     />
   );
 }
+
+describe("Cmd+F on a rendered preview", () => {
+  it.each([
+    ["the viewer is where the user is working", true],
+    ["the user is working in the chat beside it", false],
+  ])("opens the file's find only when %s", (_label, owned) => {
+    const setSearchOpen = vi.fn();
+    renderViewer("name\nalpha\n", true, "sales.csv", {
+      viewMode: "preview",
+      setSearchOpen,
+      ownsFindShortcut: () => owned,
+    });
+    const mac = isMacPlatform();
+    const event = new KeyboardEvent("keydown", {
+      key: "f",
+      metaKey: mac,
+      ctrlKey: !mac,
+      cancelable: true,
+    });
+    window.dispatchEvent(event);
+    expect(setSearchOpen.mock.calls).toEqual(owned ? [[true]] : []);
+    // Left alone, the press reaches the browser (or the chat) as before.
+    expect(event.defaultPrevented).toBe(owned);
+  });
+});
 
 describe("video previews", () => {
   it("does not mount a player when the editor remains open in a hidden rail", () => {
@@ -508,7 +555,7 @@ describe("CodeViewer markdown preview links", () => {
     // a session named after the file.
     const openFile = renderPreview("See [the plan](../notes/plan.md#steps).", "docs/guide.md");
 
-    const link = screen.getByText("the plan");
+    const link = screen.getByText("the plan").closest("a")!;
     expect(link.getAttribute("href")).toBeNull();
     fireEvent.click(link);
 
@@ -529,12 +576,12 @@ describe("CodeViewer markdown preview links", () => {
       ["cdn", "//cdn.example.com/docs"],
       ["mail", "mailto:docs@example.com"],
     ]) {
-      const link = screen.getByText(text);
+      const link = screen.getByText(text).closest("a")!;
       expect(link.getAttribute("href")).toBe(href);
       expect(link.getAttribute("target")).toBe("_blank");
       expect(link.getAttribute("rel")).toBe("noopener noreferrer");
     }
-    const anchor = screen.getByText("below");
+    const anchor = screen.getByText("below").closest("a")!;
     expect(anchor.getAttribute("href")).toBe("#usage");
     expect(anchor.getAttribute("target")).toBeNull();
     expect(openFile).not.toHaveBeenCalled();
@@ -564,40 +611,30 @@ describe("CodeViewer markdown preview links", () => {
   });
 });
 
-describe("CodeViewer markdown preview comment hint", () => {
-  // The rendered preview can't anchor text-selection comments, so it points the
-  // user at the editor instead of offering a second, fuzzier comment surface.
-  it("shows the switch-to-edit hint in markdown preview", () => {
-    renderViewer("# doc", true, "notes.md", { viewMode: "preview", onRequestEditMode: () => {} });
-    expect(screen.getByRole("button", { name: /switch to edit mode/i })).toBeDefined();
-  });
+describe("CodeViewer large markdown preview comment hint", () => {
+  // Large previews skip the source mapping that makes smaller previews
+  // commentable, so they point the user at the editor instead.
+  const large = { viewMode: "preview", markdownSourceFallback: true } as const;
 
-  it("switches to the editor when the hint is clicked", () => {
-    const onRequestEditMode = vi.fn();
-    renderViewer("# doc", true, "notes.md", { viewMode: "preview", onRequestEditMode });
-    fireEvent.click(screen.getByRole("button", { name: /switch to edit mode/i }));
-    expect(onRequestEditMode).toHaveBeenCalledOnce();
+  it("shows the switch-to-edit hint", () => {
+    renderViewer("# doc", true, "notes.md", { ...large, onRequestEditMode: () => {} });
+    expect(screen.getByRole("button", { name: /switch to edit mode/i })).toBeDefined();
   });
 
   it("hides the hint for read-only viewers", () => {
     vi.mocked(permissions.useCanEdit).mockReturnValue(false);
-    renderViewer("# doc", true, "notes.md", { viewMode: "preview", onRequestEditMode: () => {} });
+    renderViewer("# doc", true, "notes.md", { ...large, onRequestEditMode: () => {} });
     expect(screen.queryByRole("button", { name: /switch to edit mode/i })).toBeNull();
   });
 
   it("shows no hint when the editor isn't reachable (no callback)", () => {
-    renderViewer("# doc", true, "notes.md", { viewMode: "preview" });
-    expect(screen.queryByRole("button", { name: /switch to edit mode/i })).toBeNull();
-  });
-
-  it("shows no hint in the editor surface", () => {
-    renderViewer("# doc", true, "notes.md", { viewMode: "editor", onRequestEditMode: () => {} });
+    renderViewer("# doc", true, "notes.md", large);
     expect(screen.queryByRole("button", { name: /switch to edit mode/i })).toBeNull();
   });
 
   it("shows no hint for a truncated file (the editor can't comment on it either)", () => {
     renderViewer("# big", true, "notes.md", {
-      viewMode: "preview",
+      ...large,
       truncated: true,
       onRequestEditMode: () => {},
     });
@@ -1231,6 +1268,191 @@ describe("CodeViewer .ipynb routing", () => {
   });
 });
 
+describe("CodeViewer data-file routing", () => {
+  const CITIES = "city,people\nOslo,700000\n";
+
+  it("renders a CSV as a table in preview mode", () => {
+    renderViewer(CITIES, true, "sales.csv", { viewMode: "preview" });
+    expect(screen.getByRole("table", { name: "sales.csv" })).toBeDefined();
+    expect(screen.getByRole("cell", { name: "Oslo" })).toBeDefined();
+    expect(screen.queryByTestId("monaco-editor-stub")).toBeNull();
+  });
+
+  it("keeps the raw text in source mode", async () => {
+    renderViewer(CITIES, true, "sales.csv", { viewMode: "source" });
+    // Monaco loads lazily.
+    expect(await screen.findByTestId("monaco-editor-stub")).toBeDefined();
+    expect(screen.queryByRole("table")).toBeNull();
+  });
+
+  it("tables a CSV the server sent as base64 instead of calling it binary", () => {
+    // "café" in Windows-1252, which isn't valid UTF-8.
+    const latin1 = btoa("name\ncaf\u00e9");
+    renderViewer(latin1, true, "sales.csv", { viewMode: "preview", encoding: "base64" });
+    expect(screen.getByRole("cell", { name: "café" })).toBeDefined();
+    expect(screen.queryByText(/Preview not available/)).toBeNull();
+  });
+
+  it("opens find in the table and finds again after filtering, sorting or emptying", async () => {
+    // jsdom has neither layout nor the CSS Custom Highlight API the find bar uses.
+    const rangeRect = Object.getOwnPropertyDescriptor(Range.prototype, "getBoundingClientRect");
+    const scrollBy = Object.getOwnPropertyDescriptor(Element.prototype, "scrollBy");
+    Range.prototype.getBoundingClientRect = () => ({ top: 0, bottom: 0 }) as DOMRect;
+    Element.prototype.scrollBy = () => {};
+    // The text of the cell holding the current match.
+    let currentCell: string | null = null;
+    vi.stubGlobal(
+      "Highlight",
+      class {
+        ranges: Range[];
+        constructor(...ranges: Range[]) {
+          this.ranges = ranges;
+        }
+        add(range: Range) {
+          this.ranges.push(range);
+        }
+      },
+    );
+    vi.stubGlobal("CSS", {
+      highlights: {
+        set: (name: string, highlight: { ranges: Range[] }) => {
+          if (name.endsWith("-current")) {
+            currentCell = highlight.ranges[0]?.startContainer.textContent ?? null;
+          }
+        },
+        delete: () => {},
+      },
+    });
+    try {
+      // The viewer's find request opens find in the table.
+      const options = { viewMode: "preview", searchOpen: true } as const;
+      const view = renderViewer("name\nalpha\nbeta\nalpha two\n", true, "sales.csv", options);
+      fireEvent.change(screen.getByPlaceholderText("Find…"), { target: { value: "alpha" } });
+      expect(screen.getByText("1 / 2")).toBeDefined();
+      expect(currentCell).toBe("alpha");
+
+      const filter = screen.getByRole("textbox", { name: "Filter name" });
+      fireEvent.change(filter, { target: { value: "beta" } });
+      expect(screen.getByText("No results")).toBeDefined();
+      fireEvent.change(filter, { target: { value: "" } });
+      expect(screen.getByText("1 / 2")).toBeDefined();
+
+      // Sorted descending, "alpha two" comes before "alpha", and find follows.
+      const sort = screen.getByRole("button", { name: "Sort by name" });
+      fireEvent.click(sort);
+      fireEvent.click(sort);
+      expect(screen.getByText("1 / 2")).toBeDefined();
+      expect(currentCell).toBe("alpha two");
+
+      // The file is emptied on disk and refreshed at the same path.
+      view.rerender(viewerElement("", true, "sales.csv", options));
+      expect(screen.getByText(/This file has no rows/)).toBeDefined();
+      expect(screen.getByText("No results")).toBeDefined();
+
+      // A workbook refreshed into one the preview can't read leaves no stale matches.
+      const book = { ...options, encoding: "base64" } as const;
+      const workbook = readFileSync("src/shell/__fixtures__/sales.xlsx").toString("base64");
+      view.rerender(viewerElement(workbook, true, "sales.xlsx", book));
+      await screen.findByRole("tab", { name: "Sales" });
+      fireEvent.change(screen.getByPlaceholderText("Find…"), { target: { value: "West" } });
+      expect(screen.getByText("1 / 1")).toBeDefined();
+      view.rerender(viewerElement(btoa("not a zip"), true, "sales.xlsx", book));
+      await screen.findByRole("alert");
+      expect(screen.getByText("No results")).toBeDefined();
+    } finally {
+      vi.unstubAllGlobals();
+      for (const [target, name, original] of [
+        [Range.prototype, "getBoundingClientRect", rangeRect],
+        [Element.prototype, "scrollBy", scrollBy],
+      ] as const) {
+        if (original) Object.defineProperty(target, name, original);
+        else Reflect.deleteProperty(target, name);
+      }
+    }
+  });
+
+  it("reads a workbook the server sent as UTF-8 text because its bytes allowed it", async () => {
+    // A stored workbook whose every byte is ASCII, so the file API returns it as text.
+    const workbook = readFileSync("src/shell/__fixtures__/ascii-stored.xlsx", "utf8");
+    renderViewer(workbook, true, "plain.xlsx", { viewMode: "preview", encoding: "utf-8" });
+    expect(await screen.findByRole("cell", { name: "pens" })).toBeDefined();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("restores a workbook's saved scroll position once its table has loaded", async () => {
+    // The preview first shows "Reading the file…" (no scroller); the restore
+    // must wait for the table rather than give up on the placeholder.
+    saveScrollTop("viewer-preview:conv_1:sales.xlsx", 300);
+    const workbook = readFileSync("src/shell/__fixtures__/sales.xlsx").toString("base64");
+    renderViewer(workbook, true, "sales.xlsx", { viewMode: "preview", encoding: "base64" });
+    expect(screen.getByText(/Reading the file/)).toBeDefined();
+    await screen.findByRole("tab", { name: "Sales" });
+    const scroller = document.querySelector<HTMLElement>("[data-preview-scroll]");
+    await waitFor(() => expect(scroller?.scrollTop).toBe(300));
+  });
+
+  it("opens an Excel workbook on its table even in source mode", async () => {
+    const workbook = readFileSync("src/shell/__fixtures__/sales.xlsx").toString("base64");
+    renderViewer(workbook, true, "sales.xlsx", { viewMode: "source", encoding: "base64" });
+    expect(await screen.findByRole("tab", { name: "Sales" })).toBeDefined();
+    expect(screen.queryByText(/Preview not available/)).toBeNull();
+    expect(screen.queryByTestId("monaco-editor-stub")).toBeNull();
+  });
+
+  it("shows the shared truncation banner for a partial file", () => {
+    renderViewer(CITIES, true, "sales.csv", { viewMode: "preview", truncated: true });
+    expect(screen.getByText(/too large to load fully/)).toBeDefined();
+    expect(screen.getByTestId("data-table-summary").textContent).toContain("At least 1 row ");
+  });
+});
+
+describe("CodeViewer Vega-Lite routing", () => {
+  const spec = JSON.stringify({
+    data: { values: [{ day: "Mon", visits: 4 }] },
+    mark: "bar",
+    encoding: {
+      x: { field: "day", type: "nominal" },
+      y: { field: "visits", type: "quantitative" },
+    },
+  });
+
+  it("draws the chart in preview mode and keeps JSON source as the escape hatch", async () => {
+    const { unmount } = renderViewer(spec, true, "charts/visits.vl.json", { viewMode: "preview" });
+    const chart = await screen.findByTestId("vega-lite-chart");
+    await waitFor(() => expect(chart.querySelector("g.mark-rect path")).not.toBeNull());
+    expect(screen.queryByTestId("monaco-editor-stub")).toBeNull();
+    unmount();
+
+    renderViewer(spec, true, "charts/visits.vl.json", { viewMode: "source" });
+    expect(await screen.findByTestId("monaco-editor-stub")).toBeDefined();
+    expect(screen.queryByTestId("vega-lite-chart")).toBeNull();
+  });
+
+  it("leaves Cmd+F to the browser in chart preview", () => {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+    renderViewer(spec, true, "charts/visits.vl.json", { viewMode: "preview" });
+
+    const event = new KeyboardEvent("keydown", {
+      key: "f",
+      metaKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    window.dispatchEvent(event);
+
+    expect(event.defaultPrevented).toBe(false);
+  });
+
+  it("asks for the source view instead of charting a truncated file", () => {
+    renderViewer(spec.slice(0, 20), true, "visits.vega-lite.json", {
+      viewMode: "preview",
+      truncated: true,
+    });
+    expect(screen.getByText(/too large to draw as a chart/)).toBeDefined();
+    expect(screen.queryByTestId("vega-lite-chart")).toBeNull();
+  });
+});
+
 describe("source line navigation", () => {
   it("centers and highlights the requested Markdown source line", () => {
     const scroll = vi.fn();
@@ -1291,8 +1513,40 @@ it.each([true, false])(
   },
 );
 
+describe("explicit Preview above the comment limit", () => {
+  const overLimit = "# Over limit\n\n" + "a".repeat(MAX_COMMENTABLE_PREVIEW_MARKDOWN_BYTES + 1);
+
+  it("keeps Preview chunked and offers the edit hint below the rich editor limit", async () => {
+    renderViewer(overLimit, true, "medium.md", { viewMode: "preview", onRequestEditMode: vi.fn() });
+    expect(await screen.findByRole("heading", { name: "Over limit" })).toBeVisible();
+    expect(screen.getByRole("button", { name: /switch to edit mode/i })).toBeDefined();
+    expect(document.querySelector("[data-md-chunk]")).not.toBeNull();
+  });
+
+  it("opens Source for medium Markdown in editable Monaco", async () => {
+    renderViewer(overLimit, true, "medium.md", { viewMode: "source" });
+    expect(await screen.findByTestId("monaco-editor-stub")).toBeVisible();
+  });
+
+  it("keeps the latched Source editor when saved content falls below the comment limit", async () => {
+    renderViewer("# Small", true, "medium.md", {
+      viewMode: "source",
+      markdownOverCommentLimit: true,
+    });
+    expect(await screen.findByTestId("monaco-editor-stub")).toBeVisible();
+  });
+
+  it("keeps a small Preview on full layout with no hint", async () => {
+    renderViewer("# Small", true, "small.md", { viewMode: "preview", onRequestEditMode: vi.fn() });
+    expect(await screen.findByRole("heading", { name: "Small" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: /switch to edit mode/i })).toBeNull();
+    expect(document.querySelector("[data-md-chunk]")).toBeNull();
+  });
+});
+
 describe("large Markdown source fallback", () => {
-  const large = "# Large heading\n\n" + "a".repeat(MAX_RICH_MARKDOWN_BYTES + 1);
+  // A fenced body crosses the limit without a megabyte of inline Markdown parsing.
+  const large = "# Large heading\n\n~~~\n" + "a".repeat(MAX_RICH_MARKDOWN_BYTES + 1) + "\n~~~";
 
   it("edits in Monaco from source mode", async () => {
     vi.mocked(highlightCode).mockClear();
@@ -1306,20 +1560,54 @@ describe("large Markdown source fallback", () => {
   it("renders the preview, whose edit hint opens source", async () => {
     vi.mocked(highlightCode).mockClear();
     const onRequestEditMode = vi.fn();
+    const markdownSourceFallback = isMarkdownTooLargeForRichView("markdown", large);
+    expect(markdownSourceFallback).toBe(true);
     renderViewer(large, true, "large.md", {
       viewMode: "preview",
-      markdownSourceFallback: true,
+      markdownSourceFallback,
       onRequestEditMode,
     });
     expect(await screen.findByRole("heading", { name: "Large heading" })).toBeVisible();
     expect(screen.queryByTestId("monaco-editor-stub")).not.toBeInTheDocument();
     expect(highlightCode).not.toHaveBeenCalled();
-    expect(document.querySelector(".markdown-preview")?.className).toContain(
-      "content-visibility:auto",
-    );
+    const preview = document.querySelector(".markdown-preview");
+    expect(preview?.textContent?.length).toBeGreaterThan(MAX_RICH_MARKDOWN_BYTES);
+    expect(preview?.className).toContain("content-visibility:auto");
     fireEvent.click(screen.getByRole("button", { name: /switch to edit mode/i }));
     expect(onRequestEditMode).toHaveBeenCalledOnce();
   });
+
+  it("chunks the preview's blocks and keeps every heading in the table of contents", async () => {
+    const blocks = Array.from({ length: 70 }, (_, i) => (i % 10 ? `para ${i}` : `## Part ${i}`));
+    renderViewer(blocks.join("\n\n"), true, "large.md", {
+      viewMode: "preview",
+      markdownSourceFallback: true,
+      tocOpen: true,
+    });
+    const nav = await screen.findByRole("navigation", { name: "Table of contents" });
+    expect(within(nav).getAllByRole("button", { name: /Part/ })).toHaveLength(7);
+    const root = document.querySelector(".markdown-preview");
+    expect([...(root?.children ?? [])].map((chunk) => chunk.children.length)).toEqual([32, 32, 6]);
+    expect(root?.querySelectorAll(":scope > :not([data-md-chunk])")).toHaveLength(0);
+  });
+});
+
+it("reuses a large document's rendered preview across remounts", async () => {
+  const big = (title: string) => `# ${title}\n\n${"word ".repeat(15_000)}`;
+  const parsesOnMount = async (content: string, opts: ViewerOptions = {}) => {
+    slugRuns.count = 0;
+    const view = renderViewer(content, true, "big.md", { viewMode: "preview", ...opts });
+    await screen.findByRole("heading");
+    view.unmount();
+    return slugRuns.count;
+  };
+  expect(await parsesOnMount(big("Cached"))).toBeGreaterThan(0);
+  expect(await parsesOnMount(big("Cached"))).toBe(0);
+  // Chunking is part of the key, so the deferred preview is not the cached plain one.
+  expect(await parsesOnMount(big("Cached"), { markdownSourceFallback: true })).toBeGreaterThan(0);
+  expect(await parsesOnMount(big("Other"))).toBeGreaterThan(0);
+  expect(await parsesOnMount("# Small")).toBeGreaterThan(0);
+  expect(await parsesOnMount("# Small")).toBeGreaterThan(0);
 });
 
 it("does not re-parse the Markdown preview when only unrelated props change", async () => {
@@ -1335,6 +1623,7 @@ it("does not re-parse the Markdown preview when only unrelated props change", as
   expect(document.querySelector(".markdown-preview")?.className).not.toContain(
     "content-visibility",
   );
+  expect(document.querySelector("[data-md-chunk]")).toBeNull();
   view.rerender(viewerElement("# Changed", true, "notes.md", opts));
   expect(await screen.findByRole("heading", { name: "Changed" })).toBeVisible();
   expect(slugRuns.count).toBeGreaterThan(parsesAfterMount);
