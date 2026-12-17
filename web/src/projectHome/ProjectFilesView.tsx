@@ -24,7 +24,7 @@ import {
   type ProjectFileAction,
 } from "./ProjectFiles";
 import { ProjectLinkCreate } from "./ProjectLinks";
-import { ProjectFileViewer } from "./ProjectFileViewer";
+import { notifyProjectFileDeleted, ProjectFileViewer } from "./ProjectFileViewer";
 
 /** Include implied parents of file paths and registered empty folders. */
 export function projectFolderPaths(paths: string[]): string[] {
@@ -68,6 +68,8 @@ export function ProjectFilesView({
   );
   const openFile = (id: string, action: ProjectFileAction = "view") =>
     setFileDialog({ id, action });
+  const onDeleted = (deletedId: string) =>
+    setFileDialog((current) => (current?.id === deletedId ? null : current));
   const [newFolder, setNewFolder] = useState("");
   const [creatingFolder, setCreatingFolder] = useState(false);
   const newFolderInput = useRef<HTMLInputElement>(null);
@@ -290,7 +292,16 @@ export function ProjectFilesView({
           </nav>
           <FilePages query={folders} label="folders" />
           {visible.length > 0 && (
-            <ProjectFileList files={visible} onOpen={openFile} canEdit={writable} />
+            <ProjectFileList
+              projectId={projectId}
+              onDeleted={(id) => {
+                onDeleted(id);
+                notifyProjectFileDeleted(projectId, id);
+              }}
+              files={visible}
+              onOpen={openFile}
+              canEdit={writable}
+            />
           )}
           {!files.isPending && !files.isError && visible.length === 0 && (
             <p className="text-sm text-muted-foreground">No files loaded in this folder.</p>
@@ -313,9 +324,7 @@ export function ProjectFilesView({
           initialAction={fileDialog.action}
           level={level}
           onClose={() => setFileDialog((current) => (current === fileDialog ? null : current))}
-          onDeleted={(deletedId) =>
-            setFileDialog((current) => (current?.id === deletedId ? null : current))
-          }
+          onDeleted={onDeleted}
         />
       )}
     </section>
