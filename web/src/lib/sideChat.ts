@@ -1,3 +1,5 @@
+import type { Bubble } from "@/lib/renderItems";
+
 /**
  * `/side` side-chat helpers.
  *
@@ -73,4 +75,32 @@ export function isSideChatCommand(text: string): boolean {
 export interface SideChatModelSettings {
   modelOverride?: string;
   reasoningEffort?: string | null;
+}
+
+const SIDE_CHAT_SUMMARY_PREFIX = "From a side chat:\n\n";
+const SIDE_CHAT_SUMMARY_MAX_CHARS = 1200;
+
+/**
+ * Starting text for the "Send to main chat" review: the side chat's latest
+ * answer, trimmed to a short excerpt. The user edits it before it is sent, so
+ * this only has to be a sensible default. Empty when the side chat has no
+ * answer yet.
+ */
+export function sideChatSummaryDraft(bubbles: readonly Bubble[]): string {
+  for (let index = bubbles.length - 1; index >= 0; index -= 1) {
+    const bubble = bubbles[index]!;
+    if (bubble.kind !== "assistant") continue;
+    const text = bubble.items
+      .flatMap((item) =>
+        item.kind === "text" && item.phase !== "commentary" ? [item.text.trim()] : [],
+      )
+      .filter((part) => part.length > 0)
+      .join("\n\n");
+    if (text.length === 0) continue;
+    if (text.length <= SIDE_CHAT_SUMMARY_MAX_CHARS) return SIDE_CHAT_SUMMARY_PREFIX + text;
+    const cut = text.slice(0, SIDE_CHAT_SUMMARY_MAX_CHARS);
+    const wordEnd = cut.lastIndexOf(" ");
+    return `${SIDE_CHAT_SUMMARY_PREFIX}${(wordEnd > 0 ? cut.slice(0, wordEnd) : cut).trimEnd()}…`;
+  }
+  return "";
 }

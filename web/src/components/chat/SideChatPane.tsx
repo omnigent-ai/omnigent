@@ -3,6 +3,7 @@ import { ChatPullRequestReferenceScope } from "@/shell/pullRequestReferences/Cha
 import { SelectionPopup } from "./SelectionPopup";
 import { EditSentMessageContext, useEditSentMessage } from "./editSentMessage";
 import { SideChatSettings } from "./SideChatSettings";
+import { SideChatSendToMain } from "./SideChatSendToMain";
 import {
   useCallback,
   useEffect,
@@ -556,6 +557,7 @@ export function SideChatPane({
   ]);
 
   const lastAssistantIndex = liveCandidateAssistantIndex(bubbles);
+  const sourceChatId = session?.sideChatParentId ?? parentIdFromLabels(session?.labels);
   const showsWorking =
     (!readOnly || fullSession) &&
     (starting || computeIsTurnActive(sessionStatus, state.status === "streaming"));
@@ -754,6 +756,12 @@ export function SideChatPane({
             fullSession={fullSession}
           />
         )}
+        {!fullSession &&
+          !pending &&
+          !readOnly &&
+          !starting &&
+          !showsWorking &&
+          sourceChatId !== null && <SideChatSendToMain parentId={sourceChatId} bubbles={bubbles} />}
         {(!fullSession || !readOnly) && (
           <div className={cn("shrink-0 px-3 pt-3", evenComposerPadding ? "pb-3" : "pb-5")}>
             {readOnly ? (

@@ -210,6 +210,44 @@ def test_typing_after_a_click_in_a_side_chat_goes_to_its_composer(
     expect(main_composer).to_have_value("")
 
 
+def test_side_chat_summary_is_reviewed_then_sent_to_main_chat(
+    page: Page,
+    seeded_session: tuple[str, str],
+    side_chat_forks: list[str],
+    mock_llm_server_url: str,
+) -> None:
+    """"Send to main chat" posts the user-edited side-chat summary as a main-chat message."""
+    base_url, session_id = seeded_session
+    question = f"summary-side-{session_id}: answer in the side chat"
+    reply = "Option B keeps the migration reversible."
+    edited = f"summary-main-{session_id}: we are going with option B"
+    main_reply = "Noted, continuing with option B."
+    configure_mock_llm(mock_llm_server_url, [{"text": reply}], match=question)
+    configure_mock_llm(mock_llm_server_url, [{"text": main_reply}], match=edited)
+    page.goto(f"{base_url}/c/{session_id}")
+    expect(page.get_by_placeholder("Send a message…")).to_be_visible()
+    _start_side_chat(page, "panel", question)
+    pane = page.locator("[data-side-chat-pane]")
+    expect(pane.locator(_ASSISTANT).get_by_text(reply)).to_be_visible(timeout=30_000)
+    expect(pane.get_by_test_id("working-indicator")).to_have_count(0, timeout=30_000)
+    before = len(_items(base_url, session_id))
+
+    pane.get_by_test_id("side-chat-send-to-main").click()
+    summary = page.get_by_test_id("side-chat-send-to-main-text")
+    expect(summary).to_contain_text(reply)
+    # Opening the review sends nothing; only confirming does.
+    assert len(_items(base_url, session_id)) == before
+
+    summary.fill(edited)
+    page.get_by_test_id("side-chat-send-to-main-confirm").click()
+
+    main_transcript = page.locator(f'[data-testid="message-bubble"]:has-text("{edited}")')
+    expect(main_transcript.first).to_be_visible(timeout=30_000)
+    expect(page.locator(_ASSISTANT).filter(has_text=main_reply)).to_be_visible(timeout=30_000)
+    persisted = json.dumps(_items(base_url, session_id))
+    assert edited in persisted
+
+
 @pytest.mark.parametrize("entrypoint", ["slash", "panel"])
 def test_side_chat_sends_with_stale_branch_metadata(
     page: Page,

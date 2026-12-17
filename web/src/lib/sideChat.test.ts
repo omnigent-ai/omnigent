@@ -1,7 +1,13 @@
 // @vitest-environment node
 import { describe, expect, it } from "vitest";
 
-import { isSideChatCommand, supportsSideChat, usesNativeSideChatFork } from "./sideChat";
+import type { Bubble } from "./renderItems";
+import {
+  isSideChatCommand,
+  sideChatSummaryDraft,
+  supportsSideChat,
+  usesNativeSideChatFork,
+} from "./sideChat";
 
 describe("isSideChatCommand", () => {
   it("matches a /side command with a question", () => {
@@ -41,5 +47,43 @@ describe("usesNativeSideChatFork", () => {
     expect(usesNativeSideChatFork("claude-native")).toBe(false);
     expect(usesNativeSideChatFork("codex-sdk")).toBe(false);
     expect(usesNativeSideChatFork(null)).toBe(false);
+  });
+});
+
+function assistantBubble(texts: { text: string; phase?: "commentary" | "final_answer" }[]): Bubble {
+  return {
+    kind: "assistant",
+    responseId: "r1",
+    stableId: "a1",
+    lifecycle: "completed",
+    error: null,
+    items: texts.map(({ text, phase }, index) => ({
+      kind: "text",
+      itemId: `t${index}`,
+      text,
+      final: true,
+      ...(phase ? { phase } : {}),
+    })),
+  } as Bubble;
+}
+
+describe("sideChatSummaryDraft", () => {
+  it("is empty until the side chat has an answer", () => {
+    expect(sideChatSummaryDraft([])).toBe("");
+    expect(sideChatSummaryDraft([assistantBubble([{ text: "  " }])])).toBe("");
+  });
+
+  it("uses the latest answer and skips commentary", () => {
+    const draft = sideChatSummaryDraft([
+      assistantBubble([{ text: "Older answer" }]),
+      assistantBubble([{ text: "Looking around", phase: "commentary" }, { text: "Use option B." }]),
+    ]);
+    expect(draft).toBe("From a side chat:\n\nUse option B.");
+  });
+
+  it("trims a long answer to a short excerpt at a word boundary", () => {
+    const draft = sideChatSummaryDraft([assistantBubble([{ text: "word ".repeat(1000) }])]);
+    expect(draft.length).toBeLessThan(1300);
+    expect(draft.endsWith("word…")).toBe(true);
   });
 });
