@@ -376,9 +376,6 @@ def update_identity(
                 key: value for key, value in session_overrides.items() if key != "agent_id"
             }
     agent_id, session_overrides = identity_agent_input(agent_id, session_overrides)
-    if agent_id is not UNCHANGED_AGENT:
-        # A replaced agent may be the role's own minted copy, which nothing else runs.
-        current = current or factory.identities.get_identity(caller.project.id, identity_id)
     if isinstance(agent_id, str) and _owner_in_person(caller):
         current = current or factory.identities.get_identity(caller.project.id, identity_id)
         if current is None:
@@ -414,18 +411,16 @@ def update_identity(
     )
     if identity is None:
         raise _identity_not_found()
-    if agent_id is not UNCHANGED_AGENT and current is not None:
-        forget_role_agent(factory, caller.project, current.agent_id)
     return _view(factory, caller, identity)
 
 
 def delete_identity(
     factory: FactoryRuntime, caller: FactoryCaller, identity_id: str
 ) -> dict[str, Any]:
-    """Delete a non-Lead identity (a Manager in person); its sessions stay in the project."""
+    """Delete a non-Lead identity (a Manager in person); its sessions stay in the
+    project, so its agent row stays with them."""
     _require_level(caller, LEVEL_MANAGE, "Deleting an identity", human_only=True)
     key = identity_key(identity_id)
-    identity = None if key is None else factory.identities.get_identity(caller.project.id, key)
     if key is None or not factory.identities.delete_identity(
         caller.project.id,
         key,
@@ -433,7 +428,6 @@ def delete_identity(
         by_agent=caller.source_session_id is not None,
     ):
         raise _identity_not_found()
-    forget_role_agent(factory, caller.project, identity.agent_id if identity else None)
     return {"object": "project.identity.deleted", "id": api_identity_id(key), "deleted": True}
 
 

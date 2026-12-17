@@ -8,17 +8,32 @@ stays by reference, and a role whose project names no default keeps inheriting,
 since the native default it would run is chosen per host when its session
 starts. A server that can't hold project agents leaves the role's agent unset
 as before.
+
+A minted agent is never deleted on the role's behalf: the role's sessions stay
+in the project after it is gone, so its agent must outlive it. A retained
+minted agent is an ordinary project agent — listed with the project's agents,
+promotable, removable through the agent routes that already protect sessions —
+only the owner's personal lists keep it out.
 """
 
 from __future__ import annotations
 
 import logging
+import tarfile
+import tempfile
+import zlib
+from pathlib import Path
 from typing import Any, Protocol
+
+import yaml
 
 from omnigent.db.utils import generate_agent_id
 from omnigent.entities import Agent, Project
+from omnigent.errors import OmnigentError
 from omnigent.factory.agent_rules import agent_owner, find_agent, usable_by_identities
 from omnigent.server.bundles import copy_agent_bundle
+from omnigent.spec import load as load_spec
+from omnigent.spec.tar_utils import ExtractionError
 
 _logger = logging.getLogger(__name__)
 
@@ -29,7 +44,7 @@ MINTED_AGENT_MARKER = "Factory role agent"
 
 
 class RoleAgentSource(Protocol):
-    """Where role agents are minted and forgotten: the Factory runtime."""
+    """Where role agents are minted: the Factory runtime."""
 
     @property
     def agent_store(self) -> Any: ...
@@ -42,6 +57,9 @@ class RoleAgentSource(Protocol):
 
     @property
     def identities(self) -> Any: ...
+
+    @property
+    def conversation_store(self) -> Any: ...
 
 
 def minted_agent_description(role_name: str) -> str:
@@ -70,12 +88,58 @@ def default_role_agent(factory: RoleAgentSource, project: Project) -> Agent | No
     return None
 
 
+def _loads_like_the_copy(artifact_store: Any, source: Agent) -> bool:
+    """Whether a copy of *source* loads the same spec as *source* loads today.
+
+    A minted copy registers as one of the owner's user agents, so its loads
+    expand no environment references and allowlist policy handlers, where an
+    operator-authored default expands and runs its own handlers. Only a default
+    whose spec survives both unchanged may be copied, so no role's agent ever
+    executes differently from the default it replaced.
+    """
+    try:
+        bundle = artifact_store.get(source.bundle_location)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            trusted = load_spec(
+                bundle,
+                dest=path / "trusted",
+                expand_env=True,
+                enforce_handler_allowlist=False,
+                prune_invalid_sub_agents=True,
+            )
+            copied = load_spec(
+                bundle,
+                dest=path / "copied",
+                expand_env=False,
+                enforce_handler_allowlist=True,
+                prune_invalid_sub_agents=True,
+            )
+    except (
+        OmnigentError,
+        ExtractionError,
+        tarfile.TarError,
+        zlib.error,
+        EOFError,
+        yaml.YAMLError,
+        KeyError,
+        ValueError,
+        ImportError,
+        OSError,
+    ):
+        # A bundle that loads only one way, or not at all, is not copied.
+        return False
+    return trusted == copied
+
+
 def mint_role_agent(factory: RoleAgentSource, project: Project, role_name: str) -> Agent | None:
     """Copy the role's default agent into the project; ``None`` when this server can't.
 
-    The bundle is copied first, so a failure below leaves at most an orphan blob,
-    never a role whose agent row points nowhere. The copy doesn't follow later
-    changes to the project's default or to the source agent's own bundle.
+    An operator-authored default is copied only when the copy loads its spec
+    unchanged; otherwise the role keeps running the default itself, by
+    reference. The bundle is copied first, so a failure below leaves at most an
+    orphan blob, never a role whose agent row points nowhere. The copy doesn't
+    follow later changes to the project's default or to the source's bundle.
     """
     source = default_role_agent(factory, project)
     store = factory.agent_store
@@ -85,6 +149,14 @@ def mint_role_agent(factory: RoleAgentSource, project: Project, role_name: str) 
         or not store.supports_user_agents
         or factory.artifact_store is None
     ):
+        return None
+    if source.operator_authored and not _loads_like_the_copy(factory.artifact_store, source):
+        _logger.info(
+            "The default agent %s runs with operator settings its copies can't keep, "
+            "so the %s role keeps running it",
+            source.name,
+            role_name,
+        )
         return None
     agent_id = generate_agent_id()
     location = copy_agent_bundle(factory.artifact_store, source.bundle_location, agent_id)
@@ -109,10 +181,11 @@ def minted_role_agent_id(factory: RoleAgentSource, project: Project, role_name: 
 
 
 def forget_role_agent(factory: RoleAgentSource, project: Project, agent_id: str | None) -> None:
-    """Delete a role's minted agent once nothing in the project runs it.
+    """Delete an agent minted moments ago for a role whose create then failed.
 
-    Agents the owner chose stay: only ones Factory minted are removed, and only
-    while they belong to the project and no identity references them.
+    Only a create's own compensation passes here, so no role can hold the agent,
+    but an explicit choice or a started session may have found it in that
+    window; both are checked before the row goes, and any surprise keeps it.
     """
     if not agent_id or factory.agent_store is None:
         return
@@ -127,6 +200,9 @@ def forget_role_agent(factory: RoleAgentSource, project: Project, agent_id: str 
             return
         identities = factory.identities.list_identities(project.id).items
         if any(identity.agent_id == agent_id for identity in identities):
+            return
+        conversations = factory.conversation_store
+        if conversations is not None and conversations.count_sessions_for_agent(agent_id, 1):
             return
         factory.agent_store.delete(agent_id)
     except Exception:

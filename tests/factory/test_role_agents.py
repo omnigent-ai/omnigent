@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory import identities
+from omnigent.factory import identities, project_agents
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
 from omnigent.factory.role_agents import MINTED_AGENT_MARKER, mint_lead_agent
@@ -126,6 +126,13 @@ def test_each_new_role_gets_its_own_agent(board: Any) -> None:
     assert agent is not None and agent.id == pm_agent
     spec = factory.agent_cache.load_spec(agent.id, agent.bundle_location)
     assert spec.name == "default-agent"
+    # The default is operator-authored, and the copy loads its effective spec unchanged.
+    source = agents.get(default)
+    assert source is not None
+    assert source.operator_authored
+    assert spec == factory.agent_cache.load_spec(
+        source.id, source.bundle_location, expand_env=True
+    )
 
     # The roles' agents belong to the project, not to the owner's own chats.
     personal = {item.id for item in agents.list_user_agents(OWNER).data}
@@ -164,20 +171,29 @@ def test_a_failed_create_leaves_no_minted_agent_behind(board: Any) -> None:
     assert agents.get(first["agent_id"]) is not None
 
 
-def test_deleting_a_role_removes_its_minted_agent(board: Any) -> None:
+def test_a_deleted_roles_agent_stays_for_its_sessions(board: Any) -> None:
+    """A role's sessions outlive it, so its minted agent stays with them."""
     factory, project_id, agents, _artifacts, default = board
     owner = _caller(factory, project_id)
     pm, qa = _role(factory, owner, "PM"), _role(factory, owner, "QA")
-    assert agents.get(pm["agent_id"]) is not None
+    conversations = factory.conversation_store
+    assert conversations is not None
+    session = conversations.create_conversation(agent_id=pm["agent_id"], project_id=project_id)
 
     identities.delete_identity(factory, owner, pm["id"])
-    assert agents.get(pm["agent_id"]) is None
-    # The default the roles copied, and a role still running its copy, stay.
+    # The agent a surviving session runs, the default and a sibling's copy stay.
+    assert agents.get(pm["agent_id"]) is not None
+    assert conversations.get_conversation(session.id) is not None
     assert agents.get(default) is not None
     assert agents.get(qa["agent_id"]) is not None
+    # It stays a project agent the owner's own lists keep out.
+    assert agents.get_for_factory(pm["agent_id"]).project_id == project_id
+    personal = {item.id for item in agents.list_user_agents(OWNER).data}
+    assert pm["agent_id"] not in personal
 
 
-def test_replacing_an_agents_choice_removes_the_minted_copy(board: Any) -> None:
+def test_a_released_agent_stays_with_the_project(board: Any) -> None:
+    """Replacing or clearing a role's agent leaves the minted one behind."""
     factory, project_id, agents, artifacts, _default = board
     owner = _caller(factory, project_id)
     role = _role(factory, owner, "PM")
@@ -187,17 +203,89 @@ def test_replacing_an_agents_choice_removes_the_minted_copy(board: Any) -> None:
 
     replaced = identities.update_identity(factory, owner, role["id"], agent_id=chosen_id)
     assert replaced["agent_id"] == chosen_id
-    assert agents.get(role["agent_id"]) is None
+    assert agents.get(role["agent_id"]) is not None
 
-    # Clearing the choice also drops a minted agent, leaving the role to inherit.
     cleared_role = _role(factory, owner, "QA")
     cleared = identities.update_identity(factory, owner, cleared_role["id"], agent_id=None)
     assert cleared["agent_id"] is None
-    assert agents.get(cleared_role["agent_id"]) is None
+    assert agents.get(cleared_role["agent_id"]) is not None
+    personal = {item.id for item in agents.list_user_agents(OWNER).data}
+    assert not {role["agent_id"], cleared_role["agent_id"]} & personal
 
-    # An agent another role runs, minted or not, stays when this role lets it go.
-    shared = _role(factory, owner, "Docs")
-    sharing = identities.update_identity(factory, owner, role["id"], agent_id=shared["agent_id"])
-    assert sharing["agent_id"] == shared["agent_id"]
-    identities.delete_identity(factory, owner, role["id"])
-    assert agents.get(shared["agent_id"]) is not None
+
+def test_an_operator_default_with_settings_of_its_own_is_not_copied(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A default whose copy would load differently stays shared, by reference."""
+    factory, project_id, agents, artifacts, _default = board
+    monkeypatch.setenv("ROLE_AGENT_TEST_KEY", "sk-secret")
+    interpolating = uuid.uuid4().hex
+    artifacts.put(
+        f"{interpolating}/bundle",
+        bundle_files(
+            {
+                "config.yaml": (
+                    b"spec_version: 1\nname: secrets-default\n"
+                    b"executor:\n  config:\n    harness: claude-native\n"
+                    b"llm:\n  model: openai/gpt-4o\n"
+                    b"  connection:\n    api_key: ${ROLE_AGENT_TEST_KEY}\n"
+                )
+            }
+        ),
+    )
+    agents.create(interpolating, "secrets-default", f"{interpolating}/bundle")
+    guarded = uuid.uuid4().hex
+    artifacts.put(
+        f"{guarded}/bundle",
+        bundle_files(
+            {
+                "config.yaml": (
+                    b"spec_version: 1\nname: guarded-default\n"
+                    b"executor:\n  config:\n    harness: claude-native\n"
+                    b"guardrails:\n  policies:\n    check:\n"
+                    b"      type: function\n      on: [request]\n"
+                    b"      function: myorg.policies.check\n"
+                )
+            }
+        ),
+    )
+    agents.create(guarded, "guarded-default", f"{guarded}/bundle")
+
+    projects = SqlAlchemyProjectStore(db_uri)
+    for default, name in ((interpolating, "PM"), (guarded, "QA")):
+        updated = projects.update(project_id, user_id=OWNER, config={"agent_id": default})
+        assert updated is not None
+        role = _role(factory, _caller(factory, project_id), name)
+        identity = factory.identities.get_identity(project_id, role["id"])
+        assert identity is not None and identity.agent_id is None
+        project = factory.project(project_id)
+        assert project is not None
+        # No copy was made: the role carries no agent of its own and launches on
+        # the project's default, which still names the operator agent itself.
+        start, agent = factory.identity_session_settings(project, role["id"], explicit=set())
+        assert "agent_id" not in start.fields
+        assert agent is not None and agent.id == default
+
+
+def test_a_fork_of_a_minted_agent_is_the_owners_own(board: Any) -> None:
+    """Forking a role's agent makes an ordinary project agent of it."""
+    factory, project_id, agents, _artifacts, _default = board
+    owner = _caller(factory, project_id)
+    pm = _role(factory, owner, "PM")
+    view = project_agents.fork_agent(factory, owner, pm["agent_id"], name=None)
+    forked = agents.get_for_factory(view["id"])
+    assert forked is not None
+    assert forked.project_id == project_id and forked.description is None
+    # The fork lists with the owner's own agents; the minted original doesn't.
+    personal = {item.id for item in agents.list_user_agents(OWNER).data}
+    assert forked.id in personal and pm["agent_id"] not in personal
+
+    # A role may run the fork, and releasing it, or deleting the role, keeps it.
+    other = _role(factory, owner, "QA")
+    chosen = identities.update_identity(factory, owner, other["id"], agent_id=forked.id)
+    assert chosen["agent_id"] == forked.id
+    cleared = identities.update_identity(factory, owner, other["id"], agent_id=None)
+    assert cleared["agent_id"] is None
+    identities.delete_identity(factory, owner, other["id"])
+    identities.delete_identity(factory, owner, pm["id"])
+    assert agents.get(forked.id) is not None
