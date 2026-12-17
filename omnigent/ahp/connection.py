@@ -70,6 +70,8 @@ MAX_CHAT_SUBSCRIPTIONS: Final[int] = 25
 STREAM_RETRY_SECONDS: Final[float] = 2.0
 #: Placeholder provider shown before the client signs in.
 SIGN_IN_PROVIDER: Final[str] = "omnigent"
+#: ``SessionStatus`` bits that describe activity, not read or archive state.
+_ACTIVITY_BITS: Final[int] = 0b11111
 #: Model id that clears a session's model override (the agent's own default).
 DEFAULT_MODEL_ID: Final[str] = "default"
 #: How long listing one harness's models may take before the picker shows only the default.
@@ -132,6 +134,8 @@ class _SessionView:
     stream_task: asyncio.Task[None] | None = None
     #: Read state the client set on this connection; ``None`` follows the row.
     read: bool | None = None
+    #: Serializes creating a client-created session on its first message.
+    create_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     last_status: int | None = None
     #: Serializes loading the chat, which (re)starts its stream.
     chat_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -684,7 +688,7 @@ class AhpConnection:
         }
         state["turns"] = turns
         state["title"] = view.title
-        state["status"] = view.translator.status()
+        state["status"] = self._view_status(view)
         if active_turn is not None:
             state["activeTurn"] = active_turn
         if cursor is not None:
@@ -747,19 +751,19 @@ class AhpConnection:
 
     async def _sync_status(self, view: _SessionView) -> None:
         status = self._view_status(view)
-        if status == view.last_status:
+        previous = view.last_status
+        if status == previous:
             return
         view.last_status = status
-        modified = iso_timestamp(None)
+        changes: dict[str, Any] = {"status": status}
+        if previous is None or (status ^ previous) & _ACTIVITY_BITS:
+            # Read and archive changes don't move the session in the list.
+            changes["modifiedAt"] = iso_timestamp(None)
         await self._emit(
             view.uri,
-            {
-                "type": "session/chatUpdated",
-                "chat": view.chat,
-                "changes": {"status": status, "modifiedAt": modified},
-            },
+            {"type": "session/chatUpdated", "chat": view.chat, "changes": changes},
         )
-        await self._summary_changed(view, {"status": status, "modifiedAt": modified})
+        await self._summary_changed(view, changes)
 
     async def _summary_changed(self, view: _SessionView, changes: dict[str, Any]) -> None:
         if ROOT_URI in self._subscriptions:
@@ -795,9 +799,10 @@ class AhpConnection:
         items = []
         for row in rows:
             view = self._view_for_row(row)
-            items.append(
-                session_summary(row, uri=view.uri, chat=view.chat, provider=view.provider)
-            )
+            summary = session_summary(row, uri=view.uri, chat=view.chat, provider=view.provider)
+            if view.last_status is None:
+                view.last_status = summary["status"]
+            items.append(summary)
         return {"items": items}
 
     async def _create_session(self, params: dict[str, Any]) -> None:
@@ -821,8 +826,22 @@ class AhpConnection:
                 workspace=_working_directory(params),
             )
         )
-        self._spawn(self._finish_create(view), "ahp-create-session")
+        # VS Code creates a session as soon as its New Session view opens, so
+        # the Omnigent session is created on the first message instead; a draft
+        # the user abandons leaves nothing behind.
+        view.ready.set()
+        self._spawn(self._emit(view.uri, {"type": "session/ready"}), "ahp-session-ready")
         return
+
+    async def _ensure_created(self, view: _SessionView) -> bool:
+        """Create a client-created session's Omnigent session, once.
+
+        :returns: Whether the session exists.
+        """
+        async with view.create_lock:
+            if view.session_id is None and view.creation_error is None:
+                await self._finish_create(view)
+        return view.session_id is not None
 
     async def _finish_create(self, view: _SessionView) -> None:
         backend = self._require_backend()
@@ -844,8 +863,6 @@ class AhpConnection:
         view.session_id = str(row["id"])
         view.row = row
         view.title = str(row.get("title") or view.title)
-        view.ready.set()
-        await self._emit(view.uri, {"type": "session/ready"})
         if ROOT_URI in self._subscriptions:
             summary = session_summary(row, uri=view.uri, chat=view.chat, provider=view.provider)
             await self._notify("root/sessionAdded", {"channel": ROOT_URI, "summary": summary})
@@ -938,6 +955,7 @@ class AhpConnection:
         if view.read == read:
             return
         view.read = read
+        await self._sync_status(view)
         if view.session_id is not None:
             self._spawn(
                 self._require_backend().set_read(
@@ -968,7 +986,7 @@ class AhpConnection:
             return
         view.row = {**view.row, "archived": archived}
         await self._emit(view.uri, action, origin=origin)
-        await self._summary_changed(view, {"status": self._view_status(view)})
+        await self._sync_status(view)
 
     async def _apply_model(self, view: _SessionView, message: dict[str, Any]) -> None:
         """Switch the session to the model the client picked for this message, if it changed."""
@@ -1004,8 +1022,21 @@ class AhpConnection:
     async def _send_text(
         self, view: _SessionView, text: str, turn_id: str, message: dict[str, Any] | None = None
     ) -> None:
-        await view.ready.wait()
-        if view.session_id is None:
+        if not await self._ensure_created(view) or view.session_id is None:
+            await self._emit(
+                view.chat,
+                {
+                    "type": "chat/error",
+                    "turnId": turn_id,
+                    "part": {
+                        "kind": "error",
+                        "error": {
+                            "errorType": "creationFailed",
+                            "message": view.creation_error or "Could not create the session",
+                        },
+                    },
+                },
+            )
             return
         if view.chat in self._subscriptions:
             # The chat may have been subscribed while the session was still being created.
@@ -1039,8 +1070,7 @@ class AhpConnection:
         await self._emit(view.chat, action, origin=origin)
 
         async def _deliver() -> None:
-            await view.ready.wait()
-            if view.session_id is None:
+            if not await self._ensure_created(view) or view.session_id is None:
                 return
             await self._require_backend().send_message(view.session_id, text)
             # Omnigent queues the message itself; it shows as a new turn when consumed.

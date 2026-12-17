@@ -38,6 +38,8 @@ close.
   the user's host. Picking one sets the session's model override.
 - **Archive and read state**: archiving in VS Code archives the session;
   marking it read or unread updates the same read state the web UI shows.
+- **New sessions** are created in Omnigent when the first message is sent, so
+  a draft the user abandons in VS Code leaves no empty session.
 - **Folders**: sessions are grouped under their folder on the host. To start a
   session, pick a folder on that host in VS Code's folder picker; browsing
   starts in the host's home folder and only the host's owner can browse it.

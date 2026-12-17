@@ -45,6 +45,7 @@ class FakeBackend:
         self.model_changes: list[tuple[str, str | None]] = []
         self.archived: list[tuple[str, bool]] = []
         self.read: list[tuple[str, bool]] = []
+        self.create_error: Exception | None = None
         self._streams: dict[str, list[asyncio.Queue[dict[str, Any]]]] = {}
 
     def add_session(
@@ -95,6 +96,8 @@ class FakeBackend:
     async def create_session(
         self, agent_id: str, *, labels: dict[str, str], workspace: str | None
     ) -> dict[str, Any]:
+        if self.create_error is not None:
+            raise self.create_error
         session_id = f"conv_new{len(self.created)}"
         self.created.append((agent_id, labels, workspace))
         self.add_session(session_id, title="New session", labels=labels, workspace=workspace)

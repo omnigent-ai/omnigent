@@ -217,6 +217,21 @@ def user_message(text: str, kind: str = "user") -> dict[str, Any]:
     return {"text": text, "origin": {"kind": kind}}
 
 
+def message_from_user_item(text: str) -> dict[str, Any]:
+    """Build the ``Message`` for a user-role item.
+
+    Omnigent writes notes such as ``[System: model changed to haiku]`` as
+    user-role items so the agent sees them; the client shows them as system
+    notifications, not as something the user typed.
+
+    :param text: The item's text.
+    :returns: The message dict.
+    """
+    if text.startswith("[System:") and text.endswith("]"):
+        return user_message(text, "systemNotification")
+    return user_message(text)
+
+
 def _truncate(text: str) -> str:
     if len(text) <= MAX_TOOL_OUTPUT_CHARS:
         return text
@@ -432,7 +447,9 @@ def build_turns(
         turn_id = str(head["id"])
         text = user_text(head)
         message = (
-            user_message(text) if text is not None else user_message("", "systemNotification")
+            message_from_user_item(text)
+            if text is not None
+            else user_message("", "systemNotification")
         )
         started = iso_timestamp(head.get("created_at"))
         if is_active:
@@ -716,7 +733,7 @@ class ChatTranslator:
                 return []
             actions = self._end_turn({"type": "chat/turnComplete"})
             return actions + self._start_turn(
-                str(item.get("id") or self._next_part_id("turn")), user_message(text)
+                str(item.get("id") or self._next_part_id("turn")), message_from_user_item(text)
             )
         actions = self._ensure_turn()
         assert self._turn is not None

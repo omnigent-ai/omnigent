@@ -379,3 +379,12 @@ def test_unread_follows_the_web_rule() -> None:
     )["status"]
     assert flags & SessionStatus.IS_READ
     assert flags & SessionStatus.IS_ARCHIVED
+
+
+def test_system_notes_are_not_shown_as_user_messages() -> None:
+    note = _user("msg_n1", "[System: model changed to haiku]")
+
+    turns, _, _ = build_turns([note, _user("msg_u1", "hi")], active=False)
+
+    assert turns[0]["message"]["origin"] == {"kind": "systemNotification"}
+    assert turns[1]["message"]["origin"] == {"kind": "user"}

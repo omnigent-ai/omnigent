@@ -239,7 +239,24 @@ async def test_create_session_keeps_the_client_uri(
             "workingDirectories": ["file:///Users/dev/My%20Project"],
         },
     )
+    session = await client.request(connection, "subscribe", {"channel": uri})
+    assert session["result"]["snapshot"]["state"]["lifecycle"] == "ready"
+    # VS Code creates a session when its New Session view opens; nothing is
+    # created in Omnigent until the first message.
+    assert backend.created == []
+    chat = uri.replace("ahp-session:", "ahp-chat:")
+    await client.request(connection, "subscribe", {"channel": chat})
+    await client.dispatch(
+        connection,
+        chat,
+        {
+            "type": "chat/turnStarted",
+            "turnId": "turn_1",
+            "message": {"text": "hello", "origin": {"kind": "user"}},
+        },
+    )
     added = await client.wait_for(lambda frame: frame.get("method") == "root/sessionAdded")
+    await poll_until_async(lambda: backend.sent == [("conv_new0", "hello")])
     listed = await client.request(connection, "listSessions")
     unknown = await client.request(
         connection,
@@ -255,7 +272,6 @@ async def test_create_session_keeps_the_client_uri(
     assert added["params"]["summary"]["workingDirectories"] == folder
     listed_item = next(item for item in listed["result"]["items"] if item["resource"] == uri)
     assert listed_item["workingDirectories"] == folder
-    session = await client.request(connection, "subscribe", {"channel": uri})
     assert session["result"]["snapshot"]["state"]["workingDirectories"] == folder
     assert unknown["error"]["code"] == AhpErrorCode.PROVIDER_NOT_FOUND
 
@@ -434,3 +450,42 @@ async def test_archive_and_read_state_reach_the_session(
         "session/isArchivedChanged",
         "session/isReadChanged",
     ]
+
+
+async def test_a_session_that_cannot_be_created_fails_its_first_turn(
+    open_connection: tuple[AhpConnection, Client], backend: FakeBackend
+) -> None:
+    connection, client = open_connection
+    uri = "ahp-session:/6f1c2b9e-0000-4000-8000-000000000002"
+    chat = uri.replace("ahp-session:", "ahp-chat:")
+    await _initialize(connection, client)
+    backend.create_error = ValueError("Open a folder first")
+
+    await client.request(connection, "createSession", {"channel": uri, "provider": "ag_coder"})
+    await client.request(connection, "subscribe", {"channel": chat})
+    await client.dispatch(
+        connection,
+        chat,
+        {"type": "chat/turnStarted", "turnId": "turn_1", "message": {"text": "hi"}},
+    )
+    error = await client.wait_for_action(chat, "chat/error")
+
+    assert error["action"]["turnId"] == "turn_1"
+    assert error["action"]["part"]["error"]["message"] == "Open a folder first"
+    assert backend.sent == []
+
+
+async def test_read_change_updates_the_list_without_moving_the_session(
+    open_connection: tuple[AhpConnection, Client], backend: FakeBackend
+) -> None:
+    connection, client = open_connection
+    await _initialize(connection, client)
+    await client.request(connection, "listSessions")
+
+    await client.dispatch(connection, CHAT, {"type": "chat/isReadChanged", "isRead": False})
+    summary = await client.wait_for(
+        lambda frame: frame.get("method") == "root/sessionSummaryChanged"
+    )
+
+    assert not summary["params"]["changes"]["status"] & SessionStatus.IS_READ
+    assert "modifiedAt" not in summary["params"]["changes"]
