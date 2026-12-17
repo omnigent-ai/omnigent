@@ -401,7 +401,7 @@ async def test_create_lists_and_gets(auth_client: httpx.AsyncClient, db_uri: str
             "GET",
             "",
             {
-                "list",
+                "list_owner_page",
                 "list_running_runs_for_tasks",
                 "update_run",
                 "list_latest_run_status_for_tasks",
@@ -462,7 +462,7 @@ async def test_route_store_calls_leave_the_event_loop(
     store = auth_app.state.scheduled_task_store
     for name in (
         "get",
-        "list",
+        "list_owner_page",
         "create",
         "update",
         "delete",
@@ -490,17 +490,52 @@ async def test_route_store_calls_leave_the_event_loop(
     assert expected_calls <= calls
 
 
+async def test_task_list_pages_on_request_and_lists_everything_by_default(
+    auth_client, monkeypatch
+):
+    # Unpaged reads walk the store in batches; three tasks take two.
+    monkeypatch.setattr(scheduled_tasks_routes, "_TASK_LIST_READ_BATCH_SIZE", 2)
+    created = []
+    for index in range(3):
+        resp = await auth_client.post(
+            "/v1/scheduled-tasks", json=_create_body(name=f"task {index}"), headers=_headers()
+        )
+        assert resp.status_code == 200, resp.text
+        created.append(resp.json()["id"])
+
+    unpaged = await auth_client.get("/v1/scheduled-tasks", headers=_headers())
+    assert unpaged.status_code == 200, unpaged.text
+    assert sorted(t["id"] for t in unpaged.json()["scheduled_tasks"]) == sorted(created)
+    assert unpaged.json()["next_cursor"] is None
+    paged, cursor = [], None
+    while True:
+        params: dict[str, object] = {"limit": 2}
+        if cursor is not None:
+            params["after"] = cursor
+        page = await auth_client.get("/v1/scheduled-tasks", params=params, headers=_headers())
+        assert page.status_code == 200, page.text
+        assert len(page.json()["scheduled_tasks"]) <= 2
+        paged += [t["id"] for t in page.json()["scheduled_tasks"]]
+        cursor = page.json()["next_cursor"]
+        if cursor is None:
+            break
+    assert paged == [t["id"] for t in unpaged.json()["scheduled_tasks"]]
+    for params in ({"after": "not-a-cursor"}, {"limit": 0}, {"limit": 201}):
+        refused = await auth_client.get("/v1/scheduled-tasks", params=params, headers=_headers())
+        assert refused.status_code == 422, params
+
+
 async def test_slow_task_list_keeps_requests_responsive(auth_client, auth_app, monkeypatch):
     store = auth_app.state.scheduled_task_store
-    original = store.list
+    original = store.list_owner_page
     entered, release = threading.Event(), threading.Event()
 
-    def blocked_list(**kwargs):
+    def blocked_list(*args, **kwargs):
         entered.set()
         assert release.wait(5), "task listing blocked the event loop"
-        return original(**kwargs)
+        return original(*args, **kwargs)
 
-    monkeypatch.setattr(store, "list", blocked_list)
+    monkeypatch.setattr(store, "list_owner_page", blocked_list)
     pending = asyncio.create_task(auth_client.get("/v1/scheduled-tasks", headers=_headers()))
     try:
         assert await asyncio.to_thread(entered.wait, 2)
