@@ -56,6 +56,7 @@ from omnigent.harnesses.claude_native.bridge import (
 )
 from omnigent.inner.claude_native_executor import ClaudeNativeExecutor
 from omnigent.inner.executor import ExecutorError, TurnComplete
+from omnigent.terminals import program_status
 
 pytestmark = pytest.mark.skipif(shutil.which("tmux") is None, reason="requires tmux on PATH")
 
@@ -145,10 +146,14 @@ main()
 
 
 @pytest.fixture
-def stalling_claude_pane() -> Iterator[tuple[Path, str]]:
+def stalling_claude_pane(request: pytest.FixtureRequest) -> Iterator[tuple[Path, str]]:
     """A claude-native bridge dir advertising a real tmux pane whose fake TUI
     commits the pasted draft, stalls past the submit window, then accepts the
     queued submit.
+
+    With ``request.param`` true the TUI runs behind the production program-status
+    relay, as a default Claude launch does: the relay drains the pane's terminal
+    into an inner one, where the unread Enter then waits.
 
     Yields the bridge dir and the tmux socket path. The tmux server is always
     killed on teardown, even when the test body raises.
@@ -158,6 +163,18 @@ def stalling_claude_pane() -> Iterator[tuple[Path, str]]:
     socket_path = work / "t.sock"
     tui_path = work / "fake_claude_tui.py"
     tui_path.write_text(_FAKE_CLAUDE_TUI, encoding="utf-8")
+    command = [sys.executable, str(tui_path), _MESSAGE, str(_TUI_STALL_S)]
+    if getattr(request, "param", False):
+        command = [
+            sys.executable,
+            str(Path(program_status.__file__)),
+            "--state-file",
+            str(work / "program-status.json"),
+            "--app",
+            "claude-code",
+            "--",
+            *command,
+        ]
 
     subprocess.run(
         [
@@ -172,10 +189,7 @@ def stalling_claude_pane() -> Iterator[tuple[Path, str]]:
             "80",
             "-y",
             "24",
-            sys.executable,
-            str(tui_path),
-            _MESSAGE,
-            str(_TUI_STALL_S),
+            *command,
         ],
         check=True,
         timeout=30.0,
@@ -239,6 +253,7 @@ def _settled_pane(socket_path: str) -> str:
     return pane
 
 
+@pytest.mark.parametrize("stalling_claude_pane", [True], indirect=True, ids=["relayed"])
 async def test_run_turn_completes_despite_stalled_submit(
     stalling_claude_pane: tuple[Path, str],
     caplog: pytest.LogCaptureFixture,

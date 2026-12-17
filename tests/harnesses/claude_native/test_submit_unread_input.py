@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import time
+import tty
 from types import SimpleNamespace
 
 import pytest
@@ -17,23 +18,30 @@ _DRAFT = "deliver me after the stall"
 
 @pytest.mark.skipif(IS_WINDOWS, reason="needs a POSIX pty")
 def test_unread_input_bytes_counts_keystrokes_the_program_has_not_read() -> None:
-    controller, follower = os.openpty()
+    outer_controller, outer = os.openpty()
+    inner_controller, inner = os.openpty()
     try:
-        follower_path = os.ttyname(follower)
-        assert bridge._unread_input_bytes(follower_path) == 0
-        os.write(controller, b"\r")
-        # The kernel moves the byte to the follower's input queue asynchronously.
+        # Raw mode, as Claude Code puts its terminal in: reads are not line-buffered.
+        tty.setraw(outer)
+        tty.setraw(inner)
+        # A relay drains the pane's terminal into an inner one that Claude reads.
+        ttys = (os.ttyname(outer), os.ttyname(inner), "/dev/no-such-terminal")
+        assert bridge._unread_input_bytes(ttys) == 0
+        os.write(outer_controller, b"\r")
+        os.write(inner_controller, b"\r\r")
+        # The kernel moves bytes to a follower's input queue asynchronously.
         deadline = time.monotonic() + 2.0
-        while bridge._unread_input_bytes(follower_path) == 0 and time.monotonic() < deadline:
+        while bridge._unread_input_bytes(ttys) < 3 and time.monotonic() < deadline:
             time.sleep(0.01)
-        assert bridge._unread_input_bytes(follower_path) == 1
-        os.read(follower, 1)
-        assert bridge._unread_input_bytes(follower_path) == 0
+        assert bridge._unread_input_bytes(ttys) == 3
+        os.read(outer, 1)
+        assert bridge._unread_input_bytes(ttys) == 2
+        os.read(inner, 2)
+        assert bridge._unread_input_bytes(ttys) == 0
     finally:
-        os.close(controller)
-        os.close(follower)
-    assert bridge._unread_input_bytes(None) == 0
-    assert bridge._unread_input_bytes("/dev/no-such-terminal") == 0
+        for descriptor in (outer_controller, outer, inner_controller, inner):
+            os.close(descriptor)
+    assert bridge._unread_input_bytes(()) == 0
 
 
 @pytest.mark.parametrize(
@@ -43,6 +51,7 @@ def test_unread_input_bytes_counts_keystrokes_the_program_has_not_read() -> None
         (60.0, 60.0, 25.0, "accepted"),
         (None, None, 0.0, "unread"),
         (119.5, 121.0, 0.0, "unread"),
+        (25.0, 26.0, 25.0, "accepted"),
         (30.0, None, 0.0, "not-accepted"),
     ],
     ids=[
@@ -50,6 +59,7 @@ def test_unread_input_bytes_counts_keystrokes_the_program_has_not_read() -> None
         "recovers-after-a-scheduling-gap",
         "never-reads",
         "reads-just-before-the-ceiling",
+        "consumed-during-a-scheduling-gap",
         "reads-but-keeps-the-draft",
     ],
 )
@@ -71,7 +81,7 @@ def test_unread_submit_enter_extends_the_wait_without_more_enters(
     def stalled() -> bool:
         return stall_s is None or elapsed < stall_s
 
-    def unread_input_bytes(_tty: str | None) -> int:
+    def unread_input_bytes(_ttys: tuple[str, ...]) -> int:
         # A starved worker can lose the CPU inside a probe, not only in sleep().
         nonlocal elapsed, probes
         probes += 1
@@ -86,7 +96,7 @@ def test_unread_submit_enter_extends_the_wait_without_more_enters(
     monkeypatch.setattr(bridge, "time", SimpleNamespace(monotonic=lambda: elapsed, sleep=sleep))
     monkeypatch.setattr(delivery_diagnostics, "time", bridge.time)
     monkeypatch.setattr(bridge, "_run_tmux", run_tmux)
-    monkeypatch.setattr(bridge, "_pane_tty", lambda *_args: "/dev/pts/fake")
+    monkeypatch.setattr(bridge, "_pane_input_ttys", lambda *_args: ("/dev/pts/fake",))
     monkeypatch.setattr(bridge, "_unread_input_bytes", unread_input_bytes)
     monkeypatch.setattr(
         bridge,

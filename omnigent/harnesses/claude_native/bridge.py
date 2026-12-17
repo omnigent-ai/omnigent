@@ -5914,8 +5914,7 @@ def _verify_submit_accepted(
     polls = 0
     pane = ""
     # Looked up only once the draft outlasts a poll, so a prompt submit costs nothing extra.
-    pane_tty: str | None = None
-    pane_tty_known = False
+    input_ttys: tuple[str, ...] | None = None
     input_unread = False
     unread_s = 0.0
     last_probe = start
@@ -5968,15 +5967,18 @@ def _verify_submit_accepted(
                     time.monotonic() - start,
                 )
             return True
-        if not pane_tty_known:
-            pane_tty = _pane_tty(socket_path, tmux_target)
-            pane_tty_known = True
-        input_unread = bool(_unread_input_bytes(pane_tty))
+        if input_ttys is None:
+            input_ttys = _pane_input_ttys(socket_path, tmux_target)
+        was_unread = input_unread
+        input_unread = bool(_unread_input_bytes(input_ttys))
         now = time.monotonic()
-        if input_unread:
-            # Input still queued now was queued since the last probe: none of it is Claude's.
+        if input_unread or was_unread:
+            # Input was queued for this whole gap, or for an unknown part of it.
             unread_s += now - last_probe
         last_probe = now
+        if was_unread and not input_unread:
+            # Claude just read the Enter; give it a full interval to repaint.
+            last_enter = now
         if not warned and now - start >= _SUBMIT_SLOW_ACCEPT_WARN_S:
             warned = True
             _logger.warning(
@@ -7289,58 +7291,83 @@ def _capture_pane(socket_path: str, tmux_target: str, *, join_wrapped: bool = Fa
     return proc.stdout if proc.returncode == 0 else ""
 
 
-def _pane_tty(socket_path: str, tmux_target: str) -> str | None:
+def _pane_input_ttys(socket_path: str, tmux_target: str) -> tuple[str, ...]:
     """
-    Return the pane's terminal device path, or ``None`` when it is unknown.
+    Return the terminals that keystrokes sent to the pane pass through before Claude reads them.
+
+    The pane's own tty, plus the terminal on the standard input of every process
+    under it: a PTY relay between the pane and Claude moves input onto an inner
+    terminal, where it waits until Claude reads it. Where ``/proc`` is missing,
+    only the pane's own tty is returned.
 
     :param socket_path: Absolute path to the tmux socket.
     :param tmux_target: tmux pane target string, e.g. ``"main"``.
-    :returns: Device path such as ``"/dev/pts/3"``, or ``None``.
+    :returns: Device paths such as ``("/dev/pts/3", "/dev/pts/4")``; empty when unknown.
     """
     import subprocess
 
+    import psutil
+
     if IS_WINDOWS:
-        return None
+        return ()
     try:
         proc = subprocess.run(
-            ["tmux", "-S", socket_path, "display-message", "-p", "-t", tmux_target, "#{pane_tty}"],
+            [
+                "tmux",
+                "-S",
+                socket_path,
+                "display-message",
+                "-p",
+                "-t",
+                tmux_target,
+                "#{pane_tty} #{pane_pid}",
+            ],
             check=False,
             capture_output=True,
             text=True,
             timeout=_TMUX_SEND_TIMEOUT_S,
         )
     except (subprocess.SubprocessError, OSError):
-        return None
-    path = proc.stdout.strip() if proc.returncode == 0 else ""
-    return path if path.startswith("/dev/") else None
+        return ()
+    fields = proc.stdout.split() if proc.returncode == 0 else []
+    ttys = [fields[0]] if fields else []
+    if len(fields) > 1 and fields[1].isdigit():
+        with contextlib.suppress(psutil.Error):
+            root = psutil.Process(int(fields[1]))
+            for process in [root, *root.children(recursive=True)]:
+                # psutil's terminal() caches its device map, missing terminals opened later.
+                with contextlib.suppress(OSError):
+                    ttys.append(os.readlink(f"/proc/{process.pid}/fd/0"))
+    return tuple(dict.fromkeys(tty for tty in ttys if tty.startswith("/dev/")))
 
 
-def _unread_input_bytes(pane_tty: str | None) -> int:
+def _unread_input_bytes(ttys: Sequence[str]) -> int:
     """
-    Count the keystroke bytes queued in a pane's pty that its program has not read.
+    Count keystroke bytes queued on *ttys* that their reader has not taken yet.
 
-    A positive count means the TUI has not read the input sent to it yet.
+    A positive count means input sent to the pane has not reached Claude yet.
 
-    :param pane_tty: Device path from :func:`_pane_tty`, or ``None``.
-    :returns: Unread byte count; ``0`` when it cannot be read.
+    :param ttys: Device paths from :func:`_pane_input_ttys`.
+    :returns: Unread byte count summed over the terminals; unreadable ones count ``0``.
     """
-    if pane_tty is None:
-        return 0
     import fcntl
     import struct
     import termios
 
-    try:
-        descriptor = os.open(pane_tty, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
-    except OSError:
-        return 0
-    try:
-        raw = fcntl.ioctl(descriptor, termios.FIONREAD, b"\0\0\0\0")
-        return max(0, struct.unpack("i", raw)[0])
-    except OSError:
-        return 0
-    finally:
-        os.close(descriptor)
+    unread = 0
+    for tty_path in ttys:
+        try:
+            descriptor = os.open(tty_path, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
+        except OSError:
+            continue
+        try:
+            raw = fcntl.ioctl(descriptor, termios.FIONREAD, b"\0\0\0\0")
+            unread += max(0, struct.unpack("i", raw)[0])
+        except OSError:
+            pass
+        finally:
+            os.close(descriptor)
+    return unread
 
 
 class _ClaudePaneState(NamedTuple):
