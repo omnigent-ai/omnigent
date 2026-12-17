@@ -3479,6 +3479,8 @@ def test_trust_answered_at_agy_menu_carries_to_later_sessions(
         terminal._remember_pane_snapshot(_AGY_TRUST_MENU_PANE)
         assert _mod.native_input_ready("conv", terminal) is False
         _record_agy_trust(session, repo)
+        # The tick as the user answers captured the menu just before agy wrote the entry.
+        assert _mod.native_input_ready("conv", terminal) is False
         terminal._remember_pane_snapshot(_AGY_IDLE_COMPOSER_PANE)
         assert _mod.native_input_ready("conv", terminal) is True
     assert not (session / "trust_pending.json").exists()
