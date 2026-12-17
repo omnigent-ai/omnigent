@@ -16,13 +16,18 @@ import pytest
 from omnigent.host.frames import CAP_LONG_SESSION_MESSAGES, HOST_CAPABILITIES
 from omnigent.runner import tool_dispatch
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
-from omnigent.runner.session_message import SESSION_MESSAGE_SEND_BUDGET_S, execute_message_tool
+from omnigent.runner.session_message import (
+    _MIN_ATTEMPT_S,
+    SESSION_MESSAGE_SEND_BUDGET_S,
+    execute_message_tool,
+)
 from omnigent.runner.tool_dispatch import build_native_relay_tool_schemas, execute_tool
 from omnigent.session_host import SessionRoutingTransport
 from omnigent.spec.types import AgentSpec
 from omnigent.tools.builtins.session_message import (
     LAUNCH_FAILED_MESSAGE_PREFIX,
     LEGACY_SESSION_MESSAGE_MAX_CHARS,
+    PEER_SEND_WAKE_WAIT_S,
     SESSION_MESSAGE_MAX_CHARS,
 )
 from omnigent.util import http_retry
@@ -1747,6 +1752,12 @@ async def test_peer_send_outage_grid(failure, persistent, hint, outcome, monkeyp
         retried = outcome == "queued" or persistent or failure in _WAKE_UNTIL_S
         assert bool(state.pauses) == retried
         assert state.now <= SESSION_MESSAGE_SEND_BUDGET_S
+        if failure in _WAKE_UNTIL_S:
+            # Every attempt after the first starts with room for a full short-wait answer.
+            assert all(
+                SESSION_MESSAGE_SEND_BUDGET_S - start >= _MIN_ATTEMPT_S
+                for start in state.request_starts[1:]
+            )
         if failure in ("stuck_wake", "launch_failed"):
             assert "safe to resend" in result["error"]
         if hint == "2" and state.pauses:
@@ -1777,7 +1788,13 @@ _WAKE_UNTIL_S = {"cold_wake": 85.0, "stuck_wake": 200.0}
 async def _outage_server(monkeypatch, failure, persistent, hint):
     """A minimal HTTP peer with a virtual retry clock and real socket failures."""
     state = SimpleNamespace(
-        now=0.0, pauses=[], requests=0, delivered=[], connect_failures=0, hold_headers=[]
+        now=0.0,
+        pauses=[],
+        requests=0,
+        delivered=[],
+        connect_failures=0,
+        hold_headers=[],
+        request_starts=[],
     )
     release = asyncio.Event()
     handlers = set()
@@ -1799,11 +1816,15 @@ async def _outage_server(monkeypatch, failure, persistent, hint):
             )
             body = await reader.readexactly(length)
             state.requests += 1
+            state.request_starts.append(state.now)
             fails = persistent or state.requests == 1
             fault = failure if fails else "ok"
             if failure in _WAKE_UNTIL_S:
                 # A cold wake refuses each held attempt until it settles at the given time.
                 fault = "sandbox_starting" if state.now < _WAKE_UNTIL_S[failure] else "ok"
+                if fault == "sandbox_starting":
+                    # The server holds the short wait before it refuses, using sender time.
+                    state.now += PEER_SEND_WAKE_WAIT_S
             if body and fault not in (
                 "host_offline",
                 "sandbox_starting",

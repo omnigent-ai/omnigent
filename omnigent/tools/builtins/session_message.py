@@ -12,6 +12,8 @@ LEGACY_SESSION_MESSAGE_MAX_CHARS = 8_000
 # How long a peer send waits for a waking managed host before a retryable 503. Well under the
 # sender's first read timeout (its budget, or 60 s from an older runner), so the 503 arrives.
 PEER_SEND_WAKE_WAIT_S = 30.0
+# Sent by a sender that retries the short wait's 503. Senders without it keep the full wait.
+PEER_WAKE_RETRY_HEADER = "x-omnigent-peer-wake-retry"
 # A launch failure's error, which the host refused before the server saved the message.
 LAUNCH_FAILED_MESSAGE_PREFIX = "The session's managed sandbox failed to launch"
 SESSION_MESSAGE_ROUTER_ALIASES = frozenset({"lead", "orchestrator"})

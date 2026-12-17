@@ -12,6 +12,7 @@ from omnigent.tools.builtins.session_message import (
     INVALID_SESSION_MESSAGE_TARGET,
     LAUNCH_FAILED_MESSAGE_PREFIX,
     PEER_SEND_WAKE_WAIT_S,
+    PEER_WAKE_RETRY_HEADER,
     SESSION_MESSAGE_MAX_CHARS,
     SESSION_MESSAGE_ROUTER_ALIASES,
     peer_session_messaging_enabled,
@@ -116,16 +117,23 @@ async def execute_message_tool(
         return _failed_send("Messaging other sessions is disabled on this runner", "refused")
 
     last_refusal: list[httpx.HTTPStatusError] = []
+    refusal_is_final = False
+
+    def retryable(error: httpx.HTTPError) -> bool:
+        return not refusal_is_final and _retryable_send_failure(error)
 
     async def send(timeout: float) -> httpx.Response:
-        # Out of time for another answer: the last refusal, not a timeout, is the outcome.
+        nonlocal refusal_is_final
+        # No attempt can be answered in the time left: end the retries with the last refusal.
         if last_refusal and timeout < _MIN_ATTEMPT_S:
+            refusal_is_final = True
             raise last_refusal[-1]
         path = f"/v1/sessions/{target}/events"
         payload = {"type": "session_message", "data": {"message": message}}
         headers = {
             ORCHESTRATION_SOURCE_HEADER: source_id,
             "x-omnigent-hold-when-host-offline": "on",
+            PEER_WAKE_RETRY_HEADER: "on",
         }
         assert client is not None
         response = await client.post(path, headers=headers, json=payload, timeout=timeout)
@@ -139,7 +147,7 @@ async def execute_message_tool(
 
     try:
         response = await retry_unaccepted(
-            send, budget=SESSION_MESSAGE_SEND_BUDGET_S, retryable=_retryable_send_failure
+            send, budget=SESSION_MESSAGE_SEND_BUDGET_S, retryable=retryable
         )
         if response.status_code >= 500 or response.status_code in (408, 429):
             raise httpx.HTTPError("Delivery acknowledgement unavailable")

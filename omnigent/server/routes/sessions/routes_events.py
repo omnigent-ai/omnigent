@@ -386,7 +386,7 @@ from omnigent.telemetry.request_headers import (
 from omnigent.telemetry.request_headers import (
     parse_installation_id_header as _tel_parse_installation_id,
 )
-from omnigent.tools.builtins.session_message import PEER_SEND_WAKE_WAIT_S
+from omnigent.tools.builtins.session_message import PEER_SEND_WAKE_WAIT_S, PEER_WAKE_RETRY_HEADER
 from omnigent.tools.client_specified import parse_client_side_tool_specs
 from omnigent.util.session_lifecycle import (
     CLOSED_LABEL_KEY,
@@ -893,12 +893,13 @@ def _host_offline_hold_message() -> str:
 
 
 def _peer_wake_wait_s(peer_message: bool, headers: Mapping[str, str]) -> float | None:
-    """Return the wake wait for a peer send whose sender retries a 503, else ``None``.
+    """Return the short wake wait for a peer send whose sender retries that 503, else ``None``.
 
-    Other sends keep the full rendezvous wait; a peer send without the hold header
-    (an older runner) keeps it too, since it cannot retry the 503.
+    Only the retry header selects the short wait. A hold-only sender (an older runner
+    with a 60 s budget) keeps the full rendezvous wait, since it cannot retry in time.
     """
-    if peer_message and _client_holds_host_offline_sends(headers):
+    retries_short_wait = headers.get(PEER_WAKE_RETRY_HEADER, "").lower() == "on"
+    if peer_message and _client_holds_host_offline_sends(headers) and retries_short_wait:
         return PEER_SEND_WAKE_WAIT_S
     return None
 
