@@ -868,7 +868,12 @@ def test_pending_batch_query_plan(db_uri: str, history_count: int, record_proper
         plan = str(connection.exec_driver_sql(prefix + statement, parameters).all())
     print(f"PENDING_BATCH_PLAN dialect={dialect} {plan}", flush=True)
     record_property("pending_batch_plan", plan)
-    assert "ix_conversation_items_response_id" in plan or "pending_status" in plan
+    # Either index that leads with the pending response id bounds the read.
+    assert (
+        "ix_conversation_items_response_id" in plan
+        or "ix_conversation_items_response_position" in plan
+        or "pending_status" in plan
+    )
     assert "ix_conversation_items_conversation_id_position" not in plan
 
 

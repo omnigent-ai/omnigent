@@ -488,10 +488,14 @@ def test_host_startup_work_page_reads_are_bounded_by_the_page(db_uri):
         event.remove(sa.Engine, "before_cursor_execute", record)
     # One window read, then one read per startup signal over that window's ids.
     assert len(executed) == 3, executed
+    # Either index that leads with the pending response id bounds the item read.
     expected_index = {
-        "omnigent_conversation_metadata": "ix_conversation_metadata_host_id",
-        "conversation_items": "ix_conversation_items_response_id",
-        "conversation_labels": "sqlite_autoindex_conversation_labels_1",
+        "omnigent_conversation_metadata": ("ix_conversation_metadata_host_id",),
+        "conversation_items": (
+            "ix_conversation_items_response_id",
+            "ix_conversation_items_response_position",
+        ),
+        "conversation_labels": ("sqlite_autoindex_conversation_labels_1",),
     }
     read_tables = set()
     with store._engine.connect() as connection:
@@ -506,7 +510,8 @@ def test_host_startup_work_page_reads_are_bounded_by_the_page(db_uri):
             [table] = [name for name in expected_index if f"FROM {name}" in statement]
             read_tables.add(table)
             assert any(
-                detail.startswith(f"SEARCH {table} USING") and expected_index[table] in detail
+                detail.startswith(f"SEARCH {table} USING")
+                and any(index in detail for index in expected_index[table])
                 for detail in details
             ), (statement, details)
     assert read_tables == set(expected_index)
