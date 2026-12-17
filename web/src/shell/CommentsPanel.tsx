@@ -1,4 +1,12 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type RefObject,
+} from "react";
 import { CheckIcon, Link2Icon, WandSparklesIcon, XIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
@@ -38,6 +46,7 @@ export type { ActiveSelection };
 export interface CommentsPanelProps {
   projectOptions?: {
     level: number;
+    pendingEdits?: Set<string>;
     selectionTooLong: boolean;
     selectionUnavailable: boolean;
     paging?: {
@@ -48,6 +57,11 @@ export interface CommentsPanelProps {
       load: () => void;
     };
     unanchoredIds: ReadonlySet<string>;
+    draftBody: string;
+    draftSending?: boolean;
+    editDrafts: Record<string, string>;
+    onEditDraftChange: (id: string, text: string | null) => void;
+    onDraftChange: (body: string) => void;
     onStatus: (comment: Comment) => void;
     onReply: (comment: Comment) => void;
     onClearSelection: () => void;
@@ -106,6 +120,23 @@ export interface CommentsPanelProps {
 type Tab = "open" | "addressed";
 const TABS: Tab[] = ["open", "addressed"];
 
+function useCommentShortcuts(handleKey: React.KeyboardEventHandler<HTMLTextAreaElement>) {
+  // Safari can send the final key without isComposing before compositionend.
+  const isComposingRef = useRef(false);
+  return {
+    onCompositionStart() {
+      isComposingRef.current = true;
+    },
+    onCompositionEnd() {
+      isComposingRef.current = false;
+    },
+    onKeyDown(event: React.KeyboardEvent<HTMLTextAreaElement>) {
+      if (isImeCompositionKeyEvent(event, isComposingRef.current)) return;
+      handleKey(event);
+    },
+  };
+}
+
 export function CommentsPanel({
   projectOptions,
   comments,
@@ -133,12 +164,10 @@ export function CommentsPanel({
   const projectComment = projectOptions !== undefined;
   const Composer = projectComment ? "form" : "div";
   const currentTime = now ?? new Date();
-  const [body, setBody] = useState("");
+  const [sessionBody, setBody] = useState("");
+  const body = projectOptions?.draftBody ?? sessionBody;
   const [tab, setTab] = useState<Tab>("open");
   const addCommentTextareaRef = useRef<HTMLTextAreaElement>(null);
-  // Safari confirms an IME candidate with an Enter that isn't flagged as
-  // composing, so track composition like the chat composer does.
-  const isComposingRef = useRef(false);
   const selectedCardRef = useRef<HTMLDivElement>(null);
   const autoRouteRef = useRef<{ selection: ActiveSelection; tab: Tab } | null>(null);
   const forceReplyOpenRef = useRef(false);
@@ -171,10 +200,14 @@ export function CommentsPanel({
       selectionGeneration.current += 1;
       bodyRevision.current += 1;
     },
-    [],
+    [projectComment, pendingBodyRef],
   );
+  useLayoutEffect(() => {
+    if (projectComment && pendingBodyRef) pendingBodyRef.current = body;
+  }, [projectComment, pendingBodyRef, body]);
   // While a save is in flight the draft is read-only, so its completion can't erase newer text.
-  const [saving, setSaving] = useState(false);
+  const [localSaving, setSaving] = useState(false);
+  const saving = projectOptions?.draftSending ?? localSaving;
 
   useEffect(() => {
     selectionGeneration.current += 1;
@@ -193,6 +226,8 @@ export function CommentsPanel({
 
   const submitComment = () => {
     const clear = () => {
+      // Project writes acknowledge their submitted draft revision in the viewer.
+      if (projectComment) return;
       setBody("");
       if (pendingBodyRef) pendingBodyRef.current = "";
     };
@@ -223,6 +258,13 @@ export function CommentsPanel({
       clear();
     }
   };
+
+  const addShortcuts = useCommentShortcuts((event) => {
+    if (event.key === "Enter" && !event.shiftKey && body.trim() && !saving) {
+      event.preventDefault();
+      submitComment();
+    }
+  });
 
   // Auto-focus the textarea when a new pending selection appears (no existing
   // comment at that range) so the user can start typing immediately.
@@ -451,21 +493,10 @@ export function CommentsPanel({
                 onChange={(e) => {
                   bodyRevision.current += 1;
                   setBody(e.target.value);
+                  projectOptions?.onDraftChange(e.target.value);
                   if (pendingBodyRef) pendingBodyRef.current = e.target.value;
                 }}
-                onCompositionStart={() => {
-                  isComposingRef.current = true;
-                }}
-                onCompositionEnd={() => {
-                  isComposingRef.current = false;
-                }}
-                onKeyDown={(e) => {
-                  if (isImeCompositionKeyEvent(e, isComposingRef.current)) return;
-                  if (e.key === "Enter" && !e.shiftKey && body.trim() && !saving) {
-                    e.preventDefault();
-                    submitComment();
-                  }
-                }}
+                {...addShortcuts}
               />
               <Button
                 type="button"
@@ -536,8 +567,15 @@ export function CommentsPanel({
                     onStatus={
                       projectOptions && canEdit ? () => projectOptions.onStatus(c) : undefined
                     }
+                    editDraft={projectOptions?.editDrafts[c.id]}
+                    onEditDraftChange={
+                      projectOptions
+                        ? (text) => projectOptions.onEditDraftChange(c.id, text)
+                        : undefined
+                    }
                     onReply={projectOptions && canEdit ? () => replyTo(c) : undefined}
                     projectComment={!!projectOptions}
+                    pendingEdits={projectOptions?.pendingEdits}
                     now={currentTime}
                   />
                 );
@@ -574,8 +612,15 @@ export function CommentsPanel({
                   onStatus={
                     projectOptions && canEdit ? () => projectOptions.onStatus(c) : undefined
                   }
+                  editDraft={projectOptions?.editDrafts[c.id]}
+                  onEditDraftChange={
+                    projectOptions
+                      ? (text) => projectOptions.onEditDraftChange(c.id, text)
+                      : undefined
+                  }
                   onReply={projectOptions && canEdit ? () => replyTo(c) : undefined}
                   projectComment={!!projectOptions}
+                  pendingEdits={projectOptions?.pendingEdits}
                   now={currentTime}
                 />
               );
@@ -592,6 +637,9 @@ export function CommentsPanel({
 // ---------------------------------------------------------------------------
 
 interface CommentCardProps {
+  pendingEdits?: Set<string>;
+  editDraft?: string;
+  onEditDraftChange?: (text: string | null) => void;
   onReply?: () => void;
   projectComment?: boolean;
   unanchored?: boolean;
@@ -607,7 +655,14 @@ interface CommentCardProps {
   now: Date;
 }
 
+export function hasPendingCommentEdit(editBody: string | undefined, currentBody: string) {
+  return editBody !== undefined && editBody !== currentBody;
+}
+
 function CommentCard({
+  pendingEdits,
+  editDraft,
+  onEditDraftChange,
   projectComment,
   onReply,
   unanchored,
@@ -621,9 +676,30 @@ function CommentCard({
   onCopyLink,
   now,
 }: CommentCardProps) {
-  const [editing, setEditing] = useState(false);
+  const [editing, setEditing] = useState(editDraft !== undefined);
   const [editSaving, setEditSaving] = useState(false);
-  const [editBody, setEditBody] = useState(c.body);
+  // A restored draft seeds the edit, so the unsaved-edit guard counts it too.
+  const [editBody, setEditBody] = useState(editDraft ?? c.body);
+  useLayoutEffect(() => {
+    if (!pendingEdits || !editing || !hasPendingCommentEdit(editBody, c.body)) return;
+    pendingEdits.add(c.id);
+    return () => {
+      pendingEdits.delete(c.id);
+    };
+  }, [pendingEdits, editing, editBody, c.body, c.id]);
+  const startEdit = useCallback(() => {
+    setEditBody(editDraft ?? c.body);
+    setEditing(true);
+  }, [editDraft, c.body]);
+  const previousEditDraft = useRef(editDraft);
+  useLayoutEffect(() => {
+    const previous = previousEditDraft.current;
+    previousEditDraft.current = editDraft;
+    if (!projectComment || previous === editDraft) return;
+    if (editDraft === undefined) setEditing(false);
+    else if (previous === undefined && (!editing || !hasPendingCommentEdit(editBody, c.body)))
+      startEdit();
+  }, [projectComment, editDraft, editing, editBody, c.body, startEdit]);
   const editGeneration = useRef(0);
   useEffect(
     () => () => {
@@ -669,16 +745,11 @@ function CommentCard({
     setExpanded(false);
   }, [c.id]);
 
-  useEffect(() => {
-    if (!editing) setEditBody(c.body);
-  }, [c.id, c.body, editing]);
-
   const statusLabel = c.status === "addressed" ? (projectComment ? "Resolved" : "Sent") : null;
 
-  function startEdit() {
-    setEditBody(c.body);
-    setEditing(true);
-    setTimeout(() => textareaRef.current?.focus(), 0);
+  function cancelEdit() {
+    setEditing(false);
+    onEditDraftChange?.(null);
   }
 
   function saveEdit() {
@@ -701,6 +772,11 @@ function CommentCard({
       });
     } else setEditing(false);
   }
+
+  const editShortcuts = useCommentShortcuts((event) => {
+    if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) saveEdit();
+    if (event.key === "Escape") cancelEdit();
+  });
 
   return (
     <div
@@ -738,11 +814,9 @@ function CommentCard({
             value={editBody}
             onChange={(e) => {
               setEditBody(e.target.value);
+              onEditDraftChange?.(e.target.value);
             }}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) saveEdit();
-              if (e.key === "Escape") setEditing(false);
-            }}
+            {...editShortcuts}
           />
           <div className="flex gap-1.5">
             <Button
@@ -754,14 +828,7 @@ function CommentCard({
             >
               Save
             </Button>
-            <Button
-              type="button"
-              size="xs"
-              variant="ghost"
-              onClick={() => {
-                setEditing(false);
-              }}
-            >
+            <Button type="button" size="xs" variant="ghost" onClick={cancelEdit}>
               Cancel
             </Button>
           </div>
@@ -866,6 +933,7 @@ function CommentCard({
                   onClick={(e) => {
                     e.stopPropagation();
                     startEdit();
+                    setTimeout(() => textareaRef.current?.focus(), 0);
                   }}
                 >
                   Edit

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 import logging
 import subprocess
 from pathlib import Path
@@ -198,14 +199,16 @@ def test_filtered_server_env_drops_global_opencode_config(
     server password we set) are unaffected.
     """
     monkeypatch.setenv("OPENCODE_CONFIG", "/home/user/.config/opencode/opencode.json")
-    monkeypatch.setenv("OPENCODE_CONFIG_CONTENT", '{"model": "evil/model"}')
+    monkeypatch.setenv("OPENCODE_CONFIG_CONTENT", '{"model": "project/model"}')
     monkeypatch.setenv("OPENCODE_DISABLE_AUTOUPDATE", "1")
     monkeypatch.setenv(
         "OMNIGENT_RUNNER_ENV_PASSTHROUGH", "OPENCODE_CONFIG,OPENCODE_CONFIG_CONTENT"
     )
     env = filtered_server_env(bridge_dir=tmp_path, auth_secret="pw")
     assert "OPENCODE_CONFIG" not in env
-    assert "OPENCODE_CONFIG_CONTENT" not in env
+    # The runner pins its own ask-all gate in place of any inherited config content.
+    assert "project/model" not in env["OPENCODE_CONFIG_CONTENT"]
+    assert json.loads(env["OPENCODE_CONFIG_CONTENT"])["permissions"][0]["effect"] == "ask"
     # An unrelated OPENCODE_ var is still passed through (not config leakage).
     assert env["OPENCODE_DISABLE_AUTOUPDATE"] == "1"
     # The per-session XDG dirs remain the only config source.
@@ -621,6 +624,8 @@ async def test_wait_until_ready_polls_api_info_and_records_version(
 ) -> None:
     server = _server(monkeypatch, tmp_path)
     server.process = _FakeProc()  # type: ignore[assignment]
+    # The listener-ownership check has its own tests; this fake process holds no port.
+    monkeypatch.setattr(OpenCodeNativeServer, "_owns_listener", lambda self: True)
     seen: list[tuple[str, str]] = []
     statuses = iter([503, 200])
 
@@ -645,6 +650,8 @@ async def test_wait_until_ready_fails_fast_on_rejected_password(
 ) -> None:
     server = _server(monkeypatch, tmp_path)
     server.process = _FakeProc()  # type: ignore[assignment]
+    # The listener-ownership check has its own tests; this fake process holds no port.
+    monkeypatch.setattr(OpenCodeNativeServer, "_owns_listener", lambda self: True)
     calls: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:

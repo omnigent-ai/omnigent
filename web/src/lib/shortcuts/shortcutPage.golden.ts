@@ -108,6 +108,7 @@ export const GOLDEN_ROWS: readonly GoldenRow[] = [
   /* 67 */ row("Next session", "⌃ ⌥ ⇧ ↓", "Ctrl Alt ⇧ ↓"),
   /* 68 */ row("Previous session", "⌃ ⌥ ⇧ ↑", "Ctrl Alt ⇧ ↑"),
   /* 69 */ row("Run task in background", "⌃ B", "Ctrl B"),
+  /* 70 */ row("Interrupt the agent and send now", "⌘ ⌥ ↵", "Ctrl Alt ↵"),
 ];
 
 /**
@@ -137,11 +138,11 @@ export const GOLDEN_GROUPS: Record<string, GoldenGroup | null> = {
   },
   "In chats: -": {
     title: "In chats",
-    rows: [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 69],
+    rows: [6, 7, 70, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 69],
   },
   "In chats: submitWithModEnter": {
     title: "In chats",
-    rows: [38, 39, 40, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 69],
+    rows: [38, 39, 70, 40, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 69],
   },
   "In chats: preventsKeyboardSubmit": {
     title: "In chats",
@@ -153,11 +154,11 @@ export const GOLDEN_GROUPS: Record<string, GoldenGroup | null> = {
   },
   "In chats: alwaysSteer": {
     title: "In chats",
-    rows: [6, 63, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 69],
+    rows: [6, 63, 70, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 69],
   },
   "In chats: submitWithModEnter+alwaysSteer": {
     title: "In chats",
-    rows: [38, 64, 40, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 69],
+    rows: [38, 64, 70, 40, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 69],
   },
   "In chats: preventsKeyboardSubmit+alwaysSteer": {
     title: "In chats",

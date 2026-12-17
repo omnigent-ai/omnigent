@@ -28,6 +28,7 @@ from omnigent.server.routes._agent_origin import require_agent_origin
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes.scheduled_task_permissions import request_from_agent
 from omnigent.stores import ConversationStore, PermissionStore
+from omnigent.stores.conversation_store import SIDE_CHAT_SOURCE_LABEL_KEY
 
 #: How each level is shown to people.
 LEVEL_NAMES = {
@@ -266,9 +267,10 @@ async def require_project(
                 conversation_store=access.conversation_store,
                 permission_store=access.permission_store,
                 required=True,
-                extra_label_keys=(FORWARDED_INPUT_CAP_LABEL,)
+                # The side-chat source lets the home-project walk below reuse this row.
+                extra_label_keys=(SIDE_CHAT_SOURCE_LABEL_KEY, FORWARDED_INPUT_CAP_LABEL)
                 if request.state.factory_forwarded_cap_enabled
-                else (),
+                else (SIDE_CHAT_SOURCE_LABEL_KEY,),
             )
             if from_agent
             else None
@@ -298,6 +300,24 @@ async def require_project(
                     code=ErrorCode.FORBIDDEN,
                 )
         if source is not None:
+            # An agent filed in another project needs that project's board-reader link.
+            origin = getattr(request.state, "verified_agent_origin", None)
+            home = origin.source if origin else None
+            home_project_id = home.project_id if home else None
+            if home is not None and home_project_id is None:
+                # A child filed only through its parent counts as in that parent's project.
+                resolved, home_project_id = request.app.state.agent_session_scope.filed_project(
+                    home.id, loaded=home
+                )
+                if not resolved:
+                    raise not_found()
+            if home_project_id is not None and home_project_id != caller.project.id:
+                from omnigent.factory import board_reads
+
+                home = factory.project(home_project_id, refresh_gate=False)
+                if home is None:
+                    raise not_found()
+                board_reads.require_reader(home, caller.project)
             resolved = agent_caller(
                 factory,
                 caller.project,

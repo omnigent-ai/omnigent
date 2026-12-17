@@ -14,7 +14,7 @@ import re
 import time
 import weakref
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import count
 from typing import Any
 
@@ -36,12 +36,10 @@ from omnigent.entities.conversation import (
 from omnigent.errors import WrongReplicaError
 from omnigent.harness_capabilities import ForkHistory
 from omnigent.harness_plugins import (
-    ANTIGRAVITY_NATIVE_CODING_AGENT,
     CLAUDE_NATIVE_CODING_AGENT,
     CODEX_NATIVE_CODING_AGENT,
     CURSOR_NATIVE_CODING_AGENT,
     DEVIN_NATIVE_CODING_AGENT,
-    KIMI_NATIVE_CODING_AGENT,
     KIRO_NATIVE_CODING_AGENT,
     OPENCODE_NATIVE_CODING_AGENT,
     PI_NATIVE_CODING_AGENT,
@@ -50,6 +48,15 @@ from omnigent.harness_plugins import (
 from omnigent.native.elicitation_reattach import PRE_RESOLVED_ELICITATION_TTL_S
 from omnigent.runner.routing import RunnerRouter
 from omnigent.server.host_registry import HostRegistry
+from omnigent.server.launch_resolver import (
+    _ANTIGRAVITY_NATIVE_HARNESS,
+    _CLAUDE_NATIVE_HARNESS,
+    _CODEX_NATIVE_HARNESS,
+    _CURSOR_NATIVE_HARNESS,
+    _KIMI_NATIVE_HARNESS,
+    _MAX_TERMINAL_LAUNCH_ARG_LEN,
+    _MAX_TERMINAL_LAUNCH_ARGS,
+)
 from omnigent.server.schemas import (
     BackgroundTaskInfo,
     McpServerStartup,
@@ -370,16 +377,10 @@ _CLAUDE_NATIVE_UI_LABEL_KEY = "omnigent.ui"
 _CLAUDE_NATIVE_UI_LABEL_VALUE = "terminal"
 
 
-_CLAUDE_NATIVE_HARNESS = CLAUDE_NATIVE_CODING_AGENT.harness
-
-
 _CLAUDE_NATIVE_MODEL = CLAUDE_NATIVE_CODING_AGENT.agent_name
 
 
 _CODEX_NATIVE_WRAPPER_LABEL_VALUE = CODEX_NATIVE_CODING_AGENT.wrapper_label
-
-
-_CODEX_NATIVE_HARNESS = CODEX_NATIVE_CODING_AGENT.harness
 
 
 _CODEX_NATIVE_MODEL = CODEX_NATIVE_CODING_AGENT.agent_name
@@ -389,15 +390,6 @@ _OPENCODE_NATIVE_WRAPPER_LABEL_VALUE = OPENCODE_NATIVE_CODING_AGENT.wrapper_labe
 
 
 _CURSOR_NATIVE_WRAPPER_LABEL_VALUE = CURSOR_NATIVE_CODING_AGENT.wrapper_label
-
-
-_CURSOR_NATIVE_HARNESS = CURSOR_NATIVE_CODING_AGENT.harness
-
-
-_KIMI_NATIVE_HARNESS = KIMI_NATIVE_CODING_AGENT.harness
-
-
-_ANTIGRAVITY_NATIVE_HARNESS = ANTIGRAVITY_NATIVE_CODING_AGENT.harness
 
 
 _KIRO_NATIVE_WRAPPER_LABEL_VALUE = KIRO_NATIVE_CODING_AGENT.wrapper_label
@@ -658,7 +650,26 @@ _status_intake_sequence = count(1)
 
 _session_status_cache: WorkspaceScopedCache[str, str] = WorkspaceScopedCache()
 _session_last_applied_intake: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()
+# Intake of the latest applied running or waiting edge, changed status or not, so a new
+# turn that starts on a stale cached running is still seen as newer.
+_session_last_running_intake: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()
 _session_turn_end_notifications: WorkspaceScopedCache[str, tuple[int, deque[str]]] = (
+    WorkspaceScopedCache()
+)
+# Intake of the latest failure-label write, and a lock per session while one runs, so a
+# delayed failure record can't restore labels a newer status edge already cleared.
+_session_error_label_intake: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()
+
+
+@dataclass
+class _ErrorLabelWriteLock:
+    """A session's failure-label write lock, kept while any writer holds or awaits it."""
+
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    writers: int = 0
+
+
+_session_error_label_locks: WorkspaceScopedCache[str, _ErrorLabelWriteLock] = (
     WorkspaceScopedCache()
 )
 
@@ -701,6 +712,14 @@ _runner_status_probe_inflight: WorkspaceScopedCache[str, asyncio.Task[str | None
 
 
 _session_active_response_cache: WorkspaceScopedCache[str, str] = WorkspaceScopedCache()
+# Pending forwards survive response end for queued turns; idle/failure and handoff drop them.
+# Bound both the pending IDs per session and the number of retained sessions.
+_session_forwarded_input_ids: WorkspaceScopedCache[str, deque[str]] = WorkspaceScopedCache(
+    lambda: cachetools.LRUCache(maxsize=1024)
+)
+_session_response_opener_cache: WorkspaceScopedCache[str, tuple[str, str | None]] = (
+    WorkspaceScopedCache()
+)
 
 
 _session_background_task_count_cache: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()
@@ -731,6 +750,11 @@ _read_last_seen: WorkspaceScopedCache[str, dict[str, int]] = WorkspaceScopedCach
 
 
 _read_explicit_unread: WorkspaceScopedCache[str, set[str]] = WorkspaceScopedCache()
+
+
+# Session -> viewer -> epoch-us revision: removing a session must not scan viewers.
+# Revisions order updates from the user's other devices.
+_read_state_revision: WorkspaceScopedCache[str, dict[str, int]] = WorkspaceScopedCache()
 
 
 _interrupt_fenced_sessions: WorkspaceScopedSet[str] = WorkspaceScopedSet()
@@ -804,6 +828,17 @@ _model_options_stale: WorkspaceScopedSet[str] = WorkspaceScopedSet()
 
 
 _MODEL_OPTIONS_RETRY_DELAYS_S = (0.25, 0.5, 1.0, 2.0, 2.0)
+
+
+# Failure holds on runner-backed catalog fetches (see
+# ``_hold_model_options_after_failure``): session id -> (hold in seconds, monotonic
+# time it ends). Snapshot invalidation leaves them alone, because the web invalidates
+# on every snapshot read.
+_model_options_failure_hold: WorkspaceScopedCache[str, tuple[float, float]] = (
+    WorkspaceScopedCache()
+)
+_MODEL_OPTIONS_FAILURE_HOLD_S = 15.0
+_MODEL_OPTIONS_FAILURE_HOLD_MAX_S = 120.0
 
 
 # Strong references to fire-and-forget catalog prefetches, so a task cannot be
@@ -996,6 +1031,11 @@ _managed_launch_tasks: set[asyncio.Task[None]] = set()
 # session is bound, whichever replica its host tunnels to finishes the launch.
 # custom-lint: disable-next=workspace-scoped-cache -- set of Task objects
 _unbound_managed_launch_tasks: set[asyncio.Task[Any]] = set()
+# The subset server shutdown cancelled. Only these may hand their session to a host
+# they started; another caller's cancel (a scheduled run's registration timeout)
+# settles the launch itself.
+# custom-lint: disable-next=workspace-scoped-cache -- set of Task objects
+_shutdown_cancelled_managed_launch_tasks: set[asyncio.Task[Any]] = set()
 _MANAGED_LAUNCH_FAILURE_RECORD_TIMEOUT_S = 5.0
 
 
@@ -1043,12 +1083,6 @@ def deny_sentinel(reason: str) -> str:
     if reason.startswith("Denied by policy '"):
         return f"[{reason}]"
     return f"{_DENY_SENTINEL_PREFIX}{reason}]"
-
-
-_MAX_TERMINAL_LAUNCH_ARGS = 256
-
-
-_MAX_TERMINAL_LAUNCH_ARG_LEN = 4096
 
 
 COST_CONTROL_OVERRIDE_VALUES = frozenset({"on", "off"})
@@ -1283,6 +1317,8 @@ __all__ = [
     "_MAX_TERMINAL_LAUNCH_ARG_LEN",
     "_MCP_ELICITATION_TYPE",
     "_MODEL_OPTIONS_ENDPOINT_BY_WRAPPER",
+    "_MODEL_OPTIONS_FAILURE_HOLD_MAX_S",
+    "_MODEL_OPTIONS_FAILURE_HOLD_S",
     "_MODEL_OPTIONS_RETRY_DELAYS_S",
     "_MODEL_TOKEN_KEYS",
     "_NATIVE_PERMISSION_HOOK_TIMEOUT_S",
@@ -1338,6 +1374,7 @@ __all__ = [
     "_logger",
     "_managed_launch_tasks",
     "_model_options_cache",
+    "_model_options_failure_hold",
     "_model_options_inflight",
     "_model_options_stale",
     "_native_ask_gate_locks",
@@ -1347,6 +1384,7 @@ __all__ = [
     "_pushed_model_options_cache",
     "_read_explicit_unread",
     "_read_last_seen",
+    "_read_state_revision",
     "_recent_mirrored_tool_calls",
     "_runner_relay_tasks",
     "_runner_status_probe_backoff",
@@ -1358,12 +1396,17 @@ __all__ = [
     "_session_background_task_count_cache",
     "_session_background_tasks_cache",
     "_session_blocked_on_cache",
+    "_session_error_label_intake",
+    "_session_error_label_locks",
+    "_session_forwarded_input_ids",
     "_session_last_applied_intake",
     "_session_mcp_startup_cache",
+    "_session_response_opener_cache",
     "_session_sandbox_status_cache",
     "_session_status_cache",
     "_session_terminal_pending_cache",
     "_session_turn_end_notifications",
+    "_shutdown_cancelled_managed_launch_tasks",
     "_unbound_managed_launch_tasks",
     "deny_sentinel",
     "get_server_host_registry",

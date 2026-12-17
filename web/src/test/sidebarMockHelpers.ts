@@ -104,14 +104,9 @@ export function conversationPage(
   return result as unknown as ReturnType<typeof useConversations>;
 }
 
-/** Set the open Owner menu's checkboxes and dismiss both menu levels. */
-export function chooseSidebarOwners(value: "all" | "mine" | "shared" | "none") {
-  for (const owner of ["mine", "shared"] as const) {
-    const option = screen.queryByTestId(`session-owner-${owner}`);
-    const checked = value === "all" || value === owner;
-    if (option && (option.getAttribute("aria-checked") === "true") !== checked)
-      fireEvent.click(option);
-  }
+/** Pick an owner and dismiss both menu levels. */
+export function chooseSidebarOwners(value: "all" | "mine" | "shared") {
+  fireEvent.click(screen.getByTestId(`session-owner-${value}`));
   fireEvent.keyDown(document.activeElement!, { key: "Escape" });
   fireEvent.keyDown(document.activeElement!, { key: "Escape" });
 }

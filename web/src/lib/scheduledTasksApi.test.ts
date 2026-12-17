@@ -179,8 +179,10 @@ describe("listSharedScheduledTasks", () => {
     expect(fetchMock.mock.calls[0][0]).toBe("/v1/scheduled-tasks/shared?limit=50");
 
     fetchMock.mockResolvedValueOnce(mockResponse({ scheduled_tasks: [shared], next_cursor: null }));
-    const page = await listSharedScheduledTasks("st_0");
+    const { signal } = new AbortController();
+    const page = await listSharedScheduledTasks("st_0", signal);
     expect(fetchMock.mock.calls[1][0]).toBe("/v1/scheduled-tasks/shared?limit=50&after=st_0");
+    expect(fetchMock.mock.calls[1][1].signal).toBe(signal);
     expect(page.nextCursor).toBeNull();
     expect(page.tasks.map((task) => [task.id, task.viewerRole, task.ownerDisplayName])).toEqual([
       ["st_1", "viewer", "Alice"],

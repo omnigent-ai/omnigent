@@ -1077,6 +1077,10 @@ async def test_relay_turn_completion_publishes_every_ancestor_from_one_tree_load
         ) as runner:
             await _relay_runner_stream_once(tree.leaf, runner, store)
 
+    # Reporting a new model reads the session and locks it for the update.
+    # Rolling up usage must not read it a third time to resolve the root.
+    point_reads = _conversation_point_reads(statements)
+    assert len(point_reads) <= 2, point_reads
     tree_scans = _conversation_tree_scans(statements)
     assert len(tree_scans) == 1, tree_scans
     if usage_read:

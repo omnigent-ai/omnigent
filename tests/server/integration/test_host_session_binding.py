@@ -64,6 +64,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import HostStore
 from tests._helpers.polling import poll_until_async
+from tests._helpers.statements import recorded_statements
 from tests.budgets import budget
 from tests.server.helpers import (
     FakeSandboxLauncher,
@@ -74,6 +75,8 @@ from tests.server.helpers import (
     register_test_runner,
 )
 from tests.server.helpers import websocket_scope as _websocket_scope
+from tests.server.integration._sandbox_profile_support import _OWNER, _Launcher, _ProviderLauncher
+from tests.server.integration._sandbox_profile_support import env as env
 
 pytestmark = pytest.mark.asyncio
 
@@ -1288,6 +1291,94 @@ async def _session_released_from_laptop(env: ManagedSessionEnv, *, agent_name: s
     return session_id
 
 
+@pytest.mark.parametrize(
+    "allowed_profiles",
+    [False, True, "next"],
+    ids=["unprofiled-allowed", "profiled-refused", "next-unprofiled"],
+)
+async def test_factory_move_resolves_provider_before_profile_admission(
+    env, db_uri, allowed_profiles
+):
+    # Guards Factory move admission; missed because provider selection followed capability checks.
+    from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+    from omnigent.server.sandbox_profiles import SandboxProfileCatalog
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+    def launcher(provider, profiles):
+        instance = (_ProviderLauncher if profiles else _Launcher)(
+            env.recording, env.hosts, owner=_OWNER
+        )
+        instance.provider = provider
+        return instance
+
+    deployment = replace(
+        env.app.state.sandbox_config,
+        # Guards move fallback; missed because the allowlist contained one provider.
+        factory_allowed_providers=("provider-b", "provider-a")
+        if allowed_profiles == "next"
+        else ("provider-a",),
+        configs=tuple(
+            replace(
+                env.app.state.sandbox_config.default,
+                provider=provider,
+                manages_profiles=profiles,
+                default_profile_id="build" if profiles else None,
+                launcher_factory=lambda provider=provider, profiles=profiles: launcher(
+                    provider, profiles
+                ),
+            )
+            for provider, profiles in (
+                ("provider-b", allowed_profiles is not True),
+                ("provider-a", allowed_profiles is True),
+            )
+        ),
+    )
+    env.app.state.sandbox_config = deployment
+    env.app.state.sandbox_profiles = SandboxProfileCatalog(
+        env.conversations, deployment, env.hosts
+    )
+    env.app.state.feature_flags = FeatureFlags(
+        frozenset({Feature.FACTORY, Feature.SANDBOX_PROFILES})
+    )
+    project_id = uuid.uuid4().hex
+    SqlAlchemyProjectStore(db_uri).create(project_id, "Move project", _OWNER)
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project_id, actor_user_id=_OWNER, changes={"enabled": True}
+    )
+    response = await env.client.post(
+        "/v1/sessions", json={"agent_id": env.agent_id, "project_id": project_id}
+    )
+    assert response.status_code == 201, response.text
+    session_id = response.json()["id"]
+    env.hosts.upsert_on_connect(_LAPTOP_HOST_ID, "Original host", _OWNER)
+    env.conversations.set_host_id(session_id, _LAPTOP_HOST_ID, "/workspace/previous", "topic")
+    before = env.conversations.get_conversation(session_id)
+    assert before.runner_id is None
+
+    response = await env.client.post(f"/v1/sessions/{session_id}/managed-host", json={})
+
+    if allowed_profiles is True:
+        assert response.status_code == 400, response.text
+        assert response.json()["error"]["message"] == (
+            "This sandbox provider uses sandbox profiles, so a session can't be "
+            "moved onto it. Fork the session onto it instead."
+        )
+        assert env.conversations.get_conversation(session_id) == before
+        assert env.app.state.managed_launches.get(session_id) is None
+        assert env.recording.allocations == []
+    else:
+        assert response.status_code == 202, response.text
+        launch = env.app.state.managed_launches.get(session_id)
+        if launch is not None:
+            await asyncio.wait_for(launch.settled.wait(), timeout=10)
+            assert launch.error is None, launch.error
+        moved = env.conversations.get_conversation(session_id)
+        assert moved.host_id != _LAPTOP_HOST_ID
+        assert env.hosts.get_host(moved.host_id).sandbox_provider == "provider-a"
+        assert env.recording.allocations == [None]
+    assert env.catalog.get_session_snapshot(session_id) is None
+
+
 async def test_session_moves_from_its_host_onto_a_new_managed_sandbox(
     managed_session_env: ManagedSessionEnv,
     monkeypatch: pytest.MonkeyPatch,
@@ -2129,7 +2220,7 @@ async def test_move_cancelled_during_its_detach_restores_the_whole_binding(
     detaching, release = threading.Event(), threading.Event()
     clear_host_binding = env.conv_store.clear_host_binding
 
-    def slow_detach(conversation_id: str, **kwargs: Any) -> Conversation:
+    def slow_detach(conversation_id: str, **kwargs: Any) -> Conversation | None:
         if kwargs.get("keep_runner"):
             detaching.set()
             release.wait(timeout=10)
@@ -2184,7 +2275,7 @@ async def test_keyed_move_failing_at_detach_leaves_no_requested_host_id(
     session_id = await _session_released_from_laptop(env, agent_name="keyed-move-detach-agent")
     clear_host_binding = env.conv_store.clear_host_binding
 
-    def failing_detach(conversation_id: str, **kwargs: Any) -> Conversation:
+    def failing_detach(conversation_id: str, **kwargs: Any) -> Conversation | None:
         if kwargs.get("keep_runner"):
             raise RuntimeError("detach failed")
         return clear_host_binding(conversation_id, **kwargs)
@@ -2696,7 +2787,7 @@ async def test_message_on_another_replica_before_the_move_detaches_waits_for_the
             assert resp.status_code == 202, resp.text
             return resp.json()
 
-    def message_then_detach(conversation_id: str, **kwargs: Any) -> Conversation:
+    def message_then_detach(conversation_id: str, **kwargs: Any) -> Conversation | None:
         if kwargs.get("keep_runner"):
             current = env.conv_store.get_conversation(conversation_id)
             assert current is not None and current.host_id == _LAPTOP_HOST_ID
@@ -2739,7 +2830,7 @@ async def test_message_sent_as_the_move_detaches_waits_for_the_sandbox(
     clear_host_binding = env.conv_store.clear_host_binding
     responses: list[dict[str, Any]] = []
 
-    def detach_then_message(conversation_id: str, **kwargs: Any) -> Conversation:
+    def detach_then_message(conversation_id: str, **kwargs: Any) -> Conversation | None:
         conv = clear_host_binding(conversation_id, **kwargs)
         if kwargs.get("keep_runner"):
             responses.append(
@@ -2849,7 +2940,7 @@ async def test_sandbox_move_failing_right_after_its_claim_releases_it(
             raise RuntimeError("store unavailable")
         return set_labels(conversation_id, labels)
 
-    def clear(conversation_id: str, **kwargs: object) -> Conversation:
+    def clear(conversation_id: str, **kwargs: object) -> Conversation | None:
         if failing_step == "host clear":
             raise RuntimeError("store unavailable")
         cleared = clear_host_binding(conversation_id, **kwargs)
@@ -3141,6 +3232,109 @@ async def test_attach_refused_while_a_sandbox_is_already_starting(
     # Past the guard: only this server's missing "e2b" configuration refuses it.
     assert retry.status_code == 400, retry.text
     assert "not configured" in retry.json()["error"]["message"]
+
+
+@pytest.mark.parametrize(
+    ("client_holds", "launch_fails", "expected_code"),
+    [
+        (True, False, "sandbox_starting"),
+        (False, False, "runner_unavailable"),
+        (True, True, "runner_unavailable"),
+    ],
+)
+async def test_message_that_outwaits_a_sandbox_launch_is_refused_without_being_recorded(
+    managed_session_env: ManagedSessionEnv,
+    monkeypatch: pytest.MonkeyPatch,
+    client_holds: bool,
+    launch_fails: bool,
+    expected_code: str,
+) -> None:
+    """Only a client that holds sends gets sandbox_starting for a launch that is still running."""
+    env = managed_session_env
+    session_id = await _hostless_session(env, agent_name="outwaited-launch-agent")
+    monkeypatch.setattr("omnigent.server.managed_hosts.MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S", 0.2)
+    tracker = env.app.state.managed_launches
+    tracker.begin(session_id)
+    if launch_fails:
+        tracker.fail(session_id, "provider quota exceeded")
+    headers = {"x-omnigent-hold-when-host-offline": "on"} if client_holds else {}
+
+    resp = await env.client.post(
+        f"/v1/sessions/{session_id}/events",
+        headers=headers,
+        json={
+            "type": "message",
+            "data": {"role": "user", "content": [{"type": "input_text", "text": "hello"}]},
+        },
+    )
+
+    assert resp.status_code == 503, resp.text
+    assert resp.json()["error"]["code"] == expected_code
+    assert env.conv_store.list_items(session_id, type="message").data == []
+
+
+@pytest.mark.parametrize("launch_path", ["create", "relaunch"])
+@pytest.mark.parametrize("fails_during_hint", [False, True])
+async def test_sandbox_starting_refusal_keeps_the_provider_recovery_hint(
+    managed_session_env: ManagedSessionEnv,
+    monkeypatch: pytest.MonkeyPatch,
+    launch_path: str,
+    fails_during_hint: bool,
+) -> None:
+    """Provider advice accompanies an ongoing launch, never a failure that overtook the read."""
+    env = managed_session_env
+    if launch_path == "create":
+        session_id = await _hostless_session(env, agent_name="outwaited-hint-agent")
+    else:
+        agent = await create_test_agent(env.client, name="outwaited-relaunch-agent")
+        host_id = "5e1a0b1c2d3e4f5061728394a5b6c7d8"
+        # An offline managed host joins the relaunch another message started.
+        env.host_store.register_managed_host(
+            host_id=host_id,
+            name="managed-dead-sandbox",
+            user_id=RESERVED_USER_LOCAL,
+            token="tok-dead-sandbox",
+            provider="modal",
+            sandbox_id="sb-dead",
+            token_expires_at=2**31 - 1,
+        )
+        session_id = env.conv_store.create_conversation(
+            agent_id=agent["id"], host_id=host_id, workspace="/root/workspace"
+        ).id
+    monkeypatch.setattr("omnigent.server.managed_hosts.MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S", 0.2)
+    tracker = env.app.state.managed_launches
+    tracker.begin(session_id)
+    loop = asyncio.get_running_loop()
+
+    async def fail_launch() -> None:
+        tracker.fail(session_id, "provider quota exceeded")
+
+    def provider_hint() -> str:
+        if fails_during_hint:
+            # The provider callback runs off-loop; settle before its result returns.
+            asyncio.run_coroutine_threadsafe(fail_launch(), loop).result(timeout=5)
+        return "Check the sandbox's network."
+
+    tracker.get(session_id).host_online_failure_hint = provider_hint
+    resp = await env.client.post(
+        f"/v1/sessions/{session_id}/events",
+        headers={"x-omnigent-hold-when-host-offline": "on"},
+        json={
+            "type": "message",
+            "data": {"role": "user", "content": [{"type": "input_text", "text": "hello"}]},
+        },
+    )
+
+    assert resp.status_code == 503, resp.text
+    error = resp.json()["error"]
+    if fails_during_hint:
+        assert error["code"] == "runner_unavailable"
+        assert "provider quota exceeded" in error["message"]
+    else:
+        assert error["code"] == "sandbox_starting"
+        assert error["message"].endswith("Check the sandbox's network.")
+    assert env.conv_store.list_items(session_id, type="message").data == []
+    assert env.conv_store.list_pending_inputs(session_id) == []
 
 
 async def test_concurrent_sandbox_attaches_launch_one_sandbox(
@@ -4718,7 +4912,7 @@ async def test_managed_launch_fails_and_tears_down_when_harness_not_configured(
 
     session_id = "3f3aa440b7274531a889fa4c25f4bb1b"
     host_id = "b4e372ad19634c62966a2c56aab8cfab"
-    conv = SimpleNamespace(id=session_id, labels={}, terminal_launch_args=None)
+    conv = SimpleNamespace(id=session_id, archived=False, labels={}, terminal_launch_args=None)
     tracker = ManagedLaunchTracker()
     tracker.begin(session_id)
     stages: list[tuple[str, str | None]] = []
@@ -4768,7 +4962,9 @@ async def test_managed_launch_fails_and_tears_down_when_harness_not_configured(
         tracker=tracker,
         conversation_store=SimpleNamespace(
             set_host_id=lambda _sid, _host_id, _workspace: conv,
-            clear_host_binding=lambda _sid, **_kwargs: conv,
+            clear_host_binding=lambda _sid, *, return_conversation=True, **_kwargs: (
+                conv if return_conversation else None
+            ),
         ),
         host_store=_HostStore(),  # type: ignore[arg-type]
         host_registry=_HostRegistry(),  # type: ignore[arg-type]
@@ -4844,7 +5040,9 @@ async def test_managed_relaunch_failure_leaves_the_host_identity_alone(
         tracker=tracker,
         conversation_store=SimpleNamespace(
             set_host_id=lambda _sid, _host_id, _workspace: conv,
-            clear_host_binding=lambda _sid, **_kwargs: conv,
+            clear_host_binding=lambda _sid, *, return_conversation=True, **_kwargs: (
+                conv if return_conversation else None
+            ),
             get_profile_host_binding=lambda _sid: conv,
         ),
         host_store=_HostStore(),  # type: ignore[arg-type]
@@ -5066,6 +5264,232 @@ async def test_shutdown_cancelling_the_bind_write_keeps_the_session_startable(
     if moved:
         assert conv.host_id != _LAPTOP_HOST_ID
         assert conv.runner_id is None
+    for future in host_futures:
+        future.cancel()
+
+
+@pytest.mark.parametrize("restart", [False, True], ids=["handoff", "archive-before-bind"])
+async def test_shutdown_hands_a_launch_to_the_host_it_started(
+    managed_session_env: ManagedSessionEnv,
+    monkeypatch: pytest.MonkeyPatch,
+    db_uri: str,
+    tmp_path: Path,
+    restart: bool,
+) -> None:
+    """
+    Shutdown hands off the started host unless a role restart withdrew its launch.
+
+    The host runs with an armed token, so it can still connect once this replica
+    is gone, and the replica it reaches starts the session's runner. Failing the
+    launch instead would leave a running sandbox with nothing to run.
+    """
+    from omnigent.server.routes.sessions import cancel_managed_launch_tasks
+
+    env = managed_session_env
+    monkeypatch.setattr("omnigent.server.managed_hosts.MANAGED_HOST_ONLINE_TIMEOUT_S", 10)
+    started: list[HostStartInvocation] = []
+    # The host starts but doesn't reach this replica before it shuts down.
+    fake = FakeSandboxLauncher(on_host_start=started.append)
+    install_fake_modal_launcher(monkeypatch, fake)
+    agent = await create_test_agent(env.client, name="managed-shutdown-handoff-agent")
+    resp = await env.client.post(
+        "/v1/sessions", json={"agent_id": agent["id"], "host_type": "managed"}
+    )
+    assert resp.status_code == 201, resp.text
+    session_id = resp.json()["id"]
+    launch = env.app.state.managed_launches.get(session_id)
+    assert launch is not None
+    await poll_until_async(lambda: launch.handoff_host is not None)
+
+    if restart:
+        from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
+        from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+        from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+        project = SqlAlchemyProjectStore(db_uri).create(uuid.uuid4().hex, "Board", None)
+        identities = SqlAlchemyProjectIdentityStore(db_uri)
+        role = identities.create_identity(project.id, actor_user_id=None, name="Builder")
+        labels = {PROJECT_IDENTITY_LABEL_KEY: role.id}
+        replica = SqlAlchemyConversationStore(db_uri)
+        replica.set_conversation_project(session_id, project.id)
+        replica.set_labels(session_id, labels)
+        assert identities.set_active_session(project.id, role.id, session_id, expected=None)
+        source = replica.get_conversation(session_id)
+        assert source is not None and source.host_id is None
+        successor_id = uuid.uuid4().hex
+        bind = env.conv_store.set_host_id
+
+        def bind_after_restart(*args, **kwargs):
+            # The other replica commits after shutdown's read but before its bind.
+            assert replica.archive_conversation_if_runner(
+                session_id,
+                expected_runner=source,
+                expected_identity=(project.id, role.id),
+                withdraw_startup=True,
+            )
+            replica.create_conversation(
+                conversation_id=successor_id, project_id=project.id, labels=labels
+            )
+            assert identities.set_active_session(
+                project.id, role.id, successor_id, expected=session_id
+            )
+            return bind(*args, **kwargs)
+
+        clear_host_binding = env.conv_store.clear_host_binding
+        rollback_sql: list[str] = []
+
+        def record_clear(conversation_id: str, **kwargs: Any) -> Conversation | None:
+            assert conversation_id == session_id
+            with recorded_statements(db_uri, own_work_only=True) as statements:
+                result = clear_host_binding(conversation_id, **kwargs)
+            rollback_sql.extend(statements)
+            return result
+
+        monkeypatch.setattr(env.conv_store, "clear_host_binding", record_clear)
+        monkeypatch.setattr(env.conv_store, "set_host_id", bind_after_restart)
+
+    await asyncio.wait_for(cancel_managed_launch_tasks(), timeout=budget(5.0))
+
+    [invocation] = started
+    conv = env.conv_store.get_conversation(session_id)
+    assert conv is not None
+    if restart:
+        assert identities.get_identity(project.id, role.id).active_session_id == successor_id
+        assert conv.archived and conv.labels[STARTUP_LABEL] == STARTUP_WITHDRAWN
+        assert (conv.host_id, conv.runner_id) == (None, None)
+        assert fake.terminated == ["sb-fake-1"]
+        # Only the bounded profile guard may read labels before the binding is cleared.
+        assert rollback_sql
+        for sql in rollback_sql:
+            if "conversation_labels" in sql:
+                assert "conversation_labels.key IN" in sql.replace('"', "").replace("`", ""), sql
+        return
+    assert (conv.host_id, conv.runner_id) == (invocation.host_id, None)
+    assert conv.labels.get(STARTUP_LABEL) == "pending"
+
+    # Replicas share artifact storage, which holds the session's agent bundle.
+    next_replica, _, _ = _managed_app(db_uri, tmp_path)
+    # Returns once the replica it reached asks it to start the runner; kept
+    # referenced so the host stays online.
+    _tunnel = await asyncio.wait_for(
+        _fake_sandbox_host(
+            next_replica, invocation.host_id, invocation.host_name, invocation.token
+        ),
+        timeout=budget(15.0),
+    )
+    await poll_until_async(
+        lambda: (
+            (current := env.conv_store.get_conversation(session_id)) is not None
+            and current.runner_id is not None
+        )
+    )
+
+
+async def test_shutdown_fails_a_launch_whose_host_is_still_starting(
+    managed_session_env: ManagedSessionEnv,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Shutdown still fails a launch whose host hasn't finished starting.
+
+    The host may never run, so nothing would connect for the session.
+    """
+    import threading
+
+    from omnigent.server.routes.sessions import cancel_managed_launch_tasks
+
+    env = managed_session_env
+    monkeypatch.setattr("omnigent.server.managed_hosts.MANAGED_HOST_ONLINE_TIMEOUT_S", 10)
+    starting = threading.Event()
+    release = threading.Event()
+
+    def start_host(_invocation: HostStartInvocation) -> None:
+        starting.set()
+        release.wait(timeout=10)
+
+    install_fake_modal_launcher(monkeypatch, FakeSandboxLauncher(on_host_start=start_host))
+    agent = await create_test_agent(env.client, name="managed-shutdown-host-starting-agent")
+    resp = await env.client.post(
+        "/v1/sessions", json={"agent_id": agent["id"], "host_type": "managed"}
+    )
+    assert resp.status_code == 201, resp.text
+    session_id = resp.json()["id"]
+    await asyncio.wait_for(asyncio.to_thread(starting.wait, 10), timeout=budget(15.0))
+
+    try:
+        await asyncio.wait_for(cancel_managed_launch_tasks(), timeout=budget(5.0))
+    finally:
+        release.set()
+
+    conv = env.conv_store.get_conversation(session_id)
+    assert conv is not None and conv.host_id is None
+    assert conv.labels.get(STARTUP_LABEL) == "failed"
+
+
+async def test_shutdown_during_a_failed_launch_rollback_does_not_hand_off_the_host(
+    managed_session_env: ManagedSessionEnv,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A launch that shutdown cancels while it rolls back a failure still fails.
+
+    The rollback terminates the host, and the binding store accepts a host id
+    once its row is gone, so binding the session to it would leave its startup
+    pending on a host that never connects.
+    """
+    import threading
+
+    from omnigent.server.routes._sessions.common import _managed_launch_tasks
+    from omnigent.server.routes.sessions import cancel_managed_launch_tasks
+
+    env = managed_session_env
+    monkeypatch.setattr("omnigent.server.managed_hosts.MANAGED_HOST_ONLINE_TIMEOUT_S", 10)
+    # The host launches the runner, which never connects, so the launch rolls back.
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions._HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S", 0.2
+    )
+    loop = asyncio.get_running_loop()
+    host_futures: list[asyncio.Future[ApplicationCommunicator]] = []
+
+    def start_host(invocation: HostStartInvocation) -> None:
+        future = asyncio.run_coroutine_threadsafe(
+            _fake_sandbox_host(
+                env.app, invocation.host_id, invocation.host_name, invocation.token
+            ),
+            loop,
+        )
+        host_futures.append(asyncio.wrap_future(future, loop=loop))
+
+    fake = FakeSandboxLauncher(on_host_start=start_host)
+    terminating = threading.Event()
+    release = threading.Event()
+
+    def terminate(_sandbox_id: str) -> None:
+        terminating.set()
+        release.wait(timeout=10)
+
+    monkeypatch.setattr(fake, "terminate", terminate)
+    install_fake_modal_launcher(monkeypatch, fake)
+    agent = await create_test_agent(env.client, name="managed-shutdown-rollback-agent")
+    resp = await env.client.post(
+        "/v1/sessions", json={"agent_id": agent["id"], "host_type": "managed"}
+    )
+    assert resp.status_code == 201, resp.text
+    session_id = resp.json()["id"]
+    await asyncio.wait_for(asyncio.to_thread(terminating.wait, 10), timeout=budget(15.0))
+
+    launches = list(_managed_launch_tasks)
+    shutdown = asyncio.create_task(cancel_managed_launch_tasks())
+    try:
+        # Shutdown cancels the launch while the provider is still terminating its host.
+        await poll_until_async(lambda: all(t.cancelling() or t.done() for t in launches))
+    finally:
+        release.set()
+    await asyncio.wait_for(shutdown, timeout=budget(10.0))
+
+    conv = env.conv_store.get_conversation(session_id)
+    assert conv is not None and conv.host_id is None
+    assert conv.labels.get(STARTUP_LABEL) == "failed"
     for future in host_futures:
         future.cancel()
 

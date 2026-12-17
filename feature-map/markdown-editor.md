@@ -13,9 +13,15 @@ and the recording protocol for comparing revisions.
   source above a live diagram. The source also shows while the block is empty or
   holds the caret, the current find match, or the active comment.
 - `edit-save`: typing preserves the caret and autosave survives reopening.
+- `link-edit`: in Edit, the toolbar's Link button or ⌘⇧U / Ctrl+Shift+U links
+  the selected text, inserts a new link at the caret (with optional text), or
+  edits or removes the link at the caret. Bare hosts get `https://`; disallowed
+  schemes such as `javascript:` show an inline error.
 - `find`: search finds edited content without typing into the document.
 - `modes`: Edit, Source, and Preview retain the same saved content.
 - `review`: selected text anchors a comment; an unsent draft remains editable.
+  Preview accepts the same comments on rendered text, highlights existing
+  ones, and activates a comment when its text is clicked.
 - `copy`: copying in Edit pastes as Markdown into plain-text targets (inline
   Markdown for part of a block, the file's source for the whole document) and
   as formatting into rich-text targets. Preview still copies rendered text.
@@ -24,9 +30,9 @@ and the recording protocol for comparing revisions.
 - `offline`: unsaved edits remain guarded when the workspace cannot save.
 - `live-refresh`: an open file shows saves from other sessions and processes
   in place, keeping the caret; unsaved edits raise a conflict instead.
-- `large-files`: files above 256 KiB open in Preview, and Edit opens editable
-  source; files above 1 MiB open directly in source. Truncated files remain
-  read-only, with full-file download available.
+- `large-files`: Markdown up to 1 MiB opens in Edit, with the rich editor's
+  offscreen blocks skipping layout; files above 1 MiB open directly in source.
+  Truncated files stay read-only, with full-file download available.
 
 ## How to get to it (user POV)
 
@@ -37,8 +43,9 @@ and the recording protocol for comparing revisions.
 - `project-files`: open Markdown from a project's Files or a ticket's uploaded
   files to view Preview or Source and comment with project permissions. Document
   editing is deferred; project files never mount the rich-text or code editor.
-  Document links follow ordinary browser behavior. In-place file/comment links
-  and project comment permalinks are deferred to a follow-up.
+  Project document links and copied project comment links open the destination
+  in the same viewer. A later-page comment link follows bounded continuation
+  reads; Retry and Load more keep further pages reachable.
 - Desktop with `workspace_direct_access` on, for a host on another machine:
   the first file opened may ask, in a native dialog, to read that host's files
   over SSH. "Not now" keeps reading through the server.
@@ -189,6 +196,11 @@ These runs do not cover every Markdown shape or establish the limits for every m
   including a word split across formatting beside a hidden URL and a plain copy,
   a bold word in an ordered-list parent followed by a nested ordered list,
   and a repeated bold word outside a table containing an escaped pipe.
+  `tests/e2e_ui/comments/test_markdown_preview_comments.py` drags across
+  rendered text spanning bold markup in Preview, saves a comment, checks its raw
+  range and painted highlight, and finds it in Edit; it also clicks a highlight
+  to activate its card. `web/src/shell/MarkdownPreviewComments.test.tsx` holds
+  the rendered-to-source mapping matrix.
   `tests/e2e_ui/comments/test_markdown_editor_comments.py::test_mixed_structures_accumulated_comments_after_autosave`
   edits the mixed fixture, waits for real autosave, then comments on every
   duplicate through the UI, selecting the nested-list parent last. It checks
@@ -216,6 +228,11 @@ These runs do not cover every Markdown shape or establish the limits for every m
   `tests/e2e_ui/files/test_markdown_editor_link_popup.py::test_editor_link_popup_opens_relative_link_from_keyboard`
   uses Alt-click to place the caret, then opens a relative file from the
   keyboard-accessible link popup.
+- `link-edit`: `tests/e2e_ui/files/test_markdown_editor_link_insert.py` links
+  selected text from the toolbar and from ⌘⇧U / Ctrl+Shift+U, inserts a link at
+  the caret, and edits then removes a link, checking each saved file. URL
+  completion, rejected schemes and the form's states are unit tests in
+  `web/src/shell/markdownLinkEdit.test.ts` and `MarkdownLinkEditor.test.tsx`.
 - `chat-link`, `offline`:
   `tests/browser_ui/files/test_file_line_navigation.py::test_citation_preserves_offline_markdown_draft_with_diff_preference`
   exercises a citation, offline editing, and the dirty-navigation guard. Its
@@ -260,12 +277,12 @@ instead of treating one comparison clip as complete feature verification.
 - Older clients can display a formatted comment on a plain literal copy.
   Refresh those tabs to load the source-map behavior; this display difference
   does not overwrite the comment's saved offsets.
-- The large-file limits use UTF-8 bytes, not JavaScript string length. Above
-  256 KiB the rich editor is unavailable regardless of the saved view preference:
-  the file opens in Preview (or source when Source is the saved preference, or a
-  comment link or line citation needs source), and Edit opens source for that
-  visit only, without changing the saved preference. Above 1 MiB, or when the
-  file is truncated, it opens in source with no Preview. The routing stays fixed
+- The large-file limits use UTF-8 bytes, not JavaScript string length. Up to
+  1 MiB Markdown opens in Edit regardless of the saved view preference, and a
+  Preview or Source pick applies to that visit only. Above 1 MiB it opens in source
+  with no mode picker; a comment link or line citation also opens source. Truncated
+  files open read-only in Edit when within 1 MiB, and in source (read-only) above it.
+  The routing stays fixed
   for that file visit so an autosave cannot replace an editor with newer unsaved
   edits. Reopen another file and return, or reload, to reassess. This is an
   initial-load guard, not a live cap on edits or external updates.
@@ -273,6 +290,9 @@ instead of treating one comparison clip as complete feature verification.
   raw-HTML parsing when the document has none, and skips layout of off-screen
   blocks; a single paragraph spanning tens of thousands of lines still parses
   slowly in GFM.
+- Preview comments come from rendered text spans tagged with raw-source
+  offsets. Math, Mermaid, images, and generated alert titles cannot anchor a
+  comment. Large-file Preview skips the tagging and keeps the switch-to-edit hint.
 - File editing uses TipTap. Chat Markdown, read-only Preview, and Source use
   different rendering paths; speeding up one does not validate the others.
 - Task-list tokenization and table-start detection bound the source passed to
@@ -285,6 +305,9 @@ instead of treating one comparison clip as complete feature verification.
   Backspace or Delete removes it. Saves keep footnotes and the final newline,
   except a reference inside bold or italic moves just outside those marks;
   reference syntax in link text stays literal, so the link is kept.
+- The link shortcut is ⌘⇧U / Ctrl+Shift+U because ⌘K opens the command
+  palette. Linux IBus may claim Ctrl+Shift+U for Unicode input; the toolbar
+  button still works there.
 - Reference-style links (`[text][label]`, `[text][]`, `[text]`) save in that
   form while their URL, title and label still match a definition; otherwise
   they save inline. Link definition lines show read-only, like footnotes.

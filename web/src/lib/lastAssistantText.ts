@@ -154,10 +154,13 @@ export function leadingSentences(text: string, count: number): string {
     .join("\n")
     .replace(/\*\*|__|`/g, "");
   const sentences = new Intl.Segmenter(undefined, { granularity: "sentence" }).segment(prose);
-  return [...sentences]
-    .slice(0, count)
-    .map(({ segment }) => segment.trim())
-    .join(" ");
+  const leading: string[] = [];
+  for (const { segment } of sentences) {
+    leading.push(segment.trim());
+    // Negative counts need every sentence for slice's relative-to-end behavior.
+    if (count >= 0 && leading.length >= count) break;
+  }
+  return leading.slice(0, count).join(" ");
 }
 
 /**
