@@ -14459,7 +14459,7 @@ async def _create_session_from_existing_agent(
 
     await asyncio.to_thread(validate_cross_user_agent, agent, user_id, artifact_store)
 
-    # Resolve once for routing, parent-family checks, permissions and terminal setup.
+    # Resolve once for routing, permissions and terminal setup.
     root_spec = None
     if agent_cache is not None:
         try:
@@ -14687,7 +14687,13 @@ async def _create_session_from_existing_agent(
                 # Non-omnigent agent (e.g. a native wrapper) — can't route
                 # harness; leave the orchestrator's choice untouched.
                 _force_auto_for_child = False
-        _reject_out_of_family_child(_parent_for_routing, selected_harness)
+        # The family check uses the bundle root even when a named worker launches.
+        family_harness = (
+            resolve_launch_harness(agent, body.harness_override, root_spec)
+            if body.sub_agent_name
+            else selected_harness
+        )
+        _reject_out_of_family_child(_parent_for_routing, family_harness)
 
     # A session that starts on Smart Routing routes the subagents it spawns.
     # Stamped here, once, so the spawn gate reads one explicit switch instead
