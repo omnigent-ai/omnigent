@@ -54,28 +54,52 @@ class ExternalGltfResourceError extends Error {
 }
 
 interface GltfDocument {
-  buffers?: { uri?: unknown }[];
-  images?: { uri?: unknown; bufferView?: unknown }[];
+  buffers?: unknown[];
+  images?: unknown[];
 }
 
-function gltfDocument(buffer: ArrayBuffer): GltfDocument {
+const GLB_MAGIC = 0x46546c67;
+const GLB_JSON_CHUNK = 0x4e4f534a;
+
+function isGlbBuffer(buffer: ArrayBuffer): boolean {
+  return buffer.byteLength >= 4 && new DataView(buffer).getUint32(0, true) === GLB_MAGIC;
+}
+
+/**
+ * Walks GLB chunks the way GLTFLoader does. It keeps the last JSON chunk it
+ * sees, so a second one would swap in a document this check never read.
+ */
+function glbJsonChunk(buffer: ArrayBuffer): Uint8Array {
   const view = new DataView(buffer);
-  let jsonBytes: Uint8Array;
-  if (buffer.byteLength >= 20 && view.getUint32(0, true) === 0x46546c67) {
-    const jsonLength = view.getUint32(12, true);
-    const jsonType = view.getUint32(16, true);
-    if (jsonType !== 0x4e4f534a || 20 + jsonLength > buffer.byteLength) {
-      throw new Error("Invalid GLB JSON chunk");
+  const contentsLength = view.getUint32(8, true) - 12;
+  let json: Uint8Array | null = null;
+  for (let index = 0; index < contentsLength;) {
+    const length = view.getUint32(12 + index, true);
+    if (view.getUint32(16 + index, true) === GLB_JSON_CHUNK) {
+      if (index !== 0) throw new Error("GLB must have exactly one JSON chunk, first");
+      json = new Uint8Array(buffer, 20, length);
     }
-    jsonBytes = new Uint8Array(buffer, 20, jsonLength);
-  } else {
-    jsonBytes = new Uint8Array(buffer);
+    index += 8 + length;
   }
-  return JSON.parse(new TextDecoder().decode(jsonBytes).replace(/^\uFEFF/, "")) as GltfDocument;
+  if (!json) throw new Error("GLB has no JSON chunk");
+  return json;
 }
 
+function gltfDocument(buffer: ArrayBuffer, isGlb: boolean): GltfDocument {
+  const jsonBytes = isGlb ? glbJsonChunk(buffer) : new Uint8Array(buffer);
+  return JSON.parse(new TextDecoder().decode(jsonBytes)) as GltfDocument;
+}
+
+// Same test as three's LoaderUtils.resolveURL. Anything else it resolves against
+// the loader path, which parseModel keeps empty.
 function isDataUri(uri: unknown): boolean {
-  return typeof uri === "string" && /^data:/i.test(uri);
+  return typeof uri === "string" && /^data:.*,.*$/i.test(uri);
+}
+
+function entryField(entry: unknown, field: string): unknown {
+  return typeof entry === "object" && entry !== null
+    ? (entry as Record<string, unknown>)[field]
+    : null;
 }
 
 /**
@@ -84,14 +108,15 @@ function isDataUri(uri: unknown): boolean {
  * Only GLB buffer 0 (the BIN chunk) and bufferView-backed images may omit one.
  */
 function assertSelfContainedGltf(buffer: ArrayBuffer, isGlb: boolean): void {
-  const document = gltfDocument(buffer);
-  const externalBuffer = (document.buffers ?? []).some(
-    (entry, index) => !isDataUri(entry.uri) && !(isGlb && index === 0 && entry.uri === undefined),
-  );
-  const externalImage = (document.images ?? []).some(
-    (entry) =>
-      !isDataUri(entry.uri) && !(entry.uri === undefined && entry.bufferView !== undefined),
-  );
+  const document = gltfDocument(buffer, isGlb);
+  const externalBuffer = (document.buffers ?? []).some((entry, index) => {
+    const uri = entryField(entry, "uri");
+    return !isDataUri(uri) && !(isGlb && index === 0 && uri === undefined);
+  });
+  const externalImage = (document.images ?? []).some((entry) => {
+    const uri = entryField(entry, "uri");
+    return !isDataUri(uri) && !(uri === undefined && entryField(entry, "bufferView") !== undefined);
+  });
   if (externalBuffer || externalImage) throw new ExternalGltfResourceError();
 }
 
@@ -139,7 +164,7 @@ export async function parseModel(
     return { object: new ThreeMFLoader().parse(buffer), stlMaterial: null };
   }
   if (format === "gltf") {
-    const isGlb = buffer.byteLength >= 4 && new DataView(buffer).getUint32(0, true) === 0x46546c67;
+    const isGlb = isGlbBuffer(buffer);
     assertSelfContainedGltf(buffer, isGlb);
     const data = isGlb ? buffer : new TextDecoder().decode(buffer);
     return new Promise((resolve, reject) => {
