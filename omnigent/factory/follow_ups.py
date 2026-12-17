@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import tarfile
+import zlib
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+import yaml
 from sqlalchemy.orm import Session
 
+from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
 from omnigent.db.envelope import EnvelopeDecodeError
 from omnigent.db.utils import now_epoch
-from omnigent.entities import MessageData
+from omnigent.entities import Agent, Conversation, MessageData
+from omnigent.errors import OmnigentError
 from omnigent.factory.board_scan import SYSTEM_ACTOR
 from omnigent.factory.ticket_store import (
     NOTIFICATION_QUEUED,
@@ -17,6 +23,8 @@ from omnigent.factory.ticket_store import (
     notification_singleton_input_id,
     notification_singleton_recipient,
 )
+from omnigent.harness_aliases import canonicalize_harness, session_harness
+from omnigent.spec.tar_utils import ExtractionError
 from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
 
 if TYPE_CHECKING:
@@ -29,17 +37,101 @@ INPUT_MAX_AGE_SECONDS = 5 * 60
 RECENT_INPUT_ITEMS = 32
 
 
+@dataclass(frozen=True)
+class InputSource:
+    """A resolved launch binding, rechecked before using its delivery evidence."""
+
+    conversation: Conversation
+    agent: Agent
+
+
+def prepare_input_source(factory: FactoryRuntime, caller: FactoryCaller) -> InputSource | None:
+    """Only the known persisted-before-execution input path can supply proof."""
+    if caller.source_session_id is None or factory.conversation_store is None:
+        return None
+    source = caller.source_conversation or factory.conversation_store.get_conversation(
+        caller.source_session_id
+    )
+    if (
+        source is None
+        or source.agent_id is None
+        or source.labels.get(WRAPPER_LABEL_KEY)
+        or factory.agent_store is None
+    ):
+        return None
+    agent = factory.agent_store.get(source.agent_id)
+    if agent is None:
+        return None
+    spec = None
+    if source.harness_override is None or source.sub_agent_name:
+        if factory.agent_cache is None:
+            return None
+        from omnigent.runtime.workflow import _find_spec_by_name
+
+        try:
+            spec = factory.agent_cache.load_spec(
+                agent.id, agent.bundle_location, expand_env=agent.operator_authored
+            )
+        except (
+            OmnigentError,
+            ExtractionError,
+            tarfile.TarError,
+            zlib.error,
+            EOFError,
+            yaml.YAMLError,
+            KeyError,
+            ValueError,
+            ImportError,
+            OSError,
+        ):
+            return None
+        if source.sub_agent_name:
+            spec = _find_spec_by_name(spec, source.sub_agent_name)
+            if spec is None:
+                return None
+    harness = canonicalize_harness(session_harness(source, spec))
+    return InputSource(source, agent) if harness == "openai-agents" else None
+
+
+def _same_input_source(
+    factory: FactoryRuntime, caller: FactoryCaller, prepared: InputSource
+) -> bool:
+    source = caller.source_conversation
+    previous = prepared.conversation
+    if (
+        source is None
+        or source.id != previous.id
+        or source.agent_id != previous.agent_id
+        or source.harness_override != previous.harness_override
+        or source.sub_agent_name != previous.sub_agent_name
+        or source.labels.get(WRAPPER_LABEL_KEY)
+        or factory.agent_store is None
+    ):
+        return False
+    agent = factory.agent_store.get(prepared.agent.id)
+    return agent is not None and (
+        agent.version,
+        agent.bundle_location,
+        agent.operator_authored,
+    ) == (prepared.agent.version, prepared.agent.bundle_location, prepared.agent.operator_authored)
+
+
 def verified_source_event(
     factory: FactoryRuntime,
     caller: FactoryCaller,
     source: Ticket,
     event_id: str,
     session: Session,
+    prepared: InputSource,
 ) -> bool:
     """Require a settled digest with no subsequent user input in a bounded history."""
     recipient = caller.source_session_id
     conversations = factory.conversation_store
-    if recipient is None or conversations is None:
+    if (
+        recipient is None
+        or conversations is None
+        or not _same_input_source(factory, caller, prepared)
+    ):
         return False
     try:
         event = factory.tickets.get_event(source.project_id, source.id, event_id, session=session)
@@ -71,6 +163,8 @@ def verified_source_event(
             recipient, limit=RECENT_INPUT_ITEMS, order="desc", include_pending=True
         )
         for item in recent.data:
+            if item.type in ("slash_command", "terminal_command"):
+                return False
             if item.type == "message":
                 if not isinstance(item.data, MessageData):
                     return False

@@ -23,6 +23,7 @@ from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_
 from omnigent.server import github_pr_status
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 from omnigent.server.feature_flags import resolve_feature_flags
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.access import Grant, Page
 from tests._helpers.factory_followups import saved_ticket_digest
 
@@ -230,6 +231,9 @@ async def test_follow_up_uses_source_owner_with_fresh_approvals(board: Any, db_u
     await call("POST", f"/{source['id']}/owner", owner_id=BOB, expected_owner_id=ALICE)
     board.app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
     agent = _from_agent(db_uri, ALICE)
+    SqlAlchemyConversationStore(db_uri).update_conversation(
+        agent[ORCHESTRATION_SOURCE_HEADER], harness_override="openai-agents"
+    )
     source_event, _ = saved_ticket_digest(
         board.factory,
         board.project,
@@ -310,6 +314,9 @@ async def test_follow_up_uses_source_owner_with_fresh_approvals(board: Any, db_u
 
     # Automatic work on an owner-owned source follows that owner, irrespective of audit actor.
     automatic_agent = _from_agent(db_uri, BOB)
+    SqlAlchemyConversationStore(db_uri).update_conversation(
+        automatic_agent[ORCHESTRATION_SOURCE_HEADER], harness_override="openai-agents"
+    )
     automatic_event, _ = saved_ticket_digest(
         board.factory,
         board.project,

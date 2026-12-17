@@ -903,6 +903,57 @@ async def test_saved_inputs_are_delivered_with_the_access_projects_confer(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "ordered",
+        "native_spec",
+        "native_override",
+        "wrapper",
+        "unknown",
+        "missing_child",
+        "unreadable_child",
+        "corrupt_child",
+    ],
+)
+async def test_follow_up_input_source_requires_a_known_ordered_harness(
+    db_uri: str, client_for: Any, case: str
+) -> None:
+    from omnigent._wrapper_labels import CODEX_NATIVE_WRAPPER_VALUE, WRAPPER_LABEL_KEY
+    from omnigent.factory.access import FactoryCaller
+    from omnigent.factory.follow_ups import prepare_input_source
+
+    app, client = client_for("factory")
+    agent = await create_test_agent(
+        client,
+        executor={
+            "type": "omnigent",
+            "config": {"harness": "codex-native" if case == "native_spec" else "openai-agents"},
+        },
+    )
+    project_id = (await client.post("/v1/projects", json={"name": "Input boundary"})).json()["id"]
+    project = app.state.factory.settings.update(
+        project_id, actor_user_id=None, changes={"enabled": True}
+    )
+    if case == "unreadable_child":
+        app.state.factory.agent_store.update(agent["id"], bundle_location="missing-bundle")
+    elif case == "corrupt_child":
+        app.state.factory.artifact_store.put("corrupt-bundle", b"not an agent archive")
+        app.state.factory.agent_store.update(agent["id"], bundle_location="corrupt-bundle")
+    source = SqlAlchemyConversationStore(db_uri).create_conversation(
+        agent_id=None if case == "unknown" else agent["id"],
+        project_id=project_id,
+        harness_override="codex-native" if case == "native_override" else None,
+        sub_agent_name="missing"
+        if case in ("missing_child", "unreadable_child", "corrupt_child")
+        else None,
+        labels={WRAPPER_LABEL_KEY: CODEX_NATIVE_WRAPPER_VALUE} if case == "wrapper" else {},
+    )
+    caller = FactoryCaller(None, project, LEVEL_EDIT, source.id)
+    assert (prepare_input_source(app.state.factory, caller) is not None) == (case == "ordered")
+
+
+@pytest.mark.asyncio
 async def test_dispatched_ticket_digest_can_attribute_a_follow_up(
     db_uri: str, client_for: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -921,7 +972,9 @@ async def test_dispatched_ticket_digest_can_attribute_a_follow_up(
     app, client = client_for("factory")
     factory = app.state.factory
     store = SqlAlchemyConversationStore(db_uri)
-    agent = await create_test_agent(client)
+    agent = await create_test_agent(
+        client, executor={"type": "omnigent", "config": {"harness": "openai-agents"}}
+    )
     project_id = (await client.post("/v1/projects", json={"name": "Follow-up board"})).json()["id"]
     project = factory.settings.update(project_id, actor_user_id=None, changes={"enabled": True})
     author = "editor@example.test"

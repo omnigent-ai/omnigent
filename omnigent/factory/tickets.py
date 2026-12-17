@@ -935,6 +935,13 @@ def create_ticket(
         created["source_ticket_id"] = source_id
     current = caller
     current_reads: _Reads | None = None
+    from omnigent.factory.follow_ups import prepare_input_source, verified_source_event
+
+    input_source = (
+        prepare_input_source(factory, caller)
+        if source_id is not None and attribution == "source_owner" and event_id is not None
+        else None
+    )
 
     def settle_creation(requester: str | None, reads: _Reads) -> list[tuple[str, dict[str, Any]]]:
         settled = _settle(
@@ -974,12 +981,11 @@ def create_ticket(
         source = factory.tickets.get_ticket(caller.project.id, source_id, session=session)
         if source is None:
             raise _ticket_not_found()
-        from omnigent.factory.follow_ups import verified_source_event
-
         automatic = (
             attribution == "source_owner"
             and event_id is not None
-            and verified_source_event(factory, current, source, event_id, session)
+            and input_source is not None
+            and verified_source_event(factory, current, source, event_id, session, input_source)
         )
         audit = {"follow_up_for": "source_owner" if automatic else "caller"}
         if automatic:

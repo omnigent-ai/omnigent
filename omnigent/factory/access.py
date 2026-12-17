@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from fastapi import Request
 from sqlalchemy.orm import Session
@@ -66,6 +66,7 @@ class FactoryCaller:
     source_session_id: str | None = None
     level_cap: int | None = None
     authority: FactoryAuthority | None = None
+    source_conversation: Conversation | None = field(default=None, compare=False, repr=False)
 
     @property
     def principal_id(self) -> str | None:
@@ -142,7 +143,7 @@ def agent_caller(
     if level_cap is not None:
         level = min(level, level_cap)
     return FactoryCaller(
-        user_id, project, level, source_session_id, level_cap, FactoryAuthority(principal)
+        user_id, project, level, source_session_id, level_cap, FactoryAuthority(principal), source
     )
 
 

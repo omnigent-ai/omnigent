@@ -30,6 +30,7 @@ from omnigent.factory.ticket_store import (
     TicketStoreError,
 )
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
+from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.access import DefaultProjectAccessProvider
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
@@ -1092,7 +1093,7 @@ def test_ticket_event_owner_context_preserves_author_and_snapshot(service: Any) 
     }
 
 
-@pytest.mark.parametrize("change", ["owner", "unowned", "access", "missing"])
+@pytest.mark.parametrize("change", ["owner", "unowned", "access", "missing", "harness", "bundle"])
 def test_follow_up_resolves_source_and_authority_in_write_transaction(
     service: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, change: str
 ) -> None:
@@ -1103,8 +1104,16 @@ def test_follow_up_resolves_source_and_authority_in_write_transaction(
     shares = SqlProjectShareProvider(db_uri)
     shares.grant(owner.project, collaborator, LEVEL_EDIT, actor=ALICE)
     session = uuid.uuid4().hex
+    agents = SqlAlchemyAgentStore(db_uri)
+    agent = agents.create(
+        agent_id=uuid.uuid4().hex, name="Follow-up worker", bundle_location="bundle"
+    )
+    monkeypatch.setattr(factory, "agent_store", agents)
     SqlAlchemyConversationStore(db_uri).create_conversation(
-        conversation_id=session, project_id=owner.project.id
+        conversation_id=session,
+        project_id=owner.project.id,
+        agent_id=agent.id,
+        harness_override="openai-agents",
     )
     caller = replace(owner, user_id=collaborator, level=LEVEL_EDIT, source_session_id=session)
     monkeypatch.setattr(factory, "_session_owner", lambda _conversation: collaborator)
@@ -1126,6 +1135,12 @@ def test_follow_up_resolves_source_and_authority_in_write_transaction(
         changed = True
         if change == "access":
             shares.grant(owner.project, collaborator, LEVEL_READ, actor=ALICE)
+        elif change == "harness":
+            SqlAlchemyConversationStore(db_uri).update_conversation(
+                caller.source_session_id, harness_override="codex-native"
+            )
+        elif change == "bundle":
+            agents.update(agent.id, bundle_location="replacement-bundle")
         else:
             with factory.tickets._engine.begin() as connection:
                 query = (
@@ -1139,7 +1154,7 @@ def test_follow_up_resolves_source_and_authority_in_write_transaction(
 
     sa.event.listen(factory.tickets._engine, "checkout", changed_before_write)
     try:
-        if change in ("owner", "unowned"):
+        if change in ("owner", "unowned", "harness", "bundle"):
             result = tickets.create_ticket(
                 factory,
                 caller,
@@ -1151,7 +1166,7 @@ def test_follow_up_resolves_source_and_authority_in_write_transaction(
             assert (
                 result["requested_by"]
                 == result["owner_id"]
-                == (collaborator if change == "owner" else None)
+                == (None if change == "unowned" else collaborator)
             )
         else:
             with pytest.raises(OmnigentError) as raised:
@@ -1197,6 +1212,8 @@ def test_follow_up_resolves_source_and_authority_in_write_transaction(
         "later_assistant",
         "window_boundary",
         "window_exhausted",
+        "slash_input",
+        "terminal_input",
     ],
 )
 def test_follow_up_requires_reserved_recent_delivery(
@@ -1204,6 +1221,7 @@ def test_follow_up_requires_reserved_recent_delivery(
 ) -> None:
     from omnigent.db.db_models import SqlConversationItem
     from omnigent.entities import MessageData, NewConversationItem
+    from omnigent.entities.conversation import SlashCommandData, TerminalCommandData
     from omnigent.factory import follow_ups
     from omnigent.factory.board_scan import SYSTEM_ACTOR
     from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
@@ -1215,7 +1233,17 @@ def test_follow_up_requires_reserved_recent_delivery(
     SqlProjectShareProvider(db_uri).grant(owner.project, collaborator, LEVEL_EDIT, actor=ALICE)
     conversations = SqlAlchemyConversationStore(db_uri)
     recipient = uuid.uuid4().hex
-    conversations.create_conversation(conversation_id=recipient, project_id=owner.project.id)
+    agents = SqlAlchemyAgentStore(db_uri)
+    agent = agents.create(
+        agent_id=uuid.uuid4().hex, name="Follow-up worker", bundle_location="bundle"
+    )
+    monkeypatch.setattr(factory, "agent_store", agents)
+    conversations.create_conversation(
+        conversation_id=recipient,
+        project_id=owner.project.id,
+        agent_id=agent.id,
+        harness_override="openai-agents",
+    )
     monkeypatch.setattr(factory, "_session_owner", lambda _conversation: collaborator)
     caller = replace(owner, user_id=collaborator, level=LEVEL_EDIT, source_session_id=recipient)
     actor = EventActor(user_id=collaborator, session_id=uuid.uuid4().hex)
@@ -1276,6 +1304,20 @@ def test_follow_up_requires_reserved_recent_delivery(
                     created_by=actor.user_id,
                 )
                 for _ in range(count)
+            ],
+        )
+    if case in ("slash_input", "terminal_input"):
+        conversations.append(
+            recipient,
+            [
+                NewConversationItem(
+                    type="slash_command" if case == "slash_input" else "terminal_command",
+                    response_id="subsequent-turn",
+                    data=SlashCommandData(agent="agent", name="skill", arguments="")
+                    if case == "slash_input"
+                    else TerminalCommandData(kind="input", input="pwd"),
+                    created_by=actor.user_id,
+                )
             ],
         )
     if case == "different_actor":
