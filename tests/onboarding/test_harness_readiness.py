@@ -3,24 +3,36 @@
 from __future__ import annotations
 
 import logging
+import os
+import shlex
 import subprocess
 import threading
 from collections import Counter
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 import yaml
 
 import omnigent.onboarding.harness_install as hi
 from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES
-from omnigent.harness_availability import HARNESS_BINARY_MISSING, HARNESS_VERSION_TOO_LOW
+from omnigent.harness_availability import (
+    HARNESS_BINARY_MISSING,
+    HARNESS_CLI_UNRESPONSIVE,
+    HARNESS_NEEDS_AUTH,
+    HARNESS_TMUX_UNAVAILABLE,
+    HARNESS_VERSION_TOO_LOW,
+    HarnessAvailability,
+)
 from omnigent.onboarding.harness_readiness import (
     _READINESS_PROBE_MAX_WORKERS,
     _binary_availability_reason,
     _databricks_credential_source,
+    _with_tmux_requirement,
     configured_harness_map,
     harness_is_configured,
 )
+from tests.budgets import budget
 
 
 @pytest.fixture(autouse=True)
@@ -101,6 +113,28 @@ def _isolate_cli_credentials(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) ->
     monkeypatch.delenv("OMNIGENT_PI_PATH", raising=False)
     monkeypatch.delenv("HARNESS_PI_PATH", raising=False)
     monkeypatch.setattr(platform, "_cli_fallback_dirs", lambda: ())
+    # Native readiness also requires tmux; pin a supported one ahead of the
+    # host's so these verdicts don't depend on whether the machine has tmux.
+    tmux_dir = tmp_path / "tmux-bin"
+    _write_fake_executable(tmux_dir, "tmux", "tmux 3.6a")
+    monkeypatch.setenv("PATH", f"{tmux_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+
+
+def _write_fake_executable(directory: Path, name: str, output: str | None) -> Path:
+    """Write an executable shell script that prints *output* and exits 0.
+
+    :param directory: Directory to create the script in, e.g. a test PATH entry.
+    :param name: Executable name, e.g. ``"tmux"`` or ``"devin"``.
+    :param output: Line printed on every invocation, e.g. ``"tmux 3.2"``;
+        ``None`` prints nothing.
+    :returns: Path of the written script.
+    """
+    directory.mkdir(parents=True, exist_ok=True)
+    script = directory / name
+    body = f"printf '%s\\n' {shlex.quote(output)}\n" if output is not None else ""
+    script.write_text(f"#!/bin/sh\n{body}exit 0\n")
+    script.chmod(0o755)
+    return script
 
 
 def _all_clis_installed(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -116,6 +150,9 @@ def _all_clis_installed(monkeypatch: pytest.MonkeyPatch) -> None:
     # satisfying version so tests that simply need "binary present" are not
     # tripped up by an unexpected subprocess probe.
     def _stub_run(argv: list[str], **k: object) -> subprocess.CompletedProcess[str]:
+        if argv == ["/usr/bin/tmux", "-V"]:
+            # Native harnesses also need a supported tmux on the same PATH.
+            return subprocess.CompletedProcess(args=argv, returncode=0, stdout="tmux 3.6a\n")
         if len(argv) >= 2 and argv[1] == "--version":
             # OpenCode's declared range is [2.0.0, 3.0.0); Cursor uses calendar
             # versions and needs a build after 2026-06-01; everything else is
@@ -134,6 +171,7 @@ def _all_clis_installed(monkeypatch: pytest.MonkeyPatch) -> None:
             return subprocess.CompletedProcess(args=argv, returncode=1, stdout="", stderr="")
         raise AssertionError(f"unexpected subprocess during readiness tests: {argv!r}")
 
+    monkeypatch.setattr(hi, "run_isolated", _stub_run)
     monkeypatch.setattr(hi.subprocess, "run", _stub_run)
     # Auth-aware native harnesses (now including Cursor native) check login state
     # in the picker map. Treat them as logged in when the test just needs
@@ -261,7 +299,7 @@ def test_pi_readiness_uses_selected_executable(
         assert argv == ["/test/selected/pi", "--version"]
         return subprocess.CompletedProcess(argv, 0, stdout=selected_version or "", stderr="")
 
-    monkeypatch.setattr(hi.subprocess, "run", version_probe)
+    monkeypatch.setattr(hi, "run_isolated", version_probe)
     assert _binary_availability_reason("pi") == expected
     assert hi.harness_cli_version_satisfies("pi") is (expected is True)
     version, _range = hi.harness_cli_version("pi")
@@ -270,6 +308,55 @@ def test_pi_readiness_uses_selected_executable(
         assert harness_is_configured(harness) is (expected is True)
     for harness in ("pi", "pi-native"):
         assert (hi.missing_harness_cli(harness) is None) is (expected is True)
+
+
+@pytest.mark.parametrize(
+    "skip_env,binary,expected",
+    [
+        (None, "/usr/bin/opencode", HARNESS_VERSION_TOO_LOW),
+        ("1", "/usr/bin/opencode", True),
+        ("1", None, HARNESS_BINARY_MISSING),
+    ],
+)
+def test_opencode_skip_version_check_admits_newer_cli(
+    monkeypatch: pytest.MonkeyPatch,
+    skip_env: str | None,
+    binary: str | None,
+    expected: bool | str,
+) -> None:
+    """The skip env var only waives the range; a missing CLI is still missing."""
+    if skip_env is None:
+        monkeypatch.delenv("OMNIGENT_OPENCODE_SKIP_VERSION_CHECK", raising=False)
+    else:
+        monkeypatch.setenv("OMNIGENT_OPENCODE_SKIP_VERSION_CHECK", skip_env)
+    monkeypatch.setattr(hi.shutil, "which", lambda name: binary)
+
+    def version_probe(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(argv, 0, stdout="opencode v2.3.0\n", stderr="")
+
+    monkeypatch.setattr(hi, "run_isolated", version_probe)
+    assert _binary_availability_reason(hi.OPENCODE_KEY) == expected
+
+
+def test_unanswered_pi_version_probe_is_not_reported_as_outdated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A resolvable Pi launcher that never answers ``--version`` is not an outdated CLI."""
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    launcher = bindir / "pi"
+    launcher.write_text("#!/bin/sh\nprintf 'Workspace URL > '\nexec sleep 600\n")
+    launcher.chmod(0o755)
+    monkeypatch.delenv("OMNIGENT_PI_PATH", raising=False)
+    monkeypatch.delenv("HARNESS_PI_PATH", raising=False)
+    monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr("omnigent.onboarding.harness_readiness.READINESS_CLI_PROBE_TIMEOUT_S", 2.0)
+
+    assert hi.harness_cli_binary(hi.PI_KEY) == str(launcher)
+    result = configured_harness_map()
+    for harness in ("pi", "pi-native", "native-pi"):
+        assert result[harness] == HARNESS_CLI_UNRESPONSIVE, f"{harness}: {result[harness]!r}"
+    assert harness_is_configured("pi-native") is True
 
 
 def test_auth_aware_native_harness_reports_binary_missing(
@@ -451,6 +538,7 @@ def test_configured_harness_map_covers_all_spellings(
         "codex",
         "codex-native",
         "native-codex",
+        "genie",
         "openai-agents",
         "openai-agents-sdk",
         "open-responses",
@@ -579,10 +667,12 @@ def test_configured_harness_map_gates_only_cli_harnesses(
     # this group — it is now auth-aware like the other native CLI harnesses, so
     # its missing binary surfaces as ``"binary-missing"`` too. Pi is also here —
     # it reports the credential axis (no CLI login; its credential is a provider).
+    # Genie is binary-gated like codex (but with the genie binary, not codex's).
     for missing in (
         "codex",
         "codex-native",
         "native-codex",
+        "genie",
         "claude-native",
         "native-claude",
         "opencode-native",
@@ -612,6 +702,36 @@ def test_copilot_ready_via_gh_cli_login_without_stored_token(
     assert configured_harness_map()["copilot"] is True
 
 
+def test_copilot_ready_via_default_databricks_provider(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A default Databricks provider makes copilot ready without a GitHub token."""
+    _all_clis_installed(monkeypatch)
+    assert configured_harness_map()["copilot"] is False
+
+    (tmp_path / "config.yaml").write_text(
+        yaml.safe_dump(
+            {"providers": {"dbx": {"kind": "databricks", "profile": "ws", "default": True}}}
+        )
+    )
+    assert configured_harness_map()["copilot"] is True
+
+
+def test_copilot_ready_via_databricks_workspace_profile(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A credentialed Databricks profile lets a spec route copilot through the gateway."""
+    import omnigent.onboarding.databricks_config as _dbc
+
+    _all_clis_installed(monkeypatch)
+    assert configured_harness_map()["copilot"] is False
+
+    databrickscfg = tmp_path / "databrickscfg"
+    databrickscfg.write_text("[ws]\nhost = https://workspace.example.com\ntoken = fixture\n")
+    monkeypatch.setattr(_dbc, "_DATABRICKSCFG_PATH", databrickscfg)
+    assert configured_harness_map()["copilot"] is True
+
+
 def test_configured_harness_map_all_true_with_clis(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -623,8 +743,9 @@ def test_configured_harness_map_all_true_with_clis(
     (token-gated) by a ``GH_TOKEN``, antigravity-native (binary + credential
     gated) by a detected Gemini OAuth credential, kimi (binary + credential
     gated) by a detected ``kimi login`` credential or a Kimi API key in
-    ``~/.kimi-code/config.toml``, and the generic ACP harness (config-gated) by
-    a registered agent — so nothing is reported unconfigured.
+    ``~/.kimi-code/config.toml``, genie (binary + onboarding gated) by its own
+    onboarding, and the generic ACP harness (config-gated) by a registered agent
+    — so nothing is reported unconfigured.
     """
     import omnigent.onboarding.gemini_auth as _ga
     import omnigent.onboarding.kimi_auth as _ka
@@ -645,6 +766,8 @@ def test_configured_harness_map_all_true_with_clis(
     monkeypatch.setattr(
         "omnigent.onboarding.harness_readiness._family_provider_configured", lambda _h: True
     )
+    # genie (binary + onboarding gated) reads its own config.
+    monkeypatch.setattr("omnigent.onboarding.harness_install.genie_onboarded", lambda: True)
     # Supply a real entry so generic and per-slug ACP readiness are true.
     from omnigent.onboarding.acp_auth import AcpAgentEntry
 
@@ -755,10 +878,128 @@ def test_configured_harness_map_probes_codex_readiness_once(
     assert result["native-codex"] == "needs-auth"
 
 
+def test_genie_readiness_never_shares_the_codex_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A missing genie binary must not mark Codex unavailable, or vice versa.
+
+    The readiness map caches every codex-family spelling under one key probed
+    with whichever spelling it meets first, so genie must stay out of it.
+    """
+    from omnigent.onboarding import harness_readiness
+
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.main._codex_auth_unavailable_reason",
+        lambda: None,
+    )
+    monkeypatch.setattr(
+        harness_readiness,
+        "_binary_availability_reason",
+        lambda key: "binary-missing" if key == "genie" else True,
+    )
+
+    result = configured_harness_map()
+
+    assert harness_readiness._is_codex_family_harness("genie") is False
+    assert result["genie"] == "binary-missing"
+    assert result["codex"] is True
+    assert result["codex-native"] is True
+
+
+@pytest.mark.parametrize(
+    ("genie_config", "expected"),
+    [
+        (None, "needs-auth"),
+        ("[features]\nweb_search = false\n", "needs-auth"),
+        ('model_provider = "databricks"\n', True),
+        ("model_provider = [not toml\n", "needs-auth"),
+    ],
+    ids=["no-config", "not-onboarded", "onboarded", "unreadable"],
+)
+def test_genie_picker_readiness_follows_genie_onboarding(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    genie_config: str | None,
+    expected: object,
+) -> None:
+    """An installed genie reads ready once its own onboarding chose a provider.
+
+    An Omnigent provider does not count: genie never uses one.
+    """
+    import yaml
+
+    from omnigent.onboarding import harness_readiness
+
+    monkeypatch.setattr(harness_readiness, "_binary_availability_reason", lambda key: True)
+    (tmp_path / "config.yaml").write_text(
+        yaml.safe_dump(
+            {"providers": {"dbx": {"kind": "databricks", "default": True, "profile": "dbx"}}}
+        )
+    )
+    genie_home = tmp_path / "genie-home"
+    genie_home.mkdir()
+    if genie_config is not None:
+        (genie_home / "config.toml").write_text(genie_config)
+    monkeypatch.setenv("GENIE_HOME", str(genie_home))
+
+    assert configured_harness_map()["genie"] == expected
+
+
+@pytest.mark.parametrize(("override", "expected"), [(False, "binary-missing"), (True, True)])
+def test_genie_readiness_honors_the_genie_path_override(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, override: bool, expected: object
+) -> None:
+    """A genie selected with ``OMNIGENT_GENIE_PATH`` off ``PATH`` reads ready."""
+    genie = tmp_path / "opt" / "genie"
+    genie.parent.mkdir()
+    genie.write_text("#!/bin/sh\n")
+    genie.chmod(0o755)
+    empty_path = tmp_path / "empty-path"
+    empty_path.mkdir()
+    monkeypatch.setenv("PATH", str(empty_path))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
+    monkeypatch.delenv("HARNESS_GENIE_PATH", raising=False)
+    if override:
+        monkeypatch.setenv("OMNIGENT_GENIE_PATH", str(genie))
+    else:
+        monkeypatch.delenv("OMNIGENT_GENIE_PATH", raising=False)
+    genie_home = tmp_path / "genie-home"
+    genie_home.mkdir()
+    (genie_home / "config.toml").write_text('model_provider = "databricks"\n')
+    monkeypatch.setenv("GENIE_HOME", str(genie_home))
+
+    assert configured_harness_map()["genie"] == expected
+
+
+@pytest.mark.parametrize(("installed", "expected"), [(False, False), (True, True)])
+def test_genie_quick_probe_agrees_with_picker_map(
+    monkeypatch: pytest.MonkeyPatch, installed: bool, expected: bool
+) -> None:
+    """``harness_is_configured`` gates genie on its binary, like the picker map.
+
+    The host's readiness loop re-probes unavailable harnesses with
+    ``harness_is_configured``; if it said True while the map said
+    "binary-missing", every tick looked like a fresh install and forced a
+    full readiness refresh.
+    """
+    from omnigent.onboarding import harness_readiness
+
+    monkeypatch.setattr(
+        harness_readiness,
+        "_binary_availability_reason",
+        lambda key: True if installed else "binary-missing",
+    )
+
+    assert harness_readiness.harness_is_configured("genie") is expected
+
+
 def test_configured_harness_map_runs_independent_probes_concurrently(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Independent readiness probes overlap without duplicating aliases."""
+    import omnigent.onboarding.harness_readiness as readiness
+
+    executor = Mock(wraps=readiness.ThreadPoolExecutor)
+    monkeypatch.setattr(readiness, "ThreadPoolExecutor", executor)
     lock = threading.Lock()
     release = threading.Event()
     active = 0
@@ -771,9 +1012,9 @@ def test_configured_harness_map_runs_independent_probes_concurrently(
             calls[canonical] += 1
             active += 1
             max_active = max(max_active, active)
-            if active >= _READINESS_PROBE_MAX_WORKERS:
+            if active >= 2:
                 release.set()
-        if not release.wait(timeout=1.0):
+        if not release.wait(timeout=budget(30.0)):
             raise AssertionError("readiness probes did not overlap")
         with lock:
             active -= 1
@@ -785,11 +1026,17 @@ def test_configured_harness_map_runs_independent_probes_concurrently(
         "omnigent.onboarding.harness_readiness._harness_availability",
         _availability,
     )
+    # tmux shares the pool; its subprocess latency must not hold a probe slot.
+    monkeypatch.setattr(
+        "omnigent.onboarding.harness_readiness.tmux_unavailable_reason", lambda: None
+    )
 
     result = configured_harness_map()
 
     assert result
-    assert max_active == _READINESS_PROBE_MAX_WORKERS
+    assert 2 <= max_active <= _READINESS_PROBE_MAX_WORKERS
+    assert executor.call_count == 1
+    assert executor.call_args.kwargs["max_workers"] == _READINESS_PROBE_MAX_WORKERS
     assert all(count == 1 for count in calls.values())
     assert result["claude-native"] is False
     assert result["native-claude"] is True
@@ -914,6 +1161,35 @@ def test_configured_harness_map_reports_version_too_low_for_outdated_clis(
         )
 
 
+def test_timed_out_version_probe_reports_cli_unresponsive_and_passes_launch_gates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A resolved CLI whose ``--version`` times out is neither outdated nor missing."""
+    _all_clis_installed(monkeypatch)
+    answered_run = hi.run_isolated
+
+    def _hanging_version(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if argv[1:] == ["--version"]:
+            raise subprocess.TimeoutExpired(argv, kwargs.get("timeout"))
+        return answered_run(argv, **kwargs)
+
+    monkeypatch.setattr(hi, "run_isolated", _hanging_version)
+    result = configured_harness_map()
+    for harness in (
+        "pi",
+        "pi-native",
+        "claude-native",
+        "codex",
+        "opencode-native",
+        "cursor-native",
+        "kiro-native",
+    ):
+        assert result[harness] == HARNESS_CLI_UNRESPONSIVE, f"{harness}: {result[harness]!r}"
+        assert harness_is_configured(harness) is True, harness
+        assert hi.missing_harness_cli(harness) is None, harness
+    assert hi.harness_cli_installed(hi.PI_KEY) is False
+
+
 def test_antigravity_native_requires_credential(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -931,12 +1207,35 @@ def test_antigravity_native_requires_credential(
     assert harness_is_configured("native-antigravity") is True
 
 
+def test_unanswered_version_probe_still_requires_antigravity_credential(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A missing credential blocks even when the ``agy --version`` probe times out."""
+    import omnigent.onboarding.gemini_auth as _ga
+
+    _all_clis_installed(monkeypatch)
+    answered_run = hi.run_isolated
+
+    def _hanging_version(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if argv[1:] == ["--version"]:
+            raise subprocess.TimeoutExpired(argv, kwargs.get("timeout"))
+        return answered_run(argv, **kwargs)
+
+    monkeypatch.setattr(hi, "run_isolated", _hanging_version)
+    monkeypatch.setattr(_ga, "gemini_login_detected", lambda: False)
+    assert configured_harness_map()["antigravity-native"] is False
+    assert harness_is_configured("antigravity-native") is False
+    monkeypatch.setattr(_ga, "gemini_login_detected", lambda: True)
+    assert configured_harness_map()["antigravity-native"] == HARNESS_CLI_UNRESPONSIVE
+    assert harness_is_configured("antigravity-native") is True
+
+
 def test_claude_ready_via_managed_gateway_without_provider_or_cli_login(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Claude reads ready from its own managed-settings gateway alone.
 
-    The enterprise state (`isaac configure claude`): nothing in omnigent's
+    The enterprise state (a Claude setup): nothing in omnigent's
     config, no subscription login the probe can see, but Claude Code's managed
     settings pin a Unity Gateway + apiKeyHelper and the CLI applies them itself.
     This is the exact "Claude Code isn't configured on <host>" dead end — the
@@ -1571,3 +1870,116 @@ def test_antigravity_sdk_readiness_keys_off_gemini_credential(
         )
     )
     assert configured_harness_map()["antigravity"] is True
+
+
+def _isolated_cli_path(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """Point PATH at one empty directory holding a fake ``devin`` CLI.
+
+    Devin has no version floor or login probe, so its native harness is ready
+    from binary presence alone and only tmux can change its verdict.
+
+    :returns: The PATH directory, for adding or replacing a fake ``tmux``.
+    """
+    bin_dir = tmp_path / "isolated-bin"
+    _write_fake_executable(bin_dir, "devin", "devin 1.0.0")
+    monkeypatch.setenv("PATH", str(bin_dir))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-anthropic-key")
+    return bin_dir
+
+
+@pytest.mark.parametrize(
+    ("tmux_output", "expected"),
+    [
+        pytest.param(None, HARNESS_TMUX_UNAVAILABLE, id="missing"),
+        pytest.param("tmux 3.2", HARNESS_TMUX_UNAVAILABLE, id="too-old"),
+        pytest.param("tmux next", HARNESS_TMUX_UNAVAILABLE, id="unparseable"),
+        pytest.param("tmux 3.3", True, id="minimum"),
+        pytest.param("tmux 3.6a", True, id="suffixed"),
+    ],
+)
+def test_native_readiness_requires_supported_tmux(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    tmux_output: str | None,
+    expected: bool | str,
+) -> None:
+    """A native harness with a usable CLI reports tmux-unavailable until tmux works."""
+    bin_dir = _isolated_cli_path(monkeypatch, tmp_path)
+    if tmux_output is not None:
+        _write_fake_executable(bin_dir, "tmux", tmux_output)
+
+    result = configured_harness_map()
+
+    assert result["devin-native"] == expected
+    assert result["native-devin"] == expected
+    # Non-native harnesses never launch tmux, so their verdicts are unaffected.
+    assert result["claude-sdk"] is True
+    assert result["claude"] is True
+    # A missing vendor CLI keeps precedence so its installer is still offered.
+    assert result["codex-native"] == HARNESS_BINARY_MISSING
+    assert result["codex"] == HARNESS_BINARY_MISSING
+    # The launch gate stays binary-only; the runner's tmux preflight owns that error.
+    assert harness_is_configured("devin-native") is True
+
+
+@pytest.mark.parametrize(
+    "availability",
+    [HARNESS_NEEDS_AUTH, HARNESS_BINARY_MISSING, HARNESS_VERSION_TOO_LOW, False],
+)
+def test_tmux_requirement_keeps_every_state_but_ready(availability: HarnessAvailability) -> None:
+    """Sign-in and CLI problems keep their own state, so the UI still shows what to fix first."""
+    assert _with_tmux_requirement("devin-native", availability, tmux_usable=False) == availability
+    assert (
+        _with_tmux_requirement("devin-native", True, tmux_usable=False) == HARNESS_TMUX_UNAVAILABLE
+    )
+
+
+@pytest.mark.parametrize("broken_tmux", [None, "tmux 3.2"], ids=["missing", "too-old"])
+def test_native_readiness_recovers_when_tmux_is_repaired(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    broken_tmux: str | None,
+) -> None:
+    """A tmux placed in an existing PATH directory is picked up on the next probe."""
+    bin_dir = _isolated_cli_path(monkeypatch, tmp_path)
+    if broken_tmux is not None:
+        _write_fake_executable(bin_dir, "tmux", broken_tmux)
+    assert configured_harness_map()["devin-native"] == HARNESS_TMUX_UNAVAILABLE
+
+    _write_fake_executable(bin_dir, "tmux", "tmux 3.4")
+
+    assert configured_harness_map()["devin-native"] is True
+
+
+def test_configured_harness_map_probes_tmux_once(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Every native spelling shares one ``tmux -V`` run per readiness map."""
+    bin_dir = _isolated_cli_path(monkeypatch, tmp_path)
+    calls = tmp_path / "tmux-calls"
+    tmux = bin_dir / "tmux"
+    tmux.write_text(f"#!/bin/sh\necho call >> {shlex.quote(str(calls))}\necho 'tmux 3.2'\n")
+    tmux.chmod(0o755)
+
+    result = configured_harness_map()
+
+    assert result["devin-native"] == HARNESS_TMUX_UNAVAILABLE
+    assert calls.read_text().splitlines() == ["call"]
+
+
+def test_undecodable_tmux_version_reads_as_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Invalid UTF-8 from ``tmux -V`` is an unknown version, not an aborted readiness map."""
+    bin_dir = _isolated_cli_path(monkeypatch, tmp_path)
+    tmux = bin_dir / "tmux"
+    tmux.write_text("#!/bin/sh\nprintf '\\377\\n'\n")
+    tmux.chmod(0o755)
+
+    result = configured_harness_map()
+
+    assert result["devin-native"] == HARNESS_TMUX_UNAVAILABLE
+    assert result["claude-sdk"] is True
+    assert result["codex"] == HARNESS_BINARY_MISSING

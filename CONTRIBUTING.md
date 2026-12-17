@@ -139,7 +139,7 @@ Package mirrors that embargo new releases, such as the Databricks PyPI proxy
 used for internal builds, install omnigent from the requirements declared in
 `pyproject.toml`, not from `uv.lock`. When you raise a dependency floor or add a
 dependency, keep the floor at a release those mirrors already serve and let
-`uv.lock` pin anything newer. With Databricks network access, run
+`uv.lock` pin anything newer. With access to the mirror, run
 `just check-internal-mirror` before merging; it resolves through the proxy
 without writing `uv.lock`. The `young-dependency-floor` custom lint fails when a
 floor needs a release inside the uv cooldown. An urgent bump, such as a security
@@ -155,6 +155,11 @@ commit and push (`just ensure` does this as part of setup):
 ```bash
 just hooks            # or: uv run --no-sync pre-commit install
 ```
+
+Lockfiles: `uv.lock` follows the lock format of the uv version CI pins
+(`.github/actions/setup-uv`). The scheduled lockfile job migrates it when that
+pin moves, and Dependabot PRs get their lockfiles repaired automatically; a
+maintainer can still comment `/regen` on any same-repo PR to force it.
 
 Common checks:
 
@@ -177,6 +182,16 @@ running the full custom lint, then use
 checker's supported patterns needs a `custom-lint: disable=session-list-visibility
 -- <reason>` comment on its request line (or `disable-next` on the preceding
 line), after verifying that its query builder sends visibility.
+
+The `server-call-retry` custom rule checks the runner, host, CLI and native harness
+code for calls to the server's `/v1` routes that don't go through the shared
+transient-error retry: `omnigent/util/http_retry.py` (e.g. `wait_out_rate_limits`),
+`omnigent/sdk_rate_limit.py` (`RateLimitRetryTransport`) or, for sync CLI code,
+`omnigent/server_rejection.py` (`send_waiting_out_rate_limits`). Existing calls are
+grandfathered per file in `dev/lint/server_call_retry_baseline.json`; lower a file's
+count when you migrate its calls. A call that must fail fast, such as a liveness
+probe, needs a `custom-lint: disable=server-call-retry -- <reason>` comment on its
+first line.
 
 When touching `web/`:
 
@@ -237,6 +252,24 @@ current checkout is the one you intend to test.
 
 See [`dev/omnidev/README.md`](dev/omnidev/README.md) for log controls,
 clean-state testing, backend-only and LAN modes, and other options.
+
+### UI-only changes: `just dev ui`
+
+When only `web/` changed, `just dev ui` runs this checkout's Vite UI against an
+existing server (a local server, another checkout's pod, or a deployment)
+without starting a backend. Pass `--server <url>` or pick a recent server; add
+`--prod` to serve the production build, or `--https` to serve over HTTPS and
+HTTP/2. See [Remote UI](dev/omnidev/README.md#remote-ui).
+
+### Trying a flag-gated UI feature
+
+Flags listed in the UI flag picker can be turned on or off for one browser and
+UI address without changing the server's `OMNIGENT_FEATURES`: press ⌘K (Ctrl+K),
+run **Override UI feature flag…**, and choose On, Off or Automatic. The page
+reloads, and an amber flag in the chat header shows while an override is in
+effect. If the command is missing, search ⌘K for **Enable feature preview: new
+QuickPick command palette** first. See
+[Per-device UI overrides](designs/FEATURE_FLAGS.md#per-device-ui-overrides).
 
 ### Session-list refresh settings
 
@@ -476,8 +509,9 @@ blocking findings.
 Changes under `omnigent/db/migrations/`, to `omnigent/db/alembic.ini`, or to
 [`.github/CODEOWNERS`](.github/CODEOWNERS) require a GitHub approval from at
 least one of Edwin He (`@Edwinhe03`), Aravind Segu (`@aravind-segu`), Corey
-Zumar (`@dbczumar`), or Bryan Qiu (`@bbqiu`). The reviewer must be someone
-other than the PR author, including for maintainer-authored PRs.
+Zumar (`@dbczumar`), Bryan Qiu (`@bbqiu`), or Aaron Davidson (`@aarondav`). The
+reviewer must be someone other than the PR author, including for
+maintainer-authored PRs.
 
 GitHub requests these reviews automatically. The `main-no-force-push` ruleset
 requires code-owner approval and dismisses stale approvals after changes are

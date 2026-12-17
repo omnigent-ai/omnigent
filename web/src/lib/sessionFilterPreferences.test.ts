@@ -1,8 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { FALLBACK_SERVER_INFO } from "./capabilities";
 import {
-  DEFAULT_SESSION_FILTER,
-  readSessionFilter,
-  writeSessionFilter,
+  readSidebarArchived,
+  readSidebarOwnerFilter,
+  resolveSidebarOwnerFilter,
+  writeSidebarArchived,
+  writeSidebarOwnerFilter,
 } from "./sessionFilterPreferences";
 
 afterEach(() => {
@@ -11,41 +14,52 @@ afterEach(() => {
 });
 
 describe("sessionFilterPreferences", () => {
-  it('defaults to "mine" when nothing is stored', () => {
-    // A first-time viewer lands on their own sessions rather than the whole list.
-    expect(DEFAULT_SESSION_FILTER).toBe("mine");
-    expect(readSessionFilter(true)).toBe("mine");
+  function ownerWithDefault(all: boolean) {
+    return resolveSidebarOwnerFilter(readSidebarOwnerFilter(true), {
+      ...FALLBACK_SERVER_INFO,
+      features: { sidebar_owner_filter_all_default: all },
+    });
+  }
+
+  it.each([
+    ["sidebar-owner", "mine", "mine"],
+    ["sidebar-owner", "all", "all"],
+    ["sidebar-owner", "shared", "shared"],
+    ["sidebar-owner", "none", "all"],
+    ["session-filter", "mine", "mine"],
+    ["session-filter", "all", "all"],
+    ["session-filter", "shared", "shared"],
+    ["session-filter", "archived", "all"],
+  ])("reads old %s=%s with either default", (key, value, expected) => {
+    localStorage.setItem(`omnigent:${key}`, value);
+    expect(ownerWithDefault(false)).toBe(expected);
+    expect(ownerWithDefault(true)).toBe(value === "mine" ? "all" : expected);
+    writeSidebarArchived(false);
+    expect(ownerWithDefault(false)).toBe(expected);
+    writeSidebarOwnerFilter("mine");
+    expect(ownerWithDefault(true)).toBe("mine");
   });
 
-  it("round-trips every filter value", () => {
-    for (const filter of ["all", "mine", "shared", "archived"] as const) {
-      writeSessionFilter(filter);
-      expect(readSessionFilter(true)).toBe(filter);
-    }
+  it("keeps legacy Others when Archived replaces the combined preference", () => {
+    localStorage.setItem("omnigent:session-filter", "shared");
+    writeSidebarArchived(true);
+    expect(ownerWithDefault(true)).toBe("shared");
+    expect(ownerWithDefault(false)).toBe("shared");
   });
 
-  it("falls back to the default for an unknown stored value", () => {
-    // Guards against a hand-edited entry or a filter this build dropped:
-    // scoping the list to a slice with no menu entry would strand the viewer.
-    localStorage.setItem("omnigent:session-filter", "starred");
-    expect(readSessionFilter(true)).toBe("mine");
-
-    localStorage.setItem("omnigent:session-filter", "");
-    expect(readSessionFilter(true)).toBe("mine");
+  it.each([null, "mine", "all", "shared"] as const)("keeps %s on archive and rollback", (owner) => {
+    if (owner) writeSidebarOwnerFilter(owner);
+    expect(ownerWithDefault(true)).toBe(owner ?? "all");
+    writeSidebarArchived(true);
+    expect(readSidebarArchived()).toBe(true);
+    expect(ownerWithDefault(false)).toBe(owner ?? "mine");
+    writeSidebarArchived(false);
+    expect(readSidebarOwnerFilter(true)).toBe(owner);
   });
 
   it('ignores a stored "shared" on a single-user server', () => {
-    // A loopback-only server drops "Shared sessions" from the menu, so honoring
-    // it would show an empty list the viewer has no control to leave.
-    writeSessionFilter("shared");
-    expect(readSessionFilter(false)).toBe("mine");
-    // Still honored where the option exists.
-    expect(readSessionFilter(true)).toBe("shared");
-  });
-
-  it("keeps the other filters on a single-user server", () => {
-    writeSessionFilter("archived");
-    expect(readSessionFilter(false)).toBe("archived");
+    writeSidebarOwnerFilter("shared");
+    expect(readSidebarOwnerFilter(false)).toBeNull();
   });
 
   it("never throws when storage is inaccessible", () => {
@@ -58,7 +72,9 @@ describe("sessionFilterPreferences", () => {
     vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
       throw new Error("access denied");
     });
-    expect(() => writeSessionFilter("mine")).not.toThrow();
-    expect(readSessionFilter(true)).toBe("mine");
+    writeSidebarOwnerFilter("mine");
+    writeSidebarArchived(true);
+    expect(readSidebarOwnerFilter(true)).toBeNull();
+    expect(readSidebarArchived()).toBe(false);
   });
 });

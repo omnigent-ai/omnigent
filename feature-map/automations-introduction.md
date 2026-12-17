@@ -1,6 +1,6 @@
 # Automations introduction
 
-The first visit to Automations opens a short walkthrough of recurring runs and
+The first visit to the Your automations tab opens a short walkthrough of recurring runs and
 the deployment's available features. Finishing or dismissing it is remembered
 in this browser for the current user, server, and app mount. The info button
 beside the Automations heading reopens it.
@@ -18,7 +18,13 @@ beside the Automations heading reopens it.
   with its schedule and prompt: a Slack bot answering product questions, a
   first look at new PagerDuty incidents, and a daily Dependabot merge. Back
   returns to the step the viewer left; Done dismisses the guide.
-- `capabilities`: show periodic Jira/Slack/GitHub checks only with session
+- `slack-manager`: linking a Factory project's Slack channel creates an owner-private
+  watcher. Connections owns Link, Pause, Resume, Repair and Unlink. Open watcher
+  shows its read-only status and run history in Automations, including with
+  `automations_v2` off; generated watchers cannot be edited,
+  reset or deleted there, even while the project is opted out. A manual run requires
+  the current active binding of an opted-in project.
+- `capabilities`: show periodic Jira/Slack/GitHub/Linear/PagerDuty/Google Calendar checks only with session
   continuity and orchestration; show continuity and sandbox copy only when
   supported. Use the deployment's app name.
 - `remember-dismissal`: local storage keeps dismissal across reloads, separately
@@ -33,6 +39,13 @@ beside the Automations heading reopens it.
 - **Mobile web:** open Automations from navigation or open `/tasks` directly.
 - **Managed embedded:** open Automations through the host app's navigation.
   The same page and dialog render inside the embedded app.
+- **Slack watcher:** open Connections → Manage channel links → Open watcher to read
+  status and run history. Link, Pause, Resume, Repair and Unlink stay in Connections.
+  From an Automations row, choose Open watcher from its ⋯ menu or right-click menu.
+  The Connections lifecycle and stored watcher ownership journeys in
+  `web/src/projectHome/FactorySmokeJourneys.test.tsx` cover the handoff and read-only
+  controls for current and retiring watchers. Ordinary or unbound tasks keep their
+  normal actions.
 
 ## Driving it with the repro environment
 
@@ -42,7 +55,7 @@ No agent turn or provider credentials are needed.
 - `tests/e2e_ui/scheduled/test_scheduled_tasks_page.py::test_automations_introduction_first_visit`
   covers desktop sidebar entry, mobile direct entry, the examples and Back, all
   four steps, Done, focus returning to New automation, and after a reload,
-  reopening from the info button and selecting Create manually.
+  reopening from the info button and opening New automation.
 - For the command palette, select Go to Automations in a fresh browser context,
   dismiss with Maybe later, navigate away, and return. The guide stays closed.
 - For managed, repeat in a deployment containing this UI version. Check the
@@ -66,7 +79,7 @@ No agent turn or provider credentials are needed.
   Payments API, `acme/web`); nothing copies them into the create dialog.
 - Trigger templates check services periodically; this guide does not promise
   webhook delivery or a separate persistent memory store.
-- The template browser and task detail pages do not open the guide or show the
-  info button; returning to the Automations list does if it has not been
-  dismissed.
+- Opening the Templates tab directly does not automatically show the guide.
+  Its info button still opens it. Task detail pages do not show the guide or
+  info button; returning to Your automations opens the guide if not dismissed.
 - Automations task creation, execution, and detail pages are separate journeys.
