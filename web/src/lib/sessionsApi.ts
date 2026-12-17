@@ -717,14 +717,18 @@ export const STREAM_INTERRUPTED_IMPORT_CODE = "stream_interrupted";
 const IMPORT_CODE_RETRYABLE: Readonly<Record<string, boolean>> = {
   session_too_large: false,
   already_imported: false,
+  // A half-written import is still there on a re-run; only --force replaces it.
+  import_incomplete: false,
   host_python_missing_sqlite: false,
   host_offline: true,
   host_unreachable: true,
   host_disconnected: true,
   host_unresponsive: true,
+  host_not_connected: false,
   session_unreadable: false,
   session_empty: false,
   session_save_timeout: true,
+  session_save_denied: false,
   host_read_failed: false,
   encryption_unavailable: true,
   time_limit_reached: true,

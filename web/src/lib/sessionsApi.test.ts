@@ -2865,6 +2865,9 @@ describe("importLocalSessions", () => {
     ["host_unresponsive", true],
     ["time_limit_reached", true],
     ["host_python_missing_sqlite", false],
+    ["import_incomplete", false],
+    ["host_not_connected", false],
+    ["session_save_denied", false],
     ["invalid_request", false],
     ["internal", true],
   ])("derives retryable for a %s error event without the flag", async (code, retryable) => {
