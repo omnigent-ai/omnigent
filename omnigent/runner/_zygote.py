@@ -205,6 +205,10 @@ def _import_runner_graph() -> None:
     )
     from omnigent.runtime.harnesses import _runner as _harness_runner  # noqa: F401
 
+    # A runner builds its default caps while starting, which imports the routing
+    # settings and the database models behind them.
+    from omnigent.server import smart_routing  # noqa: F401
+
 
 # How long no launch (anything but an exit-status poll) may arrive before the deferred import runs.
 _DEFERRED_IMPORT_IDLE_S: float = 3.0
