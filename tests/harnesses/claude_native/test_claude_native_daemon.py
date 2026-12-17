@@ -310,7 +310,7 @@ async def test_create_session_files_project_and_keeps_launch_workspace(
         return httpx.Response(201, json={"session_id": "conv_new"})
 
     async with httpx.AsyncClient(
-        transport=httpx.MockTransport(handler), base_url="https://e.com"
+        transport=httpx.MockTransport(handler), base_url="https://example.com"
     ) as client:
         await create_session(client, b"bundle", bridge_id=None, project_id="proj_launch")
         await create_session(client, b"bundle", bridge_id=None)
