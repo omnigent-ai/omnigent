@@ -41,6 +41,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
 from omnigent.telemetry.surface import CLIENT_SURFACE_LABEL_KEY
+from tests._helpers.statements import recorded_statements
 from tests.runner.conftest import _FakeProcessManager, _ScriptedHarnessClient
 from tests.runner.helpers import NullServerClient
 from tests.server.helpers import create_test_agent, install_recording_runner
@@ -739,13 +740,15 @@ async def test_get_session_survives_agent_row_read_failure(
     # the failure aborts the shared transaction the way a real query failure would.
     read = make_managed_session_maker(get_or_create_engine(db_uri))
 
-    def failing_get(self: SqlAlchemyAgentStore, agent_id: str) -> None:
+    def failing_get(self: SqlAlchemyAgentStore, agent_id: str | list[str]) -> None:
         if failure == "decode":
             # What decode_agent_kind raises for an unknown stored kind code.
             raise ValueError("unknown agent kind code")
         with read() as session:
             session.execute(text("SELECT * FROM table_that_does_not_exist"))
 
+    # Fail both the metadata read and the snapshot builder's best-effort retry.
+    monkeypatch.setattr(SqlAlchemyAgentStore, "get_many", failing_get)
     monkeypatch.setattr(SqlAlchemyAgentStore, "get", failing_get)
     resp = await client.get(f"/v1/sessions/{session_id}")
     assert resp.status_code == 200, resp.text
@@ -792,6 +795,21 @@ async def _create_owned_session(auth_client: httpx.AsyncClient) -> str:
     return response.json()["session_id"]
 
 
+async def test_get_session_reads_bound_agent_without_reverse_lookup(
+    auth_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    session_id = await _create_owned_session(auth_client)
+    with recorded_statements(db_uri, own_work_only=True) as statements:
+        response = await auth_client.get(f"/v1/sessions/{session_id}", headers=_OWNER)
+
+    assert response.status_code == 200, response.text
+    snapshot = response.json()
+    assert snapshot["agent_name"] == "hello_world"
+    assert snapshot["side_chat_allowed"] is True
+    assert sum("FROM agents" in sql for sql in statements) == 1
+    assert not any("conversations.agent_id =" in sql for sql in statements)
+
+
 def _count_rollbacks(monkeypatch: pytest.MonkeyPatch, module: object) -> list[None]:
     """Record each ``rollback_shared_reads`` call a route module makes.
 
@@ -830,11 +848,12 @@ async def test_get_session_reads_owner_grant_after_agent_row_failure(
     """
     session_id = await _create_owned_session(auth_client)
 
-    def failing_get(self: SqlAlchemyAgentStore, agent_id: str) -> None:
+    def failing_get(self: SqlAlchemyAgentStore, agent_id: str | list[str]) -> None:
         _failing_statement(db_uri)
 
     from omnigent.server.routes._sessions import orchestration
 
+    monkeypatch.setattr(SqlAlchemyAgentStore, "get_many", failing_get)
     monkeypatch.setattr(SqlAlchemyAgentStore, "get", failing_get)
     rollbacks = _count_rollbacks(monkeypatch, orchestration)
     resp = await auth_client.get(f"/v1/sessions/{session_id}", headers=_OWNER)

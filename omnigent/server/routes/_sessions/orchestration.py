@@ -17591,7 +17591,7 @@ def _read_session_snapshot_inputs(
     released before the snapshot's network lookups.
 
     :returns: The access result, the conversation (read here when the access
-        check did not), and the bound agent row, or ``None`` when the session
+        check did not), and the bound agent metadata, or ``None`` when the session
         has no agent binding, the row is gone, or its read failed.
     :raises OmnigentError: 401 / 403 / 404 from the access check, or 404 when
         the conversation does not exist.
@@ -17608,7 +17608,9 @@ def _read_session_snapshot_inputs(
         agent: Agent | None = None
         if conv.agent_id is not None:
             try:
-                agent = agent_store.get(conv.agent_id)
+                # Access is already checked. As in the session list, the snapshot
+                # needs the bundle but not get()'s reverse lookup of an owning session.
+                agent = agent_store.get_many([conv.agent_id]).get(conv.agent_id)
             except Exception:  # noqa: BLE001 - enrichment only; the snapshot retries best-effort
                 # Clear the failed transaction before subsequent shared reads.
                 rollback_shared_reads()
