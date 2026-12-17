@@ -292,15 +292,15 @@ describe("embedded prompt link", () => {
       serverInfo.factory_available = true;
       const { rerender } = renderLanding();
       fireEvent.change(composer(), { target: { value: "My existing draft" } });
-      fireEvent.click(await screen.findByRole("button", { name: /^Build a feature/ }));
+      fireEvent.click(await screen.findByRole("button", { name: /^Codebase migration/ }));
       expect(composer()).toHaveValue(
-        "Build a feature. Turn an idea into working code, from the first plan to a feature ready to ship." +
+        "Build a factory that migrates a codebase from an old framework, API, or build target to a new one. Have an orchestrator build a dependency graph and spawn parallel workers in isolated worktrees once upstream targets are green. Run the build and test suite with bounded retries, then open small reviewable PRs for human merge. Ask me for the repo, source and target patterns, and validation commands." +
           " Help me scope the work and make a plan before making changes.",
       );
-      fireEvent.click(screen.getByRole("button", { name: /^Explore codebase/ }));
+      fireEvent.click(screen.getByRole("button", { name: /^Ticket-to-PR delivery line/ }));
       const draft = (composer() as HTMLTextAreaElement).value;
       expect(draft).toBe(
-        "Explore codebase. Find your way around a repo and understand how the pieces fit together." +
+        "Build a factory that watches a Jira or Linear queue for labeled tickets and splits each one into small dependency-ordered slices. Assign isolated workers to write the spec, implementation, and tests for each slice. Gate every slice on green CI and an independent review pass before opening stacked draft PRs for human approval. Ask me for the tracker filter, repo, and team rules." +
           " Help me scope the work and make a plan before making changes.",
       );
       expect(composer()).toHaveFocus();
@@ -326,12 +326,13 @@ describe("embedded prompt link", () => {
     serverInfo.factory_available = true;
     renderLanding();
     const user = userEvent.setup();
-    const engineering = await screen.findByRole("tab", { name: "Engineering" });
+    const buildTab = await screen.findByRole("tab", { name: "Build & Migrate" });
+    expect(buildTab).toHaveAttribute("aria-selected", "true");
     const panels = screen.getAllByRole("tabpanel", { hidden: true });
-    expect(panels).toHaveLength(6);
-    expect(
-      panels.flatMap((panel) => within(panel).getAllByRole("button", { hidden: true })),
-    ).toHaveLength(25);
+    expect(panels).toHaveLength(3);
+    for (const panel of panels) {
+      expect(within(panel).getAllByRole("button", { hidden: true })).toHaveLength(5);
+    }
     for (const panel of panels.filter(
       (candidate) => candidate.getAttribute("data-state") === "inactive",
     )) {
@@ -342,14 +343,17 @@ describe("embedded prompt link", () => {
         expect(card).toHaveAttribute("tabindex", "-1");
       }
     }
-    engineering.focus();
+    buildTab.focus();
     await user.keyboard("{ArrowRight}");
-    expect(screen.getByRole("tab", { name: "Research" })).toHaveFocus();
-    expect(screen.getByRole("tab", { name: "Research" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("tab", { name: "Reliability & Ops" })).toHaveFocus();
+    expect(screen.getByRole("tab", { name: "Reliability & Ops" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
     expect(screen.getByRole("tabpanel")).not.toHaveAttribute("inert");
     await user.tab();
     await user.tab();
-    expect(screen.getByRole("button", { name: /^Research & pitch/ })).toHaveFocus();
+    expect(screen.getByRole("button", { name: /^On-call alert investigator/ })).toHaveFocus();
   });
 
   it("keeps the prompt when the host remounts the composer in the same commit", () => {
