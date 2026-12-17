@@ -87,6 +87,8 @@ class WorkingCopySnapshot:
     :param index_state: The checkout's index state when the capture started.
     :param nested_repositories: Untracked repositories inside the checkout, relative to its
         top level; a listing of a folder holding one refuses, as the live listing does.
+    :param skipped_paths: Those files' paths from the top level, up to
+        :data:`MAX_SKIPPED_PATHS` of them.
     """
 
     head: str
@@ -95,6 +97,17 @@ class WorkingCopySnapshot:
     skipped_files: int
     index_state: tuple[int, ...] | None
     nested_repositories: tuple[str, ...] = ()
+    skipped_paths: tuple[str, ...] = ()
+
+    def skipped_under(self, prefix: str) -> int:
+        """The files left out under ``prefix``, a folder ending in ``/``, or ``""`` for all.
+
+        A file whose path wasn't kept could be anywhere, so it counts for every folder.
+        """
+        if not prefix:
+            return self.skipped_files
+        unnamed = self.skipped_files - len(self.skipped_paths)
+        return unnamed + sum(path.startswith(prefix) for path in self.skipped_paths)
 
 
 @dataclass(frozen=True)
@@ -104,12 +117,14 @@ class CapturePaths:
     :param added: Paths on disk as a file, symlink or repository, to record.
     :param removed: Every other listed path, whose entry HEAD may have.
     :param skipped: Changed files the limits left out, or that couldn't be read.
+    :param skipped_paths: Their paths, up to :data:`MAX_SKIPPED_PATHS`.
     """
 
     added: list[bytes]
     removed: list[bytes]
     skipped: int
     nested_repositories: tuple[str, ...] = ()
+    skipped_paths: list[bytes] = field(default_factory=list)
 
 
 def capture_paths(
@@ -131,6 +146,7 @@ def capture_paths(
     max_capture_paths = MAX_CAPTURE_PATHS
     added: list[bytes] = []
     removed: list[bytes] = []
+    skipped_paths: list[bytes] = []
     skipped = 0
     total = 0
     records = status_output.split(b"\0")
@@ -146,6 +162,7 @@ def capture_paths(
             continue
         if len(added) + len(removed) >= max_capture_paths:
             skipped += 1
+            _keep_skipped(skipped_paths, path)
             continue
         relative = os.fsdecode(path)
         found = lstat_beneath(top_level, relative)
@@ -166,10 +183,22 @@ def capture_paths(
             or not os.access(top_level / relative, os.R_OK)
         ):
             skipped += 1  # over a limit, or unreadable, which would fail the whole add
+            _keep_skipped(skipped_paths, path)
         else:
             total += found.st_size
             added.append(path)
-    return CapturePaths(added, removed, skipped, tuple(nested))
+    return CapturePaths(
+        added, removed, skipped, nested_repositories=tuple(nested), skipped_paths=skipped_paths
+    )
+
+
+# Paths a capture names among those it left out; past this they're only counted.
+MAX_SKIPPED_PATHS = 10_000
+
+
+def _keep_skipped(kept: list[bytes], path: bytes) -> None:
+    if len(kept) < MAX_SKIPPED_PATHS:
+        kept.append(path)
 
 
 def _index_state(git_directory: Path) -> tuple[int, ...] | None:
@@ -267,7 +296,8 @@ async def _write_index(
     await _update_index(store, ["--add", "--remove", "--replace"], paths.added, refused, deadline)
     if refused:
         _logger.info("Git refused %d paths of a working-copy capture", len(refused))
-    return dataclasses.replace(paths, skipped=paths.skipped + len(refused))
+    kept = paths.skipped_paths + refused[: max(MAX_SKIPPED_PATHS - len(paths.skipped_paths), 0)]
+    return dataclasses.replace(paths, skipped=paths.skipped + len(refused), skipped_paths=kept)
 
 
 class HeadMoved(Exception):
@@ -373,6 +403,7 @@ async def capture(
         commit=commit,
         captured_at=time.time(),
         skipped_files=paths.skipped + (1 if status.overflowed else 0),
+        skipped_paths=tuple(os.fsdecode(path) for path in paths.skipped_paths),
         index_state=index_state,
         nested_repositories=paths.nested_repositories,
     )
@@ -572,7 +603,7 @@ class WorkingCopySnapshots:
             return _answer(CapturePhase.FAILED, problem=CaptureProblem.UNAVAILABLE)
         if self._closed:  # shut down during the check: the store may be gone
             return _answer(CapturePhase.FAILED, problem=CaptureProblem.UNAVAILABLE)
-        if self._reusable(state):
+        if self._reusable(state, checkout.top_level):
             # A capture finished seconds ago: answer with it, without running Git.
             return _answer(CapturePhase.DONE, snapshot=state.snapshot, reused=True)
         index_state = _index_state(checkout.git_directory)
@@ -606,20 +637,27 @@ class WorkingCopySnapshots:
             if now - state.last_bypass < RETRY_BYPASS_INTERVAL_S:
                 return _answer(CapturePhase.FAILED, problem=state.last_problem)
             state.last_bypass = now
-        elif self._reusable(state):
+        elif self._reusable(state, checkout.top_level):
             return _answer(CapturePhase.DONE, snapshot=state.snapshot, reused=True)
         self._start(state, checkout, workspace)
         return self._subscribe(state, Subscription(index_state, head, joined=False))
 
-    def _reusable(self, state: _Checkout) -> bool:
+    def _reusable(self, state: _Checkout, top_level: Path) -> bool:
         """Whether an asked-for capture answers with the last one: idle, current and recent."""
         now = self._clock()
+        snapshot = state.snapshot
         return (
             not state.running()
             and now >= state.retry_after
             and state.finished_at is not None
             and not state.stale
             and now - state.finished_at < REUSE_WITHIN_S
+            # A snapshot's commit is only there while its store is the one kept for it.
+            and (
+                snapshot is None
+                or snapshot.commit is None
+                or self._stores.current(top_level) is state.store_record
+            )
         )
 
     def _subscribe(self, state: _Checkout, subscription: Subscription) -> CaptureHandle:
@@ -664,13 +702,21 @@ class WorkingCopySnapshots:
         A store changed, or removed to make room for another, serves nothing until the next
         capture makes it again. The check reads the store's files, so it runs in a thread.
         """
-        state = self._checkouts.get(checkout.top_level)
-        if state is None or state.store is None or state.store_record is None:
-            return None
-        if not await asyncio.to_thread(state.store_record.intact):
-            state.stale = True
-            return None
-        return state.store
+        while True:
+            state = self._checkouts.get(checkout.top_level)
+            if state is None or state.store is None or state.store_record is None:
+                return None
+            # Identity and files checked together: a store made again at the same path
+            # passes the old record's file check without the snapshot's objects.
+            record = state.store_record
+            usable = await asyncio.to_thread(self._stores.serves, checkout.top_level, record)
+            if state.store_record is not record:
+                continue  # a capture replaced it during the check: check the new one instead
+            if not usable:
+                state.stale = True
+                state.drop_snapshot()
+                return None
+            return state.store
 
     def kept(self, checkout: GitRepository) -> list[str]:
         """The snapshot commits of ``checkout`` its store can still read, newest first."""
@@ -774,12 +820,21 @@ class WorkingCopySnapshots:
                     on_head=on_head,
                 )
                 if snapshot is not None:
-                    state.kept = await publish(
-                        repository, snapshot, state.snapshot, deadline, state.kept
-                    )
-                    state.snapshot = snapshot
-                    state.store = repository
-                    state.stale = False
+                    kept = state.kept
+                    if state.store_record is store:
+                        kept = await publish(
+                            repository, snapshot, state.snapshot, deadline, state.kept
+                        )
+                    # Checked again after publish's await, with nothing awaited before the
+                    # assignments: a read that found this store changed while it captured or
+                    # published leaves none of it offered, and the next read captures again.
+                    if state.store_record is not store:
+                        state.stale = True
+                    else:
+                        state.kept = kept
+                        state.snapshot = snapshot
+                        state.store = repository
+                        state.stale = False
                 # Finished, with or without a first commit to capture: no failure in a row,
                 # and no wait left from one; a stop at the rerun cap sets its own below.
                 state.failures = 0

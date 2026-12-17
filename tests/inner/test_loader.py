@@ -1234,3 +1234,27 @@ def test_load_agent_def_timers_default_on(data: dict[str, object], expected: boo
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_policy_factory_errors_name_the_policy_and_keep_exotic_types(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A factory TypeError/ValueError names the policy; subclasses pass through untouched."""
+    import json
+
+    from omnigent.inner import loader
+
+    def broken_factory(**_: object) -> object:
+        raise json.JSONDecodeError("bad json", "{", 1)
+
+    def value_factory(**_: object) -> object:
+        raise ValueError("bad value")
+
+    entry = {"type": "function", "handler": "x.y", "factory_params": {}}
+    monkeypatch.setattr(loader, "_resolve_callable", lambda path: broken_factory)
+    with pytest.raises(json.JSONDecodeError, match="bad json"):
+        loader._parse_policy("p1", entry, expand_env=False)
+
+    monkeypatch.setattr(loader, "_resolve_callable", lambda path: value_factory)
+    with pytest.raises(ValueError, match="guardrails policy 'p2' is invalid: bad value"):
+        loader._parse_policy("p2", entry, expand_env=False)

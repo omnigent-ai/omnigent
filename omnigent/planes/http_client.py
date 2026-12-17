@@ -14,9 +14,12 @@ from pydantic import ValidationError
 from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.planes.api import (
+    DELEGATED_ROLE_SESSION_PATH,
     PLANE_API_HEADER,
     PLANE_API_VERSION,
     PLANE_TOKEN_HEADER,
+    ROLE_DELEGATION_HEADER,
+    ROLE_SESSION_PATH,
     PlaneError,
     RoleSessionAuthority,
     RoleSessionReply,
@@ -187,32 +190,91 @@ class HttpRoleSessions(_HttpPlaneClient):
         _record_kept_role_session()
         _logger.debug("Remote discard is unavailable; keeping role session %s", session_id)
 
-    async def create(self, request: RoleSessionRequest) -> RoleSessionReply:
+    async def _require_delegation_support(
+        self, headers: dict[str, str], *, recovering: bool
+    ) -> None:
+        response = await self._client.options(DELEGATED_ROLE_SESSION_PATH, headers=headers)
+        if response.status_code in (401, 403):
+            self._auth_retry_at = self._clock() + 60.0
+            raise OmnigentError("Plane authentication failed", code=ErrorCode.FORBIDDEN)
+        try:
+            supported = (
+                response.status_code == 200 and response.json().get("starter_authority") is True
+            )
+        except (ValueError, AttributeError):
+            supported = False
+        if not supported:
+            unsupported = bool(response.headers.get(PLANE_API_HEADER)) and (
+                response.status_code in (404, 405, 200)
+            )
+            raise OmnigentError(
+                "The session plane does not support Manager role starts",
+                code=ErrorCode.INVALID_INPUT
+                if unsupported and not recovering
+                else ErrorCode.RUNNER_UNAVAILABLE,
+            )
+
+    async def create(
+        self, request: RoleSessionRequest, *, recovering: bool = False
+    ) -> RoleSessionReply:
         if self._clock() < self._auth_retry_at:
             raise OmnigentError("Plane authentication failed", code=ErrorCode.FORBIDDEN)
         if request.authority is None:
             request = request.model_copy(update={"authority": RoleSessionAuthority.capture()})
         slice_key = request.fields.get("host_id")
         headers = {OMNIGENT_SLICE_KEY_HEADER: slice_key} if isinstance(slice_key, str) else {}
+        delegated = request.starter_authority is not None or (
+            request.started_by is not None and request.identity_source is None
+        )
+        path = DELEGATED_ROLE_SESSION_PATH if delegated else ROLE_SESSION_PATH
         try:
             async with asyncio.timeout(self._timeout):
                 for attempt in range(2):
+                    dispatched = False
                     try:
+                        if delegated:
+                            await self._require_delegation_support(headers, recovering=recovering)
+                        # The distinct route also refuses an old receiver after the probe.
+                        dispatched = True
                         response = await self._client.post(
-                            "/internal/v1/role-sessions",
+                            path,
                             json=request.model_dump(
                                 exclude={
                                     field
-                                    for field in ("client_surface", "browser_agent_tools")
+                                    for field in (
+                                        "client_surface",
+                                        "browser_agent_tools",
+                                        "started_by",
+                                        "starter_authority",
+                                    )
                                     if getattr(request, field) is None
                                 }
                             ),
                             headers=headers,
                         )
                     except httpx.RequestError:
+                        recovering = recovering or dispatched
                         if attempt == 0:
                             continue
                         break
+                    except OmnigentError as exc:
+                        if exc.code != ErrorCode.RUNNER_UNAVAILABLE:
+                            raise
+                        if attempt == 0:
+                            continue
+                        break
+                    if (
+                        delegated
+                        and response.status_code in (404, 405)
+                        and response.headers.get(ROLE_DELEGATION_HEADER) != "1"
+                    ):
+                        # An old disabled receiver's "gone" cannot settle a prior dispatch.
+                        if recovering or not response.headers.get(PLANE_API_HEADER):
+                            break
+                        raise OmnigentError(
+                            "The session plane does not support Manager role starts",
+                            code=ErrorCode.INVALID_INPUT,
+                        )
                     if response.status_code == 400:
                         try:
                             remedy = response.json()
@@ -264,6 +326,7 @@ class HttpRoleSessions(_HttpPlaneClient):
                             break
                         return reply
                     if response.status_code == 503 and attempt == 0:
+                        recovering = True
                         continue
                     if response.status_code in (404, 405) and response.headers.get(
                         PLANE_API_HEADER
@@ -277,7 +340,9 @@ class HttpRoleSessions(_HttpPlaneClient):
                         if response.status_code == 405 or unknown_route:
                             raise OmnigentError(
                                 "The session plane is too old to start role sessions",
-                                code=ErrorCode.INVALID_INPUT,
+                                code=ErrorCode.RUNNER_UNAVAILABLE
+                                if delegated and recovering
+                                else ErrorCode.INVALID_INPUT,
                             )
                     if response.status_code in (404, 409, 422):
                         major, separator, minor = response.headers.get(

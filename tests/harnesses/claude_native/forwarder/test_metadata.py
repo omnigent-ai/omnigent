@@ -22,6 +22,7 @@ from omnigent.harnesses.claude_native.bridge import (
     record_hook_event,
     write_tmux_target,
 )
+from omnigent.util.http_retry import RateLimitGate
 from omnigent.util.reasoning_effort import CLAUDE_EFFORTS, EFFORT_CLEAR_VALUES
 from tests.harnesses.claude_native.forwarder._support import (
     _CapturedRequest,
@@ -107,6 +108,45 @@ async def test_model_reports_keep_generation_and_context_marker(tmp_path: Path) 
         "databricks-claude-opus-4-9[1m]",
     ]
     assert dedupe.observed_model == "databricks-claude-opus-4-9[1m]"
+
+
+async def test_a_model_change_waits_out_the_sessions_rate_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A model change seen while rate limited posts once the gate opens, not every poll."""
+    monkeypatch.setattr("omnigent.util.http_retry.random.random", lambda: 1.0)
+    now = [100.0]
+    monkeypatch.setattr("omnigent.util.http_retry._clock", lambda: now[0])
+    statuses = iter([429, 202])
+    requests: list[str] = []
+
+    def _handle_request(request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.content.decode("utf-8"))["data"]["model"])
+        return httpx.Response(next(statuses), json={})
+
+    gate = RateLimitGate()
+    dedupe = forwarder._ForwardDedupeState()
+    transport = httpx.MockTransport(_handle_request)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+
+        async def _poll() -> None:
+            await forwarder._post_model_change_if_new(
+                client,
+                session_id="conv_abc",
+                dedupe=dedupe,
+                model="databricks-claude-opus-4-9",
+                rate_limit_gate=gate,
+            )
+
+        await _poll()  # 429: closes the gate for 1 s
+        for _ in range(4):  # later polls while the gate is closed
+            now[0] += 0.2
+            await _poll()
+        now[0] += 1.0
+        await _poll()  # the gate is open again
+
+    assert requests == ["databricks-claude-opus-4-9", "databricks-claude-opus-4-9"]
+    assert dedupe.posted_model == "databricks-claude-opus-4-9"
 
 
 @pytest.mark.asyncio

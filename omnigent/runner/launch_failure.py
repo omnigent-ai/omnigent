@@ -335,8 +335,9 @@ _BUDGET_EXHAUSTED_FRAGMENTS = (
     "rate limit is set to 0",
 )
 # Claude Code's retry row can cut that message to the pane width, e.g.
-# '403 Budget "example" (00000000-…', before any fragment above.
-_CLAUDE_BUDGET_REJECTION = re.compile(r'\b403 Budget "')
+# '403 Budget "example" (00000000-…', before any fragment above. A narrow pane
+# cuts it to its 10-column minimum, leaving only '403 Budge…' or '403 Budget …'.
+_CLAUDE_BUDGET_REJECTION = re.compile(r'\b403 (?:Budget "|Budge(?:t ?)?…)')
 # An endpoint configured with a zero request rate is disabled, not an account
 # authentication failure. Require Claude's API-error prefix and an HTTP 403.
 _MODEL_ENDPOINT_DISABLED = re.compile(
@@ -389,7 +390,9 @@ _CONTENT_POLICY_REFUSAL = re.compile(
     r"\A\s*(?:API Error:\s+[^\r\n]+?(?:['’]s safeguards flagged this message\b"
     r"| can['’]t help with this\. Start a new session to continue\b)"
     r"|(?:API Error:\s+)?Claude Code is unable to respond to this request, "
-    r"which appears to violate our Usage Policy\b)",
+    r"which appears to violate our Usage Policy\b"
+    # A gateway-served OpenAI model's cybersecurity safeguard, relayed by Claude Code.
+    r"|(?:API Error:\s+(?:400\s+)?)?This content was flagged for possible cybersecurity risk\.)",
     re.IGNORECASE,
 )
 # Codex's report that a model provider's ``auth.command`` gave it no token, e.g.

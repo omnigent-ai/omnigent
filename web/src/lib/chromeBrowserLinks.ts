@@ -3,12 +3,12 @@
 
 import { getCachedServerInfo, isFeatureEnabled } from "./capabilities";
 import { readDefaultBrowser, type DefaultBrowser } from "./linkOpenPreferences";
+import { createSessionQueue } from "./sessionQueue";
 
 type LinkHandler = (url: string) => boolean;
 
 const handlers = new Map<string, Set<LinkHandler>>();
-const queued = new Map<string, string>();
-const queueListeners = new Map<string, Set<() => void>>();
+const queuedLinks = createSessionQueue<string>();
 
 /** Whether this server offers the Chrome browser tab at all. */
 export function chromeBrowserAvailable(): boolean {
@@ -49,15 +49,14 @@ export function openLinkInChromeBrowser(conversationId: string | undefined, url:
 
 /** Hand `url` to the session's Chrome browser pane, mounted now or soon. */
 export function queueChromeBrowserLink(conversationId: string, url: string): void {
-  queued.set(conversationId, url);
-  for (const listener of queueListeners.get(conversationId) ?? []) listener();
+  // Only the latest page waits: a newer one replaces it.
+  queuedLinks.take(conversationId);
+  queuedLinks.push(conversationId, url);
 }
 
 /** The page waiting for the session's pane, removed from the queue. */
 export function takeChromeBrowserLink(conversationId: string): string | null {
-  const url = queued.get(conversationId) ?? null;
-  queued.delete(conversationId);
-  return url;
+  return queuedLinks.take(conversationId).at(-1) ?? null;
 }
 
 /** Hear when a page is queued for the session's pane; returns an unsubscribe. */
@@ -65,11 +64,5 @@ export function onChromeBrowserLinkQueued(
   conversationId: string,
   listener: () => void,
 ): () => void {
-  const forSession = queueListeners.get(conversationId) ?? new Set<() => void>();
-  forSession.add(listener);
-  queueListeners.set(conversationId, forSession);
-  return () => {
-    forSession.delete(listener);
-    if (forSession.size === 0) queueListeners.delete(conversationId);
-  };
+  return queuedLinks.subscribe(conversationId, listener);
 }
