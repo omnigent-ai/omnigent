@@ -282,6 +282,9 @@ _CLAUDE_TOOL_ENV_SCRIPT = "claude_tool_env.sh"
 # Claude Code waits 10 minutes by default for response headers, so a request
 # whose connection died silently (e.g. across host sleep) stalls the turn.
 _CLAUDE_CODE_API_TIMEOUT_ENV = "API_TIMEOUT_MS"
+# Moves a foreground subagent to the background after about two minutes, so a
+# long subagent doesn't block the turn.
+_CLAUDE_CODE_AUTO_BACKGROUND_TASKS_ENV = "CLAUDE_AUTO_BACKGROUND_TASKS"
 _CLAUDE_CODE_AUTO_COMPACT_WINDOW_ENV = "CLAUDE_CODE_AUTO_COMPACT_WINDOW"
 # Claude Code env vars that pin each model-tier alias to a provider-specific
 # model ID.  When set, the /model picker shows these IDs as options rather
@@ -1733,7 +1736,9 @@ def build_native_claude_terminal_env(
     endpoints keep the selected model when it refuses, since their catalogs
     may not serve Claude Code's canonical refusal-fallback target. Model
     requests default to :class:`RetryPolicy`'s per-request timeout so an
-    unanswered request is retried (see :data:`_CLAUDE_CODE_API_TIMEOUT_ENV`).
+    unanswered request is retried (see :data:`_CLAUDE_CODE_API_TIMEOUT_ENV`),
+    and long-running subagents move to the background (see
+    :data:`_CLAUDE_CODE_AUTO_BACKGROUND_TASKS_ENV`).
 
     :param claude_config: Optional provider/ucode launch config, e.g.
         one carrying ``{"ANTHROPIC_BASE_URL": "https://example.com"}``.
@@ -1782,6 +1787,10 @@ def build_native_claude_terminal_env(
 
         retry_env = RetryPolicy().claude_cli.env()
         terminal_env[_CLAUDE_CODE_API_TIMEOUT_ENV] = retry_env[_CLAUDE_CODE_API_TIMEOUT_ENV]
+    if _CLAUDE_CODE_AUTO_BACKGROUND_TASKS_ENV not in terminal_env and not os.environ.get(
+        _CLAUDE_CODE_AUTO_BACKGROUND_TASKS_ENV
+    ):
+        terminal_env[_CLAUDE_CODE_AUTO_BACKGROUND_TASKS_ENV] = "1"
     if (
         auto_compact_window is not None
         and _CLAUDE_CODE_AUTO_COMPACT_WINDOW_ENV not in terminal_env
