@@ -4750,7 +4750,9 @@ function ConversationList({
                                   SIDEBAR_ROW,
                                   SIDEBAR_HOVER_HIGHLIGHT,
                                   "flex items-center text-foreground",
-                                  temporarySharedProject && "w-full pr-28 mobile-app:pr-2",
+                                  temporarySharedProject
+                                    ? "w-full pr-36 mobile-app:pr-2"
+                                    : "w-full pr-10 mobile-app:pr-2",
                                   sharedProjectHomeActive(project) && SIDEBAR_ACTIVE_HIGHLIGHT,
                                 )}
                                 onClick={(event) => {
@@ -4776,7 +4778,7 @@ function ConversationList({
                                 )}
                               </Link>
                             );
-                            return temporarySharedProject ? (
+                            return (
                               <div
                                 key={project.id}
                                 className="group/header relative mobile-app:grid mobile-app:grid-cols-[minmax(0,1fr)_auto] mobile-app:items-center mobile-app:gap-1"
@@ -4786,30 +4788,34 @@ function ConversationList({
                                   data-header-controls
                                   className="mobile-app:static mobile-app:translate-y-0 mobile-app:pr-1 mobile-app:pointer-events-auto -translate-y-1/2 absolute top-1/2 right-1 flex items-center gap-0.5"
                                 >
-                                  <Tooltip>
-                                    <TooltipTrigger asChild>
-                                      <Badge
-                                        asChild
-                                        className="border-transparent bg-[var(--sidebar-active)] text-[var(--sidebar-active-foreground)]"
-                                      >
-                                        <button
-                                          type="button"
-                                          onClick={(event) => {
-                                            event.preventDefault();
-                                            event.stopPropagation();
-                                            onOwnerFilterChange("all");
-                                          }}
+                                  {temporarySharedProject && (
+                                    <Tooltip>
+                                      <TooltipTrigger asChild>
+                                        <Badge
+                                          asChild
+                                          className="border-transparent bg-[var(--sidebar-active)] text-[var(--sidebar-active-foreground)]"
                                         >
-                                          Show shared
-                                        </button>
-                                      </Badge>
-                                    </TooltipTrigger>
-                                    <TooltipContent>Show projects shared with me</TooltipContent>
-                                  </Tooltip>
+                                          <button
+                                            type="button"
+                                            onClick={(event) => {
+                                              event.preventDefault();
+                                              event.stopPropagation();
+                                              onOwnerFilterChange("all");
+                                            }}
+                                          >
+                                            Show shared
+                                          </button>
+                                        </Badge>
+                                      </TooltipTrigger>
+                                      <TooltipContent>Show projects shared with me</TooltipContent>
+                                    </Tooltip>
+                                  )}
+                                  <SharedProjectMenu
+                                    projectName={project.name}
+                                    projectId={project.id}
+                                  />
                                 </div>
                               </div>
-                            ) : (
-                              projectLink
                             );
                           })}
                           {sharedProjects.hasNextPage && (
@@ -8692,6 +8698,62 @@ function PinnedProjectFlyoutContent({
   );
 }
 
+function ProjectCopyLinkMenuItem({
+  components: C,
+  projectName,
+  projectId,
+}: {
+  components: MenuComponents;
+  projectName: string;
+  projectId: string | null;
+}) {
+  const rebasePath = useRebasePath();
+  return (
+    <C.Item
+      data-testid="copy-project-link"
+      onSelect={() =>
+        copyLinkWithToast(
+          getShareableAppLink(
+            projectHomePath(projectName),
+            rebasePath,
+            projectId ? new URLSearchParams({ [PROJECT_ID_PARAM]: projectId }) : undefined,
+          ),
+        )
+      }
+    >
+      <LinkIcon className="size-3.5" />
+      Copy link
+    </C.Item>
+  );
+}
+
+function SharedProjectMenu({ projectName, projectId }: { projectName: string; projectId: string }) {
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-xs"
+          aria-label={`Project actions for ${projectName}`}
+          data-testid="shared-project-actions"
+          className="text-muted-foreground transition-opacity md:opacity-0 md:focus-visible:opacity-100 md:group-hover/header:opacity-100 md:group-has-[[data-state=open]]/header:opacity-100"
+          onClick={(event) => event.stopPropagation()}
+        >
+          <MoreHorizontalIcon className="size-3.5" data-icon-size="14" />
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="min-w-40">
+        <ProjectCopyLinkMenuItem
+          components={dropdownBundle}
+          projectName={projectName}
+          projectId={projectId}
+        />
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
+
 function ProjectFolderActions({
   projectName,
   projectId,
@@ -8758,7 +8820,6 @@ function ProjectFolderMenuItems({
   hideNewSessionOnDesktop?: boolean;
 }) {
   const { onMenuOpen, onMenuClose } = actions;
-  const rebasePath = useRebasePath();
   useEffect(() => {
     onMenuOpen();
     return onMenuClose;
@@ -8790,21 +8851,7 @@ function ProjectFolderMenuItems({
         <Settings2Icon className="size-3.5" />
         Project settings
       </C.Item>
-      <C.Item
-        data-testid="copy-project-link"
-        onSelect={() =>
-          copyLinkWithToast(
-            getShareableAppLink(
-              projectHomePath(projectName),
-              rebasePath,
-              projectId ? new URLSearchParams({ [PROJECT_ID_PARAM]: projectId }) : undefined,
-            ),
-          )
-        }
-      >
-        <LinkIcon className="size-3.5" />
-        Copy link
-      </C.Item>
+      <ProjectCopyLinkMenuItem components={C} projectName={projectName} projectId={projectId} />
       {actions.mute && (
         <C.Item
           data-testid="mute-project"
