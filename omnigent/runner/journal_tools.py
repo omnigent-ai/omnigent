@@ -153,14 +153,10 @@ async def server_features_all_on(
         ):
             return on
     try:
-        # Capability discovery must not inherit a streaming client's unlimited read timeout.
-        response = await server_client.get("/v1/info", timeout=5.0)
-        if response.status_code != 200:
-            return _read_failed(
-                server_client, cached, features, keep=keep, space=retry_failed_after_s
-            )
-        info = response.json()
+        info = await _read_server_info_once(server_client)
     except (httpx.HTTPError, ValueError):
+        return _read_failed(server_client, cached, features, keep=keep, space=retry_failed_after_s)
+    if info is None:
         return _read_failed(server_client, cached, features, keep=keep, space=retry_failed_after_s)
     answered = info.get("features") if isinstance(info, dict) else None
     flags = (
@@ -170,6 +166,38 @@ async def server_features_all_on(
     )
     _server_features[server_client] = _ServerFeatures(flags)
     return all(flags.get(feature) is True for feature in features)
+
+
+# Reads of ``/v1/info`` in flight per client, so callers that ask at once share one request.
+_server_info_reads: WeakKeyDictionary[httpx.AsyncClient, asyncio.Future[object]] = (
+    WeakKeyDictionary()
+)
+
+
+async def _read_server_info_once(server_client: httpx.AsyncClient) -> object | None:
+    """
+    Read ``/v1/info``, sharing the request with any read already in flight.
+
+    :returns: The parsed body, or ``None`` when the server did not answer 200.
+    :raises httpx.HTTPError: When the request fails.
+    :raises ValueError: When the body is not JSON.
+    """
+    pending = _server_info_reads.get(server_client)
+    if pending is not None:
+        # Shielded: one waiter's cancellation must not cancel the read the others share.
+        return await asyncio.shield(pending)
+    read: asyncio.Future[object] = asyncio.ensure_future(_fetch_server_info(server_client))
+    _server_info_reads[server_client] = read
+    read.add_done_callback(lambda _: _server_info_reads.pop(server_client, None))
+    return await asyncio.shield(read)
+
+
+async def _fetch_server_info(server_client: httpx.AsyncClient) -> object | None:
+    # Capability discovery must not inherit a streaming client's unlimited read timeout.
+    response = await server_client.get("/v1/info", timeout=5.0)
+    if response.status_code != 200:
+        return None
+    return response.json()
 
 
 def _read_failed(
@@ -202,6 +230,22 @@ _SESSION_TRIGGERS_RECHECK_S = 60.0
 # When each client last read /v1/info for this answer. Kept apart from the shared
 # cache's time, which partial feature stamps on messages also renew.
 _session_triggers_read_at: WeakKeyDictionary[httpx.AsyncClient, float] = WeakKeyDictionary()
+
+
+async def server_orchestrator_skills_enabled(
+    server_client: httpx.AsyncClient | None,
+) -> tuple[bool, bool]:
+    """
+    Whether the server enables workflows and event triggers, read together.
+
+    :returns: ``(workflows_enabled, session_triggers_enabled)``. A cold read asks the
+        server once instead of once per answer.
+    """
+    workflows, triggers = await asyncio.gather(
+        server_workflows_enabled(server_client),
+        server_session_triggers_enabled(server_client),
+    )
+    return workflows, triggers
 
 
 async def server_session_triggers_enabled(server_client: httpx.AsyncClient | None) -> bool:

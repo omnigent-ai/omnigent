@@ -129,7 +129,7 @@ from omnigent.runner.journal_tools import (
     answer_arrives_as_message,
     cancel_session_questions,
     invalidate_server_features,
-    server_session_triggers_enabled,
+    server_orchestrator_skills_enabled,
     server_workflows_enabled,
 )
 from omnigent.runner.launch_failure import (
@@ -3870,13 +3870,15 @@ def create_runner_app(
                         extra={"session_id": session_id},
                     )
                     if bundle_dir is not None:
+                        (
+                            workflows_enabled,
+                            session_triggers_enabled,
+                        ) = await server_orchestrator_skills_enabled(server_client)
                         _ensure_orchestrator_skills_in_bundle(
                             bundle_dir,
                             spec,
-                            workflows_enabled=await server_workflows_enabled(server_client),
-                            session_triggers_enabled=await server_session_triggers_enabled(
-                                server_client
-                            ),
+                            workflows_enabled=workflows_enabled,
+                            session_triggers_enabled=session_triggers_enabled,
                             session_skills=latest_session_skills(session_id),
                         )
                     return dataclasses.replace(
@@ -3941,13 +3943,15 @@ def create_runner_app(
                         bundle_dir = _resolved_spec_workdir(entry) if entry is not None else None
                         skills_filter = getattr(spec, "skills_filter", "all")
                     if bundle_dir is not None and spec is not None:
+                        (
+                            workflows_enabled,
+                            session_triggers_enabled,
+                        ) = await server_orchestrator_skills_enabled(server_client)
                         _ensure_orchestrator_skills_in_bundle(
                             bundle_dir,
                             spec,
-                            workflows_enabled=await server_workflows_enabled(server_client),
-                            session_triggers_enabled=await server_session_triggers_enabled(
-                                server_client
-                            ),
+                            workflows_enabled=workflows_enabled,
+                            session_triggers_enabled=session_triggers_enabled,
                             session_skills=latest_session_skills(session_id),
                         )
                     # Preserve the inline arm's use of the outer spec_entry (not the
@@ -9889,8 +9893,9 @@ def create_runner_app(
             return None
 
     async def _resolve_session_skills(session_id: str) -> list[SkillSpec]:
-        workflows_enabled = await server_workflows_enabled(server_client)
-        session_triggers_enabled = await server_session_triggers_enabled(server_client)
+        workflows_enabled, session_triggers_enabled = await server_orchestrator_skills_enabled(
+            server_client
+        )
         session_skills = latest_session_skills(session_id)
         cached = _session_skills_cache.get(session_id)
         if cached is not None:

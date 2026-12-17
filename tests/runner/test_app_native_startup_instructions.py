@@ -318,3 +318,60 @@ async def test_startup_instructions_without_memory_are_unchanged(
     assert await _native_startup_instructions(
         spec, None, "sess"
     ) == _native_startup_instructions_from_spec(spec)
+
+
+async def test_prefetched_memory_guidance_is_awaited_instead_of_read_again() -> None:
+    """A launch that started the memory read early reuses it, once, in the same slot."""
+    from omnigent.runner.native import orchestration
+    from omnigent.spec.types import ToolGroupsConfig
+
+    spec = AgentSpec(
+        spec_version=1,
+        name="claude_code",
+        executor=ExecutorSpec(),
+        tool_groups=ToolGroupsConfig(memory=True),
+    )
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.path == "/v1/info":
+            return httpx.Response(200, json={"memory": True})
+        return httpx.Response(
+            200, json={"entries": [{"path": "/user/role", "description": "x", "updated_at": 1}]}
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), base_url="http://server.test"
+    ) as client:
+        task = orchestration._start_memory_guidance_prefetch(
+            spec, client, "s1", workspace=None, memory_suppressed=False
+        )
+        assert task is not None
+        guidance = await task
+        assert guidance is not None
+        requests_after_prefetch = len(requests)
+        text = await orchestration._native_startup_instructions(
+            spec, client, "s1", "launch note", memory_guidance_task=task
+        )
+        assert len(requests) == requests_after_prefetch
+        assert text.index("launch note") < text.index(guidance)
+        assert text.endswith(guidance)
+
+
+async def test_no_memory_prefetch_without_a_server_or_when_suppressed() -> None:
+    from omnigent.runner.native import orchestration
+
+    assert (
+        orchestration._start_memory_guidance_prefetch(
+            _spec(None), None, "s1", workspace=None, memory_suppressed=False
+        )
+        is None
+    )
+    async with httpx.AsyncClient(base_url="http://server.test") as client:
+        assert (
+            orchestration._start_memory_guidance_prefetch(
+                _spec(None), client, "s1", workspace=None, memory_suppressed=True
+            )
+            is None
+        )

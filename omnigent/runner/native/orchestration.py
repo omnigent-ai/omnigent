@@ -6283,6 +6283,13 @@ async def _auto_create_codex_terminal(
         from omnigent.inner.hook_scripts.subagent_router import smart_routing_spawn_note
 
         _codex_routing_note = smart_routing_spawn_note("codex-native")
+    _codex_memory_guidance_task = _start_memory_guidance_prefetch(
+        agent_spec,
+        server_client,
+        session_id,
+        workspace=workspace,
+        memory_suppressed=memory_preference is not False,
+    )
     # Decided before the instructions are composed, since the offer goes into them.
     _codex_memory_overrides, _codex_memory_import = await _codex_own_memory_launch(
         agent_spec,
@@ -6299,6 +6306,7 @@ async def _auto_create_codex_terminal(
         _codex_memory_import,
         workspace=workspace,
         memory_suppressed=memory_preference is not False,
+        memory_guidance_task=_codex_memory_guidance_task,
     )
     # SDK initialization can block on DNS/auth before model discovery times out.
     # Keep it off the runner loop so heartbeats and other sessions can progress.
@@ -8437,6 +8445,7 @@ async def _native_startup_instructions(
     *launch_notes: str | None,
     workspace: str | Path | None = None,
     memory_suppressed: bool = False,
+    memory_guidance_task: asyncio.Task[str | None] | None = None,
 ) -> str:
     """
     Compose a native harness's startup instructions, including long-term memory.
@@ -8452,24 +8461,63 @@ async def _native_startup_instructions(
     :param launch_notes: Additional framework notes, in order; ``None`` skipped.
     :param workspace: The session's working directory, which names its project
         in the memory guidance.
+    :param memory_guidance_task: A task from :func:`_start_memory_guidance_prefetch`
+        for this launch, awaited instead of reading the memory index again.
     :returns: The joined text.
     """
+    if memory_suppressed:
+        memory_guidance = None
+    elif memory_guidance_task is not None:
+        memory_guidance = await memory_guidance_task
+    else:
+        memory_guidance = await memory_startup_guidance(
+            server_client,
+            session_id,
+            _memory_skill_spec(agent_spec, False),
+            workspace=workspace,
+        )
     parts = [
         _native_startup_instructions_from_spec(agent_spec),
         *launch_notes,
-        (
-            None
-            if memory_suppressed
-            else await memory_startup_guidance(
-                server_client,
-                session_id,
-                _memory_skill_spec(agent_spec, False),
-                workspace=workspace,
-            )
-        ),
+        memory_guidance,
         latest_session_instructions(session_id),
     ]
     return "\n\n".join(part for part in parts if part)
+
+
+def _start_memory_guidance_prefetch(
+    agent_spec: AgentSpec | ResolvedSpec | None,
+    server_client: httpx.AsyncClient | None,
+    session_id: str,
+    *,
+    workspace: str | Path | None,
+    memory_suppressed: bool,
+) -> asyncio.Task[str | None] | None:
+    """
+    Start reading the memory index so it overlaps the launch's other server reads.
+
+    The index is a few sequential round trips to the server, and the launch's
+    feature, preference and import-offer checks do not depend on it. Pass the
+    task to :func:`_native_startup_instructions`. Never raises, like
+    :func:`memory_startup_guidance`, so an unawaited task ends on its own.
+
+    :param agent_spec: The session's agent spec, or ``None``.
+    :param server_client: The runner's client for the Omnigent server.
+    :param session_id: The session being launched.
+    :param workspace: The session's working directory.
+    :param memory_suppressed: Whether the launch leaves memory out.
+    :returns: The task, or ``None`` when the launch has no memory index.
+    """
+    if memory_suppressed or server_client is None:
+        return None
+    return asyncio.create_task(
+        memory_startup_guidance(
+            server_client,
+            session_id,
+            _memory_skill_spec(agent_spec, False),
+            workspace=workspace,
+        )
+    )
 
 
 # Claude Code's own setting for its machine-local auto memory.
@@ -10924,6 +10972,13 @@ async def _auto_create_claude_terminal(
         bundle_dir = bridge_dir / "skill-bundle"
     spec = _unwrap_resolved_spec(agent_spec)
     memory_opted_out = await _session_memory_opted_out(agent_spec, server_client, session_id)
+    memory_guidance_task = _start_memory_guidance_prefetch(
+        agent_spec,
+        server_client,
+        session_id,
+        workspace=workspace,
+        memory_suppressed=memory_opted_out is not False,
+    )
     # Every fresh launch, a re-ensure after its pane exited included, links the
     # framework skills the server enables now and removes the ones it turned off.
     _ensure_orchestrator_skills_in_bundle(
@@ -11047,6 +11102,7 @@ async def _auto_create_claude_terminal(
         claude_memory_import,
         workspace=workspace,
         memory_suppressed=memory_opted_out is not False,
+        memory_guidance_task=memory_guidance_task,
     )
     given_project_instructions = latest_session_instructions(session_id)
     claude_args = augment_claude_args(

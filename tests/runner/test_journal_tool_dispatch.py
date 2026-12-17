@@ -1196,3 +1196,43 @@ async def test_an_older_server_without_workflows_says_so() -> None:
     assert save["error"] == "sys_workflow_save: this Omnigent server has no saved workflows"
     assert load["error"] == "sys_workflow_load: this Omnigent server has no saved workflows"
     assert listed["error"] == "sys_workflow_list: this Omnigent server has no saved workflows"
+
+
+async def test_orchestrator_skills_flags_share_one_cold_info_read() -> None:
+    """A cold read of both flags asks the server once and answers both from it."""
+    from omnigent.runner.journal_tools import server_orchestrator_skills_enabled
+
+    requests: list[httpx.Request] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        await asyncio.sleep(0.05)
+        return httpx.Response(
+            200, json={"features": {"workflows": True, "session_triggers": False}}
+        )
+
+    async with _client(respond) as client:
+        assert await server_orchestrator_skills_enabled(client) == (True, False)
+        assert len(requests) == 1
+        assert await server_orchestrator_skills_enabled(client) == (True, False)
+
+
+async def test_a_failed_shared_info_read_is_not_cached_for_later_callers() -> None:
+    """The shared read ends with its callers; the next ask reads the server again."""
+    from omnigent.runner.journal_tools import server_orchestrator_skills_enabled
+
+    answers = iter([500, 200])
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if next(answers) == 500:
+            return httpx.Response(500)
+        return httpx.Response(
+            200, json={"features": {"workflows": True, "session_triggers": True}}
+        )
+
+    async with _client(respond) as client:
+        assert await server_orchestrator_skills_enabled(client) == (False, False)
+        assert await server_orchestrator_skills_enabled(client) == (True, True)
+    assert len(requests) == 2
