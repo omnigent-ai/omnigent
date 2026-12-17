@@ -19,6 +19,7 @@ import {
   pullRequestPageDecision,
   PULL_REQUEST_PAGE_METHODS,
   usePullRequestMethodServed,
+  usePullRequestNewPage,
   usePullRequestPageRoute,
 } from "./pullRequestPageRoute";
 
@@ -93,6 +94,31 @@ describe("pullRequestPageDecision", () => {
     expect(
       pullRequestPageDecision({ serving: [], failures: [new TypeError("fetch failed")] }),
     ).toEqual({ route: null, answered: false });
+  });
+});
+
+describe("usePullRequestNewPage", () => {
+  it.each([
+    [
+      "a host serving the PR methods",
+      { serving: [serving("server", PAGE_METHODS)], failures: [] },
+      true,
+    ],
+    [
+      "an offline host, which no route answers for",
+      { serving: [], failures: [new TypeError("down")] },
+      true,
+    ],
+    ["a host without the PR methods", { serving: [serving("server", [])], failures: [] }, false],
+  ])("decides for %s", async (_label, answers, newPage) => {
+    api.servingRoutes.mockResolvedValue(answers);
+    const client = new QueryClient();
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    );
+    const { result } = renderHook(() => usePullRequestNewPage("conv_1"), { wrapper });
+    expect(result.current).toBe("loading");
+    await waitFor(() => expect(result.current).toBe(newPage));
   });
 });
 

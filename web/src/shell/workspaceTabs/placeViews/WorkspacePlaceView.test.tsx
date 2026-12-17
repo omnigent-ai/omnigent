@@ -68,9 +68,9 @@ const pageRoute = vi.hoisted(() => ({
   asked: 0,
 }));
 vi.mock("@/pullRequestPage/pullRequestPageRoute", () => ({
-  usePullRequestPageRoute: () => {
+  usePullRequestNewPage: () => {
     pageRoute.asked += 1;
-    return pageRoute.value;
+    return pageRoute.value === "loading" ? "loading" : pageRoute.value !== null;
   },
 }));
 // Pull Requests v2: off unless a test turns it on.

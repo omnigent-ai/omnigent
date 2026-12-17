@@ -1,6 +1,6 @@
 // Which PR page a session's pull request tabs show. The new page reads only through the
-// workspace API, so it needs a route whose host serves the PR methods; without one, the
-// classic page shows, as before.
+// workspace API, so it needs a route whose host serves the PR methods, or no answer at all, as
+// from an offline host, which the page explains. A host without them shows the classic page.
 
 import { useQuery } from "@tanstack/react-query";
 import { useSyncExternalStore } from "react";
@@ -76,13 +76,11 @@ export const pullRequestPageRouteKey = (
 ) => ["pull-request-page-route", sessionId, user, ...routes] as const;
 
 /**
- * The route `sessionId`'s new PR page reads through; null shows the classic page, and
- * "loading" shows neither yet, so neither flashes. It holds while the flags give the same
- * routes, so one failed call never swaps the page.
+ * What `sessionId`'s capability answers decided; null where no route is asked, and "loading"
+ * until they answer. It holds while the flags give the same routes, so one failed call never
+ * swaps the page.
  */
-export function usePullRequestPageRoute(
-  sessionId: string,
-): PullRequestPageRoute | null | "loading" {
+function usePullRequestPageDecision(sessionId: string): PullRequestPageDecision | null | "loading" {
   // Read for its re-render: a flag change can add or drop a route.
   useServerInfo();
   // Signing out or in as someone else decides again, for that user's methods.
@@ -105,8 +103,26 @@ export function usePullRequestPageRoute(
     retry: false,
   });
   if (routes.length === 0 || sessionId === "") return null;
-  if (decision.data) return decision.data.route;
+  if (decision.data) return decision.data;
   return decision.isError ? null : "loading";
+}
+
+/** The route `sessionId`'s new PR page reads through; null where none serves it, or "loading". */
+export function usePullRequestPageRoute(
+  sessionId: string,
+): PullRequestPageRoute | null | "loading" {
+  const decision = usePullRequestPageDecision(sessionId);
+  return decision === null || decision === "loading" ? decision : decision.route;
+}
+
+/**
+ * Whether `sessionId`'s PR tabs show the new page: where its route serves the PR methods, or
+ * where no route answered, as with an offline host. "loading" shows neither, so neither flashes.
+ */
+export function usePullRequestNewPage(sessionId: string): boolean | "loading" {
+  const decision = usePullRequestPageDecision(sessionId);
+  if (decision === "loading") return "loading";
+  return decision !== null && (decision.route !== null || !decision.answered);
 }
 
 /** Whether the route `sessionId`'s new page reads through also serves `method`. */

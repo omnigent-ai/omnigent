@@ -36,7 +36,7 @@ vi.mock("@/newPullRequestPage/hooks/usePullRequests", async (importOriginal) => 
 }));
 // Whether the session in view shows the new page, as its PR tab decides it.
 vi.mock("@/pullRequestPage/pullRequestPageRoute", () => ({
-  usePullRequestPageRoute: () => state.route,
+  usePullRequestNewPage: () => (state.route === "loading" ? "loading" : state.route !== null),
 }));
 // The picker has its own tests; here it only has to be mounted.
 vi.mock("../AttachPullRequestDialog", () => ({
