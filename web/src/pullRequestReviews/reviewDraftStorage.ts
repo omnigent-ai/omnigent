@@ -12,7 +12,7 @@ import type { z } from "zod";
 export type DraftWriteOutcome = "saved" | "failed" | "unavailable";
 
 export interface WindowDrafts<T> {
-  /** Every draft kept for this window; `onReadError` names an entry storage refused to read. */
+  /** Report a refused entry by key, or no key when the storage area is unreadable. */
   loadAll: (onReadError?: (key?: string) => void) => { key: string; value: T }[];
   /** Keeps `value` under `key`, or removes the draft for null. */
   save: (key: string, value: T | null) => DraftWriteOutcome;
@@ -57,8 +57,8 @@ export function createWindowDrafts<T>({
     loadAll(onReadError) {
       const area = storage();
       if (!area) {
-        // Like save, losing storage only matters once this window kept a draft there.
-        if (keptAny) onReadError?.();
+        // A reload can leave saved drafts in storage before this module has seen any.
+        onReadError?.();
         return [];
       }
       const found: { key: string; value: T }[] = [];

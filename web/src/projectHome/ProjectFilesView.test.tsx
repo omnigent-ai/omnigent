@@ -1777,6 +1777,18 @@ describe("project comment draft lifetimes", () => {
           body: "Pasted text continued",
           ...unseen,
         });
+        cleanup();
+        vi.resetModules();
+        const refreshed = await import("./projectFileDrafts");
+        const refusedArea = vi.spyOn(window, "sessionStorage", "get").mockImplementation(() => {
+          throw new Error("Storage access refused");
+        });
+        const body = "Typed after refresh";
+        refreshed.updateProjectFileDraft(projectId, "file", { body }, OWNER);
+        refusedArea.mockRestore();
+        const merged = refreshed.readProjectFileDraft(projectId, "file", OWNER);
+        expect(merged).toMatchObject({ body, ...unseen });
+        expect(JSON.parse(window.sessionStorage.getItem(storageKey)!).value).toEqual(merged);
         saveProjectFileDraft(projectId, "file", null, OWNER);
         return;
       }

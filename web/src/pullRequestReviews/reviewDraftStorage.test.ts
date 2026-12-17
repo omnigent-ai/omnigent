@@ -58,7 +58,7 @@ describe("review drafts kept for this window", () => {
     window.localStorage.clear();
   });
 
-  it("fails closed when storage becomes unreachable after this window kept a draft", () => {
+  it("reports unreachable storage before and after this window keeps a draft", () => {
     const onReadError = vi.fn();
     let reachable = false;
     const kept = createWindowDrafts({
@@ -67,8 +67,11 @@ describe("review drafts kept for this window", () => {
       storage: () => (reachable ? window.sessionStorage : null),
     });
     expect(kept.loadAll(onReadError)).toEqual([]);
-    expect(onReadError).not.toHaveBeenCalled();
+    expect(onReadError.mock.calls).toEqual([[]]);
+    onReadError.mockClear();
     reachable = true;
+    expect(kept.loadAll(onReadError)).toEqual([]);
+    expect(onReadError).not.toHaveBeenCalled();
     expect(kept.save("pr", { body: "Kept" })).toBe("saved");
     reachable = false;
     expect(kept.save("pr", { body: "Held" })).toBe("failed");
