@@ -994,7 +994,14 @@ def test_resolve_matching_text_identical_texts_drain_in_queue_order() -> None:
 
     assert drained.matched is not None and drained.matched.pending_id == first
     assert drained.skipped == []
+    assert drained.same_text_pending_ids == [second]
     assert [entry["pending_id"] for entry in pending_inputs.snapshot_for("conv_a")] == [second]
+
+    # A marked twin that is recorded too still matches its own record.
+    pending_inputs.mark_text_matched_elsewhere("conv_a", drained.same_text_pending_ids)
+    again = pending_inputs.resolve_matching_text("conv_a", "yes")
+    assert again.matched is not None and again.matched.pending_id == second
+    assert again.skipped == [] and again.uncertain == []
 
 
 def test_resolve_matching_text_reports_at_most_a_cap_of_skipped_entries() -> None:
@@ -1422,10 +1429,9 @@ def test_a_resend_left_behind_by_its_twins_mirror_is_uncertain_not_skipped() -> 
     """A resend of a never-recorded message must not be reported as lost.
 
     The old copy is first in the queue, so the resend's own mirror settles it.
-    The resend's text did reach the agent, so a later match that jumps over the
-    leftover copy drains it as ``uncertain`` instead of a
-    ``native_prompt_not_recorded`` error. A different lost message still
-    comes back ``skipped``.
+    Once that record is saved, a later match that jumps over the leftover copy
+    drains it as ``uncertain`` instead of a ``native_prompt_not_recorded``
+    error. A different lost message still comes back ``skipped``.
     """
     never_recorded = pending_inputs.record("conv_a", [_text_block("run the tests")])
     resend = pending_inputs.record("conv_a", [_text_block("run  the tests")])
@@ -1435,21 +1441,12 @@ def test_a_resend_left_behind_by_its_twins_mirror_is_uncertain_not_skipped() -> 
     first = pending_inputs.resolve_matching_text("conv_a", "run the tests")
     assert first.matched is not None and first.matched.pending_id == never_recorded
     assert first.skipped == [] and first.uncertain == []
+    assert first.same_text_pending_ids == [resend]
+    # The caller marks the twins once the matched record is saved.
+    pending_inputs.mark_text_matched_elsewhere("conv_a", first.same_text_pending_ids)
 
     second = pending_inputs.resolve_matching_text("conv_a", "later")
     assert second.matched is not None and second.matched.pending_id == later
     assert [entry.pending_id for entry in second.uncertain] == [resend]
     assert [entry.pending_id for entry in second.skipped] == [lost]
     assert pending_inputs.pending_ids("conv_a") == []
-
-
-def test_a_recorded_twin_still_drains_as_matched_after_ambiguity() -> None:
-    """Two identical messages that both reach the transcript both match normally."""
-    first = pending_inputs.record("conv_a", [_text_block("yes")])
-    second = pending_inputs.record("conv_a", [_text_block("yes")])
-
-    assert pending_inputs.resolve_matching_text("conv_a", "yes").matched.pending_id == first
-    again = pending_inputs.resolve_matching_text("conv_a", "yes")
-
-    assert again.matched is not None and again.matched.pending_id == second
-    assert again.skipped == [] and again.uncertain == []

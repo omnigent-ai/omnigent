@@ -45,8 +45,11 @@ generated marker lines — one per file block — are dropped from the mirror
 first) and reports the older entries it skipped, which the caller
 persists as undelivered. Two queued messages with identical text drain in
 queue order: text alone cannot tell them apart, so if the older one was
-lost the receipt names it and the later one is surfaced as undelivered
-at the next match — the only ambiguity this scheme accepts. When
+lost the receipt names it and the later one is left behind. Once that
+receipt is saved, the caller marks the other same-text entries uncertain
+(:func:`mark_text_matched_elsewhere`), so a later match drains them quietly:
+the text did reach the agent. The cost is that an intentionally repeated
+message that really was lost also drains without an error. When
 no entry matches — the transcript may still reformat text in ways not
 normalized here — the oldest entry is drained, as before, and every entry
 still queued is marked uncertain (:func:`mark_uncertain`): the drained
@@ -278,15 +281,20 @@ class MatchedDrain:
     :param uncertain: Older entries the match jumped over that are not known to
         be lost, so they are drained without being declared undelivered. Either
         they were queued when an unmatched mirror drained by position (that
-        mirror may have been theirs, see :func:`mark_uncertain`), or the person
+        mirror may have been theirs, see :func:`mark_uncertain`), the person
         interrupted the turn while they were queued and cancelled them (see
-        :func:`mark_interrupted`).
+        :func:`mark_interrupted`), or a saved record of their text settled
+        another entry (see :func:`mark_text_matched_elsewhere`).
+    :param same_text_pending_ids: Still-queued entries with the matched text,
+        oldest first. The caller passes them to
+        :func:`mark_text_matched_elsewhere` once the matched record is saved.
     """
 
     matched: DrainedInput | None
     skipped: list[DrainedInput]
     uncertain: list[DrainedInput] = field(default_factory=list)
     match_method: str | None = None
+    same_text_pending_ids: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -885,6 +893,30 @@ def mark_uncertain(conversation_id: str) -> None:
                 entry.uncertain = True
 
 
+def mark_text_matched_elsewhere(conversation_id: str, ids: Iterable[str]) -> None:
+    """
+    Flag queued entries whose text a saved transcript record credited to another entry.
+
+    A person resending a message the agent never recorded leaves the old copy
+    first in the queue, so the resend's record settles the old copy and the
+    resend is left behind. Its text did reach the agent, so a later match that
+    jumps over it drains it as ``uncertain`` instead of declaring it lost. Call
+    only after the record's append landed and was not deduplicated: a replay
+    is no evidence that a newer copy was recorded.
+
+    :param conversation_id: Conversation/session id, e.g. ``"conv_abc123"``.
+    :param ids: Pending ids from :attr:`MatchedDrain.same_text_pending_ids`.
+        Entries no longer queued, or held by another persist, are skipped.
+    """
+    with _lock:
+        entries = _pending.get(conversation_id, {})
+        for pending_id in ids:
+            entry = entries.get(pending_id)
+            if entry is not None and not entry.held:
+                entry.uncertain = True
+                entry.text_matched_elsewhere = True
+
+
 def pending_ids(conversation_id: str) -> list[str]:
     """
     Return the ids of the session's queued, unheld entries, oldest first.
@@ -1028,9 +1060,8 @@ def resolve_matching_text(
     cancelled by interrupting yields to a later live one with the same text
     when no other live input intervenes. Otherwise, a delayed pre-Stop echo
     could incorrectly declare the intervening message lost.
-    Every other queued entry with the matched text is marked uncertain, since
-    the mirror may have been any of theirs: a later match that jumps over one
-    drains it without declaring it undelivered.
+    Every other queued entry with the matched text is returned in
+    ``same_text_pending_ids``, since the mirror may have been any of theirs.
     Shells prefer non-retired matches, including ones held for persistence;
     retired correlation is a fallback only when no such match exists.
 
@@ -1123,16 +1154,17 @@ def resolve_matching_text(
             [] if shell_command else ordered[:match_index][:_MAX_ENTRIES_PER_CONVERSATION]
         )
         matched_id, matched_entry = ordered[match_index]
-        if not shell_command and texts[match_index]:
-            # Queue order cannot tell which same-text entry this mirror belongs
-            # to. A person resending a message the agent never recorded leaves
-            # the old copy first, so the resend's mirror settles the old copy
-            # and the resend is left behind. Its text did reach the agent, so a
-            # later match must not report the leftover copy as never recorded.
-            for index, (_pid, entry) in enumerate(ordered):
-                if index != match_index and texts[index] == texts[match_index]:
-                    entry.uncertain = True
-                    entry.text_matched_elsewhere = True
+        # Queue order cannot tell which same-text entry this mirror belongs to;
+        # the caller marks the others once the mirror is saved.
+        same_text_pending_ids = (
+            [
+                pid
+                for index, (pid, _entry) in enumerate(ordered)
+                if index != match_index and texts[index] == texts[match_index]
+            ]
+            if not shell_command and texts[match_index]
+            else []
+        )
         for pending_id, entry in [*skipped_entries, (matched_id, matched_entry)]:
             if hold:
                 entry.held = True
@@ -1158,6 +1190,7 @@ def resolve_matching_text(
             match_method=match_method,
             skipped=lost,
             uncertain=uncertain,
+            same_text_pending_ids=same_text_pending_ids,
         )
 
 

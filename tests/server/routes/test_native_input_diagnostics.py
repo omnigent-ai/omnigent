@@ -138,8 +138,9 @@ async def test_skipped_message_logs_committed_ids_once_and_keeps_enqueue_identit
     assert int(lost["pending_age_ms"]) >= 0
     assert saved[lost["error_item_id"]].data.code == "native_prompt_not_recorded"
     # The saved error carries the same bounded classification as the log row.
-    assert saved[lost["error_item_id"]].data.cause == (
-        "The delivery evidence does not show why the agent did not record it. "
+    error = saved[lost["error_item_id"]].data
+    assert error.cause == "The delivery evidence does not show why the agent did not record it."
+    assert error.message.endswith(
         "(cause=unknown reason=no_identity_linked_lifecycle stage=forward_accepted)"
     )
     assert saved[lost["error_item_id"]].response_id == lost["response_id"]
@@ -710,4 +711,57 @@ async def test_resend_left_behind_by_its_twins_record_settles_without_an_error(
         if call.args[1].get("type") == "session.input.consumed"
     ]
     assert resend in cleared
+    assert pending_inputs.pending_ids(conv.id) == []
+
+
+@pytest.mark.asyncio
+async def test_a_replayed_record_does_not_excuse_same_text_inputs(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A deduplicated replay is no evidence that a newer same-text copy was recorded.
+
+    The replay slips past the existence check (as a concurrent retry can),
+    matches a newer copy and is deduplicated by the append. Both newer copies
+    stay eligible: a later different record reports each as not recorded.
+    """
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(title="Test", labels={"omnigent.wrapper": "claude-native-ui"})
+
+    def record(text: str, letter: str) -> str:
+        return pending_inputs.record(
+            conv.id,
+            [{"type": "input_text", "text": text}],
+            stable_id=letter * 32,
+            background_titles_enabled=False,
+        )
+
+    async def mirror(text: str, source: str) -> None:
+        await _persist_external_conversation_item(
+            conv.id,
+            conv,
+            SessionEventInput(
+                type="external_conversation_item",
+                data={
+                    "item_type": "message",
+                    "item_data": {
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": text}],
+                    },
+                    "source_id": source,
+                },
+            ),
+            store,
+        )
+
+    record("run the tests", "a")
+    await mirror("run the tests", "native:first-record:0")
+    record("run the tests", "b")
+    record("run the tests", "c")
+    record("later", "d")
+    monkeypatch.setattr(store, "get_item", Mock(return_value=None))
+    await mirror("run the tests", "native:first-record:0")
+    await mirror("later", "native:later-record:0")
+
+    errors = [item for item in store.list_items(conv.id).data if item.type == "error"]
+    assert [error.data.code for error in errors] == ["native_prompt_not_recorded"] * 2
     assert pending_inputs.pending_ids(conv.id) == []

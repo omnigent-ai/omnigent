@@ -3947,6 +3947,7 @@ async def _persist_external_conversation_item_unlocked(
     skipped_pending: list[pending_inputs.DrainedInput] = []
     uncertain_pending: list[pending_inputs.DrainedInput] = []
     held_older: list[pending_inputs.DrainedInput] = []
+    same_text_pending_ids: list[str] = []
     if drains_pending_inputs and item.type == "message" and isinstance(item.data, MessageData):
         # Match the mirror to its entry by text: a pasted message the TUI never
         # recorded leaves a stale head entry, and draining by position would
@@ -3983,6 +3984,7 @@ async def _persist_external_conversation_item_unlocked(
             # Jumped-over entries that a positional drain may already have
             # settled: drained without an undelivered record.
             uncertain_pending = matched.uncertain
+            same_text_pending_ids = matched.same_text_pending_ids
         else:
             # A mirror without a source id cannot be told from a retry of an
             # already-persisted one, and a retry matching a newer identical
@@ -4107,6 +4109,8 @@ async def _persist_external_conversation_item_unlocked(
     # go back into play.
     _release_drained_inputs(session_id, [*skipped_pending, *uncertain_pending, drained])
     _restore_drained_inputs(session_id, held_older, None)
+    # Only a newly saved record shows the agent received this text.
+    pending_inputs.mark_text_matched_elsewhere(session_id, same_text_pending_ids)
     # Typed in the terminal: no queued message, not even by position, matched it.
     if (
         on_direct_input is not None
@@ -4784,7 +4788,7 @@ _SKIPPED_NATIVE_INPUT_CAUSES: dict[str, str] = {
         "transcript record appeared."
     ),
     "interrupted_or_lifecycle": (
-        "The turn was cancelled or the session restarted before the agent recorded this message."
+        "The turn was cancelled or ended early before the agent recorded this message."
     ),
     "reconciliation_ambiguity": (
         "An earlier transcript record could not be matched to a single message."
@@ -4792,19 +4796,20 @@ _SKIPPED_NATIVE_INPUT_CAUSES: dict[str, str] = {
 }
 
 
-def _skipped_native_input_cause(skipped: pending_inputs.DrainedInput) -> str:
+def _skipped_native_input_cause(skipped: pending_inputs.DrainedInput) -> tuple[str, str]:
     """
-    Explain, in one bounded sentence, why a skipped web input counts as lost.
+    Explain why a skipped web input counts as lost, from its delivery evidence.
 
-    The sentence comes from the input's identity-linked delivery evidence (see
-    :func:`pending_inputs.classify_missing_native_record`) and ends with its
-    machine codes, so a saved error can be told apart without the debug logs.
-    It never contains prompt or terminal text.
+    The evidence is the classification from
+    :func:`pending_inputs.classify_missing_native_record`. Neither part contains
+    prompt or terminal text.
 
     :param skipped: The classified skipped entry, e.g. one whose
-        ``cause_class`` is ``"accepted_missing_native_record"``.
-    :returns: E.g. ``"The agent never received this message. (cause=rejected_before_handoff
-        reason=required_terminal_exited stage=rejected_before_handoff)"``.
+        ``cause_class`` is ``"rejected_before_handoff"``.
+    :returns: A plain sentence for the error card, e.g. ``"The agent never
+        received this message."``, and bounded machine codes for the saved
+        message, e.g. ``"cause=rejected_before_handoff
+        reason=required_terminal_exited stage=rejected_before_handoff"``.
     """
     cause_class = skipped.cause_class or "unknown"
     sentence = _SKIPPED_NATIVE_INPUT_CAUSES.get(
@@ -4814,7 +4819,7 @@ def _skipped_native_input_cause(skipped: pending_inputs.DrainedInput) -> str:
     if skipped.reason_code:
         codes.append(f"reason={skipped.reason_code}")
     codes.append(f"stage={skipped.last_delivery_stage}")
-    return f"{sentence} ({' '.join(codes)})"
+    return sentence, " ".join(codes)
 
 
 def _build_skipped_native_items(
@@ -4860,6 +4865,7 @@ def _build_skipped_native_items(
     items: list[NewConversationItem] = []
     for skipped in skipped_entries:
         turn_id = generate_task_id()
+        cause, codes = _skipped_native_input_cause(skipped)
         items.append(
             NewConversationItem(
                 type="message",
@@ -4882,8 +4888,8 @@ def _build_skipped_native_items(
                 data=ErrorData(
                     source="execution",
                     code=code,
-                    message=message,
-                    cause=_skipped_native_input_cause(skipped),
+                    message=f"{message} ({codes})",
+                    cause=cause,
                 ),
                 stable_id=uuid.uuid5(
                     uuid.NAMESPACE_URL,
