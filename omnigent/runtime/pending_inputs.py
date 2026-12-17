@@ -1020,6 +1020,9 @@ def resolve_matching_text(
     cancelled by interrupting yields to a later live one with the same text
     when no other live input intervenes. Otherwise, a delayed pre-Stop echo
     could incorrectly declare the intervening message lost.
+    Every other queued entry with the matched text is marked uncertain, since
+    the mirror may have been any of theirs: a later match that jumps over one
+    drains it without declaring it undelivered.
     Shells prefer non-retired matches, including ones held for persistence;
     retired correlation is a fallback only when no such match exists.
 
@@ -1112,6 +1115,15 @@ def resolve_matching_text(
             [] if shell_command else ordered[:match_index][:_MAX_ENTRIES_PER_CONVERSATION]
         )
         matched_id, matched_entry = ordered[match_index]
+        if not shell_command and texts[match_index]:
+            # Queue order cannot tell which same-text entry this mirror belongs
+            # to. A person resending a message the agent never recorded leaves
+            # the old copy first, so the resend's mirror settles the old copy
+            # and the resend is left behind. Its text did reach the agent, so a
+            # later match must not report the leftover copy as never recorded.
+            for index, (_pid, entry) in enumerate(ordered):
+                if index != match_index and texts[index] == texts[match_index]:
+                    entry.uncertain = True
         for pending_id, entry in [*skipped_entries, (matched_id, matched_entry)]:
             if hold:
                 entry.held = True

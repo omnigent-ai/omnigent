@@ -137,6 +137,11 @@ async def test_skipped_message_logs_committed_ids_once_and_keeps_enqueue_identit
     assert lost["reason_code"] == "no_identity_linked_lifecycle"
     assert int(lost["pending_age_ms"]) >= 0
     assert saved[lost["error_item_id"]].data.code == "native_prompt_not_recorded"
+    # The saved error carries the same bounded classification as the log row.
+    assert saved[lost["error_item_id"]].data.cause == (
+        "The delivery evidence does not show why the agent did not record it. "
+        "(cause=unknown reason=no_identity_linked_lifecycle stage=forward_accepted)"
+    )
     assert saved[lost["error_item_id"]].response_id == lost["response_id"]
     assert lost["matched_item_id"] == matched_id
     assert lost["matched_response_id"] == saved[matched_id].response_id == "resp_native"

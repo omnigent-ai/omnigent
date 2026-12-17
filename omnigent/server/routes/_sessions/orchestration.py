@@ -4766,6 +4766,47 @@ def _split_saved_echo_waits(
     return awaiting, others
 
 
+_SKIPPED_NATIVE_INPUT_CAUSES: dict[str, str] = {
+    "rejected_before_handoff": "The agent never received this message.",
+    "rejected_by_native": "The agent refused this message.",
+    "accepted_missing_native_record": (
+        "The agent accepted this message and its turn finished, but no matching "
+        "transcript record appeared."
+    ),
+    "interrupted_or_lifecycle": (
+        "The turn was cancelled or the session restarted before the agent recorded this message."
+    ),
+    "reconciliation_ambiguity": (
+        "An earlier transcript record could not be matched to a single message."
+    ),
+}
+
+
+def _skipped_native_input_cause(skipped: pending_inputs.DrainedInput) -> str:
+    """
+    Explain, in one bounded sentence, why a skipped web input counts as lost.
+
+    The sentence comes from the input's identity-linked delivery evidence (see
+    :func:`pending_inputs.classify_missing_native_record`) and ends with its
+    machine codes, so a saved error can be told apart without the debug logs.
+    It never contains prompt or terminal text.
+
+    :param skipped: The classified skipped entry, e.g. one whose
+        ``cause_class`` is ``"accepted_missing_native_record"``.
+    :returns: E.g. ``"The agent never received this message. (cause=rejected_before_handoff
+        reason=required_terminal_exited stage=rejected_before_handoff)"``.
+    """
+    cause_class = skipped.cause_class or "unknown"
+    sentence = _SKIPPED_NATIVE_INPUT_CAUSES.get(
+        cause_class, "The delivery evidence does not show why the agent did not record it."
+    )
+    codes = [f"cause={cause_class}"]
+    if skipped.reason_code:
+        codes.append(f"reason={skipped.reason_code}")
+    codes.append(f"stage={skipped.last_delivery_stage}")
+    return f"{sentence} ({' '.join(codes)})"
+
+
 def _build_skipped_native_items(
     session_id: str,
     conv: Conversation,
@@ -4828,7 +4869,12 @@ def _build_skipped_native_items(
             NewConversationItem(
                 type="error",
                 response_id=turn_id,
-                data=ErrorData(source="execution", code=code, message=message),
+                data=ErrorData(
+                    source="execution",
+                    code=code,
+                    message=message,
+                    cause=_skipped_native_input_cause(skipped),
+                ),
                 stable_id=uuid.uuid5(
                     uuid.NAMESPACE_URL,
                     f"omnigent-skipped-{harness_key}-error:{session_id}:{skipped.pending_id}",
