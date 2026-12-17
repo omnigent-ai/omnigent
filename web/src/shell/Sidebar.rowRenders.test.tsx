@@ -4,6 +4,7 @@ import { QueryClient } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Conversation } from "@/hooks/useConversations";
 import type * as SessionIndicatorModule from "@/hooks/useSessionIndicatorState";
+import * as sessionFamilies from "@/lib/sessionFamilies";
 import { sessionRowsPage } from "@/lib/sidebarData";
 import type { ConversationsInfiniteData } from "@/lib/sessionListCache";
 import { renderSidebar, setSidebarWidth } from "@/test/sidebarTestHelpers";
@@ -48,7 +49,7 @@ function markRunning(queryClient: QueryClient, id: string) {
 }
 
 describe("Sidebar row renders on a session update", () => {
-  it("re-renders only the changed row while the hosts and projects queries are loading", async () => {
+  it.each([false, true])("bounds row work during loading (grouping: %s)", async (grouping) => {
     const sessions = Array.from({ length: 200 }, (_, index) =>
       conversation(`conv_${index}`, {
         title: `Session ${index}`,
@@ -67,10 +68,13 @@ describe("Sidebar row renders on a session update", () => {
       }),
     );
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    renderSidebar({ route: "/", features: {}, queryClient });
+    renderSidebar({ route: "/", features: { sidebar_grouping_ui: grouping }, queryClient });
     await screen.findByText("Session 100");
     await act(async () => {});
 
+    // The section prepares props for every row before React can skip unchanged rows.
+    const pinChecks = vi.spyOn(sessionFamilies, "isSessionPinned");
+    const searches = vi.spyOn(Array.prototype, "indexOf");
     indicatorCalls.count = 0;
     await act(async () => {
       markRunning(queryClient, "conv_100");
@@ -79,6 +83,11 @@ describe("Sidebar row renders on a session update", () => {
       });
     });
 
+    const rowSearches = searches.mock.calls.filter(([row]) => row?.object === "conversation");
+    searches.mockRestore();
+    const pinSets = new Set(pinChecks.mock.calls.map(([, ids]) => ids).filter(Boolean));
+    expect.soft(rowSearches.length).toBe(0);
+    expect(pinSets.size).toBe(1);
     expect(indicatorCalls.count).toBeGreaterThan(0);
     expect(indicatorCalls.count).toBeLessThanOrEqual(5);
   });

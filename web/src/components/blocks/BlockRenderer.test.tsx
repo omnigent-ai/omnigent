@@ -9,8 +9,9 @@ import type { ReactNode } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { RenderItem, ToolState } from "@/lib/renderItems";
+import * as toolValue from "@/lib/toolValue";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { SERVER_INFO_OFFLINE_FALLBACK } from "@/lib/bootCapabilities";
 import { ConversationScrollLockContext } from "@/components/ai-elements/conversation";
@@ -370,13 +371,32 @@ describe("BlockRenderer dispatch", () => {
     expect(screen.queryByText("Thinking...")).toBeNull();
   });
 
-  it("does NOT treat reasoning as streaming once a text item follows it", () => {
-    const items: RenderItem[] = [
-      { kind: "reasoning", itemId: null, text: "thinking", duration: undefined },
-      { kind: "text", itemId: "t1", text: "hello", final: false },
-    ];
-    render(<BlockRenderer items={items} sessionStatus="running" />);
+  it("settles reasoning once and reuses its preview while the answer streams", () => {
+    const firstLine = vi.spyOn(toolValue, "firstLine");
+    onTestFinished(() => firstLine.mockRestore());
+    const reply = (thought: string, answer?: string) => {
+      const items: RenderItem[] = [
+        { kind: "reasoning", itemId: null, text: thought, duration: undefined },
+      ];
+      if (answer) items.push({ kind: "text", itemId: "t1", text: answer, final: false });
+      return <BlockRenderer items={items} sessionStatus="running" />;
+    };
+    const { rerender } = render(reply("Checking inputs"));
+    expect(screen.getByText("Thinking...")).toBeInTheDocument();
+    rerender(reply("Checking inputs", "Hello"));
     expect(screen.queryByText("Thinking...")).toBeNull();
+    expect(firstLine).toHaveBeenCalledWith("Checking inputs");
+    const trigger = screen.getByRole("button", { name: "Thinking: Checking inputs" });
+    fireEvent.click(trigger);
+
+    firstLine.mockClear();
+    rerender(reply("Checking inputs", "Hello world"));
+    expect(screen.getByText("Hello world")).toBeInTheDocument();
+    expect(trigger).toHaveAttribute("aria-expanded", "true");
+    expect(firstLine).not.toHaveBeenCalledWith("Checking inputs");
+
+    rerender(reply("Checking outputs", "Hello world"));
+    expect(trigger).toHaveTextContent("Thinking: Checking outputs");
   });
 
   it("hides a live turn's reasoning duration after assistant text arrives", () => {
@@ -385,9 +405,13 @@ describe("BlockRenderer dispatch", () => {
       { kind: "text", itemId: "live-text", text: "Partial answer", final: false },
     ];
 
-    render(<BlockRenderer items={items} sessionStatus="running" isLastAssistant showsWorking />);
+    const { rerender } = render(
+      <BlockRenderer items={items} sessionStatus="running" isLastAssistant showsWorking />,
+    );
 
     expect(screen.queryByText(/Thought for \d/)).toBeNull();
+    rerender(<BlockRenderer items={items} sessionStatus="idle" isLastAssistant />);
+    expect(screen.getByText("Thought for 5.0 seconds")).toBeInTheDocument();
   });
 
   it("keeps an earlier turn settled while the next turn reasons", () => {

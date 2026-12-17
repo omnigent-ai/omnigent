@@ -30,11 +30,11 @@ import {
   PullRequestListStatsGapMark,
   pullRequestListEntryStatsCell,
 } from "@/shell/PullRequestListStatsGap";
+import { githubAvatarUrl } from "@/lib/githubAvatar";
 import type { OpenGesture } from "@/shell/pullRequestOpenIntent";
 import {
   compactAge,
   fullDate,
-  githubAvatarUrl,
   initials,
   pageCi,
   pageStatus,

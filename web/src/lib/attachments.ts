@@ -215,6 +215,16 @@ function extensionOf(filename: string): string {
   return dot >= 0 ? filename.slice(dot).toLowerCase() : "";
 }
 
+/** Only use the filename to recognize text when the stored type is generic. */
+export function isProjectTextFile(mime: string, filename: string): boolean {
+  return (
+    (mime.startsWith("text/") && mime !== "text/html") ||
+    mime === "application/xml" ||
+    TEXT_LIKE_APPLICATION_MIMES.has(mime) ||
+    (mime === "application/octet-stream" && TEXT_CODE_EXTENSIONS.has(extensionOf(filename)))
+  );
+}
+
 /**
  * Classify a file into an attachment category, or `null` if its type is not
  * supported (e.g. audio, other video, unrecognised binaries). Files requiring local

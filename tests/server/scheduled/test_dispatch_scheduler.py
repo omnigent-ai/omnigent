@@ -3156,7 +3156,7 @@ async def test_busy_trigger_automation_skips_its_poll_without_a_run(store, caplo
     )
     await scheduler.poll_once()
     await _drain(scheduler)
-    busy.assert_awaited_once_with(task, task.next_run_at)
+    busy.assert_awaited_once_with(task, task.next_run_at, TRIGGER_POLL_SECONDS)
     fire.assert_not_awaited()
     assert store.list_runs(task.id)[0] == []
     saved = store.get(task.id)
@@ -3260,7 +3260,7 @@ async def test_a_trigger_still_ends_when_its_saved_schedule_does(store, end, bus
     clock = FakeClock(task.next_run_at)
     fire = AsyncMock()
     # A busy session is always checked again two minutes later.
-    check = AsyncMock(side_effect=lambda task, now: now + TRIGGER_POLL_SECONDS if busy else None)
+    check = AsyncMock(side_effect=lambda task, now, recheck_s: now + recheck_s if busy else None)
     scheduler = PersistentTaskScheduler(
         store, fire, AsyncMock(return_value=None), now=clock.now, busy_until=check
     )
@@ -3871,10 +3871,10 @@ async def test_a_wake_claims_pending_runs_without_a_full_poll(
     )
     await scheduler.start()
     try:
-        # The first poll runs at start and reads the due tasks; the next is an hour away.
+        # Include the initial poll's final page before counting the wake's reads.
         await poll_until_async(lambda: due_reads, timeout_s=10)
-        await asyncio.sleep(0.2)
-        polled = len(due_reads)
+        async with scheduler._poll_lock:
+            polled = len(due_reads)
         _record_events(store, task, ["s1"], int(clock.now()))
         # Woken from another thread, as the trigger worker does.
         await asyncio.to_thread(scheduler.wake)

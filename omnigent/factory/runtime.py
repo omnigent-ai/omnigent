@@ -120,6 +120,12 @@ COORDINATION_LABEL_KEYS = (
     PROJECT_IDENTITY_LABEL_KEY,
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
 )
+#: The labels that say whether a session still works as its identity.
+LIVE_IDENTITY_LABEL_KEYS = (
+    PROJECT_IDENTITY_LABEL_KEY,
+    PROJECT_IDENTITY_PENDING_LABEL_KEY,
+    CLOSED_LABEL_KEY,
+)
 
 #: Most ticket batches one project delete removes, so a delete request stays bounded.
 PROJECT_DELETE_MAX_BATCHES = 50
@@ -196,6 +202,9 @@ class TicketActivityChange:
 
     :param events: The events the write recorded, when its writer has them. The
         project plane plans these right after commit; other listeners ignore them.
+    :param push_only: Whether only the write's push delivers it. No ticket listener sees
+        such a change and it records no automation occurrence, so a write that moves many
+        tickets at once (a stage edit) adds no per-ticket automation matching.
     """
 
     workspace_id: int
@@ -203,6 +212,7 @@ class TicketActivityChange:
     ticket_id: str
     position: int
     events: tuple[TicketEvent, ...] = ()
+    push_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -1070,6 +1080,26 @@ class FactoryRuntime:
             except Exception:
                 _logger.exception("A Factory ticket listener failed")
 
+    def ticket_events_pushed(self, event: TicketEvent, events: Sequence[TicketEvent]) -> None:
+        """Hand a ticket write's *events* to the write's push only.
+
+        Unlike :meth:`ticket_events_written`, no ticket listener is told and no automation
+        occurrence is recorded; outside a collecting write this does nothing.
+        """
+        collected = _TICKET_WRITE_CHANGES.get()
+        if collected is None or not events:
+            return
+        collected.append(
+            TicketActivityChange(
+                current_workspace_id(),
+                event.project_id,
+                event.ticket_id,
+                event.position,
+                tuple(events),
+                push_only=True,
+            )
+        )
+
     @staticmethod
     def _has_eligible_hooks(callbacks: list[_SessionCallback[_EventT]]) -> bool:
         return any(registration.is_eligible() for registration in tuple(callbacks))
@@ -1083,8 +1113,14 @@ class FactoryRuntime:
             except Exception:
                 _logger.exception("A Factory session hook failed")
 
-    def live_router_session(self, project: Project) -> Conversation | None:
-        """Resolve manager placement through keyed identity/session reads, without writes."""
+    def live_router_session(
+        self, project: Project, *, conversation: Conversation | None = None
+    ) -> Conversation | None:
+        """Resolve manager placement through keyed identity/session reads, without writes.
+
+        A *conversation* already read, with :data:`LIVE_IDENTITY_LABEL_KEYS`, stands in for
+        the router's session read when it's that session.
+        """
         lead = self.identities.get_identity(project.id, LEAD_IDENTITY_UUID)
         if lead is None:
             return None
@@ -1098,7 +1134,10 @@ class FactoryRuntime:
                 router = found
         if router.id in retired:
             return None
-        return self.live_identity_session(project, router, read_only=True)
+        known = (
+            conversation if conversation and conversation.id == router.active_session_id else None
+        )
+        return self.live_identity_session(project, router, read_only=True, conversation=known)
 
     def live_identity_session(
         self,
@@ -1111,18 +1150,13 @@ class FactoryRuntime:
         """The identity's active session while it still works as the identity: not
         deleted, archived or closed, and still in the project under its label.
 
-        A supplied conversation must include all its labels. Otherwise, read only
-        the labels these checks need; other labels need a separate read.
+        A supplied conversation must include at least :data:`LIVE_IDENTITY_LABEL_KEYS`.
+        Otherwise, read only those labels; other labels need a separate read.
         """
         if identity.active_session_id is None or self._sessions is None:
             return None
         session = conversation or self._sessions.get_conversation(
-            identity.active_session_id,
-            label_keys=(
-                PROJECT_IDENTITY_LABEL_KEY,
-                PROJECT_IDENTITY_PENDING_LABEL_KEY,
-                CLOSED_LABEL_KEY,
-            ),
+            identity.active_session_id, label_keys=LIVE_IDENTITY_LABEL_KEYS
         )
         if session is None or session.id != identity.active_session_id:
             return None

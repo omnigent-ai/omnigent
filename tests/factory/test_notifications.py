@@ -4537,8 +4537,13 @@ async def test_an_agent_filed_ticket_is_not_pushed_early(board: _Board) -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mention", [False, True], ids=["plain", "mentions-router"])
 async def test_a_pushed_creation_and_first_comment_settle_as_the_outbox_does(
-    board: _Board, mention: bool
+    board: _Board, mention: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Push and outbox must coalesce the same first-comment handoff without duplicates."""
+    clock = FakeClock()
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: int(clock()))
+    monkeypatch.setattr(board.worker, "_clock", clock)
+
     def write(project: Project, ticket: str | None) -> tuple[str, list[TicketActivityChange]]:
         lead = board.factory.identities.get_identity(project.id, LEAD_IDENTITY_UUID)
         assert lead is not None
@@ -4716,25 +4721,24 @@ async def test_expiry_joins_an_in_flight_write_before_releasing_the_lock(
 async def test_a_digest_delivery_is_bounded_by_the_push_deadline(
     board: _Board, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """A stalled digest is cancelled and remains deliverable by the outbox."""
     project = board.project()
     lead = board.lead(project)
     monkeypatch.setattr(notifications, "PUSH_DELIVERY_TIMEOUT_SECONDS", 0.05)
-    attempts: list[float] = []
+    monkeypatch.setattr(notifications, "PUSH_TIMEOUT_SECONDS", 10)
+    delivery: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
 
     async def stuck(session: Any, text: str, **options: Any) -> bool:
-        attempts.append(1)
-        await asyncio.sleep(0.5)
-        return True
+        return await delivery
 
     board.worker._deliver = stuck
     # A person's new ticket is due at once, so the push delivers it as a digest.
     changes = _written(
         lambda: tickets.create_ticket(board.factory, board.person(project), title="Stuck")
     )
-    loop = asyncio.get_running_loop()
-    started = loop.time()
-    await board.worker.after_write(changes)
-    assert attempts and loop.time() - started < 0.4
+    async with asyncio.timeout(5):
+        await board.worker.after_write(changes)
+    assert delivery.cancelled()
     assert board.sent.to() == []
     # The outbox delivers it once the network is back; the failed attempt left a retry backoff
     # that this test skips rather than waits out.

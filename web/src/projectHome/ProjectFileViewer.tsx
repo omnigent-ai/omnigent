@@ -40,6 +40,7 @@ import {
   moveProjectFile,
   type ProjectFile,
 } from "@/lib/factoryApi";
+import { isProjectTextFile } from "@/lib/attachments";
 import { classifyImage, mimeEssence } from "@/lib/imageSource";
 import { safeProjectLinkUrl } from "@/lib/projectLinkUrl";
 import {
@@ -621,7 +622,8 @@ function ProjectDocumentBody({
   const client = useQueryClient();
   const [readRefused, setReadRefused] = useState(false);
   const mime = mimeEssence(file.content_type);
-  // Project uploads are inert unless their served MIME explicitly supports a preview.
+  const text = isProjectTextFile(mime, file.filename);
+  // Only explicit preview types select a renderer. Extension fallbacks stay plain text.
   const textExtension: Record<string, string> = {
     "text/markdown": "md",
     "text/x-markdown": "md",
@@ -634,10 +636,7 @@ function ProjectDocumentBody({
     mime === "text/plain" && /\.(md|markdown)$/i.test(file.filename)
       ? "md"
       : (textExtension[mime] ?? "txt");
-  const renderPath =
-    mime.startsWith("text/") || mime === "application/json" || mime === "application/xml"
-      ? `${file.id}.${extension}`
-      : file.filename;
+  const renderPath = text ? `${file.id}.${extension}` : file.filename;
   const scope = useMemo(
     () => ({
       projectId,
@@ -713,8 +712,8 @@ function ProjectDocumentBody({
   const link = projectFileViewerUrl(rebasePath, projectName, projectId, file.id);
   if (file.ticket_id) link.searchParams.set("ticket", file.ticket_id);
   const supported =
-    (mime.startsWith("text/") && mime !== "text/html") ||
-    ["application/json", "application/xml", "application/pdf"].includes(mime) ||
+    text ||
+    mime === "application/pdf" ||
     classifyImage(mime).kind === "raster" ||
     !!allowedVideoType(mime, file.filename);
   const previewLimit = allowedVideoType(mime, file.filename)

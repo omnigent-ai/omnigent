@@ -789,7 +789,7 @@ function WorkflowDescription({
         <p
           ref={bodyRef}
           className={cn(
-            "whitespace-pre-wrap text-sm text-foreground/90",
+            "whitespace-pre-wrap wrap-anywhere text-sm text-foreground/90",
             !expanded && "line-clamp-3",
           )}
           data-testid="workflow-detail-description"
@@ -815,7 +815,10 @@ function DescriptionOption({
     <>
       {/* Clear of the card's check mark. */}
       <span className="pr-6 text-xs font-medium text-muted-foreground">{label}</span>
-      <span className="whitespace-pre-wrap text-sm text-foreground/90" data-testid={testId}>
+      <span
+        className="whitespace-pre-wrap wrap-anywhere text-sm text-foreground/90"
+        data-testid={testId}
+      >
         {text}
       </span>
     </>

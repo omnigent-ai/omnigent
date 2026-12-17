@@ -1,4 +1,8 @@
-import { useProjectFileScope } from "@/projectHome/projectFileViewerScope";
+import { ProjectDocumentEditor } from "@/projectHome/ProjectDocumentEditor";
+import {
+  type ProjectDocumentSource,
+  useProjectFileScope,
+} from "@/projectHome/projectFileViewerScope";
 import { anchorStartIn } from "./commentAnchoring";
 // Right-panel file viewer with Shiki syntax highlighting and a comments side panel.
 //
@@ -154,6 +158,7 @@ import {
   MONACO_SPLIT_BREAKPOINT,
   type SaveStatus,
   detectLang,
+  hasNoTextDiff,
   isBinaryPath,
   isImageFile,
   isMarkdownTooLargeForPreview,
@@ -727,6 +732,7 @@ function FileViewerBody({
       reader.current = null;
     };
   }, [project?.pendingComment, project?.file.id]);
+  const [projectEdit, setProjectEdit] = useState<ProjectDocumentSource | null>(null);
   const [isEditorDirty, setIsEditorDirty] = useState(false);
   // Acceptance clears this synchronously before entering another navigation guard.
   const isEditorDirtyRef = useRef(false);
@@ -768,9 +774,11 @@ function FileViewerBody({
   const [tocOpen, setTocOpen] = useState(false);
   // Reset selection state whenever the file changes.
   useEffect(() => {
-    if (!projectDocument) setActiveSelection(null);
+    if (!projectDocument) {
+      setActiveSelection(null);
+      handleDirtyChange(false);
+    }
     setViewedSelection(null);
-    handleDirtyChange(false);
     setSaveStatus("idle");
     setTocOpen(false);
   }, [path, handleDirtyChange, projectDocument]);
@@ -1733,7 +1741,7 @@ function FileViewerBody({
     };
   }, [open]);
   useEffect(() => {
-    if (!open || !isMonacoFindSurface) return;
+    if (!open || !isMonacoFindSurface || projectEdit) return;
     const handler = (e: KeyboardEvent) => {
       if (!(hasCommandModifier(e) && !e.altKey && !e.shiftKey && e.key === "f")) return;
       if (!viewerIsActiveSurfaceRef.current) return;
@@ -1749,7 +1757,7 @@ function FileViewerBody({
     // host page, not the file).
     window.addEventListener("keydown", handler, true);
     return () => window.removeEventListener("keydown", handler, true);
-  }, [open, isMonacoFindSurface, setSearchOpen]);
+  }, [open, isMonacoFindSurface, projectEdit, setSearchOpen]);
 
   // Reset the toggle when find is closed from inside Monaco (Escape or the
   // widget's ✕) so the next Cmd+F re-opens it instead of no-opping. Shared by
@@ -1787,7 +1795,7 @@ function FileViewerBody({
   const splitToggleAvailable =
     contentWidth === null || contentWidth === 0 || contentWidth >= MONACO_SPLIT_BREAKPOINT;
   useEffect(() => {
-    if (viewMode !== "editor") handleDirtyChange(false);
+    if (!projectDocument && viewMode !== "editor") handleDirtyChange(false);
     // Skip on mount — only clear when the user actively switches modes.
     // Clearing on mount would race with the linked-comment effect.
     if (
@@ -1886,6 +1894,25 @@ function FileViewerBody({
     onMenuOpen?: () => void;
   }
   const toolbarActions: ToolbarAction[] = [];
+  // The project preview path can end in .txt even when the upload has a binary extension.
+  const canEditUpload =
+    canEdit &&
+    project?.file.kind === "upload" &&
+    project.file.type !== "link" &&
+    !hasNoTextDiff(project.file.filename) &&
+    !isSpreadsheetPath(project.file.filename);
+  const projectEditSource = fileQuery.data?.projectEditSource;
+  if (canEditUpload && !projectFallback && fileQuery.isSuccess && projectEditSource) {
+    toolbarActions.push({
+      key: "project-edit",
+      label: "Edit",
+      icon: <PencilLineIcon className="size-4" />,
+      onSelect: () => {
+        setSearchOpen(false);
+        setProjectEdit(projectEditSource);
+      },
+    });
+  }
   if (onOpenInNewTab)
     toolbarActions.push({
       key: "project-new-tab",
@@ -2215,6 +2242,9 @@ function FileViewerBody({
     });
   }
 
+  const visibleActions = projectEdit
+    ? toolbarActions.filter((action) => action.key === "comments")
+    : toolbarActions;
   const showNavButtons = currentNavIdx !== -1 && navigableFiles.length > 1 && !!onNavigateTo;
   const {
     headerRef: toolbarHeaderRef,
@@ -2232,7 +2262,7 @@ function FileViewerBody({
     // intrinsic width feeds the path-aware title reserve). Each shifts the constants
     // the effect reads.
     [
-      toolbarActions.map((a) => a.key).join(","),
+      visibleActions.map((a) => a.key).join(","),
       `back:${!frameless || mobileOverlay}`,
       `chip:${saveStatus !== "idle"}`,
       `nav:${showNavButtons}`,
@@ -2278,7 +2308,7 @@ function FileViewerBody({
   const renderActionButtons = (interactive: boolean) =>
     project?.readRefusalError
       ? null
-      : toolbarActions.map((action) =>
+      : visibleActions.map((action) =>
           action.menu ? (
             // A settings menu: one trigger opening a list of independent items
             // (toggles + actions). Toggles carry `keepOpen` so the menu stays open
@@ -2512,7 +2542,7 @@ function FileViewerBody({
               <DropdownMenu
                 onOpenChange={(isOpen) => {
                   // The overflow shows every menu's items, so each one opening applies.
-                  if (isOpen) for (const action of toolbarActions) action.onMenuOpen?.();
+                  if (isOpen) for (const action of visibleActions) action.onMenuOpen?.();
                 }}
               >
                 <DropdownMenuTrigger asChild>
@@ -2525,7 +2555,7 @@ function FileViewerBody({
                   className="w-auto min-w-40"
                   onCloseAutoFocus={closeFindMenu}
                 >
-                  {toolbarActions.map((action) =>
+                  {visibleActions.map((action) =>
                     action.options ? (
                       // Keep view-mode choices grouped in a submenu.
                       <DropdownMenuSub key={action.key}>
@@ -2687,7 +2717,21 @@ function FileViewerBody({
               name="this file"
               resetKey={JSON.stringify([conversationId, path, viewMode])}
             >
-              {projectReadDenied && !isEditorDirty ? null : isDeletedFile && viewMode !== "diff" ? (
+              {project && projectEdit ? (
+                <ProjectDocumentEditor
+                  {...projectEdit}
+                  projectId={project.projectId}
+                  fileId={project.file.id}
+                  path={path}
+                  canEdit={canEditUpload}
+                  onDirtyChange={handleDirtyChange}
+                  onDone={() => {
+                    handleDirtyChange(false);
+                    setProjectEdit(null);
+                  }}
+                />
+              ) : projectReadDenied && !isEditorDirty ? null : isDeletedFile &&
+                viewMode !== "diff" ? (
                 <div className="flex flex-col items-center justify-center gap-2 p-8 text-ui text-muted-foreground">
                   <Trash2Icon className="size-5 opacity-40" />
                   <span>This file has been deleted.</span>
