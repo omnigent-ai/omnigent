@@ -13621,7 +13621,9 @@ async def test_patch_mode_before_native_cli_launches_applies_at_launch(
         terminal_launch_args=["--model", "opus"],
     )
     host_id = uuid.uuid4().hex
-    HostStore(db_uri).upsert_on_connect(host_id, "native-host", "owner@example.com")
+    host_store = HostStore(db_uri)
+    host_store.upsert_on_connect(host_id, "native-host", "owner@example.com")
+    monkeypatch.setattr(app.state.runner_router, "_host_store", host_store)
     if state != "other_replica":
         app.state.host_registry.register(
             host_id,
