@@ -117,6 +117,14 @@ for line in sys.stdin:
             send({"jsonrpc": "2.0", "id": mid, "error": {
                 "code": -32600, "message": "No active turn to steer"}})
             send({"jsonrpc": "2.0", "id": held, "result": {"stopReason": "end_turn"}})
+        elif "error steer" in text:
+            # The first reply's last chunk was already in flight; the steered reply fails.
+            update("agy-1", {"sessionUpdate": "agent_message_chunk",
+                             "content": {"type": "text", "text": " step two."}})
+            send({"jsonrpc": "2.0", "id": held, "result": {"stopReason": "end_turn"}})
+            update("agy-1", {"sessionUpdate": "agent_message_chunk", "content": {
+                "type": "text", "text": "\n⚠ agent executor error: Error 500, Message: boom"}})
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
         else:
             send({"jsonrpc": "2.0", "id": held, "result": {"stopReason": "end_turn"}})
             update("agy-1", {"sessionUpdate": "agent_message_chunk",
@@ -276,6 +284,23 @@ async def test_a_message_sent_mid_turn_steers_the_running_turn(tmp_path: Path) -
     assert _prompt_texts(record) == ["hold the first turn", "also plain steer"]
     prompt_ids = [f["id"] for f in _frames(record) if f.get("method") == "session/prompt"]
     assert len(set(prompt_ids)) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_steered_reply_that_fails_fails_the_turn(tmp_path: Path) -> None:
+    """A steered reply starts once the first prompt answers, even if that reply ran on."""
+    executor, record = _wire_executor(tmp_path)
+    try:
+        turn = asyncio.create_task(_run(executor, "hold the first turn"))
+        await _wait_until_agy_received(record, "hold the first turn")
+        assert await executor.enqueue_session_message("session", "error steer") is True
+        events = await asyncio.wait_for(turn, timeout=10)
+    finally:
+        await executor.close()
+
+    assert not [e for e in events if isinstance(e, TurnComplete)]
+    errors = [e for e in events if isinstance(e, ExecutorError)]
+    assert [e.message for e in errors] == ["⚠ agent executor error: Error 500, Message: boom"]
 
 
 @pytest.mark.asyncio
