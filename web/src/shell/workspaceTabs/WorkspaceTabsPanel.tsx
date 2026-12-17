@@ -1134,7 +1134,8 @@ function WorkspaceTabsPanelImpl({
     ownsDesktopClose: (event) =>
       event.browserViewId !== null
         ? sidebarBrowserViewIds.has(event.browserViewId)
-        : railRef.current?.contains(document.activeElement) === true,
+        : railRef.current?.contains(document.activeElement) === true ||
+          (open && toolStripHost?.contains(document.activeElement) === true),
     tabGroups: {
       groupOf: tabGroupOf,
       merged: (tab) => {

@@ -480,14 +480,14 @@ describe("the panel's placement", () => {
   });
 });
 
-describe("WorkspaceTabsPanel session tools", () => {
-  function toolHost() {
-    const host = document.createElement("div");
-    document.body.append(host);
-    onTestFinished(() => host.remove());
-    return host;
-  }
+function toolHost() {
+  const host = document.createElement("div");
+  document.body.append(host);
+  onTestFinished(() => host.remove());
+  return host;
+}
 
+describe("WorkspaceTabsPanel session tools", () => {
   it.each([
     {
       label: "Files",
@@ -1201,15 +1201,32 @@ describe("the desktop app's Close (⌘W)", () => {
     expect(leaveSession).not.toHaveBeenCalled();
   });
 
-  it("leaves Close to the session while focus is elsewhere", async () => {
-    const { kinds, leaveSession } = await twoTabs("s-desktop-close-elsewhere");
-    const outside = document.body.appendChild(document.createElement("button"));
-    onTestFinished(() => outside.remove());
-    act(() => outside.focus());
+  it("owns Close on the tool strip but leaves it to the session from the composer", async () => {
+    const host = toolHost();
+    const { kinds, leaveSession } = await twoTabs("s-desktop-close-elsewhere", {
+      toolStripHost: host,
+    });
+    const originalUrl = window.location.href;
+    onTestFinished(() => window.history.replaceState(null, "", originalUrl));
+    window.history.replaceState(null, "", "/c/s-desktop-close-elsewhere");
+    leaveSession.mockImplementation(() => window.history.replaceState(null, "", "/"));
 
+    const diffs = within(host).getByRole("button", { name: "Diffs", pressed: true });
+    act(() => diffs.focus());
+    expect(diffs).toHaveFocus();
+    close();
+    await waitFor(() => expect(kinds()).not.toContain("changes"));
+    expect(kinds()).toContain("files");
+    expect(window.location.pathname).toBe("/c/s-desktop-close-elsewhere");
+    const remaining = kinds();
+
+    const composer = render(<textarea />).getByRole("textbox");
+    act(() => composer.focus());
+    expect(composer).toHaveFocus();
     close();
     expect(leaveSession).toHaveBeenCalledTimes(1);
-    expect(kinds()).toEqual(expect.arrayContaining(["files", "changes"]));
+    expect(window.location.pathname).toBe("/");
+    expect(kinds()).toEqual(remaining);
   });
 
   it("closes a web page's tab while the page has focus, and only the sidebar's own pages", async () => {

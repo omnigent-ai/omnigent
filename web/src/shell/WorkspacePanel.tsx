@@ -2425,7 +2425,9 @@ function WorkspacePanelImpl({
     (event) => {
       const browserFocused =
         event.browserViewId !== null && event.browserViewId === browsers.viewId;
-      if (!browserFocused && !railRef.current?.contains(document.activeElement)) return false;
+      const focus = document.activeElement;
+      const stripFocused = event.browserViewId === null && open && toolStripHost?.contains(focus);
+      if (!browserFocused && !railRef.current?.contains(focus) && !stripFocused) return false;
       if (pending) return true;
       // Like the tab strip, a page counts as selected only with no shell selected.
       const openPanel =

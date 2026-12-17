@@ -108,6 +108,11 @@ it("shares pin and keyboard order changes across mounted strips and reloads with
   await userEvent.click(grip);
   await userEvent.keyboard("{ArrowUp}");
   expect(grip).toHaveFocus();
+  await userEvent.keyboard("{ArrowDown}{ArrowDown}");
+  expect(grip).toHaveFocus();
+  expect(menuLabels().slice(5, 7)).toEqual(["Side chat", "Shell"]);
+  await userEvent.keyboard("{ArrowUp}{ArrowUp}");
+  expect(grip).toHaveFocus();
   expect(screen.getByRole("dialog")).toBeInTheDocument();
   const expected = ["Files", "Changes", "GitHub", "Subagents", "Shell", "Browser", "More tools"];
   expect(railLabels(rails[0])).toEqual(expected);
