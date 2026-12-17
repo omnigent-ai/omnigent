@@ -42,7 +42,7 @@ _FAULT_S = 10.0
 # The rename's budget is 60 s from the first failure; give the landing a little past it.
 _LAND_WITHIN_S = 70.0
 # First release whose server advertises transient_write_retries to the web.
-_FLAG_MIN_SERVER_VERSION = "0.26.0"
+_FLAG_MIN_SERVER_VERSION = "0.27.0"
 _GATEWAY_PAGE = "<html><head><title>502 Bad Gateway</title></head><body>502</body></html>"
 
 
