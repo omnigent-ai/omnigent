@@ -88,6 +88,9 @@ PROMPT_GLYPH = "\\u276f"
 RULE = "\\u2500" * 30
 STALL_TRIGGER = sys.argv[1]
 STALL_S = float(sys.argv[2])
+# "swallow-enter": after the trigger, keep reading but treat Enter as ignored,
+# like a responsive TUI that rejects the submit (the draft stays in the box).
+SWALLOW_ENTER = sys.argv[3:4] == ["swallow-enter"]
 
 
 def render(draft, transcript, empty_enters):
@@ -119,6 +122,8 @@ def main():
             if byte == 3:  # Ctrl-C tears the pane down cleanly on teardown
                 break
             if byte == 13:  # Enter submits a non-empty draft
+                if SWALLOW_ENTER and stalled:
+                    continue
                 if chars:
                     transcript.append("sent: " + "".join(chars))
                     chars = []
@@ -136,7 +141,8 @@ def main():
                 # The draft has visibly committed; go unresponsive past the
                 # legacy fixed submit window while input queues in the pty.
                 stalled = True
-                time.sleep(STALL_S)
+                if not SWALLOW_ENTER:
+                    time.sleep(STALL_S)
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
 
@@ -253,6 +259,10 @@ def _settled_pane(socket_path: str) -> str:
     return pane
 
 
+@pytest.mark.skipif(
+    not Path("/proc/self/fd/0").exists(),
+    reason="finding the relay's inner terminal needs /proc",
+)
 @pytest.mark.parametrize("stalling_claude_pane", [True], indirect=True, ids=["relayed"])
 async def test_run_turn_completes_despite_stalled_submit(
     stalling_claude_pane: tuple[Path, str],

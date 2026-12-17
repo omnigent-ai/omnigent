@@ -5918,8 +5918,14 @@ def _verify_submit_accepted(
     input_unread = False
     unread_s = 0.0
     last_probe = start
+
+    def responsive_s() -> float:
+        # Time since a probe that found queued input stays unread until a probe says otherwise.
+        pending = time.monotonic() - last_probe if input_unread else 0.0
+        return time.monotonic() - start - unread_s - pending
+
     while (
-        time.monotonic() - start - unread_s < _SUBMIT_VERIFY_TIMEOUT_S
+        responsive_s() < _SUBMIT_VERIFY_TIMEOUT_S
         and time.monotonic() - start < _SUBMIT_UNREAD_INPUT_TIMEOUT_S
     ):
         time.sleep(_CLAUDE_READY_POLL_INTERVAL_S)
@@ -6011,11 +6017,12 @@ def _verify_submit_accepted(
     )
     delivery_diagnostics.record_details(submit_unread_input_ms=round(unread_s * 1000))
     # Past the total ceiling Claude may have just read the Enter without repainting.
-    if input_unread or time.monotonic() - start >= _SUBMIT_UNREAD_INPUT_TIMEOUT_S:
+    waited_s = time.monotonic() - start
+    if input_unread or waited_s >= _SUBMIT_UNREAD_INPUT_TIMEOUT_S:
         raise ClaudeInputUnread(
-            f"Claude Code was not reading its terminal input for most of "
-            f"{_SUBMIT_UNREAD_INPUT_TIMEOUT_S:.0f}s, so the {what} may still be queued there "
-            "and may run when Claude recovers. Check the terminal before resending it."
+            f"Claude Code was not reading its terminal input for most of the {waited_s:.0f}s "
+            f"wait, so the {what} may still be queued there and may run when Claude "
+            "recovers. Check the terminal before resending it."
         )
     if not pane.strip():
         raise RuntimeError(

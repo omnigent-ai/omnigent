@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import time
-import tty
 from types import SimpleNamespace
 
 import pytest
@@ -18,6 +17,8 @@ _DRAFT = "deliver me after the stall"
 
 @pytest.mark.skipif(IS_WINDOWS, reason="needs a POSIX pty")
 def test_unread_input_bytes_counts_keystrokes_the_program_has_not_read() -> None:
+    import tty  # POSIX-only: importing it at module scope breaks collection on Windows
+
     outer_controller, outer = os.openpty()
     inner_controller, inner = os.openpty()
     try:
@@ -52,6 +53,7 @@ def test_unread_input_bytes_counts_keystrokes_the_program_has_not_read() -> None
         (None, None, 0.0, "unread"),
         (119.5, 121.0, 0.0, "unread"),
         (25.0, 26.0, 25.0, "accepted"),
+        (40.0, 40.0, 0.0, "accepted-after-blank-captures"),
         (30.0, None, 0.0, "not-accepted"),
     ],
     ids=[
@@ -60,6 +62,7 @@ def test_unread_input_bytes_counts_keystrokes_the_program_has_not_read() -> None
         "never-reads",
         "reads-just-before-the-ceiling",
         "consumed-during-a-scheduling-gap",
+        "unread-then-blank-captures",
         "reads-but-keeps-the-draft",
     ],
 )
@@ -98,16 +101,19 @@ def test_unread_submit_enter_extends_the_wait_without_more_enters(
     monkeypatch.setattr(bridge, "_run_tmux", run_tmux)
     monkeypatch.setattr(bridge, "_pane_input_ttys", lambda *_args: ("/dev/pts/fake",))
     monkeypatch.setattr(bridge, "_unread_input_bytes", unread_input_bytes)
-    monkeypatch.setattr(
-        bridge,
-        "_capture_pane",
-        lambda *_args: _composer_pane(_DRAFT if clears_s is None or elapsed < clears_s else ""),
-    )
+
+    def capture_pane(*_args: object) -> str:
+        if outcome == "accepted-after-blank-captures" and 5.0 <= elapsed < 35.0:
+            # Capture fails (an empty read) for 30 s after unread input was seen.
+            return ""
+        return _composer_pane(_DRAFT if clears_s is None or elapsed < clears_s else "")
+
+    monkeypatch.setattr(bridge, "_capture_pane", capture_pane)
     verify = lambda: bridge._verify_submit_accepted(  # noqa: E731
         "/unused/socket", "main", needle=_DRAFT, what="submitted message"
     )
 
-    if outcome == "accepted":
+    if outcome.startswith("accepted"):
         assert verify() is True
         assert elapsed == pytest.approx(clears_s, abs=1.0)
     elif outcome == "unread":
