@@ -216,6 +216,10 @@ class TicketProjectNotFoundError(TicketStoreError):
     """The parent project disappeared before the ticket write."""
 
 
+class TicketProjectConflictError(TicketStoreError):
+    """A current project check cannot safely observe the ticket's policy."""
+
+
 class TicketNumberExhaustedError(TicketStoreError):
     """A project's permanent ticket-number range is exhausted."""
 
@@ -1894,6 +1898,7 @@ class SqlAlchemyProjectTicketStore:
         edit: TicketEdit | None = None,
         lock_project: bool = False,
         check_project: Callable[[Session, Project], None] | None = None,
+        check_current_project: Callable[[Project], None] | None = None,
         latest_kind: str | None = None,
         before_lock: Callable[[Session], None] | None = None,
         edit_approval: Callable[
@@ -1912,14 +1917,18 @@ class SqlAlchemyProjectTicketStore:
         comment that belongs to it, may use the events :data:`STAGE_MOVE_RESERVE` keeps.
         A comment that settles a session's handoffs settles them in this transaction.
         *check_project* runs under both locks using the write session.
+        *check_current_project* runs before other reads after the ticket lock,
+        reusing the locked project or making one fresh, nonlocking primary-key read.
+        Without a project lock it requires supported isolation and no *before_lock*.
         *before_lock* runs first, for account checks preceding resource locks.
         *edit_approval* replaces *edit* and receives the latest approval and ask
         events through up to two indexed reads under the project and ticket locks.
         With *read_ask* false, approval edits skip the ask read and receive ``None``.
 
         :returns: The ticket and the events recorded, or ``None`` when the ticket (or,
-            with *lock_project*, its project) is missing.
+            with *lock_project* or *check_current_project*, its project) is missing.
         :raises TicketEventCapError: When the ticket has no room for the events.
+        :raises TicketProjectConflictError: When a nonlocking project read is unsafe.
         """
         if (edit is None) == (edit_approval is None):
             raise ValueError("Supply exactly one ticket edit callback")
@@ -1931,6 +1940,8 @@ class SqlAlchemyProjectTicketStore:
             raise ValueError("An approval predicate requires an approval edit")
         if check_project is not None and not lock_project:
             raise ValueError("A transactional project check requires the project lock")
+        if check_current_project is not None and not lock_project and before_lock is not None:
+            raise ValueError("A nonlocking project check cannot follow a before-lock callback")
         key = self._ticket_key(project_id, ticket_id)
         if key is None:
             return None
@@ -1953,6 +1964,15 @@ class SqlAlchemyProjectTicketStore:
             )
             if row is None:
                 return None
+            if check_current_project is not None:
+                current_project = project
+                if current_project is None:
+                    _require_fresh_project_read(self._engine.dialect)
+                    project_row = session.get(SqlProject, (key[0], key[1]), populate_existing=True)
+                    if project_row is None:
+                        return None
+                    current_project = project_entity(project_row)
+                check_current_project(current_project)
             if check_project is not None and project is not None:
                 check_project(session, project)
             latest = (
@@ -3425,8 +3445,30 @@ def _keep_filter_columns(session: Session, row: SqlProjectTicket) -> None:
     row.kind = kind if kind and kind in project_kinds(config) else None
 
 
+def _require_fresh_project_read(dialect: Any) -> None:
+    """Use cached isolation capability without issuing another database query."""
+    if dialect.name == "sqlite":
+        return  # The write session already acquired BEGIN IMMEDIATE.
+    isolation = getattr(dialect, "default_isolation_level", None)
+    supported = (
+        isolation in {"READ COMMITTED", "REPEATABLE READ"}
+        if dialect.name == "mysql"
+        else dialect.name in {"postgresql", "cockroachdb"} and isolation == "READ COMMITTED"
+    )
+    if not supported:
+        raise TicketProjectConflictError(
+            "Project policy cannot be checked safely with this database isolation; "
+            "use a supported isolation configuration before retrying"
+        )
+
+
 def _lock_project(session: Session, project_id: str) -> Project | None:
-    row = session.get(SqlProject, (current_workspace_id(), project_id), with_for_update=True)
+    row = session.get(
+        SqlProject,
+        (current_workspace_id(), project_id),
+        with_for_update=True,
+        populate_existing=True,
+    )
     return project_entity(row) if row is not None else None
 
 

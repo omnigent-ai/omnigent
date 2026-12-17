@@ -13,6 +13,7 @@ import sqlalchemy as sa
 
 from omnigent.db.db_models import (
     PROJECT_TICKET_EVENT_PAYLOAD_MAX_STORED_BYTES,
+    SqlProject,
     SqlProjectTicket,
     SqlProjectTicketCounter,
     SqlProjectTicketEvent,
@@ -114,6 +115,173 @@ def test_legacy_approval_predicate_skips_state_read(
     ]
     assert len(kind_reads) == int(read_ask)  # Optional ask only; no approval-state read.
     assert store.get_ticket(project, ticket.id).title == "Legacy edit"
+
+
+@pytest.mark.parametrize("lock_project", [False, True])
+def test_current_project_guard_precedes_ask_and_reuses_project_lock(
+    store: Any, project: str, ticket: Any, lock_project: bool
+) -> None:
+    raised = store.append_event(
+        project, ticket.id, kind="ask", payload={"question": "Review?"}, actor=ACTOR
+    )
+    order = []
+
+    def guard(current: Any) -> None:
+        assert current.id == project
+        assert len(statements) == 2
+        tables = [statement.get_final_froms()[0].name for statement in statements]
+        assert tables == (
+            ["projects", "project_tickets"] if lock_project else ["project_tickets", "projects"]
+        )
+        assert [statement._for_update_arg is not None for statement in statements] == (
+            [True, True] if lock_project else [True, False]
+        )
+        order.append("guard")
+
+    def check(_session: Any, current: Any) -> None:
+        assert current.id == project and len(statements) == 2
+        order.append("check")
+
+    def edit(current: Any, locked: Any, latest: Any) -> Any:
+        assert (current.id if current is not None else None) == (project if lock_project else None)
+        assert locked.id == ticket.id and latest.id == raised.id
+        order.append("edit")
+        return ticket_store.TicketChange(title="Guarded edit")
+
+    with queries(store) as statements:
+        store.edit_ticket(
+            project,
+            ticket.id,
+            actor=ACTOR,
+            edit=edit,
+            lock_project=lock_project,
+            check_current_project=guard,
+            check_project=check if lock_project else None,
+            latest_kind="ask",
+        )
+    assert order == (["guard", "check", "edit"] if lock_project else ["guard", "edit"])
+    assert len(statements) == 3
+    assert store.get_ticket(project, ticket.id).title == "Guarded edit"
+
+
+def test_current_project_guard_refreshes_preloaded_locked_project(
+    store: Any, project: str, ticket: Any
+) -> None:
+    preloaded = []
+
+    def preload(session: Any) -> None:
+        preloaded.append(session.get(SqlProject, (0, project)))
+        session.execute(
+            sa.update(SqlProject)
+            .where(SqlProject.workspace_id == 0, SqlProject.id == project)
+            .values(name="Current project")
+            .execution_options(synchronize_session=False)
+        )
+        assert preloaded[0].name != "Current project"
+
+    def guard(current: Any) -> None:
+        assert current.name == "Current project"
+
+    store.edit_ticket(
+        project,
+        ticket.id,
+        actor=ACTOR,
+        lock_project=True,
+        before_lock=preload,
+        check_current_project=guard,
+        edit=lambda *_args: ticket_store.TicketChange(),
+    )
+    assert preloaded[0].name == "Current project"
+
+
+def test_current_project_guard_refusal_precedes_ask_and_ticket_changes(
+    store: Any, project: str, ticket: Any
+) -> None:
+    before = store.get_ticket(project, ticket.id)
+
+    def refuse(_project: Any) -> None:
+        raise OmnigentError("Project policy changed", code=ErrorCode.CONFLICT)
+
+    with queries(store) as statements, pytest.raises(OmnigentError, match="policy changed"):
+        store.edit_ticket(
+            project,
+            ticket.id,
+            actor=ACTOR,
+            check_current_project=refuse,
+            latest_kind="ask",
+            edit=lambda *_args: pytest.fail("Guard must refuse before edit"),
+        )
+    assert len(statements) == 2
+    assert store.get_ticket(project, ticket.id) == before
+
+
+def test_current_project_guard_without_project_lock_rejects_earlier_callback(
+    store: Any, project: str, ticket: Any
+) -> None:
+    with queries(store) as statements, pytest.raises(ValueError, match="before-lock"):
+        store.edit_ticket(
+            project,
+            ticket.id,
+            actor=ACTOR,
+            before_lock=lambda _session: pytest.fail("Must not establish a stale snapshot"),
+            check_current_project=lambda _project: None,
+            edit=lambda *_args: ticket_store.TicketChange(),
+        )
+    assert statements == []
+
+
+@pytest.mark.parametrize(
+    ("name", "isolation", "supported"),
+    [
+        ("sqlite", "SERIALIZABLE", True),
+        ("mysql", "REPEATABLE READ", True),
+        ("mysql", "READ COMMITTED", True),
+        ("mysql", "SERIALIZABLE", False),
+        ("mysql", "READ UNCOMMITTED", False),
+        ("postgresql", "READ COMMITTED", True),
+        ("postgresql", "REPEATABLE READ", False),
+        ("cockroachdb", "READ COMMITTED", True),
+        ("cockroachdb", "SERIALIZABLE", False),
+        ("postgresql", None, False),
+        ("unknown", "READ COMMITTED", False),
+    ],
+)
+def test_current_project_guard_requires_supported_cached_isolation(
+    name: str, isolation: str | None, supported: bool
+) -> None:
+    dialect = SimpleNamespace(name=name, default_isolation_level=isolation)
+    if supported:
+        ticket_store._require_fresh_project_read(dialect)
+    else:
+        with pytest.raises(ticket_store.TicketProjectConflictError, match="isolation"):
+            ticket_store._require_fresh_project_read(dialect)
+
+
+def test_current_project_guard_unsupported_isolation_stops_before_project_read(
+    store: Any, project: str, ticket: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    check_isolation = ticket_store._require_fresh_project_read
+    monkeypatch.setattr(
+        ticket_store,
+        "_require_fresh_project_read",
+        lambda _dialect: check_isolation(
+            SimpleNamespace(name="postgresql", default_isolation_level="REPEATABLE READ")
+        ),
+    )
+    with (
+        queries(store) as statements,
+        pytest.raises(ticket_store.TicketProjectConflictError, match="isolation"),
+    ):
+        store.edit_ticket(
+            project,
+            ticket.id,
+            actor=ACTOR,
+            check_current_project=lambda _project: pytest.fail("Unsafe project read"),
+            latest_kind="ask",
+            edit=lambda *_args: pytest.fail("Unsafe edit"),
+        )
+    assert len(statements) == 1
+    assert store.get_ticket(project, ticket.id) == ticket
 
 
 def test_approval_event_cap_rolls_back_material_edit(
