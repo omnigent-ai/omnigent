@@ -11256,7 +11256,8 @@ def test_claude_transcript_records_preserve_hidden_user_context(
     """Replayed context stays available to Claude without becoming a user bubble."""
     from omnigent.harnesses.claude_native.bridge import read_transcript_items_since
 
-    reminder = "<system-reminder>Codebase and user instructions</system-reminder>"
+    # Plain text: the reader drops an all-<system-reminder> message on its own.
+    reminder = "Codebase and user instructions"
     messages: list[dict[str, Any]] = [
         {
             "type": "message",
@@ -11643,7 +11644,7 @@ def test_transcript_records_fence_copied_history_that_reaches_the_model(
 
     if copied_item.get("is_meta") is True:
         expected = [
-            ("Use the parent's skill to run the checks.", False),
+            ("Use the parent's skill to run the checks.", True),
             ("Inherited history is reference only.", True),
             ("Hi", False),
         ]
