@@ -1004,8 +1004,15 @@ class NativeInterruptRunner:
         if deadline is not None:
             left_s = deadline - time.monotonic() - _ANTIGRAVITY_TMUX_MARGIN_S
             verify["timeout_s"] = max(0.0, min(_ANTIGRAVITY_CONFIRM_STOP_TIMEOUT_S, left_s))
+        has_live_turn = self._has_live_turn
         try:
-            stopped = await asyncio.to_thread(interrupt_turn_via_tui, bridge_dir, **verify)
+            stopped = await asyncio.to_thread(
+                interrupt_turn_via_tui,
+                bridge_dir,
+                # A message taken in during agy's pane read owns typing into agy instead.
+                should_send=None if has_live_turn is None else lambda: not has_live_turn(conv_id),
+                **verify,
+            )
         except RuntimeError as exc:
             # The server drops a failed interrupt's body, so this log is its only record.
             self._logger.warning(

@@ -181,7 +181,7 @@ async def test_antigravity_interrupt_presses_cancel_then_hands_back_the_turn(
     )
     pressed: list[Path] = []
 
-    def _interrupt(target: Path) -> bool | None:
+    def _interrupt(target: Path, **_kwargs: object) -> bool | None:
         pressed.append(target)
         if isinstance(outcome, Exception):
             raise outcome
@@ -319,7 +319,7 @@ async def test_confirm_native_stop_fits_in_the_servers_interrupt_wait(
     )
     presses: list[float] = []
 
-    def _interrupt(target: Path, *, timeout_s: float) -> bool | None:
+    def _interrupt(target: Path, *, timeout_s: float, **_kwargs: object) -> bool | None:
         assert target == bridge_dir
         presses.append(timeout_s)
         return True
@@ -358,7 +358,7 @@ async def test_antigravity_interrupt_looks_up_the_bridge_when_the_cached_one_is_
     )
     pressed: list[Path] = []
 
-    def _interrupt(target: Path) -> bool | None:
+    def _interrupt(target: Path, **_kwargs: object) -> bool | None:
         pressed.append(target)
         return True
 
@@ -419,33 +419,57 @@ async def test_antigravity_interrupt_reports_a_failed_bridge_lookup(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("arrives_during", ["label-lookup", "pane-read"])
 async def test_antigravity_interrupt_rechecks_for_a_turn_just_before_pressing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, arrives_during: str
 ) -> None:
-    """A message that arrives during the bridge lookup leaves the key to its harness."""
+    """A message that arrives during the bridge lookup or agy's pane read leaves the key alone."""
     isolate_native_bridge_roots(tmp_path, monkeypatch)
+    bridge_dir = antigravity_bridge.bridge_dir_for_bridge_id("conv_agy")
     antigravity_bridge.write_bridge_state(
-        antigravity_bridge.bridge_dir_for_bridge_id("conv_agy"),
+        bridge_dir,
         antigravity_bridge.AntigravityNativeBridgeState(
             session_id="conv_agy", conversation_id="cascade-1"
         ),
     )
-    monkeypatch.setattr(
-        antigravity_bridge,
-        "interrupt_turn_via_tui",
-        lambda *_args, **_kwargs: pytest.fail("pressed the key over an arriving message"),
-    )
     live_checks: list[str] = []
+    newer_turn = {"started": False}
+    typed: list[list[str]] = []
+    if arrives_during == "label-lookup":
+        monkeypatch.setattr(
+            antigravity_bridge,
+            "interrupt_turn_via_tui",
+            lambda *_args, **_kwargs: pytest.fail("pressed the key over an arriving message"),
+        )
+    else:
+        antigravity_bridge.write_tmux_target(
+            bridge_dir, socket_path=Path("/tmp/ex/tmux.sock"), tmux_target="main"
+        )
+
+        def _tmux(cmd: list[str], **_kwargs: object) -> SimpleNamespace:
+            """agy runs a turn; a newer message's turn starts while its pane is read."""
+            if "capture-pane" in cmd:
+                newer_turn["started"] = True
+                running = f"{'─' * 60}\n>\n{'─' * 60}\nesc to cancel"
+                return SimpleNamespace(returncode=0, stdout=running, stderr="")
+            if "has-session" not in cmd:
+                typed.append(cmd)
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        monkeypatch.setattr("subprocess.run", _tmux)
 
     def _has_live_turn(conv_id: str) -> bool:
         live_checks.append(conv_id)
-        return len(live_checks) > 1  # the message is taken in during the label lookup
+        if arrives_during == "label-lookup":
+            return len(live_checks) > 1  # the message is taken in during the label lookup
+        return newer_turn["started"]
 
     client = SimpleNamespace(get=AsyncMock(return_value=httpx.Response(200, json={"labels": {}})))
     runner, _ = _make_runner(server_client=client, has_live_turn=_has_live_turn)
 
     assert await runner.interrupt("antigravity-native", "conv_agy") is None
-    assert live_checks == ["conv_agy", "conv_agy"]
+    assert live_checks == ["conv_agy"] * (2 if arrives_during == "label-lookup" else 3)
+    assert typed == []
 
 
 @pytest.mark.asyncio
