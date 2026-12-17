@@ -304,6 +304,7 @@ import {
   BUILTIN_SLASH_COMMANDS,
   isSlashCommandText,
   matchSlashCommandInvocation,
+  slashCommandStaysInBrowser,
   skillDisplayNames,
   skillMenuDescription,
   SlashCommandMenu,
@@ -2900,7 +2901,6 @@ function ComposerImpl(
   // No server session behind a temp id — gate goal/workspace fetches on it so
   // the create window issues no `/v1/sessions/temp:*` requests.
   const composerSessionId = isTempConvId(conversationId) ? null : conversationId;
-  const prewarmSandboxForTyping = useSandboxPrewarmOnTyping(composerSessionId, fullText);
   // Over a full screen space the pickers show only in its Open session menu: a shortcut or
   // command opens that menu first, then the picker once the menu offers its slot.
   const [pendingPicker, setPendingPicker] = useState<"harness" | "permission" | null>(null);
@@ -3681,6 +3681,14 @@ function ComposerImpl(
   chipTokensRef.current = ownedChipTokens;
   dechipFileRef.current = dechipFile;
   const sendContext = { mentions: liveMentions, reviewComments: localReviewComments };
+  // A draft with quotes, files or mentions is sent as a message, so it always warms.
+  const prewarmSandboxForTyping = useSandboxPrewarmOnTyping(
+    composerSessionId,
+    fullText,
+    (typed) =>
+      !carriesMessageContext(draft, files, sendContext) &&
+      slashCommandStaysInBrowser(typed, slashCommandNames, offeredBuiltinCommands),
+  );
   // Review comments are appended at send, which can make a bare `!` a command.
   const outgoingClassifyText = useMemo(
     () =>
