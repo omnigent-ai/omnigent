@@ -13581,9 +13581,12 @@ async def test_patch_permission_mode_requires_live_runner_before_persisting(
     ],
     ids=["claude", "codex"],
 )
-@pytest.mark.parametrize("state", ["starting", "launched", "other_replica"])
+@pytest.mark.parametrize(
+    "state", ["starting", "launched", "other_replica", "runner_appears", "newer_pick"]
+)
 async def test_patch_mode_before_native_cli_launches_applies_at_launch(
     client: httpx.AsyncClient,
+    app: Any,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
     wrapper: str,
@@ -13597,17 +13600,19 @@ async def test_patch_mode_before_native_cli_launches_applies_at_launch(
     """
     A mode picked before a host-bound native CLI first launches is saved to its launch args.
 
-    Once the CLI has launched, or its host is on another replica, the pick still needs a runner.
+    Once the CLI has launched, its host is on another replica, or a runner connects during
+    the write, the pick still needs a runner; a newer pick made meanwhile is kept.
     """
-    from omnigent.runner.routing import RunnerRouter
+    from omnigent.runtime import _globals as runtime_globals
+    from omnigent.runtime import set_runner_client
 
+    rejecting_runner = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(503, json={})),
+        base_url="http://runner",
+    )
+    monkeypatch.setattr(runtime_globals, "_runner_client", None)
     published: list[tuple[str, dict[str, Any]]] = []
     _capture_published(monkeypatch, published)
-    monkeypatch.setattr(
-        RunnerRouter,
-        "host_is_on_another_replica",
-        lambda self, host_id: state == "other_replica",
-    )
     agent = await create_test_agent(client)
     session = await _create_session(
         client,
@@ -13615,19 +13620,46 @@ async def test_patch_mode_before_native_cli_launches_applies_at_launch(
         labels={"omnigent.ui": "terminal", "omnigent.wrapper": wrapper},
         terminal_launch_args=["--model", "opus"],
     )
+    host_id = uuid.uuid4().hex
+    HostStore(db_uri).upsert_on_connect(host_id, "native-host", "owner@example.com")
+    if state != "other_replica":
+        app.state.host_registry.register(
+            host_id,
+            AsyncMock(),
+            HostHelloFrame(version="0.1.0-test", frame_protocol_version=1, name="native-host"),
+            owner="owner@example.com",
+        )
     store = SqlAlchemyConversationStore(db_uri)
-    store.set_host_id(session["id"], host_id=uuid.uuid4().hex, workspace="/tmp/native")
+    store.set_host_id(session["id"], host_id=host_id, workspace="/tmp/native")
     if state == "launched":
         store.set_external_session_id(session["id"], "a1b2c3d4-1234-5678-9abc-def012345678")
+    newer_args = ["--model", "sonnet"]
+    if state in ("runner_appears", "newer_pick"):
+        save = SqlAlchemyConversationStore.update_conversation
+
+        def save_then_connect_runner(self: Any, conversation_id: str, **kwargs: Any) -> Any:
+            result = save(self, conversation_id, **kwargs)
+            if kwargs.get("terminal_launch_args") == launch_args:
+                if state == "newer_pick":
+                    save(self, conversation_id, terminal_launch_args=newer_args)
+                set_runner_client(rejecting_runner)
+            return result
+
+        monkeypatch.setattr(
+            SqlAlchemyConversationStore, "update_conversation", save_then_connect_runner
+        )
 
     resp = await client.patch(f"/v1/sessions/{session['id']}", json={field: mode})
     snapshot = (await client.get(f"/v1/sessions/{session['id']}")).json()
+    await rejecting_runner.aclose()
 
     mode_events = [event for _, event in published if event["type"] == event_type]
     if state != "starting":
         assert resp.status_code == 503, resp.text
         assert label_key not in snapshot["labels"]
-        assert snapshot["terminal_launch_args"] == ["--model", "opus"]
+        assert snapshot["terminal_launch_args"] == (
+            newer_args if state == "newer_pick" else ["--model", "opus"]
+        )
         assert mode_events == []
     else:
         assert resp.status_code == 200, resp.text

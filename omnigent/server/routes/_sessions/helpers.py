@@ -3757,7 +3757,8 @@ async def _save_mode_for_native_launch(
 
     Until a runner is up there is no pane to switch, and the host launches the CLI from
     ``terminal_launch_args``. The args are written before the runner check, so a runner
-    that registers later reads them; one that is already up must switch the pane live.
+    that registers later reads them. If one came up meanwhile, the pane must be switched
+    live, so the previous args are restored unless a newer pick has replaced these.
 
     :param session_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
     :param conv: The session row after the request's other writes.
@@ -3775,15 +3776,29 @@ async def _save_mode_for_native_launch(
     if (
         conv.host_id is None
         or conv.external_session_id is not None
-        or (runner_router is not None and runner_router.host_is_on_another_replica(conv.host_id))
+        or (
+            runner_router is not None
+            and await asyncio.to_thread(runner_router.host_is_on_another_replica, conv.host_id)
+        )
         or await runner_reachable()
     ):
         return False
-    if conv.terminal_launch_args != launch_args:
+    if conv.terminal_launch_args == launch_args:
+        return not await runner_reachable()
+    await asyncio.to_thread(
+        conversation_store.update_conversation, session_id, terminal_launch_args=launch_args
+    )
+    if not await runner_reachable():
+        return True
+    current = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+    if current is not None and current.terminal_launch_args == launch_args:
+        # ``None`` leaves the args unchanged; runners launch ``[]`` the same way.
         await asyncio.to_thread(
-            conversation_store.update_conversation, session_id, terminal_launch_args=launch_args
+            conversation_store.update_conversation,
+            session_id,
+            terminal_launch_args=conv.terminal_launch_args or [],
         )
-    return not await runner_reachable()
+    return False
 
 
 async def _handle_external_session_todos(
