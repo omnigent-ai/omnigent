@@ -53,5 +53,12 @@ def test_codex_approval_switch_succeeds_in_phone_width_pane(
         assert json.loads(response.request.post_data or "{}") == {"approval_mode": _TARGET_MODE}
         assert response.status == 200, response.text()
         expect(chip).to_have_attribute("aria-label", f"Permission mode: {_TARGET_LABEL}")
+        screen = _wait_for_footer(
+            base_url, session_id, "permission selection requested: approve", timeout_s=30.0
+        )
+        rows = screen.splitlines()
+        echo_row = max(i for i, row in enumerate(rows) if "Permission selection requested:" in row)
+        # Without the wrap this test no longer covers the narrow-pane confirmation.
+        assert rows[echo_row + 1].startswith("for me"), screen
     finally:
         context.close()
