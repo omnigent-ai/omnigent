@@ -41,6 +41,9 @@ _CREATE_DEADLINE: ContextVar[tuple[float, float] | None] = ContextVar(
     "_CREATE_DEADLINE", default=None
 )
 
+# Git's per-file checkout write error, e.g. on a full disk; it names no cause.
+_UNWRITABLE_FILE_PREFIX: str = "error: unable to write file "
+
 # Max directory-collision suffixes (``-2`` .. ``-N``) before giving up.
 _MAX_DIR_COLLISION_SUFFIX: int = 50
 
@@ -245,9 +248,33 @@ def _git_error(label: str, result: subprocess.CompletedProcess[str]) -> Worktree
     :param result: The completed process with a non-zero return code.
     :returns: A :class:`WorktreeError` with code + stderr detail.
     """
-    detail = result.stderr.strip()
+    detail = _summarize_unwritable_files(result.stderr.strip())
     suffix = f": {detail}" if detail else ""
     return WorktreeError(f"{label} (exit {result.returncode}){suffix}")
+
+
+def _summarize_unwritable_files(detail: str) -> str:
+    """Collapse git's per-file write errors into one line that names a likely cause.
+
+    A checkout that runs out of disk space reports ``unable to write file`` for
+    every file without saying why, burying the rest of git's message.
+
+    :param detail: Stripped git stderr.
+    :returns: ``detail`` with the write errors after the first one removed.
+    """
+    lines = detail.splitlines()
+    unwritable = [
+        index for index, line in enumerate(lines) if line.startswith(_UNWRITABLE_FILE_PREFIX)
+    ]
+    if not unwritable:
+        return detail
+    others = len(unwritable) - 1
+    summary = lines[unwritable[0]]
+    if others:
+        summary += f" (and {others} other file{'' if others == 1 else 's'})"
+    lines[unwritable[0]] = f"{summary}; the disk may be full"
+    duplicates = set(unwritable[1:])
+    return "\n".join(line for index, line in enumerate(lines) if index not in duplicates)
 
 
 def _main_work_tree(repo_path: str) -> str:
@@ -435,6 +462,37 @@ def _local_branch_exists(repo_root: str, branch_name: str) -> bool:
         ).returncode
         == 0
     )
+
+
+def _delete_branch_left_by_failed_add(repo_root: str, branch_name: str, stderr: str) -> None:
+    """Delete the branch a failed ``git worktree add -b`` created.
+
+    Git creates the branch before populating the worktree and keeps it when that
+    fails, so a retry with the same name would be refused. Git itself refuses to
+    delete a branch that is checked out, and a branch another request created
+    first is left alone. Failures are logged; the add error is what the caller reports.
+
+    :param repo_root: Main work-tree root, e.g. ``"/Users/alice/myrepo"``.
+    :param branch_name: Branch the add was asked to create, e.g. ``"worktree-1a2b3c4d"``.
+    :param stderr: The failed add's stderr.
+    """
+    if f"a branch named '{branch_name}' already exists" in stderr:
+        return
+    try:
+        if not _local_branch_exists(repo_root, branch_name):
+            return
+        result = _run_git(["branch", "-D", "--end-of-options", branch_name], cwd=repo_root)
+    except WorktreeError:
+        _logger.warning(
+            "Could not delete branch %s after a failed add", branch_name, exc_info=True
+        )
+        return
+    if result.returncode != 0:
+        _logger.warning(
+            "Could not delete branch %s after a failed add: %s",
+            branch_name,
+            result.stderr.strip(),
+        )
 
 
 def _resolve_worktree_path(repo_root: str, branch_name: str) -> Path:
@@ -689,6 +747,10 @@ def _create_worktree(
         add_args, cwd=repo_path, deadline=work_deadline, budget_s=budget_s
     )
     if result.returncode != 0:
+        if not existing_branch:
+            # The cleanup may use the reserve kept back for a pinned rollback.
+            _CREATE_DEADLINE.set((deadline, budget_s))
+            _delete_branch_left_by_failed_add(repo_root, branch_name, result.stderr)
         raise _git_error("git worktree add failed", result)
     if validated_commit is not None:
         try:

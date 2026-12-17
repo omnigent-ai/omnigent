@@ -8,6 +8,9 @@ root resolution, or removal ordering fails loud here.
 
 from __future__ import annotations
 
+import os
+import shlex
+import shutil
 import subprocess
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -411,6 +414,100 @@ def test_create_worktree_checkout_outlasting_command_timeout_completes(
 
     assert (Path(created.worktree_path) / "slow.bin").read_text() == "payload\n"
     assert _current_branch(Path(created.worktree_path)) == "large-checkout"
+
+
+def write_failing_checkout_git(bin_dir: Path, fault_flag: Path) -> None:
+    """Install a ``git`` whose ``worktree add`` cannot write files while ``fault_flag`` exists.
+
+    :param bin_dir: Directory to put first on ``PATH``.
+    :param fault_flag: File whose presence turns the write failure on.
+    """
+    real_git = shutil.which("git")
+    assert real_git is not None, "git is not installed"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    shim = bin_dir / "git"
+    # A file-size limit makes git's checkout writes fail as they would on a full disk.
+    shim.write_text(
+        "#!/bin/sh\n"
+        f"if [ -f {shlex.quote(str(fault_flag))} ] && "
+        '[ "$1" = worktree ] && [ "$2" = add ]; then\n'
+        "  trap '' XFSZ\n"
+        "  ulimit -f 1\n"
+        "fi\n"
+        f'exec {shlex.quote(real_git)} "$@"\n'
+    )
+    shim.chmod(0o755)
+
+
+@pytest.fixture
+def unwritable_checkout(git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Make ``git worktree add`` fail to write ``git_repo``'s files; yield the fault flag."""
+    docs = git_repo / "docs"
+    docs.mkdir()
+    for name in ("guide.md", "notes.md", "plan.md"):
+        (docs / name).write_text("x" * 4096)
+    _git(git_repo, "add", ".")
+    _git(git_repo, "commit", "-q", "-m", "docs")
+    fault_flag = tmp_path / "write-fault"
+    write_failing_checkout_git(tmp_path / "bin", fault_flag)
+    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
+    fault_flag.touch()
+    return fault_flag
+
+
+def test_create_worktree_failed_checkout_leaves_branch_name_reusable(
+    git_repo: Path, unwritable_checkout: Path
+) -> None:
+    """A create whose checkout failed can be retried with the same branch name."""
+    with pytest.raises(WorktreeError, match="git worktree add failed"):
+        create_worktree(repo_path=str(git_repo), branch_name="worktree-0123abcd")
+    unwritable_checkout.unlink()
+
+    created = create_worktree(repo_path=str(git_repo), branch_name="worktree-0123abcd")
+
+    assert _current_branch(Path(created.worktree_path)) == "worktree-0123abcd"
+
+
+def test_create_worktree_unwritable_checkout_error_does_not_list_every_file(
+    git_repo: Path, unwritable_checkout: Path
+) -> None:
+    """When git cannot write the checkout, the error is not one line per file."""
+    with pytest.raises(WorktreeError) as exc:
+        create_worktree(repo_path=str(git_repo), branch_name="worktree-0123abcd")
+
+    message = exc.value.message
+    assert message.count("unable to write file") == 1, message
+    assert "(and 2 other files); the disk may be full" in message
+    assert "Could not reset index file" in message
+
+
+def test_create_worktree_failed_checkout_of_existing_branch_keeps_branch(
+    git_repo: Path, unwritable_checkout: Path
+) -> None:
+    """A failed add never deletes a branch the request did not create."""
+    _git(git_repo, "branch", "have")
+    with pytest.raises(WorktreeError, match="git worktree add failed"):
+        create_worktree(repo_path=str(git_repo), branch_name="have", existing_branch=True)
+
+    assert _branch_exists(git_repo, "have")
+
+
+def test_create_worktree_failed_add_keeps_branch_created_concurrently(
+    git_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A branch another request created after the pre-check survives this add failing."""
+    real_run = git_worktree_module._run_git_within_budget
+
+    def create_branch_first(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if args[:2] == ["worktree", "add"]:
+            _git(git_repo, "branch", "contested")
+        return real_run(args, **kwargs)
+
+    monkeypatch.setattr(git_worktree_module, "_run_git_within_budget", create_branch_first)
+    with pytest.raises(WorktreeError, match="already exists"):
+        create_worktree(repo_path=str(git_repo), branch_name="contested")
+
+    assert _branch_exists(git_repo, "contested")
 
 
 def test_create_worktree_non_repo_fails(tmp_path: Path) -> None:
