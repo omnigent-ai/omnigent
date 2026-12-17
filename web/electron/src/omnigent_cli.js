@@ -387,8 +387,8 @@ function resolveCliPath(configuredPath, deps = {}) {
 }
 
 /**
- * Normalize a CLI invocation. Public paths pass a string (`/path/omnigent`);
- * Databricks-internal host enrollment passes an executable + fixed argv prefix
+ * Normalize a CLI invocation. A plain path passes a string (`/path/omnigent`);
+ * managed host enrollment passes an executable + fixed argv prefix
  * (`/usr/local/bin/isaac`, `["omni"]`). Both stay shell-free.
  *
  * @param {string | {
@@ -474,16 +474,16 @@ function cliFailureOf(err) {
  *
  * @param {Parameters<typeof cliCommandParts>[0]} command
  * @param {string[]} args
- * @param {{ timeoutMs?: number }} [opts]
+ * @param {{ timeoutMs?: number, signal?: AbortSignal }} [opts] `signal` kills the child when aborted.
  * @returns {Promise<{ code: number, stdout: string, stderr: string, failure?: CliFailure }>}
  */
-function runCli(command, args, { timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
+function runCli(command, args, { timeoutMs = DEFAULT_TIMEOUT_MS, signal } = {}) {
   const { executable, prefixArgs } = cliCommandParts(command);
   return new Promise((resolve) => {
     execFile(
       executable,
       [...prefixArgs, ...args],
-      { timeout: timeoutMs, encoding: "utf8" },
+      { timeout: timeoutMs, encoding: "utf8", ...(signal ? { signal } : {}) },
       (err, stdout, stderr) => {
         const code = err ? (typeof err.code === "number" ? err.code : 1) : 0;
         resolve({
@@ -540,11 +540,11 @@ function serverAuthed(serverUrl) {
  *
  * @param {string} cliPath
  * @param {string} serverUrl
- * @param {{ timeoutMs?: number }} [opts]
+ * @param {{ timeoutMs?: number, signal?: AbortSignal }} [opts]
  * @returns {Promise<{ ok: boolean, output: string, failure?: CliFailure }>}
  */
-async function loginServer(cliPath, serverUrl, { timeoutMs = LOGIN_TIMEOUT_MS } = {}) {
-  const res = await runCli(cliPath, ["login", serverUrl], { timeoutMs });
+async function loginServer(cliPath, serverUrl, { timeoutMs = LOGIN_TIMEOUT_MS, signal } = {}) {
+  const res = await runCli(cliPath, ["login", serverUrl], { timeoutMs, signal });
   return {
     ok: res.code === 0,
     output: (res.stdout || res.stderr).trim(),
@@ -869,15 +869,32 @@ async function stopHost(cliPath, serverUrl) {
   return { ok: res.code === 0, output: (res.stdout || res.stderr).trim() };
 }
 
-/** True when any recorded server URL matches, including loopback aliases.
+/** Canonicalize a workspace UI or API mount to the same-origin UI mount that windows pin. */
+function workspaceUiServerUrl(value) {
+  const normalized = normalizeServerUrl(value);
+  try {
+    const parsed = new URL(normalized);
+    const pathname = parsed.pathname.replace(/\/+$/, "");
+    const isWorkspaceMount =
+      pathname === url.WORKSPACE_UI_PATH || url.WORKSPACE_API_PATHS.has(pathname);
+    if (!isWorkspaceMount) return normalized;
+    parsed.pathname = url.WORKSPACE_UI_PATH;
+    return normalizeServerUrl(parsed.href);
+  } catch {
+    return normalized;
+  }
+}
+
+/** True when any recorded server URL matches, including loopback and workspace-mount aliases.
  * Local-mode records may carry the URL only in resolved_server_url. */
 function matchesServer(daemon, serverUrl) {
   if (!daemon || typeof daemon !== "object") return false;
-  const want = normalizeServerUrl(serverUrl);
+  const want = workspaceUiServerUrl(serverUrl);
   if (want === "") return false;
-  return [daemon.server_url, daemon.target, daemon.resolved_server_url].some(
-    (field) => normalizeServerUrl(field) === want || sameLoopbackServer(field, serverUrl),
-  );
+  return [daemon.server_url, daemon.target, daemon.resolved_server_url].some((field) => {
+    const candidate = workspaceUiServerUrl(field);
+    return candidate === want || sameLoopbackServer(candidate, want);
+  });
 }
 
 /**
@@ -1019,6 +1036,29 @@ function bearerTokenFor(serverUrl) {
   return null;
 }
 
+const OMNIGENT_SLICE_KEY_HEADER = "X-Databricks-Omnigent-Slice-Key";
+const WORKSPACE_API_PATH = "/api/2.0/omnigent";
+
+/**
+ * Whether requests to `serverUrl` should carry a host's routing key, by the same
+ * rule as `databricks_request_headers()` (omnigent/cli_auth.py): on by default
+ * for workspace mounts, opt-in on other servers with
+ * `OMNIGENT_HOST_SLICE_KEY_ENABLED=1`, and off for either when it is "0".
+ *
+ * @param {string} serverUrl
+ * @returns {boolean}
+ */
+function hostRoutingEnabled(serverUrl) {
+  const setting = process.env.OMNIGENT_HOST_SLICE_KEY_ENABLED;
+  if (setting === "0") return false;
+  if (setting === "1") return true;
+  try {
+    return new URL(serverUrl).pathname.replace(/\/+$/, "") === WORKSPACE_API_PATH;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * The "basic request" that detects whether a host's tunnel is up: a single
  * `GET {serverUrl}/v1/hosts/{host_id}`, reading `body.status` — the same probe
@@ -1048,6 +1088,8 @@ async function probeHostTunnel(serverUrl, hostId, { timeoutMs = 2000 } = {}) {
   if (token) headers.Authorization = `Bearer ${token}`;
   else if (!isLoopbackServer(serverUrl))
     return { status: null, reachable: false, authMissing: true };
+  // Route to the replica holding this host's tunnel, the one whose status we want.
+  if (hostRoutingEnabled(serverUrl)) headers[OMNIGENT_SLICE_KEY_HEADER] = hostId;
   const base = serverUrl.replace(/\/+$/, "");
   const target = `${base}/v1/hosts/${encodeURIComponent(hostId)}`;
   try {
@@ -1083,10 +1125,10 @@ async function probeHostTunnel(serverUrl, hostId, { timeoutMs = 2000 } = {}) {
  * and let the connect attempt raise its own, clearer error. Never throws.
  *
  * @param {string} serverUrl
- * @param {{ timeoutMs?: number }} [opts]
+ * @param {{ timeoutMs?: number, signal?: AbortSignal }} [opts] aborting `signal` ends the probe early.
  * @returns {Promise<{ authed: boolean, reachable: boolean }>}
  */
-async function probeServerAuth(serverUrl, { timeoutMs = 10000 } = {}) {
+async function probeServerAuth(serverUrl, { timeoutMs = 10000, signal } = {}) {
   if (typeof serverUrl !== "string" || serverUrl === "") {
     return { authed: false, reachable: false };
   }
@@ -1098,7 +1140,9 @@ async function probeServerAuth(serverUrl, { timeoutMs = 10000 } = {}) {
     const resp = await fetch(`${base}/v1/me`, {
       headers,
       redirect: "manual",
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: signal
+        ? AbortSignal.any([AbortSignal.timeout(timeoutMs), signal])
+        : AbortSignal.timeout(timeoutMs),
     });
     return { authed: resp.status === 200, reachable: true };
   } catch {
@@ -1245,6 +1289,7 @@ module.exports = {
   readDaemonRecords,
   daemonServerUrl,
   bearerTokenFor,
+  hostRoutingEnabled,
   probeHostTunnel,
   getHostConnectionFast,
 };

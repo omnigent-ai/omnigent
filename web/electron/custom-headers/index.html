@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'unsafe-inline'; script-src 'self'"
+    />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Custom Request Headers</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --background: #ffffff;
+        --surface-muted: #f6f6f7;
+        --text: #171719;
+        --muted: #6f7077;
+        --border: #dedee3;
+        --button: #171719;
+        --button-text: #ffffff;
+        --button-hover: #303034;
+        --focus: #1376d1;
+        --danger: #c43b3b;
+        font-family:
+          Inter,
+          ui-sans-serif,
+          -apple-system,
+          BlinkMacSystemFont,
+          "Segoe UI",
+          sans-serif;
+      }
+
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --background: #151515;
+          --surface-muted: #252527;
+          --text: #f4f4f5;
+          --muted: #a1a1a7;
+          --border: #38383d;
+          --button: #f4f4f5;
+          --button-text: #171719;
+          --button-hover: #d9d9dd;
+          --focus: #62a9e8;
+          --danger: #ff7777;
+        }
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      [hidden] {
+        display: none !important;
+      }
+
+      html,
+      body {
+        height: 100%;
+        margin: 0;
+        background: var(--background);
+        color: var(--text);
+      }
+
+      form {
+        display: flex;
+        height: 100%;
+        flex-direction: column;
+        padding: 24px 28px 20px;
+      }
+
+      h1 {
+        margin: 0;
+        font-size: 17px;
+        line-height: 1.3;
+      }
+
+      .description {
+        margin: 8px 0 18px;
+        color: var(--muted);
+        font-size: 13px;
+        line-height: 1.45;
+      }
+
+      .rows {
+        display: flex;
+        min-height: 0;
+        flex: 1;
+        flex-direction: column;
+        gap: 8px;
+        overflow-y: auto;
+        /* Room for the focus ring, which the scroll container would clip. */
+        padding: 2px;
+      }
+
+      .row {
+        display: grid;
+        grid-template-columns: minmax(0, 2fr) minmax(0, 3fr) auto;
+        gap: 8px;
+      }
+
+      .empty {
+        margin: 0;
+        color: var(--muted);
+        font-size: 13px;
+      }
+
+      input {
+        min-width: 0;
+        height: 32px;
+        padding: 0 10px;
+        border: 1px solid var(--border);
+        border-radius: 7px;
+        background: var(--background);
+        color: var(--text);
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 12px;
+      }
+
+      input:focus-visible,
+      button:focus-visible {
+        outline: 2px solid var(--focus);
+        outline-offset: 1px;
+      }
+
+      button {
+        min-height: 32px;
+        padding: 6px 13px;
+        border: 0;
+        border-radius: 7px;
+        background: var(--button);
+        color: var(--button-text);
+        font: inherit;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+
+      button:hover:not(:disabled) {
+        background: var(--button-hover);
+      }
+
+      button:disabled {
+        cursor: default;
+        opacity: 0.45;
+      }
+
+      button.secondary {
+        border: 1px solid var(--border);
+        background: transparent;
+        color: var(--text);
+      }
+
+      button.secondary:hover:not(:disabled) {
+        background: var(--surface-muted);
+      }
+
+      .add {
+        align-self: flex-start;
+        margin-top: 12px;
+      }
+
+      .footer {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        margin-top: 18px;
+        padding-top: 16px;
+        border-top: 1px solid var(--border);
+      }
+
+      .error {
+        min-width: 0;
+        flex: 1;
+        margin: 0;
+        color: var(--danger);
+        font-size: 12px;
+        line-height: 1.35;
+      }
+    </style>
+  </head>
+  <body>
+    <form id="form" novalidate>
+      <h1>Custom Request Headers</h1>
+      <p class="description">
+        Added to every request this app's windows send to the server they are connected to, while
+        the Debug menu is enabled. Changes apply to new requests; reload a window to reconnect its
+        open connections.
+      </p>
+      <div id="rows" class="rows"></div>
+      <p id="empty" class="empty" hidden>No custom headers are set.</p>
+      <button id="add" class="secondary add" type="button">Add header</button>
+      <div class="footer">
+        <p id="error" class="error" role="alert"></p>
+        <button id="cancel" class="secondary" type="button">Cancel</button>
+        <button id="save" type="submit" disabled>Save</button>
+      </div>
+    </form>
+
+    <script src="./index.js"></script>
+  </body>
+</html>

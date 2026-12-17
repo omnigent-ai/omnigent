@@ -15,6 +15,7 @@ from omnigent.db.db_models import (
     normalize_uuid,
     uuid_to_bytes,
 )
+from omnigent.util.uuid import parse_uuid
 
 _HEX = "a1b2c3d4e5f67890abcdef1234567890"
 
@@ -22,10 +23,12 @@ _HEX = "a1b2c3d4e5f67890abcdef1234567890"
 class TestUuidToBytes:
     def test_bare_hex(self) -> None:
         assert uuid_to_bytes(_HEX) == bytes.fromhex(_HEX)
+        assert parse_uuid(_HEX) == _HEX
 
     def test_dashed_canonical(self) -> None:
         dashed = f"{_HEX[:8]}-{_HEX[8:12]}-{_HEX[12:16]}-{_HEX[16:20]}-{_HEX[20:]}"
         assert uuid_to_bytes(dashed) == bytes.fromhex(_HEX)
+        assert parse_uuid(dashed) == _HEX
 
     @pytest.mark.parametrize(
         "prefix",
@@ -52,6 +55,7 @@ class TestUuidToBytes:
     )
     def test_known_legacy_prefixes_strip(self, prefix: str) -> None:
         assert uuid_to_bytes(prefix + _HEX) == bytes.fromhex(_HEX)
+        assert parse_uuid(prefix + _HEX) == _HEX
 
     @pytest.mark.parametrize(
         "bad",
@@ -71,6 +75,11 @@ class TestUuidToBytes:
     def test_rejects_unknown_or_malformed(self, bad: str) -> None:
         with pytest.raises(InvalidUuidError):
             uuid_to_bytes(bad)
+        assert parse_uuid(bad) is None
+
+    @pytest.mark.parametrize("value", [None, " " * 32, "ab" * 15 + "  "])
+    def test_strict_parser_rejects_missing_or_short_decodings(self, value: str | None) -> None:
+        assert parse_uuid(value) is None
 
 
 class TestNormalizeUuid:
