@@ -1854,6 +1854,26 @@ describe("project comment draft lifetimes", () => {
       await waitFor(() => expect(readProjectFileDraft("project", "file", OWNER)).toBeNull());
     },
   );
+  const storageKey = `omnigent:review-drafts:v1:project-file-comments:${encodeURIComponent(JSON.stringify([OWNER, "project", "file"]))}`;
+  function limitDraftWrites(maxLength: number) {
+    const nativeWrite = Storage.prototype.setItem;
+    return vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (
+      this: Storage,
+      entryKey,
+      value,
+    ) {
+      if (entryKey === storageKey && value.length > maxLength)
+        throw new Error("Storage write refused");
+      nativeWrite.call(this, entryKey, value);
+    });
+  }
+
+  async function readDraftAfterRefresh() {
+    vi.resetModules();
+    const refreshed = await import("./projectFileDrafts");
+    return refreshed.readProjectFileDraft("project", "file", OWNER);
+  }
+
   it.each([
     "panel",
     "closed",
@@ -1877,16 +1897,7 @@ describe("project comment draft lifetimes", () => {
     }
     await select(0, 7);
     fill("File comment", "First");
-    const storageKey = `omnigent:review-drafts:v1:project-file-comments:${encodeURIComponent(JSON.stringify([OWNER, "project", "file"]))}`;
-    const nativeWrite = Storage.prototype.setItem;
-    const refuseWrite = function (this: Storage, entryKey: string, value: string) {
-      if (entryKey === storageKey) throw new Error("Storage write refused");
-      nativeWrite.call(this, entryKey, value);
-    };
-    const writeFailure =
-      lifetime === "unwritable"
-        ? vi.spyOn(Storage.prototype, "setItem").mockImplementation(refuseWrite)
-        : null;
+    const writeFailure = lifetime === "unwritable" ? limitDraftWrites(0) : null;
     if (lifetime === "unwritable") {
       click("Edit comment");
       fill("Edit file comment", "Keep edit after posting");
@@ -2022,13 +2033,11 @@ describe("project comment draft lifetimes", () => {
     }
     if (lifetime === "unwritable") {
       fill("Edit file comment", "Saved before quota");
-      const quota = vi.spyOn(Storage.prototype, "setItem").mockImplementation(refuseWrite);
+      const quota = limitDraftWrites(0);
       fill("File comment", "Over quota");
       cleanup();
       quota.mockRestore();
-      vi.resetModules();
-      const refreshed = await import("./projectFileDrafts");
-      expect(refreshed.readProjectFileDraft("project", "file", OWNER)).toMatchObject({
+      expect(await readDraftAfterRefresh()).toMatchObject({
         body: "",
         edits: { [comment.id]: "Saved before quota" },
       });
@@ -2046,7 +2055,7 @@ describe("project comment draft lifetimes", () => {
       expect(screen.queryByRole("button", { name: "Clear selection" })).toBeNull();
     }
   });
-  it.each(["hidden", "reopened", "newer", "ABA"])(
+  it.each(["hidden", "reopened", "newer", "ABA", "quota"])(
     "acknowledges a successful edit after its card unmounts: %s",
     async (lifetime) => {
       const state = await serve();
@@ -2054,9 +2063,13 @@ describe("project comment draft lifetimes", () => {
       const finish = holdRequest(state, "PATCH", "/comments/comment");
       const client = mount();
       await screen.findByLabelText("File comment");
-      fill("File comment", "Keep new form");
+      const quota = lifetime === "quota" ? limitDraftWrites(1024) : null;
+      const savedBody = "Keep new form";
+      fill("File comment", savedBody);
       fireEvent.click(await screen.findByRole("button", { name: "Edit comment" }));
       fill("Edit file comment", "Submitted edit");
+      const newBody = quota ? "x".repeat(2048) : savedBody;
+      if (quota) fill("File comment", newBody);
       click("Save comment");
       click("Hide comments");
       if (lifetime !== "hidden") {
@@ -2070,13 +2083,21 @@ describe("project comment draft lifetimes", () => {
       await act(async () => finish());
       await waitFor(() => expect(client.isMutating()).toBe(0));
       if (lifetime === "hidden") click("Show comments");
-      expect(screen.getByLabelText("File comment")).toHaveValue("Keep new form");
-      if (lifetime === "hidden" || lifetime === "reopened")
+      expect(screen.getByLabelText("File comment")).toHaveValue(newBody);
+      if (lifetime === "hidden" || lifetime === "reopened" || quota)
         await waitFor(() => expect(screen.queryByLabelText("Edit file comment")).toBeNull());
       else
         expect(screen.getByLabelText("Edit file comment")).toHaveValue(
           lifetime === "newer" ? "Newer edit" : "Submitted edit",
         );
+      if (quota) {
+        cleanup();
+        quota.mockRestore();
+        const restored = await readDraftAfterRefresh();
+        expect(restored?.body).toBe(savedBody);
+        expect(restored?.edits).toEqual({});
+        saveProjectFileDraft("project", "file", null, OWNER);
+      }
     },
   );
 });
