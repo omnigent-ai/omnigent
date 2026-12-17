@@ -20,6 +20,7 @@ import pytest
 from omnigent.harnesses.claude_native import bridge as claude_bridge
 from omnigent.harnesses.claude_native.bridge import (
     REQUEST_SESSION_ID_ENV_VAR,
+    ClaudeMessageNotAccepted,
     ClaudePromptTimeout,
     ClaudeSignInPending,
     ClaudeTerminalDialog,
@@ -818,20 +819,33 @@ async def test_resize_notice_uses_hidden_hook_context(
         pass
 
     assert sent[0]["content"] == "inspect this"
-    assert (tmp_path / "pending_framework_context.txt").read_text() == resize_notice(dimensions)
+    assert claude_bridge.take_pending_framework_context(tmp_path, "inspect this") == resize_notice(
+        dimensions
+    )
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "error", [RuntimeError("injection failed"), ClaudePromptTimeout("timeout")]
+    ("error", "definitely_rejected"),
+    [
+        (ClaudeMessageNotAccepted("draft still in the input box"), True),
+        (RuntimeError("Claude may already have received the message"), False),
+        (ClaudePromptTimeout("timeout"), False),
+    ],
+    ids=["rejected", "unconfirmed-runtime", "unconfirmed-timeout"],
 )
 async def test_failed_injection_clears_framework_context(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, error: Exception
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    error: Exception,
+    definitely_rejected: bool,
 ) -> None:
     from omnigent.inner.native_attachments import framework_notice_block
 
+    pending_path = tmp_path / "pending_framework_context.json"
+
     def fail_inject(*args: Any, **kwargs: Any) -> None:
-        assert (tmp_path / "pending_framework_context.txt").exists()
+        assert pending_path.exists()
         raise error
 
     monkeypatch.setattr(claude_native_executor, "inject_user_message", fail_inject)
@@ -854,15 +868,15 @@ async def test_failed_injection_clears_framework_context(
         )
     ]
     assert isinstance(events[0], ExecutorError)
-    assert not (tmp_path / "pending_framework_context.txt").exists()
-    assert not await executor.enqueue_session_message(
-        "session-key",
-        [
-            {"type": "input_text", "text": "inspect this"},
-            framework_notice_block({"width": 6000, "height": 4000}),
-        ],
+    if definitely_rejected:
+        assert not pending_path.exists()
+        return
+    assert pending_path.exists()
+    # Bob submits the same text; Alice's hook runs later and must not take Bob's sender.
+    claude_bridge.add_pending_framework_context(
+        tmp_path, "inspect this", "Message sender: bob", "bob-entry"
     )
-    assert not (tmp_path / "pending_framework_context.txt").exists()
+    assert claude_bridge.take_pending_framework_context(tmp_path, "inspect this") is None
 
 
 @pytest.mark.asyncio
@@ -1180,12 +1194,15 @@ async def test_enqueue_session_message_materializes_image(
     assert "steering_img.png" in injected
     assert "look at this" in injected
     assert "downscaled" not in injected
-    assert (tmp_path / CLAUDE_FRAMEWORK_CONTEXT_FILE).read_text() == resize_notice(dimensions)
     # File was written to the bridge directory.
     written = list((attachment_cache_dir(tmp_path)).iterdir())
     assert len(written) == 1
     assert written[0].name == "steering_img.png"
     assert await executor.enqueue_session_message("session-key", "follow-up")
+    assert claude_bridge.take_pending_framework_context(tmp_path, injected) == resize_notice(
+        dimensions
+    )
+    assert claude_bridge.take_pending_framework_context(tmp_path, "follow-up") is None
     assert not (tmp_path / CLAUDE_FRAMEWORK_CONTEXT_FILE).exists()
 
 

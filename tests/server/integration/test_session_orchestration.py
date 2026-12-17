@@ -4430,6 +4430,7 @@ async def test_managed_create_is_addressed_before_provisioning(
     assert worker.labels["omnigent.sandbox.requested_host_id"] == reserved[0]
     pending = stack.conv_store.list_pending_inputs(worker.id)
     assert len(pending) == 1
+    assert pending[0].data.startup_options.notice_sender.startswith(f"session {source['id']},")
     assert (
         pending[0].data.content[0]["text"] == f"[Message from session {source['id']}]\nFirst task"
     )

@@ -11127,7 +11127,8 @@ async def _auto_create_claude_terminal(
         memory_guidance_task=memory_guidance_task,
     )
     given_project_instructions = latest_session_instructions(session_id)
-    claude_args = augment_claude_args(
+    claude_args = await to_thread_joined(
+        augment_claude_args,
         base_claude_args,
         active_harnesses=runner_mcp_disabled_servers_active_harnesses(),
         # Strict MCP discovery runs once the wrapper's cwd and environment are known.

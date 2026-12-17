@@ -25,6 +25,7 @@ from omnigent.db.utils import builtin_agent_id, generate_item_id, now_epoch
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.debug_logging import add_audit_attrs, debug_event
 from omnigent.entities import CompactionData, Conversation, NewConversationItem, parse_item_data
+from omnigent.entities.conversation import without_server_startup_options
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.host.frames import (
     CAP_IMPORT_SKIP_KNOWN,
@@ -160,7 +161,7 @@ class ImportItemInput(BaseModel):
     def to_item(self) -> NewConversationItem:
         """Validate the type-specific payload and return a new item entity."""
         try:
-            data = parse_item_data(self.type, self.data)
+            data = parse_item_data(self.type, without_server_startup_options(self.data))
             return NewConversationItem(type=self.type, response_id=self.response_id, data=data)
         except (TypeError, ValueError) as exc:
             raise OmnigentError(

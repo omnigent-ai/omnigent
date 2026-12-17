@@ -956,6 +956,7 @@ async def test_send_without_file_ids_is_unchanged_and_skips_copy(
 
     assert json.loads(output)["status"] == "launching"
     assert copies == [], "text-only send must not call the copy endpoint"
+    assert events[0]["from_session_id"] == _PARENT_ID
     assert events[0]["data"]["content"] == [{"type": "input_text", "text": "just text"}]
 
 

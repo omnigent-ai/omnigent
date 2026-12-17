@@ -4699,10 +4699,10 @@ def test_framework_context_hook_consumes_hidden_notice(
     capsys: pytest.CaptureFixture[str],
     tmp_path: Path,
 ) -> None:
-    """The hook returns hidden context once, then removes it."""
-    path = tmp_path / "pending_framework_context.txt"
-    path.write_text("downscaled", encoding="utf-8")
-    monkeypatch.setattr(sys, "stdin", io.StringIO("{}"))
+    """The hook returns the hidden context for its own prompt once, then removes it."""
+    path = tmp_path / "pending_framework_context.json"
+    claude_native_bridge.add_pending_framework_context(tmp_path, "go", "downscaled", "entry")
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"prompt": "go"})))
 
     assert claude_native_hook.main(["framework-context", "--bridge-dir", str(tmp_path)]) == 0
 
@@ -18048,7 +18048,8 @@ def test_framework_context_hook_starts_python_only_for_pending_context(
     real_hook = _unmatched_hook_command(
         claude_native_bridge.build_hook_settings(tmp_path), event_name, subcommand
     )
-    payload = json.dumps({"hook_event_name": event_name})
+    # A prompt hook matches its context entry by prompt; session start has no prompt.
+    payload = json.dumps({"hook_event_name": event_name, **({} if startup else {"prompt": "go"})})
 
     def run(command: str) -> str:
         result = subprocess.run(
@@ -18065,7 +18066,12 @@ def test_framework_context_hook_starts_python_only_for_pending_context(
     assert run(fake_hook) == ""
     assert not runs.exists()
     context_file = tmp_path / filename
-    context_file.write_text("generated context", encoding="utf-8")
+    if startup:
+        context_file.write_text("generated context", encoding="utf-8")
+    else:
+        claude_native_bridge.add_pending_framework_context(
+            tmp_path, "go", "generated context", "entry"
+        )
     outputs = [run(real_hook), run(real_hook)]
 
     assert json.loads(outputs[0]) == {

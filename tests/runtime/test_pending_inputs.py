@@ -925,15 +925,20 @@ def test_release_drops_a_held_entry() -> None:
     assert [entry["pending_id"] for entry in pending_inputs.snapshot_for("conv_a")] == [second]
 
 
-def test_resolve_matching_text_drops_only_generated_leading_markers() -> None:
+@pytest.mark.parametrize("prefix,echo", [("", ""), ("sender", "sender"), ("sender", "")])
+def test_resolve_matching_text_drops_only_generated_leading_markers(
+    prefix: str, echo: str
+) -> None:
     """A message with a file block matches behind its generated marker; typed text is kept."""
     with_image = pending_inputs.record(
-        "conv_a", [{"type": "input_image", "url": "img://1"}, _text_block("look at this")]
+        "conv_a",
+        [{"type": "input_image", "url": "img://1"}, _text_block("look at this")],
+        sender_prefix=prefix + "\n" if prefix else "",
     )
     literal = pending_inputs.record("conv_a", [_text_block("explain [Attached: example]")])
 
     first = pending_inputs.resolve_matching_text(
-        "conv_a", "[Attached: /tmp/x.png]\n\nlook at this"
+        "conv_a", f"[Attached: /tmp/x.png]\n{echo}\nlook at this"
     )
     second = pending_inputs.resolve_matching_text("conv_a", "explain [Attached: example]")
 

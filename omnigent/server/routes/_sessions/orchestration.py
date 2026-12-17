@@ -210,7 +210,12 @@ from omnigent.server.managed_hosts import (
     read_managed_repo_workspaces,
     stop_archived_session_sandbox,
 )
-from omnigent.server.message_sender import session_sender_context
+from omnigent.server.message_sender import (
+    initial_sender,
+    parent_sender,
+    runner_message_content,
+    session_sender_context,
+)
 from omnigent.server.permissions import check_session_access
 from omnigent.server.routes._auth_helpers import (
     SessionAccess,
@@ -4022,7 +4027,13 @@ async def _persist_external_conversation_item_unlocked(
                 pending_inputs.mark_uncertain(session_id)
         if drained is not None:
             cleared_pending_id = drained.pending_id
-            item = _merge_pending_file_blocks(item, drained.content)
+            if drained.sender_prefix and match_method != "fifo_fallback":
+                # The exact prompt including our prefix matched. Keep only the original blocks.
+                item = item.model_copy(
+                    update={"data": item.data.model_copy(update={"content": drained.content})}
+                )
+            else:
+                item = _merge_pending_file_blocks(item, drained.content)
             # A text match preserves the sender recorded at POST time. FIFO
             # settlement alone does not establish authorship of the mirror.
             if (
@@ -8166,6 +8177,7 @@ class _NativeTerminalCheck:
         self._agent = agent
         self._key: tuple[str | None, ...] | None = None
         self._native = False
+        self.harness: str | None = None
 
     async def __call__(self, conv: Conversation) -> bool:
         """
@@ -8183,6 +8195,7 @@ class _NativeTerminalCheck:
         key = (wrapper, conv.harness_override, conv.agent_id, conv.sub_agent_name)
         if key != self._key:
             harness = await asyncio.to_thread(_resolve_harness, conv, agent=self._agent)
+            self.harness = harness
             native = native_coding_agent_for_harness(harness) is not None
             if harness is None:
                 return native
@@ -8683,7 +8696,6 @@ async def _forward_native_terminal_message(
     agent_revision: str | None = None,
     native_shell_authorized: bool = False,
     factory_capped_input: bool = False,
-    name_sender: bool = False,
     sender: str | None = None,
 ) -> str | None:
     """
@@ -8711,8 +8723,7 @@ async def _forward_native_terminal_message(
     :param input_delivery: Queued input identifiers and original enqueue time.
     :param agent_revision: Effective spec revision used to invalidate runner caches.
     :param native_shell_authorized: Owner authorization for this shell delivery.
-    :param name_sender: Add the sender beside the typed text, for Claude Code only.
-    :param sender: Stored author of the message, e.g. ``"alice@example.com"``.
+    :param sender: Verified sender for agent context only.
     :returns: The original delivery attempt when the runner acknowledges a duplicate.
     :raises HTTPException: 502 when the runner or harness rejects
         the injection request.
@@ -8727,11 +8738,8 @@ async def _forward_native_terminal_message(
     )
     if factory_capped_input:
         event["factory_capped_input"] = True
-    if name_sender and isinstance(event.get("content"), list):
-        from omnigent.server.message_sender import claude_native_content_with_sender
-
-        # Claude Code types the content as sent; the sender rides beside it for one turn.
-        event["content"] = claude_native_content_with_sender(event["content"], sender)
+    if sender and isinstance(event.get("content"), list):
+        event["content"] = runner_message_content(event["content"], sender, harness)
     log_input_event(
         _logger,
         "native_input_forward_started",
@@ -9391,7 +9399,9 @@ async def _forward_event_to_runner(
     host_store: HostStore | None = None,
     agent_revision: str | None = None,
     startup_input_id: str | None = None,
-    sender_context: bool = False,
+    notice_sender: str | None = None,
+    notice_harness: str | None = None,
+    parent_runner_id: str | None = None,
 ) -> str:
     """
     Persist a user event and forward it to the runner.
@@ -9675,6 +9685,8 @@ async def _forward_event_to_runner(
         _parent_conv = await asyncio.to_thread(
             conversation_store.get_conversation, conv.parent_conversation_id
         )
+        if parent_runner_id and body.from_session_id == conv.parent_conversation_id:
+            notice_sender = parent_sender(_parent_conv, parent_runner_id)
         _parent_routing_on = _parent_conv is not None and subagent_routing_enabled(
             _parent_conv.subagent_routing_override
         )
@@ -9893,11 +9905,9 @@ async def _forward_event_to_runner(
     # The runner's sessions-native POST returns 202 immediately
     # and starts the turn as a background task. No streaming
     # response to drain — events flow through GET /stream.
-    if sender_context and body.type == "message" and isinstance(runner_body.get("content"), list):
-        from omnigent.server.message_sender import runner_message_content
-
+    if notice_sender and body.type == "message" and isinstance(runner_body.get("content"), list):
         runner_body["content"] = runner_message_content(
-            runner_body["content"], created_by, _effective_harness or _resolve_harness(conv)
+            runner_body["content"], notice_sender, _effective_harness or notice_harness
         )
     forwarded_ids = _session_forwarded_input_ids.setdefault(session_id, deque(maxlen=16))
     if persisted_items[0].id not in forwarded_ids:
@@ -10260,6 +10270,7 @@ async def _forward_codex_side_chat_turn(
     conv: Conversation,
     body: SessionEventInput,
     runner_client: httpx.AsyncClient,
+    notice_sender: str | None = None,
 ) -> _SessionEventDispatchResult | None:
     """
     Forward a Codex ``/side`` child's user turn to the PARENT runner.
@@ -10291,7 +10302,9 @@ async def _forward_codex_side_chat_turn(
         f"/v1/sessions/{url_component(parent_id)}/events",
         json={
             "type": "message",
-            "content": body.data.get("content"),
+            "content": runner_message_content(
+                body.data.get("content", []), notice_sender, "codex-native"
+            ),
             "codex_side_thread_id": child_thread_id,
             **({"model_override": conv.model_override} if conv.model_override is not None else {}),
             **(
@@ -10358,7 +10371,9 @@ async def _dispatch_session_event_to_runner_impl(
     startup_input: StartupInputContext | None = None,
     native_terminal: _NativeTerminalCheck | None = None,
     factory: FactoryRuntime | None = None,
-    sender_context: bool = False,
+    notice_sender: str | None = None,
+    notice_harness: str | None = None,
+    parent_runner_id: str | None = None,
 ) -> _SessionEventDispatchResult:
     """
     Forward an item-event to the runner with harness-aware dispatch.
@@ -10452,7 +10467,7 @@ async def _dispatch_session_event_to_runner_impl(
         # Codex /side follow-up: drive the child on its own Codex thread via the
         # parent's runner/bridge; do not persist AP-side (the forwarder mirrors
         # the child thread echo, staying the single writer).
-        side_result = await _forward_codex_side_chat_turn(conv, body, runner_client)
+        side_result = await _forward_codex_side_chat_turn(conv, body, runner_client, notice_sender)
         if side_result is not None:
             return side_result
     if native_terminal is None:
@@ -10574,6 +10589,18 @@ async def _dispatch_session_event_to_runner_impl(
             conversation_store, session_id, conversation=conv
         ):
             return _SessionEventDispatchResult(item_id=None, pending_id=None, accepted=False)
+        _native_parent_routing_on = False
+        _native_parent_conv: Conversation | None = None
+        if conv.parent_conversation_id is not None:
+            _native_parent_conv = await asyncio.to_thread(
+                conversation_store.get_conversation, conv.parent_conversation_id
+            )
+            _native_parent_routing_on = (
+                _native_parent_conv is not None
+                and subagent_routing_enabled(_native_parent_conv.subagent_routing_override)
+            )
+            if parent_runner_id and body.from_session_id == conv.parent_conversation_id:
+                notice_sender = parent_sender(_native_parent_conv, parent_runner_id)
         pending_id: str | None = (
             pending_inputs.record(
                 session_id,
@@ -10604,16 +10631,6 @@ async def _dispatch_session_event_to_runner_impl(
         # judge and persist the chosen model on the conversation row.
         # The native CLI reads model_override from the session. A child
         # routes off its parent's subagent-routing switch.
-        _native_parent_routing_on = False
-        _native_parent_conv: Conversation | None = None
-        if conv.parent_conversation_id is not None:
-            _native_parent_conv = await asyncio.to_thread(
-                conversation_store.get_conversation, conv.parent_conversation_id
-            )
-            _native_parent_routing_on = (
-                _native_parent_conv is not None
-                and subagent_routing_enabled(_native_parent_conv.subagent_routing_override)
-            )
         _native_routing_enabled = (
             conv.cost_control_mode_override == "on" and conv.parent_conversation_id is None
         ) or _native_parent_routing_on
@@ -10746,8 +10763,7 @@ async def _dispatch_session_event_to_runner_impl(
                 ),
                 input_delivery=input_delivery,
                 agent_revision=agent_revision,
-                name_sender=sender_context and native_harness == "claude-native",
-                sender=created_by,
+                sender=notice_sender,
                 native_shell_authorized=native_shell_authorized,
                 factory_capped_input=(
                     startup_input is not None
@@ -10844,7 +10860,9 @@ async def _dispatch_session_event_to_runner_impl(
         host_store=host_store,
         agent_revision=agent_revision,
         startup_input_id=startup_input.input_id if startup_input is not None else None,
-        sender_context=sender_context,
+        notice_sender=notice_sender,
+        notice_harness=notice_harness or native_terminal.harness,
+        parent_runner_id=parent_runner_id,
     )
     return _SessionEventDispatchResult(item_id=item_id, pending_id=None)
 
@@ -13392,6 +13410,7 @@ async def _wake_parent_for_blocked_child(
             file_store=None,
             artifact_store=None,
             runner_router=runner_router,
+            notice_sender="system",
             agent_revision=mcp_selection_revision(parent_agent.bundle_location, parent_conv.labels)
             if parent_agent is not None
             else None,
@@ -15923,7 +15942,7 @@ async def _create_session_from_existing_agent(
             )
             # Dispatch (not a plain forward) so native-terminal sessions take the
             # single-writer bypass — otherwise the forwarder's echo duplicates the kickoff.
-            sender_context = await session_sender_context(request.app, target)
+            notice_sender = initial_sender(request, user_id, created_by)
             for item in items:
                 pending_background_title = prepare_background_session_title(
                     coordinator=background_title_coordinator,
@@ -15943,7 +15962,8 @@ async def _create_session_from_existing_agent(
                         file_store=file_store,
                         artifact_store=artifact_store,
                         created_by=_attribution_user(user_id),
-                        sender_context=sender_context,
+                        notice_sender=notice_sender,
+                        notice_harness=selected_harness,
                         runner_router=runner_router,
                         host_store=getattr(request.app.state, "host_store", None),
                         background_titles_enabled=background_session_titles_enabled(

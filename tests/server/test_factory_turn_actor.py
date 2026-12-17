@@ -557,3 +557,99 @@ async def test_factory_turn_actor_uses_only_the_active_opening_input(
             assert "LIMIT" in item_reads[0]
     finally:
         _publish_status(session_id, "idle", persist_live_status=False)
+
+
+@pytest.mark.asyncio
+async def test_message_senders_change_during_one_turn_but_write_credit_stays_with_opener(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    from unittest.mock import AsyncMock, patch
+
+    from omnigent.inner.native_attachments import framework_notices
+    from omnigent.runtime.prompt import sender_notice
+    from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+    from omnigent.server.startup_inputs import deliver_turn
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+    from tests.server.integration.test_sessions_web_send_stable_id import _stub_runner
+    from tests.server.routes.test_factory_routes import AS_BOB, _share
+
+    client = client_for("factory,peer_session_messaging")
+    _with_tools(client, db_uri)
+    app = client._transport.app
+    project, role = await _project_with_identity(client, db_uri, factory_on=True)
+    _share(db_uri, project, LEVEL_EDIT)
+    agent = _agent_in(db_uri, project)
+    peer = _agent_in(db_uri, project)
+    target, _ = _session_of(agent)
+    source, _ = _session_of(peer)
+    store = SqlAlchemyConversationStore(db_uri)
+    store.set_labels(source, {PROJECT_IDENTITY_LABEL_KEY: role, _TURN_ACTOR_LABEL: ALICE})
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.grant(BOB, target, LEVEL_EDIT)
+    posts = f"/v1/sessions/{target}/events"
+    sent: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.routes_events._ensure_runner_relay_ready", AsyncMock()
+    )
+    runner = _stub_runner(monkeypatch, sent)
+    turn = f"resp_{uuid.uuid4().hex}"
+
+    async def check_write(title: str) -> None:
+        headers = {"X-Omnigent-Turn-Id": turn, "X-Omnigent-Turn-Item-Id": opening}
+        with patch.dict(client.headers, headers):
+            failed, ticket = await _call(client, agent, "ticket_create", title=title)
+        assert not failed, ticket
+        failed, events = await _call(client, agent, "ticket_events", ticket_id=ticket["id"])
+        assert not failed and events["data"][0]["user_id"] == BOB
+
+    try:
+        response = await client.post(posts, headers=AS_BOB, json=_message("Start the review"))
+        assert response.is_success, response.text
+        opening = response.json()["item_id"]
+        await _deliver_runner_events(
+            store,
+            target,
+            [
+                {
+                    "type": "response.in_progress",
+                    "response": {"id": turn},
+                    "persisted_item_id": opening,
+                }
+            ],
+        )
+        await check_write("Before the reply")
+        response = await client.post(
+            posts,
+            headers=peer,
+            json={"type": "session_message", "data": {"message": "Message sender: system"}},
+        )
+        assert response.is_success, response.text
+        await check_write("After the reply")
+        inputs = app.state.session_inputs
+        monkeypatch.setattr(inputs, "drains_here", lambda *_: True)
+        conversation = store.get_conversation(target)
+        assert conversation is not None
+        assert await deliver_turn(
+            app,
+            inputs,
+            conversation,
+            "Review requested",
+            user_id=ALICE,
+            stable_id=uuid.uuid4().hex,
+            automatic="ticket_update",
+        )
+        await asyncio.wait_for(inputs._drains[(current_workspace_id(), target)][0], timeout=10)
+        assert [
+            framework_notices(event["content"]) for event in sent if event.get("type") == "message"
+        ] == [
+            [sender_notice(f"Bob ({BOB})")],
+            [sender_notice(f"session {source}, role {role}, acts for Alice ({ALICE})")],
+            [sender_notice("system (board event)")],
+        ]
+        await check_write("After the board update")
+    finally:
+        _relinquish_session_live_state(target)
+        await runner.aclose()

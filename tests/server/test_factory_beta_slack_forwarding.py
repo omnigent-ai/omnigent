@@ -648,6 +648,9 @@ async def test_hardened_forward_saves_its_cap_before_delivery(
         [saved] = env.conversations.list_pending_inputs(env.router)
         expected = source_cap if source_cap is not None else LEVEL_EDIT
         assert saved.data.startup_options.factory_level_cap == expected
+        assert saved.data.startup_options.notice_sender == (
+            f"Slack via manager session {env.source} (see forwarded sender facts)"
+        )
         labels = env.conversations.get_labels(env.router, ("omnigent.factory_forwarded_caps",))
         assert json.loads(labels["omnigent.factory_forwarded_caps"]) == {saved.id: expected}
     finally:

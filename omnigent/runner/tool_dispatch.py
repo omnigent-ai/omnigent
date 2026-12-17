@@ -1888,6 +1888,7 @@ async def _post_child_message_event(
     *,
     content: list[_JsonObject],
     created_by: str | None,
+    from_session_id: str,
 ) -> httpx.Response:
     """Post a child message, retrying once without best-effort attribution."""
 
@@ -1898,6 +1899,8 @@ async def _post_child_message_event(
                 "role": "user",
                 "content": content,
             },
+            # The parent that sends it; the server names it only once it checks the link.
+            "from_session_id": from_session_id,
             **({"created_by": actor} if actor is not None else {}),
         }
 
@@ -1998,6 +2001,7 @@ async def _send_to_in_flight_child(
             child_session_id,
             content=[{"type": "input_text", "text": message}],
             created_by=created_by,
+            from_session_id=conversation_id,
         )
     except httpx.HTTPError as exc:
         return (
@@ -3425,6 +3429,7 @@ async def _execute_subagent_tool(
             child_session_id,
             content=message_content,
             created_by=dispatch_created_by,
+            from_session_id=conversation_id,
         )
     except httpx.HTTPError as exc:
         teardown_warning = await _teardown_failed_child(
@@ -3611,6 +3616,7 @@ async def _send_to_existing_session(
             target_session_id,
             content=[{"type": "input_text", "text": message}],
             created_by=created_by,
+            from_session_id=conversation_id,
         )
     except httpx.HTTPError as exc:
         await _teardown_failed_child(server_client, target_session_id, created_child=False)

@@ -263,6 +263,7 @@ class DrainedInput:
     recorded_at: float | None = None
     delivery_held_at: float | None = None
     retired: bool = False
+    sender_prefix: str = ""
 
 
 @dataclass
@@ -351,6 +352,7 @@ class _Entry:
     native_turn_id: str | None = None
     lifecycle_response_id: str | None = None
     retired: bool = False
+    sender_prefix: str = ""
     delivery_held_at: float | None = None
 
 
@@ -448,6 +450,7 @@ def record(
     *,
     background_titles_enabled: bool = True,
     origin: str | None = None,
+    sender_prefix: str = "",
 ) -> str:
     """
     Record an un-consumed web-composer user message.
@@ -466,6 +469,7 @@ def record(
         e.g. ``"alice@example.com"``. ``None`` when unknown. Stored
         so :func:`resolve_oldest` can apply it to the persisted item
         and broadcast it via ``session.input.consumed``.
+    :param sender_prefix: Server-generated context a text-only terminal may echo.
     :param stable_id: Stable 32-char hex id assigned by the web client to this
         logical message submit. When set, the transcript forwarder uses it
         directly as the persisted item's id so the store-level append is
@@ -497,6 +501,7 @@ def record(
             created_by=created_by,
             # The mirror copies this onto the stored message past its validator.
             origin=message_label(origin),
+            sender_prefix=sender_prefix,
             stable_id=stable_id,
             background_titles_enabled=background_titles_enabled,
         )
@@ -973,6 +978,7 @@ def restore(conversation_id: str, drained: DrainedInput) -> None:
         content=copy.deepcopy(drained.content),
         created_by=drained.created_by,
         origin=drained.origin,
+        sender_prefix=drained.sender_prefix,
         stable_id=drained.stable_id,
         background_titles_enabled=drained.background_titles_enabled,
         interrupted=drained.interrupted,
@@ -1102,6 +1108,15 @@ def resolve_matching_text(
         interrupted = [entry.interrupted for _pid, entry in ordered]
         match_index = _first_match(texts, exact_needle, interrupted)
         match_method = "normalized_text"
+        prefixed = texts
+        if match_index is None and not shell_command:
+            # A native transcript may include the server's prefix. Compare only to
+            # the recorded value, and prefer an exact match to the original text.
+            prefixed = [
+                _collapse_whitespace(entry.sender_prefix + plain) if entry.sender_prefix else plain
+                for plain, (_, entry) in zip(texts, ordered, strict=True)
+            ]
+            match_index = _first_match(prefixed, exact_needle, interrupted)
         if match_index is None:
             match_method = "attachment_normalized_text"
             marker_matches: list[int] = []
@@ -1109,10 +1124,8 @@ def resolve_matching_text(
                 attachments = 0 if shell_command else _attachment_count(entry.content)
                 if attachments == 0 or not texts[index]:
                     continue
-                if (
-                    _collapse_whitespace(_strip_generated_markers(text, attachments))
-                    == texts[index]
-                ):
+                stripped = _collapse_whitespace(_strip_generated_markers(text, attachments))
+                if stripped in (texts[index], prefixed[index]):
                     marker_matches.append(index)
             match_index = _prefer_live(marker_matches, interrupted)
         if match_index is None:
@@ -1121,11 +1134,12 @@ def resolve_matching_text(
             matches = 0
             for _pid, entry in candidates:
                 plain = _collapse_whitespace(_content_text(entry.content))
+                echoes = (plain, _collapse_whitespace(entry.sender_prefix + plain))
                 attachments = _attachment_count(entry.content)
-                if plain == exact_needle or (
+                if exact_needle in echoes or (
                     attachments
                     and plain
-                    and _collapse_whitespace(_strip_generated_markers(text, attachments)) == plain
+                    and _collapse_whitespace(_strip_generated_markers(text, attachments)) in echoes
                 ):
                     matches += 1
             if matches > 1:
@@ -1281,6 +1295,7 @@ def _drained_input(entry: _Entry) -> DrainedInput:
         content=copy.deepcopy(entry.content),
         created_by=entry.created_by,
         origin=entry.origin,
+        sender_prefix=entry.sender_prefix,
         stable_id=entry.stable_id,
         background_titles_enabled=entry.background_titles_enabled,
         interrupted=entry.interrupted,
