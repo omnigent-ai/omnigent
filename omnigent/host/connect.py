@@ -75,7 +75,9 @@ from omnigent.harness_aliases import (
 from omnigent.harness_availability import HARNESS_BINARY_MISSING, HarnessAvailability
 from omnigent.host import HOST_FATAL_EXIT_CODE
 from omnigent.host.daemon_lifecycle import DaemonLifecycleLock
+from omnigent.host.desktop_bridge import desktop_vnc_addr_from_env, open_desktop_bridge
 from omnigent.host.frames import (
+    CAP_DESKTOP_VNC,
     DISK_STATUS_MAX_VOLUMES,
     HARNESS_NOT_CONFIGURED_ERROR_CODE,
     HOST_CAPABILITIES,
@@ -106,6 +108,7 @@ from omnigent.host.frames import (
     HostCreateDirResultFrame,
     HostCreateWorktreeFrame,
     HostCreateWorktreeResultFrame,
+    HostDesktopOpenFrame,
     HostDetectCredentialsFrame,
     HostDetectCredentialsResultFrame,
     HostDiskStatusFrame,
@@ -1908,10 +1911,35 @@ class HostProcess:
         :returns: Full WS URL, e.g.
             ``"wss://server/v1/hosts/host_abc/tunnel"``.
         """
+        return self._host_ws_url(f"/v1/hosts/{self._identity.host_id}/tunnel")
+
+    def _host_ws_url(self, path: str) -> str:
+        """Build a WebSocket URL on the server for *path*, e.g. ``"/v1/hosts/<id>/tunnel"``."""
         base = self._server_url
         scheme = "wss" if base.startswith("https") else "ws"
         host_part = base.split("://", 1)[1] if "://" in base else base
-        return f"{scheme}://{host_part}/v1/hosts/{self._identity.host_id}/tunnel"
+        return f"{scheme}://{host_part}{path}"
+
+    async def _handle_desktop_open(self, frame: HostDesktopOpenFrame) -> None:
+        """Bridge one desktop viewer attach to the VNC server named by the setting."""
+        vnc_addr = desktop_vnc_addr_from_env()
+        if vnc_addr is None:
+            _logger.info("Ignoring desktop attach %s: no VNC server configured", frame.attach_id)
+            return
+        host_id = self._identity.host_id
+        url = self._host_ws_url(f"/v1/hosts/{host_id}/desktop/data")
+        url += f"?omnigent_slice_key={host_id}"
+        headers = await self._run_host_subprocess_in_thread(self._build_connect_headers)
+        try:
+            await open_desktop_bridge(
+                url=url,
+                headers=headers,
+                ticket=frame.ticket,
+                vnc_addr=vnc_addr,
+                ssl_context=client_ssl_context() if url.startswith("wss://") else None,
+            )
+        except (OSError, TimeoutError, InvalidStatus, InvalidURI, ConnectionClosed) as exc:
+            _logger.warning("Desktop attach %s failed: %s", frame.attach_id, exc)
 
     def _login_hint_url(self) -> str:
         """The server URL to show in ``omnigent login`` remedy hints.
@@ -6762,7 +6790,10 @@ class HostProcess:
             interactive_shells=self._interactive_shells,
             telemetry_opt_out=_tel_opt_out,
             installation_id=_tel_install_id,
-            capabilities=list(HOST_CAPABILITIES),
+            capabilities=[
+                *HOST_CAPABILITIES,
+                *([CAP_DESKTOP_VNC] if desktop_vnc_addr_from_env() else []),
+            ],
             connection_id=connection_id,
             workspace_socket=str(binding.path) if (binding := self._workspace_binding) else None,
             workspace_token_key=binding.token_key if binding else None,
@@ -7275,6 +7306,8 @@ class HostProcess:
             await self._send_text(
                 ws, self._encode_frame(await self._handle_chrome_copy_sign_ins(frame))
             )
+        elif isinstance(frame, HostDesktopOpenFrame):
+            await self._handle_desktop_open(frame)
         elif isinstance(frame, HostChromeBrowserConfigFrame):
             await self._send_text(
                 ws, self._encode_frame(await self._handle_chrome_browser_config(frame))

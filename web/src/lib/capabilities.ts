@@ -91,6 +91,8 @@ export type FeatureKey =
   | "workspace_sidebar_v2"
   | "sidebar_saved_views"
   | "chrome_browser"
+  /** A session's Desktop view of its host's VNC desktop, for the host's owner. */
+  | "desktop_viewer"
   | "spaces"
   | "pull_requests_v2"
   | "pull_request_open_in_omnigent"

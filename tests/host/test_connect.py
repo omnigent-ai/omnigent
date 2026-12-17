@@ -6018,6 +6018,72 @@ async def test_hello_advertises_installed_version() -> None:
     assert hello.version != "0.1.0"
 
 
+@pytest.mark.parametrize(
+    ("value", "advertised"),
+    [("127.0.0.1:5900", True), (None, False), ("nonsense", False)],
+    ids=["set", "unset", "malformed"],
+)
+async def test_hello_advertises_desktop_vnc_only_with_a_valid_address(
+    monkeypatch: pytest.MonkeyPatch, value: str | None, advertised: bool
+) -> None:
+    from omnigent.host.frames import CAP_DESKTOP_VNC
+
+    if value is None:
+        monkeypatch.delenv("OMNIGENT_DESKTOP_VNC_ADDR", raising=False)
+    else:
+        monkeypatch.setenv("OMNIGENT_DESKTOP_VNC_ADDR", value)
+    host = _make_host_process()
+    tunnel = _FakeTunnel()
+
+    with pytest.raises(ConnectionError, match="test disconnect"):
+        await host._serve_frames(tunnel)  # type: ignore[arg-type] — duck-typed ws
+
+    hello = decode_host_frame(tunnel.sent[0])
+    assert isinstance(hello, HostHelloFrame)
+    assert (CAP_DESKTOP_VNC in hello.capabilities) is advertised
+
+
+@pytest.mark.parametrize("configured", [True, False])
+async def test_desktop_open_dials_the_data_socket_for_the_configured_vnc_server(
+    monkeypatch: pytest.MonkeyPatch, configured: bool
+) -> None:
+    from omnigent.host import connect as connect_module
+    from omnigent.host.frames import HostDesktopOpenFrame
+
+    if configured:
+        monkeypatch.setenv("OMNIGENT_DESKTOP_VNC_ADDR", "127.0.0.1:5900")
+    else:
+        monkeypatch.delenv("OMNIGENT_DESKTOP_VNC_ADDR", raising=False)
+    dials: list[dict[str, object]] = []
+
+    async def fake_bridge(**kwargs: object) -> None:
+        dials.append(kwargs)
+
+    monkeypatch.setattr(connect_module, "open_desktop_bridge", fake_bridge)
+    host = _make_host_process()
+    monkeypatch.setattr(host, "_build_connect_headers", lambda: {"Origin": "omnigent://internal"})
+
+    await host._dispatch_host_frame(  # type: ignore[arg-type]
+        _FakeTunnel(), HostDesktopOpenFrame(attach_id="attach-1", ticket="t" * 43)
+    )
+
+    if not configured:
+        assert dials == []
+        return
+    host_id = host._identity.host_id
+    assert dials == [
+        {
+            "url": host._host_ws_url(f"/v1/hosts/{host_id}/desktop/data")
+            + f"?omnigent_slice_key={host_id}",
+            "headers": {"Origin": "omnigent://internal"},
+            "ticket": "t" * 43,
+            "vnc_addr": ("127.0.0.1", 5900),
+            "ssl_context": None,
+        }
+    ]
+    assert dials[0]["url"].startswith("ws")  # type: ignore[union-attr]
+
+
 async def test_hello_does_not_wait_for_forkserver_control(
     tmp_path: Path,
 ) -> None:

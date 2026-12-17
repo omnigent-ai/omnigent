@@ -180,6 +180,9 @@ user-visible behavior. It then uses exactly these four H2 sections in order:
   the session's host: opening it, input, tab switching and owner-only access.
 - [Terminals](./terminals.md) covers the Chat/Terminal switcher, the agent
   terminal, shell terminals, and terminal reattachment.
+- [Desktop viewer](./desktop-viewer.md) covers a session's Desktop view of
+  its host's VNC desktop: when it is offered, input, connection states and
+  owner-only access.
 - [Native harnesses](./native-harnesses.md) is the matrix of every native
   harness against launch, authentication, model and effort selection,
   approvals, resume, and terminal behavior, with native disconnect test boundaries.

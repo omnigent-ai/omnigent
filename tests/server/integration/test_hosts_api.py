@@ -19,6 +19,7 @@ from omnigent.host.frames import (
     CAP_CHROME_COPY_SIGN_INS,
     CAP_CHROME_PROFILE_SETUP,
     CAP_CHROME_PROFILE_SETUP_CONFIG,
+    CAP_DESKTOP_VNC,
     CAP_HARNESS_ACCOUNTS,
     CAP_HARNESS_LOGIN,
     CAP_LONG_SESSION_MESSAGES,
@@ -35,6 +36,7 @@ from omnigent.host.frames import (
 )
 from omnigent.runner.chrome_browser_profile import ChromeBrowserProfileSetup
 from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_LOCAL
+from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.routes._host_launch import HostLaunchTarget, resolve_host_launch
 from omnigent.server.routes.host_tunnel import create_host_tunnel_router
@@ -434,6 +436,51 @@ async def test_long_session_message_support_follows_the_live_host(
     assert detail["long_session_messages_supported"] is supported
     # A replica without the tunnel can't confirm support.
     assert unverified["long_session_messages_supported"] is False
+
+
+@pytest.mark.parametrize(
+    ("capabilities", "supported"),
+    [([CAP_DESKTOP_VNC], True), ([], False)],
+    ids=["desktop-host", "older-host"],
+)
+async def test_desktop_viewer_support_follows_the_live_host_while_the_flag_is_on(
+    db_uri: str, capabilities: list[str], supported: bool
+) -> None:
+    flags = FeatureFlags(enabled_features=frozenset({Feature.DESKTOP_VIEWER}))
+    app, registry, _hs, _cs = _build_host_api_app(db_uri)
+    app.state.feature_flags = flags
+    _comm = await _connect_host(app, registry, capabilities=capabilities)
+    other_app, _other_registry, _other_store, _other_conversations = _build_host_api_app(db_uri)
+    other_app.state.feature_flags = flags
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        listed = (await client.get("/v1/hosts")).json()["hosts"][0]
+        detail = (await client.get(f"/v1/hosts/{_HOST_ID}")).json()
+        # Read live: turning the flag off drops the field without a restart.
+        app.state.feature_flags = FeatureFlags()
+        off = (await client.get("/v1/hosts")).json()["hosts"][0]
+    async with AsyncClient(
+        transport=ASGITransport(app=other_app), base_url="http://test"
+    ) as client:
+        unverified = (await client.get("/v1/hosts")).json()["hosts"][0]
+
+    assert listed["desktop_viewer_supported"] is supported
+    assert detail["desktop_viewer_supported"] is supported
+    assert unverified["desktop_viewer_supported"] is False
+    assert "desktop_viewer_supported" not in off
+
+
+async def test_hosts_omit_desktop_viewer_support_while_the_flag_is_off(db_uri: str) -> None:
+    app, registry, _hs, _cs = _build_host_api_app(db_uri)
+    app.state.feature_flags = FeatureFlags()
+    _comm = await _connect_host(app, registry, capabilities=[CAP_DESKTOP_VNC])
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        listed = (await client.get("/v1/hosts")).json()["hosts"][0]
+        detail = (await client.get(f"/v1/hosts/{_HOST_ID}")).json()
+
+    assert "desktop_viewer_supported" not in listed
+    assert "desktop_viewer_supported" not in detail
 
 
 @pytest.mark.parametrize(

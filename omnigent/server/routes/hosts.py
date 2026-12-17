@@ -44,6 +44,7 @@ from omnigent.harness_aliases import canonicalize_harness, harness_account_key
 from omnigent.host.disk_status import DISK_STATUS_INTERVAL_S, disk_level
 from omnigent.host.frames import (
     CAP_CLONE_REPOSITORY,
+    CAP_DESKTOP_VNC,
     CAP_HARNESS_ACCOUNTS,
     CAP_HARNESS_LOGIN,
     CAP_LONG_SESSION_MESSAGES,
@@ -1013,6 +1014,18 @@ def create_hosts_router(
         if not harness_install_enabled(harness_install_gate):
             raise HTTPException(status_code=404, detail="not found")
 
+    def _desktop_viewer_field(request: Request, conn: HostConnection | None) -> dict[str, Any]:
+        """``desktop_viewer_supported`` while ``desktop_viewer`` is on, read live."""
+        live_flags = getattr(request.app.state, "feature_flags", flags)
+        if not live_flags.enabled(Feature.DESKTOP_VIEWER):
+            return {}
+        # False also when another replica holds the tunnel: unverified.
+        return {
+            "desktop_viewer_supported": bool(
+                conn is not None and CAP_DESKTOP_VNC in conn.hello.capabilities
+            )
+        }
+
     def prune_terminal_harness_logins(conn: HostConnection) -> None:
         cutoff = now_epoch() - _HARNESS_LOGIN_TERMINAL_GRACE_S
         for login_id, state in list(conn.harness_logins.items()):
@@ -1095,6 +1108,7 @@ def create_hosts_router(
                 "gateway_inference": host_registry.gateway_inference(host.host_id),
                 "interactive_shells": host_registry.interactive_shells(host.host_id),
                 "workspace_file_mentions": conn.hello.workspace_file_mentions if conn else None,
+                **_desktop_viewer_field(request, conn),
                 # False also when another replica holds the tunnel: unverified.
                 "long_session_messages_supported": bool(
                     conn is not None and CAP_LONG_SESSION_MESSAGES in conn.hello.capabilities
@@ -1162,6 +1176,7 @@ def create_hosts_router(
             "gateway_inference": host_registry.gateway_inference(host.host_id),
             "interactive_shells": host_registry.interactive_shells(host.host_id),
             "workspace_file_mentions": conn.hello.workspace_file_mentions if conn else None,
+            **_desktop_viewer_field(request, conn),
             "long_session_messages_supported": bool(
                 conn is not None and CAP_LONG_SESSION_MESSAGES in conn.hello.capabilities
             ),

@@ -20,7 +20,9 @@ import {
   type ForwardedRef,
   type FormEvent,
   type ReactNode,
+  Suspense,
   forwardRef,
+  lazy,
   memo,
   useCallback,
   useEffect,
@@ -357,7 +359,7 @@ import {
 } from "@/hooks/useSandboxAutoWake";
 import { isSandboxLaunchStopped } from "@/lib/sandboxStatus";
 import { ReconnectSessionDialog } from "@/shell/ReconnectSessionDialog";
-import { useTerminalFirst } from "@/shell/TerminalFirstContext";
+import { type TerminalFirstView, useTerminalFirst } from "@/shell/TerminalFirstContext";
 import {
   type SpaceComposerQuote,
   retrySpaceComposerQuotes,
@@ -1555,12 +1557,19 @@ export function failedSessionLastError(
  * stopped/resumable session still needs the empty terminal page so the
  * user can resume from there.
  */
+// noVNC loads only when a Desktop view opens.
+const LazyDesktopPane = lazy(() =>
+  import("@/components/DesktopPane/DesktopPane").then((module) => ({
+    default: module.DesktopPane,
+  })),
+);
+
 export function shouldShowTerminalSurface(
   conversationId: string | null,
   terminalFirst:
     | {
         isTerminalFirst: boolean;
-        view: "chat" | "terminal";
+        view: TerminalFirstView;
       }
     | null
     | undefined,
@@ -1586,7 +1595,7 @@ export function shouldMountTerminalSurface(
   terminalFirst:
     | {
         isTerminalFirst: boolean;
-        view: "chat" | "terminal";
+        view: TerminalFirstView;
         terminalsAvailable: boolean;
       }
     | null
@@ -1709,12 +1718,16 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
   // including stopped/resumable sessions, and the connection indicator
   // remains below it for offline sessions.
   const showTerminal = shouldShowTerminalSurface(conversationId, terminalFirst, runnerOnline);
+  const desktopHostId = conversationId ? (terminalFirst?.desktopHostId ?? null) : null;
+  const showDesktop = terminalFirst?.view === "desktop" && desktopHostId !== null;
+  // The terminal or the desktop replaces the chat surface in the main view.
+  const chatHidden = showTerminal || showDesktop;
   // With the panes view, a split beside the chat stays on screen in Chat, the chat in its pane.
   const {
     inPanes: chatInPanes,
     host: chatPaneHost,
     marked: chatMarked,
-  } = useChatInPanes(conversationId, !showTerminal);
+  } = useChatInPanes(conversationId, !chatHidden);
   useMessageDeepLinkChatView(conversationId);
 
   // All hook calls below must run on every render regardless of
@@ -1753,7 +1766,7 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
   }, []);
   // Typing in the conversation starts a message in the composer.
   useTypeToComposer(() => composerRef.current?.focus(), conversationRef, {
-    enabled: !showTerminal,
+    enabled: !chatHidden,
   });
   const [terminalSurfaceEl, setTerminalSurfaceEl] = useState<HTMLElement | null>(null);
   // True only while the chat/terminal surface is the frontmost thing on screen.
@@ -1964,8 +1977,8 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
   // composer then renders there, so the draft, sending and its controls stay this one's.
   const dockTarget = useSpaceComposerDockTarget(conversationId ?? null);
   useEffect(() => {
-    if (dockTarget !== null && showTerminal) terminalFirst?.setView("chat");
-  }, [dockTarget, showTerminal, terminalFirst]);
+    if (dockTarget !== null && chatHidden) terminalFirst?.setView("chat");
+  }, [dockTarget, chatHidden, terminalFirst]);
   // Sending from the popover, or sending a skill from it, closes it.
   const sendFromDock = useMemo(() => thenCloseSpaceComposerDock(handleSend), [handleSend]);
   const sendSlashCommandFromDock = useMemo(
@@ -1978,7 +1991,7 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
     takeSpaceComposerQuote(quote, {
       permissionPending: !!permissionPending,
       composerReadOnly,
-      showTerminal,
+      showTerminal: chatHidden,
       showChat: () => terminalFirst?.setView("chat"),
       composer: composerRef.current,
       sideChat: supportsSideChat(selectionSessionHarness, canStartSideChat),
@@ -1993,7 +2006,14 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
   return (
     <ChatPullRequestReferenceScope sessionId={isTempConvId(conversationId) ? null : conversationId}>
       {terminalSurfaces}
-      {!showTerminal && (
+      {showDesktop && desktopHostId && (
+        <div className="absolute inset-0 flex flex-col">
+          <Suspense fallback={null}>
+            <LazyDesktopPane hostId={desktopHostId} />
+          </Suspense>
+        </div>
+      )}
+      {!chatHidden && (
         <ChatPaneBody sessionId={conversationId ?? ""} host={chatPaneHost} marked={chatMarked}>
           {/* The scrolling transcript column owns every streaming-hot store
           subscription and the bubble pipeline, so an SSE frame re-renders it

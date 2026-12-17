@@ -24,7 +24,7 @@
 
 import { createContext, useContext } from "react";
 
-export type TerminalFirstView = "chat" | "terminal";
+export type TerminalFirstView = "chat" | "terminal" | "desktop";
 
 export interface TerminalFirstContextValue {
   /** True when `omnigent.wrapper === "claude-code-native-ui"`. */
@@ -47,8 +47,15 @@ export interface TerminalFirstContextValue {
    * next to a shell that isn't the agent's terminal.
    */
   isShellView: boolean;
-  /** Current view. Mirrors AppShell's `panelOpen` state. */
+  /** Current view: AppShell's `panelOpen` state, or `"desktop"` while that is shown. */
   view: TerminalFirstView;
+  /**
+   * Views the switcher offers, in hotkey order. Absent means Chat, plus Terminal
+   * for terminal-first sessions (see {@link availableViewModes}).
+   */
+  availableViews?: readonly TerminalFirstView[];
+  /** Host whose desktop the Desktop view shows; set only while that view is offered. */
+  desktopHostId?: string | null;
   /**
    * Terminal tab key the terminal view should focus, mirroring
    * AppShell's `panelInitialKey` (e.g. `"terminal:terminal_zsh_main"`
@@ -82,6 +89,33 @@ export interface TerminalFirstContextValue {
    * session. The view remains selectable in every state.
    */
   terminalStartingUp: boolean;
+}
+
+/** The views a session offers: Chat, Terminal when terminal-first, Desktop when its host has one. */
+export function availableViewModes(ctx: {
+  isTerminalFirst: boolean;
+  desktopAvailable?: boolean;
+  availableViews?: readonly TerminalFirstView[];
+}): readonly TerminalFirstView[] {
+  if (ctx.availableViews) return ctx.availableViews;
+  const views: TerminalFirstView[] = ["chat"];
+  if (ctx.isTerminalFirst) views.push("terminal");
+  if (ctx.desktopAvailable) views.push("desktop");
+  return views;
+}
+
+/**
+ * The main view shown: a chosen Desktop while it's available, else chat or terminal.
+ * A user shell opened over Desktop (e.g. from the overflow menu) shows instead.
+ */
+export function resolveMainView(state: {
+  desktopChosen: boolean;
+  desktopAvailable: boolean;
+  panelOpen: boolean;
+  isShellView?: boolean;
+}): TerminalFirstView {
+  if (state.desktopChosen && state.desktopAvailable && !state.isShellView) return "desktop";
+  return state.panelOpen ? "terminal" : "chat";
 }
 
 const TerminalFirstContext = createContext<TerminalFirstContextValue | null>(null);

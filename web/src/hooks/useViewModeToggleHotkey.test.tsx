@@ -1,7 +1,7 @@
 import { renderHook } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { useViewModeToggleHotkey } from "./useViewModeToggleHotkey";
+import { nextViewMode, useViewModeToggleHotkey } from "./useViewModeToggleHotkey";
 
 function keydown(init: KeyboardEventInit = { ctrlKey: true, altKey: true }): KeyboardEvent {
   const event = new KeyboardEvent("keydown", {
@@ -78,5 +78,33 @@ describe("useViewModeToggleHotkey", () => {
     unmount();
     keydown();
     expect(setView).not.toHaveBeenCalled();
+  });
+});
+
+describe("view mode cycling", () => {
+  it("cycles through every available view and wraps around", () => {
+    const views = ["chat", "terminal", "desktop"] as const;
+    expect(nextViewMode("chat", views)).toBe("terminal");
+    expect(nextViewMode("terminal", views)).toBe("desktop");
+    expect(nextViewMode("desktop", views)).toBe("chat");
+  });
+
+  it("skips views that aren't available", () => {
+    expect(nextViewMode("chat", ["chat", "desktop"])).toBe("desktop");
+    expect(nextViewMode("desktop", ["chat", "desktop"])).toBe("chat");
+    // A view that just stopped being offered moves on to the first one.
+    expect(nextViewMode("desktop", ["chat", "terminal"])).toBe("chat");
+  });
+
+  it("cycles with the hotkey when Desktop is offered", () => {
+    const setView = vi.fn();
+    renderHook(() =>
+      useViewModeToggleHotkey(
+        { enabled: true, view: "terminal", views: ["chat", "terminal", "desktop"], setView },
+        false,
+      ),
+    );
+    keydown();
+    expect(setView).toHaveBeenCalledWith("desktop");
   });
 });
