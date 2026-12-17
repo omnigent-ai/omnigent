@@ -761,7 +761,7 @@ async def test_start_writes_add_dir_roots_for_remote_threads(
 async def test_start_launches_a_unity_catalog_pin_with_its_launch_catalog(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The catalog is read through the wrapper and overrides the app-server launches with."""
+    """The catalog is probed on the Codex binary and overrides the app-server launches."""
     from omnigent.harnesses.codex_native import app_server as codex_native_app_server
     from omnigent.inner import _proc
 
@@ -793,7 +793,7 @@ async def test_start_launches_a_unity_catalog_pin_with_its_launch_catalog(
 
     assert probes == [
         (
-            ["/bin/wrapper", "codex", "-c", "analytics.enabled=false", "debug", "models"],
+            [server.codex_path, "-c", "analytics.enabled=false", "debug", "models"],
             tmp_path,
         )
     ]
