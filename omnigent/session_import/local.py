@@ -910,12 +910,13 @@ def _claude_compaction_item(
 
 
 def _claude_read(parsed: TranscriptReadResult) -> TranscriptRead:
-    """What the Claude parser read: records it couldn't decode, and any trailing record it
-    dropped."""
+    """What the Claude parser read: records it couldn't decode, any trailing record it dropped,
+    and the error when the transcript couldn't be opened."""
     return TranscriptRead(
         undecodable=parsed.undecodable_records,
         replaced=parsed.invalid_utf8_records,
         complete=not parsed.dropped_trailing_record,
+        os_error=parsed.os_error,
     )
 
 

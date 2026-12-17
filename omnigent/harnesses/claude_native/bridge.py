@@ -1116,6 +1116,8 @@ class TranscriptReadResult:
     :param invalid_utf8_records: Complete lines that aren't valid UTF-8, e.g. ``0``.
     :param dropped_trailing_record: True when the file ends in a record without its
         newline, which this read did not consume.
+    :param os_error: The error from opening the transcript, when it couldn't be
+        opened; nothing above was read then.
     """
 
     line_cursor: int
@@ -1134,6 +1136,8 @@ class TranscriptReadResult:
     invalid_utf8_records: int = 0
     # A trailing record without its newline, which this read leaves for a later poll.
     dropped_trailing_record: bool = False
+    # The transcript couldn't be opened, so nothing above was read.
+    os_error: OSError | None = None
 
 
 @dataclass(frozen=True)
@@ -1296,6 +1300,8 @@ class _JsonlReadResult:
     byte_offset: int
     records: list[_JsonlRecord]
     dropped_trailing_record: bool = False
+    # The file couldn't be opened, so ``records`` is empty.
+    os_error: OSError | None = None
 
 
 @dataclass(frozen=True)
@@ -4726,6 +4732,7 @@ def read_transcript_items_from_offset(
         undecodable_records=undecodable_records,
         invalid_utf8_records=invalid_utf8_records,
         dropped_trailing_record=read_result.dropped_trailing_record,
+        os_error=read_result.os_error,
         current_response_id=active_response_id,
         items=items,
         latest_usage=latest_usage,
@@ -5455,11 +5462,12 @@ def _read_complete_jsonl_records(
                         text=text,
                     )
                 )
-    except FileNotFoundError:
+    except FileNotFoundError as exc:
         return _JsonlReadResult(
             line_cursor=start_line,
             byte_offset=byte_offset,
             records=[],
+            os_error=exc,
         )
     return _JsonlReadResult(
         line_cursor=cursor,

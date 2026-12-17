@@ -622,3 +622,25 @@ def test_a_valid_claude_record_without_a_newline_is_not_read(home: Path) -> None
     with pytest.raises(BaseException) as exc_info:
         load_local_session("claude", _CLAUDE_SID)  # type: ignore[arg-type]
     assert type(exc_info.value) is OSError
+
+
+def test_a_claude_transcript_removed_before_it_is_opened_is_a_read_error(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The lookup finds the transcript, then it disappears before the read opens it. The
+    read fails, so the session isn't reported as empty."""
+    project = home / ".claude" / "projects" / "-repo"
+    project.mkdir(parents=True, exist_ok=True)
+    transcript = project / f"{_CLAUDE_SID}.jsonl"
+    transcript.write_text("".join(f"{line}\n" for line in _CLAUDE_META_RECORDS), encoding="utf-8")
+    real_open = Path.open
+
+    def open_after_removal(self: Path, *args: object, **kwargs: object):  # type: ignore[no-untyped-def]
+        if self == transcript:
+            self.unlink()
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", open_after_removal)
+    with pytest.raises(BaseException) as exc_info:
+        load_local_session("claude", _CLAUDE_SID)  # type: ignore[arg-type]
+    assert type(exc_info.value) is FileNotFoundError
