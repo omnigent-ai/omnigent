@@ -54,7 +54,8 @@
   "assignment_paused": [
     "bbqiu",
     "aravind-segu",
-    "Edwinhe03"
+    "Edwinhe03",
+    "PattaraS"
   ],
   "areas": [
     {
@@ -68,9 +69,9 @@
         ".github/"
       ],
       "owners": [
-        "PattaraS",
         "dhruv0811",
-        "TomeHirata"
+        "TomeHirata",
+        "afterdusk"
       ]
     },
     {
@@ -302,7 +303,8 @@
       ],
       "owners": [
         "dhruv0811",
-        "PattaraS"
+        "TomeHirata",
+        "afterdusk"
       ]
     },
     {
@@ -483,8 +485,8 @@
       ],
       "owners": [
         "dhruv0811",
-        "PattaraS",
-        "dbczumar"
+        "dbczumar",
+        "afterdusk"
       ]
     },
     {
@@ -585,7 +587,8 @@
       ],
       "owners": [
         "TomeHirata",
-        "PattaraS"
+        "fanzeyi",
+        "afterdusk"
       ]
     },
     {
@@ -602,7 +605,8 @@
       ],
       "owners": [
         "dhruv0811",
-        "PattaraS"
+        "TomeHirata",
+        "afterdusk"
       ]
     },
     {
@@ -652,9 +656,9 @@
         "omnigent/kiro_native"
       ],
       "owners": [
-        "PattaraS",
         "TomeHirata",
-        "dhruv0811"
+        "dhruv0811",
+        "afterdusk"
       ]
     },
     {
@@ -671,9 +675,9 @@
       ],
       "owners": [
         "dhruv0811",
-        "PattaraS",
         "TomeHirata",
-        "dbczumar"
+        "dbczumar",
+        "afterdusk"
       ]
     },
     {
@@ -721,9 +725,9 @@
         "omnigent/onboarding/copilot_auth.py"
       ],
       "owners": [
-        "PattaraS",
         "TomeHirata",
-        "dhruv0811"
+        "dhruv0811",
+        "afterdusk"
       ]
     }
   ]

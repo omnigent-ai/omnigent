@@ -11,16 +11,35 @@ from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519
 from cryptography.x509.oid import NameOID
+from cryptography.x509.verification import PolicyBuilder, Store
 
 from omnigent.inner.egress.ca import ensure_ca
 from omnigent.inner.egress.certs import HostCertCache
+
+
+def test_new_certificates_verify_with_a_lagging_clock(tmp_path: Path) -> None:
+    """A verifier one second behind accepts newly minted CA and host certificates."""
+    # Verifiers can lag the minting clock even on the same host.
+    verification_time = datetime.datetime.now(datetime.UTC) - datetime.timedelta(seconds=1)
+    cert_path, key_path = ensure_ca(cache_dir=tmp_path)
+    ca_cert = x509.load_pem_x509_certificate(cert_path.read_bytes())
+    cert_pem, _ = HostCertCache(cert_path, key_path)._get_or_create("api.example.test")
+    cert = x509.load_pem_x509_certificate(cert_pem)
+    verifier = (
+        PolicyBuilder()
+        .store(Store([ca_cert]))
+        .time(verification_time)
+        .build_server_verifier(x509.DNSName("api.example.test"))
+    )
+
+    assert verifier.verify(cert, []) == [cert, ca_cert]
 
 
 def test_host_cert_cache_rejects_unsupported_ca_key(tmp_path: Path) -> None:
     """Ed25519 CAs fail early because leaf signing uses SHA-256."""
     key = ed25519.Ed25519PrivateKey.generate()
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Unsupported CA")])
-    now = datetime.datetime.now(datetime.timezone.utc)
+    now = datetime.datetime.now(datetime.UTC)
     cert = (
         x509.CertificateBuilder()
         .subject_name(name)

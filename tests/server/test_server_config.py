@@ -8,9 +8,12 @@ for ``admins`` / ``allowed_domains``.
 
 from __future__ import annotations
 
+import logging
+import os
 from collections.abc import Callable
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from PIL import Image
@@ -22,10 +25,12 @@ from omnigent.server.server_config import (
     BRANDING_ASSET_MAX_DIMENSION,
     BRANDING_ASSET_MAX_FRAMES,
     BRANDING_ASSETS_DIRNAME,
+    automation_trigger_poll_minutes,
     branding_config,
     branding_logo_asset,
     config_str_list,
     load_branding_snapshot,
+    load_picker_curation,
     load_server_config,
     resolve_config_path,
     session_title_instructions,
@@ -188,6 +193,124 @@ def test_load_server_config_non_mapping_is_empty(
     assert load_server_config() == {}
 
 
+def _count_parses(monkeypatch: pytest.MonkeyPatch) -> list[object]:
+    """Record each YAML parse the loader runs; return the list of parsed streams."""
+    parses: list[object] = []
+    parse = server_config_module.yaml.safe_load
+
+    def _counted(stream: object) -> object:
+        parses.append(stream)
+        return parse(stream)
+
+    monkeypatch.setattr(server_config_module.yaml, "safe_load", _counted)
+    return parses
+
+
+def test_load_server_config_parses_an_unchanged_file_once(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An unchanged file is parsed and logged once, and each caller gets its own copy."""
+    _pin_data_dir(monkeypatch, tmp_path)
+    monkeypatch.setattr(server_config_module, "_CONFIG_SETTLE_NS", 0)
+    (tmp_path / "config.yaml").write_text("admins: [a@example.com]\nsandbox: {ttl: 5}\n")
+    parses = _count_parses(monkeypatch)
+
+    with caplog.at_level(logging.INFO, logger=server_config_module.logger.name):
+        first = load_server_config()
+        first["admins"].append("mutated@example.com")
+        first["sandbox"]["ttl"] = 99
+        second = load_server_config()
+        third = load_server_config()
+
+    assert len(parses) == 1
+    assert second == third == {"admins": ["a@example.com"], "sandbox": {"ttl": 5}}
+    assert second is not third
+    assert second["admins"] is not third["admins"]
+    # Only the real read logs "loaded server config".
+    loaded = [r for r in caplog.records if r.getMessage().startswith("loaded server config")]
+    assert len(loaded) == 1
+
+
+def test_load_server_config_rereads_the_file_after_an_edit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An edit applies on the next call, even one that keeps the file's size."""
+    _pin_data_dir(monkeypatch, tmp_path)
+    monkeypatch.setattr(server_config_module, "_CONFIG_SETTLE_NS", 0)
+    config = tmp_path / "config.yaml"
+    config.write_text("copy_max_files: 3\n")
+    parses = _count_parses(monkeypatch)
+    assert load_server_config() == {"copy_max_files": 3}
+    # Backdate the edit: a settled timestamp that differs from the cached one.
+    edited_at = config.stat().st_mtime_ns - 10_000_000_000
+
+    config.write_text("copy_max_files: 1\n")
+    os.utime(config, ns=(edited_at, edited_at))
+
+    assert load_server_config() == {"copy_max_files": 1}
+    assert load_server_config() == {"copy_max_files": 1}
+    assert len(parses) == 2
+
+
+def test_load_server_config_rereads_a_file_changed_moments_ago(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A file written within the settle window isn't cached yet.
+
+    Its timestamps may not change on a second write in the same clock tick,
+    so caching it could hide that write.
+    """
+    _pin_data_dir(monkeypatch, tmp_path)
+    monkeypatch.setattr(server_config_module, "_CONFIG_SETTLE_NS", 3_600 * 1_000_000_000)
+    (tmp_path / "config.yaml").write_text("copy_max_files: 3\n")
+    parses = _count_parses(monkeypatch)
+
+    assert load_server_config() == {"copy_max_files": 3}
+    assert load_server_config() == {"copy_max_files": 3}
+    assert len(parses) == 2
+
+
+def test_load_server_config_does_not_cache_a_recent_file_that_parses_slowly(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A file unsettled when read stays uncached even if its parse outlasts the window.
+
+    Here a same-size edit lands in the same timestamp tick, so the file's
+    metadata doesn't change, while the first parse runs past the settle window.
+    The next call must still see the edit.
+    """
+    _pin_data_dir(monkeypatch, tmp_path)
+    monkeypatch.setattr(server_config_module, "_CONFIG_SETTLE_NS", 1_000_000_000)
+    config = tmp_path / "config.yaml"
+    config.write_text("copy_max_files: 3\n")
+    frozen = config.stat()
+    written_at_ns = max(frozen.st_mtime_ns, frozen.st_ctime_ns)
+    clock = {"now": written_at_ns + 100_000_000}
+    monkeypatch.setattr(
+        server_config_module, "time", SimpleNamespace(time_ns=lambda: clock["now"])
+    )
+    # Identical metadata for both reads: the edit can't change the file's identity.
+    real_stat = os.stat
+    monkeypatch.setattr(
+        server_config_module.os,
+        "stat",
+        lambda path, *args, **kwargs: (
+            frozen if Path(path) == config else real_stat(path, *args, **kwargs)
+        ),
+    )
+    parse = server_config_module.yaml.safe_load
+
+    def _slow_parse(stream: object) -> object:
+        clock["now"] += 2_000_000_000
+        return parse(stream)
+
+    monkeypatch.setattr(server_config_module.yaml, "safe_load", _slow_parse)
+
+    assert load_server_config() == {"copy_max_files": 3}
+    config.write_text("copy_max_files: 1\n")
+    assert load_server_config() == {"copy_max_files": 1}
+
+
 # ── config_str_list ───────────────────────────────────────────────
 
 
@@ -206,6 +329,18 @@ def test_config_str_list_none_is_empty() -> None:
 
 def test_config_str_list_strips_and_drops_empty() -> None:
     assert config_str_list(["  a@x.com  ", "", "  "]) == ["a@x.com"]
+
+
+@pytest.mark.parametrize("value", [10, 30, 60, 240])
+def test_automation_trigger_poll_minutes(value: int) -> None:
+    assert automation_trigger_poll_minutes({}) == 10
+    assert automation_trigger_poll_minutes({"automation_trigger_poll_minutes": value}) == value
+
+
+@pytest.mark.parametrize("value", [9, 241, 10.5, True, "30", None])
+def test_automation_trigger_poll_minutes_rejects_invalid_values(value: object) -> None:
+    with pytest.raises(ValueError, match="integer from 10 to 240"):
+        automation_trigger_poll_minutes({"automation_trigger_poll_minutes": value})
 
 
 def test_session_title_instructions_accepts_trimmed_string() -> None:
@@ -628,3 +763,145 @@ def test_branding_logo_rejects_symlinked_assets_directory(
     (tmp_path / BRANDING_ASSETS_DIRNAME).symlink_to(external, target_is_directory=True)
 
     assert branding_logo_asset() is None
+
+
+_DEFAULT_EXTENSIONS = {
+    ".zip",
+    ".docx",
+    ".xlsx",
+    ".pptx",
+    ".db",
+    ".sqlite",
+    ".sqlite3",
+    ".mp4",
+    ".mov",
+    ".webm",
+}
+
+
+@pytest.mark.parametrize(
+    ("raw", "extensions", "all_types"),
+    [
+        (None, _DEFAULT_EXTENSIONS, False),
+        ("*", _DEFAULT_EXTENSIONS, True),
+        # A list-valued setting can express "all types" the same way.
+        (["*"], _DEFAULT_EXTENSIONS, True),
+        (["*", "log"], _DEFAULT_EXTENSIONS | {".log"}, True),
+        # A list replaces the defaults.
+        ([".gz", "HAR"], {".gz", ".har"}, False),
+        ([], set(), False),
+        # A malformed entry is skipped; nothing usable keeps the defaults.
+        ([42, ".gz"], {".gz"}, False),
+        ([42], _DEFAULT_EXTENSIONS, False),
+        ({"gz": True}, _DEFAULT_EXTENSIONS, False),
+        # Files match on their last extension, so a compound entry can never match.
+        ([".tar.gz", ".har"], {".har"}, False),
+        ([".tar.gz"], _DEFAULT_EXTENSIONS, False),
+    ],
+)
+def test_parse_filesystem_attachment_policy(
+    raw: object, extensions: set[str], all_types: bool
+) -> None:
+    """Configured values map to the extensions delivered as files and the fallback rule."""
+    from omnigent.server.server_config import parse_filesystem_attachment_policy
+
+    policy = parse_filesystem_attachment_policy(raw)
+
+    assert set(policy.extensions) == extensions
+    assert policy.all_types is all_types
+
+
+def test_filesystem_attachment_policy_reads_the_config_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The setting comes from the server config file."""
+    from omnigent.server.server_config import filesystem_attachment_policy
+
+    config = tmp_path / "config.yaml"
+    config.write_text('filesystem_attachment_allowed_extensions: "*"\n')
+    monkeypatch.setenv("OMNIGENT_CONFIG", str(config))
+
+    assert filesystem_attachment_policy().all_types
+
+
+# ── New Chat picker curation ──────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {},
+        {"restrict_to_agent_names": []},
+        {"restrict_to_agent_names": [""]},
+        # An operator clearing a key in place means "no curation", not "nothing".
+        {"restrict_to_agent_names": "  ", "default_agent_name": "  "},
+    ],
+    ids=["absent", "empty-list", "blank-name", "blank-values"],
+)
+def test_picker_curation_is_empty_without_config(config: dict[str, object]) -> None:
+    """Absent, empty or blank keys mean the full roster, which is every existing deployment."""
+    curation = load_picker_curation(config)
+
+    assert curation.restrict_to_agent_names == ()
+    assert curation.default_agent_name is None
+    assert curation.restricted is False
+    assert curation.config() == {"restrict_to_agent_names": [], "default_agent_name": None}
+
+
+def test_picker_curation_keeps_the_configured_order_and_drops_repeats() -> None:
+    """The order is the operator's: a deployment can put its own agent first."""
+    curation = load_picker_curation(
+        {"restrict_to_agent_names": ["polly", "debby", "polly"], "default_agent_name": "debby"}
+    )
+
+    assert curation.restrict_to_agent_names == ("polly", "debby")
+    assert curation.default_agent_name == "debby"
+    assert curation.restricted is True
+
+
+def test_picker_curation_accepts_a_single_name_without_a_list() -> None:
+    """One agent is the common case; requiring YAML list syntax for it is a trap."""
+    curation = load_picker_curation({"restrict_to_agent_names": "polly"})
+
+    assert curation.restrict_to_agent_names == ("polly",)
+
+
+@pytest.mark.parametrize("value", [42, {"polly": True}, True, [42], ["polly", 42]])
+def test_picker_restriction_of_the_wrong_type_is_ignored(
+    value: object, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Fail open: a malformed value must not empty a deployment's picker."""
+    with caplog.at_level(logging.WARNING, logger="omnigent.server.server_config"):
+        curation = load_picker_curation({"restrict_to_agent_names": value})
+
+    assert curation.restrict_to_agent_names == ()
+    assert "restrict_to_agent_names" in caplog.text
+
+
+def test_picker_default_of_the_wrong_type_is_ignored(caplog: pytest.LogCaptureFixture) -> None:
+    """Same for the default: ignore it rather than pre-selecting nonsense."""
+    with caplog.at_level(logging.WARNING, logger="omnigent.server.server_config"):
+        curation = load_picker_curation({"default_agent_name": ["polly"]})
+
+    assert curation.default_agent_name is None
+    assert "default_agent_name" in caplog.text
+
+
+def test_a_default_outside_the_restriction_is_dropped(caplog: pytest.LogCaptureFixture) -> None:
+    """It could never be selected, so keeping it would pin a pick that cannot exist."""
+    with caplog.at_level(logging.WARNING, logger="omnigent.server.server_config"):
+        curation = load_picker_curation(
+            {"restrict_to_agent_names": ["polly"], "default_agent_name": "debby"}
+        )
+
+    assert curation.restrict_to_agent_names == ("polly",)
+    assert curation.default_agent_name is None
+    assert "does not offer" in caplog.text
+
+
+def test_a_default_without_any_restriction_is_kept() -> None:
+    """Pre-selecting an agent does not imply hiding the others."""
+    curation = load_picker_curation({"default_agent_name": "polly"})
+
+    assert curation.restrict_to_agent_names == ()
+    assert curation.default_agent_name == "polly"

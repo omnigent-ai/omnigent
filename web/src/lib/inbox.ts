@@ -1,12 +1,11 @@
-// Pure helpers for the Inbox page (`/inbox`): turn session rows,
-// their snapshot `pending_elicitations` payloads, and their read-state
-// into render-ready items. Kept free of React/store imports so the
-// assembly logic is unit-testable in isolation.
+// Pure helpers for the Inbox page: turn session rows, their pending elicitations
+// and comments into render-ready items, free of React so they test in isolation.
 
 import type { Comment } from "@/hooks/useComments";
 import type { Conversation } from "@/hooks/useConversations";
 import type { ElicitationRequest } from "./events";
 import { parseEvent } from "./sse";
+import { isConversationMuted } from "./sessionMute";
 
 /** One pending approval prompt, paired with the session that owns it. */
 export interface InboxItem {
@@ -63,34 +62,53 @@ export function collectInboxItems(sources: InboxSource[]): InboxItem[] {
   return items;
 }
 
-/** A session whose agent output the viewer hasn't opened yet (the sidebar's unread dot). */
-export interface UnreadInboxItem {
+/** Server-owned label: epoch seconds when a host or runner disconnect interrupted the run. */
+export const RUN_INTERRUPTED_AT_LABEL_KEY = "omnigent.run_interrupted_at";
+
+/**
+ * What Resume sends. Mirrors the server's automatic-recovery prompt
+ * (`omnigent/session_recovery.py`), so the chat hides it as it does an automatic resume.
+ */
+export const RESUME_INTERRUPTED_RUN_PROMPT =
+  "[System: session resumed]\n" +
+  "Your runner was interrupted while this task was active. " +
+  "Continue the existing task from its current state. " +
+  "Check any interrupted operation's outcome before repeating it.";
+
+/** A session whose run a host or runner disconnect stopped before it finished. */
+export interface InterruptedRunItem {
   row: Conversation;
-  /** `"error"` when the unseen turn failed, otherwise `"done"`. */
-  kind: "done" | "error";
+  /** Epoch seconds of the interruption, from {@link RUN_INTERRUPTED_AT_LABEL_KEY}. */
+  interruptedAt: number;
+}
+
+/** The dismissal key for one interruption, so a later one shows again. */
+export function interruptedRunKey(item: InterruptedRunItem): string {
+  return `${item.row.id}:${item.interruptedAt}`;
 }
 
 /**
- * Collect sessions with unseen agent output, newest first.
+ * Collect interrupted runs the viewer hasn't dismissed, newest first.
  *
- * `isUnseen` is the sidebar dot's predicate (injected to keep this module
- * free of the read-state store), so both surfaces agree on what's unread.
- * Rows with pending approvals are skipped — they're already listed as
- * approval items, and one session shouldn't appear twice.
+ * Only top-level sessions qualify: a sub-agent's run resumes through its parent.
+ * A running session is already continuing, and a session with pending approvals
+ * is listed as an approval, so both are skipped. Muted sessions are skipped like
+ * their unread cards.
  */
-export function collectUnreadInboxItems(
+export function collectInterruptedRunItems(
   rows: Conversation[],
-  isUnseen: (id: string, updatedAt: number, status: string | undefined) => boolean,
-): UnreadInboxItem[] {
-  return rows
-    .filter(
-      (row) =>
-        !row.archived &&
-        (row.pending_elicitations_count ?? 0) === 0 &&
-        isUnseen(row.id, row.updated_at, row.status),
-    )
-    .sort((a, b) => b.updated_at - a.updated_at)
-    .map((row) => ({ row, kind: row.status === "failed" ? "error" : "done" }));
+  dismissed: ReadonlySet<string>,
+): InterruptedRunItem[] {
+  const items: InterruptedRunItem[] = [];
+  for (const row of rows) {
+    const interruptedAt = Number(row.labels?.[RUN_INTERRUPTED_AT_LABEL_KEY]);
+    if (!Number.isFinite(interruptedAt) || interruptedAt <= 0) continue;
+    if (row.archived || row.parent_session_id || row.status === "running") continue;
+    if ((row.pending_elicitations_count ?? 0) > 0 || isConversationMuted(row)) continue;
+    const item = { row, interruptedAt };
+    if (!dismissed.has(interruptedRunKey(item))) items.push(item);
+  }
+  return items.sort((a, b) => b.interruptedAt - a.interruptedAt);
 }
 
 /** One unseen file comment, paired with the session that owns it. */

@@ -41,8 +41,11 @@ from __future__ import annotations
 
 import copy
 import threading
+import time
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Literal
+
+from cachetools import LRUCache
 
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 
@@ -56,6 +59,23 @@ from omnigent.db.workspace_cache import WorkspaceScopedCache
 # SSE chokepoint). Empty inner dicts are popped eagerly so
 # :func:`count_for` doesn't see stale keys.
 _pending: WorkspaceScopedCache[str, dict[str, dict[str, Any]]] = WorkspaceScopedCache()
+# Each pending session's root conversation, recorded by the ancestor mirror so a
+# snapshot can skip other trees' sessions unread. Dropped with the session's
+# ``_pending`` entry.
+_roots: WorkspaceScopedCache[str, str] = WorkspaceScopedCache()
+# Absence from the pending index is not proof of confirmation. Keep recent
+# resolution evidence for polling clients, bounded across all workspaces.
+_native_resolutions: WorkspaceScopedCache[tuple[str, str], Literal["unanswered", "confirmed"]] = (
+    WorkspaceScopedCache(lambda: LRUCache(maxsize=4096))
+)
+# Per-session pending revision: a value that changes on every park and every
+# resolve, including a resolve followed by a re-park inside one stream tick,
+# where the count alone reads the same. Clients key their snapshot on it.
+_revisions: WorkspaceScopedCache[str, int] = WorkspaceScopedCache(lambda: LRUCache(maxsize=4096))
+# The last revision handed out, so revisions are strictly increasing in this
+# process. Microseconds keep them below 2**53, so a JavaScript client stores
+# them exactly, and the wall-clock base keeps them unique across restarts.
+_last_revision = 0
 _lock = threading.Lock()
 
 # Optional observer (``subagent_block_notifier``) run synchronously on every
@@ -150,6 +170,8 @@ def record_publish(conversation_id: str, event: dict[str, Any]) -> None:
         with _lock:
             ids = _pending.setdefault(conversation_id, {})
             ids[elicitation_id] = event
+            _native_resolutions.pop((conversation_id, elicitation_id), None)
+            _bump_revision_locked(conversation_id)
             count = len(ids)
         _notify_count_hook(conversation_id, count)
         _notify_observer(conversation_id, event)
@@ -158,6 +180,16 @@ def record_publish(conversation_id: str, event: dict[str, Any]) -> None:
         elicitation_id = event.get("elicitation_id")
         if not isinstance(elicitation_id, str) or not elicitation_id:
             return
+        with _lock:
+            key = (conversation_id, elicitation_id)
+            pending = _pending.get(conversation_id, {}).get(elicitation_id, {})
+            params = pending.get("params")
+            if (
+                isinstance(params, dict) and params.get("native_delivery")
+            ) or key in _native_resolutions:
+                _native_resolutions[key] = (
+                    "unanswered" if event.get("reason") == "unanswered" else "confirmed"
+                )
         resolve(conversation_id, elicitation_id)
         _notify_observer(conversation_id, event)
 
@@ -212,6 +244,9 @@ def resolve(conversation_id: str, elicitation_id: str) -> None:
         count = len(ids)
         if not ids:
             _pending.pop(conversation_id, None)
+            _roots.pop(conversation_id, None)
+        if removed:
+            _bump_revision_locked(conversation_id)
     if removed:
         _notify_count_hook(conversation_id, count)
 
@@ -228,6 +263,68 @@ def count_for(conversation_id: str) -> int:
     with _lock:
         ids = _pending.get(conversation_id)
         return len(ids) if ids is not None else 0
+
+
+def _bump_revision_locked(conversation_id: str) -> None:
+    """
+    Give a session a new pending revision. Call with ``_lock`` held.
+
+    :param conversation_id: Session whose outstanding prompts just changed.
+    """
+    global _last_revision
+    _last_revision = max(_last_revision + 1, time.time_ns() // 1000)
+    _revisions[conversation_id] = _last_revision
+
+
+def revision_for(conversation_id: str) -> int:
+    """
+    Return the session's pending revision.
+
+    The value changes on every park and resolve and never repeats within a
+    process. It is kept after the last prompt resolves, so a drop to zero is
+    itself a change a client can see. This is per server process: a session
+    served by another replica has its own revisions.
+
+    :param conversation_id: Conversation/session id to query,
+        e.g. ``"conv_abc123"``.
+    :returns: The revision, or ``0`` when the session has never had a prompt
+        in this process (or its entry aged out of the bounded cache).
+    """
+    with _lock:
+        return _revisions.get(conversation_id, 0)
+
+
+def revisions_for(conversation_ids: list[str]) -> dict[str, int]:
+    """
+    Batch lookup of pending revisions, as :func:`revision_for` for many sessions.
+
+    :param conversation_ids: Conversation/session ids to query,
+        e.g. ``["conv_abc123", "conv_def456"]``.
+    :returns: Mapping from each input id to its revision; ``0`` when unknown.
+    """
+    with _lock:
+        return {conv_id: _revisions.get(conv_id, 0) for conv_id in conversation_ids}
+
+
+def counts_and_revisions_for(
+    conversation_ids: list[str],
+) -> tuple[dict[str, int], dict[str, int]]:
+    """
+    Read pending counts and revisions in one locked pass, so they describe the same moment.
+
+    Reading them separately could pair a count from before a park with the
+    revision from after it, and a client would keep the old count.
+
+    :param conversation_ids: Conversation/session ids to query.
+    :returns: ``(counts, revisions)``, each mapping every input id to its value.
+    """
+    with _lock:
+        counts = {
+            conv_id: len(_pending[conv_id]) if conv_id in _pending else 0
+            for conv_id in conversation_ids
+        }
+        revisions = {conv_id: _revisions.get(conv_id, 0) for conv_id in conversation_ids}
+    return counts, revisions
 
 
 def counts_for(conversation_ids: list[str]) -> dict[str, int]:
@@ -255,18 +352,47 @@ def pending_session_ids() -> list[str]:
     """
     Return ids of every session with at least one outstanding elicitation.
 
-    Used by ``GET /v1/sessions/{id}`` as a cheap pre-check before the
-    descendant walk that mirrors child pending prompts into an ancestor
-    snapshot — that walk costs one ``list_conversations`` query per
-    session in the tree, so it should run only when some session other
-    than the one being snapshotted actually has an outstanding prompt
-    (the rare, transient case).
+    Used by ``GET /v1/sessions/{id}`` to mirror descendant sub-agents'
+    pending prompts into an ancestor snapshot: the snapshot walks up from
+    these sessions to find the ones below it, so the lookup costs one
+    batched read per tree level rather than a query per session in the
+    snapshotted session's tree.
 
     :returns: Session ids with outstanding elicitations, e.g.
         ``["conv_child123"]``. Empty when nothing is pending anywhere.
     """
     with _lock:
         return list(_pending.keys())
+
+
+def record_root(conversation_id: str, root_conversation_id: str) -> None:
+    """
+    Record the root conversation of a session with outstanding prompts.
+
+    A no-op when the session has none, e.g. when its prompt resolved before
+    the recording mirror ran, so nothing outlives the session's entry.
+
+    :param conversation_id: Session with outstanding prompts, e.g.
+        ``"conv_child123"``.
+    :param root_conversation_id: The session's ``root_conversation_id``,
+        e.g. ``"conv_root123"``.
+    """
+    with _lock:
+        if conversation_id in _pending:
+            _roots[conversation_id] = root_conversation_id
+
+
+def roots_for(conversation_ids: list[str]) -> dict[str, str]:
+    """
+    Return the recorded root conversations of the given sessions.
+
+    :param conversation_ids: Session ids to look up, e.g.
+        ``["conv_child123", "conv_other456"]``.
+    :returns: Mapping from each id with a recorded root to that root. Ids
+        without one are omitted.
+    """
+    with _lock:
+        return {conv_id: _roots[conv_id] for conv_id in conversation_ids if conv_id in _roots}
 
 
 def snapshot_for(conversation_id: str) -> list[dict[str, Any]]:
@@ -345,7 +471,9 @@ def project_for_peek(event: dict[str, Any]) -> dict[str, Any]:
     return item
 
 
-def lookup(elicitation_id: str) -> tuple[str, dict[str, Any]] | None:
+def lookup(
+    elicitation_id: str, *, conversation_id: str | None = None
+) -> tuple[str, dict[str, Any]] | None:
     """
     Look up a single outstanding elicitation by its correlation id.
 
@@ -358,15 +486,29 @@ def lookup(elicitation_id: str) -> tuple[str, dict[str, Any]] | None:
 
     :param elicitation_id: The elicitation correlation id to look up,
         e.g. ``"elicit_abc123"``.
+    :param conversation_id: Restrict lookup to this session. Callers that
+        know the session must pass it: ancestor mirrors share the same id,
+        so the first global match does not establish ownership.
     :returns: ``(conversation_id, event_dict)`` when found, ``None``
         otherwise. The event dict is a deep copy so callers cannot
         mutate the index.
     """
     with _lock:
+        if conversation_id is not None:
+            event = _pending.get(conversation_id, {}).get(elicitation_id)
+            return (conversation_id, copy.deepcopy(event)) if event is not None else None
         for conv_id, ids in _pending.items():
             if elicitation_id in ids:
                 return conv_id, copy.deepcopy(ids[elicitation_id])
     return None
+
+
+def native_resolution_for(
+    conversation_id: str, elicitation_id: str
+) -> Literal["unanswered", "confirmed"] | None:
+    """Return recent resolution evidence; missing/evicted evidence is unknown."""
+    with _lock:
+        return _native_resolutions.get((conversation_id, elicitation_id))
 
 
 def reset_for_tests() -> None:
@@ -382,4 +524,7 @@ def reset_for_tests() -> None:
     global _observer
     with _lock:
         _pending.clear()
+        _roots.clear()
+        _native_resolutions.clear()
+        _revisions.clear()
     _observer = None

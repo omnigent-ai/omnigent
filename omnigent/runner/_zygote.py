@@ -14,6 +14,10 @@ multithreaded async process would deadlock the child). It is single-threaded,
 holds no event loop and no network sockets, and blocks on one ``AF_UNIX``
 control socket handed to it by the daemon.
 
+If optional deferred preload starts a thread, the zygote refuses new forks
+while preserving existing children's parent and poll/reap service. New
+launches use the callers' direct-exec fallback.
+
 Protocol (newline-delimited JSON, one request → one response):
 
   {"cmd": "ping"}                          -> {"pong": true}
@@ -52,6 +56,7 @@ import signal
 import socket
 import sys
 import threading
+import time
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -201,6 +206,47 @@ def _import_runner_graph() -> None:
     from omnigent.runtime.harnesses import _runner as _harness_runner  # noqa: F401
 
 
+# How long no launch (anything but an exit-status poll) may arrive before the deferred import runs.
+_DEFERRED_IMPORT_IDLE_S: float = 3.0
+
+
+def _import_deferred_graph() -> None:
+    """Import what only some runner boots need, once the zygote is serving.
+
+    A runner whose server declines to mint its token (no auth provider,
+    header/proxy mode) falls through to Databricks credential discovery, which
+    imports the SDK (~0.45s) on every launch. Loading it once the zygote has
+    been idle for :data:`_DEFERRED_IMPORT_IDLE_S` keeps it out of each later
+    fork without holding up a cold host's first one. ``databricks-sdk`` is an
+    optional dependency.
+    """
+    try:
+        import databricks.sdk.config  # noqa: F401
+
+        from omnigent.inner import databricks_executor  # noqa: F401
+    except ImportError:
+        pass  # SDK not installed: runners never pay for it either.
+    except Exception as exc:  # noqa: BLE001 — an optional preload must not kill the forkserver
+        # The SDK can raise OSError probing credentials at import; forks then
+        # import it themselves.
+        sys.stderr.write(f"zygote: deferred Databricks SDK preload failed: {exc!r}\n")
+        sys.stderr.flush()
+
+
+def _exit_unless_single_threaded() -> None:
+    """Exit with status 2 if an import started a thread (fork-safety invariant)."""
+    if threading.active_count() != 1:  # pragma: no cover — defense in depth
+        # Forking from a multithreaded process risks child deadlocks. The graph
+        # is audited to start no import-time threads; if that ever regresses,
+        # fail loud here rather than ship silent deadlocks.
+        names = [t.name for t in threading.enumerate()]
+        print(
+            f"error: runner zygote must be single-threaded before forking; saw {names}",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
+
+
 def _wire_child_stdio(log_path: str | None) -> None:
     """Point the forked child's stdio at the session log, stdin at /dev/null.
 
@@ -269,6 +315,9 @@ def _run_child(request: dict[str, Any], harness_fd: int) -> None:
     :param harness_fd: fd of this runner's own control socket back to the
         zygote, exported so the runner can request harness forks.
     """
+    # Wire stdio first so a failure in the setup below lands in the runner's
+    # own log, which the host's exit report reads, not in the zygote's.
+    _wire_child_stdio(request.get("log_path"))
     _apply_child_env(request)
     workspace = request.get("cwd")
     if not isinstance(workspace, str):
@@ -277,8 +326,6 @@ def _run_child(request: dict[str, Any], harness_fd: int) -> None:
     # Tell the runner its harness-fork channel fd (set after the env replace so
     # it survives the clear).
     os.environ[ZYGOTE_HARNESS_FD_ENV_VAR] = str(harness_fd)
-
-    _wire_child_stdio(request.get("log_path"))
 
     # Test seam: exercise fork/reap/poll without booting a real runner. Honored
     # only when set in the fork payload's env (never in production launches).
@@ -438,22 +485,51 @@ class _ZygoteServer:
         # close (the daemon socket + all runner sockets).
         self._control_socks: set[socket.socket] = {control_sock}
         self._buffers: dict[int, bytearray] = {}
+        self._deferred_imported = False
+        # Exit-status polls arrive all the time a runner lives, so they don't count.
+        self._last_launch_traffic_at = time.monotonic()
+        self._forking_disabled = False
         self._sel.register(control_sock, selectors.EVENT_READ, "daemon")
         self._buffers[control_sock.fileno()] = bytearray()
 
     def serve(self) -> None:
         """Run the select loop until the daemon socket closes (daemon exit)."""
+        self._last_launch_traffic_at = time.monotonic()
         try:
             while True:
                 self._reap()
                 # Timeout so idle periods still reap exited children promptly.
-                for key, _mask in self._sel.select(timeout=1.0):
+                timeout = 1.0
+                if not self._deferred_imported:
+                    # The import blocks the loop, so it waits for a quiet spell: a
+                    # cold host's first fork arrives right after the startup ping.
+                    quiet_for = time.monotonic() - self._last_launch_traffic_at
+                    if quiet_for >= _DEFERRED_IMPORT_IDLE_S:
+                        self._import_deferred()
+                        continue
+                    timeout = min(timeout, _DEFERRED_IMPORT_IDLE_S - quiet_for)
+                events = self._sel.select(timeout=timeout)
+                for key, _mask in events:
                     # Only sockets are ever registered, so key.fileobj (typed
                     # HasFileno | int by selectors) is always a socket here.
                     if not self._on_readable(cast("socket.socket", key.fileobj), key.data):
                         return
         finally:
             self._sel.close()
+
+    def _import_deferred(self) -> None:
+        """Load :func:`_import_deferred_graph` once, after the sockets have been quiet."""
+        self._deferred_imported = True
+        _import_deferred_graph()
+        gc.freeze()
+        try:
+            _exit_unless_single_threaded()
+        except SystemExit as exc:
+            if exc.code != 2:
+                raise
+            # Children may already depend on this parent. Keep their status
+            # service alive and send new launches through the exec fallback.
+            self._forking_disabled = True
 
     def _reap(self) -> None:
         """Non-blocking reap of any exited children into ``exit_codes``.
@@ -560,6 +636,8 @@ class _ZygoteServer:
             _send(conn, {"error": "request must be a JSON object"})
             return
         cmd = request.get("cmd")
+        if cmd != "poll":
+            self._last_launch_traffic_at = time.monotonic()
         if cmd == "ping":
             _send(conn, {"pong": True})
         elif cmd == "poll":
@@ -634,6 +712,9 @@ class _ZygoteServer:
         :param conn: The daemon socket to answer on.
         :param request: The ``fork`` request (``env`` + optional ``log_path``).
         """
+        if self._forking_disabled:
+            _send(conn, {"error": "zygote is not single-threaded; refusing to fork a runner"})
+            return
         if self._refuse_if_upgraded(conn, "runner"):
             return
         try:
@@ -671,6 +752,9 @@ class _ZygoteServer:
         :param conn: The runner socket to answer on.
         :param request: The ``fork_harness`` request (``argv`` + ``env``).
         """
+        if self._forking_disabled:
+            _send(conn, {"error": "zygote is not single-threaded; refusing to fork a harness"})
+            return
         if self._refuse_if_upgraded(conn, "harness"):
             return
         try:
@@ -745,7 +829,7 @@ class _ZygoteServer:
             if harness_pid in self._live:
                 self._orphaned.add(harness_pid)
                 # Signal the pid, never the group: everything the zygote forks
-                # shares the daemon's group, so a killpg would take it down too.
+                # shares the zygote's group, so a killpg would take it down too.
                 with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
                     os.kill(harness_pid, signal.SIGTERM)
         with contextlib.suppress(OSError):
@@ -801,16 +885,7 @@ def main() -> None:
     # registered handlers; adding another that blindly releases the lock raises
     # "cannot release un-acquired lock" in the child.
 
-    if threading.active_count() != 1:  # pragma: no cover — defense in depth
-        # Forking from a multithreaded process risks child deadlocks. The graph
-        # is audited to start no import-time threads; if that ever regresses,
-        # fail loud here rather than ship silent deadlocks.
-        names = [t.name for t in threading.enumerate()]
-        print(
-            f"error: runner zygote must be single-threaded before forking; saw {names}",
-            file=sys.stderr,
-        )
-        raise SystemExit(2)
+    _exit_unless_single_threaded()
 
     # Ctrl+C is a normal operator-driven shutdown; exit quietly without a traceback.
     with contextlib.suppress(KeyboardInterrupt):

@@ -9,6 +9,9 @@ that dials in, and the host. It lives outside ``server/``, ``runner/`` and
 
 from __future__ import annotations
 
+import math
+import os
+import random
 from typing import TypedDict
 
 RUNNER_TUNNEL_MAX_MESSAGE_BYTES = 100 * 1024 * 1024
@@ -19,30 +22,68 @@ RUNNER_TUNNEL_MAX_MESSAGE_BYTES = 100 * 1024 * 1024
 # liveness loop the server runs (``_ping_loop``: ``PING_INTERVAL_S=30`` x
 # ``PING_MISS_THRESHOLD=3`` = 90 s before a peer is declared dead).
 #
-# It MUST NOT be tighter than that 90 s app-level budget. Left unset, the library
-# default is 20 s/20 s — 4.5x stricter — so a *healthy* tunnel is dropped with
-# ``1011 keepalive ping timeout`` the instant its event loop is stalled for ~20 s
-# (a synchronous/CPU-bound dispatch), pre-empting the deliberate 90 s policy and
-# triggering reconnect churn + relay-subscribe timeouts. See issue #1116.
-#
-# A PING every 30 s keeps the connection warm and is the runner's ONLY detector
-# of a silently-dead server (the app-level ``_ping_loop`` only runs server->client),
-# while the 90 s PONG timeout tolerates loop stalls up to the same window the
-# app-level loop already allows. A peer that dies right after a successful PONG is
-# detected at worst ~120 s later (30 s interval before the next PING + 90 s waiting
-# for its PONG) — the deliberate tradeoff for not false-dropping a busy-but-healthy
-# tunnel. ``test_tunnel_limits.py`` asserts the >= invariant so a future tightening
-# below the app-level budget fails CI.
+# Protocol PING/PONG budget: must not be tighter than the server's app-level
+# liveness window (PING_INTERVAL_S * PING_MISS_THRESHOLD = 90 s), or healthy-but-busy
+# tunnels get dropped mid-stall. test_tunnel_limits.py enforces the >= invariant.
 TUNNEL_KEEPALIVE_PING_INTERVAL_S = 30.0
 TUNNEL_KEEPALIVE_PING_TIMEOUT_S = 90.0
+
+# Two missed application heartbeats recover idle/subscription-only tunnels
+# within an old server's 90-second grace. Request-owned work keeps its tolerance.
+RUNNER_TUNNEL_SILENCE_TIMEOUT_S = 2 * TUNNEL_KEEPALIVE_PING_INTERVAL_S
+
+# A 401/403 tunnel refusal (not a ban or a 429) lasts until the credential is renewed
+# or the network is allowed again. A client that has connected before retries once
+# promptly, then backs off from the base to the cap and keeps retrying there, so it
+# reconnects on its own once let back in (at most about 12 tries an hour at the cap).
+TUNNEL_AUTH_RETRY_BASE_S = 5.0
+TUNNEL_AUTH_RETRY_CAP_S = 300.0
+# Each wait, the cap's included, adds up to this fraction of itself in random jitter,
+# so clients refused at the same moment don't redial together.
+TUNNEL_AUTH_RETRY_JITTER_FRACTION = 0.25
+# Overrides the base, scaling the cap with it, so e2e tests can run the whole schedule.
+TUNNEL_AUTH_RETRY_BASE_ENV_VAR = "OMNIGENT_TUNNEL_AUTH_RETRY_BASE_S"
+
+# uvicorn's websockets protocol, compressing terminal attach output at zlib level 1.
+SERVER_WS_PROTOCOL = "omnigent.server.websocket_protocol:OmnigentWebSocketProtocol"
+
+
+def tunnel_auth_retry_delay_s(refusals: int) -> float | None:
+    """Return how long to wait after *refusals* 401/403 tunnel refusals in a row.
+
+    :param refusals: Refused upgrades since the client last connected, counting the
+        latest.
+    :returns: ``None`` after the first refusal, which the caller retries on its usual
+        short delay with refreshed credentials. A later refusal waits a backoff that
+        doubles from the base to the cap, plus up to a quarter of it in jitter: 5–6.25 s
+        after the second refusal and 300–375 s at the cap.
+    """
+    if refusals < 2:
+        return None
+    base = _tunnel_auth_retry_base_s()
+    cap = base * TUNNEL_AUTH_RETRY_CAP_S / TUNNEL_AUTH_RETRY_BASE_S
+    # Bounding the exponent keeps a long outage's count from overflowing the float.
+    backoff = min(base * 2 ** min(refusals - 2, 30), cap)
+    return backoff + random.uniform(0.0, backoff * TUNNEL_AUTH_RETRY_JITTER_FRACTION)
+
+
+def _tunnel_auth_retry_base_s() -> float:
+    raw = os.environ.get(TUNNEL_AUTH_RETRY_BASE_ENV_VAR)
+    try:
+        base = float(raw) if raw else TUNNEL_AUTH_RETRY_BASE_S
+    except ValueError:
+        return TUNNEL_AUTH_RETRY_BASE_S
+    return base if math.isfinite(base) and base > 0 else TUNNEL_AUTH_RETRY_BASE_S
 
 
 class UvicornTunnelKwargs(TypedDict):
     """The uvicorn settings that terminate omnigent tunnels; see :func:`uvicorn_tunnel_kwargs`."""
 
+    ws: str
     ws_max_size: int
     ws_ping_interval: float
     ws_ping_timeout: float
+    timeout_keep_alive: int
 
 
 def uvicorn_tunnel_kwargs() -> UvicornTunnelKwargs:
@@ -59,12 +100,19 @@ def uvicorn_tunnel_kwargs() -> UvicornTunnelKwargs:
     only through its own click CLI, which these launchers bypass), so passing
     them in code is the only way to apply the budget.
 
+    ``ws`` selects :data:`SERVER_WS_PROTOCOL`, uvicorn's websockets protocol with
+    terminal attach output compressed at zlib level 1; every other WebSocket keeps
+    uvicorn's negotiation, and ``ws_per_message_deflate=False`` still turns it off.
+
     :returns: Keyword arguments for ``uvicorn.run`` / ``uvicorn.Config``, e.g.
-        ``{"ws_max_size": 104857600, "ws_ping_interval": 30.0,
-        "ws_ping_timeout": 90.0}``.
+        ``{"ws": SERVER_WS_PROTOCOL, "ws_max_size": 104857600,
+        "ws_ping_interval": 30.0, "ws_ping_timeout": 90.0}``.
     """
     return UvicornTunnelKwargs(
+        ws=SERVER_WS_PROTOCOL,
         ws_max_size=RUNNER_TUNNEL_MAX_MESSAGE_BYTES,
         ws_ping_interval=TUNNEL_KEEPALIVE_PING_INTERVAL_S,
         ws_ping_timeout=TUNNEL_KEEPALIVE_PING_TIMEOUT_S,
+        # Outlast httpx's 5 s idle expiry so pooled requests do not race a server close.
+        timeout_keep_alive=75,
     )

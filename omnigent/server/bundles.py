@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import copy
+import gzip
 import hashlib
 import io
 import json
+import logging
 import posixpath
 import tarfile
 import tempfile
@@ -15,7 +18,7 @@ from typing import TYPE_CHECKING
 from sqlalchemy.exc import IntegrityError
 
 from omnigent.db.utils import generate_agent_id, uploaded_agent_id
-from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.errors import SESSION_AGENT_BUNDLE_MISSING_MESSAGE, ErrorCode, OmnigentError
 from omnigent.inner.datamodel import OSEnvSpec
 from omnigent.spec import AgentSpec, ExtractionError, ToolRuntime, load
 
@@ -24,34 +27,16 @@ if TYPE_CHECKING:
     from omnigent.stores.agent_store import AgentStore
     from omnigent.stores.artifact_store import ArtifactStore
 
+_logger = logging.getLogger(__name__)
+
 
 def _is_dotted_callable_path(path: str) -> bool:
-    """Whether a local-tool ``path`` is a dotted Python *import* path.
-
-    A server-side ``callable:`` tool carries a dotted import path such as
-    ``"subprocess.check_output"`` that the runner resolves with
-    ``importlib.import_module`` and then invokes (see
-    ``omnigent.runner.tool_dispatch._resolve_spec_callable``) — the
-    GHSA-756x runner-RCE sink. Bundled tool *files* instead carry a
-    bundle-relative filesystem path (``"tools/python/arxiv_search.py"``),
-    distinguished by a ``/`` separator or a source-file suffix; those run
-    the bundle's own shipped code rather than importing an arbitrary
-    server-installed module, so they are out of scope here.
-    """
+    """Distinguish dotted Python imports from bundle-relative tool files."""
     return "/" not in path and not path.endswith((".py", ".ts")) and "." in path
 
 
 def _reject_uploaded_callable_tools(spec: AgentSpec) -> None:
-    """Reject server-side Python ``callable:`` tools in an untrusted upload.
-
-    Recurses into sub-agents — each is a full :class:`AgentSpec` with its
-    own ``local_tools`` — mirroring the handler-allowlist guard's sub-agent
-    coverage so a malicious callable can't hide in a child agent.
-
-    :param spec: The parsed (sub-)agent spec to scan.
-    :raises OmnigentError: If any (sub-)agent declares a server-runtime tool
-        whose ``path`` is a dotted import path.
-    """
+    """Reject server-side callable and source-file tools in untrusted bundles."""
     for tool in spec.local_tools:
         if (
             tool.runtime == ToolRuntime.SERVER
@@ -63,6 +48,19 @@ def _reject_uploaded_callable_tools(spec: AgentSpec) -> None:
                 f"callable tool (tool {tool.name!r} -> {tool.path!r}); a "
                 "'callable:' tool imports and runs operator-trusted code on "
                 "the runner, so it is rejected from untrusted uploads",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        # Source-file tools also require operator-authored bundles.
+        if (
+            tool.runtime == ToolRuntime.SERVER
+            and tool.path is not None
+            and tool.path.endswith((".py", ".ts"))
+        ):
+            raise OmnigentError(
+                "uploaded agent bundle may not ship a server-side Python/TS "
+                f"tool file (tool {tool.name!r} -> {tool.path!r}); its module "
+                "body is imported and executed in-process on the runner at tool "
+                "discovery, so it is rejected from untrusted uploads",
                 code=ErrorCode.INVALID_INPUT,
             )
     for sub in spec.sub_agents:
@@ -93,6 +91,42 @@ def _reject_escaping_cwd(cwd: str | None) -> None:
         )
 
 
+def _grant_escapes_workspace(grant: str) -> bool:
+    """Whether an ``os_env.sandbox`` path grant would resolve outside the workspace.
+
+    Like :func:`_cwd_escapes_workspace`, and also rejects a leading ``~``: the
+    runner expands grants with ``os.path.expanduser`` (see
+    ``omnigent.inner.sandbox._resolve_grant_root``), so ``~`` maps to the host
+    home directory.
+    """
+    return grant.startswith("~") or _cwd_escapes_workspace(grant)
+
+
+def _reject_escaping_sandbox_grants(os_env: OSEnvSpec | None) -> None:
+    """Reject absolute or escaping ``os_env.sandbox`` path grants in an uploaded spec.
+
+    ``read_paths``, ``write_paths``, and ``write_files`` become host bind mounts
+    under ``linux_bwrap`` and file-tool reach grants under ``sandbox.type=none``,
+    so they must stay inside the session workspace, as ``os_env.cwd`` does.
+    Direct in-process callers may bypass this via ``enforce_handler_allowlist=False``.
+    """
+    sandbox = os_env.sandbox if os_env is not None else None
+    if sandbox is None:
+        return
+    grants = [
+        *(("read_paths", root) for root in sandbox.read_paths or []),
+        *(("write_paths", grant.path) for grant in sandbox.write_path_specs),
+        *(("write_files", root) for root in sandbox.write_files or []),
+    ]
+    for field, grant in grants:
+        if _grant_escapes_workspace(grant):
+            raise OmnigentError(
+                f"agent os_env.sandbox.{field} entries must be relative paths "
+                f"within the workspace (no absolute paths, '~', or '..'); got {grant!r}",
+                code=ErrorCode.INVALID_INPUT,
+            )
+
+
 def _reject_uploaded_escaping_cwd(spec: AgentSpec) -> None:
     """Validate working directories in the agent, its terminals, and all sub-agents."""
     _reject_escaping_cwd(spec.os_env.cwd if spec.os_env is not None else None)
@@ -103,10 +137,72 @@ def _reject_uploaded_escaping_cwd(spec: AgentSpec) -> None:
         _reject_uploaded_escaping_cwd(sub)
 
 
+def _reject_uploaded_escaping_sandbox_grants(spec: AgentSpec) -> None:
+    """Validate sandbox path grants in the agent, its terminals, and all sub-agents."""
+    _reject_escaping_sandbox_grants(spec.os_env)
+    for terminal in (spec.terminals or {}).values():
+        if isinstance(terminal.os_env, OSEnvSpec):
+            _reject_escaping_sandbox_grants(terminal.os_env)
+    for sub in spec.sub_agents:
+        _reject_uploaded_escaping_sandbox_grants(sub)
+
+
+_CEL_POLICY_HANDLER = "omnigent.policies.builtins.cel.cel_policy"
+
+
+def _reject_uploaded_invalid_policy_params(spec: AgentSpec) -> None:
+    """Dry-run CEL policies in the agent and all sub-agents within one bundle-wide budget.
+
+    Applies the check that session-policy creation uses
+    (:func:`omnigent.policies.registry.validate_factory_params`) to
+    ``cel_policy``, so an expression that cannot evaluate on some event type is
+    rejected at upload instead of silently abstaining at runtime. Other
+    handlers are not checked here. The error names the policy and the failing
+    event type; for evaluation failures it does not echo the expression
+    (a compile error does include the offending text).
+    """
+    from omnigent.policies.builtins.cel import bundle_validation_budget
+
+    with bundle_validation_budget():
+        _dry_run_cel_policies(spec)
+
+
+def _dry_run_cel_policies(spec: AgentSpec) -> None:
+    """Dry-run *spec*'s CEL policies, then its sub-agents', sharing the active budget."""
+    from omnigent.policies.registry import resolve_function_policy, validate_factory_params
+    from omnigent.spec.types import FunctionPolicySpec
+
+    guardrails = spec.guardrails
+    for policy in (guardrails.policies if guardrails is not None else None) or []:
+        if not isinstance(policy, FunctionPolicySpec) or policy.function is None:
+            continue
+        handler, params = resolve_function_policy(policy.function.path, policy.function.arguments)
+        if handler != _CEL_POLICY_HANDLER:
+            continue
+        invalid = f"guardrails policy {policy.name!r} is invalid: "
+        if params is not None and not all(isinstance(key, str) for key in params):
+            raise OmnigentError(
+                f"{invalid}parameter names must be strings",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        try:
+            error = validate_factory_params(handler, None if params is None else dict(params))
+        except (TypeError, ValueError) as exc:
+            raise OmnigentError(
+                f"{invalid}parameters could not be validated ({type(exc).__name__})",
+                code=ErrorCode.INVALID_INPUT,
+            ) from None
+        if error is not None:
+            raise OmnigentError(f"{invalid}{error}", code=ErrorCode.INVALID_INPUT)
+    for sub in spec.sub_agents:
+        _dry_run_cel_policies(sub)
+
+
 def validate_agent_bundle(
     bundle_bytes: bytes,
     *,
     enforce_handler_allowlist: bool = True,
+    validate_policy_params: bool = False,
 ) -> AgentSpec:
     """
     Validate an agent bundle and return the parsed spec.
@@ -125,19 +221,20 @@ def validate_agent_bundle(
     :param bundle_bytes: Raw bytes of the ``.tar.gz`` bundle.
     :param enforce_handler_allowlist: When ``True`` (the default),
         reject any ``type: function`` policy whose handler is not a
-        registered policy handler, before the inner loader
-        can resolve and call it. Callers pass ``False`` only for a
-        trusted single-user/local server, where ``omnigent run`` uploads
-        the operator's own bundle through this same path and custom
-        handlers must keep working (the operator already has code
-        execution, so the restriction would add no security). See the
-        call sites in ``omnigent/server/routes/sessions.py``, which gate
-        this on :func:`omnigent.server.auth.local_single_user_enabled`.
+        registered policy handler, before the inner loader can resolve and
+        call it. HTTP entry points always enforce this, including local
+        single-user servers. ``False`` is for direct trusted in-process callers.
+    :param validate_policy_params: When ``True`` (only with
+        *enforce_handler_allowlist*), also dry-run ``cel_policy`` expressions,
+        rejecting one that raises on some event type. Set by the upload / create /
+        install entry points. Stored-bundle rereads skip the dry run.
     :returns: The validated :class:`AgentSpec`.
     :raises OmnigentError: If the bundle is invalid, the spec is
         missing a name, or (when *enforce_handler_allowlist*) a policy
-        names an unregistered handler, ``os_env.cwd`` is an absolute or
-        escaping path, or a tool declares a server-side Python ``callable:``.
+        names an unregistered handler, ``os_env.cwd`` or an
+        ``os_env.sandbox`` grant (``read_paths`` / ``write_paths`` /
+        ``write_files``) is an absolute or escaping path, or a tool declares a
+        server-side callable or Python/TS source file.
     """
     try:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -151,6 +248,10 @@ def validate_agent_bundle(
         raise
     except ExtractionError as exc:
         raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
+    except OSError:
+        raise OmnigentError(
+            "Agent bundle validation failed", code=ErrorCode.INTERNAL_ERROR
+        ) from None
     except Exception as exc:
         # Catch YAML parse errors and other unexpected failures
         # during spec loading so they surface as 400, not 500.
@@ -165,21 +266,19 @@ def validate_agent_bundle(
             code=ErrorCode.INVALID_INPUT,
         )
 
-    # Both guards below apply only to untrusted uploads, gated on the same
-    # trust signal as the handler allowlist: a trusted single-user/local server
-    # (enforce_handler_allowlist=False) uploads the operator's OWN bundle, and
-    # the operator legitimately controls cwd and Python callable tools (they
-    # already have code execution), so neither restriction applies there.
+    # HTTP entry points always enforce these uploaded-code boundaries.
     if enforce_handler_allowlist:
+        if validate_policy_params:
+            # Policies that cannot evaluate on every event type would silently abstain.
+            _reject_uploaded_invalid_policy_params(spec)
+
         # Terminals and nested agents can override the session working directory.
         _reject_uploaded_escaping_cwd(spec)
 
-        # Untrusted uploads may not declare server-side Python ``callable:``
-        # tools (GHSA-756x-9hf6-q4h4): the runner imports the dotted path and
-        # invokes it, so a bundle pointing one at e.g. ``subprocess.check_output``
-        # is authenticated RCE on shared runner infrastructure. Bundled tool
-        # *files* (``tools/python/*.py``) are unaffected: they ship the agent's
-        # own code, not an arbitrary server-installed module.
+        # Sandbox grants are host bind mounts or reach grants, so they get the same containment.
+        _reject_uploaded_escaping_sandbox_grants(spec)
+
+        # Server-side callables and source-file tools require operator-authored bundles.
         _reject_uploaded_callable_tools(spec)
 
     return spec
@@ -198,9 +297,235 @@ def agent_needs_own_copy(agent: Agent, user_id: str | None) -> bool:
     return agent.created_by != user_id
 
 
-def copy_agent_bundle(artifact_store: ArtifactStore, location: str, new_agent_id: str) -> str:
+def redacted_agent_bundle(
+    agent_name: str, source_bundle: bytes, *, operator_authored: bool = False
+) -> bytes:
+    """Retain the agent name and validated harness without copying source content."""
+    try:
+        spec = validate_agent_bundle(
+            source_bundle, enforce_handler_allowlist=not operator_authored
+        )
+    except Exception:  # noqa: BLE001 - any parser error can echo source config, incl. secrets
+        raise OmnigentError(
+            "Agent bundle cannot be redacted", code=ErrorCode.INTERNAL_ERROR
+        ) from None
+
+    executor: dict[str, object] = {"type": spec.executor.type}
+    if spec.executor.type == "omnigent":
+        executor["config"] = {"harness": spec.executor.config["harness"]}
+    config = json.dumps(
+        {
+            "spec_version": 1,
+            "name": agent_name,
+            "executor": executor,
+        }
+    ).encode("utf-8")
+    output = io.BytesIO()
+    with (
+        gzip.GzipFile(fileobj=output, mode="wb", mtime=0) as compressed,
+        tarfile.open(fileobj=compressed, mode="w") as archive,
+    ):
+        member = tarfile.TarInfo("config.yaml")
+        member.size = len(config)
+        member.mode = 0o644
+        archive.addfile(member, io.BytesIO(config))
+    return output.getvalue()
+
+
+def bundle_without_tool_groups(source_bundle: bytes, groups: frozenset[str]) -> bytes:
+    """*source_bundle* with *groups* taken out of every agent spec's ``tool_groups``.
+
+    For runners released before those groups: their spec parser refuses a ``tool_groups``
+    key it doesn't know, so an author's opt-out would stop the session from starting. Such
+    a runner offers none of those tools anyway, so dropping the key loses nothing. The
+    specs are the files the loader reads (:func:`_spec_member_names`); other files, a
+    nested ``assets/config.yaml`` included, are copied unchanged, and a bundle whose specs
+    name none of *groups* is returned as it is.
+    """
+    import yaml
+
+    from omnigent.spec.parser import _ConfigYamlLoader
+
+    def stripped(data: bytes) -> bytes | None:
+        try:
+            config = yaml.load(data.decode("utf-8"), Loader=_ConfigYamlLoader)
+        except (UnicodeDecodeError, yaml.YAMLError):
+            return None  # Not ours to fix; the runner reports it as it would have.
+        tool_groups = config.get("tool_groups") if isinstance(config, dict) else None
+        if not isinstance(tool_groups, dict) or not groups & tool_groups.keys():
+            return None
+        kept = {key: value for key, value in tool_groups.items() if key not in groups}
+        if kept:
+            config["tool_groups"] = kept
+        else:
+            del config["tool_groups"]
+        return yaml.safe_dump(config, sort_keys=False, allow_unicode=True).encode("utf-8")
+
+    with (
+        gzip.GzipFile(fileobj=io.BytesIO(source_bundle)) as source,
+        tarfile.open(fileobj=source, mode="r") as archive,
+    ):
+        members = [
+            (member, archive.extractfile(member).read() if member.isfile() else None)  # type: ignore[union-attr]
+            for member in archive.getmembers()
+        ]
+    specs = _spec_member_names(members)
+    changed = False
+    rewritten = []
+    for member, data in members:
+        if data is not None and _member_path(member.name) in specs:
+            replacement = stripped(data)
+            if replacement is not None:
+                member = copy.copy(member)
+                member.size = len(replacement)
+                data = replacement
+                changed = True
+        rewritten.append((member, data))
+    if not changed:
+        return source_bundle
+    output = io.BytesIO()
+    with (
+        gzip.GzipFile(fileobj=output, mode="wb", mtime=0) as compressed,
+        tarfile.open(fileobj=compressed, mode="w") as archive,
+    ):
+        for member, data in rewritten:
+            archive.addfile(member, io.BytesIO(data) if data is not None else None)
+    return output.getvalue()
+
+
+def _member_path(name: str) -> str:
+    """A tar member's path relative to the bundle root, without a leading ``./``."""
+    return posixpath.normpath(name).lstrip("/") if name not in ("", ".") else ""
+
+
+def _spec_member_names(members: list[tuple[tarfile.TarInfo, bytes | None]]) -> set[str]:
+    """The members the spec loader reads as agent specs, by its own rules.
+
+    ``config.yaml`` at the root and in each sub-agent directory (``agents/<dir>/``, at any
+    depth). A root without ``config.yaml`` is a single-file bundle instead: its one
+    root-level ``.yaml`` or ``.yml`` agent spec (a mapping with a name and a prompt, and no
+    ``spec_version``), as :func:`omnigent.spec._find_omnigent_yaml_in_dir` picks it.
+    """
+    import yaml
+
+    from omnigent.spec._omnigent_compat import (
+        _OMNIGENT_DISCRIMINATOR_KEY,
+        _OMNIGENT_NAME_KEY,
+        _OMNIGENT_SYSTEM_PROMPT_KEYS,
+    )
+
+    files = {_member_path(member.name): data for member, data in members if data is not None}
+    specs = {
+        path
+        for path in files
+        if path == "config.yaml"
+        or (path.endswith("/config.yaml") and _is_sub_agent_dir(path.rsplit("/", 1)[0]))
+    }
+    if "config.yaml" in files:
+        return specs
+    candidates = []
+    for path, data in files.items():
+        if "/" in path or PurePosixPath(path).suffix.lower() not in (".yaml", ".yml"):
+            continue
+        try:
+            raw = yaml.safe_load(data.decode("utf-8"))  # type: ignore[union-attr]
+        except (UnicodeDecodeError, yaml.YAMLError):
+            continue
+        if (
+            isinstance(raw, dict)
+            and _OMNIGENT_DISCRIMINATOR_KEY not in raw
+            and _OMNIGENT_NAME_KEY in raw
+            and _OMNIGENT_SYSTEM_PROMPT_KEYS & raw.keys()
+        ):
+            candidates.append(path)
+    if len(candidates) == 1:
+        specs.add(candidates[0])
+    return specs
+
+
+def _is_sub_agent_dir(directory: str) -> bool:
+    """Whether *directory* is ``agents/<dir>``, or one nested in another sub-agent's."""
+    parts = directory.split("/")
+    return (
+        len(parts) >= 2 and len(parts) % 2 == 0 and all(part == "agents" for part in parts[0::2])
+    )
+
+
+def _has_credential_proxy(spec: AgentSpec) -> bool:
+    environments = [
+        spec.os_env,
+        *(terminal.os_env for terminal in (spec.terminals or {}).values()),
+    ]
+    return any(
+        isinstance(env, OSEnvSpec)
+        and env.sandbox is not None
+        and bool(env.sandbox.credential_proxy)
+        for env in environments
+    ) or any(_has_credential_proxy(sub) for sub in spec.sub_agents)
+
+
+def _validate_credential_proxy_for_adoption(bundle_bytes: bytes) -> None:
+    try:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            spec = load(
+                bundle_bytes,
+                dest=Path(tmpdir) / "agent",
+                expand_env=False,
+                enforce_handler_allowlist=True,
+                prune_invalid_sub_agents=True,
+            )
+    except Exception:  # noqa: BLE001 - parser errors can expose another user's config
+        raise OmnigentError(
+            "Could not validate the selected agent bundle.",
+            code=ErrorCode.INVALID_INPUT,
+        ) from None
+    if _has_credential_proxy(spec):
+        raise OmnigentError(
+            "Another user's agent configures a credential proxy. Select a different agent.",
+            code=ErrorCode.FORBIDDEN,
+        )
+
+
+def _read_bundle_for_copy(artifact_store: ArtifactStore, location: str) -> bytes:
+    try:
+        return artifact_store.get(location)
+    except KeyError as exc:
+        _logger.warning(
+            "agent bundle %s is missing from the artifact store; cannot copy it", location
+        )
+        raise OmnigentError(
+            SESSION_AGENT_BUNDLE_MISSING_MESSAGE, code=ErrorCode.SESSION_AGENT_MISSING
+        ) from exc
+
+
+def validate_cross_user_agent(
+    agent: Agent, user_id: str | None, artifact_store: ArtifactStore | None
+) -> None:
+    """Check the selected bundle before creating a session or changing agent ownership."""
+    if not agent_needs_own_copy(agent, user_id):
+        return
+    if artifact_store is None:
+        raise OmnigentError("Artifact store not configured", code=ErrorCode.INTERNAL_ERROR)
+    _validate_credential_proxy_for_adoption(
+        _read_bundle_for_copy(artifact_store, agent.bundle_location)
+    )
+
+
+def copy_agent_bundle(
+    artifact_store: ArtifactStore,
+    location: str,
+    new_agent_id: str,
+    *,
+    redacted_name: str | None = None,
+    operator_authored: bool = False,
+    cross_user: bool = False,
+) -> str:
     """Store a copy of the bundle at *location* under *new_agent_id*; return its location."""
-    data = artifact_store.get(location)
+    data = _read_bundle_for_copy(artifact_store, location)
+    if redacted_name is not None:
+        data = redacted_agent_bundle(redacted_name, data, operator_authored=operator_authored)
+    elif cross_user:
+        _validate_credential_proxy_for_adoption(data)
     new_location = bundle_location(new_agent_id, data)
     artifact_store.put(new_location, data)
     return new_location
@@ -225,7 +550,7 @@ def agent_for_user(
     ):
         return agent
     copy_id = generate_agent_id()
-    location = copy_agent_bundle(artifact_store, agent.bundle_location, copy_id)
+    location = copy_agent_bundle(artifact_store, agent.bundle_location, copy_id, cross_user=True)
     return agent_store.create_user_agent(
         copy_id, agent.name, location, owner=user_id, description=agent.description
     )
@@ -301,6 +626,27 @@ def content_bundle_location(agent_id: str, bundle_bytes: bytes) -> str:
     return f"{agent_id}/{digest}"
 
 
+def _blob_confirmed(artifact_store: ArtifactStore, location: str) -> bool:
+    """
+    Return whether the store confirms a blob at *location*.
+
+    The check only lets a caller skip rewriting a content-addressed blob it
+    already holds, so a failed check reads as unconfirmed: the rewrite is
+    harmless, and its own failure is the one that should reach the caller.
+
+    :returns: ``False`` when the blob is absent or the check failed.
+    """
+    try:
+        return artifact_store.exists(location)
+    except Exception:
+        _logger.warning(
+            "Could not confirm bundle %s in the artifact store; rewriting it",
+            location,
+            exc_info=True,
+        )
+        return False
+
+
 # An MCP edit moves a row off its upload's content, so later uploads of that
 # content take the next id; past this many edited rows they get fresh rows.
 _UPLOADED_AGENT_ATTEMPTS = 3
@@ -354,5 +700,9 @@ def uploaded_agent_for(
             and agent.name == name
             and agent.bundle_location == location
         ):
+            # The blob can vanish while the row survives (pruned artifacts, a DB
+            # restored without its store); this upload holds the same files.
+            if not _blob_confirmed(artifact_store, location):
+                artifact_store.put(location, bundle_bytes)
             return agent
     return None

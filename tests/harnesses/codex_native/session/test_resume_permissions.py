@@ -49,9 +49,11 @@ def test_clear_bridge_state_removes_stale_runtime_state(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("retain_client", [False, True])
+@pytest.mark.parametrize("model_provider", [None, "omnigent_databricks"])
 def test_preload_codex_thread_for_resume_manages_subscription(
     monkeypatch: pytest.MonkeyPatch,
     retain_client: bool,
+    model_provider: str | None,
 ) -> None:
     """
     Preloading uses Codex ``thread/resume`` before bridge state is exposed.
@@ -92,6 +94,7 @@ def test_preload_codex_thread_for_resume_manages_subscription(
                 'approvals_reviewer="auto_review"',
             ],
             retain_client=retain_client,
+            model_provider=model_provider,
         )
     )
 
@@ -105,6 +108,7 @@ def test_preload_codex_thread_for_resume_manages_subscription(
                 "permissions": ":danger-full-access",
                 "approvalPolicy": "never",
                 "approvalsReviewer": "auto_review",
+                **({"modelProvider": model_provider} if model_provider is not None else {}),
             },
         )
     ]
@@ -172,6 +176,19 @@ def test_preload_codex_thread_closes_client_on_failure(
         ),
         (
             codex_native_app_server.CodexAppServerResponseError(
+                {
+                    "code": -32600,
+                    "message": (
+                        "invalid paginated history lineage for "
+                        "019e96aa-0be2-7343-8d3b-6f914d60936d: "
+                        "source rollout is not paginated"
+                    ),
+                }
+            ),
+            True,
+        ),
+        (
+            codex_native_app_server.CodexAppServerResponseError(
                 {"code": -32603, "message": "internal error: something unrelated"}
             ),
             False,
@@ -187,7 +204,8 @@ def test_preload_codex_thread_closes_client_on_failure(
 )
 def test_is_unreadable_thread_error(exc: BaseException, expected: bool) -> None:
     """
-    Only codex's thread-store read failure counts as an unreadable thread.
+    Only codex's thread-store read failure and its unpaginated-lineage
+    rejection count as an unreadable thread.
 
     A refused resume (another writer holds the thread) and a plain runtime
     error must keep failing loud rather than silently starting a fresh thread.
@@ -237,7 +255,7 @@ def test_codex_resume_permission_params_repairs_legacy_full_access_profile() -> 
 @pytest.mark.parametrize(
     ("permission_args", "expected_permissions"),
     [
-        ((), {"approvalsReviewer": "auto_review"}),
+        ((), {}),
         (
             ("-a", "on-failure", "-s=read-only"),
             {"approvalPolicy": "on-failure", "sandbox": "read-only"},
@@ -580,3 +598,81 @@ def test_remote_resume_preserves_settings_not_applied_by_preload(args: tuple[str
         thread_id="thread_test",
         remote_url="ws://127.0.0.1:9876",
     ) == [*args, "resume", "--remote", "ws://127.0.0.1:9876", "thread_test"]
+
+
+_CONFIGURED_CODEX_ARGS = (
+    "--model",
+    "test-model",
+    "--sandbox",
+    "danger-full-access",
+    "-c",
+    'approval_policy="never"',
+)
+_PROVIDER_OVERRIDE = ("-c", 'model_provider="test-provider"')
+_SESSION_ARGS = ("--ask-for-approval", "on-request")
+
+
+@pytest.mark.parametrize(
+    ("thread_id", "codex_cli_version", "expected"),
+    [
+        (
+            None,
+            (0, 154, 0),
+            [*_CONFIGURED_CODEX_ARGS, *_PROVIDER_OVERRIDE, *_SESSION_ARGS, "--remote"],
+        ),
+        (
+            "thread_test",
+            (0, 153, 1),
+            [*_CONFIGURED_CODEX_ARGS, *_PROVIDER_OVERRIDE, *_SESSION_ARGS, "resume", "--remote"],
+        ),
+        (
+            "thread_test",
+            (0, 154, 0),
+            ["--model", "test-model", *_PROVIDER_OVERRIDE, "resume", "--remote"],
+        ),
+    ],
+)
+def test_remote_args_lead_with_configured_codex_args(
+    thread_id: str | None,
+    codex_cli_version: tuple[int, int, int],
+    expected: list[str],
+) -> None:
+    """Configured Codex args lead the argv, and a 0.154+ resume drops their permissions."""
+    args = codex_native_app_server.build_codex_remote_args(
+        codex_args=_SESSION_ARGS,
+        thread_id=thread_id,
+        remote_url="ws://127.0.0.1:9876",
+        config_overrides=('model_provider="test-provider"',),
+        codex_cli_version=codex_cli_version,
+        configured_codex_args=_CONFIGURED_CODEX_ARGS,
+    )
+
+    assert args == [*expected, "ws://127.0.0.1:9876", *([thread_id] if thread_id else [])]
+
+
+@pytest.mark.parametrize(
+    ("configured_args", "session_args", "expected"),
+    [
+        (
+            ("--ask-for-approval", "never"),
+            ("--config", "approval_policy=on-request"),
+            {"approvalPolicy": "never"},
+        ),
+        (
+            ("-c", 'sandbox_mode="read-only"'),
+            ("--sandbox", "workspace-write"),
+            {"sandbox": "workspace-write"},
+        ),
+    ],
+    ids=["configured-flag", "session-flag"],
+)
+def test_preload_resolves_configured_and_session_args_like_fresh_argv(
+    configured_args: tuple[str, ...],
+    session_args: tuple[str, ...],
+    expected: dict[str, str],
+) -> None:
+    """As in Codex's fresh-start argv, an explicit flag beats a ``-c`` value from either layer."""
+    assert (
+        codex_native_app_server._codex_resume_permission_params([*configured_args, *session_args])
+        == expected
+    )

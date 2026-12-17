@@ -19,6 +19,7 @@ let queryClient: QueryClient;
 const row = (title: string, pin: string) => ({ title, labels: { [PINNED_LABEL_KEY]: pin } });
 
 beforeEach(() => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
   writePin.mockReset().mockResolvedValue({});
   queryClient = new QueryClient();
   localStorage.clear();
@@ -26,9 +27,16 @@ beforeEach(() => {
   render(<Toaster />);
 });
 
-afterEach(() => {
-  toast.dismiss();
+afterEach(async () => {
+  // Finish Sonner's exit callbacks before the DOM environment is torn down.
+  await act(async () => {
+    toast.dismiss();
+    await vi.runOnlyPendingTimersAsync();
+  });
   cleanup();
+  queryClient.clear();
+  vi.clearAllTimers();
+  vi.useRealTimers();
 });
 
 describe("unpinWithUndo", () => {
@@ -50,6 +58,37 @@ describe("unpinWithUndo", () => {
       pinnedAt: 1700000000123,
     });
     await waitFor(() => expect(screen.queryByText("Unpinned session")).not.toBeInTheDocument());
+  });
+
+  it.each([true, false])("restores the pin position with a family pin: %s", async (familyPin) => {
+    act(() =>
+      unpinWithUndo(queryClient, writePin, "conv_a", {
+        ...row("Group", "1"),
+        family: {
+          id: "family",
+          representative_id: "conv_a",
+          pinned: familyPin,
+          ...(familyPin ? { pinned_at: "2000" } : {}),
+        },
+      }),
+    );
+    await screen.findByText("Unpinned session");
+    queryClient.setQueryData(PINNED_CONVERSATIONS_KEY, {
+      conversations: [
+        {
+          id: "conv_a",
+          ...row("Group", "1"),
+          family: { id: "family", representative_id: "conv_a", pinned: false },
+        },
+      ],
+      filterHonored: true,
+    });
+    act(() => fireEvent.click(screen.getByRole("button", { name: "Undo" })));
+    expect(writePin).toHaveBeenLastCalledWith({
+      id: "conv_a",
+      pinned: true,
+      pinnedAt: familyPin ? 2000 : 1,
+    });
   });
 
   it("offers nothing when the unpin is refused or fails", async () => {
@@ -75,6 +114,20 @@ describe("unpinWithUndo", () => {
   });
 
   it.each([
+    [
+      "older server representative pin",
+      () =>
+        queryClient.setQueryData(PINNED_CONVERSATIONS_KEY, {
+          conversations: [
+            {
+              id: "conv_a",
+              ...row("Group", "2"),
+              family: { id: "family", representative_id: "conv_a", pinned: false },
+            },
+          ],
+          filterHonored: true,
+        }),
+    ],
     [
       "server pinned cache",
       () =>

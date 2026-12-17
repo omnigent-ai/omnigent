@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import contextlib
 import json
 import logging
 import shlex
 import shutil
+import sys
 import threading
 import uuid
+from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -40,17 +45,26 @@ from omnigent.runner.resource_registry import (
     SessionResourceRegistry,
 )
 from omnigent.runner.session_init_protocol import (
+    SESSION_INIT_PAYLOAD_KEY,
+    SESSION_INIT_PROTOCOL_VERSION,
     RunnerSessionInitEnvelope,
     RunnerSessionInitSnapshot,
 )
+from omnigent.runtime.prompt import WORKSPACE_IMAGE_INSTRUCTION
 from omnigent.spec.types import AgentSpec, ExecutorSpec
+from omnigent.stores.conversation_store import CODEX_NATIVE_COLLABORATION_MODE_LABEL_KEY
+from omnigent.terminals import TerminalRegistry
+from tests.budgets import budget
 from tests.runner.conftest import (
     _FakeProcessManager,
     _runner_client,
     _ScriptedHarnessClient,
     _sse,
 )
-from tests.runner.helpers import NullServerClient
+from tests.runner.helpers import NullServerClient, make_test_terminal_instance
+
+# Synthetic id of the session whose Codex bridge a rotated session shares.
+_ROTATED_BRIDGE_ID = "5f1c0a9e7b2d4c36a8e4d1f0b9a72c15"
 
 
 @pytest.mark.asyncio
@@ -347,9 +361,61 @@ async def test_codex_top_level_session_needs_runner_terminal_for_all_session_sha
 
 
 @pytest.mark.asyncio
-async def test_auto_create_codex_terminal_keeps_loop_responsive_during_profile_resolution(
+@pytest.mark.parametrize(
+    ("labels", "expected"),
+    [
+        pytest.param({}, None, id="unlabelled"),
+        pytest.param({codex_native_bridge.CODEX_NATIVE_BRIDGE_ID_LABEL_KEY: ""}, None, id="empty"),
+        pytest.param(
+            {codex_native_bridge.CODEX_NATIVE_BRIDGE_ID_LABEL_KEY: _ROTATED_BRIDGE_ID},
+            _ROTATED_BRIDGE_ID,
+            id="rotated",
+        ),
+    ],
+)
+async def test_codex_native_launch_config_reads_the_bridge_id_label(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    labels: dict[str, str],
+    expected: str | None,
+) -> None:
+    """
+    The launch config carries the session's bridge id label, and nothing without one.
+
+    The executor reads bridge state from the label's directory, so a launch that
+    ignores the label publishes its state where no turn looks. An unlabelled
+    session keeps ``None`` so its bridge stays keyed by the session id.
+    """
+    from omnigent.runner.native.orchestration import _codex_native_launch_config
+
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://ap.example")
+    session_id = "76cbdcbbf84d4149b2a7d7441b6966c1"
+    snapshot = RunnerSessionInitSnapshot(
+        created_at=10, updated_at=11, workspace=str(tmp_path), labels=labels
+    )
+    envelope = RunnerSessionInitEnvelope.model_validate(
+        {
+            "protocol_version": 2,
+            "server_version": "test",
+            "session_id": session_id,
+            "agent_id": "agent_codex",
+            "snapshot": snapshot.model_dump(mode="json"),
+        }
+    )
+
+    config = await _codex_native_launch_config(
+        session_id=session_id, server_client=None, session_init=envelope
+    )
+
+    assert config.bridge_id == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dependency", ["launch-routing", "gateway-host"])
+async def test_auto_create_codex_terminal_keeps_loop_responsive_during_credential_resolution(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    dependency: str,
 ) -> None:
     """A blocking builder dependency must not stop the runner's event loop."""
     import omnigent.harnesses.codex_native.app_server as codex_app_mod
@@ -359,10 +425,25 @@ async def test_auto_create_codex_terminal_keeps_loop_responsive_during_profile_r
     lookup_release = threading.Event()
     loop_progressed: list[bool] = []
 
-    def resolve_host(profile: str | None) -> None:
-        assert profile == "test-profile"
+    def wait_for_loop() -> None:
         loop.call_soon_threadsafe(lookup_started.set)
         loop_progressed.append(lookup_release.wait(timeout=1.0))
+
+    def resolve_host(profile: str | None) -> None:
+        assert profile == "test-profile"
+        if dependency == "gateway-host":
+            wait_for_loop()
+
+    launch_resolutions = 0
+
+    def resolve_launch(
+        *, model: str | None, spec: Any = None, terminal_launch_args: Any = ()
+    ) -> codex_app_mod.NativeCodexLaunch:
+        nonlocal launch_resolutions
+        launch_resolutions += 1
+        if dependency == "launch-routing" and launch_resolutions == 1:
+            wait_for_loop()
+        return codex_app_mod.NativeCodexLaunch([], model, "test-profile")
 
     monkeypatch.setattr(codex_native_bridge, "_BRIDGE_ROOT", tmp_path / "codex-bridge")
     monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(tmp_path))
@@ -380,13 +461,7 @@ async def test_auto_create_codex_terminal_keeps_loop_responsive_during_profile_r
     monkeypatch.setattr(codex_app_mod, "_find_codex_cli", lambda: "codex")
     monkeypatch.setattr(codex_app_mod, "_clean_codex_env", dict)
     monkeypatch.setattr(codex_app_mod, "_databricks_gateway_host", resolve_host)
-    monkeypatch.setattr(
-        codex_app_mod,
-        "resolve_native_codex_launch",
-        lambda *, model, spec=None, terminal_launch_args=(): codex_app_mod.NativeCodexLaunch(
-            [], model, "test-profile"
-        ),
-    )
+    monkeypatch.setattr(codex_app_mod, "resolve_native_codex_launch", resolve_launch)
 
     task = asyncio.create_task(
         _auto_create_codex_terminal(
@@ -405,20 +480,74 @@ async def test_auto_create_codex_terminal_keeps_loop_responsive_during_profile_r
         lookup_release.set()
         await asyncio.gather(task, return_exceptions=True)
 
-    assert loop_progressed == [True], "profile resolution blocked the runner's event loop"
+    assert loop_progressed == [True], f"{dependency} resolution blocked the runner's event loop"
+
+
+_FULL_ACCESS_ARGS = ["--sandbox", "danger-full-access", "--ask-for-approval", "never"]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("version", "permission_args", "retain_subscription"),
+    (
+        "version",
+        "permission_args",
+        "retain_subscription",
+        "cancel_launch",
+        "use_envelope",
+        "provider_profile",
+        "codex_args_only",
+        "app_server_version",
+    ),
     [
-        ((0, 153, 1), ["--config", "approval_policy=on-request"], False),
-        ((0, 154, 0), [], True),
-        (None, [], True),
+        pytest.param(
+            version,
+            permission_args,
+            retain_subscription,
+            cancel_launch,
+            use_envelope,
+            None,
+            False,
+            version if version is None else (0, 153, 1),
+            id=f"{version}-{'cancel' if cancel_launch else 'launch'}-"
+            f"{'envelope' if use_envelope else 'legacy'}",
+        )
+        for version, permission_args, retain_subscription in [
+            ((0, 153, 1), ["--config", "approval_policy=on-request"], False),
+            ((0, 154, 0), [], True),
+            (None, [], True),
+        ]
+        for cancel_launch in (False, True)
+        for use_envelope in (False, True)
+    ]
+    + [
+        pytest.param(
+            (0, 154, 0),
+            [],
+            True,
+            False,
+            True,
+            "configured-workspace",
+            False,
+            (0, 153, 1),
+            id="configured-provider",
+        ),
+        pytest.param(
+            (0, 154, 0), [], True, False, True, None, True, (0, 154, 0), id="configured-codex-args"
+        ),
+        pytest.param(
+            (0, 153, 1),
+            ["--config", "approval_policy=on-request"],
+            False,
+            False,
+            True,
+            None,
+            False,
+            (0, 154, 0),
+            id="older-wrapper-newer-app-server",
+        ),
     ],
 )
-@pytest.mark.parametrize("cancel_launch", [False, True])
-@pytest.mark.parametrize("use_envelope", [False, True], ids=["legacy", "envelope"])
+@pytest.mark.parametrize("rotated", [False, True], ids=["session-dir", "label-dir"])
 async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -427,6 +556,10 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
     retain_subscription: bool,
     cancel_launch: bool,
     use_envelope: bool,
+    rotated: bool,
+    provider_profile: str | None,
+    codex_args_only: bool,
+    app_server_version: tuple[int, int, int] | None,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """
@@ -440,6 +573,10 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
     this regresses, the CLI falls back into split ownership or loses user
     pass-through flags on resume.
 
+    A session the forwarder rotated onto carries a bridge id label naming another
+    session. The executor reads bridge state from that label's directory, so the
+    relaunch must publish there and leave its own id's directory untouched.
+
     :param tmp_path: Temporary directory for isolated bridge state.
     :param monkeypatch: Pytest monkeypatch fixture.
     :returns: None.
@@ -447,6 +584,7 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
     import omnigent.harness_startup_config as startup_config_mod
     import omnigent.harnesses.codex_native.app_server as codex_app_mod
     from omnigent.runner import app as runner_app_mod
+    from omnigent.runner.native import orchestration
 
     session_id = "76cbdcbbf84d4149b2a7d7441b6966c1"
     thread_id = "019e96aa-0be2-7343-8d3b-6f914d60936b"
@@ -462,10 +600,20 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
     )
     caplog.set_level(logging.INFO, logger="omnigent.runner.app")
     caplog.set_level(logging.INFO, logger="omnigent.runner.native.orchestration")
-    bridge_dir = codex_native_bridge.bridge_dir_for_bridge_id(session_id)
+    bridge_id = _ROTATED_BRIDGE_ID if rotated else session_id
+    bridge_dir = codex_native_bridge.bridge_dir_for_bridge_id(bridge_id)
+    session_dir = codex_native_bridge.bridge_dir_for_bridge_id(session_id)
+    session_labels: dict[str, str] = (
+        {codex_native_bridge.CODEX_NATIVE_BRIDGE_ID_LABEL_KEY: bridge_id} if rotated else {}
+    )
+    plan_mode = provider_profile is not None
+    plan_rejected = plan_mode and rotated
+    if plan_mode:
+        session_labels[CODEX_NATIVE_COLLABORATION_MODE_LABEL_KEY] = "plan"
     launch_snapshot = RunnerSessionInitSnapshot(
         created_at=10,
         updated_at=11,
+        labels=session_labels,
         terminal_launch_args=["--config", "approval_policy=on-request"],
         model_override="gpt-5.4-mini",
         reasoning_effort="high",
@@ -532,11 +680,24 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
                 request=httpx.Request("GET", url),
             )
 
+    relay_ready = False
+
+    async def _ensure_relay(sid: str, **kwargs: Any) -> None:
+        nonlocal relay_ready
+        assert sid == session_id
+        assert kwargs == {
+            "explicit_bridge_dir": bridge_dir,
+            "await_notify": False,
+            "memory_suppressed": False,
+        }
+        relay_ready = True
+
     class _FakeCodexAppServer:
         """Minimal app-server object used by ``codex_terminal_env``."""
 
         codex_path = "/opt/codex/bin/codex"
-        codex_cli_version = version
+        # Known wrappers can differ; unknown versions retain the server's fallback.
+        codex_cli_version = app_server_version
 
         def __init__(self) -> None:
             """:returns: None."""
@@ -555,6 +716,7 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
                 "Codex resume rollout must be synthesized in app-server CODEX_HOME "
                 "before app-server start"
             )
+            assert relay_ready, "MCP relay must precede app-server startup"
             self.started = True
 
         async def close(self) -> None:
@@ -568,7 +730,9 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
 
     def _recording_resolve_launch(**kwargs: Any) -> codex_app_mod.NativeCodexLaunch:
         resolve_calls.append(kwargs)
-        return real_resolve_launch(**kwargs)
+        return replace(
+            real_resolve_launch(**kwargs), profile=provider_profile, config_overrides=[]
+        )
 
     monkeypatch.setattr(codex_app_mod, "resolve_native_codex_launch", _recording_resolve_launch)
 
@@ -621,7 +785,7 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
     retained_client = _RetainedClient()
     launched_specs: list[Any] = []
 
-    class _FakeResourceRegistry:
+    class _FakeResourceRegistry(SessionResourceRegistry):
         """Resource registry that records the launched terminal spec."""
 
         async def launch_auxiliary_terminal(
@@ -652,6 +816,9 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
             assert effort_calls == [(thread_id, "high", None)], (
                 "settings controls must not see the bridge until resume effort is applied"
             )
+            assert plan_calls == (
+                [(thread_id, "gpt-5.4-mini", "high", None)] if plan_mode else []
+            ), "a resumed Plan-mode thread must be back in Plan before the bridge is published"
             preloaded_state = codex_native_bridge.read_bridge_state(bridge_dir)
             assert preloaded_state is not None
             assert preloaded_state.thread_id == thread_id
@@ -667,8 +834,9 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
 
     published_events: list[dict[str, Any]] = []
     forward_calls: list[dict[str, Any]] = []
-    preload_calls: list[tuple[str, str, list[str] | None]] = []
+    preload_calls: list[tuple[str, str, list[str] | None, str | None]] = []
     effort_calls: list[tuple[str, str, object]] = []
+    plan_calls: list[tuple[str, str, str | None, object]] = []
 
     async def _fake_apply_effort(
         transport: str, loaded_thread_id: str, effort: str, **kwargs: Any
@@ -677,6 +845,16 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
             (loaded_thread_id, effort, codex_native_bridge.read_bridge_state(bridge_dir))
         )
 
+    async def _fake_apply_collaboration_mode(
+        transport: str, loaded_thread_id: str, mode: str, *, model: str, effort: str | None
+    ) -> None:
+        assert mode == "plan"
+        plan_calls.append(
+            (loaded_thread_id, model, effort, codex_native_bridge.read_bridge_state(bridge_dir))
+        )
+        if plan_rejected:
+            raise RuntimeError("Plan settings update rejected")
+
     async def _fake_preload_thread(
         transport: str,
         loaded_thread_id: str,
@@ -684,6 +862,8 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
         terminal_launch_args: list[str] | None = None,
         retain_client: bool = False,
         cwd: Path | None = None,
+        model_provider: str | None = None,
+        rollout_path: Path | None = None,
     ) -> Any:
         """
         Record preloading of the known Codex thread.
@@ -692,11 +872,12 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
         :param loaded_thread_id: Thread id passed to ``thread/resume``.
         :returns: None.
         """
+        assert relay_ready, "MCP relay must precede thread resume"
         assert codex_native_bridge.read_bridge_state(bridge_dir) is None, (
             "stale bridge state must be cleared until the new app-server has "
             "loaded the resume thread"
         )
-        preload_calls.append((transport, loaded_thread_id, terminal_launch_args))
+        preload_calls.append((transport, loaded_thread_id, terminal_launch_args, model_provider))
         assert isinstance(cwd, Path)
         assert retain_client is retain_subscription
         return retained_client if retain_client else None
@@ -718,17 +899,39 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
     monkeypatch.setattr(codex_app_mod, "CodexAppServerClient", _UnexpectedDiscoveryClient)
     monkeypatch.setattr(codex_app_mod, "preload_codex_thread_for_resume", _fake_preload_thread)
     monkeypatch.setattr(codex_app_mod, "apply_codex_thread_effort", _fake_apply_effort)
+    monkeypatch.setattr(
+        codex_app_mod, "apply_codex_thread_collaboration_mode", _fake_apply_collaboration_mode
+    )
     monkeypatch.setattr(runner_app_mod, "_codex_forward_known_thread", _fake_forward_known_thread)
+    wrapper_prefix = ["--", "MODE=test", "launcher", "--sandbox", "wrapper-only", "codex", "--"]
+    wrapper_codex_args = ["-c", 'approvals_reviewer="auto_review"', "--no-alt-screen"]
+    configured_args = (
+        list(_FULL_ACCESS_ARGS) if codex_args_only else [*wrapper_prefix, *wrapper_codex_args]
+    )
+    harness_override = {"args": configured_args} if codex_args_only else {"command": "env"}
     monkeypatch.setattr(
         startup_config_mod,
         "resolve_harness_config",
-        lambda _cfg: (None, {"codex-native": {"command": "codex-wrapper"}}),
+        lambda _cfg: (None, {"codex-native": harness_override}),
     )
     monkeypatch.setattr(
         startup_config_mod,
         "resolve_harness_args",
-        lambda _harness, args, *, cfg: ["codex", "--", *args],
+        lambda _harness, args, *, cfg: [*configured_args, *args],
     )
+    import omnigent.inner.codex_executor as codex_executor_mod
+
+    monkeypatch.setattr(codex_executor_mod, "_find_codex_cli", lambda: app_server.codex_path)
+    wrapper_probes: list[tuple[str, ...]] = []
+
+    async def _fake_codex_cli_version(*argv: str) -> tuple[int, int, int] | None:
+        if argv == (app_server.codex_path,):
+            return app_server.codex_cli_version
+        assert argv == ("env", *configured_args), f"unexpected version probe: {argv!r}"
+        wrapper_probes.append(argv)
+        return version
+
+    monkeypatch.setattr(codex_executor_mod, "_codex_cli_version", _fake_codex_cli_version)
 
     agent_spec = AgentSpec(
         spec_version=1,
@@ -739,10 +942,24 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
             config={"harness": "codex-native", "model": "gpt-5-default"},
         ),
     )
+    subagent_router, turn_router = object(), object()
+    monkeypatch.setattr(
+        orchestration,
+        "_start_subagent_router_for_native_session",
+        lambda *args, **kwargs: (None, subagent_router),
+    )
+    monkeypatch.setattr(
+        orchestration,
+        "_start_turn_router_for_native_session",
+        lambda *args, **kwargs: turn_router,
+    )
+    stop_subagent_router, stop_turn_router = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(orchestration, "_shutdown_session_router_async", stop_subagent_router)
+    monkeypatch.setattr(orchestration, "_shutdown_session_turn_router_async", stop_turn_router)
 
     try:
-        if cancel_launch:
-            with pytest.raises(asyncio.CancelledError):
+        if cancel_launch or plan_rejected:
+            with pytest.raises(RuntimeError if plan_rejected else asyncio.CancelledError):
                 await _auto_create_codex_terminal(
                     session_id,
                     _FakeResourceRegistry(),  # type: ignore[arg-type]
@@ -750,11 +967,21 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
                     agent_spec=agent_spec,
                     server_client=_SnapshotServerClient(),  # type: ignore[arg-type]
                     session_init=session_init,
+                    ensure_comment_relay=_ensure_relay,
                 )
             assert retained_client.closed is retain_subscription
             assert app_server.closed
             assert not forward_calls
             assert session_id not in runner_app_mod._AUTO_CODEX_APP_SERVERS
+            stop_subagent_router.assert_awaited_once_with(session_id, subagent_router)
+            stop_turn_router.assert_awaited_once_with(session_id, turn_router)
+            if plan_rejected:
+                assert codex_native_bridge.read_bridge_state(bridge_dir) is None
+                failure = codex_native_bridge.read_bridge_startup_failure(bridge_dir)
+                assert failure is not None and failure.code == "codex_plan_mode_failed"
+                assert not launched_specs
+            if rotated:
+                assert not session_dir.exists()
             return
         terminal_view = await _auto_create_codex_terminal(
             session_id,
@@ -763,22 +990,29 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
             agent_spec=agent_spec,
             server_client=_SnapshotServerClient(),  # type: ignore[arg-type]
             session_init=session_init,
+            ensure_comment_relay=_ensure_relay,
         )
         await asyncio.sleep(0)
+        remembered_dir = orchestration._AUTO_CODEX_BRIDGE_DIRS.get(session_id)
     finally:
         runner_app_mod._AUTO_CODEX_APP_SERVERS.pop(session_id, None)
+        orchestration._AUTO_CODEX_BRIDGE_DIRS.pop(session_id, None)
 
     assert terminal_view.id == "terminal_codex_main"
     assert app_server.started is True
-    expected_codex_home = codex_native_bridge.codex_home_for_bridge_dir(
-        codex_native_bridge.bridge_dir_for_bridge_id(session_id)
-    )
+    expected_codex_home = codex_native_bridge.codex_home_for_bridge_dir(bridge_dir)
     assert app_server.codex_home == expected_codex_home
+    # The terminal-reuse check reads the app-server's stop record from this directory.
+    assert remembered_dir == bridge_dir
+    if rotated:
+        assert not session_dir.exists()
     assert build_calls[0]["model"] == "gpt-5.4-mini"
     assert build_calls[0]["cwd"] == tmp_path / "workspace"
     assert build_calls[0]["trust_project"] is True
     assert build_calls[0]["reconcile_process_registry"] is False
-    assert build_calls[0]["developer_instructions"] == "Be a concise, careful coding assistant."
+    assert build_calls[0]["developer_instructions"] == (
+        f"Be a concise, careful coding assistant.\n\n{WORKSPACE_IMAGE_INSTRUCTION}"
+    )
     # Persisted pass-through args must reach launch resolution (--profile layering).
     assert resolve_calls and all(
         call["terminal_launch_args"] == ["--config", "approval_policy=on-request"]
@@ -786,11 +1020,21 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
     )
     assert len(launched_specs) == 1
     launched = launched_specs[0]
-    assert launched.command == "codex-wrapper"
+    expected_command = app_server.codex_path if codex_args_only else "env"
+    assert launched.command == expected_command
+    assert wrapper_probes == ([] if codex_args_only else [("env", *configured_args)])
     # Older TUIs still need permission flags; Codex 0.154+ rejects them.
+    if codex_args_only:
+        expected_prefix = []
+        preload_config_args = _FULL_ACCESS_ARGS
+    elif retain_subscription:
+        expected_prefix = [*wrapper_prefix, "--no-alt-screen"]
+        preload_config_args = wrapper_codex_args
+    else:
+        expected_prefix = configured_args
+        preload_config_args = []
     assert launched.args == [
-        "codex",
-        "--",
+        *expected_prefix,
         "-c",
         "check_for_update_on_startup=false",
         "--dangerously-bypass-hook-trust",
@@ -815,7 +1059,7 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
     ]
     assert len(launch_events) == 1
     assert launch_events[0].session_id == session_id
-    assert launch_events[0].attributes["command"] == "codex-wrapper"
+    assert launch_events[0].attributes["command"] == expected_command
     assert launch_events[0].attributes["resume"] is True
     from omnigent.harnesses.codex_native.launch_args import redact_codex_launch_args
 
@@ -829,7 +1073,12 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
         (
             app_server.listen_url,
             thread_id,
-            ["--config", "approval_policy=on-request"],
+            [
+                *preload_config_args,
+                "--config",
+                "approval_policy=on-request",
+            ],
+            "omnigent_databricks" if provider_profile else None,
         )
     ]
     assert published_events[0]["type"] == "session.resource.created"
@@ -840,6 +1089,10 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
     del forward_calls[0]["subagent_router"]
     assert "turn_router" in forward_calls[0]
     del forward_calls[0]["turn_router"]
+    # A thread the forwarder later starts gets a TUI on this launch's app-server.
+    relaunch_terminal = forward_calls[0].pop("relaunch_terminal")
+    assert relaunch_terminal.func is orchestration._relaunch_codex_native_tui_on_thread
+    assert relaunch_terminal.keywords["app_server"] is app_server
     assert forward_calls == [
         {
             "session_id": session_id,
@@ -859,11 +1112,24 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
     # Codex executor starts turns with the runner process's own cwd, so
     # web-driven shell tools run from the wrong directory.
     assert bridge_state.cwd == str(tmp_path / "workspace")
+    # The harness spawned for this session finds that state: it reads the
+    # directory its own spawn env names, derived from the same labels.
+    spawn_env = await orchestration._resolve_native_spawn_env(
+        "codex-native",
+        session_id,
+        server_client=cast(httpx.AsyncClient, NullServerClient()),
+        optional_labels=session_labels,
+    )
+    assert spawn_env is not None
+    executor_dir = Path(spawn_env[codex_native_bridge.CODEX_NATIVE_BRIDGE_DIR_ENV_VAR])
+    assert codex_native_bridge.read_bridge_state(executor_dir) == bridge_state
     # Resume state is published before the configured wrapper starts, so the
     # executor never needs a startup-timeout marker for this path.
     assert codex_native_bridge.read_bridge_startup_timeout(bridge_dir) is None
-    assert "bridge state is preloaded" in caplog.text
-    assert "no bridge-state wait extension is needed" in caplog.text
+    if not codex_args_only:
+        assert "bridge state is preloaded" in caplog.text
+        assert "no bridge-state wait extension is needed" in caplog.text
+        assert ("reported no Codex version" in caplog.text) is (version is None)
 
 
 @pytest.mark.asyncio
@@ -1051,7 +1317,7 @@ async def test_auto_create_codex_terminal_fork_clones_rollout_and_resumes(
 
     launched_specs: list[Any] = []
 
-    class _FakeResourceRegistry:
+    class _FakeResourceRegistry(SessionResourceRegistry):
         """Resource registry that records the launched terminal spec."""
 
         async def launch_auxiliary_terminal(
@@ -1093,6 +1359,8 @@ async def test_auto_create_codex_terminal_fork_clones_rollout_and_resumes(
         terminal_launch_args: list[str] | None = None,
         retain_client: bool = False,
         cwd: Path | None = None,
+        model_provider: str | None = None,
+        rollout_path: Path | None = None,
     ) -> None:
         """
         Record preloading of the cloned Codex thread.
@@ -1104,7 +1372,7 @@ async def test_auto_create_codex_terminal_fork_clones_rollout_and_resumes(
         assert codex_native_bridge.read_bridge_state(bridge_dir) is None, (
             "fork-resume must not expose stale bridge state before preload"
         )
-        assert terminal_launch_args is None
+        assert terminal_launch_args == []
         preload_calls.append((transport, loaded_thread_id))
 
     async def _fake_forward_known_thread(**kwargs: Any) -> None:
@@ -1171,23 +1439,26 @@ async def test_auto_create_codex_terminal_fork_clones_rollout_and_resumes(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "source_thread",
-    [None, "019e96aa-0be2-7343-8d3b-6f914d60936b"],
-    ids=["sdk-source", "missing-codex-rollout"],
+    ("source_thread", "forked"),
+    [(None, True), ("019e96aa-0be2-7343-8d3b-6f914d60936b", True), (None, False)],
+    ids=["sdk-source", "missing-codex-rollout", "cli-import"],
 )
 async def test_auto_create_codex_terminal_fork_builds_rollout_from_items_and_resumes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     source_thread: str | None,
+    forked: bool,
 ) -> None:
-    """A forked codex clone builds from items when its source rollout is unavailable.
+    """A carry-history codex session builds from items when no source rollout exists.
 
-    This covers both a non-Codex source with no source thread id and an imported
-    Codex source whose rollout lives outside Omnigent's private ``CODEX_HOME``.
+    This covers a non-Codex source with no source thread id, an imported Codex
+    source whose rollout lives outside Omnigent's private ``CODEX_HOME``, and a
+    ``session import`` copy that has import labels but no fork source.
 
     :param tmp_path: Temporary directory for isolated bridge state.
     :param monkeypatch: Pytest monkeypatch fixture.
     :param source_thread: Optional unavailable source Codex thread id.
+    :param forked: Whether the session is a fork clone or a CLI import copy.
     :returns: None.
     """
     import omnigent.harnesses.codex_native.app_server as codex_app_mod
@@ -1197,6 +1468,7 @@ async def test_auto_create_codex_terminal_fork_builds_rollout_from_items_and_res
         codex_home_for_bridge_dir,
     )
     from omnigent.runner import app as runner_app_mod
+    from omnigent.session_import.models import IMPORT_SOURCE_LABEL_KEY
     from omnigent.stores.conversation_store import (
         FORK_CARRY_HISTORY_LABEL_KEY,
         FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
@@ -1244,10 +1516,11 @@ async def test_auto_create_codex_terminal_fork_builds_rollout_from_items_and_res
                     "include_usage": "false",
                     "include_live_status": "false",
                 }
-                labels = {
-                    FORK_SOURCE_LABEL_KEY: source_id,
-                    FORK_CARRY_HISTORY_LABEL_KEY: "1",
-                }
+                labels = {FORK_CARRY_HISTORY_LABEL_KEY: "1"}
+                if forked:
+                    labels[FORK_SOURCE_LABEL_KEY] = source_id
+                else:
+                    labels[IMPORT_SOURCE_LABEL_KEY] = "codex"
                 if source_thread is not None:
                     labels[FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY] = source_thread
                 return httpx.Response(
@@ -1343,7 +1616,7 @@ async def test_auto_create_codex_terminal_fork_builds_rollout_from_items_and_res
 
     launched_specs: list[Any] = []
 
-    class _FakeResourceRegistry:
+    class _FakeResourceRegistry(SessionResourceRegistry):
         """Resource registry that records the launched terminal spec."""
 
         async def launch_auxiliary_terminal(
@@ -1385,9 +1658,11 @@ async def test_auto_create_codex_terminal_fork_builds_rollout_from_items_and_res
         terminal_launch_args: list[str] | None = None,
         retain_client: bool = False,
         cwd: Path | None = None,
+        model_provider: str | None = None,
+        rollout_path: Path | None = None,
     ) -> None:
         """:param transport: App-server URL. :param loaded_thread_id: Resumed thread."""
-        assert terminal_launch_args is None
+        assert terminal_launch_args == []
         preload_calls.append((transport, loaded_thread_id))
 
     async def _fake_forward_known_thread(**kwargs: Any) -> None:
@@ -1470,7 +1745,8 @@ async def test_auto_create_codex_terminal_uses_worktree_workspace_not_bundle_dir
     reports a worktree workspace that differs from BOTH the runner env var
     and the ResolvedSpec bundle dir. The launched Codex app-server's
     ``cwd`` must be the worktree. If reverted, ``cwd`` would be the bundle
-    dir and the ``cwd == worktree`` assertion fails.
+    dir and the ``cwd == worktree`` assertion fails. A Plan-labelled launch
+    must hand the discovery forwarder the switch to Plan mode.
 
     :param tmp_path: Temporary directory for isolated bridge/workspace state.
     :param monkeypatch: Pytest monkeypatch fixture.
@@ -1538,6 +1814,7 @@ async def test_auto_create_codex_terminal_uses_worktree_workspace_not_bundle_dir
                     "terminal_launch_args": None,
                     "model_override": None,
                     "external_session_id": None,
+                    "labels": {CODEX_NATIVE_COLLABORATION_MODE_LABEL_KEY: "plan"},
                 },
                 request=httpx.Request("GET", url),
             )
@@ -1613,7 +1890,7 @@ async def test_auto_create_codex_terminal_uses_worktree_workspace_not_bundle_dir
 
     launch_captured: dict[str, Any] = {}
 
-    class _FakeResourceRegistry:
+    class _FakeResourceRegistry(SessionResourceRegistry):
         """Resource registry that records the launched terminal spec."""
 
         async def launch_auxiliary_terminal(
@@ -1727,7 +2004,9 @@ async def test_auto_create_codex_terminal_uses_worktree_workspace_not_bundle_dir
         "mean the session snapshot workspace was ignored."
     )
     assert build_calls[0]["cwd"] != bundle_dir.resolve()  # never the spec-bundle dir
-    assert build_calls[0]["developer_instructions"] == "Be a concise, careful coding assistant."
+    assert build_calls[0]["developer_instructions"] == (
+        f"Be a concise, careful coding assistant.\n\n{WORKSPACE_IMAGE_INSTRUCTION}"
+    )
 
     # Sandbox-override regression: the launched Codex terminal must inherit
     # the agent's sandbox: none rather than falling back to the platform
@@ -1747,6 +2026,235 @@ async def test_auto_create_codex_terminal_uses_worktree_workspace_not_bundle_dir
         "--dangerously-bypass-hook-trust",
     ]
 
+    apply_mode = AsyncMock()
+    monkeypatch.setattr(codex_app_mod, "apply_codex_thread_collaboration_mode", apply_mode)
+    await discover_kwargs["apply_plan_mode"]("thread_new")
+    apply_mode.assert_awaited_once_with(
+        discover_kwargs["codex_ws_url"], "thread_new", "plan", model="gpt-5-default", effort=None
+    )
+
+
+@pytest.mark.asyncio
+async def test_auto_create_codex_terminal_fresh_launch_loads_relaunch_graph(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A fresh Codex launch loads the module graph a later relaunch needs.
+
+    The runner process is long-lived and upgraded in place. A resume/fork
+    relaunch that imports a module for the first time after the files on
+    disk changed pulls NEW code into the OLD process and dies on names the
+    old graph lacks (ImportError at launch). Loading the graph on the first
+    launch — which takes no resume branch — keeps the relaunch on modules
+    the process already holds.
+
+    :param tmp_path: Temporary directory for isolated bridge state.
+    :param monkeypatch: Pytest monkeypatch fixture.
+    :returns: None.
+    """
+    import omnigent.harness_startup_config as startup_config_mod
+    import omnigent.harnesses.codex_native.app_server as codex_app_mod
+    from omnigent.runner import app as runner_app_mod
+
+    session_id = "3f5b8d1e2a4c6b7d8e9f0a1b2c3d4e5f"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setattr(codex_native_bridge, "_BRIDGE_ROOT", tmp_path / "codex-bridge")
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(workspace))
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://ap.example")
+    monkeypatch.delenv("DATABRICKS_CONFIG_PROFILE", raising=False)
+    monkeypatch.setattr("omnigent.runner._entry._make_auth_token_factory", lambda: None)
+
+    class _FreshSnapshotClient:
+        """Server client whose snapshot describes a brand-new session."""
+
+        async def get(self, url: str, **kwargs: Any) -> httpx.Response:
+            """
+            Return a session snapshot with no native thread to resume.
+
+            :param url: Request path, e.g.
+                ``"/v1/sessions/3f5b8d1e2a4c6b7d8e9f0a1b2c3d4e5f"``.
+            :param kwargs: Request keyword arguments.
+            :returns: HTTP 200 response carrying a fresh launch config.
+            """
+            del kwargs
+            assert url == f"/v1/sessions/{session_id}"
+            return httpx.Response(
+                200,
+                json={
+                    "workspace": str(workspace),
+                    "terminal_launch_args": None,
+                    "model_override": None,
+                    "external_session_id": None,
+                },
+                request=httpx.Request("GET", url),
+            )
+
+    class _FakeCodexAppServer:
+        """Minimal app-server object used by ``codex_terminal_env``."""
+
+        codex_path = "/opt/codex/bin/codex"
+        codex_cli_version: tuple[int, int, int] | None = None
+
+        def __init__(self) -> None:
+            """:returns: None."""
+            self.env = {"OPENAI_API_KEY": "sk-test"}
+            self.codex_home = tmp_path / "codex-home"
+            self.listen_url: str | None = None
+            self.config_overrides: list[str] = []
+
+        async def start(self) -> None:
+            """:returns: None."""
+
+        async def close(self) -> None:
+            """:returns: None."""
+
+    app_server = _FakeCodexAppServer()
+
+    class _FakeDiscoveryClient:
+        """App-server client for the fresh-thread discovery path."""
+
+        def __init__(self, *, ws_url: str, client_name: str) -> None:
+            """
+            :param ws_url: App-server WebSocket URL.
+            :param client_name: JSON-RPC client name.
+            """
+            self.ws_url = ws_url
+            self.client_name = client_name
+
+        async def connect(self) -> None:
+            """:returns: None."""
+
+        async def close(self) -> None:
+            """:returns: None."""
+
+    class _FakeResourceRegistry(SessionResourceRegistry):
+        """Resource registry that accepts the launched terminal."""
+
+        async def launch_auxiliary_terminal(self, **kwargs: Any) -> SessionResourceView:
+            """
+            Return a terminal resource view for the launch.
+
+            :param kwargs: Launch keyword arguments.
+            :returns: Terminal resource view.
+            """
+            return SessionResourceView(
+                id="terminal_codex_main",
+                type="terminal",
+                session_id=kwargs["session_id"],
+                name="Codex",
+            )
+
+    async def _fake_discover_thread_and_forward(**kwargs: Any) -> None:
+        """
+        Stand in for the fresh-session discovery forwarder.
+
+        :param kwargs: Forwarder keyword arguments.
+        :returns: None.
+        """
+        del kwargs
+
+    monkeypatch.setattr(codex_app_mod, "build_codex_native_server", lambda **kwargs: app_server)
+    monkeypatch.setattr(codex_app_mod, "CodexAppServerClient", _FakeDiscoveryClient)
+    monkeypatch.setattr(
+        runner_app_mod,
+        "_codex_discover_thread_and_forward",
+        _fake_discover_thread_and_forward,
+    )
+    monkeypatch.setattr(
+        startup_config_mod,
+        "resolve_harness_config",
+        lambda _cfg: (None, {}),
+    )
+    monkeypatch.setattr(
+        startup_config_mod,
+        "resolve_harness_args",
+        lambda _harness, args, *, cfg: list(args),
+    )
+    agent_spec = AgentSpec(
+        spec_version=1,
+        name="codex",
+        executor=ExecutorSpec(
+            type="omnigent",
+            config={"harness": "codex-native", "model": "gpt-5-default"},
+        ),
+    )
+
+    main_module_name = "omnigent.harnesses.codex_native.main"
+    codex_native_pkg = sys.modules["omnigent.harnesses.codex_native"]
+    original_module = sys.modules.pop(main_module_name, None)
+    original_attr = codex_native_pkg.__dict__.get("main")
+    try:
+        await _auto_create_codex_terminal(
+            session_id,
+            _FakeResourceRegistry(),  # type: ignore[arg-type]
+            lambda _sid, _event: None,
+            agent_spec=agent_spec,
+            server_client=_FreshSnapshotClient(),  # type: ignore[arg-type]
+        )
+        assert main_module_name in sys.modules, (
+            "a fresh Codex launch must load the resume/fork module graph so a "
+            "relaunch after an in-place upgrade never imports new code"
+        )
+    finally:
+        sys.modules.pop(main_module_name, None)
+        if original_module is not None:
+            sys.modules[main_module_name] = original_module
+        if original_attr is not None:
+            codex_native_pkg.__dict__["main"] = original_attr
+        else:
+            codex_native_pkg.__dict__.pop("main", None)
+        runner_app_mod._AUTO_CODEX_APP_SERVERS.pop(session_id, None)
+
+
+def test_auto_create_codex_terminal_imports_branch_codex_native_modules_at_entry() -> None:
+    """Every codex_native module the function imports loads unconditionally.
+
+    A branch-local import can fire for the first time on a relaunch; after an
+    in-place upgrade that pulls NEW files into the OLD process (ImportError
+    on names the old graph lacks). A function-level import runs on the first
+    launch, so the relaunch reuses modules the process already holds.
+
+    :returns: None.
+    """
+    import omnigent.runner.native.orchestration as orchestration_mod
+
+    source = Path(cast(str, orchestration_mod.__file__)).read_text()
+    tree = ast.parse(source)
+    fn = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "_auto_create_codex_terminal"
+    )
+    entry_modules: set[str] = set()
+    for stmt in fn.body:
+        if isinstance(stmt, ast.ImportFrom) and stmt.module:
+            entry_modules.add(stmt.module)
+        elif isinstance(stmt, ast.Import):
+            entry_modules.update(alias.name for alias in stmt.names)
+    entry_imports = {
+        id(stmt) for stmt in fn.body if isinstance(stmt, (ast.Import, ast.ImportFrom))
+    }
+    branch_modules: set[str] = set()
+    for node in ast.walk(fn):
+        if id(node) in entry_imports:
+            continue
+        if isinstance(node, ast.ImportFrom) and node.module:
+            if node.module.startswith("omnigent.harnesses.codex_native"):
+                branch_modules.add(node.module)
+        elif isinstance(node, ast.Import):
+            branch_modules.update(
+                alias.name
+                for alias in node.names
+                if alias.name.startswith("omnigent.harnesses.codex_native")
+            )
+    missing = branch_modules - entry_modules
+    assert not missing, (
+        "codex_native modules imported only inside branches of "
+        f"_auto_create_codex_terminal: {sorted(missing)}; a relaunch after an "
+        "in-place upgrade would import them into the old process for the first time"
+    )
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
@@ -1757,14 +2265,16 @@ async def test_auto_create_codex_terminal_uses_worktree_workspace_not_bundle_dir
         pytest.param(False, True, id="login-required"),
     ],
 )
+@pytest.mark.parametrize("rotated", [False, True], ids=["session-dir", "label-dir"])
 async def test_auto_create_codex_terminal_starts_relay_at_session_creation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     marker_write_fails: bool,
     login_required: bool,
+    rotated: bool,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """The tool relay is started at session creation, non-blocking.
+    """The first MCP tool list sees the relay without waiting for a notification.
 
     Root-cause fix for the ~30s first-turn stall: the relay (which writes
     ``tool_relay.json`` codex reads via serve-mcp) must be started when the
@@ -1774,11 +2284,15 @@ async def test_auto_create_codex_terminal_starts_relay_at_session_creation(
     on codex's MCP bridge ``server.json`` — a file that only appears once
     codex runs the turn — until ``post_tools_changed``'s 30s timeout.
 
+    The app-server can list tools as soon as it starts.
     Asserts ``_auto_create_codex_terminal`` invokes the injected
     ``ensure_comment_relay`` exactly once, for this session's bridge dir,
     with ``await_notify=False``. If the call regressed to the first-turn
     path the spy would never fire here; if it regressed to
     ``await_notify=True`` the assertion on that kwarg would fail.
+
+    A rotated session's bridge dir is its bridge id label's: the fresh-thread
+    discovery, the startup timeout marker and the relay must all share it.
 
     :param tmp_path: Temporary directory for isolated bridge state.
     :param monkeypatch: Pytest monkeypatch fixture.
@@ -1787,6 +2301,7 @@ async def test_auto_create_codex_terminal_starts_relay_at_session_creation(
     import omnigent.harness_startup_config as startup_config_mod
     import omnigent.harnesses.codex_native.app_server as codex_app_mod
     from omnigent.runner import app as runner_app_mod
+    from omnigent.runner.native import orchestration
 
     session_id = "de154ca6405fb8912623984a14a2b044"
     monkeypatch.setattr(codex_native_bridge, "_BRIDGE_ROOT", tmp_path / "codex-bridge")
@@ -1799,6 +2314,11 @@ async def test_auto_create_codex_terminal_starts_relay_at_session_creation(
         lambda _bridge_dir: pytest.fail("fresh Codex launch ran stale-writer recovery"),
     )
     caplog.set_level(logging.INFO, logger="omnigent.runner.app")
+    bridge_id = _ROTATED_BRIDGE_ID if rotated else session_id
+    bridge_dir = codex_native_bridge.bridge_dir_for_bridge_id(bridge_id)
+    session_labels: dict[str, str] = (
+        {codex_native_bridge.CODEX_NATIVE_BRIDGE_ID_LABEL_KEY: bridge_id} if rotated else {}
+    )
 
     class _SnapshotClient:
         """Fresh-session snapshot (no external thread → discovery path)."""
@@ -1816,6 +2336,7 @@ async def test_auto_create_codex_terminal_starts_relay_at_session_creation(
                 200,
                 json={
                     "workspace": str(tmp_path / "workspace"),
+                    "labels": session_labels,
                     "terminal_launch_args": None,
                     "model_override": None,
                     "external_session_id": None,
@@ -1839,6 +2360,8 @@ async def test_auto_create_codex_terminal_starts_relay_at_session_creation(
 
         async def start(self) -> None:
             """:returns: None."""
+            tools = claude_native_bridge._read_relay_tool_specs(bridge_dir)
+            assert "sys_session_get_info" in {tool["name"] for tool in tools}
 
         async def close(self) -> None:
             """:returns: None."""
@@ -1856,7 +2379,7 @@ async def test_auto_create_codex_terminal_starts_relay_at_session_creation(
         async def close(self) -> None:
             """:returns: None."""
 
-    class _FakeResourceRegistry:
+    class _FakeResourceRegistry(SessionResourceRegistry):
         """Resource registry returning a fixed terminal view."""
 
         async def launch_auxiliary_terminal(
@@ -1922,10 +2445,21 @@ async def test_auto_create_codex_terminal_starts_relay_at_session_creation(
         )
 
     relay_calls: list[dict[str, Any]] = []
+    relays: list[claude_native_bridge.ClaudeNativeToolRelay] = []
 
     async def _spy_ensure_relay(sid: str, **kwargs: Any) -> None:
         """Record the relay-start invocation."""
+        from omnigent.runner.tool_dispatch import build_native_relay_tool_schemas
+
         relay_calls.append({"session_id": sid, **kwargs})
+        relays.append(
+            claude_native_bridge.start_tool_relay(
+                bridge_dir=kwargs["explicit_bridge_dir"],
+                tools=build_native_relay_tool_schemas(agent_spec),
+                tool_executor=AsyncMock(return_value={}),
+                loop=asyncio.get_running_loop(),
+            )
+        )
 
     agent_spec = AgentSpec(
         spec_version=1,
@@ -1947,24 +2481,29 @@ async def test_auto_create_codex_terminal_starts_relay_at_session_creation(
         )
         await asyncio.sleep(0)
     finally:
+        for relay in relays:
+            relay.close()
         runner_app_mod._AUTO_CODEX_APP_SERVERS.pop(session_id, None)
+        orchestration._AUTO_CODEX_BRIDGE_DIRS.pop(session_id, None)
 
     # Exactly one relay start, at session creation, for this session's bridge
     # dir, and non-blocking (await_notify=False) — the crux of the fix.
     assert len(relay_calls) == 1, relay_calls
     assert relay_calls[0]["session_id"] == session_id
-    assert relay_calls[0]["explicit_bridge_dir"] == codex_native_bridge.bridge_dir_for_bridge_id(
-        session_id
-    )
+    assert relay_calls[0]["explicit_bridge_dir"] == bridge_dir
     assert relay_calls[0]["await_notify"] is False
     assert len(discover_calls) == 1
+    assert discover_calls[0]["bridge_dir"] == bridge_dir
     # A failed marker write falls the forwarder back to the legacy timeout
     # too, keeping it aligned with the executor's unextended legacy wait.
     expected_timeout = None if marker_write_fails or login_required else 120.0
     assert discover_calls[0]["thread_start_timeout_seconds"] == expected_timeout
-    assert codex_native_bridge.read_bridge_startup_timeout(
-        codex_native_bridge.bridge_dir_for_bridge_id(session_id)
-    ) == (None if marker_write_fails or login_required else 120.0)
+    assert codex_native_bridge.read_bridge_startup_timeout(bridge_dir) == (
+        None if marker_write_fails or login_required else 120.0
+    )
+    if rotated:
+        # The rotated session's own id never gets a bridge directory.
+        assert not codex_native_bridge.bridge_dir_for_bridge_id(session_id).exists()
     if login_required:
         assert "requires interactive login" in caplog.text
         assert "preserving the unbounded sign-in wait" in caplog.text
@@ -1973,11 +2512,22 @@ async def test_auto_create_codex_terminal_starts_relay_at_session_creation(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["cancel", "ready", "rejected", "expired"])
 async def test_claude_native_first_turn_not_blocked_by_cold_bridge_notify(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    outcome: str,
 ) -> None:
-    """A cold bridge does not block dispatch or strand a cancelled worker."""
+    """A cold bridge does not block dispatch, occupy a worker, or outlive cancellation."""
+    from omnigent.runner import app as runner_app_mod
+    from omnigent.runner.slow_io import run_slow_io
+    from omnigent.util.dedicated_executor import DedicatedExecutor
+    from tests._helpers.polling import poll_until_async
+
+    notification_pool = DedicatedExecutor(max_workers=1, thread_name_prefix="test-bridge-notify")
+    monkeypatch.setattr(runner_app_mod, "_BRIDGE_NOTIFICATIONS", notification_pool)
+    if outcome == "expired":
+        monkeypatch.setattr(claude_native_bridge, "TOOLS_CHANGED_READY_TIMEOUT_S", budget(2))
     session_id = uuid.uuid4().hex
     # claude-native pins the bridge tree under /tmp (see _ensure_secure_dir);
     # use the real per-user bridge dir like tests/runner/test_comment_relay.py
@@ -1993,6 +2543,9 @@ async def test_claude_native_first_turn_not_blocked_by_cold_bridge_notify(
     notification_task: asyncio.Task[Any] | None = None
     read_json = claude_native_bridge._read_json_file
     post_tools_changed = claude_native_bridge.post_tools_changed
+    connection = Mock()
+    connection.getresponse.return_value.status = 503 if outcome == "rejected" else 200
+    monkeypatch.setattr(claude_native_bridge, "_control_connection", lambda _: connection)
 
     def _observe_read(path: Path) -> dict[str, Any]:
         result = read_json(path)
@@ -2000,11 +2553,16 @@ async def test_claude_native_first_turn_not_blocked_by_cold_bridge_notify(
             polling_started.set()
         return result
 
-    def _observe_notification(target: Path, *, cancelled: threading.Event) -> None:
+    def _observe_notification(
+        target: Path,
+        *,
+        cancelled: threading.Event,
+        timeout_s: float = 30.0,
+    ) -> None:
         nonlocal cancellation_event
         cancellation_event = cancelled
         try:
-            post_tools_changed(target, cancelled=cancelled)
+            post_tools_changed(target, cancelled=cancelled, timeout_s=timeout_s)
         finally:
             worker_finished.set()
 
@@ -2035,7 +2593,16 @@ async def test_claude_native_first_turn_not_blocked_by_cold_bridge_notify(
         server_client=NullServerClient(),  # type: ignore[arg-type]
     )
 
+    slow_release = threading.Event()
+    slow_started = [threading.Event() for _ in range(4)]
+
+    def hold_slow_worker(started: threading.Event) -> None:
+        started.set()
+        slow_release.wait(budget(30))
+
+    slow_jobs = [asyncio.create_task(run_slow_io(hold_slow_worker, e)) for e in slow_started]
     try:
+        await poll_until_async(lambda: all(e.is_set() for e in slow_started), timeout_s=budget(5))
         async with _runner_client(app) as client:
             resp = await client.post(
                 f"/v1/sessions/{session_id}/events",
@@ -2055,7 +2622,10 @@ async def test_claude_native_first_turn_not_blocked_by_cold_bridge_notify(
                     break
                 await asyncio.sleep(0.01)
             assert polling_started.is_set(), "notification never reached bridge readiness polling"
-            assert not worker_finished.is_set()
+            assert await asyncio.to_thread(worker_finished.wait, budget(1)), (
+                "cold-bridge readiness polling occupied a notification worker"
+            )
+            assert await asyncio.wait_for(notification_pool.run(lambda: True), budget(1))
 
             # The absent bridge must not prevent the first turn reaching the harness.
             for _ in range(300):
@@ -2068,7 +2638,7 @@ async def test_claude_native_first_turn_not_blocked_by_cold_bridge_notify(
                 "cold-bridge notification."
             )
             assert not (bridge_dir / "server.json").exists()
-            assert not worker_finished.is_set()
+            assert worker_finished.is_set()
 
             tasks = [
                 task
@@ -2077,13 +2647,36 @@ async def test_claude_native_first_turn_not_blocked_by_cold_bridge_notify(
             ]
             assert len(tasks) == 1
             notification_task = tasks[0]
-            notification_task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await notification_task
+            if outcome == "cancel":
+                notification_task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await notification_task
+                connection.request.assert_not_called()
+            elif outcome == "expired":
+                await asyncio.wait_for(notification_task, budget(4))
+                connection.request.assert_not_called()
+                assert not (bridge_dir / "server.json").exists()
+            else:
+                (bridge_dir / "server.json").write_text(
+                    json.dumps({"token": "notification-token", "socket": "/unused.sock"})
+                )
+                await asyncio.wait_for(notification_task, budget(1))
+                connection.request.assert_called_once_with(
+                    "POST",
+                    "/tools-changed",
+                    body=b"{}",
+                    headers={
+                        "Authorization": "Bearer notification-token",
+                        "Content-Type": "application/json",
+                    },
+                )
+                connection.close.assert_called_once()
             assert await asyncio.to_thread(worker_finished.wait, 1.0), (
                 "cancelling the notification task left its readiness worker running"
             )
     finally:
+        slow_release.set()
+        await asyncio.gather(*slow_jobs)
         # Release a worker after a failed assertion, without masking a broken cancel path.
         if cancellation_event is not None:
             cancellation_event.set()
@@ -2095,6 +2688,7 @@ async def test_claude_native_first_turn_not_blocked_by_cold_bridge_notify(
             async with _runner_client(app) as cleanup_client:
                 await cleanup_client.delete(f"/v1/sessions/{session_id}")
         shutil.rmtree(bridge_dir, ignore_errors=True)
+        notification_pool._get_executor().shutdown(wait=True)
 
 
 async def _run_antigravity_auto_create(
@@ -2109,6 +2703,7 @@ async def _run_antigravity_auto_create(
     pane_agy_found: bool = True,
     lsof_attributes_ports: bool = False,
     build_agy_launch_calls: list[dict[str, Any]] | None = None,
+    auth_token_factory: Callable[[], str | None] | None = None,
 ) -> tuple[Any, list[tuple[int, str]], list[dict[str, Any]], list[tuple[str, dict[str, Any]]]]:
     """
     Drive ``_auto_create_antigravity_terminal`` with every live collaborator faked.
@@ -2142,6 +2737,7 @@ async def _run_antigravity_auto_create(
         stubbed ``build_agy_launch`` is appended here so a test can assert what
         the auto-create path forwards (e.g. snapshot ``terminal_launch_args`` →
         ``extra_args``).
+    :param auth_token_factory: Optional runner credential source for the launch.
     :returns: ``(bridge_state_after, start_cascade_calls, reader_calls,
         external_session_id_patch_calls)``.
     """
@@ -2156,7 +2752,9 @@ async def _run_antigravity_auto_create(
     monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(tmp_path / "workspace"))
     (tmp_path / "workspace").mkdir(parents=True, exist_ok=True)
     monkeypatch.delenv("DATABRICKS_CONFIG_PROFILE", raising=False)
-    monkeypatch.setattr("omnigent.runner._entry._make_auth_token_factory", lambda: None)
+    monkeypatch.setattr(
+        "omnigent.runner._entry._make_auth_token_factory", lambda: auth_token_factory
+    )
 
     # No-op the launch builder + onboarding seed so nothing tries to find agy.
     def _fake_build_agy_launch(**kwargs: Any) -> tuple[tuple[str, ...], dict[str, str]]:
@@ -2244,7 +2842,7 @@ async def _run_antigravity_auto_create(
             patch_calls.append((url, json))
             return httpx.Response(200, json={}, request=httpx.Request("PATCH", url))
 
-    class _FakeResourceRegistry:
+    class _FakeResourceRegistry(SessionResourceRegistry):
         """Resource registry that records the required-terminal launch."""
 
         terminal_registry = None
@@ -2290,9 +2888,11 @@ async def _run_antigravity_auto_create(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("authenticated", [False, True])
 async def test_auto_create_antigravity_cold_starts_real_conversation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    authenticated: bool,
 ) -> None:
     """
     A fresh runner launch cold-starts the agy conversation over RPC.
@@ -2307,12 +2907,21 @@ async def test_auto_create_antigravity_cold_starts_real_conversation(
     continues it.
     """
     session_id = "72a4f9222c7ac0f45ba2736b57b51f62"
+    token_calls: list[str] = []
+
+    def auth_token() -> str:
+        with pytest.raises(RuntimeError, match="no running event loop"):
+            asyncio.get_running_loop()
+        token_calls.append("resolved")
+        return "mock-reader-token"
+
     state, start_cascade_calls, reader_calls, patch_calls = await _run_antigravity_auto_create(
         tmp_path,
         monkeypatch,
         session_id=session_id,
         snapshot={},  # fresh: no external_session_id
         candidate_ports=[52548],
+        auth_token_factory=auth_token if authenticated else None,
     )
     # start_cascade was called once, on the discovered port, with a real id.
     assert len(start_cascade_calls) == 1
@@ -2329,6 +2938,7 @@ async def test_auto_create_antigravity_cold_starts_real_conversation(
     assert patch_calls == []  # cold-start no longer records the phantom cascade (#2 data-loss)
     # The RPC reader spawns (it replaced the transcript forwarder).
     assert len(reader_calls) == 1
+    assert token_calls == (["resolved"] if authenticated else [])
 
 
 @pytest.mark.asyncio
@@ -2365,9 +2975,11 @@ async def test_auto_create_antigravity_forwards_launch_args_to_agy_argv(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("authenticated", [False, True])
 async def test_auto_create_kimi_forwards_launch_args_to_kimi_argv(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    authenticated: bool,
 ) -> None:
     """
     Snapshot ``terminal_launch_args`` reach the launched kimi argv.
@@ -2392,7 +3004,20 @@ async def test_auto_create_kimi_forwards_launch_args_to_kimi_argv(
     workspace.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(kimi_bridge_mod, "_BRIDGE_ROOT", tmp_path / "kimi-native")
     monkeypatch.setenv("RUNNER_SERVER_URL", "http://ap.example")
-    monkeypatch.setattr("omnigent.runner._entry._make_auth_token_factory", lambda: None)
+    loop = asyncio.get_running_loop()
+    auth_started = asyncio.Event()
+    auth_release = threading.Event()
+    loop_progressed: list[bool] = []
+
+    def auth_factory() -> str:
+        loop.call_soon_threadsafe(auth_started.set)
+        loop_progressed.append(auth_release.wait(timeout=1.0))
+        return "mock-hook-token"
+
+    monkeypatch.setattr(
+        "omnigent.runner._entry._make_auth_token_factory",
+        lambda: auth_factory if authenticated else None,
+    )
     monkeypatch.setattr(kimi_mod, "resolve_kimi_executable", lambda: "/fake/bin/kimi")
     # Keep the session-home build off the user's real kimi config.
     monkeypatch.setattr(
@@ -2417,7 +3042,7 @@ async def test_auto_create_kimi_forwards_launch_args_to_kimi_argv(
 
     launched_specs: list[Any] = []
 
-    class _FakeResourceRegistry:
+    class _FakeResourceRegistry(SessionResourceRegistry):
         """Resource registry that records the required-terminal launch spec."""
 
         terminal_registry = None
@@ -2443,17 +3068,32 @@ async def test_auto_create_kimi_forwards_launch_args_to_kimi_argv(
                 name="Kimi",
             )
 
-    try:
-        await _auto_create_kimi_terminal(
+    task = asyncio.create_task(
+        _auto_create_kimi_terminal(
             session_id,
             cast(SessionResourceRegistry, _FakeResourceRegistry()),
             lambda _sid, _event: None,
             server_client=cast(httpx.AsyncClient, _SnapshotServerClient()),
         )
+    )
+    try:
+        if authenticated:
+            await asyncio.wait_for(auth_started.wait(), timeout=2.0)
+        auth_release.set()
+        await task
         await asyncio.sleep(0)
     finally:
+        auth_release.set()
+        await asyncio.gather(task, return_exceptions=True)
         await runner_app_mod._cancel_auto_forwarder_task(session_id)
 
+    assert loop_progressed == ([True] if authenticated else [])
+    hook_config = kimi_bridge_mod.read_hook_config(
+        kimi_bridge_mod.bridge_dir_for_session_id(session_id)
+    )
+    headers = hook_config["ap_auth_headers"]
+    assert isinstance(headers, dict)
+    assert headers.get("Authorization") == ("Bearer mock-hook-token" if authenticated else None)
     assert len(launched_specs) == 1
     spec = launched_specs[0]
     # Bare ``kimi`` plus the persisted pass-through args, verbatim.
@@ -2994,7 +3634,7 @@ async def test_auto_create_antigravity_wires_reader_task_and_interaction_bridge(
                 request=httpx.Request("GET", url),
             )
 
-    class _FakeResourceRegistry:
+    class _FakeResourceRegistry(SessionResourceRegistry):
         terminal_registry = None
 
         async def launch_required_terminal(
@@ -3082,6 +3722,12 @@ async def test_auto_create_antigravity_wires_omnigent_mcp_relay(
 
     session_id = "1fd85439049bbfc88cbf04221bad5079"
     monkeypatch.setattr(bridge_mod, "_BRIDGE_ROOT", tmp_path / "antigravity-native")
+    # Keep a developer's real ~/.gemini MCP servers out of the relay config.
+    real_home = tmp_path / "real-home"
+    real_settings = real_home / ".gemini/antigravity-cli/settings.json"
+    real_settings.parent.mkdir(parents=True)
+    real_settings.write_text(json.dumps({"trustedWorkspaces": ["/already-trusted"]}))
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: real_home))
     monkeypatch.setenv("RUNNER_SERVER_URL", "http://ap.example")
     monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(tmp_path / "workspace"))
     (tmp_path / "workspace").mkdir(parents=True, exist_ok=True)
@@ -3112,7 +3758,10 @@ async def test_auto_create_antigravity_wires_omnigent_mcp_relay(
 
     captured_spec: dict[str, Any] = {}
 
-    snapshot = {"workspace": str(tmp_path / "workspace")}
+    snapshot = {
+        "workspace": str(tmp_path / "workspace"),
+        "labels": {"omnigent.test/source": "web"},
+    }
 
     class _SnapshotServerClient:
         async def get(self, url: str, **_kwargs: Any) -> httpx.Response:
@@ -3123,7 +3772,7 @@ async def test_auto_create_antigravity_wires_omnigent_mcp_relay(
             del json
             return httpx.Response(200, json={}, request=httpx.Request("PATCH", url))
 
-    class _FakeResourceRegistry:
+    class _FakeResourceRegistry(SessionResourceRegistry):
         terminal_registry = None
 
         async def launch_required_terminal(
@@ -3166,6 +3815,7 @@ async def test_auto_create_antigravity_wires_omnigent_mcp_relay(
     assert relay_calls[0]["session_id"] == session_id
     assert relay_calls[0]["explicit_bridge_dir"] == bridge_dir
     assert relay_calls[0]["await_notify"] is False
+    assert relay_calls[0]["session_labels"] == {"omnigent.test/source": "web"}
 
     # 2) The relay mcp_config.json landed in the ISOLATED agy HOME, not ~/.gemini.
     mcp_config = iso_home / ".gemini" / "config" / "mcp_config.json"
@@ -3179,7 +3829,7 @@ async def test_auto_create_antigravity_wires_omnigent_mcp_relay(
         "serve-mcp",
     ]
     assert str(bridge_dir) in server["args"]
-    assert "sys_session_create" in server["enabledTools"]
+    assert "enabledTools" not in server
     # The bridge token the shared relay needs was written into the bridge dir.
     assert (bridge_dir / "bridge.json").is_file()
 
@@ -3189,15 +3839,15 @@ async def test_auto_create_antigravity_wires_omnigent_mcp_relay(
     assert "HOME" not in captured_spec["env"]
     assert captured_spec["env"]["AGY_ENV"] == "1"
 
-    # 4) The session workspace is pre-trusted AND the feedback survey is disabled
-    #    in the SAME isolated settings.json agy reads under --gemini_dir (#1598 +
-    #    #1494), proving the trust seed and the survey-disable compose in the
-    #    isolated dir without one clobbering the other (the rebase conflict point).
+    # 4) Existing trust is preserved without trusting this workspace. The relay
+    #    is allowed and the survey disabled in the same isolated settings.
     settings = iso_gemini / "antigravity-cli" / "settings.json"
     assert settings.is_file()
     settings_data = json.loads(settings.read_text(encoding="utf-8"))
     workspace_key = str((tmp_path / "workspace").resolve())
-    assert workspace_key in settings_data.get("trustedWorkspaces", [])
+    assert settings_data["trustedWorkspaces"] == ["/already-trusted"]
+    assert workspace_key not in settings_data["trustedWorkspaces"]
+    assert "mcp(omnigent/*)" in settings_data.get("permissions", {}).get("allow", [])
     assert settings_data.get("showFeedbackSurvey") is False
 
 
@@ -3273,7 +3923,7 @@ async def test_auto_create_antigravity_prepends_gemini_dir_to_generated_flags(
             del json
             return httpx.Response(200, json={}, request=httpx.Request("PATCH", url))
 
-    class _FakeResourceRegistry:
+    class _FakeResourceRegistry(SessionResourceRegistry):
         terminal_registry = None
 
         async def launch_required_terminal(
@@ -3399,6 +4049,60 @@ async def test_codex_session_needs_runner_terminal_false_without_client() -> Non
 
 
 @pytest.mark.asyncio
+async def test_codex_child_from_init_envelope_gets_sub_agent_idle_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Codex child identified only by its init envelope's parent is reaped after an hour."""
+    monkeypatch.delenv("OMNIGENT_NATIVE_PANE_IDLE_TIMEOUT_S", raising=False)
+    terminal_registry = TerminalRegistry()
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),  # type: ignore[arg-type]
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+        terminal_registry=terminal_registry,
+        native_pane_idle_timeout_s=86400,
+    )
+    resource_registry = app.state.session_resource_registry
+    async with _runner_client(app) as client:
+        for session_id, parent_id in (("conv_top", None), ("conv_child", "conv_parent")):
+            envelope = RunnerSessionInitEnvelope(
+                protocol_version=SESSION_INIT_PROTOCOL_VERSION,
+                server_version="0.16.0",
+                session_id=session_id,
+                agent_id="ag_worker",
+                snapshot=RunnerSessionInitSnapshot(
+                    created_at=1, updated_at=1, parent_session_id=parent_id
+                ),
+            )
+            response = await client.post(
+                "/v1/sessions",
+                json={
+                    "session_id": session_id,
+                    "agent_id": "ag_worker",
+                    SESSION_INIT_PAYLOAD_KEY: envelope.model_dump(mode="json"),
+                },
+            )
+            assert response.status_code == 201, response.text
+            terminal_registry._by_conversation[session_id] = {
+                ("codex", "main"): make_test_terminal_instance(
+                    "codex", "main", tmp_path / session_id
+                )
+            }
+    monkeypatch.setattr(
+        resource_registry, "terminal_resource_role", lambda *_args: CODEX_NATIVE_TERMINAL_ROLE
+    )
+    reaper = app.state.native_pane_reaper
+    panes = reaper._list_native_panes()
+
+    def reapable_at(now: float) -> set[str]:
+        return {pane.conversation_id for pane in reaper._classify(now, panes, set())}
+
+    assert reapable_at(0.0) == set()
+    assert reapable_at(3599.0) == set()
+    assert reapable_at(3600.0) == {"conv_child"}
+    assert reapable_at(86400.0) == {"conv_top", "conv_child"}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["success", "setup_error", "forward_error", "cancelled"])
 async def test_codex_known_thread_forwarder_closes_retained_subscription(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, outcome: str
@@ -3453,6 +4157,125 @@ async def test_codex_known_thread_forwarder_closes_retained_subscription(
             await operation
     assert closed == ["client", "server"]
     assert session_id not in orchestration._AUTO_CODEX_APP_SERVERS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("forward_path", ["discovered", "resumed"])
+@pytest.mark.parametrize("dependency", ["construction", "refresh"])
+@pytest.mark.parametrize("bound_runner", [False, True], ids=["legacy", "bound"])
+async def test_codex_forwarder_auth_keeps_tunnel_pings_responsive(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    forward_path: str,
+    dependency: str,
+    bound_runner: bool,
+) -> None:
+    from omnigent.harnesses.codex_native import forwarder
+    from omnigent.runner import _entry
+    from omnigent.runner.identity import (
+        RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR,
+        RUNNER_TUNNEL_TOKEN_HEADER,
+    )
+    from omnigent.runner.native import orchestration
+    from omnigent.runner.transports.ws_tunnel.frames import (
+        PingFrame,
+        PongFrame,
+        decode_frame,
+        encode_frame,
+    )
+    from omnigent.runner.transports.ws_tunnel.serve import _handle_tunnel_frame
+
+    loop = asyncio.get_running_loop()
+    auth_started = asyncio.Event()
+    auth_release = threading.Event()
+    ping_during_auth: list[bool] = []
+    forwarded: list[dict[str, Any]] = []
+    sent: list[str] = []
+
+    def wait_for_ping() -> None:
+        loop.call_soon_threadsafe(auth_started.set)
+        ping_during_auth.append(auth_release.wait(timeout=budget(2)))
+
+    def token() -> str:
+        if dependency == "refresh" and not ping_during_auth:
+            wait_for_ping()
+        return "mock-forwarder-token"
+
+    def make_factory() -> Any:
+        if dependency == "construction":
+            wait_for_ping()
+        return token
+
+    async def forward(**kwargs: Any) -> None:
+        forwarded.append(kwargs)
+
+    async def send_text(text: str) -> None:
+        sent.append(text)
+
+    class Client:
+        async def close(self) -> None:
+            pass
+
+    client = Client()
+    real_async_client = httpx.AsyncClient
+    monkeypatch.setattr(_entry, "_make_auth_token_factory", make_factory)
+    monkeypatch.setattr(forwarder, "supervise_forwarder", forward)
+    monkeypatch.setattr(
+        forwarder,
+        "wait_for_thread_started",
+        lambda *_a, **_k: asyncio.sleep(0, result="thread-test"),
+    )
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://ap.example")
+    if bound_runner:
+        monkeypatch.setenv(RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR, "fixture-runner-binding")
+    else:
+        monkeypatch.delenv(RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR, raising=False)
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kwargs: real_async_client(
+            transport=httpx.MockTransport(lambda _request: httpx.Response(200)),
+            **{key: value for key, value in kwargs.items() if key != "transport"},
+        ),
+    )
+    kwargs: dict[str, Any] = {
+        "session_id": "conv-forwarder-auth",
+        "bridge_dir": tmp_path,
+        "codex_ws_url": "ws://127.0.0.1:9876",
+    }
+    operation = (
+        orchestration._codex_discover_thread_and_forward(
+            **kwargs,
+            codex_home=tmp_path / "codex-home",
+            workspace=str(tmp_path),
+            event_client=client,
+            routing_summary="test",
+        )
+        if forward_path == "discovered"
+        else orchestration._codex_forward_known_thread(
+            **kwargs, thread_id="thread-test", client=client
+        )
+    )
+    task = asyncio.create_task(operation)
+    try:
+        await asyncio.wait_for(auth_started.wait(), timeout=budget(4))
+        await _handle_tunnel_frame(
+            cast(Any, None), encode_frame(PingFrame(ts=123)), send_text, {}, {}
+        )
+        auth_release.set()
+        await task
+    finally:
+        auth_release.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+    assert ping_during_auth == [True], f"{dependency} blocked the runner event loop"
+    assert decode_frame(sent[0]) == PongFrame(ts=123)
+    assert forwarded[0]["headers"] == {
+        "Authorization": "Bearer mock-forwarder-token",
+        **({RUNNER_TUNNEL_TOKEN_HEADER: "fixture-runner-binding"} if bound_runner else {}),
+    }
+    assert forwarded[0]["client"] is client
+    assert forwarded[0]["auth"]._factory is token
 
 
 class _CodexPaneRegistry:
@@ -3568,6 +4391,7 @@ async def test_codex_discover_thread_and_forward_marks_its_pane_for_replacement(
     real_async_client = httpx.AsyncClient
 
     def _mock_client(**kwargs: Any) -> httpx.AsyncClient:
+        kwargs.pop("transport", None)
         return real_async_client(
             transport=httpx.MockTransport(lambda _r: httpx.Response(200)), **kwargs
         )
@@ -3805,6 +4629,7 @@ async def test_codex_discover_thread_and_forward_waits_while_terminal_alive(
     real_async_client = httpx.AsyncClient
 
     def _mock_client(**kwargs: Any) -> httpx.AsyncClient:
+        kwargs.pop("transport", None)
         return real_async_client(
             transport=httpx.MockTransport(lambda _request: httpx.Response(200, json={})),
             **kwargs,
@@ -3885,6 +4710,11 @@ async def test_codex_discover_thread_and_forward_waits_while_terminal_alive(
     assert "http" not in pending.remediation
     if expected_code == "databricks_sign_in_pending":
         assert pending.remediation.startswith("Open the sign-in link and sign in. Codex continues")
+    else:
+        # A slow start with no prompt on screen must not send the user to sign in.
+        assert "sign-in" not in pending.message
+        assert "sign-in" not in pending.remediation
+        assert pending.remediation.startswith("Your message is sent once Codex is ready.")
     # The backend outlived the deadline and closed only after forwarding ended.
     assert timeline == ["thread_started", "app_server_closed"]
     # The thread start cleared the pending record and published bridge state.
@@ -3936,6 +4766,7 @@ async def test_codex_discover_thread_and_forward_records_a_sign_in_prompt_before
     real_async_client = httpx.AsyncClient
 
     def _mock_client(**kwargs: Any) -> httpx.AsyncClient:
+        kwargs.pop("transport", None)
         return real_async_client(
             transport=httpx.MockTransport(lambda _request: httpx.Response(200, json={})),
             **kwargs,
@@ -4023,6 +4854,218 @@ async def test_codex_discover_thread_and_forward_records_a_sign_in_prompt_before
     assert record_at_forwarding == [None]
 
 
+class _ScriptedCodexPane:
+    """A live Codex pane whose screen text the test changes as the launcher moves on."""
+
+    diagnostic_id = "terminal-1"
+
+    def __init__(self, screen: str) -> None:
+        self.screen = screen
+
+    async def is_alive(self) -> bool:
+        return True
+
+    async def read(self, scrollback: int = 0, *, join_wrapped: bool = False) -> dict[str, object]:
+        del scrollback, join_wrapped
+        return {"screen": self.screen}
+
+
+class _ClosableStub:
+    """The discovery wait's event client and app-server, closed on teardown."""
+
+    async def close(self) -> None:
+        return None
+
+
+_LATE_SIGN_IN_SCREEN = (
+    "launcher: Sign in to continue:\n"
+    "  https://signin.example.com/device\n  code: HQ7M-2KPD\nwaiting for sign-in...\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("late_screen", "records_while_waiting", "record_at_plan_setup", "state_published_at_clear"),
+    [
+        (None, ["agent_startup_pending"], "agent_startup_pending", [True]),
+        (
+            _LATE_SIGN_IN_SCREEN,
+            ["agent_startup_pending", "databricks_sign_in_pending"],
+            None,
+            [False, True],
+        ),
+    ],
+    ids=["still-starting", "late-sign-in"],
+)
+@pytest.mark.asyncio
+async def test_codex_discover_thread_and_forward_hands_a_waiting_turn_over_at_thread_start(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    late_screen: str | None,
+    records_while_waiting: list[str],
+    record_at_plan_setup: str | None,
+    state_published_at_clear: list[bool],
+) -> None:
+    """
+    Past the budget the pane is still watched for a sign-in, and the thread start hands over.
+
+    A chat turn waits on the still-starting record rather than failing, so a
+    launcher that only later asks for a sign-in must still replace the record
+    with the sign-in card. When the thread starts, what a turn arriving during
+    Plan setup sees depends on the record: a still-starting record stays until
+    the bridge state is up, so that turn keeps waiting; a sign-in record is
+    already resolved and is cleared first, so that turn waits for the state
+    instead of failing on it.
+    """
+    from omnigent.harnesses.codex_native import forwarder as codex_native_forwarder
+    from omnigent.runner.app import (
+        _AUTO_CODEX_APP_SERVERS,
+        _codex_discover_thread_and_forward,
+    )
+    from omnigent.runner.native import orchestration
+
+    thread_id = "019e96aa-abcd-7343-8d3b-6f914d60936b"
+    pane = _ScriptedCodexPane("launcher: login failed, retrying in 6 seconds...\n")
+    wait_calls: list[dict[str, object]] = []
+    records_seen: list[str | None] = []
+    plan_setup_records: list[str | None] = []
+    clears: list[bool] = []
+    real_clear = codex_native_bridge.clear_bridge_startup_error
+
+    def _record_code() -> str | None:
+        failure = codex_native_bridge.read_bridge_startup_failure(tmp_path)
+        return failure.code if failure is not None else None
+
+    async def _fake_wait(*_args: object, **kwargs: object) -> str:
+        wait_calls.append(kwargs)
+        if len(wait_calls) == 1:
+            raise TimeoutError
+        records_seen.append(_record_code())
+        if late_screen is not None and len(wait_calls) == 2:
+            pane.screen = late_screen
+            await asyncio.sleep(3600.0)
+        return thread_id
+
+    async def _plan_setup(started_thread_id: str) -> None:
+        assert started_thread_id == thread_id
+        plan_setup_records.append(_record_code())
+
+    def _record_clear(bridge_dir: Path) -> None:
+        clears.append(codex_native_bridge.read_bridge_state(bridge_dir) is not None)
+        real_clear(bridge_dir)
+
+    async def _fake_supervise(**_kwargs: object) -> None:
+        records_seen.append(_record_code())
+
+    real_async_client = httpx.AsyncClient
+
+    def _mock_client(**kwargs: Any) -> httpx.AsyncClient:
+        kwargs.pop("transport", None)
+        return real_async_client(
+            transport=httpx.MockTransport(lambda _request: httpx.Response(200, json={})),
+            **kwargs,
+        )
+
+    monkeypatch.setattr(orchestration, "_CODEX_SIGN_IN_POLL_INTERVAL_S", 0.01)
+    monkeypatch.setattr(codex_native_forwarder, "wait_for_thread_started", _fake_wait)
+    monkeypatch.setattr(codex_native_forwarder, "supervise_forwarder", _fake_supervise)
+    monkeypatch.setattr(codex_native_bridge, "clear_bridge_startup_error", _record_clear)
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://ap.example")
+    monkeypatch.setattr("omnigent.runner._entry._make_auth_token_factory", lambda: None)
+    monkeypatch.setattr(httpx, "AsyncClient", _mock_client)
+
+    session_id = "5e2c1f6a8d0b4c4e9a3f7d1b2c4e6a8f"
+    app_server = _ClosableStub()
+    _AUTO_CODEX_APP_SERVERS[session_id] = app_server  # type: ignore[assignment]
+    try:
+        await asyncio.wait_for(
+            _codex_discover_thread_and_forward(
+                session_id=session_id,
+                bridge_dir=tmp_path,
+                codex_ws_url="ws://127.0.0.1:1",
+                codex_home=tmp_path / "codex-home",
+                workspace=str(tmp_path / "workspace"),
+                event_client=_ClosableStub(),  # type: ignore[arg-type]
+                routing_summary="provider 'test' (model=gpt-test)",
+                app_server=app_server,  # type: ignore[arg-type]
+                terminal_instance=pane,  # type: ignore[arg-type]
+                thread_start_timeout_seconds=120.0,
+                apply_plan_mode=_plan_setup,
+            ),
+            timeout=10.0,
+        )
+    finally:
+        _AUTO_CODEX_APP_SERVERS.pop(session_id, None)
+
+    expected_waits = [{"timeout": 120.0}] + [{"timeout": None}] * len(records_while_waiting)
+    assert wait_calls == expected_waits
+    # The record each open-ended wait began with, then none once forwarding starts.
+    assert records_seen == [*records_while_waiting, None]
+    assert plan_setup_records == [record_at_plan_setup]
+    # Whether the bridge state was up at each clear of the record.
+    assert clears == state_published_at_clear
+
+
+@pytest.mark.asyncio
+async def test_codex_discover_thread_and_forward_ends_a_still_starting_record_on_teardown(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """
+    A launch torn down while Codex is still starting leaves a record that ends a waiting turn.
+
+    Only the thread start clears the still-starting record, and a chat turn
+    waits on it. When the pane is closed or the session ends first, the record
+    says the app-server stopped, so that turn fails instead of waiting on.
+    """
+    from omnigent.harnesses.codex_native import forwarder as codex_native_forwarder
+    from omnigent.runner.app import (
+        _AUTO_CODEX_APP_SERVERS,
+        _codex_discover_thread_and_forward,
+    )
+
+    still_starting = asyncio.Event()
+
+    async def _fake_wait(*_args: object, **kwargs: object) -> str:
+        if kwargs["timeout"] is not None:
+            raise TimeoutError
+        still_starting.set()
+        await asyncio.sleep(3600.0)
+        raise AssertionError("the launch is torn down before Codex starts")
+
+    monkeypatch.setattr(codex_native_forwarder, "wait_for_thread_started", _fake_wait)
+
+    session_id = "6f3d2a7b9e1c4d5fa4b8c2e3d5f7a9b1"
+    app_server = _ClosableStub()
+    _AUTO_CODEX_APP_SERVERS[session_id] = app_server  # type: ignore[assignment]
+    try:
+        discovery = asyncio.create_task(
+            _codex_discover_thread_and_forward(
+                session_id=session_id,
+                bridge_dir=tmp_path,
+                codex_ws_url="ws://127.0.0.1:1",
+                codex_home=tmp_path / "codex-home",
+                workspace=str(tmp_path / "workspace"),
+                event_client=_ClosableStub(),  # type: ignore[arg-type]
+                routing_summary="provider 'test' (model=gpt-test)",
+                app_server=app_server,  # type: ignore[arg-type]
+                terminal_instance=_ScriptedCodexPane("Loading configuration...\n"),  # type: ignore[arg-type]
+                thread_start_timeout_seconds=120.0,
+            )
+        )
+        await asyncio.wait_for(still_starting.wait(), timeout=10.0)
+        pending = codex_native_bridge.read_bridge_startup_failure(tmp_path)
+        assert pending is not None
+        assert pending.code == codex_native_bridge.CODEX_STARTUP_PENDING_CODE
+        discovery.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await discovery
+    finally:
+        _AUTO_CODEX_APP_SERVERS.pop(session_id, None)
+
+    failure = codex_native_bridge.read_bridge_startup_failure(tmp_path)
+    assert failure == codex_native_bridge.CODEX_APP_SERVER_STOPPED
+
+
 @pytest.mark.parametrize(
     ("role", "backend_alive", "startup_error", "expected"),
     [
@@ -4037,6 +5080,7 @@ async def test_codex_discover_thread_and_forward_records_a_sign_in_prompt_before
         ("generic", True, False, False),
     ],
 )
+@pytest.mark.parametrize("rotated", [False, True], ids=["session-dir", "label-dir"])
 def test_codex_terminal_reuse_requires_a_live_backend_after_a_startup_failure(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -4044,19 +5088,36 @@ def test_codex_terminal_reuse_requires_a_live_backend_after_a_startup_failure(
     backend_alive: bool,
     startup_error: bool,
     expected: bool,
+    rotated: bool,
 ) -> None:
     """
     After a recorded startup failure, a registered Codex pane with no live
     app-server is not reusable: every send would fail fast on the saved error,
     so the ensure must close it and launch again (which clears the record).
+
+    A rotated session's record lives in the directory its launch used, its bridge
+    id label's. A record under the session's own id (an earlier launch's) is stale
+    and must not count either way.
     """
     from omnigent.runner.app import _AUTO_CODEX_APP_SERVERS
-    from omnigent.runner.native.orchestration import _is_runner_owned_codex_terminal
+    from omnigent.runner.native.orchestration import (
+        _AUTO_CODEX_BRIDGE_DIRS,
+        _is_runner_owned_codex_terminal,
+    )
     from omnigent.runner.resource_registry import CODEX_NATIVE_TERMINAL_ROLE
 
     session_id = "6f2e1d0c9b8a47f6a5e4d3c2b1a09f8e"
     monkeypatch.setattr(codex_native_bridge, "_BRIDGE_ROOT", tmp_path / "codex-bridge")
-    bridge_dir = codex_native_bridge.prepare_bridge_dir(session_id)
+    bridge_id = _ROTATED_BRIDGE_ID if rotated else session_id
+    bridge_dir = codex_native_bridge.prepare_bridge_dir(bridge_id)
+    if rotated:
+        _AUTO_CODEX_BRIDGE_DIRS[session_id] = bridge_dir
+        if not startup_error:
+            codex_native_bridge.write_bridge_startup_error(
+                codex_native_bridge.prepare_bridge_dir(session_id),
+                "Stale record from an earlier launch.",
+                code="codex_thread_not_started",
+            )
     if startup_error:
         codex_native_bridge.write_bridge_startup_error(
             bridge_dir, "Codex stopped before it could start.", code="codex_thread_not_started"
@@ -4075,12 +5136,29 @@ def test_codex_terminal_reuse_requires_a_live_backend_after_a_startup_failure(
         assert _is_runner_owned_codex_terminal(_Registry(), view) is expected  # type: ignore[arg-type]
     finally:
         _AUTO_CODEX_APP_SERVERS.pop(session_id, None)
+        _AUTO_CODEX_BRIDGE_DIRS.pop(session_id, None)
 
 
 @pytest.mark.asyncio
+async def test_codex_app_server_teardown_forgets_the_launch_bridge_dir(tmp_path: Path) -> None:
+    """Tearing a session down drops its remembered bridge dir, so the map stays bounded."""
+    from omnigent.runner.native import orchestration
+
+    session_id = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+    orchestration._AUTO_CODEX_BRIDGE_DIRS[session_id] = tmp_path
+    try:
+        await orchestration.teardown_codex_native_app_server(session_id)
+        assert session_id not in orchestration._AUTO_CODEX_BRIDGE_DIRS
+    finally:
+        orchestration._AUTO_CODEX_BRIDGE_DIRS.pop(session_id, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("plan_rejected", [False, True])
 async def test_codex_discover_thread_and_forward_persists_workspace_as_bridge_cwd(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    plan_rejected: bool,
 ) -> None:
     """
     The fresh-session bridge state must carry the session workspace as ``cwd``.
@@ -4090,12 +5168,15 @@ async def test_codex_discover_thread_and_forward_persists_workspace_as_bridge_cw
     state without it, the Codex executor falls back to the harness process's
     own working directory (the runner service's cwd), so web-driven shell
     commands run from the wrong directory instead of the selected workspace.
+    A Plan-armed launch must switch the thread before that state is published.
     """
+    from omnigent.harnesses.codex_native import app_server as codex_app_mod
     from omnigent.harnesses.codex_native import forwarder as codex_native_forwarder
     from omnigent.runner.app import (
         _AUTO_CODEX_APP_SERVERS,
         _codex_discover_thread_and_forward,
     )
+    from omnigent.runner.native.orchestration import _apply_codex_launch_plan_mode
 
     thread_id = "019e96aa-abcd-7343-8d3b-6f914d60936b"
     workspace = tmp_path / "selected-workspace"
@@ -4108,6 +5189,7 @@ async def test_codex_discover_thread_and_forward_persists_workspace_as_bridge_cw
         return httpx.Response(200, json={})
 
     def _mock_client(**kwargs: Any) -> httpx.AsyncClient:
+        kwargs.pop("transport", None)
         return real_async_client(transport=httpx.MockTransport(_handle_patch), **kwargs)
 
     async def _fake_wait(*_args: object, **kwargs: object) -> str:
@@ -4116,6 +5198,22 @@ async def test_codex_discover_thread_and_forward_persists_workspace_as_bridge_cw
 
     async def _fake_supervise(**_kwargs: object) -> None:
         return None
+
+    apply_mode = AsyncMock(side_effect=RuntimeError("rejected") if plan_rejected else None)
+    monkeypatch.setattr(codex_app_mod, "apply_codex_thread_collaboration_mode", apply_mode)
+    codex_home = tmp_path / "codex-home"
+    codex_home.mkdir()
+    (codex_home / "config.toml").write_text('model = "gpt-test"\n')
+
+    async def _apply_plan_mode(discovered_thread_id: str) -> None:
+        assert codex_native_bridge.read_bridge_state(tmp_path) is None
+        await _apply_codex_launch_plan_mode(
+            discovered_thread_id,
+            bridge_dir=tmp_path,
+            codex_ws_url="ws://127.0.0.1:1",
+            model=None,
+            effort="high",
+        )
 
     class _Client:
         async def close(self) -> None:
@@ -4135,19 +5233,34 @@ async def test_codex_discover_thread_and_forward_persists_workspace_as_bridge_cw
     codex_native_bridge.write_bridge_startup_timeout(tmp_path, 120.0)
     _AUTO_CODEX_APP_SERVERS[session_id] = _AppServer()
     try:
-        await _codex_discover_thread_and_forward(
-            session_id=session_id,
-            bridge_dir=tmp_path,
-            codex_ws_url="ws://127.0.0.1:1",
-            codex_home=tmp_path / "codex-home",
-            workspace=str(workspace),
-            event_client=_Client(),  # type: ignore[arg-type]
-            routing_summary="provider 'test' (model=gpt-test)",
-            thread_start_timeout_seconds=120.0,
-        )
+        with (
+            pytest.raises(RuntimeError, match="Could not enable Codex Plan mode")
+            if plan_rejected
+            else contextlib.nullcontext()
+        ):
+            await _codex_discover_thread_and_forward(
+                session_id=session_id,
+                bridge_dir=tmp_path,
+                codex_ws_url="ws://127.0.0.1:1",
+                codex_home=tmp_path / "codex-home",
+                workspace=str(workspace),
+                event_client=_Client(),  # type: ignore[arg-type]
+                routing_summary="provider 'test' (model=gpt-test)",
+                thread_start_timeout_seconds=120.0,
+                apply_plan_mode=_apply_plan_mode,
+            )
     finally:
         _AUTO_CODEX_APP_SERVERS.pop(session_id, None)
 
+    apply_mode.assert_awaited_once_with(
+        "ws://127.0.0.1:1", thread_id, "plan", model="gpt-test", effort="high"
+    )
+    if plan_rejected:
+        assert codex_native_bridge.read_bridge_state(tmp_path) is None
+        failure = codex_native_bridge.read_bridge_startup_failure(tmp_path)
+        assert failure is not None and failure.code == "codex_plan_mode_failed"
+        assert patch_requests == []
+        return
     assert len(patch_requests) == 1
     patch_request = patch_requests[0]
     assert patch_request.method == "PATCH"
@@ -4265,6 +5378,66 @@ async def test_cold_start_agy_conversation_accepts_a_locally_owned_cascade(
 
 
 @pytest.mark.asyncio
+async def test_cold_start_agy_conversation_discards_phantom_when_reader_adopted_meanwhile(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cold-start must not clobber a real id the reader adopted mid-flight:
+    it re-checks bridge state before writing and returns the adopted id instead
+    of persisting its headless phantom over the live binding."""
+    import omnigent.harnesses.antigravity_native.rpc as rpc_mod
+    from omnigent.harnesses.antigravity_native import bridge as bridge_mod
+    from omnigent.runner import app as runner_app_mod
+    from omnigent.runner.native import orchestration as orchestration_mod
+
+    monkeypatch.setattr(bridge_mod, "_BRIDGE_ROOT", tmp_path / "antigravity-native")
+    session_id = "cc44894f77886259ee71e892a9e2af22"
+    bridge_dir = bridge_mod.prepare_bridge_dir(session_id)
+    bridge_mod.write_bridge_state(
+        bridge_dir,
+        bridge_mod.AntigravityNativeBridgeState(
+            session_id=session_id,
+            conversation_id="agy_conv_placeholder",
+        ),
+    )
+    convs = bridge_mod.agy_gemini_dir(bridge_dir) / "antigravity-cli" / "conversations"
+    convs.mkdir(parents=True, exist_ok=True)
+    adopted_id = "2a6a4a8b-69da-4b90-ab6f-1c9e4a7d3f22"
+
+    monkeypatch.setattr(rpc_mod, "resolve_cold_start_agy_rpc_port", lambda _s, _t: 34601)
+    monkeypatch.setattr(
+        rpc_mod,
+        "get_available_models",
+        lambda _port: {"models": {"gemini": {"model": "MODEL_GEMINI"}}},
+    )
+
+    async def _no_sleep(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(orchestration_mod, "_agy_cold_start_poll_sleep", _no_sleep)
+
+    def _start_cascade(_port: int, cascade_id: str, **_kwargs: Any) -> None:
+        # Our agy owns the phantom, but the reader adopts the TUI cascade first.
+        (convs / f"{cascade_id}.db").write_bytes(b"")
+        bridge_mod.write_bridge_state(
+            bridge_dir,
+            bridge_mod.AntigravityNativeBridgeState(
+                session_id=session_id,
+                conversation_id=adopted_id,
+            ),
+        )
+
+    monkeypatch.setattr(rpc_mod, "start_cascade", _start_cascade)
+
+    result = await runner_app_mod._cold_start_agy_conversation(bridge_dir, session_id)
+
+    assert result == adopted_id, "the adopted id stands; the phantom is discarded"
+    state = bridge_mod.read_bridge_state(bridge_dir)
+    assert state is not None
+    assert state.conversation_id == adopted_id
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("freshness", ["fresh", "stale"])
 async def test_auto_create_codex_terminal_default_pin_requires_a_fresh_catalog(
     freshness: str,
@@ -4298,6 +5471,11 @@ async def test_auto_create_codex_terminal_default_pin_requires_a_fresh_catalog(
 
     # A bare subscription default shape, with the real store-backed catalog
     # serving the seeded rows; the re-probe is stubbed off the real CLI.
+    source_home = tmp_path / "source-home"
+    source_home.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(source_home))
+    monkeypatch.setattr(codex_app_mod, "_find_codex_cli", lambda: sys.executable)
+    monkeypatch.setattr("omnigent.inner.codex_executor._find_codex_cli", lambda: sys.executable)
     monkeypatch.setattr(
         codex_app_mod,
         "resolve_native_codex_launch",
@@ -4432,6 +5610,8 @@ async def test_auto_create_codex_terminal_default_pin_requires_a_fresh_catalog(
         terminal_launch_args: list[str] | None = None,
         retain_client: bool = False,
         cwd: Path | None = None,
+        model_provider: str | None = None,
+        rollout_path: Path | None = None,
     ) -> None:
         """
         Accept preloading of the known Codex thread.
@@ -4450,7 +5630,7 @@ async def test_auto_create_codex_terminal_default_pin_requires_a_fresh_catalog(
         """
         del kwargs
 
-    class _FakeResourceRegistry:
+    class _FakeResourceRegistry(SessionResourceRegistry):
         """Resource registry that accepts the terminal launch."""
 
         async def launch_auxiliary_terminal(
@@ -4671,6 +5851,8 @@ async def test_auto_create_codex_terminal_accepts_gateway_spelled_override(
         terminal_launch_args: list[str] | None = None,
         retain_client: bool = False,
         cwd: Path | None = None,
+        model_provider: str | None = None,
+        rollout_path: Path | None = None,
     ) -> None:
         """Accept preloading of the known Codex thread."""
         del transport, loaded_thread_id, terminal_launch_args
@@ -4679,7 +5861,7 @@ async def test_auto_create_codex_terminal_accepts_gateway_spelled_override(
         """Accept the known-thread forwarder invocation."""
         del kwargs
 
-    class _FakeResourceRegistry:
+    class _FakeResourceRegistry(SessionResourceRegistry):
         """Resource registry that accepts the terminal launch."""
 
         async def launch_auxiliary_terminal(
@@ -4733,19 +5915,22 @@ async def test_auto_create_codex_terminal_accepts_gateway_spelled_override(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("launch_fails", [False, True])
+@pytest.mark.parametrize("rotated", [False, True], ids=["session-dir", "label-dir"])
 async def test_codex_tui_recovery_preserves_live_control_plane(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, launch_fails: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, launch_fails: bool, rotated: bool
 ) -> None:
     """A lost TUI reattaches to the live app-server without cancelling the forwarder.
 
     The app-server owns thread state and the forwarder owns transcript delivery.
     Replacing only the TUI must not disturb either — even if the new TUI fails to
-    launch.
+    launch. A rotated session's live bridge state sits in its bridge id label's
+    directory, which is where the reattach has to look for it.
     """
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
     from omnigent.harnesses.codex_native.bridge import CodexNativeBridgeState
+    from omnigent.memory_availability import with_memory_preference, without_memory_tools
     from omnigent.runner.native import orchestration as native
     from omnigent.runner.native.orchestration import (
         _CodexNativeLaunchConfig,
@@ -4753,10 +5938,11 @@ async def test_codex_tui_recovery_preserves_live_control_plane(
     )
 
     session_id = "tui-recovery-test-session"
+    bridge_id = _ROTATED_BRIDGE_ID if rotated else session_id
     server_url = "ws://127.0.0.1:9876"
     thread_id = "thread-live-1234"
     monkeypatch.setattr(codex_native_bridge, "_BRIDGE_ROOT", tmp_path)
-    bridge_dir = codex_native_bridge.prepare_bridge_dir(session_id)
+    bridge_dir = codex_native_bridge.prepare_bridge_dir(bridge_id)
     codex_native_bridge.write_bridge_state(
         bridge_dir,
         CodexNativeBridgeState(
@@ -4776,6 +5962,7 @@ async def test_codex_tui_recovery_preserves_live_control_plane(
         fork_source_external_id=None,
         fork_carry_history=False,
         bypass_sandbox=False,
+        bridge_id=_ROTATED_BRIDGE_ID if rotated else None,
     )
     fake_server = SimpleNamespace(
         proc=SimpleNamespace(returncode=None),
@@ -4792,22 +5979,73 @@ async def test_codex_tui_recovery_preserves_live_control_plane(
         id="terminal_codex_main", type="terminal", session_id=session_id, name="Codex"
     )
     launch_result = _CodexNativeTuiLaunch(fake_view, None, None)
-    launch = AsyncMock(
-        side_effect=RuntimeError("TUI launch failed") if launch_fails else None,
-        return_value=launch_result,
-    )
+    launch = AsyncMock(return_value=launch_result)
     monkeypatch.setattr(native, "_launch_codex_native_tui", launch)
+    spec = with_memory_preference(without_memory_tools(AgentSpec(spec_version=1), opted_out=True))
+    bundle = tmp_path / "bundle"
+    import_skill = bundle / "skills" / "import-memory"
+    relay = AsyncMock()
+    enabled = True
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200,
+            json=(
+                {"enabled": enabled}
+                if request.url.path == "/v1/settings/managed-memory"
+                else {"features": {}}
+            ),
+        )
+    )
     try:
-        if launch_fails:
-            with pytest.raises(RuntimeError, match="TUI launch failed"):
-                await native._auto_create_codex_terminal(
-                    session_id, cast(Any, None), lambda *_: None
-                )
-        else:
+        async with httpx.AsyncClient(transport=transport, base_url="http://ap.example") as client:
             result = await native._auto_create_codex_terminal(
-                session_id, cast(Any, None), lambda *_: None
+                session_id,
+                cast(Any, None),
+                lambda *_: None,
+                agent_spec=spec,
+                bundle_dir=bundle,
+                server_client=client,
+                ensure_comment_relay=relay,
             )
             assert result is fake_view
+            assert import_skill.is_symlink()
+            relay.assert_awaited_once_with(
+                session_id,
+                explicit_bridge_dir=bridge_dir,
+                await_notify=False,
+                memory_suppressed=False,
+            )
+            enabled = False
+            relay.reset_mock()
+            launch.reset_mock()
+            if launch_fails:
+                launch.side_effect = RuntimeError("TUI launch failed")
+            if launch_fails:
+                with pytest.raises(RuntimeError, match="TUI launch failed"):
+                    await native._auto_create_codex_terminal(
+                        session_id,
+                        cast(Any, None),
+                        lambda *_: None,
+                        agent_spec=spec,
+                        bundle_dir=bundle,
+                        server_client=client,
+                        ensure_comment_relay=relay,
+                    )
+            else:
+                result = await native._auto_create_codex_terminal(
+                    session_id,
+                    cast(Any, None),
+                    lambda *_: None,
+                    agent_spec=spec,
+                    bundle_dir=bundle,
+                    server_client=client,
+                    ensure_comment_relay=relay,
+                )
+                assert result is fake_view
+        assert not import_skill.exists()
+        relay.assert_awaited_once_with(
+            session_id, explicit_bridge_dir=bridge_dir, await_notify=False, memory_suppressed=True
+        )
         cancel.assert_not_awaited()
         assert not forwarder.done()
         assert native._AUTO_CODEX_APP_SERVERS.get(session_id) is fake_server
@@ -4815,9 +6053,87 @@ async def test_codex_tui_recovery_preserves_live_control_plane(
         assert launch.await_args is not None
         assert launch.await_args.kwargs["app_server"] is fake_server
         assert launch.await_args.kwargs["thread_id"] == thread_id
+        assert launch.await_args.kwargs["bridge_dir"] == bridge_dir
     finally:
         forwarder.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await forwarder
         native._AUTO_CODEX_APP_SERVERS.pop(session_id, None)
         native._AUTO_FORWARDER_TASKS.pop(session_id, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("triggers_on", [True, False])
+async def test_a_fresh_codex_launch_links_the_framework_skills_the_server_enables(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, triggers_on: bool
+) -> None:
+    """A re-ensure reuses its bundle; the launch itself links what the server turns on now."""
+
+    class _Stop(Exception):
+        pass
+
+    bundle = tmp_path / "bundle"
+    linked: list[bool] = []
+
+    def populate(_codex_home: Path, bundle_dir: Path, *_args: Any, **_kwargs: Any) -> None:
+        linked.append((bundle_dir / "skills" / "orchestrator").is_symlink())
+        raise _Stop
+
+    monkeypatch.setattr(codex_native_bridge, "_BRIDGE_ROOT", tmp_path / "codex-bridge")
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(tmp_path))
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://ap.example")
+    monkeypatch.setattr("omnigent.runner._entry._make_auth_token_factory", lambda: None)
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.process_registry.reap_codex_native_processes_for_state_dir",
+        lambda _bridge_dir: None,
+    )
+    monkeypatch.setattr(
+        "omnigent.inner.codex_executor.populate_codex_skills_from_bundle", populate
+    )
+    info = {"features": {"session_triggers": triggers_on}}
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json=info))
+    async with httpx.AsyncClient(transport=transport, base_url="http://ap.example") as client:
+        with pytest.raises(_Stop):
+            await _auto_create_codex_terminal(
+                uuid.uuid4().hex,
+                cast(SessionResourceRegistry, object()),
+                lambda _session_id, _event: None,
+                server_client=client,
+                agent_spec=AgentSpec(spec_version=1),
+                bundle_dir=bundle,
+            )
+    assert linked == [triggers_on]
+
+
+@pytest.mark.asyncio
+async def test_a_recreated_codex_tui_follows_the_servers_session_triggers(tmp_path: Path) -> None:
+    """The live-app-server path reconciles the persistent Codex home like a fresh launch."""
+    from omnigent.runner.native.orchestration import _link_codex_framework_skills
+    from omnigent.spec.types import ToolGroupsConfig
+
+    spec = AgentSpec(
+        spec_version=1,
+        tool_groups=ToolGroupsConfig(
+            journal=False, memory=False, spaces=False, scheduled_tasks=True
+        ),
+    )
+    bundle, codex_home = tmp_path / "bundle", tmp_path / "codex-home"
+
+    async def launch(triggers_on: bool) -> bool:
+        info = {"features": {"session_triggers": triggers_on}}
+        transport = httpx.MockTransport(lambda request: httpx.Response(200, json=info))
+        # A new client per launch: the runner keeps each client's answer for a minute.
+        async with httpx.AsyncClient(transport=transport, base_url="http://ap.example") as client:
+            await _link_codex_framework_skills(
+                uuid.uuid4().hex,
+                bundle_dir=bundle,
+                agent_spec=spec,
+                server_client=client,
+                codex_home=codex_home,
+                skills_filter="all",
+            )
+        return (codex_home / "skills" / "orchestrator" / "SKILL.md").is_file()
+
+    assert await launch(True)
+    assert not await launch(False)
+    assert await launch(True)
