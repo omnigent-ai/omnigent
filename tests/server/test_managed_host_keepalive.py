@@ -61,7 +61,9 @@ def _wire(
 def test_extends_the_hosts_sandbox(monkeypatch: pytest.MonkeyPatch, db_uri: str) -> None:
     launcher = _Launcher()
     host_id = "a" * 32
-    HostStore(db_uri).upsert_on_connect(host_id, "sandbox-host", "alice")
+    hosts = HostStore(db_uri)
+    hosts.upsert_on_connect(host_id, "sandbox-host", "alice")
+    assert hosts.bind_sandbox(host_id, provider="modal", sandbox_id="sbx1") is not None
     conversations = SqlAlchemyConversationStore(db_uri)
     conversation = conversations.create_conversation(
         runner_id="r1",
@@ -75,16 +77,19 @@ def test_extends_the_hosts_sandbox(monkeypatch: pytest.MonkeyPatch, db_uri: str)
         host=SimpleNamespace(user_id="alice", sandbox_id="sbx1", sandbox_provider="modal"),
     )
     monkeypatch.setattr(managed_host_keepalive, "_conversation_store", conversations)
+    # The real host store resolves the id keep-alive passes, so a wrong id extends nothing.
+    monkeypatch.setattr(managed_host_keepalive, "_host_store", hosts)
     with recorded_statements(
         engines=[conversations._engine, conversations._conv_engine]
     ) as statements:
         managed_host_keepalive._keep_alive_for_runner("r1")
     assert launcher.calls == ["sbx1"]
     reads = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
+    session_reads = [sql for sql in reads if "conversation" in sql]
     # One metadata read for the host ids; no conversation rows or labels.
-    assert len(reads) == 1, reads
-    assert "omnigent_conversation_metadata" in reads[0], reads
-    assert not re.search(r"\b(conversations|conversation_labels)\b", reads[0]), reads
+    assert len(session_reads) == 1, reads
+    assert "omnigent_conversation_metadata" in session_reads[0], reads
+    assert not re.search(r"\b(conversations|conversation_labels)\b", session_reads[0]), reads
     assert conversations.list_conversations_by_runner_id("r1")[0] == conversation
 
 

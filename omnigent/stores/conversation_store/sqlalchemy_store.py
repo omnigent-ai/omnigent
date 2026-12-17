@@ -74,6 +74,7 @@ from omnigent.db.enum_codecs import (
     encode_policy_scope,
     encode_session_live_status,
 )
+from omnigent.db.keyset import keyset_after
 from omnigent.db.query_context import query_name_scope
 from omnigent.db.utils import (
     SchemaPolicy,
@@ -8164,7 +8165,11 @@ class SqlAlchemyConversationStore(ConversationStore):
                 .limit(_RUNNER_HOST_PAGE_SIZE)
             )
             if after is not None:
-                query = query.where(SqlConversationMetadata.id > after)
+                query = query.where(
+                    keyset_after(
+                        self._engine.dialect.name, (SqlConversationMetadata.id,), (after,)
+                    )
+                )
             with self._session("list_runner_host_ids") as session:
                 rows = session.execute(query).all()
             host_ids.update(host_id for _, host_id in rows if host_id is not None)
