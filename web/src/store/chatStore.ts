@@ -6441,11 +6441,28 @@ function pendingElicitationBlocksFromSnapshot(session: Session): AnyBlock[] {
  * @param id - Conversation/session id to reconcile.
  */
 async function reconcilePendingElicitations(id: string): Promise<void> {
-  if (queryClient === null) return;
+  const entry = conversationRegistry.peek(id);
+  if (queryClient === null || entry === undefined) return;
+  const queryKey = ["session", id];
+  if (entry !== conversationRegistry.getActive()) {
+    const { queryHash } = queryClient.defaultQueryOptions({ queryKey });
+    const snapshot = queryClient.getQueryCache().get(queryHash);
+    const { blocks, loadingConversation } = entry.getState();
+    if (
+      !loadingConversation &&
+      !snapshot?.getObserversCount() &&
+      !blocks.some((block) => block.type === "elicitation" && block.status === "pending")
+    ) {
+      // No card to settle or pane to refresh. Mark the snapshot stale so the
+      // next useSession reader revalidates it despite staleTime: Infinity.
+      snapshot?.invalidate();
+      return;
+    }
+  }
   let session: Session;
   try {
     session = await queryClient.fetchQuery({
-      queryKey: ["session", id],
+      queryKey,
       queryFn: () => getSessionSlim(id),
       staleTime: 0,
       retry: false,
@@ -6453,10 +6470,7 @@ async function reconcilePendingElicitations(id: string): Promise<void> {
   } catch {
     return;
   }
-  // Liveness, not foreground: every live conversation reconciles, so a
-  // background one that missed `response.elicitation_resolved` doesn't keep
-  // showing a card that was already answered elsewhere. Gating on the visible
-  // conversation made a background reconcile fetch the snapshot and discard it.
+  // Background cards can also miss `response.elicitation_resolved`.
   if (isConversationDisposed(id)) return;
   const stillPending = new Set(
     (session.pendingElicitations ?? [])

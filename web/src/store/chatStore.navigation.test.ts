@@ -1,5 +1,6 @@
 import type * as IdentityModule from "@/lib/identity";
 
+import { sessionQueryOptions } from "@/hooks/useSession";
 import { getAskUserQuestionDraft } from "@/lib/askUserQuestionDrafts";
 import type {
   AnyBlock,
@@ -10,6 +11,7 @@ import type {
 } from "@/lib/blocks";
 import type { ConversationItem } from "@/lib/conversationItems";
 import { getSessionSlim, INITIAL_WINDOW_ITEMS, OLDER_HISTORY_PAGE_ITEMS } from "@/lib/sessionsApi";
+import { QueryObserver } from "@tanstack/react-query";
 import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   ACTIVE_SESSION_STATUS_RECONCILE_INTERVAL_MS,
@@ -1096,11 +1098,6 @@ describe("chatStore — switchTo", () => {
   });
 
   it("reconciles a backgrounded conversation's stale approval card on tab focus", async () => {
-    // `bindStream` registers a visibilitychange reconcile per stream, so every
-    // LIVE conversation gets one — not just the visible one. Gating the apply on
-    // the active conversation made a background reconcile fetch the snapshot and
-    // then discard it, leaving a card that was answered elsewhere stuck pending
-    // until a page refresh.
     seedSession("conv_vis_elic", []);
     seedPendingElicitations("conv_vis_elic", [
       {
@@ -1115,6 +1112,7 @@ describe("chatStore — switchTo", () => {
         },
       },
     ]);
+    seedSession("conv_vis_idle", []);
     seedSession("conv_vis_other", []);
 
     await useChatStore.getState().switchTo("conv_vis_elic");
@@ -1127,19 +1125,45 @@ describe("chatStore — switchTo", () => {
 
     // Background it, then the prompt is answered on another surface.
     saveRegionDraft("elic_vis");
+    await useChatStore.getState().switchTo("conv_vis_idle");
     await useChatStore.getState().switchTo("conv_vis_other");
     seedPendingElicitations("conv_vis_elic", []);
+    sessionLabels.set("conv_vis_idle", { revision: "updated" });
 
-    // Tab regains focus: every live stream's listener reconciles.
-    document.dispatchEvent(new Event("visibilitychange"));
-    await tick();
-    await tick();
-
+    const snapshots = () =>
+      fetchMock.mock.calls
+        .map(([url]) => new URL(String(url), "http://test.local").pathname)
+        .filter((path) => /^\/v1\/sessions\/[^/]+$/.test(path))
+        .sort();
+    const snapshotsOnFocus = async () => {
+      fetchMock.mockClear();
+      document.dispatchEvent(new Event("visibilitychange"));
+      await tick();
+      await tick();
+      return snapshots();
+    };
+    const withApproval = await snapshotsOnFocus();
     const reconciled = cardOf("conv_vis_elic");
     expect(reconciled).toHaveLength(1);
     expect(reconciled[0]!.status).toBe("responded");
     expect(reconciled[0]!.response).toEqual({ action: "auto_resolved" });
     expect(getAskUserQuestionDraft("elic_vis", regionSignature)).toBeDefined();
+    const afterResolution = await snapshotsOnFocus();
+
+    // A pane that starts observing the idle chat gets fresh metadata and keeps refreshing.
+    fetchMock.mockClear();
+    const observer = new QueryObserver(client, sessionQueryOptions("conv_vis_idle"));
+    onTestFinished(observer.subscribe(() => {}));
+    await tick();
+    expect(observer.getCurrentResult().data?.labels).toEqual({ revision: "updated" });
+    const paneOpened = snapshots();
+    const withPane = await snapshotsOnFocus();
+    expect({ withApproval, afterResolution, paneOpened, withPane }).toEqual({
+      withApproval: ["/v1/sessions/conv_vis_elic", "/v1/sessions/conv_vis_other"],
+      afterResolution: ["/v1/sessions/conv_vis_other"],
+      paneOpened: ["/v1/sessions/conv_vis_idle"],
+      withPane: ["/v1/sessions/conv_vis_idle", "/v1/sessions/conv_vis_other"],
+    });
   });
 
   it("does not abort a conversation's stream when switching away", async () => {
