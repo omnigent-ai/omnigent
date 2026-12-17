@@ -13,6 +13,7 @@ import {
   normalizeLinkHref,
   removeLink,
 } from "./markdownLinkEdit";
+import { createMarkdownDocumentExtensions } from "./markdownDocumentExtensions";
 import { applyExternalMarkdown } from "./TipTapEditorHelpers";
 import { ImageAwareLink } from "./TipTapWorkspaceImage";
 
@@ -65,6 +66,8 @@ describe("normalizeLinkHref", () => {
     ["www.example.de", "https://www.example.de"],
     ["example.de/page", "https://example.de/page"],
     ["example.de", "example.de"],
+    ["docs.example.org/guide", "https://docs.example.org/guide"],
+    ["docs/notes.org", "docs/notes.org"],
     ["notes.md", "notes.md"],
     ["main.go", "main.go"],
     ["index.css#theme", "index.css#theme"],
@@ -95,8 +98,28 @@ describe("linkTargetAt", () => {
     ed.commands.setTextSelection(linkStart + "a link".length);
     expect(linkTargetAt(ed)).toMatchObject(linkEdit);
 
+    // Part of the link's text still edits the whole link.
+    select(ed, "link");
+    expect(linkTargetAt(ed)).toMatchObject(linkEdit);
+    // A selection reaching past the link links it as new text and offers no Remove.
+    const pastLink = positionOf(ed, "link");
+    ed.commands.setTextSelection({ from: pastLink, to: positionOf(ed, " here") + 3 });
+    expect(linkTargetAt(ed)).toMatchObject({ mode: "selection", from: pastLink, href: "" });
+
     ed.commands.setTextSelection(positionOf(ed, "here") + 1);
     expect(linkTargetAt(ed)).toMatchObject({ mode: "insert", href: "" });
+  });
+
+  it("edits the link before a caret between two adjacent links", () => {
+    const ed = makeEditor("[one](https://example.com/1)[two](https://example.com/2)");
+    const two = positionOf(ed, "two");
+    ed.commands.setTextSelection(two);
+    expect(linkTargetAt(ed)).toMatchObject({
+      mode: "edit",
+      from: positionOf(ed, "one"),
+      to: two,
+      href: "https://example.com/1",
+    });
   });
 });
 
@@ -135,6 +158,7 @@ describe("applyLink and removeLink", () => {
     applyLink(ed, linkTargetAt(ed), "docs/rollout plan.md");
     // A destination with spaces is written in angle brackets so it stays a link.
     expect(ed.getMarkdown()).toBe("Open [the plan](<docs/rollout plan.md>) first.");
+    expect(makeEditor(ed.getMarkdown()).getMarkdown()).toBe(ed.getMarkdown());
 
     ed.commands.setTextSelection(positionOf(ed, "the plan") + 3);
     expect(removeLink(ed, linkTargetAt(ed))).toBe(true);
@@ -169,8 +193,23 @@ describe("applyLink and removeLink", () => {
     expect(isLinkTargetCurrent(ed, linkTargetAt(ed))).toBe(true);
   });
 
-  it("parses an angle-bracket destination and saves it unchanged", () => {
-    const ed = makeEditor("See [notes](<my notes.md>).");
-    expect(ed.getMarkdown()).toBe("See [notes](<my notes.md>).");
+  it("saves a label with brackets so it reloads as the same link", () => {
+    const fileEditor = () =>
+      new Editor({
+        extensions: createMarkdownDocumentExtensions("conversation", "doc.md"),
+        content: "See: ",
+        contentType: "markdown",
+      });
+    const ed = fileEditor();
+    editors.push(ed);
+    ed.commands.setTextSelection(ed.state.doc.content.size - 1);
+    applyLink(ed, linkTargetAt(ed), "https://example.com", "a]b [c");
+
+    const reloaded = fileEditor();
+    editors.push(reloaded);
+    reloaded.commands.setContent(ed.getMarkdown(), { contentType: "markdown" });
+    reloaded.commands.setTextSelection(reloaded.state.doc.content.size - 2);
+    expect(linkTargetAt(reloaded)).toMatchObject({ mode: "edit", href: "https://example.com" });
+    expect(reloaded.state.doc.textContent).toBe("See: a]b [c");
   });
 });

@@ -35,6 +35,7 @@ export const LinkFormShortcut = Extension.create<object, LinkFormShortcutStorage
       return true;
     };
     // With Shift held the key is "U"; the lowercase name matches by key code.
+    // MarkdownLinkEditor.test.tsx checks this stays LINK_CHORD.
     return { "Mod-Shift-u": open, "Mod-Shift-U": open };
   },
 });
@@ -57,7 +58,7 @@ const EMAIL = /^[^\s@/:]+@[^\s@/:]+\.[a-z]{2,}$/i;
 const LEADING_HOST = /^(localhost|[a-z\d-]+(?:\.[a-z\d-]+)+)(?::\d+)?(?:[/?#]|$)/i;
 // Bare names like `notes.md` or `main.go` are workspace files, not hosts.
 const FILE_EXTENSIONS = new Set([
-  ...["md", "markdown", "mdx", "txt", "rst", "adoc", "org", "tex", "pdf", "log"],
+  ...["md", "markdown", "mdx", "txt", "rst", "adoc", "tex", "pdf", "log"],
   ...["html", "htm", "css", "scss", "sass", "less", "xml", "svg"],
   ...["json", "jsonl", "yaml", "yml", "toml", "ini", "cfg", "conf", "env", "lock", "csv", "tsv"],
   ...["png", "jpg", "jpeg", "gif", "webp", "ico", "mp4", "zip", "gz", "tar"],
@@ -98,21 +99,34 @@ export function normalizeLinkHref(input: string): string {
   return `https://${href}`;
 }
 
-/** The link form's target for the current selection. */
+/**
+ * The link form's target for the current selection. A selection inside one
+ * link, or a caret in or just after one, edits that whole link; the link
+ * before the caret wins between two adjacent links.
+ */
 export function linkTargetAt(editor: Editor): LinkTarget {
   const { state } = editor;
   const { from, to, empty, $from } = state.selection;
-  const linkType = state.schema.marks.link;
-  const href = (editor.getAttributes("link").href as string | undefined) ?? "";
   const doc = state.doc;
-  if (!empty || !linkType) return { mode: "selection", from, to, href, doc };
-  const mark = [...($from.nodeAfter?.marks ?? []), ...($from.nodeBefore?.marks ?? [])].find(
-    (candidate) => candidate.type === linkType,
-  );
-  const range = mark ? getMarkRange($from, linkType, mark.attrs) : undefined;
-  if (!mark || !range) return { mode: "insert", from, to: from, href: "", doc };
-  const linkHref = String(mark.attrs.href ?? "");
-  return { mode: "edit", from: range.from, to: range.to, href: linkHref, doc };
+  const linkType = state.schema.marks.link;
+  if (!linkType) return { mode: empty ? "insert" : "selection", from, to, href: "", doc };
+  const isLink = (candidate: { type: unknown }) => candidate.type === linkType;
+  const before = empty ? $from.nodeBefore?.marks.find(isLink) : undefined;
+  const mark = before ?? $from.nodeAfter?.marks.find(isLink);
+  // getMarkRange looks after its position first, so look up a preceding link inside it.
+  const $link = before ? doc.resolve(from - 1) : $from;
+  const range = mark ? getMarkRange($link, linkType, mark.attrs) : undefined;
+  if (mark && range && range.from <= from && to <= range.to) {
+    return {
+      mode: "edit",
+      from: range.from,
+      to: range.to,
+      href: String(mark.attrs.href ?? ""),
+      doc,
+    };
+  }
+  if (!empty) return { mode: "selection", from, to, href: "", doc };
+  return { mode: "insert", from, to: from, href: "", doc };
 }
 
 /** Whether the document still is the one the target's positions refer to. */

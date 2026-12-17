@@ -87,7 +87,10 @@ export function LinkToolbarButton({ editor }: { editor: Editor }) {
   useEffect(() => {
     if (!target) return;
     const closeIfStale = () => {
-      if (!isLinkTargetCurrent(editor, target)) setTarget(null);
+      if (isLinkTargetCurrent(editor, target)) return;
+      // Don't move focus into the editor, where the rest of a URL being typed would land.
+      refocusOnCloseRef.current = false;
+      setTarget(null);
     };
     editor.on("transaction", closeIfStale);
     return () => {
@@ -155,6 +158,10 @@ export function LinkToolbarButton({ editor }: { editor: Editor }) {
           event.preventDefault();
           urlInputRef.current?.focus();
           urlInputRef.current?.select();
+        }}
+        // Clicking elsewhere hands focus to what was clicked, so don't take it back.
+        onInteractOutside={() => {
+          refocusOnCloseRef.current = false;
         }}
         onCloseAutoFocus={(event) => {
           event.preventDefault();

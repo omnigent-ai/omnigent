@@ -7,6 +7,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import { Editor } from "@tiptap/core";
 import { Markdown } from "@tiptap/markdown";
 import { StarterKit } from "@tiptap/starter-kit";
+import { chordMatches } from "@/lib/shortcuts/chord";
+import { LINK_CHORD } from "@/lib/shortcuts/editorOwnedChords";
 import { LinkToolbarButton } from "./MarkdownLinkEditor";
 import { LinkFormShortcut } from "./markdownLinkEdit";
 import { applyExternalMarkdown } from "./TipTapEditorHelpers";
@@ -53,6 +55,18 @@ function select(ed: Editor, text: string): void {
   });
 }
 
+/** The popover returns focus on a timer after it unmounts; the editor focuses a frame later. */
+async function flushFocusReturn(): Promise<void> {
+  await act(async () => {
+    await new Promise((resolve) => {
+      setTimeout(resolve, 0);
+    });
+    await new Promise((resolve) => {
+      requestAnimationFrame(resolve);
+    });
+  });
+}
+
 function urlField(): HTMLInputElement {
   return screen.getByLabelText("URL");
 }
@@ -84,6 +98,10 @@ describe("LinkToolbarButton", () => {
     const ed = renderButton("Read the guide today.");
     select(ed, "guide");
     const shortcut = { key: "U", code: "KeyU", ctrlKey: true, shiftKey: true };
+    // The chord the toolbar advertises is the one the editor binds.
+    expect(chordMatches(LINK_CHORD, { ...shortcut, metaKey: false, altKey: false }, false)).toBe(
+      true,
+    );
     fireEvent.keyDown(document.body, shortcut);
     expect(screen.queryByLabelText("URL")).toBeNull();
 
@@ -147,7 +165,28 @@ describe("LinkToolbarButton", () => {
       applyExternalMarkdown(ed, "# Release notes v2\n\nRead the rollout guide before Friday.");
     });
     expect(screen.queryByLabelText("URL")).toBeNull();
+    // Focus stays out of the editor, so further typing can't land in the document.
+    await flushFocusReturn();
+    expect(ed.view.dom.contains(document.activeElement)).toBe(false);
     expect(ed.getMarkdown()).toBe("# Release notes v2\n\nRead the rollout guide before Friday.");
+  });
+
+  it("leaves focus where the user clicked outside the form", async () => {
+    const user = userEvent.setup();
+    const ed = renderButton("Click here.");
+    const elsewhere = document.createElement("input");
+    elsewhere.setAttribute("aria-label", "Elsewhere");
+    document.body.appendChild(elsewhere);
+    select(ed, "here");
+
+    await user.click(screen.getByRole("button", { name: "Link" }));
+    await user.type(urlField(), "https://example.com");
+    await user.click(elsewhere);
+    await flushFocusReturn();
+    await user.keyboard("typed");
+    expect(elsewhere).toHaveValue("typed");
+    expect(ed.getMarkdown()).toBe("Click here.");
+    elsewhere.remove();
   });
 
   it("leaves the document unchanged when cancelled", async () => {
