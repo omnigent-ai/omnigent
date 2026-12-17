@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from collections.abc import Mapping
 from typing import TypedDict
 
@@ -73,12 +74,14 @@ _LEGACY_PATH_WARNED: set[str] = set()
 _OVERRIDE_KEY_COMMAND = "command"
 _OVERRIDE_KEY_ARGS = "args"
 _OVERRIDE_KEY_APP_SERVER = "app_server"
+_OVERRIDE_KEY_ENV = "env"
 
 
 class _HarnessOverride(TypedDict, total=False):
     command: str
     args: list[str]
     app_server: list[str]
+    env: dict[str, str]
 
 
 def _canonicalize(harness: str) -> str:
@@ -299,6 +302,18 @@ def _parse_override_entry(
     parsed = _parse_launch_fields(key, value)
     if parsed is None or not isinstance(value, dict):
         return parsed
+    env = value.get(_OVERRIDE_KEY_ENV)
+    if env is not None:
+        if isinstance(env, dict) and all(
+            isinstance(name, str)
+            and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) is not None
+            and isinstance(item, str)
+            and "\0" not in item
+            for name, item in env.items()
+        ):
+            parsed["env"] = dict(env)
+        else:
+            ui.warn("config harness environment must be a mapping of valid strings; ignoring it.")
     # Only `command` and `args` are read from the nested entry, so a cyclic YAML
     # anchor there can't recurse.
     app_server = value.get(_OVERRIDE_KEY_APP_SERVER)
@@ -309,6 +324,21 @@ def _parse_override_entry(
         elif launch is not None and isinstance(app_server, dict) and "command" not in app_server:
             ui.warn(f"config `harness.{key}.app_server` needs a `command` — ignoring it.")
     return parsed
+
+
+def resolve_harness_env(harness: str, cfg: Mapping[str, object]) -> dict[str, str]:
+    """Return user-configured environment overrides for a harness."""
+    from omnigent.runner.identity import RUNNER_AUTH_SECRET_ENV_VARS
+
+    canonical = _canonicalize(harness)
+    _, overrides = resolve_harness_config(cfg)
+    configured = (overrides.get(canonical) or {}).get("env") or {}
+    denied = RUNNER_AUTH_SECRET_ENV_VARS | {"OMNIGENT_RUNNER_ENV_PASSTHROUGH"}
+    if canonical in {"codex", "codex-native"}:
+        from omnigent.inner.codex_executor import _CODEX_ENV_DENY_EXACT
+
+        denied = denied | _CODEX_ENV_DENY_EXACT
+    return {name: value for name, value in configured.items() if name not in denied}
 
 
 def resolve_codex_app_server_command(cfg: Mapping[str, object]) -> tuple[str, ...]:
@@ -441,5 +471,6 @@ __all__ = [
     "resolve_harness_args",
     "resolve_harness_command",
     "resolve_harness_config",
+    "resolve_harness_env",
     "resolve_harness_path",
 ]

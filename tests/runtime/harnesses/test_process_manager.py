@@ -67,6 +67,29 @@ _TEST_HARNESS_NAME = "test"
 _TEST_HARNESS_MODULE = "tests.runtime.harnesses._test_harness"
 
 
+async def test_user_harness_env_reaches_spawned_process(
+    manager: HarnessProcessManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent import config
+
+    monkeypatch.setattr(
+        config,
+        "load_global_config",
+        lambda: {"harness": {"test": {"env": {"EXAMPLE_SETTING": "configured", "OTHER": "yes"}}}},
+    )
+    monkeypatch.setenv("EXAMPLE_SETTING", "inherited")
+    await manager.start()
+    try:
+        client = await manager.get_client("conv_configured_env", "test", env={"OTHER": "session"})
+        assert (await client.get("/env/EXAMPLE_SETTING")).json() == {"value": "configured"}
+        assert (await client.get("/env/OTHER")).json() == {"value": "session"}
+        assert "EXAMPLE_SETTING" in (
+            await client.get("/env/OMNIGENT_RUNNER_ENV_PASSTHROUGH")
+        ).json()["value"].split(",")
+    finally:
+        await manager.shutdown()
+
+
 @pytest.fixture
 def register_test_harness() -> Iterator[None]:
     """

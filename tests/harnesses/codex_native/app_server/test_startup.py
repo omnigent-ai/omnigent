@@ -1325,6 +1325,52 @@ async def test_session_app_server_launches_through_the_configured_wrapper(
     assert server.codex_path == sys.executable
 
 
+async def test_app_server_receives_user_harness_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent import config
+    from omnigent.harnesses.codex_native import app_server as codex_native_app_server
+
+    captured: dict[str, object] = {}
+
+    async def fake_spawn(*args: object, **kwargs: object) -> object:
+        captured.update(kwargs)
+        proc = AsyncMock()
+        proc.stderr = asyncio.StreamReader()
+        proc.stderr.feed_eof()
+        return proc
+
+    monkeypatch.setattr(
+        config,
+        "load_global_config",
+        lambda: {
+            "harness": {
+                "codex-native": {
+                    "env": {
+                        "EXAMPLE_SETTING": "configured",
+                        "OMNIGENT_EXECUTION_SOURCE": "configured",
+                        "DATABRICKS_HOST": "configured",
+                    }
+                }
+            }
+        },
+    )
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_spawn)
+    monkeypatch.setattr(
+        codex_native_app_server, "acquire_codex_native_process_owner_lock", lambda: None
+    )
+    server = _test_app_server(tmp_path, tmp_path / "codex-home", tmp_path / "bridge", tmp_path)
+    server.env["EXAMPLE_SETTING"] = "inherited"
+    server.env["OMNIGENT_EXECUTION_SOURCE"] = "session"
+    server.env["DATABRICKS_HOST"] = "session"
+    await server._spawn_app_server_process("unix:///tmp/codex.sock")
+    if server.stderr_task is not None:
+        await server.stderr_task
+    assert captured["env"]["EXAMPLE_SETTING"] == "configured"  # type: ignore[index]
+    assert captured["env"]["OMNIGENT_EXECUTION_SOURCE"] == "session"  # type: ignore[index]
+    assert captured["env"]["DATABRICKS_HOST"] == "session"  # type: ignore[index]
+
+
 @dataclass
 class _ConfigReadStartupClient(_FakeStartupClient):
     """Startup client whose ``config/read`` answers a provider or response, fails, or stalls."""

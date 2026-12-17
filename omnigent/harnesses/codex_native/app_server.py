@@ -2763,8 +2763,21 @@ class CodexNativeAppServer:
             config_overrides=self.config_overrides,
             launch_args=launch_args,
         )
+        from omnigent.config import load_global_config
+        from omnigent.harness_startup_config import resolve_harness_env
+        from omnigent.runner.identity import strip_runner_auth_secrets
+
+        configured_env = resolve_harness_env("codex-native", load_global_config())
+        managed_env = {
+            key: value
+            for key, value in self.env.items()
+            if key.startswith(("OMNIGENT_", "HARNESS_", "RUNNER_"))
+            or key in {"DATABRICKS_HOST", "DATABRICKS_CODEX_TOKEN", "OTEL_RESOURCE_ATTRIBUTES"}
+        }
         proc_env = codex_app_server_diagnostic_env(
-            {**self.env, "CODEX_HOME": str(self.codex_home)}
+            strip_runner_auth_secrets(
+                {**self.env, **configured_env, **managed_env, "CODEX_HOME": str(self.codex_home)}
+            )
         )
         self.process_owner_lock = acquire_codex_native_process_owner_lock()
         try:

@@ -546,6 +546,36 @@ runs the session.
 </details>
 
 <details>
+<summary>Set environment variables for a harness</summary>
+
+Add string values to the user-level `~/.omnigent/config.yaml` on the host
+that runs the session:
+
+```yaml
+harness:
+  claude-native:
+    env:
+      EXAMPLE_SETTING: "enabled"
+  codex-native:
+    env:
+      EXAMPLE_SETTING: "enabled"
+  claude-sdk:
+    env:
+      EXAMPLE_SETTING: "enabled"
+```
+
+Use the selected harness ID, such as `codex` for the headless Codex harness.
+Values apply when a new harness process or native terminal starts; restart an
+existing session to pick up changes. Omnigent's session-specific environment,
+credential exclusions, and sandbox restrictions still take precedence. Project
+`.omnigent/config.yaml` files cannot set these overrides.
+
+The file contains values in plain text. Anyone who can read it, or run code in
+the launched agent's environment, can read them; do not commit credentials.
+
+</details>
+
+<details>
 <summary>Limit which MCP servers launched agents load</summary>
 
 By default, Claude Code and Codex sessions that Omnigent launches load the same
