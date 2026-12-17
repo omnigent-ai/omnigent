@@ -12,7 +12,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 
-# The session label holding the streak: ``<task id>:<count>:<first error at>:<last error at>``.
+# The session label holding each automation's streak; see :func:`read_streaks`.
 FAILURE_STREAK_LABEL_KEY = "omnigent.scheduled_failure_streak"
 # The error code of the run that paused its automation.
 REPEATED_FAILURES_ERROR_CODE = "continued_session_failing"
@@ -87,7 +87,8 @@ class FailureStreak:
     """Consecutive failed turns an automation's runs found in the session it continues.
 
     :param task_id: The automation counting them, e.g. ``"task_abc"``.
-    :param count: How many failed turns in a row, at least 1.
+    :param count: How many failed turns in a row; ``0`` after a pause, when only
+        *last_at* matters, so a failure from before the pause isn't counted again.
     :param first_at: Unix time of the first of them.
     :param last_at: Unix time of the latest, so it is counted once.
     """
@@ -97,10 +98,6 @@ class FailureStreak:
     first_at: int
     last_at: int
 
-    def label_value(self) -> str:
-        """The streak as stored in :data:`FAILURE_STREAK_LABEL_KEY`."""
-        return f"{self.task_id}:{self.count}:{self.first_at}:{self.last_at}"
-
     @property
     def pauses(self) -> bool:
         """Whether the automation should pause now."""
@@ -109,30 +106,53 @@ class FailureStreak:
             and self.last_at - self.first_at >= pause_after_seconds()
         )
 
+    def after_pause(self) -> FailureStreak:
+        """The streak once its automation paused: empty, but past the failures it counted."""
+        return FailureStreak(self.task_id, 0, self.last_at, self.last_at)
 
-def _parse(value: str | None, task_id: str) -> FailureStreak | None:
-    if not value:
-        return None
-    parts = value.rsplit(":", 3)
-    if len(parts) != 4 or parts[0] != task_id:
-        return None
-    try:
-        return FailureStreak(task_id, int(parts[1]), int(parts[2]), int(parts[3]))
-    except ValueError:
-        return None
+
+def read_streaks(value: str | None) -> dict[str, FailureStreak]:
+    """Each automation's streak in a :data:`FAILURE_STREAK_LABEL_KEY` value, by task id.
+
+    Several automations can continue one session, so the label holds one
+    ``<task id>:<count>:<first at>:<last at>`` entry per automation, separated by ``;``.
+    """
+    streaks: dict[str, FailureStreak] = {}
+    for entry in (value or "").split(";"):
+        parts = entry.rsplit(":", 3)
+        if len(parts) != 4 or not parts[0]:
+            continue
+        try:
+            streaks[parts[0]] = FailureStreak(parts[0], *(int(part) for part in parts[1:]))
+        except ValueError:
+            continue
+    return streaks
+
+
+def write_streaks(streaks: dict[str, FailureStreak]) -> str:
+    """The :data:`FAILURE_STREAK_LABEL_KEY` value for *streaks*; ``""`` when there are none."""
+    return ";".join(
+        f"{streak.task_id}:{streak.count}:{streak.first_at}:{streak.last_at}"
+        for streak in sorted(streaks.values(), key=lambda streak: streak.task_id)
+    )
 
 
 def advance_streak(
-    task_id: str, *, stored: str | None, error_code: str, error_message: str, error_at: str
+    task_id: str,
+    previous: FailureStreak | None,
+    *,
+    error_code: str,
+    error_message: str,
+    error_at: str,
 ) -> FailureStreak | None:
     """Count the session's latest failed turn into *task_id*'s streak.
 
-    The session's last failure is cleared once a later turn succeeds, so a session whose
+    The session's last failure is cleared once a later turn starts, so a session whose
     last turn didn't fail, or failed for a reason that may clear, ends the streak. A
     failure already counted, because no turn ran since, leaves it as it is.
 
     :param task_id: The automation about to run, e.g. ``"task_abc"``.
-    :param stored: The session's :data:`FAILURE_STREAK_LABEL_KEY` value, or ``None``.
+    :param previous: Its streak so far, from :func:`read_streaks`, or ``None``.
     :param error_code: The session's last turn error code, or ``""`` when none.
     :param error_message: That error's text, or ``""``.
     :param error_at: When it failed, as a Unix time string, or ``""``.
@@ -144,9 +164,8 @@ def advance_streak(
         failed_at = int(error_at)
     except ValueError:
         return None
-    previous = _parse(stored, task_id)
-    if previous is None:
-        return FailureStreak(task_id, 1, failed_at, failed_at)
-    if failed_at <= previous.last_at:
+    if previous is not None and failed_at <= previous.last_at:
         return previous
+    if previous is None or previous.count == 0:
+        return FailureStreak(task_id, 1, failed_at, failed_at)
     return FailureStreak(task_id, previous.count + 1, previous.first_at, failed_at)

@@ -3782,3 +3782,114 @@ async def test_a_crashed_group_recovers_to_at_most_one_running_run(store, sent: 
         # Nothing went out: every event gets a retry of its own.
         assert [r.status for r in group] == ["failed"] * 3
         assert len(retries) == 3
+
+
+# ── Pausing after repeated session failures ──────────────────────────────────
+
+
+_SESSION_SHARED = uuid.uuid4().hex
+_SESSION_RESUMED = uuid.uuid4().hex
+_SESSION_OLD = uuid.uuid4().hex
+_SESSION_NEW = uuid.uuid4().hex
+
+
+class _SessionLabels:
+    """The continued session's labels, which the fire reads and its streak write updates."""
+
+    def __init__(self, session_id: str) -> None:
+        self.conv = SimpleNamespace(id=session_id, labels={})
+
+    def fail(self, at: int, message: str = "API Error: 401 Invalid Token") -> None:
+        self.conv.labels.update(
+            {
+                "omnigent.last_task_error_code": "native_turn_error",
+                "omnigent.last_task_error_message": message,
+                "omnigent.last_task_error_at": str(at),
+            }
+        )
+
+    def set_labels(self, conversation_id: str, updates: dict[str, str]) -> None:
+        assert conversation_id == self.conv.id
+        self.conv.labels.update(updates)
+
+
+def _continuing_task(store: SqlAlchemyScheduledTaskStore, session_id: str) -> ScheduledTask:
+    created = store.create(
+        uuid.uuid4().hex,
+        "nightly",
+        "check in",
+        "FREQ=HOURLY",
+        None,
+        _AGENT_ID,
+        "UTC",
+        workspace="/repo",
+        host_id=_HOST_ID,
+        session_mode="continue",
+        session_id=session_id,
+    )
+    task = store.get(created.id)
+    assert task is not None
+    return task
+
+
+async def _fire_checks(store, session: _SessionLabels, task: ScheduledTask) -> AsyncMock | None:
+    """Run the repeated-failure check for one fire; return its recorder if it paused."""
+    recorder = AsyncMock()
+    deps = _deps(store, conversation_store=session)
+    paused = await fire_mod._pause_after_repeated_failures(deps, task, session.conv, recorder)
+    return recorder if paused else None
+
+
+async def test_automations_sharing_a_session_count_their_failures_apart(store) -> None:
+    session = _SessionLabels(_SESSION_SHARED)
+    first, second = (
+        _continuing_task(store, _SESSION_SHARED),
+        _continuing_task(store, _SESSION_SHARED),
+    )
+    paused: list[str] = []
+    # The two automations alternate; each turn either of them starts fails.
+    for index in range(10):
+        session.fail(1000 + 900 * index)
+        task = first if index % 2 == 0 else second
+        if await _fire_checks(store, session, task) is not None:
+            paused.append(task.id)
+    # Each sees its fifth failure, more than an hour after its first, on its own run.
+    assert paused == [first.id, second.id]
+    assert store.get(first.id).state == store.get(second.id).state == "paused"
+
+
+async def test_a_resumed_automation_needs_fresh_failures_to_pause_again(store) -> None:
+    session = _SessionLabels(_SESSION_RESUMED)
+    task = _continuing_task(store, _SESSION_RESUMED)
+    for index in range(5):
+        session.fail(1000 + 900 * index)
+        recorder = await _fire_checks(store, session, task)
+    assert recorder is not None
+    recorder.finish.assert_awaited_once()
+    assert recorder.finish.await_args.kwargs["error_code"] == "continued_session_failing"
+    assert "resume the automation" in recorder.finish.await_args.kwargs["error"]
+
+    resumed = store.update(task.id, state="active")
+    assert resumed is not None
+    # Its session still shows the failure from before the pause, which isn't counted again.
+    assert await _fire_checks(store, session, resumed) is None
+    for index in range(4):
+        session.fail(100_000 + 900 * index)
+        assert await _fire_checks(store, session, resumed) is None
+    session.fail(100_000 + 900 * 4)
+    assert await _fire_checks(store, session, resumed) is not None
+
+
+async def test_an_automation_moved_to_another_session_is_not_paused_by_an_older_fire(
+    store,
+) -> None:
+    session = _SessionLabels(_SESSION_OLD)
+    task = _continuing_task(store, _SESSION_OLD)
+    for index in range(4):
+        session.fail(1000 + 900 * index)
+        assert await _fire_checks(store, session, task) is None
+    # The owner points the automation at another session before the fifth fire pauses it.
+    store.update(task.id, session_id=_SESSION_NEW)
+    session.fail(1000 + 900 * 4)
+    assert await _fire_checks(store, session, task) is None
+    assert store.get(task.id).state == "active"

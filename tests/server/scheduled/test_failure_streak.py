@@ -10,6 +10,8 @@ from omnigent.server.scheduled.failure_streak import (
     FailureStreak,
     advance_streak,
     non_transient_failure_reason,
+    read_streaks,
+    write_streaks,
 )
 
 
@@ -19,7 +21,7 @@ from omnigent.server.scheduled.failure_streak import (
         ("native_turn_error", "API Error: 401 Invalid Token", "authentication failed"),
         (
             "native_turn_error",
-            "Please run /login · API Error: 401 Invalid Token",
+            "Not logged in · Please run /login",
             "authentication failed",
         ),
         (
@@ -42,10 +44,12 @@ def test_non_transient_failure_reason(code: str, message: str, reason: str | Non
     assert non_transient_failure_reason(code, message) == reason
 
 
-def _advance(stored: str | None, error_at: int | str, message: str = "401 Invalid Token"):
+def _advance(
+    previous: FailureStreak | None, error_at: int | str, message: str = "401 Invalid Token"
+):
     return advance_streak(
         "task_a",
-        stored=stored,
+        previous,
         error_code="native_turn_error",
         error_message=message,
         error_at=str(error_at),
@@ -56,17 +60,17 @@ def test_streak_counts_each_new_failure_once_and_pauses_after_an_hour() -> None:
     streak = _advance(None, 1000)
     assert streak == FailureStreak("task_a", 1, 1000, 1000)
     # No turn ran since: the same failure isn't counted again.
-    assert _advance(streak.label_value(), 1000) == streak
+    assert _advance(streak, 1000) == streak
     step = PAUSE_AFTER_SECONDS // (PAUSE_AFTER_FAILURES - 1)
     for index in range(2, PAUSE_AFTER_FAILURES + 1):
-        streak = _advance(streak.label_value(), 1000 + step * (index - 1))
+        streak = _advance(streak, 1000 + step * (index - 1))
         assert streak is not None and streak.count == index
     assert streak.pauses
 
 
 def test_streak_needs_an_hour_as_well_as_the_count() -> None:
     streak = FailureStreak("task_a", PAUSE_AFTER_FAILURES - 1, 1000, 1100)
-    advanced = _advance(streak.label_value(), 1200)
+    advanced = _advance(streak, 1200)
     assert advanced is not None and advanced.count == PAUSE_AFTER_FAILURES
     assert not advanced.pauses
 
@@ -76,10 +80,19 @@ def test_streak_needs_an_hour_as_well_as_the_count() -> None:
     [("", ""), ("2000", "API Error: 503 Service Unavailable")],
 )
 def test_a_cleared_or_transient_failure_ends_the_streak(error_at: str, message: str) -> None:
-    stored = FailureStreak("task_a", 3, 1000, 1500).label_value()
-    assert _advance(stored, error_at, message) is None
+    assert _advance(FailureStreak("task_a", 3, 1000, 1500), error_at, message) is None
 
 
-def test_another_tasks_streak_starts_over() -> None:
-    stored = FailureStreak("task_b", 4, 1000, 1500).label_value()
-    assert _advance(stored, 2000) == FailureStreak("task_a", 1, 2000, 2000)
+def test_a_paused_streak_counts_only_failures_after_the_pause() -> None:
+    paused = FailureStreak("task_a", 5, 1000, 5000).after_pause()
+    assert _advance(paused, 5000) == paused
+    assert _advance(paused, 6000) == FailureStreak("task_a", 1, 6000, 6000)
+
+
+def test_each_automation_keeps_its_own_streak_in_the_label() -> None:
+    streaks = {
+        "task_a": FailureStreak("task_a", 2, 1000, 1500),
+        "task_b": FailureStreak("task_b", 0, 900, 900),
+    }
+    assert read_streaks(write_streaks(streaks)) == streaks
+    assert read_streaks("") == {} == read_streaks("garbage;task_c:x:1:2")

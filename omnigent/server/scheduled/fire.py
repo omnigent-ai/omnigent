@@ -152,6 +152,8 @@ from omnigent.server.scheduled.failure_streak import (
     REPEATED_FAILURES_ERROR_CODE,
     advance_streak,
     non_transient_failure_reason,
+    read_streaks,
+    write_streaks,
 )
 from omnigent.server.scheduled.harness_settings import (
     forget_unrecorded_legacy_run_session,
@@ -1363,19 +1365,26 @@ async def _disable_for_deleted_owner(
 
 
 async def _pause_for_revoked_identity(
-    deps: FireDeps, task: ScheduledTask, *, why: str = "owner can no longer be acted for"
+    deps: FireDeps,
+    task: ScheduledTask,
+    *,
+    why: str = "owner can no longer be acted for",
+    same_session: bool = False,
 ) -> bool:
     """Pause an active task whose owner can no longer be acted for; return whether it paused.
 
     Unlike disabling a deleted owner's task, pausing keeps the task, its run history
     and its grants. A task completed, paused or given another owner identity since
-    the claim is left as it is.
+    the claim is left as it is; with *same_session*, so is one whose continued session
+    or session mode changed.
     """
     claimed_identity = (task.user_id, task.account_generation, task.delegation_ref)
+    claimed_session = (task.session_mode, task.session_id)
 
     def unchanged(current: ScheduledTask) -> None:
         current_identity = (current.user_id, current.account_generation, current.delegation_ref)
-        if current.state != "active" or current_identity != claimed_identity:
+        moved = same_session and (current.session_mode, current.session_id) != claimed_session
+        if current.state != "active" or current_identity != claimed_identity or moved:
             raise OmnigentError(
                 "The automation changed after this run was claimed", code=ErrorCode.CONFLICT
             )
@@ -1738,19 +1747,37 @@ async def _pause_after_repeated_failures(
     Counts the session's latest failed turn into the task's streak (see
     :mod:`~omnigent.server.scheduled.failure_streak`). At the threshold the task is paused
     and this run fails with no session, so it shows in the owner's Inbox once, with the
-    reason and how to resume. A task changed since the claim is left running.
+    reason and how to resume. A task edited since the claim is left running.
     """
     labels = conv.labels
-    stored = labels.get(FAILURE_STREAK_LABEL_KEY) or None
+    stored = labels.get(FAILURE_STREAK_LABEL_KEY, "")
+    streaks = read_streaks(stored)
+    error_code = labels.get(_LAST_TASK_ERROR_CODE_LABEL_KEY, "")
+    error_message = labels.get(_LAST_TASK_ERROR_MESSAGE_LABEL_KEY, "")
     streak = advance_streak(
         task.id,
-        stored=stored,
-        error_code=labels.get(_LAST_TASK_ERROR_CODE_LABEL_KEY, ""),
-        error_message=labels.get(_LAST_TASK_ERROR_MESSAGE_LABEL_KEY, ""),
+        streaks.get(task.id),
+        error_code=error_code,
+        error_message=error_message,
         error_at=labels.get(_LAST_TASK_ERROR_AT_LABEL_KEY, ""),
     )
-    value = streak.label_value() if streak is not None and not streak.pauses else ""
-    if value != (stored or ""):
+    reason = non_transient_failure_reason(error_code, error_message)
+    paused = (
+        streak is not None
+        and streak.pauses
+        and await _pause_for_revoked_identity(
+            deps,
+            task,
+            why=f"failed {streak.count} turns in a row in its session ({reason})",
+            same_session=True,
+        )
+    )
+    if streak is None:
+        streaks.pop(task.id, None)
+    else:
+        # A pause that didn't happen keeps the streak, so the next run tries again.
+        streaks[task.id] = streak.after_pause() if paused else streak
+    if (value := write_streaks(streaks)) != stored:
         try:
             await asyncio.to_thread(
                 deps.conversation_store.set_labels, conv.id, {FAILURE_STREAK_LABEL_KEY: value}
@@ -1759,17 +1786,10 @@ async def _pause_after_repeated_failures(
             _logger.warning(
                 "scheduled fire: could not record task %s failure streak", task.id, exc_info=True
             )
-    if streak is None or not streak.pauses:
+    if not paused:
         return False
-    reason = non_transient_failure_reason(
-        labels.get(_LAST_TASK_ERROR_CODE_LABEL_KEY, ""),
-        labels.get(_LAST_TASK_ERROR_MESSAGE_LABEL_KEY, ""),
-    )
-    if not await _pause_for_revoked_identity(
-        deps, task, why=f"failed {streak.count} turns in a row in its session ({reason})"
-    ):
-        return False
-    message = labels.get(_LAST_TASK_ERROR_MESSAGE_LABEL_KEY, "").strip()
+    assert streak is not None
+    message = error_message.strip()
     await recorder.finish(
         "failed",
         error=(
