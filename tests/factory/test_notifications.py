@@ -84,7 +84,9 @@ from omnigent.server.startup_inputs import ManagedStartupInputs
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import recorded_statements
+from tests.budgets import budget
 from tests.db.test_envelope import _XorCipher
 from tests.factory._beta_helpers import FakeClock
 from tests.server.test_factory_lifecycle import _app
@@ -4653,29 +4655,42 @@ async def test_a_full_push_queue_skips_the_push_and_leaves_the_event_pending(
     assert board.sent.to() == [lead]
 
 
+def _controlled_push_deadline(monkeypatch: pytest.MonkeyPatch) -> asyncio.Timeout:
+    """Arm the real timeout only after the intended race boundary is reached."""
+    deadline = asyncio.timeout(None)
+    monkeypatch.setattr(
+        notifications,
+        "asyncio",
+        SimpleNamespace(**(vars(asyncio) | {"timeout": lambda _delay: deadline})),
+    )
+    return deadline
+
+
 @pytest.mark.asyncio
 async def test_expiry_stops_planning_before_the_next_event(
     board: _Board, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Expiry during one event's planning must leave the next event untouched."""
     project = board.project()
     board.lead(project)
     ticket = board.ticket(project)
-    monkeypatch.setattr(notifications, "PUSH_TIMEOUT_SECONDS", 0.05)
+    deadline = _controlled_push_deadline(monkeypatch)
     changes = [
         *_written(lambda: board.comment(project, ticket, "one")),
         *_written(lambda: board.comment(project, ticket, "two")),
     ]
     planned: list[str] = []
-    original = board.worker._event
 
-    async def slow(project_arg: Project, event: TicketEvent, *args: Any) -> int | None:
+    async def slow(project_arg: Project, event: TicketEvent, *args: Any) -> None:
         planned.append(event.id)
-        await asyncio.sleep(0.2)
-        return await original(project_arg, event, *args)
+        deadline.reschedule(asyncio.get_running_loop().time())
+        await asyncio.Event().wait()
 
     monkeypatch.setattr(board.worker, "_event", slow)
-    await board.worker.after_write(changes)
+    async with asyncio.timeout(budget(10)):
+        await board.worker.after_write(changes)
     # The first event's planning was cut short; the second never started.
+    assert deadline.expired()
     assert len(planned) == 1
 
 
@@ -4683,10 +4698,11 @@ async def test_expiry_stops_planning_before_the_next_event(
 async def test_expiry_joins_an_in_flight_write_before_releasing_the_lock(
     board: _Board, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Expiry must join a pending state write before another push can acquire its lock."""
     project = board.project()
     board.lead(project)
     ticket = board.ticket(project)
-    monkeypatch.setattr(notifications, "PUSH_TIMEOUT_SECONDS", 0.3)
+    deadline = _controlled_push_deadline(monkeypatch)
     changes = _written(lambda: board.comment(project, ticket, "Ship it?"))
     started = threading.Event()
     release = threading.Event()
@@ -4696,24 +4712,23 @@ async def test_expiry_joins_an_in_flight_write_before_releasing_the_lock(
 
     def blocking(event: Any, state: int, **options: Any) -> bool:
         started.set()
-        release.wait(5)
+        assert release.wait(budget(30)), "Notification write was not released"
         result = original(event, state, **options)
         settled.append(state)
         return result
 
     monkeypatch.setattr(store, "set_notification_state", blocking)
     task = asyncio.create_task(board.worker.after_write(changes))
-    from tests._helpers.polling import poll_until_async
-
-    await asyncio.wait_for(asyncio.to_thread(started.wait, 5), 5)
-    loop = asyncio.get_running_loop()
-    past_deadline = loop.time() + 0.5
-    # The deadline passes while the write is still in its thread, and the lock stays held.
-    await poll_until_async(
-        lambda: loop.time() >= past_deadline and board.worker._push_lock.locked(), timeout_s=5
-    )
-    release.set()
-    await asyncio.wait_for(task, 5)
+    try:
+        await poll_until_async(started.is_set, timeout_s=budget(10))
+        deadline.reschedule(asyncio.get_running_loop().time())
+        await poll_until_async(deadline.expired, timeout_s=budget(10))
+        assert not task.done()
+        assert board.worker._push_lock.locked()
+        assert settled == []
+    finally:
+        release.set()
+        await asyncio.wait_for(task, budget(10))
     assert settled and not board.worker._push_lock.locked()
 
 
