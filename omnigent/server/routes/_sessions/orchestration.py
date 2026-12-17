@@ -485,6 +485,7 @@ from omnigent.server.session_mcp_selection import (
 )
 from omnigent.server.session_provenance import with_execution_source
 from omnigent.server.startup_inputs import (
+    SENT_AT_LABEL,
     STARTUP_LABEL,
     StartupInputContext,
     awaits_saved_echo,
@@ -508,6 +509,8 @@ from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.conversation_store import (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
     CREATED_BY_SESSION_LABEL_KEY,
+    FAMILY_PIN_LABEL_PREFIX,
+    LOOP_TIMER_LABEL_PREFIX,
     MUTED_LABEL_KEY,
     PINNED_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
@@ -1375,6 +1378,25 @@ def _cancel_pending_archive_stop(session_id: str) -> None:
         task.cancel()
 
 
+_VIEWER_FILTERED_LABEL_KEYS = frozenset(
+    {
+        PINNED_LABEL_KEY,
+        MUTED_LABEL_KEY,
+        MANAGED_REPO_LABEL_KEY,
+        # A native /clear snapshot must not carry the drain's send time into a create.
+        SENT_AT_LABEL,
+    }
+)
+_VIEWER_FILTERED_LABEL_PREFIXES = (
+    FAMILY_PIN_LABEL_PREFIX,
+    LOOP_TIMER_LABEL_PREFIX,  # Server-owned and per user; clients must not copy these.
+    PROFILE_LABEL_PREFIX,
+    f"{PINNED_LABEL_KEY}.",
+    f"{MUTED_LABEL_KEY}.",
+    f"{MANAGED_REPO_LABEL_KEY}.",
+)
+
+
 def _labels_for_viewer(labels: dict[str, str], user_id: str | None) -> dict[str, str]:
     """
     Collapse the dynamic-suffix label families to their canonical bare keys.
@@ -1399,32 +1421,19 @@ def _labels_for_viewer(labels: dict[str, str], user_id: str | None) -> dict[str,
     :returns: A copy with the pin and sandbox-repo families collapsed to their
         canonical bare keys.
     """
-    from omnigent.server.startup_inputs import SENT_AT_LABEL
-    from omnigent.stores.conversation_store import (
-        FAMILY_PIN_LABEL_PREFIX,
-        LOOP_TIMER_LABEL_PREFIX,
-    )
+    cleaned = {
+        key: value
+        for key, value in labels.items()
+        if key not in _VIEWER_FILTERED_LABEL_KEYS
+        and not key.startswith(_VIEWER_FILTERED_LABEL_PREFIXES)
+    }
+    # If nothing was filtered, there is no pin, mute or repository to restore.
+    if len(cleaned) == len(labels):
+        return cleaned
 
-    my_key = pinned_label_key(user_id)
-    my_pin = labels.get(my_key)
+    my_pin = labels.get(pinned_label_key(user_id))
     my_mute = labels.get(muted_label_key(user_id))
     repos = read_managed_repo_workspaces(labels)
-    cleaned = {
-        k: v
-        for k, v in labels.items()
-        if not k.startswith(FAMILY_PIN_LABEL_PREFIX)
-        # Server-owned and per user: a client copying its labels must never carry one.
-        and not k.startswith(LOOP_TIMER_LABEL_PREFIX)
-        # The drain's send time; a native /clear snapshot must not carry it into a create.
-        and k != SENT_AT_LABEL
-        and not k.startswith(PROFILE_LABEL_PREFIX)
-        and k != PINNED_LABEL_KEY
-        and not k.startswith(f"{PINNED_LABEL_KEY}.")
-        and k != MUTED_LABEL_KEY
-        and not k.startswith(f"{MUTED_LABEL_KEY}.")
-        and k != MANAGED_REPO_LABEL_KEY
-        and not k.startswith(f"{MANAGED_REPO_LABEL_KEY}.")
-    }
     if my_pin is not None:
         cleaned[PINNED_LABEL_KEY] = my_pin
     if my_mute is not None:
