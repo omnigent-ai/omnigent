@@ -1883,6 +1883,8 @@ def create_runner_app(
     app.state.sign_in_holds = _sign_in_holds
     # The web message each background turn carries, so a sign-in refusal can queue it again.
     _turn_message_bodies: dict[str, _JsonObject] = {}
+    # The message each Codex session already resent once after a provider requirements change.
+    _provider_refresh_resends: dict[str, _JsonObject] = {}
     _author_attribution_sessions: set[str] = set()
     _ingest_next_seq: dict[str, int] = {}
     _ingest_now_serving: dict[str, int] = {}
@@ -5345,6 +5347,7 @@ def create_runner_app(
             # A delivered turn proves the pane takes input, so any sign-in wait is over,
             # and a watcher still polling could only ask for a resend that already happened.
             _sign_in_holds.pop(conv_id, None)
+            _provider_refresh_resends.pop(conv_id, None)
             if (watcher := _sign_in_watchers.pop(conv_id, None)) is not None:
                 watcher.cancel()
             if not has_buffered and not _suppress_status:
@@ -5722,6 +5725,7 @@ def create_runner_app(
     def _cancel_claude_prompt_waiter(session_id: str) -> None:
         """Discard waiting input before explicit terminal interruption or teardown."""
         _sign_in_holds.pop(session_id, None)
+        _provider_refresh_resends.pop(session_id, None)
         # A refusal still streaming can no longer hold the cancelled turn's message.
         _turn_message_bodies.pop(session_id, None)
         waiter = _claude_prompt_waiters.pop(session_id, None)
@@ -5827,6 +5831,50 @@ def create_runner_app(
             # refusal stands, and so do those of the messages queued during the wait.
             return False
         return True
+
+    def _resends_after_provider_refresh(conv_id: str, error: Mapping[str, Any] | None) -> bool:
+        """
+        Return whether a Codex refusal under changed provider requirements is sent again.
+
+        Codex refuses a loaded thread's input once managed provider requirements
+        change, and the refusal marks its app-server for replacement. Sending the
+        message again starts a new app-server that resumes the thread under the
+        current requirements, so the person never sees the refusal. Each message
+        is resent at most once; a second refusal fails as usual.
+
+        :param conv_id: Session whose background turn was refused.
+        :param error: The harness ``response.failed`` error.
+        :returns: ``True`` when the message should be queued again and sent at once.
+        """
+        from omnigent.harnesses.codex_native.bridge import CODEX_PROVIDER_POLICY_CHANGED_CODE
+
+        body = _turn_message_bodies.get(conv_id)
+        return (
+            error is not None
+            and error.get("code") == CODEX_PROVIDER_POLICY_CHANGED_CODE
+            and bool(error.get("undelivered"))
+            and _session_harness_name(conv_id) == _CODEX_NATIVE_HARNESS
+            and body is not None
+            and _provider_refresh_resends.get(conv_id) is not body
+            and conv_id not in _interrupted_sessions
+            and not _is_sub_agent_session(conv_id)
+        )
+
+    def _queue_resend_after_provider_refresh(conv_id: str) -> None:
+        """Queue a provider-refused Codex message first again, to be sent right away."""
+        body = _turn_message_bodies[conv_id]
+        history = _session_histories.get(conv_id)
+        if history and history[-1].get("content") == body.get("content"):
+            # The queue records the message again when it sends it.
+            history.pop()
+        _session_message_buffers.setdefault(conv_id, []).insert(0, body)
+        _provider_refresh_resends[conv_id] = body
+        _logger.info(
+            "Resending a message for %s in a new Codex app-server after a provider "
+            "requirements change",
+            conv_id,
+            extra={"session_id": conv_id, "event_name": "codex_provider_refresh_resend"},
+        )
 
     def _is_sub_agent_session(conv_id: str) -> bool:
         """Return whether *conv_id* runs a sub-agent dispatch rather than a main session."""
@@ -7921,9 +7969,13 @@ def create_runner_app(
                     or cancelled
                 ):
                     _report_held_refusal()
-                holding = _held_refusal is not None and _stream_failed_error is not None
-                if holding:
-                    _hold_message_for_sign_in(conv_id, _stream_failed_error)
+                holding = False
+                if _held_refusal is not None and _stream_failed_error is not None:
+                    holding = True
+                    if _resends_after_provider_refresh(conv_id, _stream_failed_error):
+                        _queue_resend_after_provider_refresh(conv_id)
+                    else:
+                        _hold_message_for_sign_in(conv_id, _stream_failed_error)
                     _held_refusal = None
                 if lifecycle_event is not None:
                     _publish_event(conv_id, lifecycle_event)
@@ -8213,10 +8265,16 @@ def create_runner_app(
                                     if (
                                         dispatch is not None
                                         and _owns_live_turn()
-                                        and _holds_for_sign_in(conv_id, _stream_failed_error)
+                                        and (
+                                            _holds_for_sign_in(conv_id, _stream_failed_error)
+                                            or _resends_after_provider_refresh(
+                                                conv_id, _stream_failed_error
+                                            )
+                                        )
                                     ):
                                         # Neither fail the turn nor mark the message
-                                        # undelivered: it is sent after the sign-in.
+                                        # undelivered: it is sent after the sign-in, or
+                                        # again at once in a new Codex app-server.
                                         _held_refusal = event
                                         _held_body = _turn_message_bodies.get(conv_id)
                                         continue

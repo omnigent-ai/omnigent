@@ -51,6 +51,8 @@ CODEX_NATIVE_STARTUP_PUBLICATION_GRACE_SECONDS = 5.0
 # Chat turns wait on it rather than fail; the thread start or the launch's end
 # replaces it.
 CODEX_STARTUP_PENDING_CODE = "agent_startup_pending"
+# Codex refused a loaded thread's input because managed provider requirements changed.
+CODEX_PROVIDER_POLICY_CHANGED_CODE = "codex_provider_policy_changed"
 
 _CODEX_COMPOSER_GLYPH = "›"
 _CODEX_DISABLED_COMPOSER_TEXT = frozenset(

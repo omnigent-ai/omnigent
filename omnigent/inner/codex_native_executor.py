@@ -41,6 +41,7 @@ from omnigent.harnesses.codex_native.bridge import (
     CODEX_NATIVE_BRIDGE_DIR_ENV_VAR,
     CODEX_NATIVE_REQUEST_SESSION_ID_ENV_VAR,
     CODEX_NATIVE_STARTUP_PUBLICATION_GRACE_SECONDS,
+    CODEX_PROVIDER_POLICY_CHANGED_CODE,
     CODEX_STARTUP_PENDING_CODE,
     CodexNativeBridgeState,
     CodexStartupFailure,
@@ -145,7 +146,7 @@ _CODEX_PROVIDER_CHANGED_FAILURE = CodexStartupFailure(
 _CODEX_PROVIDER_POLICY_CHANGED_FAILURE = CodexStartupFailure(
     message="Codex rejected this message because your organization's model provider "
     "requirements changed after this session's Codex started.",
-    code="codex_provider_policy_changed",
+    code=CODEX_PROVIDER_POLICY_CHANGED_CODE,
     title="Codex provider requirements changed",
     remediation="Send your message again to resume this conversation in a new Codex process "
     "with the current requirements. If Codex rejects it again, start a new session.",
