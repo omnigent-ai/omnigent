@@ -4297,6 +4297,24 @@ describe("Sidebar project Show more", () => {
     expect(screen.queryByTestId("project-show-more")).toBeNull();
   });
 
+  it("shows less back to the first five sessions", () => {
+    projectsMock.push("Customer X");
+    mockConversations(filedSessions(12));
+    renderSidebar();
+    toggleFolder();
+    expect(screen.queryByTestId("project-show-less")).toBeNull();
+
+    fireEvent.click(screen.getByTestId("project-show-more"));
+    fireEvent.click(screen.getByTestId("project-show-more"));
+    expect(folderRowIds()).toEqual(filedIds(12));
+    expect(screen.queryByTestId("project-show-more")).toBeNull();
+
+    fireEvent.click(screen.getByTestId("project-show-less"));
+    expect(folderRowIds()).toEqual(filedIds(5));
+    expect(screen.queryByTestId("project-show-less")).toBeNull();
+    expect(screen.getByTestId("project-show-more")).toBeInTheDocument();
+  });
+
   it("offers no Show more for a folder of five sessions", () => {
     projectsMock.push("Customer X");
     mockConversations(filedSessions(5));

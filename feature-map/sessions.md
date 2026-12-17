@@ -526,7 +526,9 @@ the header menu), and each place is a separate entry point.
   sessions with `sys_session_update` (see
   [session orchestration](session-orchestration.md)).
 - `project-show-more`: an expanded project folder lists its five newest
-  sessions; each Show more slides five more in until none remain. Re-expanding
+  sessions; each Show more slides five more in until none remain. Once more
+  than five are listed, Show less under it lists the first five again (or as
+  many pages as it takes to keep the open session listed). Re-expanding
   starts at five again, the open session stays listed once the sidebar has
   loaded it, and Show more carries the badge of a hidden session that needs
   attention or is unread. Filing a session into the folder leaves its listed
@@ -2353,7 +2355,7 @@ feature overrides cannot enable unavailable ticket routes.
   expect the folder's sessions to replace the error.
 - **`project-show-more`:** no browser test drives it. Component tests in
   `web/src/shell/Sidebar.test.tsx` ("Sidebar project Show more") cover paging,
-  the next server page, the slide and its reduced-motion skip, the open-session
+  Show less, the next server page, the slide and its reduced-motion skip, the open-session
   reveal, row-menu filing leaving the listed rows as they are, the
   hidden-session badge, and the ⌘[ / ⌘] hotkey;
   `web/src/shell/Sidebar.shiftSelect.test.tsx` covers shift ranges, bulk
