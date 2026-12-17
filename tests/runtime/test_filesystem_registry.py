@@ -772,6 +772,23 @@ def test_git_list_changed_files_raises_on_nonzero_exit(tmp_path: Path, monkeypat
         reg.list_changed_files("any-conv", limit=100)
 
 
+def test_git_list_changed_files_reports_a_missing_checkout(tmp_path: Path) -> None:
+    """A ``--no-checkout`` clone must not list every committed file as deleted."""
+    source = tmp_path / "source"
+    source.mkdir()
+    _init_git_with_commit(source, "one.txt", "one")
+    clone = tmp_path / "clone"
+    _git(tmp_path, "clone", "-q", "--no-checkout", str(source), str(clone))
+    reg = GitFilesystemRegistry(watch_path=clone, git_root=clone)
+    with pytest.raises(GitStatusUnavailable, match="no checked-out files; check out a branch"):
+        reg.list_changed_files("any-conv", limit=100)
+
+    _git(clone, "checkout", "-q", "HEAD")
+    (clone / "one.txt").write_text("edited")
+    rows = {r["path"]: r["status"] for r in reg.list_changed_files("any-conv", limit=100)}
+    assert rows == {"one.txt": "modified"}
+
+
 def test_git_get_changed_file_raises_on_timeout(tmp_path: Path, monkeypatch) -> None:
     """A ``git status`` timeout in the single-file lookup must raise, not return ``None``.
 
@@ -2108,20 +2125,36 @@ def test_multi_repo_requires_runner_and_surfaces_failed_repository(tmp_path: Pat
         "orphaned_worktree",
         pytest.param("unreadable", marks=pytest.mark.posix_only),
         pytest.param("fifo_link", marks=pytest.mark.posix_only),
+        "no_checkout_clone",
+        "no_checkout_packed_refs",
+        "no_checkout_detached_head",
+        "no_checkout_worktree",
     ],
 )
-def test_multi_repo_entries_git_cannot_read_are_plain_folders(
+def test_multi_repo_entries_without_a_readable_checkout_are_plain_folders(
     tmp_path: Path, entry_kind: str
 ) -> None:
-    """A sibling git cannot read as a repository must not fail every repository's listing."""
+    """A sibling git can't read, or one with no checkout, must not fail or flood the listing."""
     if entry_kind == "unreadable" and os.geteuid() == 0:
         pytest.skip("root enters every directory")
     repo = tmp_path / "repo"
     repo.mkdir()
     _init_git_with_commit(repo, "file.txt", "original")
     (repo / "file.txt").write_text("changed")
+    # A new repository has no index either, but has no commit to list as deleted.
+    (tmp_path / "fresh").mkdir()
+    _git(tmp_path / "fresh", "init", "-q")
+    (tmp_path / "fresh" / "new.txt").write_text("new")
     entry = tmp_path / "tooling"
-    if entry_kind == "stray_git_directory":
+    if entry_kind == "no_checkout_worktree":
+        _git(repo, "worktree", "add", "-q", "--no-checkout", "-b", "linked", str(entry))
+    elif entry_kind.startswith("no_checkout"):
+        _git(tmp_path, "clone", "-q", "--no-checkout", str(repo), str(entry))
+        if entry_kind == "no_checkout_packed_refs":
+            _git(entry, "pack-refs", "--all")
+        elif entry_kind == "no_checkout_detached_head":
+            _git(entry, "update-ref", "--no-deref", "HEAD", "HEAD")
+    elif entry_kind == "stray_git_directory":
         (entry / ".git").mkdir(parents=True)
     elif entry_kind == "orphaned_worktree":
         entry.mkdir()
@@ -2141,7 +2174,11 @@ def test_multi_repo_entries_git_cannot_read_are_plain_folders(
             r["path"]: r.get("repository_root")
             for r in reader.list_changed_files("session", limit=100)
         }
-        assert rows == {"repo/file.txt": "repo", "tooling/notes.txt": None}
+        assert rows == {
+            "repo/file.txt": "repo",
+            "fresh/new.txt": "fresh",
+            "tooling/notes.txt": None,
+        }
         record = reader.get_changed_file("session", "repo/file.txt")
         assert record is not None and record["repository_root"] == "repo"
         assert reader.get_baseline("repo/file.txt") == "original"
