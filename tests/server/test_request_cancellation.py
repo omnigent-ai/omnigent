@@ -126,7 +126,8 @@ async def test_other_requests_keep_running_after_their_client_leaves(
     assert [m["type"] for m in client.sent] == ["http.response.start", "http.response.body"]
 
 
-@pytest.mark.parametrize("path", ["/v1/sessions", "/v1/sessions/s1", "/v1/sessions/s1/stream"])
+# ``/v1/sessions/s1`` is covered by the queued-job test above.
+@pytest.mark.parametrize("path", ["/v1/sessions", "/v1/sessions/s1/stream"])
 async def test_each_session_read_route_is_cancelled(path: str) -> None:
     entered = asyncio.Event()
 

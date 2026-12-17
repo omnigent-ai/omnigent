@@ -13,7 +13,8 @@ import logging
 
 from omnigent.connections.databricks import DatabricksConnectionStore
 from omnigent.db.utils import now_epoch
-from omnigent.server.databricks_app import DatabricksAppError
+from omnigent.inner._subprocess_lifecycle import await_joined
+from omnigent.server.databricks_app import DatabricksAppError, DatabricksTokenSet
 from omnigent.server.databricks_app_client import DatabricksAppClient
 
 _logger = logging.getLogger(__name__)
@@ -52,12 +53,21 @@ async def resolve_databricks_token(
     if expires_at is not None and expires_at <= now_epoch() + refresh_margin_s:
         if not connection.refresh_token:
             return None
+        refresh_token = connection.refresh_token
+
+        async def refresh_and_store() -> DatabricksTokenSet:
+            refreshed = await client.refresh_token(workspace_host, refresh_token)
+            await _run_sync(store.update_tokens, user_id, refreshed)
+            return refreshed
+
         try:
-            refreshed = await client.refresh_token(workspace_host, connection.refresh_token)
+            # Joined: a caller cancelled mid-refresh (a request whose client left)
+            # still stores what the provider issued, since it may rotate the refresh
+            # token and invalidate the stored one.
+            refreshed = await await_joined(refresh_and_store())
         except DatabricksAppError as exc:
             _logger.warning("Databricks token refresh failed for %s: %s", user_id, exc)
             return None
-        await _run_sync(store.update_tokens, user_id, refreshed)
         access_token = refreshed.access_token
     return access_token, workspace_host
 

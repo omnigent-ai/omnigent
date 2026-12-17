@@ -48,7 +48,9 @@ _ABANDONED = 64
 _CLIENT_TIMEOUT_S = 0.5
 # Time for the server to see every disconnect, and for any surviving work to start.
 _DISCONNECT_SETTLE_S = 1.0
-_AFTER_RELEASE_SETTLE_S = 3.0
+# After the release, wait until no watched statement has started for this long.
+_QUIET_S = 1.5
+_QUIET_TIMEOUT_S = 30.0
 
 # Installed before the CLI starts. Statements that name the watched session log
 # their start (time, whether the database was stalled, which SQL); while the hold
@@ -138,6 +140,17 @@ def _statements(log: Path) -> list[tuple[float, bool, float, str]]:
     return [(float(at), flag == "1", float(begun), call) for at, flag, begun, call in rows]
 
 
+def _wait_until_quiet(log: Path) -> None:
+    """Return once no watched statement has started for ``_QUIET_S``: the work is done."""
+    deadline = time.monotonic() + _QUIET_TIMEOUT_S
+    while time.monotonic() < deadline:
+        starts = [at for at, _, _, _ in _statements(log)]
+        if not starts or time.time() - max(starts) >= _QUIET_S:
+            return
+        time.sleep(0.1)
+    raise AssertionError(f"statements kept starting for {_QUIET_TIMEOUT_S}s after the release")
+
+
 def _open_abandoned_request(base_url: str, path: str) -> socket.socket:
     host, port = base_url.removeprefix("http://").rsplit(":", 1)
     sock = socket.create_connection((host, int(port)), timeout=10)
@@ -182,7 +195,7 @@ def test_abandoned_reads_do_not_run_after_the_stall(tmp_path: Path, route: str) 
             released_at = time.time()
         finally:
             hold.unlink(missing_ok=True)
-        time.sleep(_AFTER_RELEASE_SETTLE_S)
+        _wait_until_quiet(log)
 
         statements = _statements(log)
         in_flight = len({call for _, stalled, _, call in statements if stalled})

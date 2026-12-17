@@ -13,6 +13,7 @@ import httpx
 
 from omnigent.connections.github import GithubConnectionStore
 from omnigent.db.utils import now_epoch
+from omnigent.inner._subprocess_lifecycle import await_joined
 from omnigent.server.github_app import GitHubAppError
 from omnigent.server.github_app_client import GitHubAppClient
 
@@ -81,16 +82,23 @@ async def _try_refresh(
     """
     if not refresh_token:
         return None
-    try:
-        refreshed = await client.refresh_token(refresh_token)
-    except (GitHubAppError, httpx.HTTPError, ValueError) as exc:
-        _logger.warning("GitHub token refresh failed for %s: %s", user_id, exc)
-        return None
-    try:
-        await _run_sync(store.update_tokens, user_id, refreshed)
-    except Exception as exc:  # noqa: BLE001 - a persist error must not drop a minted token
-        _logger.warning("GitHub token refresh could not be persisted for %s: %s", user_id, exc)
-    return refreshed.access_token
+    current_refresh_token = refresh_token
+
+    async def refresh_and_store() -> str | None:
+        try:
+            refreshed = await client.refresh_token(current_refresh_token)
+        except (GitHubAppError, httpx.HTTPError, ValueError) as exc:
+            _logger.warning("GitHub token refresh failed for %s: %s", user_id, exc)
+            return None
+        try:
+            await _run_sync(store.update_tokens, user_id, refreshed)
+        except Exception as exc:  # noqa: BLE001 - a persist error must not drop a minted token
+            _logger.warning("GitHub token refresh could not be persisted for %s: %s", user_id, exc)
+        return refreshed.access_token
+
+    # Joined: a caller cancelled mid-refresh (a request whose client left) still
+    # stores the rotated tokens, since GitHub invalidates the old refresh token.
+    return await await_joined(refresh_and_store())
 
 
 async def resolve_github_credential(

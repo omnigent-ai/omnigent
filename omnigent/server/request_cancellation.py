@@ -14,12 +14,16 @@ Cancelling the task cancels the executor job it awaits, so a queued read never
 starts. Scope:
 
 * Only ``GET`` on :data:`CANCELLABLE_READ_ROUTES`: the session list, one
-  session, and a session's event stream. Their handlers only read (the stream's
-  runner relay is a task of its own), and the managed deployment already cancels
-  them on disconnect. Every other request, including GETs that write (an OAuth
-  callback, a credential refresh), keeps finishing after its client leaves, as
-  before. A route joins the list only once its handler is known to be safe to
-  stop at any await.
+  session, and a session's event stream. These handlers read and probe; the
+  managed deployment already cancels them on disconnect. What else they reach
+  is safe to stop at any await: the stream's runner relay is a task of its own,
+  an OAuth credential refresh stores what the provider issued even if its
+  caller is cancelled (``await_joined``), and the pending-count and liveness
+  repairs are best-effort and recur on the next read. Every other request,
+  including GETs that write (an OAuth callback, a repo list that refreshes a
+  credential), keeps finishing after its client leaves, as before. A route
+  joins the list only once everything its handler reaches is known to be safe
+  to stop at any await.
 * Before ``http.response.start`` only: the session reads, and the stream's setup
   reads. Once a response has started, the disconnect is passed to the app, and a
   streaming response ends itself as it always has.
