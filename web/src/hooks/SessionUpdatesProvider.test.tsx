@@ -310,6 +310,32 @@ describe("SessionUpdatesProvider watch-set", () => {
     expect(lastWatched()).toEqual(["conv_a", "conv_b"]);
   });
 
+  it("extends the sidebar watch in priority order with one cache read", () => {
+    const client = new QueryClient();
+    seedConversations(client, ["conv_a", "outside_scope"]);
+    seedProjectFolder(client, "Sprint 42", ["folder_only"]);
+    client.setQueryData(childSessionsQueryKey("conv_a"), [{ id: "other" }, { id: "open" }]);
+    client.setQueryData(childSessionsQueryKey("open"), [{ id: "nested" }]);
+    client.setQueryData(["conversation", "open", "items"], [{ id: "message" }]);
+    const view = (sidebar: SidebarDataValue) => (
+      <QueryClientProvider client={client}>
+        <MemoryRouter initialEntries={["/c/open"]}>
+          <SidebarDataContext.Provider value={sidebar}>
+            <SessionUpdatesProvider>{null}</SessionUpdatesProvider>
+          </SidebarDataContext.Provider>
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+    const { rerender } = render(view(identityReadySidebarData));
+    const scans = vi.spyOn(client.getQueryCache(), "getAll");
+    onTestFinished(() => scans.mockRestore());
+
+    rerender(view({ ...identityReadySidebarData, watchedIds: ["conv_a", "conv_b"] }));
+
+    expect(setWatched).toHaveBeenLastCalledWith(["conv_a", "conv_b", "open", "other", "nested"]);
+    expect(scans).toHaveBeenCalledTimes(1);
+  });
+
   it.each(["/c/conv_child", "/canvas/c/conv_child?canvas=project"])(
     "unions an off-sidebar open session into the watch-set at %s",
     (route) => {
