@@ -152,14 +152,18 @@ def cap_import_items(
 
 
 def _cap_session_items(session: LocalSessionImport) -> LocalSessionImport:
-    """Apply :func:`cap_import_items`, keeping the resend a too-large refusal needs.
+    """Fit a session's history under the import cap, the one place an import is trimmed.
 
-    The resend is computed from the whole history, before the cap drops anything.
+    A read the budget stopped early (``later_history_omitted``) ends with the notice that
+    later history was left out; otherwise a history over the cap ends with one counting
+    what it left out. The resend a too-large refusal needs is computed from the whole
+    history read, before anything is dropped.
     """
-    items, dropped = cap_import_items(session.items, max_items=IMPORT_MAX_ITEMS)
-    if dropped == 0:
+    stopped_early = session.later_history_omitted
+    if not stopped_early and len(session.items) <= IMPORT_MAX_ITEMS:
         return session
-    resend_items, resend_dropped = _resend_past_cap(session.items)
+    items, dropped = _fit_under_cap(session.items, stopped_early=stopped_early)
+    resend_items, resend_dropped = _resend_past_cap(session.items, stopped_early=stopped_early)
     return dataclasses.replace(
         session,
         items=items,
@@ -169,21 +173,37 @@ def _cap_session_items(session: LocalSessionImport) -> LocalSessionImport:
     )
 
 
+def _fit_under_cap(
+    items: Sequence[NewConversationItem], *, stopped_early: bool
+) -> tuple[tuple[NewConversationItem, ...], int]:
+    """``(items, dropped)`` that one import request sends, as :func:`cap_import_items`.
+
+    After an early stop the items always end with the notice that later history was left
+    out, after the first ones that fit with it, and ``dropped`` is ``0``: the rest was
+    never read, so it isn't counted.
+    """
+    if not stopped_early:
+        return cap_import_items(items, max_items=IMPORT_MAX_ITEMS)
+    kept = tuple(items[: IMPORT_MAX_ITEMS - 1])
+    return (*kept, _trimmed_history_notice(None, len(kept))), 0
+
+
 def _resend_past_cap(
-    items: Sequence[NewConversationItem],
+    items: Sequence[NewConversationItem], *, stopped_early: bool
 ) -> tuple[tuple[NewConversationItem, ...] | None, int]:
-    """The history from the latest compaction that the cap cut off, capped for a resend.
+    """The history from the latest compaction that the cap cut off, fitted for a resend.
 
     A request the server refuses as too large is re-sent from the last compaction.
     The capped items keep that compaction only when it falls within the cap, so a
     later one is cut off and the resend would fall back to an older compaction.
     Returns ``(items, dropped)`` for the suffix from the full history's compaction,
-    or ``(None, 0)`` when the capped items already hold it and the resend is exact.
+    with the same notice as the first request, or ``(None, 0)`` when the capped items
+    already hold it and the resend is exact.
     """
     suffix = from_last_compaction(items)
     if suffix is None or len(items) - len(suffix) < IMPORT_MAX_ITEMS - 1:
         return None, 0
-    return cap_import_items(suffix, max_items=IMPORT_MAX_ITEMS)
+    return _fit_under_cap(suffix, stopped_early=stopped_early)
 
 
 def _exceeds_compaction_trim_size(path: Path) -> bool:
@@ -424,17 +444,6 @@ def _last_start_offset(
     """
     lines, _ = _marked_lines(path, marker, last_first=True)
     return next((start for start, length in lines if starts_at(path, start, length)), 0)
-
-
-def _budgeted_session(session: LocalSessionImport, read: TranscriptRead) -> LocalSessionImport:
-    """``session``, ending with the notice that later history was left out when the read
-    budget stopped its read."""
-    if not read.stopped_early:
-        return session
-    # Keep the first items that fit under the item cap, with room for the notice.
-    kept = session.items[: IMPORT_MAX_ITEMS - 1]
-    notice = _trimmed_history_notice(None, len(kept))
-    return dataclasses.replace(session, items=(*kept, notice), later_history_omitted=True)
 
 
 def _bounded_response_id(response_id: str) -> str:
@@ -1233,7 +1242,7 @@ def load_claude_session(
     read = _claude_read(parsed)
     if not capped:
         raise_without_history("claude", session_id, read)
-    session = LocalSessionImport(
+    return LocalSessionImport(
         source="claude",
         external_session_id=session_id,
         workspace=_claude_workspace(transcript_path, budgeted=budgeted),
@@ -1242,8 +1251,8 @@ def load_claude_session(
         trimmed=bool(byte_offset)
         or len(source_items) < len(parsed.items)
         or len(capped) < len(items),
+        later_history_omitted=read.stopped_early,
     )
-    return _budgeted_session(session, read)
 
 
 def _codex_message_data(payload: dict[str, object]) -> dict[str, object] | None:
@@ -1906,7 +1915,7 @@ def load_codex_session(
     capped = _items_within_import_cap(items)
     if not _codex_has_visible_history(capped):
         raise_without_history("codex", session_id, read)
-    session = LocalSessionImport(
+    return LocalSessionImport(
         source="codex",
         external_session_id=thread_id,
         workspace=workspace,
@@ -1914,8 +1923,8 @@ def load_codex_session(
         native_title=_codex_import_title(home, thread_id, thread_row, capped),
         archived=_codex_thread_archived(home, thread_row, rollout_path),
         trimmed=bool(byte_offset) or len(capped) < len(items),
+        later_history_omitted=read.stopped_early,
     )
-    return _budgeted_session(session, read)
 
 
 def _qwen_message_data(record: dict[str, object]) -> dict[str, object] | None:
@@ -2107,13 +2116,13 @@ def load_kiro_session(
     )
     if not items:
         raise_without_history("kiro", session_id, read)
-    session = LocalSessionImport(
+    return LocalSessionImport(
         source="kiro",
         external_session_id=session_id,
         workspace=workspace or None,
         items=items,
+        later_history_omitted=read.stopped_early,
     )
-    return _budgeted_session(session, read)
 
 
 def _pi_text(content: object) -> str:
@@ -2536,13 +2545,13 @@ def load_kimi_session(
     )
     if not items:
         raise_without_history("kimi", session_id, read)
-    session = LocalSessionImport(
+    return LocalSessionImport(
         source="kimi",
         external_session_id=session_id,
         workspace=workspace or None,
         items=items,
+        later_history_omitted=read.stopped_early,
     )
-    return _budgeted_session(session, read)
 
 
 def _opencode_user_file_content(attachment: dict[str, object]) -> dict[str, object]:
@@ -2768,8 +2777,9 @@ def load_local_session(
     Shared by ``omnigent import`` and the host's import handler. A history over
     :data:`IMPORT_MAX_ITEMS` keeps its first items (after any compaction trim
     the harness loader applied). A Claude, Codex, Kiro or Kimi transcript is read
-    no further than :data:`IMPORT_READ_BUDGET_BYTES`. ``full_history`` keeps a
-    large Claude Code session whole; other harnesses ignore it.
+    no further than :data:`IMPORT_READ_BUDGET_BYTES`, and one the budget stopped ends
+    with a notice that later history was left out. ``full_history`` keeps a large
+    Claude Code session whole; other harnesses ignore it.
     """
     return _cap_session_items(
         _load_uncapped_local_session(source, session_id, full_history=full_history)

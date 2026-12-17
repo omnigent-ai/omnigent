@@ -519,6 +519,34 @@ def _write_codex(
     return path
 
 
+def write_codex_rollout_ending_at_the_cap(home: Path, session_id: str, *, cap: int) -> int:
+    """A Codex rollout whose budgeted read holds exactly ``cap`` items, its last compaction last.
+
+    The ``compacted`` records after it hold no history, so the start search's checks run
+    out on them and the read starts at the beginning. Returns the budget that ends the
+    read right after the compaction, with history still to come.
+    """
+    prompts = [
+        _codex_line(
+            "response_item",
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": f"prompt {n}"}],
+            },
+        )
+        for n in range(cap - 1)
+    ]
+    read = [*prompts, _codex_compacted("latest summary")]
+    empty = [_codex_line("compacted", {"message": "", "replacement_history": []})] * 40
+    later = prompts[:3]
+    path = _write_codex(home, session_id, [*read, *empty, *later], internal=False)
+    lines = path.read_bytes().splitlines(keepends=True)
+    budget = sum(len(line) for line in lines[: 1 + len(read)])
+    assert all(len(line) <= budget for line in lines) and len(empty[0]) * len(empty) > budget
+    return budget
+
+
 class LoaderShapeTest(LoaderTrimTestCase):
     """Loader outputs for tool-only sessions and Codex native titles."""
 
@@ -972,6 +1000,20 @@ class CodexBudgetTest(BudgetTestCase):
         session = load_local_session("codex", _CODEX_ID)
         assert isinstance(session.items[0].data, CompactionData)
         assert session.workspace == self.full_read("codex", _CODEX_ID).workspace == "/project"
+
+    def test_a_read_stopped_at_the_cap_keeps_its_last_compaction_for_the_resend(self) -> None:
+        # The budget notice takes the place of the read's last item, its latest compaction;
+        # the resend still starts there, and says later history was left out too.
+        self.enterContext(mock.patch.object(local_module, "IMPORT_MAX_ITEMS", 10))
+        self.budget(write_codex_rollout_ending_at_the_cap(self.home, _CODEX_ID, cap=10))
+        session = load_local_session("codex", _CODEX_ID)
+        assert [i.type for i in session.items] == ["message"] * 9 + ["error"]
+        assert _notice(session).message.endswith("later history was left out.")
+        assert (session.trimmed_item_count, session.later_history_omitted) == (0, True)
+        assert session.resend_items is not None
+        assert [i.type for i in session.resend_items] == ["compaction", "error"]
+        assert _err(session.resend_items[-1]).message.endswith("later history was left out.")
+        assert session.resend_trimmed_item_count == 0
 
     def test_codex_giant_later_record_ends_the_read_before_it(self) -> None:
         lines = [*_codex_turn(0), *_codex_turn(1, prompt="E" * 20_000), *_codex_turn(2)]

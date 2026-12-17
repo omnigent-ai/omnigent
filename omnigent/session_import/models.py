@@ -105,7 +105,8 @@ class LocalSessionImport:
     trimmed: bool = False
     # True when a read budget ended the read before the transcript's end, so an
     # uncounted amount of later history was left out; see
-    # ``omnigent.session_import.local.IMPORT_READ_BUDGET_BYTES``.
+    # ``omnigent.session_import.local.IMPORT_READ_BUDGET_BYTES``. The loader sets it, and
+    # ``load_local_session`` then ends the items with the notice that says so.
     later_history_omitted: bool = False
     # The history a resend from the last compaction sends, when the item cap cut that
     # compaction off, already capped with its own notice (``None`` when

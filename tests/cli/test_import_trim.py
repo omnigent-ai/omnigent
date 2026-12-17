@@ -21,6 +21,7 @@ from omnigent.cli import cli
 from omnigent.server.routes import imports as imports_module
 from omnigent.session_import import local as local_module
 from omnigent.session_import.local import IMPORT_TRIMMED_NOTICE_CODE
+from tests.test_session_import_trim import write_codex_rollout_ending_at_the_cap
 
 _CLAUDE_ID = "a1b2c3d4-1234-5678-9abc-def012345670"
 
@@ -272,6 +273,7 @@ def write_pi_transcript(home: Path, session_id: str, entries: list[tuple[str, st
 
 
 _PI_ID = "pi-resend-session"
+_CODEX_ID = "0199a5c0-1234-7abc-8def-0123456789ab"
 
 
 class CliResendTest(LoaderTrimTestCase):
@@ -282,7 +284,9 @@ class CliResendTest(LoaderTrimTestCase):
     resend must find in the full history.
     """
 
-    def _import_refusing_the_first_request(self) -> tuple[list[dict[str, Any]], Any]:
+    def _import_refusing_the_first_request(
+        self, harness: str = "pi", session_id: str = _PI_ID
+    ) -> tuple[list[dict[str, Any]], Any]:
         posts: list[dict[str, Any]] = []
 
         def _post(url: str, *, json: dict[str, Any], **kwargs: Any) -> httpx.Response:
@@ -298,7 +302,7 @@ class CliResendTest(LoaderTrimTestCase):
             return httpx.Response(201, json=body, request=request)
 
         self.enterContext(mock.patch("httpx.post", side_effect=_post))
-        result = _import_from(self.home, "--harness", "pi", "--session", _PI_ID)
+        result = _import_from(self.home, "--harness", harness, "--session", session_id)
         assert result.exit_code == 0, result.output
         return posts, result
 
@@ -345,6 +349,21 @@ class CliResendTest(LoaderTrimTestCase):
         assert [item["type"] for item in resent] == ["compaction", "error"]
         assert (
             "Imported 2 item(s) (later 5 left out: too long to import in full) into"
+            in result.output
+        )
+
+    def test_budget_notice_preserves_latest_compaction_for_resend(self) -> None:
+        # The budgeted read holds exactly the cap and ends on its latest compaction, which
+        # the budget notice displaces from the first request; the resend still starts there.
+        budget = write_codex_rollout_ending_at_the_cap(self.home, _CODEX_ID, cap=self.cap)
+        self.enterContext(mock.patch.object(local_module, "IMPORT_READ_BUDGET_BYTES", budget))
+        posts, result = self._import_refusing_the_first_request("codex", _CODEX_ID)
+        first, resent = posts[0]["items"], posts[1]["items"]
+        assert len(first) == self.cap and first[-1]["type"] == "error"
+        assert [item["type"] for item in resent] == ["compaction", "error"]
+        assert resent[-1]["data"]["message"].endswith("later history was left out.")
+        assert (
+            "Imported 2 item(s) (later history left out: too long to import in full) into"
             in result.output
         )
 
