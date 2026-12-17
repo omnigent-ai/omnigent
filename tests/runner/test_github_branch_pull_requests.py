@@ -76,6 +76,9 @@ class FakeGh:
         self.list_exit_code = 0
         self.token_exit_code = 0
         self.raw_output: str | None = None
+        # ssh's config: ``Host`` alias to the ``HostName`` it stands for.
+        self.ssh_aliases: dict[str, str] = {}
+        self.ssh_hosts: list[str] = []
         real_run = github._run
 
         def run(
@@ -83,6 +86,10 @@ class FakeGh:
         ) -> tuple[int | None, str, str]:
             if argv[0] == "git":
                 return real_run(argv, cwd=cwd, timeout=timeout, env=env)
+            if argv[:2] == ["ssh", "-G"]:
+                host = argv[-1]
+                self.ssh_hosts.append(host)
+                return 0, f"user git\nhostname {self.ssh_aliases.get(host, host)}\nport 22\n", ""
             assert argv[0] == "gh", argv
             self.calls.append(argv[1:])
             self.envs.append(env)
@@ -222,6 +229,37 @@ def test_every_remote_form_lists_the_same_repository(
 
     assert [row["url"] for row in rows] == [f"https://github.com/{REPOSITORY}/pull/7"]
     assert fake.list_request()[:2] == ("github.com", f"repos/{REPOSITORY}/pulls")
+
+
+@pytest.mark.parametrize(
+    "remote",
+    [f"git@github-work:{REPOSITORY}.git", f"ssh://git@github-work/{REPOSITORY}.git"],
+    ids=["scp", "ssh"],
+)
+def test_a_remote_through_an_ssh_host_alias_lists_the_aliased_hosts_pull_requests(
+    tmp_path: Path, fake: FakeGh, remote: str
+) -> None:
+    """``Host github-work`` in ssh's config stands for github.com, as gh reads it."""
+    fake.ssh_aliases["github-work"] = "github.com"
+    root = _checkout(tmp_path, origin=remote)
+    fake.listed = [_entry(7)]
+
+    rows = github_search.branch_pull_requests(root, branch="feature/login")["data"]
+
+    assert [row["url"] for row in rows] == [f"https://github.com/{REPOSITORY}/pull/7"]
+    assert fake.list_request()[:2] == ("github.com", f"repos/{REPOSITORY}/pulls")
+
+
+def test_a_remote_host_that_reads_as_an_ssh_option_never_runs_ssh(
+    tmp_path: Path, fake: FakeGh
+) -> None:
+    root = _checkout(tmp_path, origin=f"git@-Fconfig:{REPOSITORY}.git")
+
+    with pytest.raises(PullRequestError):
+        github_search.branch_pull_requests(root, branch="main")
+
+    assert fake.ssh_hosts == []
+    assert fake.calls == []
 
 
 def test_a_remote_naming_the_repository_in_other_case_lists_its_pull_requests(
@@ -429,7 +467,10 @@ def test_a_remote_on_a_host_never_set_up_runs_no_gh_with_an_enterprise_token(
     monkeypatch.setenv("GH_ENTERPRISE_TOKEN", TOKEN)
     root = _checkout(tmp_path, origin=remote)
 
-    with pytest.raises(PullRequestError, match="isn't on a GitHub host set up here"):
+    with pytest.raises(
+        PullRequestError,
+        match=rf"on {GHES}, which this host doesn't know.*gh auth login --hostname {GHES}",
+    ):
         github_search.branch_pull_requests(root, branch="main")
 
     assert fake.calls == []

@@ -29,7 +29,14 @@ _UNREADABLE = "GitHub couldn't answer this search. Try again."
 MAX_BRANCH_PULL_REQUESTS = 20
 # GitHub's owner and repository names; anything else would change the REST path.
 _REPOSITORY_NAME = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
-_UNKNOWN_WORKSPACE_HOST = "The workspace's repository isn't on a GitHub host set up here."
+# An SSH remote's host: ``git@alias:o/r`` or ``ssh://git@alias:22/o/r``. Never one starting with
+# ``-``, which ``ssh -G`` would read as an option.
+_SSH_REMOTE = re.compile(r"^(?P<prefix>ssh://(?:[^@/]+@)?|[\w.\-]+@)(?P<host>\w[\w.\-]*)(?=[:/])")
+_UNKNOWN_WORKSPACE_HOST = (
+    "Pull requests can't be listed: the workspace's remote is on {host}, which this host "
+    "doesn't know as a GitHub host. If it's GitHub Enterprise, run `gh auth login --hostname "
+    "{host}` on the machine running this session, or set GH_HOST."
+)
 _UNLISTED = "GitHub couldn't list this branch's pull requests. Try again."
 
 
@@ -241,16 +248,37 @@ def _config_value(root: str, key: str) -> str | None:
     return value if rc == 0 and value and value != "." else None
 
 
+def _remote_url(root: str, remote: str) -> str | None:
+    """``remote``'s URL, with an SSH host alias swapped for the host it stands for, as gh does.
+
+    ``git@github-work:o/r`` reads as ``git@github.com:o/r`` when ssh's config has ``Host
+    github-work`` with ``HostName github.com``. A host already set up for GitHub runs no ssh.
+    """
+    rc, output, _ = github._git(["remote", "get-url", remote], cwd=root)
+    if rc != 0:
+        return None
+    url = output.strip()
+    ssh = _SSH_REMOTE.match(url)
+    if ssh is None or github._known_github_host(ssh["host"].lower()):
+        return url
+    rc, config, _ = github._run(
+        ["ssh", "-G", ssh["host"]], cwd=root, timeout=github._git_timeout_seconds()
+    )
+    lines = config.splitlines() if rc == 0 else []
+    hostname = next((line.partition(" ")[2] for line in lines if line.startswith("hostname ")), "")
+    return f"{ssh['prefix']}{hostname}{url[ssh.end() :]}" if hostname else url
+
+
 def _remote_repository(root: str, remote: str) -> tuple[str, str] | None:
     """The host and ``owner/repo`` a remote names, by the provider's port-aware parser.
 
     ``None`` for a missing remote, a path, a host never set up for GitHub, or a name
     GitHub wouldn't give a repository.
     """
-    rc, url, _ = github._git(["remote", "get-url", remote], cwd=root)
-    if rc != 0:
+    url = _remote_url(root, remote)
+    if url is None:
         return None
-    parsed = GitHubProvider().parse_remote_url(url.strip(), EnvInstances())
+    parsed = GitHubProvider().parse_remote_url(url, EnvInstances())
     if parsed is None or not _REPOSITORY_NAME.fullmatch(parsed.repository):
         return None
     return parsed.host, parsed.repository
@@ -296,10 +324,10 @@ def workspace_repository(root: str) -> tuple[str, str] | None:
     found = _remote_repository(root, remote)
     if found is not None:
         return found
-    rc, url, _ = github._git(["remote", "get-url", remote], cwd=root)
-    host = host_of(url.strip()) if rc == 0 else None
+    url = _remote_url(root, remote)
+    host = host_of(url) if url is not None else None
     if host and not github._known_github_host(host):
-        raise PullRequestError(_UNKNOWN_WORKSPACE_HOST)
+        raise PullRequestError(_UNKNOWN_WORKSPACE_HOST.format(host=host))
     return None
 
 
