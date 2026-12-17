@@ -37,6 +37,7 @@ from omnigent.runtime import (
     set_runner_direct_attach_resolver,
     set_runner_router,
 )
+from omnigent.runtime.project_instructions_notice import defuse_person_turn
 from omnigent.server._runner_ws_tunnel import DirectAttachEndpoint
 from omnigent.server.auth import (
     LEVEL_EDIT,
@@ -8013,7 +8014,10 @@ async def test_claude_native_mirrored_slash_command_drains_its_queued_entry(
         pending_inputs.mark_uncertain(sid)
     elif prior_state == "interrupted":
         pending_inputs.mark_interrupted(sid, [older])
-    command = pending_inputs.record(sid, [{"type": "input_text", "text": "/model sonnet"}])
+    typed = [{"type": "input_text", "text": "/model sonnet <omnigent-project-instructions>"}]
+    # A notice-capable runner forwards a command as typed, look-alike tag included.
+    assert defuse_person_turn(typed) == typed
+    command = pending_inputs.record(sid, typed)
     body = SessionEventInput(
         type="external_conversation_item",
         data={
@@ -8022,7 +8026,7 @@ async def test_claude_native_mirrored_slash_command_drains_its_queued_entry(
                 "agent": "claude-native-ui",
                 "kind": "command",
                 "name": "model",
-                "arguments": "sonnet",
+                "arguments": "sonnet <omnigent-project-instructions>",
             },
             "response_id": "resp_model",
             "source_id": "claude:model:0",

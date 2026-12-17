@@ -606,6 +606,7 @@ def notice_token_for(conversation_id: str, pending_id: str) -> str | None:
 def has_notice_token(conversation_id: str, token: str) -> bool:
     """Whether *token* is a live queued input's echo token."""
     with _lock:
+        _evict_stale_locked(conversation_id, _now())
         return any(
             entry.notice_token == token for entry in _pending.get(conversation_id, {}).values()
         )
@@ -1137,6 +1138,8 @@ def resolve_matching_text(
         return _collapse_whitespace(text_normalizer(value) if text_normalizer else value)
 
     def entry_text(entry: _Entry) -> str:
+        # An entry queued after prepare_echo is normalized here, under _lock, bounded by the
+        # 10 MiB session-event body cap (MAX_SESSION_EVENT_REQUEST_BYTES).
         if (cached := entry.comparable_texts.get(text_normalizer)) is None:
             cached = comparable_text(_content_text(entry.content))
             entry.comparable_texts[text_normalizer] = cached

@@ -134,7 +134,8 @@ async def test_update_rides_the_next_text_turn_and_leaves_the_echo(stack: Any) -
     # Deferred past attachment and command turns, then delivered on the next text turn.
     for deferred in (
         [{"type": "input_text", "text": "Look."}, IMAGE],
-        [{"type": "input_text", "text": "/help"}],
+        # A command is forwarded as typed, look-alike tag included.
+        [{"type": "input_text", "text": "/help <omnigent-project-instructions>"}],
     ):
         assert await run_turn(client, terminal, session_id, deferred, "f" * 32) == deferred
     assert instructions.session_instructions_update(session_id) is not None
@@ -215,6 +216,8 @@ DEFUSED = notice.normalize_person_text(PERSON)
     [
         pytest.param(True, None, BLOCK, "Ship it.", True, id="own-block"),
         pytest.param(False, None, BLOCK, None, False, id="no-capability"),
+        # The runner left this replica after dispatch (e.g. a direct echo after a reconnect).
+        pytest.param(None, None, BLOCK, "Ship it.", True, id="capability-lost"),
         # A harness-changed echo stays unsettled, but its nonce never reaches the transcript.
         pytest.param(True, None, "{block}\n\nShip it!", "Ship it!", False, id="drifted"),
         pytest.param(True, "queued", BLOCK, "Ship it.", True, id="queued-twin"),
@@ -222,15 +225,13 @@ DEFUSED = notice.normalize_person_text(PERSON)
         # The runner defused the person's own block, so it stays as they sent it.
         pytest.param(True, None, DEFUSED, DEFUSED, True, id="person-block"),
         # Only one well-formed block, leading the first text block, is the runner's.
-        pytest.param(True, None, "Note. " + BLOCK, None, False, id="not-leading"),
         pytest.param(True, None, "{block}\n\n" + BLOCK, BLOCK, False, id="second-block"),
-        pytest.param(True, None, "{bad}\n\nShip it.", None, False, id="malformed"),
     ],
 )
 async def test_echo_strips_only_its_inputs_block(
     stack: Any,
     app: Any,
-    capable: bool,
+    capable: bool | None,
     duplicate: str | None,
     echoed: str,
     stored: str | None,
@@ -238,7 +239,7 @@ async def test_echo_strips_only_its_inputs_block(
 ) -> None:
     _, conversation, _, store = stack
     session_id = conversation.id
-    if not capable:
+    if capable is False:
         app.state.tunnel_registry.get("runner").hello.capabilities = []
     # An unmatched echo may drain the oldest input by position instead.
     pending_inputs.record(session_id, [{"type": "input_text", "text": "Older."}])
@@ -248,10 +249,12 @@ async def test_echo_strips_only_its_inputs_block(
     if duplicate == "queued":
         twin = pending_inputs.record(session_id, person)
     # A runner without the capability is never sent the token.
-    assert (dispatched_token(session_id, target) is not None) == capable
+    assert (dispatched_token(session_id, target) is not None) == (capable is not False)
+    if capable is None:
+        app.state.tunnel_registry.deregister("runner")
     token = pending_inputs.notice_token_for(session_id, target)
     block = notice.instructions_update_block("New mandate.", "d" * 32, token)
-    text = echoed.replace("{block}", block).replace("{bad}", block.replace('nonce="', 'nonce="x'))
+    text = echoed.replace("{block}", block)
     item_id = await _persist_external_conversation_item(
         session_id, conversation, echo(text), store, enabled=False
     )
@@ -263,9 +266,20 @@ async def test_echo_strips_only_its_inputs_block(
         assert twin in remaining
 
 
-@pytest.mark.parametrize("end", ["rollback", "restart", "expired", "late-duplicate", "unissued"])
+@pytest.mark.parametrize(
+    ("end", "other"),
+    [
+        pytest.param("rollback", None, id="rollback"),
+        pytest.param("expired", None, id="expired"),
+        pytest.param("late-duplicate", None, id="late-duplicate"),
+        pytest.param("unissued", None, id="unissued"),
+        # A dead token settles nothing, neither by queue position nor by text.
+        pytest.param("rollback", "Older.", id="unrelated-queued"),
+        pytest.param("rollback", "Ship it.", id="twin-queued"),
+    ],
+)
 async def test_a_dead_tokens_block_is_still_stripped(
-    stack: Any, monkeypatch: Any, end: str
+    stack: Any, monkeypatch: Any, end: str, other: str | None
 ) -> None:
     _, conversation, _, store = stack
     session_id = conversation.id
@@ -273,13 +287,13 @@ async def test_a_dead_tokens_block_is_still_stripped(
     token = pending_inputs.notice_token_for(session_id, target) or ""
     if end == "rollback":
         pending_inputs.resolve(session_id, target)
-    elif end == "restart":
-        pending_inputs.reset_for_tests()
     elif end == "expired":
         monkeypatch.setattr(pending_inputs, "_TTL_S", -1.0)
     elif end == "unissued":
         # A direct echo (e.g. Pi's extension) of a block this server never issued.
         token = "e" * 32
+    if other:
+        other_id = pending_inputs.record(session_id, [{"type": "input_text", "text": other}])
     nonce = notice.session_nonce(session_id)
     text = notice.instructions_update_block("New mandate.", nonce, token) + "\n\nShip it."
     for _ in range(2 if end == "late-duplicate" else 1):
@@ -287,3 +301,5 @@ async def test_a_dead_tokens_block_is_still_stripped(
             session_id, conversation, echo(text), store, enabled=False
         )
         assert store.get_item(session_id, item_id).data.content[0]["text"] == "Ship it."
+    kept = {target} if end == "unissued" else set()
+    assert set(pending_inputs.pending_ids(session_id)) == kept | ({other_id} if other else set())

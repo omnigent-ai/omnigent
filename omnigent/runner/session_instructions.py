@@ -37,7 +37,8 @@ _UNRESOLVED = object()
 _pending: dict[str, object] = {}
 # Sessions launched with the nonce note, whose process reads updates from its prompt.
 _prompt_channel: set[str] = set()
-# Sessions whose server said at init that it strips and matches notice echoes.
+# Sessions whose server said at init that it strips and matches notice echoes;
+# keyed by session, and the latest init for a session wins.
 _notice_servers: set[str] = set()
 # The session whose id named a transferred Claude process's launch nonce.
 _nonce_session: dict[str, str] = {}

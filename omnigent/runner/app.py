@@ -258,8 +258,8 @@ from omnigent.runtime import routing_stamp, set_remote_routing_available
 from omnigent.runtime.harnesses.process_manager import HarnessProcessManager, NoLiveHarnessError
 from omnigent.runtime.project_instructions_notice import (
     PROJECT_INSTRUCTION_NOTICE_TURN_KEY,
+    defuse_person_turn,
     instructions_update_block,
-    neutralize_person_text,
     with_instructions_update,
 )
 from omnigent.runtime.prompt import (
@@ -8214,7 +8214,7 @@ def create_runner_app(
                     # This server strips any well-formed leading block and matches defused
                     # text, so a person's look-alike tags must never form one. Older servers
                     # send no key and see the person's text unchanged.
-                    event_body["content"] = neutralize_person_text(event_body.get("content"))
+                    event_body["content"] = defuse_person_turn(event_body.get("content"))
                 given_instructions = latest_session_instructions(conv_id)
                 instructions_update = session_instructions_update(conv_id)
                 hidden = harness_name == "claude-native" and not noted

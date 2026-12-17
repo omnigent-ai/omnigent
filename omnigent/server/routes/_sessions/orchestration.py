@@ -4023,7 +4023,15 @@ async def _persist_external_conversation_item_unlocked(
         drained = matched.matched
         match_method = matched.match_method
         unmatched_notice = False
-        if drained is None and notice_runner:
+        # Fail closed: only a runner live here without the capability keeps its blocks, so a
+        # direct echo after a restart or a reconnect to another replica is still stripped.
+        strip_blocks = not (
+            conv.runner_id
+            and router is not None
+            and router.runner_is_online(conv.runner_id)
+            and not notice_runner
+        )
+        if drained is None and strip_blocks:
             stripped, token = await asyncio.to_thread(
                 strip_instructions_update_content, item.data.content
             )
@@ -4033,28 +4041,36 @@ async def _persist_external_conversation_item_unlocked(
                 item = item.model_copy(
                     update={"data": item.data.model_copy(update={"content": stripped})}
                 )
-                stripped_text = _message_text(stripped) or ""
-                stripped_forms = await asyncio.to_thread(
-                    pending_inputs.prepare_echo, session_id, stripped_text, normalize_person_text
-                )
-                live = pending_inputs.has_notice_token(session_id, token)
-                matched = pending_inputs.resolve_matching_text(
-                    session_id,
-                    stripped_text,
-                    hold=True,
-                    claude_commands=claude_commands,
-                    report_ambiguity=live or on_input_receipt is not None,
-                    text_normalizer=text_normalizer,
-                    # Only a live token settles its own input, so a same-text twin stays.
-                    notice_token=token if live else None,
-                    echo_forms=stripped_forms,
-                )
-                drained = matched.matched
-                match_method = matched.match_method
-                if live and (
-                    drained is None
-                    or match_method not in {"normalized_text", "attachment_normalized_text"}
-                ):
+                if pending_inputs.has_notice_token(session_id, token):
+                    stripped_text = _message_text(stripped) or ""
+                    stripped_forms = await asyncio.to_thread(
+                        pending_inputs.prepare_echo,
+                        session_id,
+                        stripped_text,
+                        normalize_person_text,
+                    )
+                    _restore_drained_inputs(
+                        session_id, [*matched.skipped, *matched.uncertain], None
+                    )
+                    matched = pending_inputs.resolve_matching_text(
+                        session_id,
+                        stripped_text,
+                        hold=True,
+                        claude_commands=claude_commands,
+                        report_ambiguity=True,
+                        text_normalizer=normalize_person_text,
+                        # The token settles only its own input, so a same-text twin stays.
+                        notice_token=token,
+                        echo_forms=stripped_forms,
+                    )
+                    drained = matched.matched
+                    match_method = matched.match_method
+                if drained is None or match_method not in {
+                    "normalized_text",
+                    "attachment_normalized_text",
+                }:
+                    # A dead token's input is settled or gone: its text or the queue head
+                    # could only name another input.
                     _restore_drained_inputs(
                         session_id, [*matched.skipped, *matched.uncertain], drained
                     )

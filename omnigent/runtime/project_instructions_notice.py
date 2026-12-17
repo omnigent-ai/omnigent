@@ -183,6 +183,34 @@ def neutralize_person_text(content: Any) -> Any:
     return neutral
 
 
+def defuse_person_turn(content: Any) -> Any:
+    """Neutralize a turn's person text, but leave a command or exit word as typed.
+
+    A command never carries a block, and its echo is matched against the raw text.
+    """
+    return content if _is_command_turn(content) else neutralize_person_text(content)
+
+
+def _is_command_turn(content: Any) -> bool:
+    """Whether a turn is a ``/`` or ``!`` command or an exit word, which no notice may lead."""
+    if isinstance(content, str):
+        return is_command_text(content, claude_commands=True)
+    if not isinstance(content, list):
+        return False
+    for message in reversed(content):
+        if isinstance(message, dict) and message.get("type") == "message":
+            if message.get("role") == "user":
+                return _is_command_turn(message.get("content"))
+    if not content or not all(
+        isinstance(part, dict)
+        and part.get("type") == "input_text"
+        and isinstance(part.get("text"), str)
+        for part in content
+    ):
+        return False
+    return is_command_text("\n".join(part["text"] for part in content), claude_commands=True)
+
+
 def instructions_update_block(update: str, nonce: str, token: str) -> str:
     """Wrap framework text in the session's nonce-bound block naming the input's echo token.
 
@@ -198,9 +226,9 @@ def with_instructions_update(content: Any, block: str) -> Any:
     A command would stop being one, and executors paste attachment markers ahead of
     the text, which would hide the block from the server's echo stripping.
     """
+    if _is_command_turn(content):
+        return content
     if isinstance(content, str):
-        if is_command_text(content, claude_commands=True):
-            return content
         return f"{block}\n\n{content}"
     if not isinstance(content, list) or not content:
         return content
@@ -219,8 +247,6 @@ def with_instructions_update(content: Any, block: str) -> Any:
         and isinstance(part.get("text"), str)
         for part in content
     ):
-        return content
-    if is_command_text("\n".join(part["text"] for part in content), claude_commands=True):
         return content
     first = content[0]
     led = f"{block}\n\n{first['text']}"
