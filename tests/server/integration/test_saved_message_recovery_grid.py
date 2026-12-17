@@ -559,7 +559,8 @@ async def test_saved_message_recovery(
         elapsed = None
         with contextlib.suppress(TimeoutError):
             async with asyncio.timeout(max(0, limit - (time.monotonic() - started))):
-                while True:
+                # Bound the window even if an observer request consumes cancellation.
+                while time.monotonic() < started + limit:
                     if any(text in json.dumps(row) for row in await env.requests()):
                         delivered = True
                         elapsed = time.monotonic() - started
