@@ -177,7 +177,7 @@ class _ConversationStore:
         # stable_id as the row id, which ``get_item`` looks up.
         self.persisted_by_stable_id: dict[str, Any] = {}
 
-    def get_conversation(self, conversation_id: str) -> Conversation | None:
+    def get_conversation(self, conversation_id: str, **_kwargs: Any) -> Conversation | None:
         """Return the conversation or None."""
         return self._conversations.get(conversation_id)
 
