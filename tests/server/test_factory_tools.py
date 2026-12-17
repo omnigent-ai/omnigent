@@ -358,6 +358,38 @@ async def test_tools_call_the_board_in_process_as_the_session(
     assert sent == ["/v1/factory/mcp"] * 9
 
 
+async def test_ticket_events_pages_since_position(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+) -> None:
+    client = client_for("factory")
+    _with_tools(client, db_uri)
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    agent = _agent_in(db_uri, project_id)
+    failed, ticket = await _call(client, agent, "ticket_create", title="Plan")
+    assert not failed, ticket
+    for text in ("First", "Second"):
+        failed, comment = await _call(
+            client, agent, "ticket_comment", ticket_id=ticket["id"], text=text
+        )
+        assert not failed, comment
+
+    options = {"ticket_id": ticket["id"], "since_position": 0, "newest_first": True, "limit": 1}
+    failed, page = await _call(client, agent, "ticket_events", **options)
+    assert not failed and [event["position"] for event in page["data"]] == [2], page
+    failed, page = await _call(
+        client, agent, "ticket_events", **options, after=page["next_cursor"]
+    )
+    assert not failed and [event["position"] for event in page["data"]] == [1], page
+    assert page["next_cursor"] is None
+
+    for position in (1, "1"):
+        failed, error = await _call(
+            client, agent, "ticket_events", ticket_id=ticket["id"], after=position
+        )
+        assert failed and "next_cursor" in error and "since_position" in error, error
+
+
 @pytest.mark.parametrize(
     "tool, arguments",
     [
