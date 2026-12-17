@@ -140,6 +140,7 @@ from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
     PROJECT_LABEL_KEY,
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+    ROLE_LAUNCH_WITHDRAWN_LABEL_KEY,
     RUN_INTERRUPTED_AT_LABEL_KEY,
     SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
     SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
@@ -6815,7 +6816,11 @@ class SqlAlchemyConversationStore(ConversationStore):
                             SqlConversationLabel.workspace_id == current_workspace_id(),
                             SqlConversationLabel.conversation_id == conversation_id,
                             SqlConversationLabel.key.in_(
-                                (ARCHIVED_AT_LABEL_KEY, FACTORY_STOPPED_BY_LABEL_KEY)
+                                (
+                                    ARCHIVED_AT_LABEL_KEY,
+                                    FACTORY_STOPPED_BY_LABEL_KEY,
+                                    ROLE_LAUNCH_WITHDRAWN_LABEL_KEY,
+                                )
                             ),
                         )
                     )
@@ -6981,15 +6986,20 @@ class SqlAlchemyConversationStore(ConversationStore):
                 # A concurrent ordinary archive retains its undoable launch.
                 if row is None or (withdraw_startup and row.archived):
                     return None
-                identity = session.scalar(
-                    select(SqlConversationLabel.value)
+                keys = [PROJECT_IDENTITY_LABEL_KEY]
+                if withdraw_startup:
+                    keys.append(STARTUP_LABEL)
+                label_query = (
+                    select(SqlConversationLabel.key, SqlConversationLabel.value)
                     .where(
                         SqlConversationLabel.workspace_id == current_workspace_id(),
                         SqlConversationLabel.conversation_id == conversation_id,
-                        SqlConversationLabel.key.in_((PROJECT_IDENTITY_LABEL_KEY,)),
+                        SqlConversationLabel.key.in_(keys),
                     )
                     .with_for_update()
                 )
+                locked_labels = dict(session.execute(label_query).tuples().all())
+                identity = locked_labels.get(PROJECT_IDENTITY_LABEL_KEY)
                 if identity != expected_runner.labels.get(PROJECT_IDENTITY_LABEL_KEY) or (
                     expected_identity is not None and identity != expected_identity[1]
                 ):
@@ -6998,7 +7008,9 @@ class SqlAlchemyConversationStore(ConversationStore):
                     row.archived, row.updated_at = True, now
                     archive_labels = {ARCHIVED_AT_LABEL_KEY: str(now)}
                     if withdraw_startup:
-                        archive_labels[STARTUP_LABEL] = STARTUP_WITHDRAWN
+                        archive_labels[ROLE_LAUNCH_WITHDRAWN_LABEL_KEY] = "1"
+                        if locked_labels.get(STARTUP_LABEL) != "failed":
+                            archive_labels[STARTUP_LABEL] = STARTUP_WITHDRAWN
                     _upsert_labels(session, conversation_id, archive_labels, now)
                     if expected_identity is not None:
                         if stopped_by is not None:

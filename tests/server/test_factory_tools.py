@@ -1146,10 +1146,15 @@ async def test_restart_before_managed_role_binds(
     from fastapi import HTTPException
 
     from omnigent.server import managed_hosts
-    from omnigent.server.startup_inputs import STARTUP_LABEL, ManagedStartupInputs
+    from omnigent.server.startup_inputs import (
+        STARTUP_LABEL,
+        STARTUP_SETTLED_BY_LABEL,
+        STARTUP_WITHDRAWN,
+        ManagedStartupInputs,
+    )
     from tests.server.test_managed_sandbox_stop_on_archive import _registering_launcher
 
-    provisioning, release, replacement = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    provisioning, release, next_launch = asyncio.Event(), asyncio.Event(), asyncio.Event()
     launches = []
     launch = managed_hosts.launch_managed_host
 
@@ -1158,10 +1163,10 @@ async def test_restart_before_managed_role_binds(
         if len(launches) == 1:
             provisioning.set()
             await release.wait()
-            if state == "failed":
-                raise HTTPException(503, "provider unavailable")
         else:
-            replacement.set()
+            next_launch.set()
+            if state == "failed" and len(launches) == 2:
+                raise HTTPException(503, "provider unavailable")
         return await launch(**kwargs)
 
     monkeypatch.setattr(managed_hosts, "launch_managed_host", provision)
@@ -1199,9 +1204,24 @@ async def test_restart_before_managed_role_binds(
             assert source
             await asyncio.wait_for(provisioning.wait(), timeout=5)
             if state == "failed":
-                release.set()
-                await asyncio.wait_for(launches[0], timeout=5)
-            assert case.store.get_conversation(source).labels[STARTUP_LABEL] == state
+                # Another replica can attach while the original create is still provisioning.
+                with monkeypatch.context() as replica:
+                    replica.setattr(
+                        case.app.state, "managed_launches", managed_hosts.ManagedLaunchTracker()
+                    )
+                    attach = await asyncio.wait_for(
+                        case.client.post(
+                            f"/v1/sessions/{source}/managed-host", json={}, headers=HEADERS
+                        ),
+                        timeout=5,
+                    )
+                    assert attach.status_code == 202, attach.text
+                    await asyncio.wait_for(next_launch.wait(), timeout=5)
+                    await asyncio.wait_for(launches[1], timeout=5)
+                    next_launch.clear()
+            labels = case.store.get_conversation(source).labels
+            assert labels[STARTUP_LABEL] == state
+            assert not launches[0].done()
             failed, result = await asyncio.wait_for(
                 _call(
                     case.client,
@@ -1222,20 +1242,24 @@ async def test_restart_before_managed_role_binds(
             )
             identity = case.app.state.factory.identities.get_identity(case.project, role)
             assert identity.active_session_id == result["session_id"]
-            await asyncio.wait_for(replacement.wait(), timeout=5)
-            assert len(launches) == 2
-            await asyncio.wait_for(launches[1], timeout=5)
+            await asyncio.wait_for(next_launch.wait(), timeout=5)
+            assert len(launches) == (3 if state == "failed" else 2)
+            await asyncio.wait_for(launches[-1], timeout=5)
         finally:
             release.set()
             await asyncio.wait_for(asyncio.gather(*launches), timeout=5)
         successor = case.store.get_conversation(result["session_id"])
         assert hosts.get_host(successor.host_id).sandbox_id == "sb-fake-1"
         assert fake.stopped == []
-        if state == "pending":
-            assert len(fake.provisioned_names) == 2
-            old = case.store.get_conversation(source)
-            assert fake.terminated == ["sb-fake-2"]
-            assert old.host_id is None
+        assert len(fake.provisioned_names) == 2
+        old = case.store.get_conversation(source)
+        assert fake.terminated == ["sb-fake-2"]
+        assert old.host_id is None
+        if state == "failed":
+            assert old.labels[STARTUP_LABEL] == "failed"
+            assert old.labels[STARTUP_SETTLED_BY_LABEL] == labels[STARTUP_SETTLED_BY_LABEL]
+        else:
+            assert old.labels[STARTUP_LABEL] == STARTUP_WITHDRAWN
 
 
 @pytest.mark.parametrize("when", ["waiting", "stopped"])

@@ -534,7 +534,7 @@ async def replace_identity_session(
                 current_session.id,
                 expected_runner=current_session,
                 expected_identity=(current_project.id, current_target_identity.id),
-                withdraw_startup=current_session.labels.get(STARTUP_LABEL) != "failed",
+                withdraw_startup=True,
             )
             if not old_archived:
                 raise OmnigentError("The role session changed; retry", code=ErrorCode.CONFLICT)

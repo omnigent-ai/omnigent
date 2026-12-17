@@ -874,8 +874,9 @@ class ManagedStartupInputs:
         The session keeps running where it is (its old host, or one that took
         it before the sandbox was ready). Messages held for the sandbox were
         never sent: they are failed with *message* so the user can send them
-        again. The startup becomes :data:`STARTUP_WITHDRAWN` first, so later
-        messages reach that host and one admitted meanwhile settles itself.
+        again. A pending startup becomes :data:`STARTUP_WITHDRAWN` first, so
+        later messages reach that host and one admitted meanwhile settles itself.
+        A create withdrawn after a failed attach keeps that failure.
 
         :param session_id: The session the launch was for.
         :param message: Transcript note for the held messages, e.g. why they
@@ -883,11 +884,22 @@ class ManagedStartupInputs:
         :param move_claim: The claim of the move whose launch this was, or
             ``None`` for a create's launch.
         """
-        labels = {STARTUP_LABEL: STARTUP_WITHDRAWN}
-        if move_claim is not None:
-            labels[STARTUP_SETTLED_BY_LABEL] = move_claim
         with contextlib.suppress(ConversationNotFoundError):
-            await asyncio.to_thread(self.conversations.set_labels, session_id, labels)
+            if move_claim is None:
+                # A late create must not overwrite another replica's failed attach.
+                await asyncio.to_thread(
+                    self.conversations.replace_label_if,
+                    session_id,
+                    STARTUP_LABEL,
+                    expected="pending",
+                    value=STARTUP_WITHDRAWN,
+                )
+            else:
+                await asyncio.to_thread(
+                    self.conversations.set_labels,
+                    session_id,
+                    {STARTUP_LABEL: STARTUP_WITHDRAWN, STARTUP_SETTLED_BY_LABEL: move_claim},
+                )
         undelivered = False
         for item in await asyncio.to_thread(self.conversations.list_pending_inputs, session_id):
             if item.status == "in_progress":

@@ -486,7 +486,6 @@ from omnigent.server.session_mcp_selection import (
 from omnigent.server.session_provenance import with_execution_source
 from omnigent.server.startup_inputs import (
     STARTUP_LABEL,
-    STARTUP_WITHDRAWN,
     StartupInputContext,
     awaits_saved_echo,
     restore_pending_inputs,
@@ -514,6 +513,7 @@ from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+    ROLE_LAUNCH_WITHDRAWN_LABEL_KEY,
     RUNNER_LIVENESS_TTL_S,
     SCHEDULED_TASK_LAUNCH_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
@@ -6247,7 +6247,7 @@ async def _bind_and_launch_managed_runner(
             and held_runner_id is None
             and conv.archived
             and PROJECT_IDENTITY_LABEL_KEY in conv.labels
-            and conv.labels.get(STARTUP_LABEL) == STARTUP_WITHDRAWN
+            and conv.labels.get(ROLE_LAUNCH_WITHDRAWN_LABEL_KEY) == "1"
         ):
             raise _ManagedLaunchSuperseded
         return _drop_claude_launch_args_from_another_host(conversation_store, conv)
