@@ -292,6 +292,26 @@ def test_process_alive_false_for_bogus_pid() -> None:
     assert _proc.process_alive(-1) is False
 
 
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [
+        (psutil.STATUS_RUNNING, True),
+        (psutil.STATUS_SLEEPING, True),
+        (psutil.STATUS_STOPPED, True),
+        (psutil.STATUS_ZOMBIE, False),
+        (psutil.STATUS_DEAD, False),
+    ],
+)
+def test_process_alive_checks_exit_status(
+    monkeypatch: pytest.MonkeyPatch, status: str, expected: bool
+) -> None:
+    process = Mock()
+    process.status.return_value = status
+    monkeypatch.setattr(_proc.psutil, "Process", lambda pid: process)
+
+    assert _proc.process_alive(1234) is expected
+
+
 @pytest.mark.parametrize("status", [psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD])
 def test_process_alive_false_for_exited_process(
     monkeypatch: pytest.MonkeyPatch, status: str

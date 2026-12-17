@@ -510,6 +510,8 @@ function MonacoCodeEditorInner({
       fontWeight: String(font.weight),
       automaticLayout: true,
       renderLineHighlight: canEdit ? "line" : "none",
+      // No language service here, so occurrences are plain text matches: noise, not references.
+      occurrencesHighlight: "off",
       // Read-only buffers still allow selection + copy; just hide the caret.
       cursorStyle: canEdit ? "line" : "underline-thin",
       // Toggling only updates options on the live editor, so edits and cursor survive.

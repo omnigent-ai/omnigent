@@ -271,7 +271,7 @@ jobs:
 
       - name: Set up Python
         if: steps.creds.outputs.available == 'true'
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version-file: ".python-version"
 
@@ -759,7 +759,10 @@ jobs:
           with the evidence the reference names: a stated bound for CPU or in-memory
           work, or a test that shows the loop stays free. Suggest its
           remedies: cut the work, or move it off the loop with a bound
-          (`to_thread_joined` for writes). Never suggest a rate limit, a
+          (`to_thread_joined` for writes). Moving a large C-level JSON parse
+          or encode (`json.loads`, `orjson`) to a worker thread doesn't free the loop, because it
+          holds the GIL for the whole call; the fix is to parse or encode less,
+          and an offload alone doesn't clear it. Never suggest a rate limit, a
           throttle, a longer interval or a smaller workload.
 
           For routing changes, consider `host_id` sharding, including parent-host

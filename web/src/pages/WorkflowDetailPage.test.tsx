@@ -175,6 +175,10 @@ const WORKFLOW: WorkflowDetail = {
   ],
 };
 
+// One unbroken token, as a link pasted into a description is.
+const LONG_URL =
+  "https://docs.example.com/presentation/d/1aB2cD3eF4gH5iJ6kL7mN8oP9qR0sT1uV2wX3yZ4/edit";
+
 function status(step: string, value: string): JournalEntry {
   return {
     id: `${step}-${value}`,
@@ -905,7 +909,7 @@ describe("WorkflowDetailPage", () => {
         id: "declined",
         position: 2,
         created_at: 250,
-        content: { steps: edited, description: "Fixes flaky tests." },
+        content: { steps: edited, description: `Fixes flaky tests. Slides: ${LONG_URL}` },
       };
       const { journal, server } = await renderJournal([saved, declined], {
         ...WORKFLOW,
@@ -915,7 +919,12 @@ describe("WorkflowDetailPage", () => {
         updated_at: 200,
       });
       expect(description()).toBe("Fixes one flaky test.");
-      expect(proposed()).toBe("Fixes flaky tests.");
+      expect(proposed()).toBe(`Fixes flaky tests. Slides: ${LONG_URL}`);
+      // jsdom lays nothing out: each card wraps a long token rather than letting it run past it.
+      expect(screen.getByTestId("workflow-detail-description")).toHaveClass("wrap-anywhere");
+      expect(screen.getByTestId("workflow-detail-proposed-description")).toHaveClass(
+        "wrap-anywhere",
+      );
       expect(screen.getByRole("radio", { name: /^Keep current/ })).toBeChecked();
       expect(screen.getByRole("radio", { name: /^Use proposed/ })).not.toBeChecked();
 
@@ -1336,11 +1345,11 @@ describe("WorkflowDetailPage", () => {
     const scroll = vi.spyOn(Element.prototype, "scrollHeight", "get").mockReturnValue(120);
     const client = vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(60);
     try {
-      mockWorkflow({});
+      mockWorkflow({ data: { ...WORKFLOW, description: `${WORKFLOW.description}\n${LONG_URL}` } });
       mockRuns([]);
       renderPage();
       const description = screen.getByTestId("workflow-detail-description");
-      expect(description).toHaveClass("line-clamp-3");
+      expect(description).toHaveClass("line-clamp-3", "wrap-anywhere");
 
       fireEvent.click(screen.getByRole("button", { name: "Description" }));
       expect(description).not.toHaveClass("line-clamp-3");

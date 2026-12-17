@@ -25,7 +25,7 @@ import builtins
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from omnigent.errors import ErrorCode, OmnigentError
 
@@ -76,6 +76,7 @@ class MemoryEntry:
         ``None``.
     :param created_at: Unix epoch seconds when the entry was first written.
     :param updated_at: Unix epoch seconds of the last write.
+    :param entry_id: Stable opaque ID for stores supporting actor-scoped deletion by ID.
     """
 
     actor: MemoryActor
@@ -84,6 +85,7 @@ class MemoryEntry:
     description: str | None
     created_at: int
     updated_at: int
+    entry_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -326,6 +328,26 @@ class MemoryStore(ABC):
         :param path: Absolute path.
         :returns: ``True`` when an entry was deleted.
         """
+
+    def delete_many_by_id(
+        self, actor: MemoryActor, entry_ids: builtins.list[str]
+    ) -> builtins.list[tuple[str, Literal["deleted", "missing", "failed"]]]:
+        """Delete only the actor's selected IDs in request order. Never resolve by path."""
+        del actor, entry_ids
+        raise OmnigentError("Memory deletion by ID is not supported", code=ErrorCode.INVALID_INPUT)
+
+    def delete_many(
+        self, actor: MemoryActor, paths: builtins.list[str]
+    ) -> builtins.list[tuple[str, Literal["deleted", "missing", "failed"]]]:
+        """Delete entries independently, preserving an outcome for every path."""
+        results: builtins.list[tuple[str, Literal["deleted", "missing", "failed"]]] = []
+        for path in paths:
+            try:
+                status = "deleted" if self.delete(actor, path) else "missing"
+            except Exception:  # noqa: BLE001 -- a backend failure affects only this entry.
+                status = "failed"
+            results.append((path, status))
+        return results
 
 
 def create_memory_store(

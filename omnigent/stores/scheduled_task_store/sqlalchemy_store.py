@@ -1050,6 +1050,7 @@ def _newest_run(workspace_id: int, task_id: str, *where: ColumnElement[bool]) ->
     return (
         select(
             SqlScheduledTaskRun.id,
+            SqlScheduledTaskRun.scheduled_task_id,
             SqlScheduledTaskRun.status,
             SqlScheduledTaskRun.trigger_kind,
             SqlScheduledTaskRun.conversation_id,
@@ -1067,7 +1068,13 @@ def _newest_run(workspace_id: int, task_id: str, *where: ColumnElement[bool]) ->
     )
 
 
-def _latest_run(session: Session, workspace_id: int, task_id: str) -> Row[Any] | None:
+def _latest_run(
+    session: Session,
+    workspace_id: int,
+    task_id: str,
+    *,
+    newest: Row[Any] | None = None,
+) -> Row[Any] | None:
     """The task's newest run, passing over retries that never started.
 
     The failure behind such a retry is the newest run that says how the task went.
@@ -1076,7 +1083,8 @@ def _latest_run(session: Session, workspace_id: int, task_id: str) -> Row[Any] |
     newest run is one, this seeks ``ix_scheduled_task_runs_task_status`` once per
     other status and kind for the newest run of each, and returns the newest of those.
     """
-    newest = session.execute(_newest_run(workspace_id, task_id)).first()
+    if newest is None:
+        newest = session.execute(_newest_run(workspace_id, task_id)).first()
     if newest is None or not _is_skipped_retry(newest.status, newest.trigger_kind):
         return newest
     candidates = session.execute(
@@ -1294,7 +1302,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         """
         super().__init__(storage_location)
         self._dispatch_enabled = False
-        self._trigger_poll_seconds: int | None = None
+        self._trigger_poll_seconds: int | Callable[[ScheduledTask], int] | None = None
         # Where each event task's history pruning carries on; see _prune_event_runs.
         self._prune_lock = threading.Lock()
         self._prune_cursors: LRUCache[tuple[int, str], tuple[int, str]] = LRUCache(
@@ -1481,6 +1489,40 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 )
             rows = session.execute(stmt).scalars().all()
             return [_to_entity(r) for r in rows]
+
+    def list_owner_page(
+        self,
+        owner_user_id: str | None,
+        *,
+        after: tuple[int, str] | None = None,
+        limit: int = 100,
+        kinds: Collection[str] | None = None,
+    ) -> tuple[builtins.list[ScheduledTask], tuple[int, str] | None, int]:
+        """Page physical owner candidates, charging deleted rows to the scan budget."""
+        if not 1 <= limit <= 500:
+            raise ValueError("limit must be between 1 and 500")
+        stmt = select(SqlScheduledTask).where(
+            SqlScheduledTask.workspace_id == current_workspace_id(),
+            SqlScheduledTask.user_id == owner_user_id,
+        )
+        if kinds is not None:
+            stmt = stmt.where(
+                SqlScheduledTask.kind.in_(
+                    sorted(encode_scheduled_task_kind(kind) for kind in kinds)
+                )
+            )
+        if after is not None:
+            stmt = stmt.where(
+                self._cursor_after((SqlScheduledTask.created_at, SqlScheduledTask.id), after)
+            )
+        stmt = stmt.order_by(asc(SqlScheduledTask.created_at), asc(SqlScheduledTask.id)).limit(
+            limit
+        )
+        with self._session("list_owner_tasks_page") as session:
+            rows = session.execute(stmt).scalars().all()
+        cursor = (rows[-1].created_at, rows[-1].id) if len(rows) == limit else None
+        deleted = encode_scheduled_task_state("deleted")
+        return [_to_entity(row) for row in rows if row.state != deleted], cursor, len(rows)
 
     def list_for_agent(
         self, agent_id: str, *, after: str | None = None, limit: int = 100
@@ -2162,7 +2204,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         limit: int = 50,
         exclude_agent_ids: frozenset[str] = frozenset(),
     ) -> tuple[builtins.list[AutomationFailure], tuple[int, str] | None]:
-        """Bound discovery by the owner/task index, then read one indexed run/task."""
+        """Bound discovery by the owner/task index, then batch indexed newest-run reads."""
         if not 1 <= limit <= 100:
             raise ValueError("limit must be between 1 and 100")
         with self._session("list_inbox_failures") as session:
@@ -2193,18 +2235,35 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             ).all()
             page = tasks[:limit]
             cursor = (page[-1].created_at, page[-1].id) if len(tasks) > limit else None
+            # Filter after paging to bound scans even through deleted/rotated owners
+            # and timers, whose missed wakes belong to their sessions, not the Inbox.
+            page = [
+                task
+                for task in page
+                if task.user_id == owner_user_id
+                and task.kind != _TIMER_KIND
+                and task.state != encode_scheduled_task_state("deleted")
+                and (not check_generation or task.account_generation == generation)
+            ]
+            if not page:
+                return [], cursor
+            # The task-page cap bounds the UNION to 100 indexed one-row reads.
+            newest_runs = {
+                run.scheduled_task_id: run
+                for run in session.execute(
+                    union_all(
+                        *(
+                            select(_newest_run(current_workspace_id(), task.id).subquery())
+                            for task in page
+                        )
+                    )
+                )
+            }
             failures = []
             for task in page:
-                # Filter after paging to bound scans even through deleted/rotated owners
-                # and timers, whose missed wakes belong to their sessions, not the Inbox.
-                if (
-                    task.user_id != owner_user_id
-                    or task.kind == _TIMER_KIND
-                    or task.state == encode_scheduled_task_state("deleted")
-                    or (check_generation and task.account_generation != generation)
-                ):
-                    continue
-                run = _latest_run(session, current_workspace_id(), task.id)
+                run = newest_runs.get(task.id)
+                if run is not None and _is_skipped_retry(run.status, run.trigger_kind):
+                    run = _latest_run(session, current_workspace_id(), task.id, newest=run)
                 if run is not None and (
                     run.status == encode_scheduled_task_run_status("failed")
                     and run.conversation_id is None
@@ -2638,7 +2697,9 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         ):
             # The scheduler picks a trigger's polls, so a saved trigger polls this soon,
             # though never past its schedule's next occurrence.
-            row.next_run_at = min(row.next_run_at, after + self._trigger_poll_seconds)
+            seconds = self._trigger_poll_seconds
+            delay = seconds(task) if callable(seconds) else seconds
+            row.next_run_at = min(row.next_run_at, after + delay)
         if row.next_run_at is None and row.state == encode_scheduled_task_state("active"):
             row.state = encode_scheduled_task_state("completed")
 
@@ -2646,11 +2707,15 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         """Select cursor maintenance before serving requests, using the app's release flag."""
         self._dispatch_enabled = enabled
 
-    def configure_trigger_polling(self, seconds: int | None) -> None:
+    def configure_trigger_polling(
+        self,
+        seconds: int | Callable[[ScheduledTask], int] | None,
+    ) -> None:
         """Set when a created, edited or resumed trigger automation first polls.
 
         The scheduler sets *seconds* when it picks trigger poll times itself; ``None``
-        keeps each trigger's saved schedule.
+        keeps each trigger's saved schedule. A callable is evaluated on each schedule refresh,
+        so creation, edits and resume use the current policy without restarting the store.
         """
         self._trigger_poll_seconds = seconds
 

@@ -615,3 +615,30 @@ async def test_receipt_expiry_publishes_its_persisted_error_without_failing_a_la
         await stream.aclose()
         await service.shutdown()
         logger.removeHandler(caplog.handler)
+
+
+def test_running_turn_heartbeats_keep_queued_input_alive_until_they_stop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [1000.0]
+    monkeypatch.setattr(pending_inputs, "_now", lambda: clock[0])
+    text = [{"type": "input_text", "text": "queued"}]
+    pending_inputs.record("conv", text)
+    clock[0] += pending_inputs._TTL_S + 1
+    queued = pending_inputs.record("conv", text)
+    pending_inputs.resolve("conv", pending_inputs.record("conv", text))
+    pending_inputs.mark_interrupted("conv", [pending_inputs.record("conv", text)])
+
+    def live_ids() -> list[str]:
+        return [entry["pending_id"] for entry in pending_inputs.snapshot_for("conv")]
+
+    heartbeat = {"type": "response.heartbeat"}
+    for _ in range(44):  # 660 s of heartbeats, past the TTL
+        clock[0] += 15
+        _record_native_input_lifecycle("conv", heartbeat)
+    assert live_ids() == [queued]
+    clock[0] += pending_inputs._TTL_S
+    assert live_ids() == [queued]
+    clock[0] += 1
+    _record_native_input_lifecycle("conv", heartbeat)
+    assert live_ids() == []

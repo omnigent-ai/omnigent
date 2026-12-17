@@ -41,8 +41,8 @@ from omnigent.git_providers import (
     resolve_remote,
 )
 from omnigent.host.identity_env import in_managed_sandbox
+from omnigent.runner import github_etag_reads, pr_reports
 from omnigent.runner import github_review_fields as review_fields
-from omnigent.runner import pr_reports
 from omnigent.runner.git_providers import (
     PR_DIFF_OBJECT,
     AccountMergeFacet,
@@ -156,6 +156,8 @@ def drop_panel_reads() -> None:
     global _panel_read_generation
     with _PANEL_READ_LOCK:
         _panel_read_generation += 1
+    # A write can change what no ETag probe sees, such as review requests.
+    github_etag_reads.forget_all()
 
 
 def _invalidates_panel_reads(function: Callable[_P, _T]) -> Callable[_P, _T]:
@@ -340,12 +342,14 @@ def _serving_facet(root: str, reference: PullRequestRef | None) -> PullRequestFa
 
 
 @contextmanager
-def github_read_budget_scope(stamp: object) -> Iterator[None]:
+def github_read_budget_scope(stamp: object, etag_reads: object = None) -> Iterator[None]:
     """Read GitHub in the block as the server's ``github_read_budget`` stamp says.
 
     :param stamp: The request's ``github_read_budget`` value: ``False`` (``"false"`` or
         ``"0"`` in a query string) turns it off; anything else, including an older server's
         missing value, leaves it on.
+    :param etag_reads: The request's ``github_etag_reads`` value, on only when stamped on
+        and with ``github_read_budget`` on; see :func:`github_etag_reads.scope`.
     """
     global _last_read_budget
     off = stamp is False or (isinstance(stamp, str) and stamp.strip().lower() in ("false", "0"))
@@ -353,7 +357,8 @@ def github_read_budget_scope(stamp: object) -> Iterator[None]:
         _last_read_budget = not off
     token = _GITHUB_READ_BUDGET.set(not off)
     try:
-        yield
+        with github_etag_reads.scope(False if off else etag_reads):
+            yield
     finally:
         _GITHUB_READ_BUDGET.reset(token)
 

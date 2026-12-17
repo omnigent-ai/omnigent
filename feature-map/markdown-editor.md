@@ -26,9 +26,9 @@ and the recording protocol for comparing revisions.
 - `offline`: unsaved edits remain guarded when the workspace cannot save.
 - `live-refresh`: an open file shows saves from other sessions and processes
   in place, keeping the caret; unsaved edits raise a conflict instead.
-- `large-files`: files above 256 KiB open in Preview, and Edit opens editable
-  source; files above 1 MiB open directly in source. Truncated files remain
-  read-only, with full-file download available.
+- `large-files`: Markdown up to 1 MiB opens in Edit, with the rich editor's
+  offscreen blocks skipping layout; files above 1 MiB open directly in source.
+  Truncated files stay read-only, with full-file download available.
 
 ## How to get to it (user POV)
 
@@ -39,8 +39,9 @@ and the recording protocol for comparing revisions.
 - `project-files`: open Markdown from a project's Files or a ticket's uploaded
   files to view Preview or Source and comment with project permissions. Document
   editing is deferred; project files never mount the rich-text or code editor.
-  Document links follow ordinary browser behavior. In-place file/comment links
-  and project comment permalinks are deferred to a follow-up.
+  Project document links and copied project comment links open the destination
+  in the same viewer. A later-page comment link follows bounded continuation
+  reads; Retry and Load more keep further pages reachable.
 - Desktop with `workspace_direct_access` on, for a host on another machine:
   the first file opened may ask, in a native dialog, to read that host's files
   over SSH. "Not now" keeps reading through the server.
@@ -267,12 +268,12 @@ instead of treating one comparison clip as complete feature verification.
 - Older clients can display a formatted comment on a plain literal copy.
   Refresh those tabs to load the source-map behavior; this display difference
   does not overwrite the comment's saved offsets.
-- The large-file limits use UTF-8 bytes, not JavaScript string length. Above
-  256 KiB the rich editor is unavailable regardless of the saved view preference:
-  the file opens in Preview (or source when Source is the saved preference, or a
-  comment link or line citation needs source), and Edit opens source for that
-  visit only, without changing the saved preference. Above 1 MiB, or when the
-  file is truncated, it opens in source with no Preview. The routing stays fixed
+- The large-file limits use UTF-8 bytes, not JavaScript string length. Up to
+  1 MiB Markdown opens in Edit regardless of the saved view preference, and a
+  Preview or Source pick applies to that visit only. Above 1 MiB it opens in source
+  with no mode picker; a comment link or line citation also opens source. Truncated
+  files open read-only in Edit when within 1 MiB, and in source (read-only) above it.
+  The routing stays fixed
   for that file visit so an autosave cannot replace an editor with newer unsaved
   edits. Reopen another file and return, or reload, to reassess. This is an
   initial-load guard, not a live cap on edits or external updates.
