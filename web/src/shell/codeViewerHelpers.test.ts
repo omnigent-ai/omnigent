@@ -2,6 +2,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 import {
   MAX_PREVIEW_MARKDOWN_BYTES,
   MAX_RICH_MARKDOWN_BYTES,
+  createLruCache,
   isMarkdownTooLargeForPreview,
   isMarkdownTooLargeForRichView,
   resolveFileViewMode,
@@ -12,6 +13,9 @@ import {
   getSelectionOffsets,
   indexToLine,
   getModelFormat,
+  hasNoTextDiff,
+  hasPreviewSourceToggle,
+  hasRichPreview,
   isBinaryPath,
   isImageFile,
   isModelFile,
@@ -122,6 +126,51 @@ describe("isBinaryPath", () => {
   it("treats extension-less paths as non-binary", () => {
     expect(isBinaryPath("Dockerfile")).toBe(false);
   });
+});
+
+describe("hasRichPreview", () => {
+  const chartsOn = { chartsEnabled: true };
+  it.each([
+    ["page.html", null],
+    ["analysis.ipynb", null],
+    ["rows.csv", null],
+    ["rows.parquet", null],
+    ["book.xlsx", null],
+    ["clip.mp4", null],
+    ["guide.pdf", null],
+    ["README.md", null],
+    ["logo.svg", null],
+    ["part.stl", null],
+    ["lib.so", null],
+    ["noext", "image/png"],
+    ["chart.vl.json", null],
+  ])("previews %s (content type %s)", (path, contentType) => {
+    expect(hasRichPreview(path, contentType, chartsOn)).toBe(true);
+  });
+
+  it.each(["src/a.ts", "notes.txt", "data.json"])("leaves %s as source text", (path) => {
+    expect(hasRichPreview(path, null, chartsOn)).toBe(false);
+  });
+
+  it("previews a Vega-Lite file only while charts are on", () => {
+    expect(hasRichPreview("chart.vl.json", null, { chartsEnabled: false })).toBe(false);
+  });
+});
+
+describe("hasPreviewSourceToggle", () => {
+  it.each(["page.html", "analysis.ipynb", "rows.csv", "rows.tsv"])(
+    "gives %s a Preview/Source toggle",
+    (path) => {
+      expect(hasPreviewSourceToggle(path, { chartsEnabled: false })).toBe(true);
+    },
+  );
+
+  it.each(["README.md", "guide.pdf", "book.xlsx", "clip.mp4", "src/a.ts"])(
+    "gives %s no Preview/Source toggle",
+    (path) => {
+      expect(hasPreviewSourceToggle(path, { chartsEnabled: true })).toBe(false);
+    },
+  );
 });
 
 describe("isNotebookPath", () => {
@@ -1001,6 +1050,7 @@ describe("getSelectionOffsets", () => {
 
 describe("large Markdown routing", () => {
   it.each([
+    ["markdown", "a".repeat(256 * 1024 + 1), false],
     ["markdown", "a".repeat(MAX_RICH_MARKDOWN_BYTES), false],
     ["markdown", "a".repeat(MAX_RICH_MARKDOWN_BYTES + 1), true],
     ["markdown", "é".repeat(MAX_RICH_MARKDOWN_BYTES / 2), false],
@@ -1033,25 +1083,33 @@ describe("resolveFileViewMode", () => {
 
   it.each([
     [{ preference: "editor" }, "editor"],
-    [{ preference: "preview" }, "preview"],
-    [{ preference: "source" }, "source"],
+    [{ preference: "preview" }, "editor"],
+    [{ preference: "source" }, "editor"],
+    [{ preference: "source", markdownVisitMode: "source" }, "source"],
+    [{ preference: "editor", markdownVisitMode: "preview" }, "preview"],
     [{ preference: "preview", deepLinkedComment: true }, "editor"],
     [{ preference: "editor", largeMarkdown: true }, "preview"],
     [{ preference: "preview", largeMarkdown: true }, "preview"],
-    [{ preference: "source", largeMarkdown: true }, "source"],
+    [{ preference: "source", largeMarkdown: true }, "preview"],
     [{ preference: "preview", largeMarkdown: true, deepLinkedComment: true }, "source"],
-    [{ preference: "editor", largeMarkdown: true, largeMarkdownVisitMode: "source" }, "source"],
+    [{ preference: "editor", largeMarkdown: true, markdownVisitMode: "source" }, "source"],
+    [{ preference: "editor", largeMarkdown: true, markdownVisitMode: "editor" }, "source"],
     [
       {
         preference: "source",
         largeMarkdown: true,
         deepLinkedComment: true,
-        largeMarkdownVisitMode: "preview",
+        markdownVisitMode: "preview",
       },
       "preview",
     ],
     [{ preference: "editor", lang: "html" }, "preview"],
     [{ preference: "source", lang: "html" }, "source"],
+    [{ preference: "preview", lang: "csv" }, "preview"],
+    [
+      { preference: "preview", lang: "csv", deepLinkedComment: true, previewHidesComments: true },
+      "source",
+    ],
     [{ preference: "editor", lang: "python", isPreviewable: false }, "source"],
   ] as const)("resolves %o to %s", (overrides, expected) => {
     expect(resolveFileViewMode({ ...base, ...overrides })).toBe(expected);
@@ -1065,5 +1123,59 @@ describe("hasRawHtmlNode", () => {
     [{ type: "root" }, false],
   ])("detects raw HTML in case %#", (tree, expected) => {
     expect(hasRawHtmlNode(tree)).toBe(expected);
+  });
+});
+
+describe("createLruCache", () => {
+  function setup(maxEntries: number, maxSize: number) {
+    const built: string[] = [];
+    const cache = createLruCache<string>(maxEntries, maxSize);
+    return {
+      built,
+      get: (key: string) =>
+        cache(key, () => {
+          built.push(key);
+          return key;
+        }),
+    };
+  }
+
+  it("evicts the least recently used entry past the entry cap", () => {
+    const { built, get } = setup(2, 100);
+    ["a", "b", "a", "c", "a", "c"].forEach(get);
+    expect(built).toEqual(["a", "b", "c"]);
+    get("b");
+    expect(built).toEqual(["a", "b", "c", "b"]);
+  });
+
+  it("keeps total key length within the size cap, and builds oversized or failing keys uncached", () => {
+    const { built, get } = setup(10, 10);
+    ["aaaaaa", "bbbbbb", "bbbbbb", "aaaaaa"].forEach(get);
+    expect(built).toEqual(["aaaaaa", "bbbbbb", "aaaaaa"]);
+    get("x".repeat(11));
+    get("x".repeat(11));
+    get("aaaaaa");
+    expect(built).toHaveLength(5);
+    const cache = createLruCache<string>(2, 10);
+    expect(() =>
+      cache("k", () => {
+        throw new Error("boom");
+      }),
+    ).toThrow("boom");
+    expect(cache("k", () => "built")).toBe("built");
+    expect(cache("k", () => "again")).toBe("built");
+  });
+});
+
+describe("hasNoTextDiff", () => {
+  it.each(["logo.png", "logo.svg", "report.pdf", "clip.mov", "part.stl", "archive.zip"])(
+    "has no text diff for %s",
+    (path) => {
+      expect(hasNoTextDiff(path)).toBe(true);
+    },
+  );
+
+  it.each(["src/app.ts", "README.md", "config.json"])("diffs %s as text", (path) => {
+    expect(hasNoTextDiff(path)).toBe(false);
   });
 });

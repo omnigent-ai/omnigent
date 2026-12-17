@@ -8,6 +8,7 @@ import {
   parseSystemMessage,
   stripAutomationContext,
   AUTOMATION_CONTEXT_NOTE,
+  EARLIER_AUTOMATION_CONTEXT_NOTES,
 } from "./systemMessage";
 
 describe("isClaudeAgentMessageContent", () => {
@@ -80,6 +81,14 @@ describe("isClaudeAgentMessageContent", () => {
 });
 
 describe("parseSystemMessage", () => {
+  it("recognizes the automatic continuation notice", () => {
+    expect(parseSystemMessage("[System: session resumed]\nContinue existing work.")).toEqual({
+      kind: "session_resumed",
+      label: "Session resumed",
+      body: "Continue existing work.",
+    });
+  });
+
   it("returns null for plain user text", () => {
     expect(parseSystemMessage("hello world")).toBeNull();
     expect(parseSystemMessage("[note: not a system message]")).toBeNull();
@@ -154,9 +163,10 @@ describe("parseSystemMessage", () => {
     });
   });
 
-  it("classifies sub-agent wake notices separately from generic system rows", () => {
+  // Both runtime notice shapes must keep automatic wake rows hidden.
+  it.each(["1 result", "results"])("classifies a %s wake as a sub-agent notice", (waiting) => {
     const r = parseSystemMessage(
-      "[System: sub-agent claude_code/joke-programming finished (completed) — 1 result waiting in inbox. Call sys_read_inbox to collect.]",
+      `[System: sub-agent claude_code/joke-programming finished (completed) — ${waiting} waiting in inbox. Call sys_read_inbox to collect.]`,
     );
 
     expect(r).toEqual({
@@ -205,6 +215,47 @@ describe("parseSystemMessage", () => {
     expect(parseSystemMessage("can you handle [Request interrupted by user]?")).toBeNull();
     expect(parseSystemMessage("[Request interrupted by user?]")).toBeNull();
   });
+
+  it("parses a fired reminder with a title", () => {
+    const r = parseSystemMessage(
+      "[Reminder: Check CI on PR #123 — set for 2026-11-12 23:00 UTC]\nCheck whether CI passed.",
+    );
+    expect(r).toEqual({
+      kind: "reminder",
+      label: "Reminder",
+      body: "Check whether CI passed.",
+      reminderAt: Date.parse("2026-11-12T23:00:00Z") / 1000,
+      reminderTitle: "Check CI on PR #123",
+    });
+  });
+
+  it("parses a legacy untitled reminder header", () => {
+    const r = parseSystemMessage(
+      "[Reminder set for 2026-11-12 23:00 UTC]\nCheck whether CI passed.",
+    );
+    expect(r).toEqual({
+      kind: "reminder",
+      label: "Reminder",
+      body: "Check whether CI passed.",
+      reminderAt: Date.parse("2026-11-12T23:00:00Z") / 1000,
+    });
+  });
+
+  it("keeps a reminder whose message spans many lines intact", () => {
+    const r = parseSystemMessage(
+      "[Reminder: Check CI — set for 2026-11-12 23:00 UTC]\nline one\nline two",
+    );
+    expect(r?.body).toBe("line one\nline two");
+  });
+
+  it("does not misclassify a user quoting or varying the reminder header", () => {
+    expect(
+      parseSystemMessage("what does [Reminder set for 2026-11-12 23:00 UTC] mean?"),
+    ).toBeNull();
+    expect(parseSystemMessage("[Reminder set for 2026-11-12 23:00:00 UTC]")).toBeNull();
+    expect(parseSystemMessage("[Reminder: no time here]")).toBeNull();
+    expect(parseSystemMessage("[Reminder set for 2026-11-12 23:00 PST]")).toBeNull();
+  });
 });
 
 describe("isSystemUserContent", () => {
@@ -212,6 +263,14 @@ describe("isSystemUserContent", () => {
 
   it("flags a [System: …] marker as a system (non-turn) message", () => {
     expect(isSystemUserContent(text("[System: timer t1 fired]"))).toBe(true);
+  });
+
+  it("flags a fired reminder as a system (non-turn) message", () => {
+    expect(
+      isSystemUserContent(
+        text("[Reminder: Check CI — set for 2026-11-12 23:00 UTC]\nCheck whether CI passed."),
+      ),
+    ).toBe(true);
   });
 
   it("treats a plain user message as a real turn", () => {
@@ -327,4 +386,30 @@ describe("stripAutomationContext", () => {
       ).toBe("Review the changes.");
     },
   );
+
+  it.each(["Run time", "Scheduled occurrence time"])(
+    "strips the canonical note with %s",
+    (label) => {
+      const timed = (line: string) =>
+        `Review the changes.\n\n${AUTOMATION_CONTEXT_NOTE.replace(
+          "<omnigent-automation-context>\n",
+          `<omnigent-automation-context>\n${line}\n`,
+        )}`;
+      expect(
+        stripAutomationContext(timed(`${label}: 2026-11-17T06:03:34Z (Unix time 1794895414).`)),
+      ).toBe("Review the changes.");
+      for (const line of [
+        `${label}: soon.`,
+        `${label}: 2026-11-17T06:03:34Z (Unix time 1794895414). Also`,
+      ]) {
+        expect(stripAutomationContext(timed(line))).toBe(timed(line));
+      }
+    },
+  );
+
+  it("strips the note an earlier server sent", () => {
+    for (const note of EARLIER_AUTOMATION_CONTEXT_NOTES) {
+      expect(stripAutomationContext(`Review the changes.\n\n${note}`)).toBe("Review the changes.");
+    }
+  });
 });

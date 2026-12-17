@@ -1,0 +1,389 @@
+import {
+  useInfiniteQuery,
+  useQueryClient,
+  type InfiniteData,
+  type QueryClient,
+} from "@tanstack/react-query";
+import { useCallback, useEffect, useState } from "react";
+import { showToast } from "@/components/ui/toast";
+import { withBasePath } from "@/lib/basePath";
+import { getOmnigentHostGeneration, getOmnigentServerIdentity } from "@/lib/host";
+import {
+  OPEN_SUGGESTION_STATUSES,
+  PROACTIVE_INBOX_QUERY_ROOT,
+  applySuggestionUpdate,
+  listSuggestions,
+  locateSuggestion,
+  markAllSuggestionsRead,
+  reconcileMarkAllRead,
+  reconcileSuggestion,
+  updateSuggestion,
+  type MarkReadBatchResult,
+  type SuggestionPage,
+  type SuggestionStatus,
+  type SuggestionUpdate,
+  type SuggestionUpdateResult,
+} from "@/lib/proactiveInbox";
+import { useRebasePath } from "@/lib/routing";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { useViewerId } from "./useViewerId";
+
+type Pages = InfiniteData<SuggestionPage, string | null>;
+
+/**
+ * In-flight update state for one query scope, shared by every instance of the
+ * hook on the client (the Inbox page and the sidebar badge), so a poll that
+ * lands mid-update reads the same overlay everywhere.
+ *
+ * The query cache holds only what the server has sent. Pending updates are
+ * applied once, at render time, over whatever the cache holds, so a page
+ * fetched mid-update and an optimistic view can never both move a total.
+ */
+interface ScopeState {
+  /** The latest update per item whose PATCH has not settled. */
+  pending: Map<string, SuggestionUpdate>;
+  inFlight: number;
+  /**
+   * PATCHes go out one at a time, in the order the viewer made them. Each reply
+   * carries the viewer's whole unread total, so replies for different items
+   * must land in request order too, or an older total overwrites a newer one.
+   */
+  chain: Promise<unknown>;
+  /**
+   * Items the viewer resolved here, until their PATCH settles; a read or unread
+   * mark queued behind the resolution must not reopen them.
+   */
+  resolved: Set<string>;
+  /**
+   * The status the server last agreed to for each pending item, so a list
+   * whose loaded pages never reach the item still moves its total the same way.
+   */
+  confirmed: Map<string, SuggestionStatus>;
+  /**
+   * Each cached list's data version when a pending item's first change was
+   * made. A list still on that version shows the state before the change; one
+   * fetched since, or first loaded since, was served while the change was in
+   * flight or after it applied, and when the item is absent from it its total
+   * already reflects the move. A later page whose loaded pages never reach the
+   * item may still predate the server's commit; its total then stays one high
+   * until the PATCH settles and writes the server's count. Cards are unaffected.
+   */
+  started: Map<string, Map<string, number>>;
+  /**
+   * Where one agent's Mark all as read left off, keyed by agent id, when it
+   * stopped before the oldest item. That run skips other agents' unread items
+   * without marking them, so restarting from the newest would read the same
+   * batches again on every click. A run for every agent marks all it reads, so
+   * it always starts from the newest and keeps no cursor.
+   */
+  markAllCursors: Map<string, string>;
+  /** Instances to re-render when the overlay changes. */
+  listeners: Set<() => void>;
+}
+
+const scopes = new WeakMap<QueryClient, Map<string, ScopeState>>();
+
+/** Most server batches one Mark all as read runs; each reads up to 100 unread items. */
+export const MARK_ALL_READ_BATCHES = 20;
+
+/** How a Mark all as read ended: all marked, stopped at the batch cap, or a request failed. */
+export type MarkAllReadOutcome = "done" | "partial" | "failed";
+
+function scopeState(queryClient: QueryClient, scopeKeyText: string): ScopeState {
+  let byKey = scopes.get(queryClient);
+  if (!byKey) {
+    byKey = new Map();
+    scopes.set(queryClient, byKey);
+  }
+  let state = byKey.get(scopeKeyText);
+  if (!state) {
+    state = {
+      pending: new Map(),
+      inFlight: 0,
+      chain: Promise.resolve(),
+      resolved: new Set(),
+      confirmed: new Map(),
+      started: new Map(),
+      markAllCursors: new Map(),
+      listeners: new Set(),
+    };
+    byKey.set(scopeKeyText, state);
+  }
+  return state;
+}
+
+/** Each cached list's data version, keyed by its query key. */
+function dataVersions(queryClient: QueryClient, key: readonly unknown[]): Map<string, number> {
+  const versions = new Map<string, number>();
+  for (const query of queryClient.getQueryCache().findAll({ queryKey: key })) {
+    versions.set(JSON.stringify(query.queryKey), query.state.dataUpdatedAt);
+  }
+  return versions;
+}
+
+/**
+ * After a reply rewrites cached lists, keep each other queued item's lists
+ * marked as predating its change: requests run one at a time, so the reply's
+ * total does not include changes still waiting behind it.
+ */
+function carryStartedVersions(
+  scope: ScopeState,
+  before: Map<string, number>,
+  after: Map<string, number>,
+  exceptId?: string,
+): void {
+  for (const [other, versions] of scope.started) {
+    if (other === exceptId) continue;
+    for (const [list, version] of versions) {
+      const rewritten = after.get(list);
+      if (version === before.get(list) && rewritten !== undefined) versions.set(list, rewritten);
+    }
+  }
+}
+
+/** The item's status in whichever cached list holds it, if any. */
+function cachedStatus(
+  queryClient: QueryClient,
+  key: readonly unknown[],
+  id: string,
+): SuggestionStatus | undefined {
+  for (const [, data] of queryClient.getQueriesData<Pages>({ queryKey: key })) {
+    const place = data ? locateSuggestion(data.pages, id) : null;
+    if (place) return place.item.status;
+  }
+  return undefined;
+}
+
+/**
+ * Agent-posted suggestions for the Inbox, when the server offers agent Inbox items.
+ *
+ * Updates show at once and stay overlaid on every fetched page until their
+ * PATCH settles; the server's reply, with the viewer's unread total after the
+ * change, then goes into the cache. When the PATCH fails the overlay simply
+ * lifts and the cached state shows again.
+ *
+ * :param identityReady: Whether the viewer is known yet.
+ * :param statuses: Which statuses to list, e.g. only `"unread"` for the Unread tab.
+ */
+export function useProactiveInbox(
+  identityReady: boolean,
+  statuses: readonly SuggestionStatus[] = OPEN_SUGGESTION_STATUSES,
+) {
+  const info = useServerInfo();
+  const viewerId = useViewerId();
+  const rebasePath = useRebasePath();
+  const queryClient = useQueryClient();
+  const scopeKey = [
+    PROACTIVE_INBOX_QUERY_ROOT,
+    getOmnigentServerIdentity() ?? `mount:${getOmnigentHostGeneration()}`,
+    withBasePath(rebasePath("/")),
+    viewerId,
+  ];
+  const scopeKeyText = JSON.stringify(scopeKey);
+  const enabled = identityReady && info !== "loading" && info.inbox_items_available === true;
+  const query = useInfiniteQuery({
+    queryKey: [...scopeKey, [...statuses]],
+    queryFn: ({ pageParam }) => listSuggestions(pageParam, statuses),
+    initialPageParam: null as string | null,
+    getNextPageParam: (page) => page.nextCursor ?? undefined,
+    enabled,
+    staleTime: 60_000,
+    refetchOnWindowFocus: true,
+    refetchInterval: 60_000,
+    retry: 1,
+  });
+  useEffect(() => {
+    if (!enabled) return;
+    // Electron can stay visible when another app is focused. React Query's
+    // visibility-based focus manager alone would miss the return to its window.
+    const onFocus = () => {
+      if (document.visibilityState !== "visible") return;
+      void queryClient.invalidateQueries(
+        { queryKey: JSON.parse(scopeKeyText) as unknown[] },
+        { cancelRefetch: false },
+      );
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [enabled, queryClient, scopeKeyText]);
+
+  const state = scopeState(queryClient, scopeKeyText);
+  const [, setPendingVersion] = useState(0);
+  useEffect(() => {
+    const rerender = () => setPendingVersion((v) => v + 1);
+    state.listeners.add(rerender);
+    return () => {
+      state.listeners.delete(rerender);
+    };
+  }, [state]);
+
+  /**
+   * Apply *change* to one suggestion. Resolves to whether the server accepted
+   * it, once its PATCH has settled, so a caller can keep its own view of the
+   * item until then. A failed PATCH shows a toast unless *onError* takes it,
+   * so a bulk caller can report many failures once.
+   */
+  const update = useCallback(
+    (
+      id: string,
+      change: SuggestionUpdate,
+      { onError }: { onError?: () => void } = {},
+    ): Promise<boolean> => {
+      const scope = scopeState(queryClient, scopeKeyText);
+      const notify = () => scope.listeners.forEach((listener) => listener());
+      if ("status" in change && scope.resolved.has(id)) return Promise.resolve(false);
+      if ("resolution" in change) {
+        if (change.resolution === "none") scope.resolved.delete(id);
+        else scope.resolved.add(id);
+      }
+      const key = JSON.parse(scopeKeyText) as unknown[];
+      // The first unconfirmed change on an item records what the server last
+      // agreed to and each list's data version; later changes build on that.
+      if (!scope.started.has(id)) {
+        const known = cachedStatus(queryClient, key, id);
+        if (known) scope.confirmed.set(id, known);
+        scope.started.set(id, dataVersions(queryClient, key));
+      }
+      scope.pending.set(id, change);
+      scope.inFlight += 1;
+      notify();
+      void queryClient.cancelQueries({ queryKey: key });
+      const request: Promise<boolean> = scope.chain
+        .then(async () => {
+          let saved: SuggestionUpdateResult | null = null;
+          try {
+            saved = await updateSuggestion(id, change);
+          } catch {
+            if ("resolution" in change && change.resolution !== "none") {
+              scope.resolved.delete(id);
+            }
+            if (onError) onError();
+            else showToast("Couldn’t save your response to this suggestion. Try again.");
+          }
+          // A fetch that started while the PATCH was in flight may carry the old
+          // status; drop it, then write the server's reply before releasing the overlay.
+          await queryClient.cancelQueries({ queryKey: key });
+          if (saved) {
+            const reply = saved;
+            const before = dataVersions(queryClient, key);
+            queryClient.setQueriesData<Pages>({ queryKey: key }, (data) =>
+              data ? { ...data, pages: reconcileSuggestion(data.pages, reply) } : data,
+            );
+            scope.confirmed.set(id, reply.item.status);
+            carryStartedVersions(scope, before, dataVersions(queryClient, key), id);
+          }
+          return saved !== null;
+        })
+        .finally(() => {
+          if (scope.pending.get(id) === change) {
+            scope.pending.delete(id);
+            scope.confirmed.delete(id);
+            scope.started.delete(id);
+            scope.resolved.delete(id);
+          }
+          scope.inFlight -= 1;
+          notify();
+          if (scope.inFlight === 0) void queryClient.invalidateQueries({ queryKey: key });
+        });
+      scope.chain = request;
+      return request;
+    },
+    [queryClient, scopeKeyText],
+  );
+
+  /**
+   * Mark all unread suggestions read, or only *agentId*'s, one bounded server
+   * batch at a time. It waits behind any update in flight, like they wait for
+   * each other. Resolves to `"done"`, `"partial"` when it stopped after
+   * {@link MARK_ALL_READ_BATCHES} batches, or `"failed"`; the caller reports it.
+   * An agent's run that stops early leaves its cursor for that agent's next run.
+   * A run picked up that way still has to start over from the newest once it
+   * reaches the oldest, since items above the cursor may have turned unread
+   * since; only a pass from the newest to the oldest reports `"done"`.
+   */
+  const markAllRead = useCallback(
+    (agentId: string | null): Promise<MarkAllReadOutcome> => {
+      const scope = scopeState(queryClient, scopeKeyText);
+      const key = JSON.parse(scopeKeyText) as unknown[];
+      scope.inFlight += 1;
+      void queryClient.cancelQueries({ queryKey: key });
+      const applyBatch = (reply: MarkReadBatchResult) => {
+        const before = dataVersions(queryClient, key);
+        queryClient.setQueriesData<Pages>({ queryKey: key }, (data) =>
+          data ? { ...data, pages: reconcileMarkAllRead(data.pages, reply) } : data,
+        );
+        // A change queued behind this batch builds on the status the server
+        // now holds, so lists that never loaded the item move their total right.
+        for (const id of reply.markedIds) {
+          if (scope.confirmed.has(id)) scope.confirmed.set(id, "read");
+        }
+        carryStartedVersions(scope, before, dataVersions(queryClient, key));
+      };
+      const request: Promise<MarkAllReadOutcome> = scope.chain
+        .then(async () => {
+          let cursor = agentId === null ? null : (scope.markAllCursors.get(agentId) ?? null);
+          let resumed = cursor !== null;
+          for (let batch = 0; batch < MARK_ALL_READ_BATCHES; batch += 1) {
+            let reply: MarkReadBatchResult;
+            try {
+              // oxlint-disable-next-line no-await-in-loop -- Each batch starts at the cursor the one before returned.
+              reply = await markAllSuggestionsRead(agentId, cursor);
+            } catch {
+              // The caller reports the failure; the refetch below restores the list.
+              return "failed";
+            }
+            // oxlint-disable-next-line no-await-in-loop -- Drop a fetch that may predate this batch.
+            await queryClient.cancelQueries({ queryKey: key });
+            applyBatch(reply);
+            cursor = reply.nextCursor;
+            if (agentId !== null) {
+              if (cursor === null) scope.markAllCursors.delete(agentId);
+              else scope.markAllCursors.set(agentId, cursor);
+            }
+            if (cursor === null) {
+              if (!resumed) return "done";
+              resumed = false;
+            }
+          }
+          return "partial";
+        })
+        .finally(() => {
+          scope.inFlight -= 1;
+          scope.listeners.forEach((listener) => listener());
+          if (scope.inFlight === 0) void queryClient.invalidateQueries({ queryKey: key });
+        });
+      scope.chain = request;
+      return request;
+    },
+    [queryClient, scopeKeyText],
+  );
+
+  let pages = query.data?.pages ?? [];
+  // Move each pending change onto the cached totals once; see ScopeState.started.
+  const ownKeyText = JSON.stringify([...scopeKey, [...statuses]]);
+  for (const [id, change] of state.pending) {
+    const stale = state.started.get(id)?.get(ownKeyText) === query.dataUpdatedAt;
+    pages = applySuggestionUpdate(pages, id, change, stale ? state.confirmed.get(id) : undefined);
+  }
+  const first = pages[0];
+  const listedStatuses = new Set(statuses);
+  return {
+    enabled,
+    // A read mark keeps an item in the cache; only list the statuses asked for.
+    items: enabled
+      ? pages.flatMap((page) => page.data).filter((item) => listedStatuses.has(item.status))
+      : [],
+    unreadCount: enabled ? (first?.unreadCount ?? 0) : 0,
+    unreadCountCapped: enabled && first?.unreadCountCapped === true,
+    isLoading: enabled && query.isLoading,
+    isError: enabled && query.isError,
+    hasNextPage: enabled && query.hasNextPage,
+    isFetchingNextPage: query.isFetchingNextPage,
+    fetchNextPage: query.fetchNextPage,
+    refetch: query.refetch,
+    update,
+    /** Whether {@link markAllRead} is available; older servers mark one item at a time. */
+    canMarkAllRead: enabled && info.inbox_mark_all_read === true,
+    markAllRead,
+  };
+}

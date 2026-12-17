@@ -74,8 +74,10 @@ import { useProjects, type Conversation, type ProjectSummary } from "@/hooks/use
 import { useHosts } from "@/hooks/useHosts";
 import { useViewerId } from "@/hooks/useViewerId";
 import { useOmnigentAnalytics } from "@/lib/analytics";
+import { useProjectKanbanEnabled } from "@/lib/projectKanbanPreferences";
 import { useNavigate, useSearchParams } from "@/lib/routing";
 import { cn } from "@/lib/utils";
+import { projectLeadLandingPath } from "@/projectHome/projectHomeNavigation";
 import { NewProjectButton } from "@/shell/NewProjectButton";
 import { ProjectRowIcon } from "@/shell/ProjectPicker";
 
@@ -151,6 +153,7 @@ function CanvasControls({
 
 function CanvasSurface({ selectedSessionId }: { selectedSessionId?: string | null }) {
   const navigate = useNavigate();
+  const projectKanban = useProjectKanbanEnabled();
   const [searchParams, setSearchParams] = useSearchParams();
   const { trackClick } = useOmnigentAnalytics();
   const { fitView, getViewport, setViewport } = useReactFlow();
@@ -630,9 +633,12 @@ function CanvasSurface({ selectedSessionId }: { selectedSessionId?: string | nul
         </div>
         <NewProjectButton
           hostId={defaultProjectHostId}
+          hosts={hosts}
           hostsLoading={hostsLoading}
-          onCreated={(name) => {
-            pendingProjectNameRef.current = name;
+          onCreated={(name, { id, factory, leadSessionId }) => {
+            const path = factory && projectLeadLandingPath(name, id, leadSessionId, projectKanban);
+            if (path) void navigate(path);
+            else pendingProjectNameRef.current = name;
           }}
         />
       </nav>
