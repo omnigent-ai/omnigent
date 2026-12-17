@@ -85,20 +85,17 @@ def retain_routes(routes: list[BaseRoute], keep: Callable[[Any], bool]) -> None:
     are, included ones as the prefix-applied views of ``iter_effective_routes``
     (markers nest, so each view's path carries every include prefix between
     this list and the endpoint). Subtrees that lose routes are re-served from
-    list-isolated clones behind fresh markers, so the retained list serves
-    exactly the routes ``keep`` accepts — like the flat-list filtering older
-    fastapi allowed at the same spots — without two hazards of editing the
-    original routers in place: module-level routers (``DEBUG_ROUTERS``,
-    shared fixtures) would lose routes for every later app in this process,
-    and a marker's cached candidates — keyed on a SUM of nested router
-    versions that pruning can leave unchanged (fastapi routing.py:1660-1683,
-    2645-2656) — would keep dispatching the dropped routes. fastapi itself
-    constructs fresh markers exactly this way when it flattens a parent
-    (fastapi routing.py:1675-1679).
-
-    ``keep`` judges each include marker independently and by route-object
-    identity, so a route included under two prefixes stays served wherever
-    ``keep`` accepts its view under that prefix.
+    list-isolated clones behind fresh include markers, so the retained list
+    serves exactly the routes ``keep`` accepts, like the flat-list filtering
+    older fastapi allowed at the same spots. The two invariants that make the
+    clone-and-fresh-marker shape load-bearing: the original routers must stay
+    untouched, because module-level routers are shared with every later app
+    built in this process; and a surviving marker's cached flattened view must
+    never outlive a prune, which in-place edits cannot guarantee. Acceptance
+    is by route-object identity — a route exposed twice under one marker's
+    subtree stays served under both exposures if ``keep`` accepts either
+    view — so predicates should key on route identity, or on a path that
+    names one route; per-prefix filtering is not expressible.
     """
     retained: list[BaseRoute] = []
     for route in routes:
@@ -124,9 +121,8 @@ def retain_routes(routes: list[BaseRoute], keep: Callable[[Any], bool]) -> None:
 def _fresh_marker(marker: Any, original_router: Any) -> Any:
     """A fresh include marker of ``marker``'s kind, serving ``original_router``.
 
-    Constructed the way fastapi itself builds child branches when it flattens
-    a parent (fastapi routing.py:1675-1679). A fresh instance starts with empty
-    candidate caches, so no view from before a prune can survive one.
+    A fresh instance starts with empty candidate caches, so no view from
+    before a prune can survive one.
     """
     constructor = cast(Any, type(marker))
     return constructor(original_router=original_router, include_context=marker.include_context)
@@ -137,10 +133,10 @@ def _pruned_clone(router: Any, kept_ids: set[int]) -> Any | None:
 
     The clone shares the immutable route objects but owns fresh route lists
     and include markers, so serving from it reaches neither the original
-    router (see ``retain_routes``) nor any marker cache predating the prune.
-    Returns ``None`` when nothing survives the prune. ``_low_priority_routes``
-    and ``_frontend_routes`` stay shared and unfiltered — keep() never sees
-    them; omnigent registers no frontend routes today.
+    router (see ``retain_routes``) nor a marker cache predating the prune.
+    Returns ``None`` when nothing survives. ``_low_priority_routes`` and
+    ``_frontend_routes`` stay shared and unfiltered; omnigent registers no
+    frontend routes today.
     """
     clone = copy.copy(router)
     retained: list[BaseRoute] = []

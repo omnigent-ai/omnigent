@@ -31,6 +31,7 @@ from omnigent.planes.routes import (
 from omnigent.server import app as app_module
 from omnigent.server import session_live_state
 from omnigent.server.auth import LEVEL_OWNER
+from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store import ConversationStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
@@ -195,7 +196,19 @@ async def test_plane_route_mounting(
     SqlAlchemyFactorySettingsStore(db_uri).update(
         project.id, actor_user_id=ALICE, changes={"enabled": True}
     )
-    seeded = SqlAlchemyConversationStore(db_uri).create_conversation(title="Plane sample")
+    agents = SqlAlchemyAgentStore(db_uri)
+    agent_id = uuid.uuid4().hex
+    agents.create(
+        agent_id=agent_id, name="plane-sample-agent", bundle_location=f"{agent_id}/bundle"
+    )
+    seeded = SqlAlchemyConversationStore(db_uri).create_conversation(
+        title="Plane sample", agent_id=agent_id
+    )
+    # Grant the requester ownership so a 404 can only come from the pruned
+    # route, never from the handler hiding an inaccessible session.
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user(ALICE)
+    permissions.grant(ALICE, seeded.id, LEVEL_OWNER)
     app = plane_app(plane)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
@@ -218,11 +231,12 @@ async def test_plane_route_mounting(
             assert updated.json()["enabled"] is False
         sessions = await client.get("/v1/sessions", headers=AS_ALICE)
         assert sessions.status_code == (404 if plane == "project" else 200), sessions.text
-        if plane == "project":
-            # The project plane's dropped-route sample: a session read that is
-            # not in the served-now set 404s over HTTP, not just in the list.
-            session_read = await client.get(f"/v1/sessions/{seeded.id}", headers=AS_ALICE)
-            assert session_read.status_code == 404, session_read.text
+        # The dropped-route sample over HTTP, with a positive control: the
+        # same owned-session read 404s on the project plane (a session read
+        # outside the served-now set) but succeeds on the session plane, so
+        # the 404 proves the pruning, not a missing grant.
+        session_read = await client.get(f"/v1/sessions/{seeded.id}", headers=AS_ALICE)
+        assert session_read.status_code == (404 if plane == "project" else 200), session_read.text
     routes = {(path, method) for path, methods, _ in _routes(app) for method in methods}
     recorded = record_route_planes(app.routes)
     if plane == "project":

@@ -1501,20 +1501,15 @@ def _effective_route_views(app: FastAPI) -> Sequence[Any]:
     """The app's routes flattened to prefix-applied views, cached between mutations.
 
     fastapi 0.162 hides included routes behind markers, so the audit
-    middleware needs the flattened view, and rebuilding it per request
-    dominated the middleware's cost — hence the cache on ``app.state``.
-    The key is an epoch plus the route-list length: the epoch is bumped by
-    every direct ``routes`` list edit (the plane filter, the session-plane
-    stub insert) and once at the end of ``create_app``, where every
-    production route change happens; the length catches the fastapi-native
-    appends (``add_api_route``, ``include_router``, ``mount``, ...) an
-    O(1) check can see without walking fastapi's per-marker routes-version
-    — that walk was itself ~40% of the steady-state cost, and its version
-    sums can stay unchanged across in-place edits anyway (see
-    ``retain_routes``). Code that edits routes on a served app beyond a
-    plain append must call ``_bump_route_views_epoch``. On older fastapi
-    the route list already is the effective view, so the live list is
-    returned uncached — a cache there would hide later-added routes.
+    middleware needs the flattened view, and rebuilding it per request is
+    too costly — hence the cache on ``app.state``. The key is an epoch plus
+    the route-list length: the length catches fastapi-native appends
+    (``add_api_route``, ``include_router``, ``mount``) with an O(1) check;
+    the epoch is the explicit invalidation every non-append route edit
+    must bump — production edits routes only inside ``create_app``, which
+    ends with a bump, and the plane filter bumps at its direct list edits.
+    On older fastapi the route list already is the effective view, so the
+    live list is returned uncached.
     """
     router = app.router
     if not hasattr(router, "_get_routes_version"):

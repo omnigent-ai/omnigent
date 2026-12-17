@@ -707,19 +707,14 @@ async def test_middleware_route_label_keeps_path_converters() -> None:
     """Metric route labels keep converter suffixes on included routes.
 
     A ``{path:path}`` route served through an included router (a marker on
-    fastapi 0.162) is read through different halves of the original-route /
-    prefix-applied-view pair by the metric label (post-routing) and the audit
-    start row (pre-routing) — both must keep the ``:path`` converter and agree.
+    fastapi 0.162) is read through the original-route / prefix-applied-view
+    pair by the post-routing label; the recorder's state must keep the
+    ``:path`` converter, as the pre-routing audit row does (pinned separately
+    in the audit middleware tests).
     """
     from fastapi import APIRouter
-    from starlette.requests import Request
 
-    from omnigent.server.app import _HttpMetricsMiddleware, _resolve_audit_route
-
-    captured: list[str] = []
-
-    def spy(method: str, route: str) -> None:
-        captured.append(route)
+    from omnigent.server.app import _HttpMetricsMiddleware
 
     files = APIRouter()
 
@@ -730,7 +725,6 @@ async def test_middleware_route_label_keeps_path_converters() -> None:
     inner = FastAPI()
     inner.include_router(files, prefix="/v1/sessions/{session_id}")
     metrics = ServerPerformanceMetrics()
-    metrics.record_route = spy  # type: ignore[method-assign]
     # add_middleware, as production wires it: the middleware must see the
     # FastAPI scope (with "app") that routing sets up.
     inner.add_middleware(
@@ -747,17 +741,7 @@ async def test_middleware_route_label_keeps_path_converters() -> None:
     assert response.status_code == 200, response.text
 
     expected = "/v1/sessions/{session_id}/files/{relative_path:path}"
-    assert captured == [expected]
-    scope: Scope = {
-        "type": "http",
-        "method": "GET",
-        "path": "/v1/sessions/conv123/files/a/b.txt",
-        "headers": [],
-        "app": inner,
-        "router": inner.router,
-    }
-    _operation, start_template, _session_id = _resolve_audit_route(Request(scope))
-    assert start_template == expected
+    assert metrics.route_counts() == {f"GET {expected}": 1}
 
 
 def test_otel_publisher_emits_snapshot_values_and_counter_deltas() -> None:

@@ -13,7 +13,7 @@ from PIL import Image
 
 from omnigent.factory import files
 from omnigent.mcp_selection import FACTORY_MCP_SELECTION, selected_mcp_spec
-from omnigent.planes.routes import retain_routes
+from omnigent.planes.routes import iter_effective_routes, retain_routes, route_identity
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runner.tool_dispatch import _execute_file_tool, build_native_relay_tool_schemas
 from omnigent.server.auth import LEVEL_READ
@@ -349,14 +349,14 @@ async def test_older_server_refuses_image_upload_without_saving(
     headers = _from_agent(db_uri, ALICE)
     # Simulate an older server without the upload endpoint. The route lives in
     # an included router (one marker per router on fastapi 0.162), so prune via
-    # retain_routes rather than a top-level list filter.
-    retain_routes(
-        app.router.routes,
-        lambda route: (
-            getattr(route, "path", "")
-            != "/v1/projects/{project_id}/tickets/{ticket_id}/attachments/images/v1"
-        ),
-    )
+    # retain_routes rather than a top-level list filter — with an identity
+    # predicate, since retain_routes judges routes by object identity.
+    dropped = {
+        route_identity(route)
+        for route in iter_effective_routes(app.router.routes)
+        if route.path == "/v1/projects/{project_id}/tickets/{ticket_id}/attachments/images/v1"
+    }
+    retain_routes(app.router.routes, lambda route: route_identity(route) not in dropped)
     (tmp_path / "capture.txt").write_bytes(_image())
     result = await _send(client, headers, tmp_path, project_id, ticket_id)
     assert result.startswith("Error:") and "does not support agent image uploads" in result, result
