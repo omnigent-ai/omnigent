@@ -212,9 +212,10 @@ class SqlAgent(OmnigentBase):
         column existed (an unowned session-scoped agent is admin-only to
         mutate).
     :param project_id: The project a project-scoped agent belongs to, or
-        ``None`` for a personal or server agent. Only Factory code uses it, and
-        some databases don't have the column yet, so ordinary agent queries
-        must never name it. The column is deferred: agent reads don't select
+        ``None`` for a personal or server agent. Some databases don't have the
+        column yet, so agent queries name it only under the Factory gate, which
+        promises it exists: Factory code, and the personal listing's project
+        filter. The column is deferred: agent reads don't select
         it, Factory code loads it with ``undefer``, and reading it without
         loading it raises an error instead of running another query. It has no
         default, and ``evaluates_none()`` leaves it out of an INSERT when it

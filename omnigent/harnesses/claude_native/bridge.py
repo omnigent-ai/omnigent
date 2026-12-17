@@ -129,6 +129,19 @@ CLAUDE_FRAMEWORK_CONTEXT_FILE = "pending_framework_context.txt"
 CLAUDE_FRAMEWORK_CONTEXT_PROMPT_FILE = "pending_framework_context.prompt"
 CLAUDE_STARTUP_CONTEXT_FILE = "startup_context.txt"
 CLAUDE_STARTUP_PROMPT_FILE = "startup_prompt.txt"
+CLAUDE_INSTRUCTIONS_UPDATE_FILE = "instructions_update.txt"
+CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE = "startup_instructions_update.txt"
+
+
+def write_instructions_update(bridge_dir: Path, text: str) -> None:
+    """Transport composed project guidance to the next prompt hook."""
+    _write_private_file(bridge_dir / CLAUDE_INSTRUCTIONS_UPDATE_FILE, text)
+
+
+def write_startup_instructions_update(bridge_dir: Path, text: str) -> None:
+    """Replace the persistent project update without changing other startup context."""
+    _write_private_file(bridge_dir / CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE, text)
+
 
 _logger = logging.getLogger(__name__)
 _INJECTION_CANCEL_EVENT: ContextVar[threading.Event | None] = ContextVar(
@@ -2032,6 +2045,8 @@ def prepare_bridge_dir(
         # breaks approval routing on reattach/rebind. ``build_hook_settings``
         # rewrites it on cold launch.
         for filename in (
+            CLAUDE_INSTRUCTIONS_UPDATE_FILE,
+            CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE,
             _SERVER_FILE,
             _STATE_FILE,
             _HOOKS_FILE,
@@ -2059,6 +2074,10 @@ def prune_orphaned_bridge_dirs() -> int:
     :returns: The number of orphaned bridge dirs removed.
     """
     return native_bridge_common.prune_orphaned_dirs(_BRIDGE_ROOT)
+
+
+# Claude Code stops offering its fullscreen renderer once it has been shown this many times.
+_CLAUDE_FULLSCREEN_UPSELL_MAX_SHOWS = 3
 
 
 def claude_global_config_path(
@@ -2117,8 +2136,9 @@ def ensure_claude_workspace_trusted(
     per-directory "Do you trust the files in this folder?" dialog gated
     by ``projects["<abs cwd>"].hasTrustDialogAccepted``, an "Adding a new
     directory" question (2.1.326+) for each ``--add-dir`` gated by the same
-    key, and a "Make auto mode your default permission mode?" question gated
-    by ``hasSeenAutoDefaultNudge``. None fires a
+    key, a "Make auto mode your default permission mode?" question gated
+    by ``hasSeenAutoDefaultNudge``, and a "Try the new fullscreen renderer?"
+    offer gated by ``fullscreenUpsellSeenCount``. None fires a
     ``PermissionRequest`` hook, so on a host-spawned (web-UI-driven)
     session there is nobody at the terminal to answer them: Claude hangs
     and the web UI shows nothing. This is acute with
@@ -2189,6 +2209,12 @@ def ensure_claude_workspace_trusted(
     # user's own settings pin another default. Declining it sets only this key.
     if data.get("hasSeenAutoDefaultNudge") is not True:
         data["hasSeenAutoDefaultNudge"] = True
+        changed = True
+    # "Try the new fullscreen renderer?" startup offer. Its "Not now" raises the
+    # seen count to the cap, which also keeps the classic renderer Omnigent reads.
+    seen_count = data.get("fullscreenUpsellSeenCount")
+    if not isinstance(seen_count, int) or seen_count < _CLAUDE_FULLSCREEN_UPSELL_MAX_SHOWS:
+        data["fullscreenUpsellSeenCount"] = _CLAUDE_FULLSCREEN_UPSELL_MAX_SHOWS
         changed = True
 
     # Per-directory trust gate. Claude keys its ``projects`` map by the
@@ -2780,6 +2806,7 @@ def build_hook_settings(
     for subcommand, filename in (
         ("framework-context", CLAUDE_FRAMEWORK_CONTEXT_FILE),
         ("startup-context", CLAUDE_STARTUP_CONTEXT_FILE),
+        ("instructions-update", CLAUDE_INSTRUCTIONS_UPDATE_FILE),
     ):
         context_parts = [
             python,
@@ -2792,13 +2819,19 @@ def build_hook_settings(
         ]
         # Read context inside the terminal sandbox; absent files need no Python.
         context_file = shlex.quote(str(bridge_dir / filename))
-        context_hooks[subcommand] = {
-            "type": "command",
-            "command": (
-                f"if [ ! -e {context_file} ]; then cat >/dev/null; exit 0; fi; "
-                f"{_python_hook_command(context_parts)} 2>> {observer_stderr}"
-            ),
-        }
+        missing_context = f"[ ! -e {context_file} ]"
+        if subcommand == "startup-context":
+            project_file = shlex.quote(str(bridge_dir / CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE))
+            missing_context += f" && [ ! -e {project_file} ]"
+        command_text = (
+            f"if {missing_context}; then cat >/dev/null; exit 0; fi; "
+            f"{_python_hook_command(context_parts)} 2>> {observer_stderr}"
+        )
+        if subcommand == "instructions-update":
+            # Advisory: an older hook installed under a live Claude rejects this subcommand,
+            # and exit 2 would block the prompt, so a failure here never does.
+            command_text += " || :"
+        context_hooks[subcommand] = {"type": "command", "command": command_text}
     session_start_hook = {
         "type": "command",
         "command": command,
@@ -2827,7 +2860,15 @@ def build_hook_settings(
         # (web-UI message via tmux send-keys, or direct keystrokes
         # into the embedded terminal). The transcript forwarder
         # translates it into ``session.status: running``.
-        "UserPromptSubmit": [{"hooks": [hook, context_hooks["framework-context"]]}],
+        "UserPromptSubmit": [
+            {
+                "hooks": [
+                    hook,
+                    context_hooks["framework-context"],
+                    context_hooks["instructions-update"],
+                ]
+            }
+        ],
         # ``TaskCreated`` fires when Claude creates a new native task
         # (shown with ``□`` in the TUI). The payload carries ``task_id``
         # and ``task_subject``; the forwarder converts all current tasks

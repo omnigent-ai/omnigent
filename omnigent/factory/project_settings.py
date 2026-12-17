@@ -37,6 +37,7 @@ from omnigent.db.db_models import (
     SqlProject,
     SqlProjectIdentity,
     SqlProjectTicket,
+    SqlProjectTicketEvent,
     current_workspace_id,
 )
 from omnigent.db.envelope_rows import flush_envelope_rows, get_envelope_row
@@ -86,6 +87,8 @@ from omnigent.factory.stages import (
 )
 from omnigent.factory.ticket_store import (
     EventActor,
+    TicketEvent,
+    flushed_event,
     lock_stage_tickets,
     move_locked_ticket,
     parse_id,
@@ -778,6 +781,7 @@ class SqlAlchemyFactorySettingsStore:
         moves: Mapping[str, str],
         actor_level: int | None = None,
         authority: FactoryAuthority | None = None,
+        recorded: list[TicketEvent] | None = None,
     ) -> Stages | None:
         """Replace the project's stages with *document*, moving removed stages' tickets.
 
@@ -790,6 +794,8 @@ class SqlAlchemyFactorySettingsStore:
         describes.
         The owner may edit stages; anyone else needs *actor_level* to satisfy the
         ``stages`` level in :data:`NON_OWNER_SETTINGS`, EDIT.
+
+        *recorded*, when given, receives the ``updated`` events of the committed moves.
 
         :returns: The new stages, or ``None`` when the project doesn't exist.
         :raises OmnigentError: ``FORBIDDEN`` when the actor may not edit stages;
@@ -806,6 +812,8 @@ class SqlAlchemyFactorySettingsStore:
         writer = authority.user_id if authority is not None else actor.user_id
 
         def write(session: Session) -> Stages | None:
+            # A retried transaction starts over.
+            moved_rows: list[SqlProjectTicketEvent] = []
             found.clear()
             require_active_account(session, writer)
             row = session.get(
@@ -849,7 +857,7 @@ class SqlAlchemyFactorySettingsStore:
                     )
             for stage_id, ticket in moving:
                 target = change.moves[stage_id]
-                move_locked_ticket(
+                moved_row = move_locked_ticket(
                     session,
                     ticket,
                     target.id,
@@ -863,6 +871,8 @@ class SqlAlchemyFactorySettingsStore:
                     actor=actor,
                     session_ids=self._session_ids,
                 )
+                if moved_row is not None:
+                    moved_rows.append(moved_row)
             settings[STAGES_SETTING] = change.stages.document()
             # Outside the document, which an older server's format-1 reader must still parse.
             outcomes = change.stages.outcomes()
@@ -877,9 +887,14 @@ class SqlAlchemyFactorySettingsStore:
                     row.config = encoded
                     row.updated_at = now_epoch()
             flush_envelope_rows(session)
+            # The flush gives each new event its workspace, which the push's checks need.
+            committed_events[:] = [flushed_event(row, self._session_ids) for row in moved_rows]
             return change.stages
 
+        committed_events: list[TicketEvent] = []
         stages = run_write_transaction(self._session, "update_factory_stages", write)
+        if recorded is not None:
+            recorded.extend(committed_events)
         if stages is not None:
             log_stored_redactions(project_id, found)
         return stages

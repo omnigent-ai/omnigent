@@ -36,7 +36,12 @@ from omnigent.mcp_selection import (
     MCP_SELECTION_PREFIX,
     selected_mcp_spec,
 )
-from omnigent.memory_availability import MEMORY_HEADER, MEMORY_SEARCH_HEADER
+from omnigent.memory_availability import (
+    MEMORY_HEADER,
+    MEMORY_OPT_OUT_HEADER,
+    MEMORY_PREFERENCE_HEADER,
+    MEMORY_SEARCH_HEADER,
+)
 from omnigent.native.native_coding_agents import native_coding_agent_for_agent_name
 from omnigent.policies.registry import LOCAL_SINGLE_USER_HEADER, POLICY_MODULES_HEADER
 from omnigent.runner.identity import (
@@ -71,7 +76,11 @@ from omnigent.server.bundles import (
 )
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.host_registry import HostRegistry
-from omnigent.server.permissions import check_session_access, session_owner_id
+from omnigent.server.permissions import (
+    check_session_access,
+    session_memory_owner_id,
+    session_owner_id,
+)
 from omnigent.server.routes._auth_helpers import (
     can_mutate_session_agent as _can_mutate_session_agent,
 )
@@ -120,6 +129,7 @@ from omnigent.server.schemas import (
 )
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
+from omnigent.stores.conversation_store import BoundedSessionOwner
 from omnigent.stores.permission_store import PermissionStore
 
 # User-Agent products of Omnigent clients that read bundles as written (see agent/contents).
@@ -451,16 +461,45 @@ def register_agent_routes(
             bundle_bytes = await asyncio.to_thread(
                 bundle_without_tool_groups, bundle_bytes, frozenset(unknown_groups)
             )
+        memory_available = getattr(request.app.state, "memory_available", None)
+        memory_on = memory_available is not None and memory_available()
+        memory_backend_on = memory_on
+        settings_store = getattr(request.app.state, "user_settings_store", None)
         owner_lookup: list[str | None] = []
+        memory_owner_lookup: list[BoundedSessionOwner] = []
 
         async def session_owner() -> str | None:
-            # One lookup shared by the per-user gates below.
             if not owner_lookup:
-                owner_lookup.append(
-                    await asyncio.to_thread(
+                bounded_owner = None
+                if memory_on and settings_store is not None and permission_store is not None:
+                    if not memory_owner_lookup:
+                        try:
+                            memory_owner_lookup.append(
+                                await asyncio.to_thread(
+                                    session_memory_owner_id, conversation_store, conv
+                                )
+                            )
+                        except Exception:
+                            _logger.warning(
+                                "Bounded memory owner lookup failed for session %s",
+                                session_id,
+                                exc_info=True,
+                            )
+                            memory_owner_lookup.append(
+                                BoundedSessionOwner(user_id=None, complete=False)
+                            )
+                    if memory_owner_lookup:
+                        bounded_owner = memory_owner_lookup[0]
+                owner = (
+                    bounded_owner.user_id
+                    if bounded_owner is not None
+                    and bounded_owner.complete
+                    and bounded_owner.user_id is not None
+                    else await asyncio.to_thread(
                         session_owner_id, conversation_store, permission_store, conv
                     )
                 )
+                owner_lookup.append(owner)
             return owner_lookup[0]
 
         selection_headers = {}
@@ -498,13 +537,49 @@ def register_agent_routes(
         selection_headers[SPACES_HEADER] = (
             "1" if spaces_available is not None and spaces_available() else "0"
         )
-        memory_available = getattr(request.app.state, "memory_available", None)
-        selection_headers[MEMORY_HEADER] = (
-            "1" if memory_available is not None and memory_available() else "0"
-        )
+        memory_opted_out = False
+        preference_on = False
+        if memory_on and settings_store is not None:
+            try:
+                preference_on = True
+                if permission_store is not None:
+                    if not memory_owner_lookup:
+                        memory_owner_lookup.append(
+                            await asyncio.to_thread(
+                                session_memory_owner_id, conversation_store, conv
+                            )
+                        )
+                    bounded_owner = memory_owner_lookup[0]
+                    if not bounded_owner.complete or bounded_owner.user_id is None:
+                        memory_opted_out = True
+                    else:
+                        memory_opted_out = not await asyncio.to_thread(
+                            settings_store.get_managed_memory_enabled,
+                            user_id=bounded_owner.user_id,
+                        )
+                else:
+                    memory_opted_out = not await asyncio.to_thread(
+                        settings_store.get_managed_memory_enabled, user_id=None
+                    )
+            except Exception:
+                _logger.warning(
+                    "Memory preference check failed for session %s; disabling memory",
+                    session_id,
+                    exc_info=True,
+                )
+                # Do not fall back to native memory when the user's choice is unknown.
+                memory_opted_out = True
+            memory_on = not memory_opted_out
+        selection_headers[MEMORY_OPT_OUT_HEADER] = "1" if memory_opted_out else "0"
+        selection_headers[MEMORY_PREFERENCE_HEADER] = "1" if preference_on else "0"
+        selection_headers[MEMORY_HEADER] = "1" if memory_on else "0"
         memory_search_available = getattr(request.app.state, "memory_search_available", None)
         selection_headers[MEMORY_SEARCH_HEADER] = (
-            "1" if memory_search_available is not None and memory_search_available() else "0"
+            "1"
+            if memory_backend_on
+            and memory_search_available is not None
+            and memory_search_available()
+            else "0"
         )
         return Response(
             content=bundle_bytes,

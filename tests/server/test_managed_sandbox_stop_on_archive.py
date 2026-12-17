@@ -85,15 +85,22 @@ async def _stop(fake, host_store, conversations, conv, **deployment) -> bool:
     )
 
 
-async def test_stops_the_sandbox_of_its_only_session_and_the_next_message_resumes_it(db_uri):
+@pytest.mark.parametrize("session_hook", [False, True], ids=["legacy", "session-aware"])
+async def test_stops_the_sandbox_of_its_only_session_and_the_next_message_resumes_it(
+    db_uri, monkeypatch, session_hook
+):
     fake, host_store, conversations, conv = await _archived_session_on_a_sandbox(db_uri)
     sandbox_id = host_store.get_host(conv.host_id).sandbox_id
+    session_ids: list[str] = []
+    if session_hook:
+        monkeypatch.setattr(fake, "set_session_id", session_ids.append, raising=False)
 
     assert await _stop(fake, host_store, conversations, conv) is True
+    assert session_ids == ([conv.id] if session_hook else [])
     assert fake.stopped == [sandbox_id] and fake.terminated == []
     # The host row stays, so an unarchived session's next message wakes it.
     host_store.set_offline(conv.host_id)
-    await resume_managed_host(conv.host_id, host_store, _deployment(fake))
+    await resume_managed_host(conv.host_id, host_store, _deployment(fake), session_id=conv.id)
     assert fake.resumed == [sandbox_id]
 
 

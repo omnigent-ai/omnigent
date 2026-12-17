@@ -13,7 +13,7 @@ import posixpath
 import re
 import tarfile
 import time
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, asynccontextmanager, suppress
 from dataclasses import dataclass
 from functools import partial
@@ -36,13 +36,12 @@ from starlette._utils import get_route_path
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.responses import Response
-from starlette.routing import Match, Mount, Route
+from starlette.routing import Match, Route
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from omnigent._platform import resolve_repo_symlink
 from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
 from omnigent.db.account_authority import account_authority_scope
-from omnigent.db.db_models import InvalidUuidError
 from omnigent.db.envelope import EnvelopeCipherUnavailableError, EnvelopeDecodeError
 from omnigent.db.utils import shared_read_scope
 from omnigent.debug_logging import (
@@ -66,8 +65,6 @@ from omnigent.errors import (
     OmnigentError,
     RateLimitedError,
     WrongReplicaError,
-    is_cancelled_rpc_error,
-    is_permission_denied_rpc_error,
 )
 from omnigent.extensions import ExtensionPluginState
 from omnigent.extensions.assets import (
@@ -90,6 +87,7 @@ from omnigent.harness_plugins import (
     native_provider_for_key,
 )
 from omnigent.host.launch_audit import request_client_audit_attributes
+from omnigent.planes.routes import iter_effective_routes
 from omnigent.resources import examples as _examples_resources
 from omnigent.resources import proactive as _proactive_resources
 from omnigent.runner.chrome_browser_profile import (
@@ -144,6 +142,7 @@ from omnigent.server.feature_flags import (
     serve_feature_flags,
 )
 from omnigent.server.fork_environment_instructions import ForkEnvironmentInstructionsProvider
+from omnigent.server.known_errors import known_exception_error
 from omnigent.server.managed_hosts import ManagedSandboxDeployment
 from omnigent.server.managed_sandbox_reaper import ManagedSandboxReaper
 from omnigent.server.mcp_gateway import McpGatewayBackend
@@ -600,6 +599,7 @@ class ServerInfoResponse(BaseModel):
     sibling_other_project_standalone: bool = False
     # ``/v1/memory`` is mounted and enabled; the runner offers the memory_* tools only then.
     memory: bool = False
+    memory_search: bool = False
     branding: BrandingInfo
     picker: PickerInfo = PickerInfo()
 
@@ -967,6 +967,35 @@ def _session_id_from_request(request: Request) -> str | None:
     return match.group(1) if match else None
 
 
+# A 422 audit row names each rejected field by its location and pydantic's built-in
+# error type, not by the rejected value. Integer indices become "*" and any part that
+# isn't identifier-shaped "?"; an identifier-shaped dictionary key is kept as sent.
+_VALIDATION_AUDIT_MAX_ERRORS = 8
+_VALIDATION_AUDIT_MAX_DEPTH = 12
+_VALIDATION_AUDIT_PART_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+
+
+def _validation_audit_part(part: object) -> str:
+    if isinstance(part, int):
+        return "*"
+    if isinstance(part, str) and _VALIDATION_AUDIT_PART_RE.fullmatch(part):
+        return part
+    return "?"
+
+
+def _validation_audit_errors(errors: Sequence[Any]) -> str:
+    """``loc.path:error_type`` for the first few validation errors, ``;``-joined."""
+    entries = []
+    for error in errors[:_VALIDATION_AUDIT_MAX_ERRORS]:
+        if not isinstance(error, Mapping):
+            continue
+        loc = error.get("loc")
+        parts = tuple(loc)[:_VALIDATION_AUDIT_MAX_DEPTH] if isinstance(loc, (list, tuple)) else ()
+        path = ".".join(_validation_audit_part(part) for part in parts) or "?"
+        entries.append(f"{path}:{_validation_audit_part(error.get('type'))}")
+    return ";".join(entries)
+
+
 def _error_audit_extra(
     request: Request,
     *,
@@ -984,7 +1013,9 @@ def _error_audit_extra(
     route = request.scope.get("route")
     operation = getattr(route, "name", None) or "unmatched"
     attributes.setdefault("method", request.method)
-    attributes.setdefault("route", getattr(route, "path", None) or "<unmatched>")
+    # Include prefixes are missing from scope["route"].path on fastapi 0.162
+    # (see _matched_route_path); the audit row keeps the full template.
+    attributes.setdefault("route", _matched_route_path(request) or "<unmatched>")
     request_id = getattr(request.state, "audit_request_id", None)
     if isinstance(request_id, str):
         attributes.setdefault("request_id", request_id)
@@ -1419,6 +1450,41 @@ class _HttpMetricsMiddleware:
             )
 
 
+def _matched_route_path(request: Request) -> str | None:
+    """The matched route's path template, include prefixes applied, or ``None``.
+
+    fastapi 0.162 serves included routers through their original route objects,
+    so for those ``scope["route"].path`` lacks the ``include_router(prefix=...)``
+    prefix; the prefix-applied view rides the request as the effective route
+    context (``scope["fastapi"]["effective_route_context"]``, set by fastapi's
+    ``_IncludedRouter._handle_selected``). Older fastapi flattened includes, so
+    there ``scope["route"].path`` already carries the prefix. Any route exposing
+    a path template counts — websocket routes included — so error audits name
+    them rather than ``<unmatched>``.
+    """
+    route = request.scope.get("route")
+    route_path = getattr(route, "path", None)
+    if not isinstance(route_path, str):
+        return None
+    fastapi_scope = request.scope.get("fastapi")
+    effective = (
+        fastapi_scope.get("effective_route_context") if isinstance(fastapi_scope, dict) else None
+    )
+    if getattr(effective, "original_route", None) is route:
+        # Trust the prefix-applied view only when it describes this very route;
+        # read its ``path`` — the template with converters intact, e.g.
+        # ``{relative_path:path}``, so pre-routing audit rows, post-routing
+        # rows and metric labels agree — from the context's starlette copy
+        # first (plain routes and mounts under an include carry their template
+        # only there), then the context's own field.
+        return (
+            getattr(getattr(effective, "starlette_route", None), "path", None)
+            or getattr(effective, "path", None)
+            or route_path
+        )
+    return route_path
+
+
 def request_route_template_for_metrics(request: Request) -> str:
     """
     Return the low-cardinality route template for metrics attributes.
@@ -1431,10 +1497,44 @@ def request_route_template_for_metrics(request: Request) -> str:
     :returns: Route template such as ``"/v1/sessions/{session_id}"``,
         or ``"<unmatched>"`` if no matched route is available.
     """
-    route = request.scope.get("route")
-    if isinstance(route, Route | Mount):
-        return route.path
-    return _UNMATCHED_ROUTE_TEMPLATE
+    return _matched_route_path(request) or _UNMATCHED_ROUTE_TEMPLATE
+
+
+def _effective_route_views(app: FastAPI) -> Sequence[Any]:
+    """The app's routes flattened to prefix-applied views, cached between mutations.
+
+    fastapi 0.162 hides included routes behind markers, so the audit
+    middleware needs the flattened view, and rebuilding it per request is
+    too costly — hence the cache on ``app.state``. The key is an epoch plus
+    the route-list length: the length catches fastapi-native appends
+    (``add_api_route``, ``include_router``, ``mount``) with an O(1) check;
+    the epoch is the explicit invalidation every non-append route edit
+    must bump — production edits routes only inside ``create_app``, which
+    ends with a bump, and the plane filter bumps at its direct list edits.
+    On older fastapi the route list already is the effective view, so the
+    live list is returned uncached.
+    """
+    router = app.router
+    if not hasattr(router, "_get_routes_version"):
+        return router.routes
+    key = (getattr(app.state, "_route_views_epoch", 0), len(router.routes))
+    cached = getattr(app.state, "_effective_route_views", None)
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    views = tuple(iter_effective_routes(router.routes))
+    app.state._effective_route_views = (key, views)
+    return views
+
+
+def _bump_route_views_epoch(app: FastAPI) -> None:
+    """Invalidate the cached effective-route views after a route change.
+
+    Called after direct ``routes`` list edits, and once at the end of
+    ``create_app``; code that changes a served app's routes beyond a plain
+    append must call it too, or the audit middleware keeps matching the
+    old view.
+    """
+    app.state._route_views_epoch = getattr(app.state, "_route_views_epoch", 0) + 1
 
 
 def _resolve_audit_route(request: Request) -> tuple[str, str, str | None]:
@@ -1451,11 +1551,16 @@ def _resolve_audit_route(request: Request) -> tuple[str, str, str | None]:
     """
     route_path = get_route_path(request.scope)
     standard_route_types = (Route, APIRoute)
-    for route in request.app.router.routes:
+    for route in _effective_route_views(request.app):
         try:
             # Standard misses need neither a child scope nor another routed-path read.
-            # Custom route types retain their own matching behavior.
-            if type(route) in standard_route_types and route.path_regex.match(route_path) is None:
+            # Custom route types retain their own matching behavior. Included
+            # routes arrive as prefix-applied views (see iter_effective_routes)
+            # whose wrapped type is the original route's.
+            if (
+                type(getattr(route, "route", route)) in standard_route_types
+                and route.path_regex.match(route_path) is None
+            ):
                 continue
             match, child_scope = route.matches(request.scope)
         except Exception:  # noqa: BLE001 — route matching must never fail a request
@@ -3209,6 +3314,7 @@ def create_app(
                 build_on_fire,
                 build_on_missed,
                 build_run_now,
+                build_session_awaits_answer,
                 build_session_busy,
             )
 
@@ -3266,6 +3372,7 @@ def create_app(
                         build_busy_until(fire_deps) if dispatch_hooks.on_fire is None else None
                     ),
                     session_busy=build_session_busy(fire_deps),
+                    session_awaits_answer=build_session_awaits_answer(fire_deps),
                     groups_events=dispatch_hooks.groups_events,
                     poll_seconds=dispatch_config.poll_seconds,
                     renewal_seconds=dispatch_config.renewal_seconds,
@@ -3541,6 +3648,7 @@ def create_app(
     app.state.background_title_coordinator = background_title_coordinator
     app.state.host_registry = host_registry
     app.state.host_sharded = host_sharded
+    app.state.user_settings_store = user_settings_store
     from omnigent.db.db_models import current_workspace_id
     from omnigent.planes.api import TurnDelivery, TurnDeliveryRequest
     from omnigent.planes.inprocess import InProcessSessionEvents, InProcessTurnDelivery
@@ -3758,6 +3866,14 @@ def create_app(
     app.state.factory_forwarded_caps_enabled = lambda: app.state.feature_flags.enabled_for(
         Feature.FACTORY_FORWARDED_TURN_CAPS, None
     )
+    # The personal agent listing filters project agents out in SQL, but only
+    # while Factory is on for the owner whose agents it reads: resolved live
+    # and per owner, the same gate Factory's own runtime reads — never a
+    # "might be enabled" answer, which would run the listing's orphan
+    # recovery for owners Factory is off for. Recovery rides the same gate,
+    # since only a filtered listing can hide an agent whose project is
+    # already gone.
+    agent_store.set_factory_available(factory_enabled_for)
     # Factory's stores open lazily, only once a gated path asks for them.
     app.state.factory = (
         FactoryRuntime(
@@ -4267,6 +4383,12 @@ def create_app(
             error_impact=exc.impact.value,
             error_phase=exc.phase.value,
         )
+        # An import rejected before its stream starts (host offline, unreachable, ...)
+        # is a 4xx whose only specific signal is the import code in the body; record it
+        # too.
+        import_code = exc.fields.get("import_code")
+        if isinstance(import_code, str):
+            add_audit_attrs(import_code=import_code)
         if exc.code in {ErrorCode.RUNNER_UNAVAILABLE, ErrorCode.SANDBOX_STARTING}:
             # A session state, not a fault: the user's machine is asleep, the
             # host disconnected or the sandbox is still starting, and clients
@@ -4331,10 +4453,12 @@ def create_app(
                     error_phase=exc.phase.value,
                 ),
             )
+        # ``fields`` only add to the error object: ``code``/``message`` keep the
+        # shape every existing client parses.
         error: dict[str, Any] = (
-            _wrong_replica_error_body(request, exc)
+            {**exc.fields, **_wrong_replica_error_body(request, exc)}
             if isinstance(exc, WrongReplicaError)
-            else {"code": exc.code, "message": exc.message}
+            else {**exc.fields, "code": exc.code, "message": exc.message}
         )
         if getattr(exc, "details", None):
             error["details"] = exc.details
@@ -4371,6 +4495,11 @@ def create_app(
             error_impact=ErrorImpact.BENIGN.value,
             error_phase=ErrorPhase.REQUEST.value,
         )
+        errors = exc.errors()
+        add_audit_attrs(
+            validation_error_count=str(len(errors)),
+            validation_errors=_validation_audit_errors(errors),
+        )
         return await request_validation_exception_handler(request, exc)
 
     @app.exception_handler(ConversationNotFoundError)
@@ -4392,12 +4521,14 @@ def create_app(
         :param exc: The store's not-found error.
         :returns: A 404 JSON response with the ``not_found`` code.
         """
+        not_found = known_exception_error(exc, request.url.path)
+        assert not_found is not None  # a missing conversation is always mapped
         add_audit_attrs(
-            code=str(ErrorCode.NOT_FOUND),
-            http_status="404",
-            error_category=ErrorCategory.USER.value,
-            error_impact=ErrorImpact.BENIGN.value,
-            error_phase=ErrorPhase.REQUEST.value,
+            code=str(not_found.code),
+            http_status=str(not_found.http_status),
+            error_category=not_found.category.value,
+            error_impact=not_found.impact.value,
+            error_phase=not_found.phase.value,
         )
         # Keep a trace: usually a caller referencing a deleted row, but this
         # branch would otherwise mask a server-side id-threading defect. The
@@ -4409,13 +4540,13 @@ def create_app(
             extra=_error_audit_extra(
                 request,
                 phase="not_found",
-                code=str(ErrorCode.NOT_FOUND),
-                http_status="404",
+                code=str(not_found.code),
+                http_status=str(not_found.http_status),
             ),
         )
         return JSONResponse(
-            status_code=404,
-            content={"error": {"code": ErrorCode.NOT_FOUND, "message": "Not found."}},
+            status_code=not_found.http_status,
+            content={"error": {"code": not_found.code, "message": not_found.message}},
         )
 
     @app.exception_handler(EnvelopeCipherUnavailableError)
@@ -4423,17 +4554,10 @@ def create_app(
     async def _handle_envelope_error(
         request: Request, exc: EnvelopeCipherUnavailableError | EnvelopeDecodeError
     ) -> JSONResponse:
-        unavailable = isinstance(exc, EnvelopeCipherUnavailableError)
-        code = (
-            ErrorCode.STORAGE_UNAVAILABLE if unavailable else ErrorCode.STORED_CONTENT_UNREADABLE
-        )
-        message = (
-            "Stored content is temporarily unavailable."
-            if unavailable
-            else "Stored content could not be read."
-        )
-        response = await _handle_omnigent_error(request, OmnigentError(message, code=code))
-        if unavailable:
+        error = known_exception_error(exc, request.url.path)
+        assert error is not None  # every envelope failure is mapped
+        response = await _handle_omnigent_error(request, error)
+        if error.code == ErrorCode.STORAGE_UNAVAILABLE:
             response.headers["Retry-After"] = "1"
         return response
 
@@ -4459,23 +4583,24 @@ def create_app(
         """
         if isinstance(exc.orig, EnvelopeCipherUnavailableError | EnvelopeDecodeError):
             return await _handle_envelope_error(request, exc.orig)
-        if isinstance(exc.orig, InvalidUuidError):
+        malformed_id = known_exception_error(exc, request.url.path)
+        if malformed_id is not None:
             # A malformed id is caller-side input (a value no row can ever
             # address), not a human referencing a real-but-gone one.
             add_audit_attrs(
-                code=str(ErrorCode.NOT_FOUND),
-                http_status="404",
-                error_category=ErrorCategory.USER.value,
-                error_impact=ErrorImpact.BENIGN.value,
-                error_phase=ErrorPhase.REQUEST.value,
+                code=str(malformed_id.code),
+                http_status=str(malformed_id.http_status),
+                error_category=malformed_id.category.value,
+                error_impact=malformed_id.impact.value,
+                error_phase=malformed_id.phase.value,
             )
             # Keep a trace: a malformed id is usually a client bug, but this
             # branch would otherwise mask a server-side id-generation defect
             # as a routine 404.
             _logger.debug("Malformed id mapped to 404: %s", exc.orig)
             return JSONResponse(
-                status_code=404,
-                content={"error": {"code": ErrorCode.NOT_FOUND, "message": "Not found."}},
+                status_code=malformed_id.http_status,
+                content={"error": {"code": malformed_id.code, "message": malformed_id.message}},
             )
         _logger.error(
             "Database error: %s",
@@ -4514,15 +4639,13 @@ def create_app(
         :param exc: The unhandled exception.
         :returns: A 500 JSON response with ``internal_error`` code.
         """
-        if is_cancelled_rpc_error(exc):
+        known = known_exception_error(exc, request.url.path)
+        if known is not None and known.code == ErrorCode.UPSTREAM_CANCELLED:
             # A peer-cancelled backing call (upstream teardown/restart) is an
             # expected, retryable condition, not a fault: attribute it as
             # transient upstream at WARNING — keeping the ERROR stream for real
             # 500s — and answer with the coded 499 via the standard handler.
-            cancelled = OmnigentError(
-                "The backing service cancelled the call; please retry.",
-                code=ErrorCode.UPSTREAM_CANCELLED,
-            )
+            cancelled = known
             _logger.warning(
                 "Upstream call cancelled by its peer: %s",
                 exc,
@@ -4539,16 +4662,11 @@ def create_app(
                 ),
             )
             return await _handle_omnigent_error(request, cancelled)
-        if is_permission_denied_rpc_error(exc):
+        if known is not None and known.code == ErrorCode.UPSTREAM_PERMISSION_DENIED:
             # An upstream PERMISSION_DENIED (e.g. a proxied workspace-hierarchy
             # 403) is an access outcome, not a fault: answer the coded 403 naming
             # the resource instead of an unhandled 500 on every client retry.
-            denied = OmnigentError(
-                f"Access to {request.url.path} was denied by a backing "
-                "service. Verify you still have access to the underlying "
-                "resource, or ask an administrator to grant it.",
-                code=ErrorCode.UPSTREAM_PERMISSION_DENIED,
-            )
+            denied = known
             _logger.warning(
                 "Upstream call denied by a backing service: %s",
                 exc,
@@ -5285,6 +5403,7 @@ def create_app(
                 "session_archive_runner_checks": True,
                 "sibling_other_project_standalone": True,
                 "memory": app.state.memory_available(),
+                "memory_search": app.state.memory_search_available(),
                 "automations_enabled": automations_enabled,
                 "inbox_items_available": app.state.inbox_items_available(),
                 "inbox_mark_all_read": app.state.inbox_items_available(),
@@ -5735,6 +5854,7 @@ def create_app(
                 auth_provider=auth_provider,
                 conversation_store=conversation_store,
                 permission_store=permission_store,
+                user_settings_store=user_settings_store,
             ),
             prefix="/v1",
             tags=["memory"],
@@ -5787,7 +5907,12 @@ def create_app(
 
     if user_settings_store is not None:
         app.include_router(
-            create_user_settings_router(user_settings_store, auth_provider),
+            create_user_settings_router(
+                user_settings_store,
+                auth_provider,
+                conversation_store=conversation_store,
+                permission_store=permission_store,
+            ),
             prefix="/v1",
             tags=["settings"],
         )
@@ -7373,29 +7498,44 @@ def create_app(
     app.add_middleware(_RejectInternalPathsMiddleware, base_path=resolved_base_path)
 
     if plane != "all":
-        from omnigent.planes.routes import PROJECT_SERVED_NOW, SHARED_ROUTES, route_identity
-
-        app.state.project_served_routes = tuple(
-            route for route in app.routes if route_identity(route) in PROJECT_SERVED_NOW
+        from omnigent.planes.routes import (
+            FACTORY_SETTINGS_ROUTE,
+            PROJECT_SERVED_NOW,
+            SHARED_ROUTES,
+            iter_effective_routes,
+            retain_routes,
+            route_identity,
         )
-        # Retain the existing endpoints and dependencies; only their ownership changes.
-        # FastAPI GET routes do not implicitly add HEAD, so match GET exactly.
-        project_route = "/v1/projects/{project_id}/factory"
-        app.router.routes[:] = [
+
+        # The session plane forwards project-plane requests by matching them
+        # against this inventory, so record it before this plane's own routes
+        # are narrowed (the forwarder must keep matching dropped routes).
+        app.state.project_served_routes = tuple(
             route
-            for route in app.routes
-            if (
-                (
+            for route in iter_effective_routes(app.routes)
+            if route_identity(route) in PROJECT_SERVED_NOW
+        )
+        # Retain the existing endpoints and dependencies; only their ownership
+        # changes. Route identity is used instead of path+method: fastapi 0.162
+        # serves included routers through their original (unprefixed) routes, so
+        # paths read at this level no longer carry the include prefix.
+        if plane == "project":
+            retain_routes(
+                app.router.routes,
+                lambda route: (
                     route_identity(route) in PROJECT_SERVED_NOW
                     or route_identity(route) in SHARED_ROUTES
-                )
-                if plane == "project"
-                else not (
-                    getattr(route, "path", None) == project_route
-                    and getattr(route, "methods", None) == {"GET"}
-                )
+                ),
             )
-        ]
+        else:
+            retain_routes(
+                app.router.routes,
+                lambda route: route_identity(route) != FACTORY_SETTINGS_ROUTE,
+            )
+        # The direct route edits above bump no fastapi routes-version (and
+        # pruning can even leave the nested version sums unchanged), so the
+        # audit middleware's cached route views are invalidated explicitly.
+        _bump_route_views_epoch(app)
 
     if plane == "session":
 
@@ -7412,9 +7552,14 @@ def create_app(
                 include_in_schema=False,
             ),
         )
+        # Another direct list edit the audit route cache must not miss.
+        _bump_route_views_epoch(app)
 
     install_stream_event_schemas(app)
     register_component_models(app, SESSION_CREATE_BODY_MODELS)
+    # The last route change in create_app (mounts included): the audit
+    # middleware's route-view cache is valid from here on.
+    _bump_route_views_epoch(app)
     return app
 
 

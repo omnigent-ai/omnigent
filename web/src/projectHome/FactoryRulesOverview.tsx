@@ -19,6 +19,7 @@ import { isEndStage } from "@/lib/factoryStages";
 import { StageIcon } from "./FactoryStageAppearance";
 import { useLocation, useRebasePath } from "@/lib/routing";
 import { getShareableAppLink } from "@/lib/shareLink";
+import { FactoryBoardReadersField } from "./FactoryBoardReadersField";
 import { FactoryHelperLimitField } from "./FactoryHelperLimitField";
 import { FactorySessionDefaults } from "./FactorySessionDefaults";
 import { AttentionCount } from "./FactoryAttentionBadges";
@@ -417,9 +418,11 @@ export function FactoryRulesOverview({
           </div>
           <p>
             {owner ? "You own this project." : "You do not own this project."} Your access:{" "}
-            {({ 1: "Viewer", 2: "Editor", 3: "Manager", 4: "Owner" } as Record<number, string>)[
-              settings.permission_level
-            ] ?? "Not available yet"}
+            {owner
+              ? "Owner"
+              : (({ 1: "Viewer", 2: "Editor", 3: "Manager", 4: "Owner" } as Record<number, string>)[
+                  settings.permission_level
+                ] ?? "Not available yet")}
             .
           </p>
           {!manage ? (
@@ -441,16 +444,25 @@ export function FactoryRulesOverview({
             <p role="status">Loading shared access…</p>
           ) : (
             <>
-              <p>Loaded shares (the owner is not listed):</p>
-              <ul>
-                {shares.data?.pages
-                  .flatMap((page) => page.data)
-                  .map((share) => (
-                    <li key={share.user_id}>
-                      {share.user_id} · {share.level}
-                    </li>
-                  ))}
-              </ul>
+              <p>The owner has implicit access and is not listed here.</p>
+              {shares.data?.pages.some((page) => page.data.length > 0) ? (
+                <>
+                  <p>Explicit shared-access grants:</p>
+                  <ul>
+                    {shares.data.pages
+                      .flatMap((page) => page.data)
+                      .map((share) => (
+                        <li key={share.user_id}>
+                          {share.user_id} · {share.level}
+                        </li>
+                      ))}
+                  </ul>
+                </>
+              ) : (
+                <p>
+                  {shares.hasNextPage ? "No explicit shares loaded yet." : "No explicit shares."}
+                </p>
+              )}
               {shares.hasNextPage && (
                 <Button
                   variant="outline"
@@ -471,11 +483,15 @@ export function FactoryRulesOverview({
                 its chats, files or mandate. Anyone with access to a listed project may see what its
                 Lead reads here. The reading session still needs access to this project.
               </p>
-              <p>
-                Board readers:{" "}
-                {settings.board_readers?.join(", ") ||
-                  (settings.board_readers ? "None configured" : "Not available yet")}
-              </p>
+              {settings.board_readers ? (
+                <FactoryBoardReadersField
+                  key={projectId}
+                  projectId={projectId}
+                  readers={settings.board_readers}
+                />
+              ) : (
+                <p>Board readers: Not available yet</p>
+              )}
             </div>
           )}
         </Section>

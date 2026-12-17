@@ -1490,9 +1490,9 @@ def _scanner(board: _Board, clock: FakeClock, fake: _GitHub, *, connected: bool 
     return worker
 
 
-def _in_review(board: _Board, project, role, numbers: list[int]):
+def _in_review(board: _Board, project, role, numbers: list[int], stage_id: str = "review"):
     ticket = _ticket(board, project, role)
-    tickets.update_ticket(board.factory, board.person(project), ticket["id"], stage_id="review")
+    tickets.update_ticket(board.factory, board.person(project), ticket["id"], stage_id=stage_id)
     if numbers:
         tickets.comment_on_ticket(
             board.factory,
@@ -1523,9 +1523,10 @@ async def test_external_merge_wakes_the_role_once_across_rescans_and_restarts(sc
     # Only the ticket's own number and title, the URL and that it merged; nothing else
     # read with the owner's token reaches project members.
     assert reminders[0].payload["text"] == (
-        f'{SYSTEM_MESSAGE_PREFIX}T-{stored.number} "{stored.title}": PR {_PR.format(7)} merged. '
-        "Before closing, confirm its merged head matches this ticket's approved SHA and "
-        "that nothing else on the ticket is still open."
+        f'{SYSTEM_MESSAGE_PREFIX}T-{stored.number} "{stored.title}": '
+        f"linked PR {_PR.format(7)} merged. Verify it delivers this ticket's approved change, "
+        "then finish any duties still open on the ticket. This reminder doesn't move or "
+        "accept the ticket."
     )
     await board.worker.run_pass()
     woken = [turn for turn in board.sent.turns if _PR.format(7) in turn.text]
@@ -1612,19 +1613,63 @@ async def test_one_tick_reads_at_most_ten_linked_pull_requests_per_project(scan_
     assert fake.anonymous_reads == 0
 
 
+_MERGE_STAGES = [
+    {"id": "open", "name": "Not started"},
+    {"id": "in_progress", "name": "Tests running"},
+    {"id": "review", "name": "Agent review"},
+    {"id": "verify", "name": "Human review"},
+    {"id": "done", "name": "Done", "is_complete": True, "outcome": "done"},
+    {"id": "shipped", "name": "Shipped", "is_complete": True, "outcome": "done"},
+]
+
+
 @pytest.mark.asyncio
-async def test_a_working_ticket_is_not_told_its_pr_merged(scan_board, github):
-    # Only the review stage gets the closing reminder; a Working ticket may have more to do.
+@pytest.mark.parametrize(
+    ("stage_id", "hold", "reminded"),
+    [
+        ("open", None, 1),
+        ("in_progress", "waiting", 1),
+        ("review", "needs-human", 1),
+        ("verify", None, 1),
+        ("done", None, 0),
+        ("shipped", None, 0),
+    ],
+    ids=["not-started", "future-wait", "needs-human", "custom-active", "final", "custom-final"],
+)
+async def test_every_active_stage_hears_its_pr_merged(
+    scan_board, github, stage_id, hold, reminded
+):
+    # Any active stage can hold a merged PR; a wait or a question never hides it.
     board, clock = scan_board
     project = board.project()
+    board.factory.settings.update_stages(
+        project.id,
+        actor=EventActor(user_id=OWNER),
+        actor_level=None,
+        moves={},
+        document={"stages": _MERGE_STAGES},
+    )
     role = board.role(project, "Engineer")
-    ticket = _in_review(board, project, role, [7])
-    person = board.person(project)
-    tickets.update_ticket(board.factory, person, ticket["id"], stage_id="in_progress")
-    fake = _GitHub({7: "merged"}, clock)
-    await _scanner(board, clock, fake)._board_scan.maybe_scan(leased=False)
-    assert not fake.pull_reads
-    assert _reminders(board, project, ticket) == []
+    ticket = _in_review(board, project, role, [7], stage_id=stage_id)
+    label = {
+        "waiting": {
+            "key": "waiting",
+            "value": datetime.fromtimestamp(clock() + 86_400, UTC).isoformat() + " CI",
+        },
+        "needs-human": {"key": "needs-human", "value": "question"},
+    }.get(hold)
+    if label:
+        tickets.update_ticket(
+            board.factory, board.person(project), ticket["id"], add_labels=[label]
+        )
+    await _scanner(board, clock, _GitHub({7: "merged"}, clock))._board_scan.maybe_scan(
+        leased=False
+    )
+    texts = [event.payload["text"] for event in _reminders(board, project, ticket)]
+    assert sum(_PR.format(7) in text for text in texts) == reminded
+    stored = board.factory.tickets.get_ticket(project.id, ticket["id"])
+    assert stored is not None and stored.stage_id == stage_id
+    assert label is None or label in stored.labels
 
 
 @pytest.mark.asyncio
@@ -1743,17 +1788,24 @@ async def test_a_pull_request_shared_by_two_tickets_is_read_once(scan_board, git
     board, clock = scan_board
     project = board.project()
     role = board.role(project, "Engineer")
-    first, second = (_in_review(board, project, role, [7]) for _ in range(2))
+    first = _in_review(board, project, role, [7])
+    second = _in_review(board, project, role, [7], stage_id="in_progress")
     fake = _GitHub({7: "merged"}, clock)
-    await _scanner(board, clock, fake)._board_scan.maybe_scan(leased=False)
+    board.worker = _scanner(board, clock, fake)
+    await board.worker._board_scan.maybe_scan(leased=False)
     assert fake.pull_reads[7] == 1
+    for restart in (False, True):
+        if restart:
+            board.worker = _scanner(board, clock, fake)
+        clock.now += 400  # Past the five-minute re-read.
+        await board.worker._board_scan.maybe_scan(leased=False)
     assert len(_reminders(board, project, first)) == len(_reminders(board, project, second)) == 1
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("linked", "probes"), [("none-in-review", 0), ("no-pr", 1)])
-async def test_merge_check_reads_links_only_for_review_tickets(scan_board, github, linked, probes):
-    # A review ticket costs one batched link probe per page, and no per-ticket read without a PR.
+@pytest.mark.parametrize(("linked", "probes"), [("none-active", 0), ("no-pr", 1)])
+async def test_merge_check_reads_links_only_for_active_tickets(scan_board, github, linked, probes):
+    # An active ticket costs one batched link probe per page, and no per-ticket read without a PR.
     board, clock = scan_board
     project = board.project()
     role = board.role(project, "Engineer")
@@ -1761,7 +1813,7 @@ async def test_merge_check_reads_links_only_for_review_tickets(scan_board, githu
         if linked == "no-pr":
             _in_review(board, project, role, [])
         else:
-            _ticket(board, project, role)
+            _ticket(board, project, role, stage_id="done")
     fake = _GitHub({})
     engine = get_or_create_engine(board.db_uri)
     names: Counter[str] = Counter()

@@ -1197,49 +1197,72 @@ async def _create_child(
     *,
     agent_name: str,
     harness: str,
+    worker_harness: str | None = None,
 ) -> httpx.Response:
-    """POST a child create bound to an agent running *harness*.
+    """Create a child from the bundle root or a named worker.
 
     :param client: Test HTTP client.
     :param parent_id: The parent session id.
     :param agent_name: Agent name to register for the child.
-    :param harness: The child agent's harness, e.g. ``"claude-sdk"``.
+    :param harness: The bundle root harness.
+    :param worker_harness: If set, create the named worker instead of the root.
     :returns: The raw create response.
     """
+    sub_agents = None
+    if worker_harness:
+        sub_agents = [{"name": "worker", "executor": {"config": {"harness": worker_harness}}}]
     child_agent = await create_test_agent(
         client,
         name=agent_name,
         executor={"type": "omnigent", "config": {"harness": harness}},
+        sub_agents=sub_agents,
     )
-    return await client.post(
-        "/v1/sessions",
-        json={"agent_id": child_agent["id"], "parent_session_id": parent_id},
-    )
+    body = {"agent_id": child_agent["id"], "parent_session_id": parent_id}
+    if worker_harness:
+        body["sub_agent_name"] = "worker"
+    return await client.post("/v1/sessions", json=body)
 
 
+@pytest.mark.parametrize("worker_harness", [None, "codex-native"])
 async def test_pinned_parent_cannot_create_a_child_in_another_family(
     client: httpx.AsyncClient,
+    worker_harness: str | None,
 ) -> None:
     parent_id = await _pinned_parent(
         client, agent_name="family-gate-pinned-parent", harness="codex"
     )
     child = await _create_child(
-        client, parent_id, agent_name="family-gate-claude-child", harness="claude-sdk"
+        client,
+        parent_id,
+        agent_name="family-gate-claude-child",
+        harness="claude-sdk",
+        worker_harness=worker_harness,
     )
     assert child.status_code == 400, child.text
     assert "model family" in child.text
 
 
+@pytest.mark.parametrize(
+    ("harness", "worker_harness"), [("codex", None), ("claude-sdk", "codex-native")]
+)
 async def test_pinned_parent_still_creates_children_in_its_own_family(
     client: httpx.AsyncClient,
+    harness: str,
+    worker_harness: str | None,
 ) -> None:
     parent_id = await _pinned_parent(
-        client, agent_name="family-gate-same-family-parent", harness="codex"
+        client, agent_name="family-gate-same-family-parent", harness=harness
     )
     child = await _create_child(
-        client, parent_id, agent_name="family-gate-codex-child", harness="codex"
+        client,
+        parent_id,
+        agent_name="family-gate-same-family-child",
+        harness=harness,
+        worker_harness=worker_harness,
     )
     assert child.status_code == 201, child.text
+    if worker_harness:
+        assert child.json()["harness"] == worker_harness
 
 
 async def test_auto_parent_may_create_a_child_in_another_family(

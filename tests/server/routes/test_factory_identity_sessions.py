@@ -299,10 +299,14 @@ async def test_role_creation_starts_once_with_the_creators_authority(
     session = store.get_conversation(identity.active_session_id)
     assert session is not None
     assert store.get_session_owner(session.id, owner_only=True) == ALICE
+    # The role runs its own agent, a copy of the project's default minted at creation.
+    assert identity.agent_id is not None and identity.agent_id != PROJECT_AGENT_ID
+    minted = app.state.factory.agent_store.get_for_factory(identity.agent_id)
+    assert minted is not None and minted.project_id == project_id
     assert (session.project_id, session.host_id, session.agent_id, session.workspace) == (
         project_id,
         config["host_id"],
-        PROJECT_AGENT_ID,
+        identity.agent_id,
         "/work/p",
     )
     assert session.labels[PROJECT_IDENTITY_LABEL_KEY] == identity.id
@@ -656,6 +660,97 @@ async def test_a_session_started_as_an_identity_takes_its_overrides_label_and_bi
     identity = identities.get_identity(project_id, identity_id)
     assert identity is not None and identity.active_session_id == explicit.json()["id"]
     assert conversations.get_conversation(parent_id).host_id == parent_host_id
+
+
+@pytest.mark.parametrize(
+    ("name", "spec", "project", "role", "override", "expected"),
+    [
+        (
+            CLAUDE_NATIVE_AGENT_NAME,
+            "claude-native",
+            "claude-native",
+            "codex-native",
+            None,
+            "codex-native",
+        ),
+        (CODEX_NATIVE_AGENT_NAME, "codex-native", None, "claude-native", None, "claude-native"),
+        (CLAUDE_NATIVE_AGENT_NAME, "claude-native", "codex-native", None, None, "codex-native"),
+        (CLAUDE_NATIVE_AGENT_NAME, "codex-native", None, None, None, "codex-native"),
+        (CLAUDE_NATIVE_AGENT_NAME, "load-error", None, None, None, "claude-native"),
+        ("sdk-parent", "claude-sdk", None, None, None, "codex-native"),
+        ("role-agent", "claude-sdk", None, "codex-native", "acp:goose", "acp:goose"),
+        (CLAUDE_NATIVE_AGENT_NAME, "claude-native", None, None, "unsupported", None),
+    ],
+)
+async def test_role_setup_and_boot_select_the_same_harness(
+    client_for: Any,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    spec: str,
+    project: str | None,
+    role: str | None,
+    override: str | None,
+    expected: str | None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from unittest.mock import patch
+
+    from omnigent.native.native_coding_agents import native_coding_agent_for_harness
+    from omnigent.server.routes._sessions import orchestration
+
+    child = name == "sdk-parent"
+    agent_id = SDK_PARENT_AGENT_ID if child else IDENTITY_AGENT_ID
+    if name.endswith("-native-ui"):
+        agent_id = NATIVE_AGENT_ID
+        monkeypatch.setitem(
+            AGENT_SPECS,
+            agent_id,
+            (name, f"harness: {'claude-native' if spec == 'load-error' else spec}"),
+        )
+    client = client_for("factory")
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    if project:
+        SqlAlchemyProjectStore(db_uri).update(
+            project_id, user_id=ALICE, config={"harness": project}
+        )
+    SqlAlchemyProjectIdentityStore(db_uri).update_identity(
+        project_id,
+        identity_id,
+        actor_user_id=ALICE,
+        agent_id=agent_id,
+        session_overrides={"harness": role} if role else {},
+    )
+    body = {"project_id": project_id, "project_identity_id": identity_id}
+    if child:
+        body["sub_agent_name"] = "default_native"
+    if override:
+        body["harness_override"] = override
+    if spec == "load-error":
+        body = {"agent_id": agent_id}
+        LocalArtifactStore(str(tmp_path / "artifacts")).delete(f"{agent_id}/bundle")
+    with patch.object(
+        orchestration,
+        "_reject_ungatewayed_model_routing",
+        wraps=orchestration._reject_ungatewayed_model_routing,
+    ) as setup:
+        response = await client.post("/v1/sessions", json=body, headers=HEADERS)
+    if expected is None:
+        assert response.status_code == 400 and "invalid harness_override" in response.text
+        return
+    assert response.status_code == 201, response.text
+    session = response.json()
+    if spec == "load-error":
+        assert setup.call_args.args[-1] == expected
+        assert any(
+            record.levelname == "WARNING" and "failed to load" in record.message
+            for record in caplog.records
+        )
+        return
+    assert setup.call_args.args[-1] == session["harness"] == expected
+    native = native_coding_agent_for_harness(expected)
+    assert session["labels"].get("omnigent.wrapper") == (native.wrapper_label if native else None)
 
 
 async def test_with_the_flag_off_the_identity_is_ignored_without_a_factory_query(
@@ -5446,6 +5541,108 @@ async def test_a_sandbox_role_without_a_default_agent_requests_agent_selection(
     assert app.state.factory.conversation_store.list_conversations().data == []
 
 
+async def test_a_reset_follows_the_current_default_not_the_old_copy(
+    client_for: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ "Project default" inherits what the project runs NOW: a reset after the
+    default changed gives the role its own copy of the new default, and a reset
+    after the default was removed means plain inheritance, where a fresh
+    session resolves the native default — never a retained copy of the old."""
+    client = client_for("factory")
+    app = client._transport.app
+    created = await client.post(
+        "/v1/projects",
+        json={
+            "name": "Default moves",
+            "config": {
+                "host_type": "managed",
+                "agent_id": PROJECT_AGENT_ID,
+                "workspace": "/work/p",
+            },
+        },
+        headers=HEADERS,
+    )
+    assert created.status_code == 200, created.text
+    pid = created.json()["id"]
+    enabled = await client.put(
+        f"/v1/projects/{pid}/factory", json={"enabled": True}, headers=HEADERS
+    )
+    assert enabled.status_code == 200, enabled.text
+    role = await client.post(
+        f"/v1/projects/{pid}/identities", json={"name": "PM"}, headers=HEADERS
+    )
+    assert role.status_code == 200, role.text
+    first_copy = role.json()["agent_id"]
+    assert first_copy is not None  # a copy of the default the project named
+    assert role.json()["agent_is_role_copy"] is True
+    if session_id := role.json()["active_session_id"]:
+        assert await app.state.factory.conversation_store.delete_conversation(session_id)
+
+    # The default changes to another agent: the role keeps running its copy of
+    # the old one — which now reads as a choice, since that is what it runs.
+    moved = await client.patch(
+        f"/v1/projects/{pid}",
+        json={
+            "config": {
+                "host_type": "managed",
+                "agent_id": IDENTITY_AGENT_ID,
+                "workspace": "/work/p",
+            }
+        },
+        headers=HEADERS,
+    )
+    assert moved.status_code == 200, moved.text
+    listed = await client.get(f"/v1/projects/{pid}/identities", headers=HEADERS)
+    pm = next(item for item in listed.json()["data"] if item["name"] == "PM")
+    assert pm["agent_id"] == first_copy
+    assert pm["agent_is_role_copy"] is False
+
+    # The reset gives the role its own copy of the NEW default, and a fresh
+    # session runs that copy; the copy of the old one stays untouched.
+    reset = await client.patch(
+        f"/v1/projects/{pid}/identities/{role.json()['id']}",
+        json={"agent_id": None},
+        headers=HEADERS,
+    )
+    assert reset.status_code == 200, reset.text
+    second_copy = reset.json()["agent_id"]
+    assert second_copy is not None and second_copy != first_copy
+    assert reset.json()["agent_is_role_copy"] is True
+    assert app.state.agent_store.get(first_copy) is not None
+    _online_host(app, monkeypatch)
+    started = await _start(client, pid, role.json()["id"])
+    assert started.status_code == 200, started.text
+    session = app.state.factory.conversation_store.get_conversation(started.json()["session_id"])
+    assert session is not None and session.agent_id == second_copy
+    # A start resumes the active session, so clear it for the fresh one.
+    assert await app.state.factory.conversation_store.delete_conversation(
+        started.json()["session_id"]
+    )
+
+    # The default is removed: the reset means plain inheritance, and a fresh
+    # session resolves the native default.
+    removed = await client.patch(
+        f"/v1/projects/{pid}",
+        json={"config": {"host_type": "managed", "workspace": "/work/p"}},
+        headers=HEADERS,
+    )
+    assert removed.status_code == 200, removed.text
+    reset_again = await client.patch(
+        f"/v1/projects/{pid}/identities/{role.json()['id']}",
+        json={"agent_id": None},
+        headers=HEADERS,
+    )
+    assert reset_again.status_code == 200, reset_again.text
+    assert reset_again.json()["agent_id"] is None
+    assert reset_again.json()["agent_is_role_copy"] is False
+    started_again = await _start(client, pid, role.json()["id"])
+    assert started_again.status_code == 200, started_again.text
+    session_again = app.state.factory.conversation_store.get_conversation(
+        started_again.json()["session_id"]
+    )
+    assert session_again is not None and session_again.agent_id == NATIVE_AGENT_ID
+
+
 @pytest.mark.parametrize("saved_agent", [False, True], ids=["absent", "deleted"])
 @pytest.mark.parametrize(
     "project_default", [False, True], ids=["native-default", "project-default"]
@@ -5508,22 +5705,44 @@ async def test_role_start_distinguishes_an_absent_agent_from_a_deleted_selection
             started.json()["session_id"]
         )
         assert session is not None
-        assert session.agent_id == (PROJECT_AGENT_ID if project_default else NATIVE_AGENT_ID)
+        stored = app.state.factory.identities.get_identity(pid, role.json()["id"])
+        assert stored is not None
+        # A role created with no agent of its own runs the project's default, as a
+        # copy minted for it; one whose chosen agent was deleted falls back to the
+        # default itself, and a project without one resolves the native default.
+        expected = (
+            stored.agent_id
+            if not saved_agent and project_default
+            else PROJECT_AGENT_ID
+            if project_default
+            else NATIVE_AGENT_ID
+        )
+        assert session.agent_id == expected
 
 
 # Guards that a sandbox project's role launches its own sandbox; missed because role starts
 # build their create fields apart from the project create that already does this.
-@pytest.mark.parametrize("placement", ["sandbox", "sharded-sandbox", "connected-host"])
+@pytest.mark.parametrize(
+    "placement",
+    [
+        "sandbox",
+        "sharded-sandbox",
+        "sharded-keyed-sandbox",
+        "sharded-keyed-sandbox-http",
+        "connected-host",
+    ],
+)
 async def test_a_role_in_a_sandbox_project_launches_its_own_sandbox(
     client_for: Any, monkeypatch: pytest.MonkeyPatch, placement: str
 ) -> None:
+    from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
     from omnigent.server.managed_hosts import parse_sandbox_config
     from omnigent.server.routes import _host_launch
     from omnigent.server.routes.sessions import routes_core
 
     client = client_for("factory")
     app = client._transport.app
-    monkeypatch.setattr(_host_launch, "_host_sharded", placement == "sharded-sandbox")
+    monkeypatch.setattr(_host_launch, "_host_sharded", placement.startswith("sharded-"))
     app.state.sandbox_config = parse_sandbox_config(
         {
             "server_url": "https://managed-test.example.com",
@@ -5549,7 +5768,13 @@ async def test_a_role_in_a_sandbox_project_launches_its_own_sandbox(
         f"/v1/projects/{pid}/factory", json={"enabled": True}, headers=HEADERS
     )
     assert enabled.status_code == 200, enabled.text
-    started = await _start(client, pid, "orchestrator")
+    headers = HEADERS.copy()
+    if placement == "sharded-keyed-sandbox-http":
+        _use_role_form(client, "http")
+    slice_key = "a" * 32
+    if placement.startswith("sharded-keyed-"):
+        headers[OMNIGENT_SLICE_KEY_HEADER] = slice_key
+    started = await _start(client, pid, "orchestrator", headers)
     assert started.status_code == 200, started.text
     if placement != "connected-host":
         await poll_until_async(lambda: launches, timeout_s=5)
@@ -5558,7 +5783,11 @@ async def test_a_role_in_a_sandbox_project_launches_its_own_sandbox(
             tuple(repository.values())
         ]
         assert launch["provider"] == "daytona"
-        assert launch["host_id"] is None
+        if OMNIGENT_SLICE_KEY_HEADER in headers:
+            assert launch["host_id"]
+            assert launch["host_id"] != slice_key
+        else:
+            assert launch["host_id"] is None
     else:
         assert launches == []
 
