@@ -705,7 +705,8 @@ message ComparisonUnavailable {
   string reference = 2;
   bool shallow = 3;
 
-  // For GIT_FAILED: Git's last error line, or the signal that stopped it.
+  // For GIT_FAILED: the command and exit code, a known problem, or the signal
+  // that stopped it. Git's output is included only when verbose errors are enabled.
   string detail = 4;
 
   ComparisonField field = 5;

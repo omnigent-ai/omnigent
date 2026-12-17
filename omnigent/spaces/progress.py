@@ -441,14 +441,14 @@ class SessionStateReader:
                     conversations[conversation.id] = conversation
                     read_tree(conversation)
                     found = True
-        connectivity = self._store.get_session_connectivity(list(conversations))
+        # The tree and family reads carry the same bindings and heartbeat as the roots.
         now = int(time.time())
         own_liveness: dict[str, bool] = {}
         hosted: set[str] = set()
-        for session_id, link in connectivity.items():
-            if link.runner_last_seen is not None:
-                own_liveness[session_id] = runner_seen_is_fresh(link.runner_last_seen, now)
-            elif link.runner_id is not None or link.host_id is not None:
+        for session_id, row in conversations.items():
+            if row.runner_last_seen is not None:
+                own_liveness[session_id] = runner_seen_is_fresh(row.runner_last_seen, now)
+            elif row.runner_id is not None or row.host_id is not None:
                 # Bound to a runner or host that hasn't reported in: starting, or gone.
                 hosted.add(session_id)
 

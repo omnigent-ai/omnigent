@@ -2,9 +2,9 @@
 // the repository's candidates, ranked as the user types, plus a typed login or team. One PR's picker and the Pull Requests page's picker for a selection both show this list.
 
 import { useHostReviewerSearch } from "@/hooks/useHostReviewerSearch";
-import { type ReactNode, useMemo, useState } from "react";
+import { type ReactNode, type SyntheticEvent, useMemo, useState } from "react";
 import { type QueryClient, useQueryClient } from "@tanstack/react-query";
-import { Loader2Icon } from "lucide-react";
+import { Loader2Icon, XIcon } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -21,7 +21,11 @@ import {
   type PullRequestReviewCandidate,
   type PullRequestReviewerTarget,
 } from "@/newPullRequestPage/hooks/usePullRequests";
-import { useRequestedReviewers } from "@/lib/requestedReviewers";
+import {
+  isRemovedRecentReviewer,
+  useRemovedRecentReviewers,
+  useRequestedReviewers,
+} from "@/lib/requestedReviewers";
 import { parseCodeHostPullRequestUrl, pullRequestLinkParts } from "@/lib/codeHosts";
 import {
   type Person,
@@ -125,12 +129,21 @@ export function reviewersSeenNear(
 /**
  * Who `reviewersSeenNear` finds, read as a picker opens: the PRs read while it's open don't move
  * its rows. A picker offers them before anything is typed only, as they weren't asked here.
+ * Anyone the user removed from Recent is left out.
  */
 export function useReviewersSeenNear(prUrl: string, author: string | null, open: boolean) {
   const queryClient = useQueryClient();
-  return useMemo(
+  const removed = useRemovedRecentReviewers(prUrl);
+  const seen = useMemo(
     () => (open ? reviewersSeenNear(queryClient, prUrl, author) : NO_PEOPLE),
     [open, queryClient, prUrl, author],
+  );
+  return useMemo(
+    () =>
+      removed.length === 0
+        ? seen
+        : seen.filter((person) => !isRemovedRecentReviewer(removed, person)),
+    [seen, removed],
   );
 }
 
@@ -187,12 +200,26 @@ const NO_CANDIDATES: readonly PullRequestReviewCandidate[] = [];
 const NO_PEOPLE: Person[] = [];
 const NO_TARGETS: readonly PullRequestReviewerTarget[] = [];
 
+/**
+ * Take `target` out of Recent from `from`, inside the picker. The row goes, so focus returns
+ * to the filter first, where the list's keys work.
+ */
+function removeFromRecent(
+  from: Element,
+  target: PullRequestReviewerTarget,
+  onRemove: (target: PullRequestReviewerTarget) => void,
+): void {
+  from.closest("[cmdk-root]")?.querySelector<HTMLInputElement>("[cmdk-input]")?.focus();
+  onRemove({ login: target.login, kind: target.kind });
+}
+
 function CandidateItem({
   candidate,
   checked,
   edits,
   onToggle,
   namesKind = false,
+  onRemove,
 }: {
   candidate: Person;
   checked: ReadonlySet<string>;
@@ -200,13 +227,24 @@ function CandidateItem({
   onToggle: (target: PullRequestReviewerTarget) => void;
   /** Says a team is one, where no Teams heading does, as a user may share its name. */
   namesKind?: boolean;
+  /** Takes the row out of Recent, where it's offered as recent. */
+  onRemove?: (target: PullRequestReviewerTarget) => void;
 }) {
   const edit = edits?.get(pullRequestReviewerKey(candidate));
+  const remove = (event: SyntheticEvent<HTMLButtonElement>) => {
+    // The row's own select would check or uncheck the reviewer.
+    event.preventDefault();
+    event.stopPropagation();
+    if (onRemove) removeFromRecent(event.currentTarget, candidate, onRemove);
+  };
   return (
     <CheckboxCommandItem
       checked={checked.has(pullRequestReviewerKey(candidate))}
       value={candidate.kind === "team" ? `team ${candidate.login}` : candidate.login}
       keywords={candidate.name ? [candidate.name] : undefined}
+      // Delete on the highlighted row removes it too, for anyone who can't reach the X.
+      data-recent-key={onRemove ? pullRequestReviewerKey(candidate) : undefined}
+      aria-keyshortcuts={onRemove ? "Delete" : undefined}
       onSelect={() => onToggle(candidate)}
     >
       <span className="min-w-0 flex-1">
@@ -223,6 +261,23 @@ function CandidateItem({
           aria-label={REVIEWER_EDIT_LABEL[edit]}
           className="size-3.5 animate-spin text-muted-foreground"
         />
+      )}
+      {onRemove && !edit && (
+        // Out of the way until a row is pointed at, highlighted or focused; touch has no hover.
+        <button
+          type="button"
+          aria-label={`Remove ${reviewerSubject(candidate)} from recent`}
+          title="Remove from recent"
+          className="flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground opacity-0 group-hover/command-item:opacity-100 group-data-selected/command-item:opacity-100 hover:bg-accent hover:text-foreground focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-hidden pointer-coarse:opacity-100"
+          onPointerDown={(event) => event.stopPropagation()}
+          onClick={remove}
+          onKeyDown={(event) => {
+            // cmdk takes Enter for the highlighted row; Space clicks the button natively.
+            if (event.key === "Enter") remove(event);
+          }}
+        >
+          <XIcon aria-hidden className="size-3.5" />
+        </button>
       )}
     </CheckboxCommandItem>
   );
@@ -307,6 +362,7 @@ export function ReviewerPickerList({
   pending,
   account,
   notes,
+  onRemoveRecent,
 }: {
   /** Everyone to offer, prepared once per list change. */
   people: readonly PreparedPerson[];
@@ -330,6 +386,8 @@ export function ReviewerPickerList({
   /** Who changes are made as. */
   account?: ReactNode;
   notes: readonly ReviewerPickerNote[];
+  /** Takes someone out of Recent without requesting or withdrawing anything; none offers no X. */
+  onRemoveRecent?: (target: PullRequestReviewerTarget) => void;
 }) {
   const known = useMemo(
     () => new Set(people.map(({ person }) => pullRequestReviewerKey(person))),
@@ -396,7 +454,11 @@ export function ReviewerPickerList({
   const unlistedTeams = unlistedRows("team");
   // Only while nothing at all is known; typing and the typed row never wait for it.
   const loading = pending && people.length === 0;
-  const item = (candidate: Person, namesKind = false) => (
+  const item = (
+    candidate: Person,
+    namesKind = false,
+    onRemove?: (target: PullRequestReviewerTarget) => void,
+  ) => (
     <CandidateItem
       // A user and a team can share a name, so the key names its kind too.
       key={pullRequestReviewerKey(candidate)}
@@ -405,10 +467,30 @@ export function ReviewerPickerList({
       edits={edits}
       onToggle={onToggle}
       namesKind={namesKind}
+      onRemove={onRemove}
     />
   );
   return (
-    <Command label="Filter reviewers" shouldFilter={false}>
+    <Command
+      label="Filter reviewers"
+      shouldFilter={false}
+      onKeyDown={(event) => {
+        if (event.key !== "Delete" || !onRemoveRecent) return;
+        // The row holding focus, such as one whose X is focused, else the highlighted one.
+        const focusedRow =
+          event.target instanceof Element ? event.target.closest("[cmdk-item]") : null;
+        const row =
+          focusedRow ??
+          event.currentTarget.querySelector<HTMLElement>('[cmdk-item][data-selected="true"]');
+        const key = row?.getAttribute("data-recent-key");
+        const person = key
+          ? recentRows.find((entry) => pullRequestReviewerKey(entry) === key)
+          : null;
+        if (!person || !row) return;
+        event.preventDefault();
+        removeFromRecent(row, person, onRemoveRecent);
+      }}
+    >
       <CommandInput
         placeholder="Filter or type a login…"
         value={query}
@@ -433,7 +515,7 @@ export function ReviewerPickerList({
             )}
             {recentRows.length > 0 && (
               <CommandGroup heading="Recent">
-                {recentRows.map((person) => item(person, true))}
+                {recentRows.map((person) => item(person, true, onRemoveRecent))}
               </CommandGroup>
             )}
             {users.length + unlistedUsers.length > 0 && (

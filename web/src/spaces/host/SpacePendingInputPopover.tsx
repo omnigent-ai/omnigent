@@ -173,10 +173,25 @@ export function SpacePendingInputPopover({
       typeof MutationObserver === "undefined"
         ? null
         : new MutationObserver((records) => {
+            const seen = new Map<Node, Set<string>>();
             if (
-              records.some(
-                (record) => record.type !== "attributes" || record.target !== cardsRef.current,
-              )
+              records.some((record) => {
+                if (record.type !== "attributes") return true;
+                if (record.target === cardsRef.current) return false;
+                // Compare the first value: an attribute may be rewritten and restored in one batch.
+                const key = JSON.stringify([record.attributeNamespace, record.attributeName]);
+                const attributes = seen.get(record.target) ?? new Set<string>();
+                if (attributes.has(key)) return false;
+                attributes.add(key);
+                seen.set(record.target, attributes);
+                return (
+                  record.oldValue !==
+                  (record.target as Element).getAttributeNS(
+                    record.attributeNamespace,
+                    record.attributeName!,
+                  )
+                );
+              })
             )
               rearm();
           });
@@ -185,6 +200,7 @@ export function SpacePendingInputPopover({
       childList: true,
       characterData: true,
       attributes: true,
+      attributeOldValue: true,
     });
     const resizes = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(rearm);
     resizes?.observe(frame);
