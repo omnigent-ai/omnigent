@@ -344,7 +344,7 @@ async def test_owner_can_repair_incompatible_role_launch_settings(
         recorded_statements(db_uri) as reads,
     ):
         harness_only = await client.patch(
-            url, json={"session_overrides": {"harness": "codex-native"}}, headers=AS_ALICE
+            url, json={"session_overrides": {"harness": "claude-native"}}, headers=AS_ALICE
         )
     assert harness_only.status_code == 400 and "claude_sdk" in harness_only.text, harness_only.text
     assert load.call_count == 1

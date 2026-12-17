@@ -4366,6 +4366,7 @@ async def test_smart_routing_role_settings_wait_for_a_concrete_harness(
     "bundle",
     [
         "missing",
+        "missing-retained-harness",
         "corrupt",
         "truncated",
         "cold",
@@ -4392,6 +4393,34 @@ async def test_a_role_whose_agent_bundle_is_unreadable_refuses_a_changed_mode(
     client = client_for("factory")
     cache = client._transport.app.state.factory.agent_cache
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    url = f"/v1/projects/{project_id}/identities/{identity_id}"
+    if bundle == "missing-retained-harness":
+        retained = {"harness": "codex-native"}
+        saved = await client.patch(
+            url,
+            json={
+                "agent_id": NATIVE_AGENT_ID,
+                "session_overrides": {**retained, "permission_mode": "read-only"},
+            },
+            headers=HEADERS,
+        )
+        assert saved.status_code == 200, saved.text
+        LocalArtifactStore(str(tmp_path / "artifacts")).delete(f"{NATIVE_AGENT_ID}/bundle")
+        cache.evict(NATIVE_AGENT_ID)
+
+        changed_host = await client.patch(
+            url,
+            json={"session_overrides": {**retained, "host_id": uuid.uuid4().hex}},
+            headers=HEADERS,
+        )
+        assert changed_host.status_code == 400 and "can't be read" in changed_host.text
+
+        inherited = await client.patch(url, json={"session_overrides": retained}, headers=HEADERS)
+        assert inherited.status_code == 200, inherited.text
+        assert inherited.json()["saved_permission_mode"] is None
+        assert (await client.get(url, headers=HEADERS)).json()["session_overrides"] == retained
+        return
+
     explicit_modes = {
         "cursor-native": {"ask", "plan", "auto-review"},
         "devin-native": {"accept-edits", "smart"},
@@ -4458,7 +4487,6 @@ async def test_a_role_whose_agent_bundle_is_unreadable_refuses_a_changed_mode(
             **({} if inherited_mode else {"permission_mode": "plan"}),
         },
     )
-    url = f"/v1/projects/{project_id}/identities/{identity_id}"
     with patch.object(cache, "load", side_effect=AssertionError("GET loaded from disk")) as load:
         listed = await client.get(f"/v1/projects/{project_id}/identities", headers=HEADERS)
         load.assert_not_called()

@@ -261,10 +261,9 @@ class _RoleAgents:
         if (
             current
             and selected == current.agent_id
-            and all(
-                previous.get(key) == proposed.get(key)
-                for key in ("permission_mode", "harness", "host_id")
-            )
+            and previous.get("harness") == proposed.get("harness")
+            and previous.get("host_id") == proposed.get("host_id")
+            and (mode is None or mode == previous.get("permission_mode"))
         ):
             return
         harness, _ = self.launch(selected if isinstance(selected, str) else None, proposed, name)
