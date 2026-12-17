@@ -5328,9 +5328,11 @@ describe("NewChatLandingScreen", () => {
       harness === "antigravity-native"
         ? {
             ...SUCCESS_QUERY_STATE,
+            // The host marks no agy row default: the probe's current model isn't
+            // the user's configured one.
             data: [
-              { id: "gemini-3.1-pro-low", displayName: "Gemini 3.1 Pro (Low)", isDefault: true },
-              { id: "gemini-4-neon-high", displayName: "Gemini 4 Neon (High)" },
+              { id: "gemini-3.1-pro-low", displayName: "Gemini 3.1 Pro (Low)", isDefault: false },
+              { id: "gemini-3.1-pro-high", displayName: "Gemini 3.1 Pro (High)", isDefault: false },
             ],
           }
         : DISABLED_QUERY_RESULT,
@@ -5347,10 +5349,11 @@ describe("NewChatLandingScreen", () => {
     ]);
     renderLanding();
     openAgentConfig("a_agy");
-    fireEvent.click(screen.getByTestId("new-chat-landing-agent-model-gemini-4-neon-high"));
+    expect(screen.getByTestId("new-chat-landing-agent-model-default")).toBeVisible();
+    fireEvent.click(screen.getByTestId("new-chat-landing-agent-model-gemini-3.1-pro-low"));
     closeMenu();
     const { body } = await submitAndReadBody();
-    expect(body.model_override).toBe("gemini-4-neon-high");
+    expect(body.model_override).toBe("gemini-3.1-pro-low");
   });
 
   it("offers model-specific Codex effort in the adjacent selector and sends the selection", async () => {
