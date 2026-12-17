@@ -17,7 +17,7 @@ from alembic import command
 from alembic.runtime.migration import HeadMaintainer
 from sqlalchemy.engine import Engine
 from sqlalchemy.engine.interfaces import ReflectedColumn
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from omnigent.db.db_models import SqlBrowserSessionRevocation
 from omnigent.db.utils import (
@@ -117,6 +117,41 @@ def test_epoch_columns_hold_times_past_2038(db_engine: Engine) -> None:
         stored = conn.execute(sa.text(f"SELECT expires_at FROM {_TABLE}")).scalar_one()
 
     assert stored == _BEYOND_INT32
+
+
+def test_sqlite_checks_match_the_model_and_bound_every_column(tmp_path: Path) -> None:
+    """SQLite enforces no lengths or types, so the migrated table's own CHECKs must."""
+    migrated = get_or_create_engine(f"sqlite:///{tmp_path / 'migrated.db'}")
+    from_model = sa.create_engine(f"sqlite:///{tmp_path / 'model.db'}")
+    row = {"workspace_id": 0, "sid": "s", "user_id": "alice", "revoked_at": 1, "expires_at": 2}
+    insert = sa.text(
+        f"INSERT INTO {_TABLE} (workspace_id, sid, user_id, revoked_at, expires_at) "
+        "VALUES (:workspace_id, :sid, :user_id, :revoked_at, :expires_at)"
+    )
+    try:
+        SqlBrowserSessionRevocation.__table__.create(from_model)
+        migrated_checks, model_checks = (
+            {check["name"]: check["sqltext"] for check in inspector.get_check_constraints(_TABLE)}
+            for inspector in (sa.inspect(migrated), sa.inspect(from_model))
+        )
+        assert len(migrated_checks) == len(row)
+        assert migrated_checks == model_checks
+        for column, value in {
+            "workspace_id": "not a number",
+            "sid": "s" * 257,
+            "user_id": "u" * 513,
+            "revoked_at": "not a number",
+            "expires_at": "not a number",
+        }.items():
+            with pytest.raises(IntegrityError, match="CHECK"), migrated.begin() as conn:
+                conn.execute(insert, {**row, column: value})
+        # The longest values the columns declare still fit, at four bytes a character.
+        with migrated.begin() as conn:
+            conn.execute(insert, {**row, "sid": "😀" * 64, "user_id": "😀" * 128})
+    finally:
+        from_model.dispose()
+        migrated.dispose()
+        clear_engine_cache()
 
 
 def test_downgrade_drops_table(tmp_path: Path) -> None:
