@@ -37,15 +37,32 @@ def test_unread_input_bytes_counts_keystrokes_the_program_has_not_read() -> None
 
 
 @pytest.mark.parametrize(
-    "stall_s,clears_s",
-    [(60.0, 60.0), (None, None), (119.5, 121.0)],
-    ids=["recovers", "never-reads", "reads-just-before-the-ceiling"],
+    "stall_s,clears_s,probe_gap_s,outcome",
+    [
+        (60.0, 60.0, 0.0, "accepted"),
+        (60.0, 60.0, 25.0, "accepted"),
+        (None, None, 0.0, "unread"),
+        (119.5, 121.0, 0.0, "unread"),
+        (30.0, None, 0.0, "not-accepted"),
+    ],
+    ids=[
+        "recovers",
+        "recovers-after-a-scheduling-gap",
+        "never-reads",
+        "reads-just-before-the-ceiling",
+        "reads-but-keeps-the-draft",
+    ],
 )
 def test_unread_submit_enter_extends_the_wait_without_more_enters(
-    monkeypatch: pytest.MonkeyPatch, stall_s: float | None, clears_s: float | None
+    monkeypatch: pytest.MonkeyPatch,
+    stall_s: float | None,
+    clears_s: float | None,
+    probe_gap_s: float,
+    outcome: str,
 ) -> None:
     elapsed = 0.0
-    enters = 0
+    enter_times: list[float] = []
+    probes = 0
 
     def sleep(seconds: float) -> None:
         nonlocal elapsed
@@ -54,32 +71,47 @@ def test_unread_submit_enter_extends_the_wait_without_more_enters(
     def stalled() -> bool:
         return stall_s is None or elapsed < stall_s
 
-    def draft_visible() -> bool:
-        return clears_s is None or elapsed < clears_s
+    def unread_input_bytes(_tty: str | None) -> int:
+        # A starved worker can lose the CPU inside a probe, not only in sleep().
+        nonlocal elapsed, probes
+        probes += 1
+        if probes == 2:
+            elapsed += probe_gap_s
+        return 1 if stalled() else 0
 
     def run_tmux(_socket: str, *args: str) -> None:
-        nonlocal enters
-        enters += args[-1] == "Enter"
+        if args[-1] == "Enter":
+            enter_times.append(elapsed)
 
     monkeypatch.setattr(bridge, "time", SimpleNamespace(monotonic=lambda: elapsed, sleep=sleep))
     monkeypatch.setattr(delivery_diagnostics, "time", bridge.time)
     monkeypatch.setattr(bridge, "_run_tmux", run_tmux)
     monkeypatch.setattr(bridge, "_pane_tty", lambda *_args: "/dev/pts/fake")
-    monkeypatch.setattr(bridge, "_unread_input_bytes", lambda _tty: 1 if stalled() else 0)
+    monkeypatch.setattr(bridge, "_unread_input_bytes", unread_input_bytes)
     monkeypatch.setattr(
-        bridge, "_capture_pane", lambda *_args: _composer_pane(_DRAFT if draft_visible() else "")
+        bridge,
+        "_capture_pane",
+        lambda *_args: _composer_pane(_DRAFT if clears_s is None or elapsed < clears_s else ""),
     )
     verify = lambda: bridge._verify_submit_accepted(  # noqa: E731
         "/unused/socket", "main", needle=_DRAFT, what="submitted message"
     )
 
-    if clears_s is not None and clears_s <= bridge._SUBMIT_UNREAD_INPUT_TIMEOUT_S:
+    if outcome == "accepted":
         assert verify() is True
         assert elapsed == pytest.approx(clears_s, abs=1.0)
-    else:
+    elif outcome == "unread":
         # Reaching the ceiling after unread input stays ambiguous, never "not delivered".
         with pytest.raises(bridge.ClaudeInputUnread, match="may run when Claude recovers"):
             verify()
         assert elapsed == pytest.approx(bridge._SUBMIT_UNREAD_INPUT_TIMEOUT_S, abs=1.0)
-    # The first submit Enter was queued until Claude read it, so none was re-sent.
-    assert enters == 0
+    else:
+        # Once Claude reads the Enter but keeps the draft, the 20 s window resumes.
+        assert verify() is False
+        assert elapsed == pytest.approx(stall_s + bridge._SUBMIT_VERIFY_TIMEOUT_S, abs=1.5)
+    if outcome == "not-accepted":
+        # Retries resume only after the repaint grace that follows the drained queue.
+        assert enter_times and enter_times[0] >= stall_s + bridge._SUBMIT_RETRY_INTERVAL_S
+    else:
+        # The first submit Enter was queued until Claude read it, so none was re-sent.
+        assert enter_times == []

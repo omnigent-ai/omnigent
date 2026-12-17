@@ -5918,7 +5918,7 @@ def _verify_submit_accepted(
     pane_tty_known = False
     input_unread = False
     unread_s = 0.0
-    last_poll = start
+    last_probe = start
     while (
         time.monotonic() - start - unread_s < _SUBMIT_VERIFY_TIMEOUT_S
         and time.monotonic() - start < _SUBMIT_UNREAD_INPUT_TIMEOUT_S
@@ -5926,10 +5926,6 @@ def _verify_submit_accepted(
         time.sleep(_CLAUDE_READY_POLL_INTERVAL_S)
         pane = _capture_pane(socket_path, tmux_target)
         polls += 1
-        poll_time = time.monotonic()
-        if input_unread:
-            unread_s += poll_time - last_poll
-        last_poll = poll_time
         delivery_diagnostics.record_submit_composer(pane=pane, box_reader=_composer_box)
         if (
             bridge_dir is not None
@@ -5977,6 +5973,10 @@ def _verify_submit_accepted(
             pane_tty_known = True
         input_unread = bool(_unread_input_bytes(pane_tty))
         now = time.monotonic()
+        if input_unread:
+            # Input still queued now was queued since the last probe: none of it is Claude's.
+            unread_s += now - last_probe
+        last_probe = now
         if not warned and now - start >= _SUBMIT_SLOW_ACCEPT_WARN_S:
             warned = True
             _logger.warning(
