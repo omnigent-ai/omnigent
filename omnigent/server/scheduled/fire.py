@@ -755,8 +755,12 @@ def _session_awaits_answer(session: Any) -> bool:
     """Whether a native session waits on an approval or a question.
 
     Such a session can report idle while it waits, so it is checked apart from its status.
+    A terminal prompt with no web card (Claude Code's own question or permission dialog)
+    shows only as the reason its agent is parked, ``blocked_on``.
     """
-    return session.runner_id is not None and bool(session.pending_elicitation_count)
+    return session.runner_id is not None and (
+        bool(session.pending_elicitation_count) or bool(getattr(session, "blocked_on", None))
+    )
 
 
 def build_session_busy(deps: FireDeps) -> Callable[[ScheduledTask], Awaitable[bool]]:

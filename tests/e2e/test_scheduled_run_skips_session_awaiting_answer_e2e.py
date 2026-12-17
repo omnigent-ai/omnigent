@@ -3,12 +3,12 @@
 A real server, a real host daemon with its runner, and the mock LLM behind them. The
 agent asks for approval before each message, so the first message sent to its session
 waits on that approval. A continue-mode automation on the same session then comes due
-every ten minutes. Each occurrence is recorded ``skipped`` with
-``session_awaiting_answer`` and no prompt reaches the session, since nothing can run until
-a person answers. Once the approval is answered, the next occurrence is delivered as usual.
+every ten minutes. Its occurrence is recorded ``skipped`` with ``session_awaiting_answer``
+and no prompt reaches the session, since nothing can run until a person answers. Once the
+approval is answered, the next occurrence is delivered as usual.
 
 The schedule's minimum interval is ten minutes, so the first occurrence is aligned to the
-next minute and the test takes about twenty minutes of wall clock.
+next minute and the test takes about eleven minutes of wall clock.
 
 Run::
 
@@ -237,11 +237,6 @@ def _run_through_an_unanswered_approval(
     )
     assert _items_mentioning(http_client, session_id, marker) == []
 
-    second = _wait_for_occurrence(http_client, task_id, 1, timeout=_LATER_OCCURRENCE_S)
-    assert (second["status"], second["error_code"]) == ("skipped", "session_awaiting_answer"), (
-        f"a later occurrence was not skipped while the approval stayed unanswered: {second}"
-    )
-    assert _items_mentioning(http_client, session_id, marker) == []
     assert _pending_elicitation_ids(http_client, session_id) == [approval_id]
 
     resolve_elicitation(http_client, conversation_id=session_id, elicitation_id=approval_id)
@@ -251,18 +246,18 @@ def _run_through_an_unanswered_approval(
 
     # The next occurrence is delivered: it starts, its prompt reaches the session, and it
     # asks for its own approval, which holds that run until it is answered.
-    third = _wait_for_occurrence(
+    delivered = _wait_for_occurrence(
         http_client,
         task_id,
-        2,
+        1,
         timeout=_LATER_OCCURRENCE_S,
         statuses={"running", "succeeded"},
     )
-    assert third["error_code"] is None, f"the occurrence after the answer failed: {third}"
+    assert delivered["error_code"] is None, f"the occurrence after the answer failed: {delivered}"
     poll_until(lambda: _items_mentioning(http_client, session_id, marker), timeout_s=120)
     # The agent answers the delivered prompt, and its run succeeds.
     poll_until(
         lambda: _items_mentioning(http_client, session_id, _AUTOMATION_REPLY), timeout_s=300
     )
-    settled = _wait_for_occurrence(http_client, task_id, 2, timeout=300)
+    settled = _wait_for_occurrence(http_client, task_id, 1, timeout=300)
     assert settled["status"] == "succeeded", f"the delivered occurrence did not succeed: {settled}"

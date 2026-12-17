@@ -6300,16 +6300,18 @@ async def test_a_continued_session_is_busy_while_it_works_or_waits_on_its_owner(
 
 
 @pytest.mark.parametrize(
-    ("live_status", "pending", "awaits"),
+    ("live_status", "pending", "blocked_on", "awaits"),
     [
-        pytest.param("running", None, False, id="turn-in-progress"),
-        pytest.param("idle", 1, True, id="waiting-on-approval"),
-        pytest.param("idle", 0, False, id="idle"),
-        pytest.param(None, None, False, id="session-gone"),
+        pytest.param("running", None, None, False, id="turn-in-progress"),
+        pytest.param("idle", 1, None, True, id="waiting-on-approval"),
+        # A terminal prompt with no web card shows as a running session parked on it.
+        pytest.param("running", 0, "permission prompt", True, id="waiting-on-terminal-prompt"),
+        pytest.param("idle", 0, None, False, id="idle"),
+        pytest.param(None, None, None, False, id="session-gone"),
     ],
 )
 async def test_a_continued_session_awaits_an_answer_only_while_an_approval_or_question_waits(
-    live_status, pending, awaits
+    live_status, pending, blocked_on, awaits
 ) -> None:
     now = 1_800_003_600
     session_id = "sess_awaits_check"
@@ -6322,6 +6324,7 @@ async def test_a_continued_session_awaits_an_answer_only_while_an_approval_or_qu
                 live_status=live_status,
                 pending_elicitation_count=pending,
                 runner_id="runner_awaits_check",
+                blocked_on=blocked_on,
             )
         }
     )

@@ -2190,6 +2190,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     SqlConversationMetadata.session_usage,
                     SqlConversationMetadata.pending_elicitation_count,
                     SqlConversationMetadata.runner_id,
+                    SqlConversationMetadata.blocked_on,
                 ).where(
                     SqlConversationMetadata.workspace_id == current_workspace_id(),
                     SqlConversationMetadata.id.in_([row.id for row in updated]),
@@ -2198,6 +2199,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         statuses = {row.id: row.live_status for row in meta_rows}
         pending_counts = {row.id: row.pending_elicitation_count for row in meta_rows}
         runner_ids = {row.id: row.runner_id for row in meta_rows}
+        blocked = {row.id: row.blocked_on for row in meta_rows}
         costs = {
             row.id: json.loads(row.session_usage).get("total_cost_usd")
             for row in meta_rows
@@ -2219,6 +2221,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 runner_id=runner_ids.get(row.id),
                 archived=bool(row.archived),
                 current_run_id=current_runs.get(row.id),
+                blocked_on=blocked.get(row.id) or None,
             )
         return activity
 
