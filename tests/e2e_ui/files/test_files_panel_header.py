@@ -13,6 +13,8 @@ The desktop Workspace rail renders ``FilesPanel`` in its ``frameless``
    and filesystem, not a stub.
 4. Opening that browser does not flash a tooltip over the listing: the
    popover focuses its first icon button, and only a hover may label it.
+5. The up-arrow steps out of a workspace subfolder, and at the workspace root of
+   a session that cannot roam it explains why it is unavailable.
 
 None of them send a message — the header is rail state, not a function of any
 turn — so they all stay fast, LLM-free checks.
@@ -27,10 +29,20 @@ from collections.abc import Iterator
 from pathlib import Path
 from urllib.parse import urlparse, urlunparse
 
+import httpx
 import pytest
 from playwright.sync_api import Page, Route, expect
 
 from tests.e2e_ui.conftest import fetch_with_retry, open_right_rail
+
+
+def _seed_file(base_url: str, session_id: str, path: str) -> None:
+    response = httpx.put(
+        f"{base_url}/v1/sessions/{session_id}/resources/environments/default/filesystem/{path}",
+        json={"content": f"contents of {path}\n", "encoding": "utf-8"},
+        timeout=10.0,
+    )
+    response.raise_for_status()
 
 
 def test_files_rail_header_uses_path_and_actions_without_redundant_title(
@@ -132,8 +144,8 @@ def test_files_panel_double_click_opens_a_folder_as_the_working_folder(
     assert env.status == 200, env.text()
     root = Path(env.json()["metadata"]["root"])
     folder = root / "double-click-demo"
-    folder.mkdir(parents=True, exist_ok=True)
-    (folder / "inside.txt").write_text("proof the tree re-rooted\n")
+    # Written through the runner, whose workspace may not share this process's filesystem.
+    _seed_file(base_url, session_id, f"{folder.name}/inside.txt")
     # The workspace is a real checkout shared with every other test in the
     # shard, so this fixture directory must not outlive the test.
     request.addfinalizer(lambda: shutil.rmtree(folder, ignore_errors=True))
@@ -161,6 +173,57 @@ def test_files_panel_double_click_opens_a_folder_as_the_working_folder(
     expect(rail.get_by_text("inside.txt")).to_be_visible(timeout=30_000)
     expect(row).to_have_count(0)
     expect(rail.get_by_text("double-click-demo")).to_be_visible()
+
+    # The parent is still inside the workspace, so the up-arrow steps back out.
+    up = rail.get_by_role("button", name="Go to parent folder")
+    expect(up).to_be_enabled()
+    up.click()
+    expect(row).to_be_visible(timeout=30_000)
+    expect(rail.get_by_text(root.name, exact=True)).to_be_visible()
+
+
+def test_files_panel_parent_button_explains_why_it_is_unavailable_at_the_workspace_root(
+    seeded_session: tuple[str, str],
+    request: pytest.FixtureRequest,
+) -> None:
+    """At the root of a session that cannot browse outside its workspace, the
+    dimmed up-arrow stays put but tells the user why when pointed at.
+
+    A disabled button takes no pointer events, so whether its tooltip can open
+    is a real-browser distinction rather than a jsdom one.
+    """
+    base_url, session_id = seeded_session
+    _seed_file(base_url, session_id, "parent-button-demo/inside.txt")
+    env = httpx.get(
+        f"{base_url}/v1/sessions/{session_id}/resources/environments/default", timeout=10.0
+    )
+    env.raise_for_status()
+    root_name = Path(env.json()["metadata"]["root"]).name
+
+    page: Page = request.getfixturevalue("page")
+    page.goto(f"{base_url}/c/{session_id}")
+    open_right_rail(page)
+    rail = page.get_by_role("complementary", name="Workspace")
+    rail.get_by_role("tab", name=re.compile("^Files")).click()
+
+    row = rail.get_by_role("button", name="parent-button-demo/", exact=True)
+    expect(row).to_be_visible(timeout=30_000)
+    expect(rail.get_by_text(root_name, exact=True)).to_be_visible()
+    up = rail.get_by_role("button", name="Go to parent folder")
+    expect(up).to_be_disabled()
+
+    # Raw mouse input, because Playwright's actionability checks refuse a disabled target.
+    box = up.bounding_box()
+    assert box is not None
+    x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+    page.mouse.move(x, y)
+    page.mouse.click(x, y)
+
+    tooltip = page.locator('[data-slot="tooltip-content"]')
+    expect(tooltip).to_be_visible(timeout=5_000)
+    expect(tooltip).not_to_have_text("Back one folder")
+    expect(rail.get_by_text(root_name, exact=True)).to_be_visible()
+    expect(row).to_be_visible()
 
 
 _FAKE_HOST_ID = "host_files_panel_browse"
