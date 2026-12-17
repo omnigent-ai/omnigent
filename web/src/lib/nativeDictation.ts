@@ -107,11 +107,10 @@ export class NativeDictationSession {
     if (event.type === "partial") this.events.onPartial(event.text ?? "");
     else if (event.type === "final") this.events.onFinal(event.text ?? "");
     else if (event.type === "stopped" || event.type === "error") {
-      const stopRequested = this.stopResolve !== null;
+      // An error reports even during a stop, so the composer keeps words not yet finalized.
+      if (event.type === "error") this.events.onError(event.code ?? "failed");
+      else if (this.stopResolve === null) this.events.onEnded();
       this.close();
-      if (stopRequested) return;
-      if (event.type === "stopped") this.events.onEnded();
-      else this.events.onError(event.code ?? "failed");
     }
   }
 

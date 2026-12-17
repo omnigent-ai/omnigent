@@ -89,6 +89,23 @@ describe("NativeDictationSession", () => {
     expect(next.onEnded).toHaveBeenCalledTimes(1);
   });
 
+  it("reports an error during a stop before the stop settles", async () => {
+    const events = sessionEvents();
+    const starting = NativeDictationSession.start(events, "en-US");
+    shell.emit({ type: "started" });
+    const session = await starting;
+
+    let settled = false;
+    const stopping = session.stop().then((tail) => {
+      settled = true;
+      expect(events.onError).toHaveBeenCalledWith("failed");
+      return tail;
+    });
+    shell.emit({ type: "error", code: "failed" });
+    await expect(stopping).resolves.toBe("");
+    expect(settled).toBe(true);
+  });
+
   it("cancel settles a pending stop", async () => {
     const starting = NativeDictationSession.start(sessionEvents(), "en-US");
     shell.emit({ type: "started" });
