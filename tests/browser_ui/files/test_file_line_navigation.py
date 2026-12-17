@@ -778,6 +778,8 @@ def test_citation_preserves_offline_markdown_draft_with_diff_preference(
 
     viewer.get_by_role("button", name=re.compile(r"^View mode")).click()
     page.get_by_role("menuitem", name="Edit", exact=True).click()
+    # Wait for the closing menu to return focus before editing the new buffer.
+    expect(viewer.get_by_role("button", name="View mode: Edit", exact=True)).to_be_focused()
     editor.fill("Draft after following a citation")
     expect(viewer.get_by_text("Runner offline — changes save", exact=False)).to_be_visible()
     page.get_by_role("button", name="Plain Markdown", exact=True).click()
@@ -1068,19 +1070,17 @@ def test_markdown_diff_url_stays_stable_across_responsive_layouts(
 def test_large_markdown_citation_and_unsaved_resize(
     page: Page, seeded_session: BrowserSession
 ) -> None:
-    """Large Markdown opens in Preview, uses source for citations, and keeps drafts on mobile."""
+    """Over-limit Markdown opens in source, uses it for citations, and keeps drafts on mobile."""
     path = "src/large.md"
-    content = "# Large file\n" + "A paragraph for source viewing.\n" * 20_000
+    content = "# Large file\n" + "A paragraph for source viewing.\n" * 40_000
     content += "Final large Markdown line."
     _mock_markdown_files(page, seeded_session, {path: content})
     _post_message(seeded_session, f"[End of document]({path}:{len(content.splitlines())})")
-    viewer = _open_viewer(
-        page, seeded_session, path, {"diffActive": False, "previewableViewMode": "preview"}
-    )
-    expect(viewer.get_by_role("heading", name="Large file")).to_be_visible(timeout=30_000)
-    expect(viewer.locator(".monaco-editor")).to_have_count(0)
-    page.get_by_role("button", name="End of document", exact=True).click()
+    viewer = _open_viewer(page, seeded_session, path, {"diffActive": False})
     editor = viewer.locator(".monaco-editor")
+    expect(editor).to_be_visible(timeout=30_000)
+    expect(viewer.locator(".tiptap")).to_have_count(0)
+    page.get_by_role("button", name="End of document", exact=True).click()
     expect(editor).to_be_visible(timeout=30_000)
     expect(viewer.get_by_text("Large Markdown file edited as source", exact=False)).to_be_visible()
     page.wait_for_function(

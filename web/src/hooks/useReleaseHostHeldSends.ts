@@ -1,18 +1,12 @@
 import { useEffect, useRef } from "react";
 import { useSessionHostOnline } from "@/hooks/RunnerHealthProvider";
+import { HOST_HOLD_RECHECK_MS, hostHoldRelease } from "@/lib/hostHeldSends";
 import { useChatStore } from "@/store/chatStore";
 
 /**
- * How long a held send waits while the host already reads online. The health
- * poll can miss a short outage, so the send retries after this even without
- * having seen the host offline; if the host is still down the server refuses
- * it again and it goes back to waiting.
- */
-export const HOST_HOLD_RECHECK_MS = 60_000;
-
-/**
  * Release a session's sends that were held because its host was offline,
- * once the host is back. The queue flush then sends them in order.
+ * once the host is back, or after HOST_HOLD_RECHECK_MS if it never read offline.
+ * The queue flush then sends them in order.
  *
  * @param sessionId The open session, or `null` while none (or a temp id) is open.
  */
@@ -32,12 +26,10 @@ export function useReleaseHostHeldSends(sessionId: string | null): void {
     if (seenOffline.current.sessionId !== sessionId) {
       seenOffline.current = { sessionId, offline: false };
     }
-    if (hostOnline === false) {
-      seenOffline.current.offline = true;
-      return;
-    }
-    if (hostOnline !== true) return;
-    if (seenOffline.current.offline) {
+    if (hostOnline === false) seenOffline.current.offline = true;
+    const release = hostHoldRelease(hostOnline, seenOffline.current.offline);
+    if (release === "hold") return;
+    if (release === "release") {
       seenOffline.current.offline = false;
       releaseHostHeldMessages(sessionId);
       return;

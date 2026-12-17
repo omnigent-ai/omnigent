@@ -159,7 +159,8 @@ class MarkAllReadRequest(BaseModel):
 
 
 def _item_json(item: InboxItem) -> dict[str, Any]:
-    return dataclasses.asdict(item)
+    # Content is already JSON; response serialization owns the recursive walk.
+    return {field.name: getattr(item, field.name) for field in dataclasses.fields(item)}
 
 
 def _parse_cursor(after: str | None) -> tuple[int, str] | None:
