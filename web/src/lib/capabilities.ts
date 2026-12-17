@@ -76,6 +76,7 @@ export type FeatureKey =
   | "automation_run_history_chart"
   | "splittable_terminal_view_ui"
   | "sidebar_windowed_rows"
+  | "sidebar_owner_filter_all_default"
   | "chat_composer_codemirror"
   | "session_orchestration"
   | "workflows"
@@ -88,9 +89,7 @@ export type FeatureKey =
   | "quick_pick_palette"
   | "floating_composer"
   | "workspace_sidebar_v2"
-  | "sidebar_saved_views"
   | "chrome_browser"
-  | "floating_panes"
   | "spaces"
   | "pull_requests_v2"
   | "pull_request_open_in_omnigent"
@@ -99,7 +98,9 @@ export type FeatureKey =
   | "factory"
   | "terminal_theme_colors"
   | "terminal_file_upload"
-  | "comparison_patch_diffs";
+  | "comparison_patch_diffs"
+  | "github_read_budget"
+  | "inbox_subagent_read_only";
 
 /** Deployment-wide release-feature values advertised by the server. */
 export type FeatureValues = Record<string, boolean>;
@@ -114,6 +115,10 @@ export function parseSiblingSessionDestinations(value: unknown): SiblingSessionD
 
 /** Shape of the response from ``GET /v1/info``. */
 export interface ServerInfo {
+  /** Memory is available to the current user. */
+  memory?: boolean;
+  /** The memory backend supports ranked search. */
+  memory_search?: boolean;
   /** Ticket routes may serve an enabled project owner, independent of the viewer’s flag. */
   factory_available?: boolean;
   ticket_activity_push?: boolean;
@@ -456,6 +461,11 @@ export interface ServerInfo {
    */
   session_title_instructions?: boolean;
   /**
+   * True when Smart Routing creates start in automatic review and accept
+   * ``automatic_approval: false`` to opt out; absent on older servers (off).
+   */
+  smart_routing_automatic_approval?: boolean;
+  /**
    * Which uploads Claude Code and Codex sessions receive as files. Null on
    * older servers, whose policy is the default extension list.
    */
@@ -501,6 +511,11 @@ export interface ServerInfo {
    * scheduler and the `automation_retries` release feature; absent on older servers (off).
    */
   scheduled_task_retries?: boolean;
+  /**
+   * True when scheduled tasks accept `policies`, which needs the `automation_policies`
+   * release feature; absent on older servers (off).
+   */
+  scheduled_task_policies?: boolean;
   /**
    * The `overlap_mode` values scheduled tasks accept. More than `allow` needs the database
    * scheduler and the `automation_overlap_mode` release feature; absent or empty on older
@@ -729,6 +744,11 @@ export function comparisonPatchDiffsEnabled(): boolean {
   return isFeatureEnabled(getCachedServerInfo() ?? "loading", "comparison_patch_diffs");
 }
 
+/** Whether pull request reads spend the host's GitHub budget sparingly, as the server says. */
+export function githubReadBudgetEnabled(): boolean {
+  return isFeatureEnabled(getCachedServerInfo() ?? "loading", "github_read_budget");
+}
+
 export function sandboxProfilesEnabled(info: ServerInfo | "loading"): boolean {
   return (
     isFeatureEnabled(info, "sandbox_profiles") &&
@@ -876,6 +896,8 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
       const smartRoutingEnabled = data.smart_routing_enabled === true;
       const harnessInstallEnabled = data.harness_install_enabled === true;
       cachedServerInfo = {
+        memory: data.memory === true,
+        memory_search: data.memory_search === true,
         factory_available: data.factory_available === true,
         sibling_sessions: data.sibling_sessions === true,
         session_nest_moves: data.session_nest_moves === true,
@@ -981,6 +1003,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         space_drafts: data.space_drafts === true,
         space_shared_list: data.space_shared_list === true,
         session_title_instructions: data.session_title_instructions === true,
+        smart_routing_automatic_approval: data.smart_routing_automatic_approval === true,
         admin_view: data.admin_view === true,
         comment_anchor_metadata: data.comment_anchor_metadata === true,
         filesystem_attachments: parseFilesystemAttachments(data.filesystem_attachments),
@@ -994,6 +1017,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         chrome_browser_profile_setup: data.chrome_browser_profile_setup === true,
         scheduled_task_clone: data.scheduled_task_clone === true,
         scheduled_task_retries: data.scheduled_task_retries === true,
+        scheduled_task_policies: data.scheduled_task_policies === true,
         scheduled_task_overlap_modes: Array.isArray(data.scheduled_task_overlap_modes)
           ? data.scheduled_task_overlap_modes.filter(
               (mode): mode is string => typeof mode === "string",

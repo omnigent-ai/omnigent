@@ -6,6 +6,7 @@ import asyncio
 import json
 import queue
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -391,3 +392,19 @@ def _subagent_drop_row(caplog: pytest.LogCaptureFixture) -> dict[str, Any]:
     ]
     assert len(records) == 1
     return record_to_row(records[0], source="runner")
+
+
+class _ForwarderClock:
+    """Stand-in for the forwarder module's ``time`` with a monotonic clock the test moves.
+
+    Patch it over ``forwarder.time`` only, so asyncio keeps the real clock.
+    """
+
+    def __init__(self, now: float = 100.0) -> None:
+        self.now = now
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(time, name)

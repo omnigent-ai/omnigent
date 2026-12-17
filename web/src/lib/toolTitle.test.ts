@@ -134,6 +134,16 @@ describe("formatToolTitle", () => {
     });
   });
 
+  it("formats sys_reminder_set with its title", () => {
+    expect(
+      formatToolTitle("sys_reminder_set", {
+        message: "x",
+        title: "Check CI on PR #123",
+        delay_seconds: 2700,
+      }),
+    ).toEqual({ verb: "Set reminder 'Check CI on PR #123':", body: "in 2700s" });
+  });
+
   it("formats terminal tools with `<terminal>:<session>` identity", () => {
     const args = { terminal: "tmux", session: "dev" };
     expect(formatToolTitle("sys_terminal_launch", args)).toEqual({

@@ -118,7 +118,8 @@ user-visible behavior. It then uses exactly these four H2 sections in order:
   filing and image/video context in descriptions and comments.
 
 - [Factory Rules navigation](./factory-rules.md) covers the Factory-only Rules shell,
-  stable views and existing dialog shortcuts.
+  stable views and existing dialog shortcuts. **Rules → Who approves what → Edit work rules**
+  is owner-only. Once saved, tighter rules cannot be undone.
 - [Factory project Summary](./factory-summary.md) covers KPI values, activity
   insights and recorded PR metrics under one project view.
 
@@ -242,6 +243,7 @@ map an area, remove it here in the same change.
 - GitHub integration: `tests/e2e_ui/github/`
 - Scheduled tasks: `tests/e2e_ui/scheduled/`
 - Saved workflows and cloning: `tests/e2e_ui/workflows/`
+- Project boards (ticket comments, stage moves, new tickets): `tests/e2e_ui/projects/`
 - In-app browser: `tests/e2e_ui/browser/` (session cookie sharing is covered in
   Sessions; other browser behavior remains unmapped)
 - Desktop app: `tests/e2e_ui/desktop/`

@@ -14,6 +14,8 @@ import {
   indexToLine,
   getModelFormat,
   hasNoTextDiff,
+  hasPreviewSourceToggle,
+  hasRichPreview,
   isBinaryPath,
   isImageFile,
   isModelFile,
@@ -124,6 +126,51 @@ describe("isBinaryPath", () => {
   it("treats extension-less paths as non-binary", () => {
     expect(isBinaryPath("Dockerfile")).toBe(false);
   });
+});
+
+describe("hasRichPreview", () => {
+  const chartsOn = { chartsEnabled: true };
+  it.each([
+    ["page.html", null],
+    ["analysis.ipynb", null],
+    ["rows.csv", null],
+    ["rows.parquet", null],
+    ["book.xlsx", null],
+    ["clip.mp4", null],
+    ["guide.pdf", null],
+    ["README.md", null],
+    ["logo.svg", null],
+    ["part.stl", null],
+    ["lib.so", null],
+    ["noext", "image/png"],
+    ["chart.vl.json", null],
+  ])("previews %s (content type %s)", (path, contentType) => {
+    expect(hasRichPreview(path, contentType, chartsOn)).toBe(true);
+  });
+
+  it.each(["src/a.ts", "notes.txt", "data.json"])("leaves %s as source text", (path) => {
+    expect(hasRichPreview(path, null, chartsOn)).toBe(false);
+  });
+
+  it("previews a Vega-Lite file only while charts are on", () => {
+    expect(hasRichPreview("chart.vl.json", null, { chartsEnabled: false })).toBe(false);
+  });
+});
+
+describe("hasPreviewSourceToggle", () => {
+  it.each(["page.html", "analysis.ipynb", "rows.csv", "rows.tsv"])(
+    "gives %s a Preview/Source toggle",
+    (path) => {
+      expect(hasPreviewSourceToggle(path, { chartsEnabled: false })).toBe(true);
+    },
+  );
+
+  it.each(["README.md", "guide.pdf", "book.xlsx", "clip.mp4", "src/a.ts"])(
+    "gives %s no Preview/Source toggle",
+    (path) => {
+      expect(hasPreviewSourceToggle(path, { chartsEnabled: true })).toBe(false);
+    },
+  );
 });
 
 describe("isNotebookPath", () => {
@@ -1003,6 +1050,7 @@ describe("getSelectionOffsets", () => {
 
 describe("large Markdown routing", () => {
   it.each([
+    ["markdown", "a".repeat(256 * 1024 + 1), false],
     ["markdown", "a".repeat(MAX_RICH_MARKDOWN_BYTES), false],
     ["markdown", "a".repeat(MAX_RICH_MARKDOWN_BYTES + 1), true],
     ["markdown", "é".repeat(MAX_RICH_MARKDOWN_BYTES / 2), false],
@@ -1035,20 +1083,23 @@ describe("resolveFileViewMode", () => {
 
   it.each([
     [{ preference: "editor" }, "editor"],
-    [{ preference: "preview" }, "preview"],
-    [{ preference: "source" }, "source"],
+    [{ preference: "preview" }, "editor"],
+    [{ preference: "source" }, "editor"],
+    [{ preference: "source", markdownVisitMode: "source" }, "source"],
+    [{ preference: "editor", markdownVisitMode: "preview" }, "preview"],
     [{ preference: "preview", deepLinkedComment: true }, "editor"],
     [{ preference: "editor", largeMarkdown: true }, "preview"],
     [{ preference: "preview", largeMarkdown: true }, "preview"],
-    [{ preference: "source", largeMarkdown: true }, "source"],
+    [{ preference: "source", largeMarkdown: true }, "preview"],
     [{ preference: "preview", largeMarkdown: true, deepLinkedComment: true }, "source"],
-    [{ preference: "editor", largeMarkdown: true, largeMarkdownVisitMode: "source" }, "source"],
+    [{ preference: "editor", largeMarkdown: true, markdownVisitMode: "source" }, "source"],
+    [{ preference: "editor", largeMarkdown: true, markdownVisitMode: "editor" }, "source"],
     [
       {
         preference: "source",
         largeMarkdown: true,
         deepLinkedComment: true,
-        largeMarkdownVisitMode: "preview",
+        markdownVisitMode: "preview",
       },
       "preview",
     ],

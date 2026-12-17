@@ -47,6 +47,8 @@ export interface ChromeBrowserState {
   tabs: ChromeBrowserTab[];
   /** From a host that answers requests by id; an older one leaves it out. */
   requests?: TabRequestAnswers;
+  /** Whether a page opened the shown tab, as a pop-up; an older host leaves it out. */
+  openedByPage?: boolean;
 }
 
 /** Whether the host's Chrome profile can open the shown page; see the runner's `chrome_browser_profile.py`. */
@@ -83,16 +85,37 @@ function failedTabAction(message: Record<string, unknown>): FailedTabAction | un
   return typeof message.tab_id === "string" ? { action, tabId: message.tab_id } : { action };
 }
 
+/** A design tools' page operation the runner answers (its `chrome_browser_design.py`). */
+export type ChromeBrowserDesignOp = "hit_test" | "react";
+
+const DESIGN_OPS: readonly ChromeBrowserDesignOp[] = ["hit_test", "react"];
+
+/**
+ * A design tools' page operation: the element at a point in the page's CSS pixels, or the
+ * components round the element a hit test keyed.
+ */
+export type ChromeBrowserDesignRequest =
+  { op: "hit_test"; x: number; y: number } | { op: "react"; key: string };
+
 export type ChromeBrowserServerMessage =
   /**
    * `tabControls`: the runner opens and closes tabs; an older one only selects them.
    * `tabRequests`: it also answers each new tab's `request_id`, in every `state`.
+   * `designOps`: the design tools' page operations it answers; none from an older one.
    */
-  | { type: "ready"; readOnly: boolean; tabControls: boolean; tabRequests: boolean }
+  | {
+      type: "ready";
+      readOnly: boolean;
+      tabControls: boolean;
+      tabRequests: boolean;
+      designOps: ChromeBrowserDesignOp[];
+    }
   | { type: "state"; state: ChromeBrowserState }
   /** `failed`: the tab action the notice says the runner couldn't carry out. */
   | { type: "notice"; message: string; failed?: FailedTabAction }
-  | { type: "profile"; profile: ChromeBrowserProfile };
+  | { type: "profile"; profile: ChromeBrowserProfile }
+  /** A `design` request's answer: the page's JSON, as a string (untrusted), or why there's none. */
+  | { type: "design_result"; id: string; result?: string; error?: string };
 
 export type ChromeBrowserClientMessage =
   | { type: "frame_ack"; seq: number }
@@ -125,7 +148,9 @@ export type ChromeBrowserClientMessage =
   | { type: "select_tab"; id: string }
   /** Open a tab, blank without `url`, and show it; one `request_id` opens one tab. */
   | { type: "new_tab"; url?: string; request_id?: string }
-  | { type: "close_tab"; id: string };
+  | { type: "close_tab"; id: string }
+  /** A design tools' page operation. */
+  | ({ type: "design"; id: string } & ChromeBrowserDesignRequest);
 
 export type MouseButtonName = "none" | "left" | "middle" | "right";
 
@@ -201,6 +226,19 @@ export function parseServerMessage(text: string): ChromeBrowserServerMessage | n
       readOnly: message.read_only === true,
       tabControls: message.tab_controls === true,
       tabRequests: message.tab_requests === true,
+      designOps: Array.isArray(message.design_ops)
+        ? DESIGN_OPS.filter((op) => (message.design_ops as unknown[]).includes(op))
+        : [],
+    };
+  }
+  if (message.type === "design_result" && typeof message.id === "string") {
+    if (typeof message.result === "string") {
+      return { type: "design_result", id: message.id, result: message.result };
+    }
+    return {
+      type: "design_result",
+      id: message.id,
+      error: typeof message.error === "string" ? message.error : "The browser didn't answer.",
     };
   }
   if (message.type === "notice" && typeof message.message === "string") {
@@ -232,6 +270,9 @@ export function parseServerMessage(text: string): ChromeBrowserServerMessage | n
         tabId: typeof message.tab_id === "string" ? message.tab_id : null,
         tabs: tabsFrom(message.tabs),
         ...(requestAnswersFrom(message) && { requests: requestAnswersFrom(message) }),
+        ...(typeof message.opened_by_page === "boolean" && {
+          openedByPage: message.opened_by_page,
+        }),
       },
     };
   }
@@ -411,6 +452,11 @@ export function signInSite(raw: string): string | null {
     return null;
   }
   return host === "localhost" || SITE_PATTERN.test(host) ? host : null;
+}
+
+/** Whether a tab at *url* has nothing open yet, as Chrome opens a new tab. */
+export function isNewTabUrl(url: string): boolean {
+  return url === "about:blank" || url === "";
 }
 
 /** The site of the page at *url*, to suggest copying its sign-ins; null for non-web pages. */

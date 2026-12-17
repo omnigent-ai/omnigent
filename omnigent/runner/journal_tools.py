@@ -197,6 +197,33 @@ async def server_workflows_enabled(server_client: httpx.AsyncClient | None) -> b
     return await server_feature_enabled(server_client, "workflows")
 
 
+# How long a session-triggers answer is kept before the next check reads it again.
+_SESSION_TRIGGERS_RECHECK_S = 60.0
+# When each client last read /v1/info for this answer. Kept apart from the shared
+# cache's time, which partial feature stamps on messages also renew.
+_session_triggers_read_at: WeakKeyDictionary[httpx.AsyncClient, float] = WeakKeyDictionary()
+
+
+async def server_session_triggers_enabled(server_client: httpx.AsyncClient | None) -> bool:
+    """Whether the server accepts omnigent event triggers; see :func:`server_feature_enabled`.
+
+    The flag can change while the runner stays connected, so an answer older than a
+    minute, on or off, is read again when it is next asked for.
+    """
+    if server_client is None:
+        return False
+    now = time.monotonic()
+    read_at = _session_triggers_read_at.get(server_client)
+    due = read_at is None or now - read_at >= _SESSION_TRIGGERS_RECHECK_S
+    cached = _server_features.get(server_client)
+    if due and cached is not None:
+        cached.stale = True
+    enabled = await server_feature_enabled(server_client, "session_triggers")
+    if due:
+        _session_triggers_read_at[server_client] = now
+    return enabled
+
+
 # A read returns the newest entries whose lines fit this budget.
 _READ_OUTPUT_MAX_BYTES = 32 * 1024
 # Retries while the runner's tunnel reconnects; the idempotency key makes them safe.

@@ -916,6 +916,9 @@ function workerSettingsMatch(prompt: string) {
 
 /** Read the generated creation call without treating worker task text as configuration. */
 export function readTriggerWorkerSettings(prompt: string): TriggerWorkerSettings | null {
+  // A header whose fingerprint fails was edited outside the form, so its worker
+  // call isn't a setting the form may rebind the poller with.
+  if (TRIGGER_HEADER_PATTERN.test(prompt) && decodeTriggerPrompt(prompt) === null) return null;
   return workerSettingsMatch(prompt)?.settings ?? null;
 }
 

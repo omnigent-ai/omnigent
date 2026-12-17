@@ -25,7 +25,7 @@ import threading
 import time
 from collections.abc import Awaitable, Callable, Coroutine
 from time import monotonic
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import anyio
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
@@ -113,7 +113,7 @@ from omnigent.server.host_registry import (
     update_harness_accounts,
 )
 from omnigent.server.tunnel_handshake import receive_tunnel_hello
-from omnigent.stores.host_store import HostStore
+from omnigent.stores.host_store import HostNameConflictError, HostStore
 
 if TYPE_CHECKING:
     from omnigent.runner.chrome_browser_profile import ChromeBrowserProfileSetup
@@ -745,12 +745,27 @@ def create_host_tunnel_router(
                         )
         except Exception as exc:
             disconnect_error = exc
-            _logger.exception(
-                "Host tunnel error for %s",
-                host_id,
-                extra=debug_event("host_tunnel", phase="error", stage=stage, **connection_attrs()),
-            )
-            retryable = stage in {"registration", "registry", "connected"}
+            name_conflict = isinstance(exc, HostNameConflictError)
+            if name_conflict:
+                _logger.warning(
+                    "Refusing host %s registration: %s",
+                    host_id,
+                    exc,
+                    extra=debug_event(
+                        "host_tunnel", phase="error", stage=stage, **connection_attrs()
+                    ),
+                )
+            else:
+                _logger.exception(
+                    "Host tunnel error for %s",
+                    host_id,
+                    extra=debug_event(
+                        "host_tunnel", phase="error", stage=stage, **connection_attrs()
+                    ),
+                )
+            retryable = not name_conflict and stage in {"registration", "registry", "connected"}
+            close_code = 4009 if name_conflict else 4005
+            close_reason = "duplicate host name" if name_conflict else "host connection failed"
             await _send_connection_error(
                 ws,
                 stage=stage,
@@ -758,10 +773,10 @@ def create_host_tunnel_router(
                 retryable=retryable,
             )
             if conn is not None:
-                conn.close_requested_code = 4005
-                conn.close_requested_reason = "host connection failed"
+                conn.close_requested_code = close_code
+                conn.close_requested_reason = close_reason
             with contextlib.suppress(Exception):
-                await ws.close(code=4005, reason="host connection failed")
+                await ws.close(code=close_code, reason=close_reason)
             if conn is not None:
                 if host_registry.deregister(host_id, conn=conn):
                     await asyncio.to_thread(host_store.set_offline, host_id)
@@ -891,7 +906,10 @@ async def _sender_loop(ws: WebSocket, conn: HostConnection) -> None:
             return
         conn.diagnostics.dequeued(frame)
         try:
-            await conn.diagnostics.send(ws.send_text, frame.data, app_ping_ts=frame.app_ping_ts)
+            # Host tunnels queue only JSON text; binary request-body chunks
+            # exist only on runner tunnels.
+            data = cast(str, frame.data)
+            await conn.diagnostics.send(ws.send_text, data, app_ping_ts=frame.app_ping_ts)
         except RuntimeError:
             if WebSocketState.DISCONNECTED in (ws.application_state, ws.client_state):
                 # A local close (ping timeout, retire) or the peer's close won the

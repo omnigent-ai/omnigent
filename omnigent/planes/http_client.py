@@ -223,7 +223,9 @@ class HttpRoleSessions(_HttpPlaneClient):
             request = request.model_copy(update={"authority": RoleSessionAuthority.capture()})
         slice_key = request.fields.get("host_id")
         headers = {OMNIGENT_SLICE_KEY_HEADER: slice_key} if isinstance(slice_key, str) else {}
-        delegated = request.starter_authority is not None or request.started_by is not None
+        delegated = request.starter_authority is not None or (
+            request.started_by is not None and request.identity_source is None
+        )
         path = DELEGATED_ROLE_SESSION_PATH if delegated else ROLE_SESSION_PATH
         try:
             async with asyncio.timeout(self._timeout):

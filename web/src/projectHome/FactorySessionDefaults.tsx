@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import {
@@ -38,7 +38,7 @@ export function FactorySessionDefaults({
     queryFn: () => getFactorySessionDefaults(projectId),
     enabled: enabled && !refused,
     retry: false,
-    staleTime: Infinity,
+    staleTime: 0,
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
   });
@@ -108,6 +108,13 @@ function DefaultsForm({
   const [message, setMessage] = useState("");
   const [conflict, setConflict] = useState(false);
   const editable = enabled && !busy && !conflict;
+  const clean = model === textOrNull(defaults.model) && effort === textOrNull(defaults.effort);
+  useEffect(() => {
+    if (!enabled || busy || conflict || message || !clean || initialDefaults === defaults) return;
+    setDefaults(initialDefaults);
+    setModel(textOrNull(initialDefaults.model));
+    setEffort(textOrNull(initialDefaults.effort));
+  }, [busy, clean, conflict, defaults, enabled, initialDefaults, message]);
   function adoptDefaults(next: Defaults) {
     setDefaults(next);
     setModel(textOrNull(next.model));
