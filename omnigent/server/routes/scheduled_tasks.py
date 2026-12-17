@@ -30,6 +30,7 @@ from typing import Annotated, Any, Literal, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
@@ -38,8 +39,11 @@ from omnigent.db.account_authority import account_generation, current_account_us
 from omnigent.entities import Agent, Conversation, Project, ScheduledTask, ScheduledTaskRun
 from omnigent.entities.scheduled_task import (
     DEFAULT_SCHEDULED_TASK_RETRIES,
+    MAX_SCHEDULED_TASK_POLICIES,
     MAX_SCHEDULED_TASK_RETRIES,
+    SCHEDULED_TASK_POLICY_NAME_MAX_CHARS,
     ScheduledTaskOverlapMode,
+    ScheduledTaskPolicy,
 )
 from omnigent.entities.workflow import Workflow
 from omnigent.errors import ErrorCode, OmnigentError
@@ -91,6 +95,7 @@ from omnigent.server.routes.scheduled_task_permissions import (
     scheduled_task_viewer_role,
     without_legacy_sandbox_workspace,
 )
+from omnigent.server.routes.session_policies import require_registered_policy_handler
 from omnigent.server.scheduled import session_triggers
 from omnigent.server.scheduled.harness_settings import (
     role_source_launch_options,
@@ -138,6 +143,10 @@ from omnigent.server.scheduled.session_triggers import (
     parse_session_trigger,
     widened_conditions,
 )
+from omnigent.server.scheduled.task_policies import (
+    COST_BUDGET_POLICY_NAME,
+    keep_task_policies_on_session,
+)
 from omnigent.server.scheduled.telemetry import log_task_created
 from omnigent.server.scheduled.workflow_automations import (
     CONTINUED_SESSION_MESSAGE,
@@ -151,6 +160,7 @@ from omnigent.server.scheduled.workflow_automations import (
     workflow_session_reuse_error,
     workflow_skill_prefix,
 )
+from omnigent.server.schemas import _DOTTED_PATH_RE
 from omnigent.server.session_mcp_selection import (
     MAX_SESSION_MCP_SERVICES,
     SessionMcpSelection,
@@ -164,10 +174,12 @@ from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.conversation_store import (
     LOOP_TIMER_LABEL_KEY,
     LOOP_TIMER_SUPERSEDED_LABEL_KEY,
+    SCHEDULED_TASK_POLICIES_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
     LoopSessionSupersededError,
 )
 from omnigent.stores.permission_store import MAX_SHARED_SCHEDULED_TASKS_PAGE_SIZE
+from omnigent.stores.policy_store import PolicyStore
 from omnigent.stores.project_store import ProjectStore
 from omnigent.stores.scheduled_task_store import (
     MAX_TRIGGER_CONFIG_CHARS,
@@ -175,6 +187,7 @@ from omnigent.stores.scheduled_task_store import (
     ScheduledTaskFirstRunMismatchError,
     ScheduledTaskStore,
     encode_mcp_services,
+    encode_task_policies,
 )
 from omnigent.tools.browser_agent_tools import (
     BROWSER_AGENT_TOOLS_CREATION_LABEL_KEYS,
@@ -269,6 +282,18 @@ class ScheduledTaskRunStats(BaseModel):
     )
 
 
+class ScheduledTaskPolicyInput(BaseModel):
+    """One policy a task gives the sessions its runs start."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=SCHEDULED_TASK_POLICY_NAME_MAX_CHARS)
+    # The dotted path of a handler in ``GET /v1/policy-registry``.
+    handler: str = Field(pattern=_DOTTED_PATH_RE, max_length=512)
+    # Arguments for a handler that is a factory; left out for one called as it is.
+    factory_params: dict[str, Any] | None = None
+
+
 # 9999-12-31T23:59:59Z, the last second ``datetime`` can format.
 _MAX_FIRST_RUN_AT = 253402300799
 _RESERVED_PROMPT_MSG = (
@@ -307,6 +332,11 @@ class CreateScheduledTaskRequest(BaseModel):
     # deployment's service names; validated against the owner's connections.
     mcp_services: list[str] = Field(default_factory=list, max_length=MAX_SESSION_MCP_SERVICES)
     max_cost_usd: float | None = Field(default=None, gt=0)
+    # Policies every session a run starts is given before its prompt is sent. Any
+    # needs ``scheduled_task_policies`` in ``/v1/info``.
+    policies: list[ScheduledTaskPolicyInput] = Field(
+        default_factory=list, max_length=MAX_SCHEDULED_TASK_POLICIES
+    )
     # False mutes, for the owner, the sessions its runs start and any sessions those launch.
     notifications: bool = True
     # Retries of a run whose startup failed before its prompt reached the agent. Above 0
@@ -411,6 +441,10 @@ class UpdateScheduledTaskRequest(BaseModel):
     # Replaces the task's MCP services; [] clears them.
     mcp_services: list[str] | None = Field(default=None, max_length=MAX_SESSION_MCP_SERVICES)
     max_cost_usd: float | None = Field(default=None, gt=0)  # null clears the cap
+    # Replaces the task's policies; [] clears them.
+    policies: list[ScheduledTaskPolicyInput] | None = Field(
+        default=None, max_length=MAX_SCHEDULED_TASK_POLICIES
+    )
     # Applies to sessions started afterward; existing sessions keep their mute.
     notifications: bool | None = None
     max_retries: int | None = Field(default=None, ge=0, le=MAX_SCHEDULED_TASK_RETRIES)
@@ -555,6 +589,17 @@ def _require_overlap_mode_support(request: Request, overlap_mode: str) -> None:
         )
 
 
+def policies_supported(request: Request) -> bool:
+    """Whether tasks may save policies.
+
+    Gated by the ``automation_policies`` release feature, read on each request,
+    because an older scheduler sharing the database starts a run's session
+    without them.
+    """
+    flags = getattr(request.app.state, "feature_flags", None)
+    return flags is not None and flags.enabled(Feature.AUTOMATION_POLICIES)
+
+
 def _validate_worktree_target(
     base_branch: str | None, execution_target: str, host_id: str | None, workspace: str | None
 ) -> None:
@@ -591,6 +636,18 @@ def _hides_trigger_rrule(request: Request) -> bool:
     poll it on its saved rule, so they return it.
     """
     return getattr(request.app.state, "scheduled_task_dispatch_enabled", False)
+
+
+async def _encoded_task_list(build: Callable[[], dict[str, Any]]) -> JSONResponse:
+    """Build and encode a list of tasks in a thread.
+
+    Each task carries its policies with their arguments, so projecting and
+    serializing a page is work that grows with its content.
+
+    :param build: Makes the response body; called in the thread.
+    :returns: The encoded response.
+    """
+    return await asyncio.to_thread(lambda: JSONResponse(jsonable_encoder(build())))
 
 
 def _to_response(
@@ -640,6 +697,15 @@ def _to_response(
         "permission_mode": task.permission_mode,
         "mcp_services": list(task.mcp_services),
         "max_cost_usd": task.max_cost_usd,
+        "policies": [
+            {"name": policy.name, "handler": policy.handler}
+            | (
+                {}
+                if policy.factory_params is None
+                else {"factory_params": dict(policy.factory_params)}
+            )
+            for policy in task.policies
+        ],
         "notifications": task.notifications,
         "max_retries": task.max_retries,
         "overlap_mode": task.overlap_mode,
@@ -990,6 +1056,16 @@ def _clone_request(task: ScheduledTask) -> CreateScheduledTaskRequest:
         permission_mode=task.permission_mode,
         mcp_services=list(task.mcp_services),
         max_cost_usd=task.max_cost_usd,
+        policies=[
+            ScheduledTaskPolicyInput(
+                name=policy.name,
+                handler=policy.handler,
+                factory_params=(
+                    None if policy.factory_params is None else dict(policy.factory_params)
+                ),
+            )
+            for policy in task.policies
+        ],
         notifications=task.notifications,
         max_retries=task.max_retries,
         # The request model rejects a mode this release doesn't accept.
@@ -1015,6 +1091,7 @@ def create_scheduled_tasks_router(
     artifact_store: ArtifactStore | None = None,
     file_store: Any | None = None,
     project_store: ProjectStore | None = None,
+    policy_store: PolicyStore | None = None,
     automations: DeploymentGate = True,
     liveness_lookup: Callable[[list[str]], dict[str, SessionLiveness]] | None = None,
 ) -> APIRouter:
@@ -1028,6 +1105,8 @@ def create_scheduled_tasks_router(
         session its runs start from. ``None`` copies none.
     :param project_store: Checks the project fired sessions are filed into.
         ``None`` rejects tasks that set a project.
+    :param policy_store: Holds the session policies a task's runs set. ``None``
+        rejects tasks that set policies.
     :param automations: Per-request gate; every route returns 404 while it is off.
     :param liveness_lookup: Shared bulk session liveness; masks stale approval counts.
     :param auth_provider: Auth provider used to identify the requesting user.
@@ -1298,6 +1377,86 @@ def create_scheduled_tasks_router(
             host_id,
         )
         return mcp_selection_for(sandbox)
+
+    async def _validated_policies(
+        request: Request, policies: list[ScheduledTaskPolicyInput]
+    ) -> tuple[ScheduledTaskPolicy, ...]:
+        """Check the policies a task is saved with; none need no support."""
+        if not policies:
+            return ()
+        if policy_store is None or not policies_supported(request):
+            raise OmnigentError(
+                "policies needs automation policies, which this server does not enable",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        names: set[str] = set()
+        for policy in policies:
+            if policy.name in names:
+                raise OmnigentError(
+                    f"Two policies are named '{policy.name}'; give each its own name",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            if policy.name == COST_BUDGET_POLICY_NAME:
+                raise OmnigentError(
+                    f"The policy name '{policy.name}' is reserved for the automation's "
+                    "cost budget; choose another",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            names.add(policy.name)
+            await require_registered_policy_handler(policy.handler, policy.factory_params)
+        validated = tuple(
+            ScheduledTaskPolicy(
+                name=policy.name, handler=policy.handler, factory_params=policy.factory_params
+            )
+            for policy in policies
+        )
+        # Rejects a list too large for the column before anything is written. Off the
+        # loop: serializing the arguments takes time that grows with their size.
+        await asyncio.to_thread(encode_task_policies, validated)
+        return validated
+
+    async def _update_continued_session_policies(
+        existing: ScheduledTask, updated: ScheduledTask, policies_changed: bool
+    ) -> None:
+        """Bring the sessions an update affects up to date with the task's policies.
+
+        The session the task continues gets a changed list now, not at its next run,
+        and a session it no longer continues stops holding its policies. Best effort:
+        a run of the task brings its session up to date in any case.
+        """
+        if existing.session_id is not None and existing.session_id != updated.session_id:
+            if existing.policies:
+                await _set_session_task_policies(updated.id, existing.session_id, ())
+        elif policies_changed and updated.session_id is not None:
+            await _set_session_task_policies(updated.id, updated.session_id, updated.policies)
+
+    async def _set_session_task_policies(
+        task_id: str, session_id: str, policies: tuple[ScheduledTaskPolicy, ...]
+    ) -> None:
+        assert policy_store is not None
+        try:
+            held_by = None
+            if policies:
+                session = await asyncio.to_thread(
+                    conversation_store.get_conversation,
+                    session_id,
+                    label_keys=(SCHEDULED_TASK_POLICIES_LABEL_KEY,),
+                )
+                if session is None:
+                    return
+                held_by = session.labels.get(SCHEDULED_TASK_POLICIES_LABEL_KEY)
+            # The label goes on first and comes off last, and only while it is still this
+            # task's, so the task's next run retries a change that failed part way.
+            await keep_task_policies_on_session(
+                conversation_store, policy_store, task_id, policies, session_id, held_by=held_by
+            )
+        except Exception:
+            _logger.warning(
+                "scheduled task %s: could not update its policies on session %s",
+                task_id,
+                session_id,
+                exc_info=True,
+            )
 
     async def _validated_mcp_services(
         request: Request,
@@ -1915,6 +2074,8 @@ def create_scheduled_tasks_router(
             create.overlap_mode == "queue" and not queue_mode_supported(request)
         ):
             create = create.model_copy(update={"overlap_mode": "allow"})
+        # Policies are kept: a copy without them would run unguarded, so while their
+        # feature is off the create below refuses it instead.
         return await _create_task(request, create, cloned_from=task)
 
     async def _create_task(
@@ -2021,6 +2182,7 @@ def create_scheduled_tasks_router(
                 mcp_services = await _validated_mcp_services(
                     request, body.mcp_services, agent, owner, execution_target, joined_sandbox
                 )
+                policies = await _validated_policies(request, body.policies)
                 source = None
                 source_up_to = ""
                 if body.source_session_id is not None:
@@ -2103,6 +2265,7 @@ def create_scheduled_tasks_router(
                         permission_mode=permission_mode,
                         mcp_services=mcp_services,
                         max_cost_usd=body.max_cost_usd,
+                        policies=policies,
                         notifications=body.notifications,
                         max_retries=max_retries,
                         overlap_mode=body.overlap_mode,
@@ -2222,11 +2385,11 @@ def create_scheduled_tasks_router(
             ) from exc
         return {"timezone": body.timezone}
 
-    @router.get("/scheduled-tasks")
+    @router.get("/scheduled-tasks", response_model=dict[str, list[dict[str, Any]]])
     async def list_scheduled_tasks(
         request: Request,
         kind: Literal["automation", "all"] = Query(default="automation"),
-    ) -> dict[str, list[dict[str, Any]]]:
+    ) -> JSONResponse:
         """List the caller's scheduled tasks.
 
         Lists automations unless *kind* is ``all``, so the reminders and timers agents
@@ -2262,18 +2425,20 @@ def create_scheduled_tasks_router(
         await asyncio.to_thread(force_fail_stale_runs, store, running)
         latest_status = await asyncio.to_thread(store.list_latest_run_status_for_tasks, task_ids)
         hide_trigger_rrule = _hides_trigger_rrule(request)
-        return {
-            "scheduled_tasks": [
-                _to_response(
-                    t,
-                    shareable=scheduled_task_shareable(permission_store, t.id),
-                    hide_trigger_rrule=hide_trigger_rrule,
-                    last_run_status=latest_status.get(t.id),
-                    next_run_at=_next_run_at(t, request),
-                )
-                for t in tasks
-            ]
-        }
+        return await _encoded_task_list(
+            lambda: {
+                "scheduled_tasks": [
+                    _to_response(
+                        t,
+                        shareable=scheduled_task_shareable(permission_store, t.id),
+                        hide_trigger_rrule=hide_trigger_rrule,
+                        last_run_status=latest_status.get(t.id),
+                        next_run_at=_next_run_at(t, request),
+                    )
+                    for t in tasks
+                ]
+            }
+        )
 
     @router.get("/scheduled-tasks/inbox", response_model=AutomationFailurePage)
     async def list_automation_inbox(
@@ -2311,7 +2476,7 @@ def create_scheduled_tasks_router(
             next_cursor=f"{next_cursor[0]}:{next_cursor[1]}" if next_cursor else None,
         )
 
-    @router.get("/scheduled-tasks/shared")
+    @router.get("/scheduled-tasks/shared", response_model=dict[str, Any])
     async def list_shared_scheduled_tasks(
         request: Request,
         limit: int = Query(default=50, ge=1, le=MAX_SHARED_SCHEDULED_TASKS_PAGE_SIZE),
@@ -2319,7 +2484,7 @@ def create_scheduled_tasks_router(
         after: str | None = Query(
             default=None, max_length=256, description="Cursor: a previous page's next_cursor"
         ),
-    ) -> dict[str, Any]:
+    ) -> JSONResponse:
         """List one page of the automations other users shared with the caller.
 
         With project_id, list the project's owner-filed automations using live project
@@ -2348,7 +2513,7 @@ def create_scheduled_tasks_router(
         if owner == RESERVED_USER_LOCAL or not scheduled_task_sharing_supported(
             request.app.state, permission_store
         ):
-            return {"scheduled_tasks": [], "next_cursor": None}
+            return JSONResponse({"scheduled_tasks": [], "next_cursor": None})
         assert permission_store is not None
         if project_id is not None:
             project = await asyncio.to_thread(
@@ -2357,7 +2522,7 @@ def create_scheduled_tasks_router(
             if project is None:
                 raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
             if project.user_id == owner:
-                return {"scheduled_tasks": [], "next_cursor": None}
+                return JSONResponse({"scheduled_tasks": [], "next_cursor": None})
             project_cursor = None
             try:
                 if after is not None:
@@ -2415,21 +2580,23 @@ def create_scheduled_tasks_router(
         latest_status = await asyncio.to_thread(store.list_latest_run_status_for_tasks, ids)
         names = await _owner_display_names(tasks)
         hide_trigger_rrule = _hides_trigger_rrule(request)
-        return {
-            "scheduled_tasks": [
-                _to_response(
-                    task,
-                    shareable=scheduled_task_shareable(permission_store, task.id),
-                    hide_trigger_rrule=hide_trigger_rrule,
-                    last_run_status=latest_status.get(task.id),
-                    next_run_at=_next_run_at(task, request),
-                    viewer_role="viewer",
-                    owner_display_name=names.get(task.user_id or "", task.user_id),
-                )
-                for task in tasks
-            ],
-            "next_cursor": next_cursor,
-        }
+        return await _encoded_task_list(
+            lambda: {
+                "scheduled_tasks": [
+                    _to_response(
+                        task,
+                        shareable=scheduled_task_shareable(permission_store, task.id),
+                        hide_trigger_rrule=hide_trigger_rrule,
+                        last_run_status=latest_status.get(task.id),
+                        next_run_at=_next_run_at(task, request),
+                        viewer_role="viewer",
+                        owner_display_name=names.get(task.user_id or "", task.user_id),
+                    )
+                    for task in tasks
+                ],
+                "next_cursor": next_cursor,
+            }
+        )
 
     @router.get("/scheduled-tasks/{scheduled_task_id}")
     async def get_scheduled_task(
@@ -2851,10 +3018,14 @@ def create_scheduled_tasks_router(
         legacy_workspace = existing.workspace != stored.workspace
         if body.timezone is not None:
             _validate_timezone_or_400(body.timezone)
-        fields = body.model_dump(exclude_unset=True)
+        # Policies stay out of the dump: their arguments are unchecked until validated,
+        # and copying them here would be work on the loop that grows with their size.
+        fields = body.model_dump(exclude_unset=True, exclude={"policies"})
         for name in ("session_mode", "mcp_services", "max_retries", "overlap_mode"):
             if fields.get(name) is None:
                 fields.pop(name, None)
+        if body.policies is not None:
+            fields["policies"] = await _validated_policies(request, body.policies)
         _require_retry_support(request, fields.get("max_retries", 0))
         _require_overlap_mode_support(request, fields.get("overlap_mode", "allow"))
         derives_workflow_prompt = await _apply_workflow_update(request, existing, fields, owner)
@@ -3262,6 +3433,12 @@ def create_scheduled_tasks_router(
             ):
                 scheduler.update(updated)
             session_triggers.invalidate_tasks()
+            if policy_store is not None:
+                # Joined: a cancelled request must not leave this write running after
+                # the lock is released, where a later update's write could precede it.
+                await await_joined(
+                    _update_continued_session_policies(existing, updated, "policies" in fields)
+                )
             if cancellation is not None:
                 raise cancellation
             latest_status = await asyncio.to_thread(

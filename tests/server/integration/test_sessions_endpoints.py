@@ -7009,6 +7009,11 @@ _CONTENT_POLICY_REFUSAL_DETAIL = (
     "API Error: Sonnet 4 can't help with this. Start a new session to continue.\n\n"
     "Send feedback with /feedback or learn more: https://www.anthropic.com/legal/aup"
 )
+# The start of a gateway-served OpenAI model's cybersecurity refusal, as Claude Code reports it.
+_CYBER_SAFEGUARD_REFUSAL_DETAIL = (
+    "This content was flagged for possible cybersecurity risk. If this seems wrong, try "
+    "rephrasing your request."
+)
 _CONTENT_POLICY_REFUSAL_CARD = {
     "title": "The model's safeguards blocked this message",
     "cause": (
@@ -7169,6 +7174,14 @@ _CODEX_PROVIDER_DISK_FULL_CARD = {
         ),
         (
             _CONTENT_POLICY_REFUSAL_DETAIL,
+            "content_policy_refusal",
+            _CONTENT_POLICY_REFUSAL_CARD,
+            "claude-code-native-ui",
+            False,
+            {},
+        ),
+        (
+            _CYBER_SAFEGUARD_REFUSAL_DETAIL,
             "content_policy_refusal",
             _CONTENT_POLICY_REFUSAL_CARD,
             "claude-code-native-ui",

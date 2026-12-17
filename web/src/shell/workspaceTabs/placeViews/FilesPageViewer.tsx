@@ -67,7 +67,7 @@ export interface FilesPageViewerProps {
   onShowChanges?: () => void;
   /** Opens a file picked from the path's breadcrumbs; without it they only show the path. */
   onOpenFile?: (path: string) => void;
-  /** Leaves the file for the list of every file, from its path's leading `/`. */
+  /** Leaves the file for the list of every file, from the root at the start of its path. */
   onShowAllFiles?: () => void;
   /** Registers the question the tab asks before it leaves unsaved edits; returns the unregister. */
   registerLeaveGuard?: (guard: FilesPageLeaveGuard) => () => void;
