@@ -895,14 +895,17 @@ async def test_side_effort_reset_without_live_model_does_not_submit() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("lost", "reference_boundary", "saved_usage"),
+    ("failure", "reference_boundary", "saved_usage"),
     [
-        (False, "parent-before", True),
-        (True, "parent-before", True),
-        (True, "parent-before", False),
-        (True, "", True),
-        (True, None, True),
-        (True, "missing", True),
+        (None, "parent-before", True),
+        ("missing", "parent-before", True),
+        ("missing", "parent-before", False),
+        ("missing", "", True),
+        ("missing", None, True),
+        ("missing", "missing", True),
+        ("unconfigured", "parent-before", True),
+        ("mismatch", "parent-before", True),
+        ("policy", "parent-before", True),
     ],
     ids=[
         "live",
@@ -911,10 +914,13 @@ async def test_side_effort_reset_without_live_model_does_not_submit() -> None:
         "empty-parent",
         "legacy",
         "missing-boundary",
+        "provider-unconfigured",
+        "provider-mismatch",
+        "provider-policy-conflict",
     ],
 )
 async def test_resume_side_chat_keeps_its_thread_and_saved_context(
-    tmp_path: Path, lost: bool, reference_boundary: str | None, saved_usage: bool
+    tmp_path: Path, failure: str | None, reference_boundary: str | None, saved_usage: bool
 ) -> None:
     thread_id = "019e96aa-0be2-7343-8d3b-6f914d60936b"
     child = {
@@ -1002,10 +1008,36 @@ async def test_resume_side_chat_keeps_its_thread_and_saved_context(
         calls.append((method, params))
         if method == "config/read":
             return {"result": {"config": {"model_provider": "provider_override"}}}
-        if lost and len(calls) == 1:
-            raise CodexAppServerResponseError(
-                {"code": -32600, "message": f"no rollout found for thread id {thread_id}"}
-            )
+        if failure and len(calls) == 1:
+            errors = {
+                "missing": {"message": f"no rollout found for thread id {thread_id}"},
+                "unconfigured": {
+                    "message": "This chat uses model provider 'omnigent_databricks', "
+                    "which is no longer configured. Restore this provider's "
+                    "configuration to continue.",
+                    "data": {
+                        "type": "modelProviderNotConfigured",
+                        "modelProvider": "omnigent_databricks",
+                    },
+                },
+                "mismatch": {
+                    "message": "The thread's model provider differs from the current provider.",
+                    "data": {
+                        "type": "modelProviderMismatch",
+                        "modelProvider": "omnigent_databricks",
+                        "currentModelProvider": "required_provider",
+                    },
+                },
+                "policy": {
+                    "message": "The thread's model provider conflicts with policy.",
+                    "data": {
+                        "type": "modelProviderPolicyConflict",
+                        "modelProvider": "omnigent_databricks",
+                        "requiredModelProvider": "required_provider",
+                    },
+                },
+            }
+            raise CodexAppServerResponseError({"code": -32600, **errors[failure]})
         if method == "thread/resume" and "path" in params:
             assert state.child_usage_baselines[thread_id] == (0, 0, 0)
             assert read_child_usage_baselines(tmp_path)[thread_id] == (0, 0, 0)
@@ -1031,18 +1063,23 @@ async def test_resume_side_chat_keeps_its_thread_and_saved_context(
             side_chat.unregister_side_chat_forwarder(tmp_path, codex_client)
 
     resume_calls = [params for method, params in calls if method == "thread/resume"]
-    assert len(resume_calls) == (2 if lost else 1)
+    assert len(resume_calls) == (2 if failure else 1)
     assert state.session_for_child_thread(thread_id) == "conv_side"
     assert not state.needs_child_thread_backfill(thread_id)
-    expected_baseline = (0, 0, 0) if lost else (400, 200, 100)
+    expected_baseline = (0, 0, 0) if failure else (400, 200, 100)
     assert state.child_usage_baselines[thread_id] == expected_baseline
     assert read_child_usage_baselines(tmp_path)[thread_id] == expected_baseline
-    if lost:
+    if failure:
         params = resume_calls[-1]
         assert params["threadId"] == thread_id
         assert params["excludeTurns"] is True
         records = [json.loads(line) for line in Path(params["path"]).read_text().splitlines()]
-        assert records[0]["payload"]["model_provider"] == "provider_override"
+        expected_provider = (
+            "required_provider" if failure in {"mismatch", "policy"} else "provider_override"
+        )
+        assert records[0]["payload"]["model_provider"] == expected_provider
+        if failure != "missing":
+            assert params["modelProvider"] == expected_provider
         assert records[0]["payload"]["cwd"] == str(tmp_path)
         payloads = [record["payload"] for record in records if record["type"] == "response_item"]
         texts = [block["text"] for payload in payloads for block in payload.get("content", [])]
@@ -1163,3 +1200,218 @@ def test_old_side_chat_forwarder_cannot_unregister_its_replacement(tmp_path: Pat
     side_chat.unregister_side_chat_forwarder(tmp_path, old)
     assert side_chat._side_chat_forwarders[tmp_path].codex_client is replacement
     side_chat.unregister_side_chat_forwarder(tmp_path, replacement)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "effective_provider", [None, "old_provider"], ids=["unavailable", "unchanged"]
+)
+async def test_resume_side_chat_cannot_recover_without_new_provider(
+    tmp_path: Path, effective_provider: str | None
+) -> None:
+    child = {
+        "id": "conv_side",
+        "kind": "sub_agent",
+        "parent_session_id": "conv_parent",
+        "labels": {
+            "omnigent.wrapper": "codex-native-ui-subagent",
+            "omnigent.codex_native.subagent_thread_id": "thread_side",
+            "omnigent.codex_native.agent_nickname": "Side chat",
+        },
+    }
+    refusal = CodexAppServerResponseError(
+        {
+            "code": -32600,
+            "message": "provider is no longer configured",
+            "data": {"type": "modelProviderNotConfigured", "modelProvider": "old_provider"},
+        }
+    )
+    request = AsyncMock(
+        side_effect=[refusal, {"result": {"config": {"model_provider": effective_provider}}}]
+    )
+    codex_client: Any = SimpleNamespace(request=request)
+    state = fwd._CodexForwarderState(
+        parent_session_id="conv_parent", child_usage_baseline_dir=tmp_path
+    )
+    record_child_usage_baseline(tmp_path, "thread_side", (4, 2, 1))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert "/items" not in request.url.path
+        return httpx.Response(
+            200,
+            json=child if request.url.path.endswith("conv_side") else {"workspace": str(tmp_path)},
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://test"
+    ) as ap_client:
+        side_chat.register_side_chat_forwarder(
+            tmp_path, codex_client=codex_client, ap_client=ap_client, forwarder_state=state
+        )
+        try:
+            with pytest.raises(CodexAppServerResponseError) as raised:
+                await side_chat.resume_side_chat(tmp_path, "conv_side")
+            assert raised.value is refusal
+        finally:
+            side_chat.unregister_side_chat_forwarder(tmp_path, codex_client)
+    assert state.session_for_child_thread("thread_side") is None
+    assert read_child_usage_baselines(tmp_path)["thread_side"] == (4, 2, 1)
+    assert [call.args[0] for call in request.await_args_list] == ["thread/resume", "config/read"]
+
+
+@pytest.mark.asyncio
+async def test_resume_side_chat_restamps_local_history_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    thread_id = "019e96aa-0be2-7343-8d3b-6f914d60936b"
+    child = {
+        "id": "conv_side",
+        "kind": "sub_agent",
+        "parent_session_id": "conv_parent",
+        "labels": {
+            "omnigent.wrapper": "codex-native-ui-subagent",
+            "omnigent.codex_native.subagent_thread_id": thread_id,
+            "omnigent.codex_native.agent_nickname": "Side chat",
+        },
+    }
+    path = codex_native._codex_resume_rollout_path(codex_home_for_bridge_dir(tmp_path), thread_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    records = [
+        {
+            "timestamp": "2026-01-01T00:00:00Z",
+            "type": "session_meta",
+            "payload": {"id": thread_id, "model_provider": "old_provider"},
+        },
+        {
+            "timestamp": "2026-01-01T00:00:00Z",
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "developer",
+                "content": [
+                    {
+                        "type": "input_text",
+                        "text": side_chat.SIDE_REFERENCE_ONLY_INSTRUCTIONS
+                        + " The original parent reference context was not saved for "
+                        "this side conversation and is unavailable. Do not assume "
+                        "you know the parent's history.",
+                    }
+                ],
+            },
+        },
+        {
+            "timestamp": "2026-01-01T00:00:00Z",
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "saved side question"}],
+            },
+        },
+    ]
+    path.write_text("".join(json.dumps(record) + "\n" for record in records))
+    monkeypatch.setattr(codex_native, "_codex_history_retry_sleep", AsyncMock())
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/items"):
+            return httpx.Response(503)
+        return httpx.Response(
+            200,
+            json=child if request.url.path.endswith("conv_side") else {"workspace": str(tmp_path)},
+        )
+
+    refusal = CodexAppServerResponseError(
+        {
+            "code": -32600,
+            "message": "provider is no longer configured",
+            "data": {"type": "modelProviderNotConfigured", "modelProvider": "old_provider"},
+        }
+    )
+    request = AsyncMock(
+        side_effect=[
+            refusal,
+            {"result": {"config": {"model_provider": "new_provider"}}},
+            {"result": {}},
+        ]
+    )
+    codex_client: Any = SimpleNamespace(request=request)
+    state = fwd._CodexForwarderState(
+        parent_session_id="conv_parent", child_usage_baseline_dir=tmp_path
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://test"
+    ) as ap_client:
+        side_chat.register_side_chat_forwarder(
+            tmp_path, codex_client=codex_client, ap_client=ap_client, forwarder_state=state
+        )
+        try:
+            await side_chat.resume_side_chat(tmp_path, "conv_side")
+        finally:
+            side_chat.unregister_side_chat_forwarder(tmp_path, codex_client)
+    actual = [json.loads(line) for line in path.read_text().splitlines()]
+    assert actual[0]["payload"]["model_provider"] == "new_provider"
+    assert actual[1:] == records[1:]
+    assert request.await_args_list[-1].args[1]["modelProvider"] == "new_provider"
+    assert request.await_args_list[-1].args[1]["path"] == str(path)
+    assert read_child_usage_baselines(tmp_path)[thread_id] == (0, 0, 0)
+
+
+@pytest.mark.asyncio
+async def test_resume_side_chat_provider_recovery_retries_only_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    child = {
+        "id": "conv_side",
+        "kind": "sub_agent",
+        "parent_session_id": "conv_parent",
+        "labels": {
+            "omnigent.wrapper": "codex-native-ui-subagent",
+            "omnigent.codex_native.subagent_thread_id": "thread_side",
+            "omnigent.codex_native.agent_nickname": "Side chat",
+        },
+    }
+    rollout = tmp_path / "rollout.jsonl"
+    rollout.write_text(
+        json.dumps({"type": "session_meta", "payload": {"model_provider": "old"}}) + "\n"
+    )
+    monkeypatch.setattr(
+        side_chat, "_rebuild_side_chat_rollout", AsyncMock(return_value=(rollout, "new"))
+    )
+    refusal = CodexAppServerResponseError(
+        {
+            "code": -32600,
+            "message": "provider mismatch",
+            "data": {
+                "type": "modelProviderMismatch",
+                "modelProvider": "old",
+                "currentModelProvider": "new",
+            },
+        }
+    )
+    retry_error = CodexAppServerResponseError(
+        {
+            "code": -32600,
+            "message": "provider still refused",
+            "data": {"type": "modelProviderMismatch", "currentModelProvider": "new"},
+        }
+    )
+    request = AsyncMock(side_effect=[refusal, retry_error])
+    codex_client: Any = SimpleNamespace(request=request)
+    state = fwd._CodexForwarderState(
+        parent_session_id="conv_parent", child_usage_baseline_dir=tmp_path
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json=child)),
+        base_url="http://test",
+    ) as ap_client:
+        side_chat.register_side_chat_forwarder(
+            tmp_path, codex_client=codex_client, ap_client=ap_client, forwarder_state=state
+        )
+        try:
+            with pytest.raises(CodexAppServerResponseError) as raised:
+                await side_chat.resume_side_chat(tmp_path, "conv_side")
+            assert raised.value is retry_error
+        finally:
+            side_chat.unregister_side_chat_forwarder(tmp_path, codex_client)
+    assert request.await_count == 2
+    assert state.session_for_child_thread("thread_side") is None
