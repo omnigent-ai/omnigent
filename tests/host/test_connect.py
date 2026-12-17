@@ -689,7 +689,7 @@ async def test_handle_model_options_serves_the_claude_catalog(
     """
     from omnigent.harnesses.claude_native import main as claude_native
 
-    config = claude_native.ClaudeNativeUcodeConfig(
+    config = claude_native.ClaudeNativeLaunchConfig(
         env={"ANTHROPIC_BASE_URL": "https://gw.example"},
         routable_models=(
             "system.ai.claude-sonnet-5",
@@ -1040,7 +1040,7 @@ async def test_handle_model_options_reports_the_endpoints_wider_catalog(
     monkeypatch.setattr(
         claude_native,
         "resolve_native_claude_config",
-        lambda *, spec, refresh_models=True: claude_native.ClaudeNativeUcodeConfig(
+        lambda *, spec, refresh_models=True: claude_native.ClaudeNativeLaunchConfig(
             env={"ANTHROPIC_DEFAULT_OPUS_MODEL": "system.ai.claude-opus-5"},
             model="system.ai.claude-opus-5",
             routable_models=("system.ai.claude-opus-5", "system.ai.claude-opus-4-8"),

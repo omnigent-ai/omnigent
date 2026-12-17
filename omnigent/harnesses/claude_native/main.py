@@ -474,7 +474,7 @@ class PreparedClaudeTerminal:
 
 
 @dataclass(frozen=True)
-class ClaudeNativeUcodeConfig:
+class ClaudeNativeLaunchConfig:
     """
     Ucode-derived Claude Code launch configuration.
 
@@ -513,7 +513,7 @@ class ClaudeNativeUcodeConfig:
     subscription_auth: bool = False
 
 
-def _serves_canonical_anthropic_ids(claude_config: ClaudeNativeUcodeConfig) -> bool:
+def _serves_canonical_anthropic_ids(claude_config: ClaudeNativeLaunchConfig) -> bool:
     """Whether the config's endpoint accepts canonical Anthropic ids and aliases.
 
     Bedrock and custom gateways route their own model ids only; the Anthropic
@@ -572,7 +572,7 @@ def _claude_family(token: str) -> str | None:
 def claude_catalog_serves_model(
     rows: list[dict[str, object]],
     model: str,
-    claude_config: ClaudeNativeUcodeConfig | None,
+    claude_config: ClaudeNativeLaunchConfig | None,
 ) -> bool:
     """
     Whether a launch of *model* is backed by this config's catalog.
@@ -666,7 +666,7 @@ def _endpoint_origin(url: str) -> str:
     return f"{parsed.scheme}://{host}"
 
 
-def claude_launch_endpoint_label(claude_config: ClaudeNativeUcodeConfig | None) -> str:
+def claude_launch_endpoint_label(claude_config: ClaudeNativeLaunchConfig | None) -> str:
     """
     Name where a launch config sends Claude Code's inference, for log lines.
 
@@ -693,7 +693,7 @@ def claude_launch_endpoint_label(claude_config: ClaudeNativeUcodeConfig | None) 
 
 def resolve_claude_native_model_selection(
     model: str | None,
-    claude_config: ClaudeNativeUcodeConfig | None,
+    claude_config: ClaudeNativeLaunchConfig | None,
 ) -> str | None:
     """Resolve an Omnigent picker id to a model identifier Claude accepts.
 
@@ -732,9 +732,9 @@ def resolve_claude_native_model_selection(
 
 
 def claude_config_with_routed_arms_pinned(
-    claude_config: ClaudeNativeUcodeConfig | None,
+    claude_config: ClaudeNativeLaunchConfig | None,
     routed_arms: Sequence[str],
-) -> ClaudeNativeUcodeConfig | None:
+) -> ClaudeNativeLaunchConfig | None:
     """Repoint Claude Code's family aliases at the router's frozen arms.
 
     The terminal launches before the first turn decision, so ``/model`` can
@@ -779,9 +779,9 @@ def claude_config_with_routed_arms_pinned(
 
 
 def claude_config_with_launch_model_pinned(
-    claude_config: ClaudeNativeUcodeConfig | None,
+    claude_config: ClaudeNativeLaunchConfig | None,
     launch_model: str | None,
-) -> ClaudeNativeUcodeConfig | None:
+) -> ClaudeNativeLaunchConfig | None:
     """Pin an exact launch model into Claude Code's custom picker slot.
 
     The four family aliases are pinned to the NEWEST model each family
@@ -875,7 +875,7 @@ def _claude_model_display_name(tier: str, model_id: str) -> str:
     return f"{family} {'.'.join(version_parts)}" if version_parts else family
 
 
-def _managed_claude_model_config() -> ClaudeNativeUcodeConfig | None:
+def _managed_claude_model_config() -> ClaudeNativeLaunchConfig | None:
     """Read the model overrides Claude Code applies from managed settings."""
     allowed_env = {
         *_UCODE_CLAUDE_TIER_TO_ENV.values(),
@@ -898,7 +898,7 @@ def _managed_claude_model_config() -> ClaudeNativeUcodeConfig | None:
         if model_env:
             raw_default = raw_env.get(_ANTHROPIC_MODEL_ENV)
             default_model = raw_default.strip() if isinstance(raw_default, str) else None
-            return ClaudeNativeUcodeConfig(env=model_env, model=default_model or None)
+            return ClaudeNativeLaunchConfig(env=model_env, model=default_model or None)
     return None
 
 
@@ -989,7 +989,7 @@ def claude_ambient_transport() -> ClaudeAmbientTransport:
 
 
 def claude_native_model_options(
-    claude_config: ClaudeNativeUcodeConfig | None,
+    claude_config: ClaudeNativeLaunchConfig | None,
 ) -> list[dict[str, object]]:
     """Return the model picker rows supported by a Claude launch config.
 
@@ -1090,7 +1090,7 @@ def _parse_claude_current_model(stdout: str) -> dict[str, str]:
 
 
 def _claude_model_probe_launch(
-    claude_config: ClaudeNativeUcodeConfig | None,
+    claude_config: ClaudeNativeLaunchConfig | None,
     extra_args: Sequence[str] = (),
     *,
     stream_input: bool = False,
@@ -1133,7 +1133,7 @@ def _claude_model_probe_launch(
 
 
 def _claude_model_probe_invocation(
-    claude_config: ClaudeNativeUcodeConfig | None,
+    claude_config: ClaudeNativeLaunchConfig | None,
     extra_args: Sequence[str] = (),
     *,
     stream_input: bool = False,
@@ -1162,7 +1162,7 @@ def _claude_model_probe_invocation(
 
 
 async def _resolve_claude_model_alias(
-    claude_config: ClaudeNativeUcodeConfig | None,
+    claude_config: ClaudeNativeLaunchConfig | None,
     alias: str,
 ) -> dict[str, str]:
     """
@@ -1215,7 +1215,7 @@ async def _resolve_claude_model_alias(
 
 
 async def _resolve_claude_model_aliases(
-    claude_config: ClaudeNativeUcodeConfig | None,
+    claude_config: ClaudeNativeLaunchConfig | None,
     aliases: Sequence[str],
 ) -> dict[str, dict[str, str]]:
     """
@@ -1328,7 +1328,7 @@ def _parse_claude_picker_models(stdout: str) -> list[dict[str, Any]] | None:
 
 
 async def _run_claude_model_probe(
-    claude_config: ClaudeNativeUcodeConfig | None,
+    claude_config: ClaudeNativeLaunchConfig | None,
     *,
     stream_input: bool,
 ) -> str | None:
@@ -1418,7 +1418,7 @@ def _parse_claude_legacy_models(stdout: str) -> list[dict[str, Any]]:
 
 
 async def probe_claude_model_options(
-    claude_config: ClaudeNativeUcodeConfig | None,
+    claude_config: ClaudeNativeLaunchConfig | None,
 ) -> ClaudeModelProbe | None:
     """Read the CLI picker, falling back to /model for older Claude releases.
 
@@ -1484,7 +1484,7 @@ async def probe_claude_model_options(
     )
 
 
-def claude_catalog_fingerprint(claude_config: ClaudeNativeUcodeConfig | None) -> str:
+def claude_catalog_fingerprint(claude_config: ClaudeNativeLaunchConfig | None) -> str:
     """The launch fingerprint keying claude's shared model catalog.
 
     One formula for every consumer (host boot probe, runner launch, session
@@ -1524,7 +1524,7 @@ def claude_catalog_fingerprint(claude_config: ClaudeNativeUcodeConfig | None) ->
 
 
 async def claude_model_catalog(
-    claude_config: ClaudeNativeUcodeConfig | None,
+    claude_config: ClaudeNativeLaunchConfig | None,
 ) -> list[dict[str, object]] | None:
     """
     The harness-truth catalog: probe rows with one truthful ``isDefault``.
@@ -1609,7 +1609,7 @@ async def claude_model_catalog(
 
 
 def stored_claude_catalog_rows(
-    claude_config: ClaudeNativeUcodeConfig | None,
+    claude_config: ClaudeNativeLaunchConfig | None,
 ) -> list[dict[str, Any]] | None:
     """The stored catalog rows for this config, or ``None`` when unknown.
 
@@ -1629,7 +1629,7 @@ def stored_claude_catalog_rows(
 
 
 def stored_claude_picker_values(
-    claude_config: ClaudeNativeUcodeConfig | None,
+    claude_config: ClaudeNativeLaunchConfig | None,
     rows: Sequence[Mapping[str, object]] | None = None,
 ) -> list[str]:
     """The ``/model`` spellings this config's picker offers, without probing.
@@ -1655,7 +1655,7 @@ def stored_claude_picker_values(
 
 
 async def claude_launch_catalog(
-    claude_config: ClaudeNativeUcodeConfig | None,
+    claude_config: ClaudeNativeLaunchConfig | None,
 ) -> list[dict[str, object]] | None:
     """
     The shared catalog for this launch config: read the store, probe on miss.
@@ -1676,7 +1676,7 @@ async def claude_launch_catalog(
 
 
 async def claude_reprobed_launch_catalog(
-    claude_config: ClaudeNativeUcodeConfig | None,
+    claude_config: ClaudeNativeLaunchConfig | None,
 ) -> list[dict[str, object]] | None:
     """
     Re-probe this config's catalog now and return the fresh rows.
@@ -1696,7 +1696,7 @@ async def claude_reprobed_launch_catalog(
     )
 
 
-def claude_launch_catalog_is_stale(claude_config: ClaudeNativeUcodeConfig | None) -> bool:
+def claude_launch_catalog_is_stale(claude_config: ClaudeNativeLaunchConfig | None) -> bool:
     """
     Whether this config's stored catalog is past the freshness TTL.
 
@@ -1711,7 +1711,7 @@ def claude_launch_catalog_is_stale(claude_config: ClaudeNativeUcodeConfig | None
 
 
 def native_claude_auth_env_unset(
-    claude_config: ClaudeNativeUcodeConfig | None,
+    claude_config: ClaudeNativeLaunchConfig | None,
 ) -> tuple[str, ...]:
     """Inherited credentials that would override the selected authentication."""
     if claude_config is not None and (
@@ -1750,7 +1750,7 @@ def claude_tool_env_file() -> str:
 
 
 def build_native_claude_terminal_env(
-    claude_config: ClaudeNativeUcodeConfig | None,
+    claude_config: ClaudeNativeLaunchConfig | None,
     *,
     client_surface: str | None = None,
     auto_compact_window: int | None = None,
@@ -3483,7 +3483,7 @@ def _ucode_config_for_profile(
     profile: str | None,
     *,
     refresh_models: bool = True,
-) -> ClaudeNativeUcodeConfig | None:
+) -> ClaudeNativeLaunchConfig | None:
     """
     Resolve native Claude Code launch config from ucode state.
 
@@ -3648,7 +3648,7 @@ def _ucode_config_for_profile(
     # When ucode caches no model and live discovery was unavailable, default it
     # so Claude Code doesn't fall back to a host-config Anthropic id the gateway
     # rejects.
-    return ClaudeNativeUcodeConfig(
+    return ClaudeNativeLaunchConfig(
         env=env,
         api_key_helper=_profile_pinned_auth_command(
             agent_state.auth_command, workspace_url, profile
@@ -3709,7 +3709,7 @@ def _profile_pinned_auth_command(
     return databricks_bearer_token_command(workspace_url, profile, fallback_command=auth_command)
 
 
-def _provider_config_for_native_claude(entry: ProviderEntry) -> ClaudeNativeUcodeConfig | None:
+def _provider_config_for_native_claude(entry: ProviderEntry) -> ClaudeNativeLaunchConfig | None:
     """Build native Claude Code launch config from a generic provider.
 
     The OSS counterpart to :func:`_ucode_config_for_profile`: it takes a
@@ -3784,7 +3784,7 @@ def _provider_config_for_native_claude(entry: ProviderEntry) -> ClaudeNativeUcod
             CLAUDE_CODE_AGENT,
             via_ug=is_ug_route(family.base_url),
         )
-    return ClaudeNativeUcodeConfig(
+    return ClaudeNativeLaunchConfig(
         env={
             _UCODE_CLAUDE_BASE_URL_ENV: family.base_url,
             **pin_env,
@@ -3811,7 +3811,7 @@ def _provider_config_for_native_claude(entry: ProviderEntry) -> ClaudeNativeUcod
     )
 
 
-def _bedrock_config_for_native_claude(entry: ProviderEntry) -> ClaudeNativeUcodeConfig | None:
+def _bedrock_config_for_native_claude(entry: ProviderEntry) -> ClaudeNativeLaunchConfig | None:
     """Build native Claude Code launch config for Bedrock-style gateways.
 
     AWS Bedrock and Bedrock-compatible gateways (like enterprise AI gateways)
@@ -3898,7 +3898,7 @@ def _bedrock_config_for_native_claude(entry: ProviderEntry) -> ClaudeNativeUcode
         family.base_url,
         family.default_model,
     )
-    return ClaudeNativeUcodeConfig(
+    return ClaudeNativeLaunchConfig(
         env={
             _ANTHROPIC_BEDROCK_BASE_URL_ENV: family.base_url,
             _AWS_BEARER_TOKEN_BEDROCK_ENV: token,
@@ -3916,7 +3916,7 @@ def _bedrock_config_for_native_claude(entry: ProviderEntry) -> ClaudeNativeUcode
     )
 
 
-def _foundry_config_for_native_claude(entry: ProviderEntry) -> ClaudeNativeUcodeConfig | None:
+def _foundry_config_for_native_claude(entry: ProviderEntry) -> ClaudeNativeLaunchConfig | None:
     """Build native Claude Code launch config for a Microsoft Foundry resource.
 
     Runs Claude Code in its own Foundry mode (``CLAUDE_CODE_USE_FOUNDRY=1``)
@@ -3971,7 +3971,7 @@ def _foundry_config_for_native_claude(entry: ProviderEntry) -> ClaudeNativeUcode
         family.default_model,
         "api key" if credential_env else "Entra ID",
     )
-    return ClaudeNativeUcodeConfig(
+    return ClaudeNativeLaunchConfig(
         env={
             _CLAUDE_CODE_USE_FOUNDRY_ENV: "1",
             _ANTHROPIC_FOUNDRY_BASE_URL_ENV: family.base_url,
@@ -3995,7 +3995,7 @@ def _native_claude_config_from_entry(
     entry: ProviderEntry,
     *,
     refresh_models: bool = True,
-) -> ClaudeNativeUcodeConfig | None:
+) -> ClaudeNativeLaunchConfig | None:
     """Map a resolved provider entry to a native Claude launch config.
 
     - ``key`` / ``gateway`` / ``local`` → provider gateway config
@@ -4041,7 +4041,7 @@ def _native_claude_config_from_entry(
     log_info_once(
         _logger, "native-claude routing: Claude CLI login (subscription provider %r)", entry.name
     )
-    return ClaudeNativeUcodeConfig(env={}, subscription_auth=True)
+    return ClaudeNativeLaunchConfig(env={}, subscription_auth=True)
 
 
 # Refresh cadence for the broker-backed apiKeyHelper on the managed connect
@@ -4089,7 +4089,7 @@ def _connect_broker_default_model() -> str:
     return model_catalog.resolve_catalog_model("databricks", family="claude").model_id
 
 
-def _connect_broker_claude_config() -> ClaudeNativeUcodeConfig | None:
+def _connect_broker_claude_config() -> ClaudeNativeLaunchConfig | None:
     """Gateway config for a managed host connected via the credential broker.
 
     When the owner links Databricks through the connect flow, ``omnigent host``
@@ -4187,14 +4187,14 @@ def _connect_broker_claude_config() -> ClaudeNativeUcodeConfig | None:
             via_ug=adopted_ug_route,
         )
     env[_CLAUDE_CODE_API_KEY_HELPER_TTL_ENV] = str(_BROKER_APIKEY_HELPER_TTL_MS)
-    return ClaudeNativeUcodeConfig(env=env, api_key_helper=api_key_helper, model=model)
+    return ClaudeNativeLaunchConfig(env=env, api_key_helper=api_key_helper, model=model)
 
 
 def resolve_native_claude_config(
     *,
     spec: AgentSpec | None,
     refresh_models: bool = True,
-) -> ClaudeNativeUcodeConfig | None:
+) -> ClaudeNativeLaunchConfig | None:
     """Resolve the native Claude Code launch config across all offerings.
 
     The single entry point both native-claude launch paths use (the CLI
@@ -4425,7 +4425,7 @@ def _run_with_local_server(
     resume_picker: bool,
     claude_args: tuple[str, ...],
     command: str,
-    claude_config: ClaudeNativeUcodeConfig | None = None,
+    claude_config: ClaudeNativeLaunchConfig | None = None,
     auto_open_conversation: bool = False,
     startup_profiler: StartupProfiler | None = None,
 ) -> None:
@@ -5876,7 +5876,7 @@ async def _prepare_claude_terminal(
     session_bundle: bytes | None,
     claude_args: tuple[str, ...],
     command: str,
-    claude_config: ClaudeNativeUcodeConfig | None = None,
+    claude_config: ClaudeNativeLaunchConfig | None = None,
     startup_profiler: StartupProfiler | None = None,
     startup_progress: RunnerStartupProgress | None = None,
     append_system_prompt: str | None = None,
@@ -7605,7 +7605,7 @@ async def _launch_claude_terminal(
     *,
     command: str,
     bridge_dir: Path,
-    claude_config: ClaudeNativeUcodeConfig | None = None,
+    claude_config: ClaudeNativeLaunchConfig | None = None,
     append_system_prompt: str | None = None,
     allowed_tools: tuple[str, ...] = (),
 ) -> str:
@@ -7783,7 +7783,7 @@ def _claude_terminal_request(
     bridge_dir: Path,
     ap_server_url: str | None = None,
     ap_auth_headers: dict[str, str] | None = None,
-    claude_config: ClaudeNativeUcodeConfig | None = None,
+    claude_config: ClaudeNativeLaunchConfig | None = None,
     append_system_prompt: str | None = None,
     allowed_tools: tuple[str, ...] = (),
 ) -> _JsonObject:

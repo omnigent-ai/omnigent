@@ -1593,7 +1593,7 @@ def _cli_login_probe_listing(
         if cli == "codex":
             return _codex_login_probe_listing(spec)
         from omnigent.harnesses.claude_native.main import (
-            ClaudeNativeUcodeConfig,
+            ClaudeNativeLaunchConfig,
             claude_ambient_transport,
             claude_catalog_fingerprint,
             managed_claude_gateway_signal,
@@ -1621,7 +1621,7 @@ def _cli_login_probe_listing(
         if claude_ambient_transport().leaves_login() or not _claude_probe_runs_sdk_cli():
             return None
         launch_config = (
-            ClaudeNativeUcodeConfig(env={}, subscription_auth=True)
+            ClaudeNativeLaunchConfig(env={}, subscription_auth=True)
             if provider.kind == SUBSCRIPTION_KIND and not managed_claude_gateway_signal()[1]
             else None
         )

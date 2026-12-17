@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
-    from omnigent.harnesses.claude_native.main import ClaudeNativeUcodeConfig
+    from omnigent.harnesses.claude_native.main import ClaudeNativeLaunchConfig
     from omnigent.harnesses.codex_native.app_server import CodexNativeAppServer
     from omnigent.harnesses.codex_native.bridge import CodexNativeBridgeState
 
@@ -370,7 +370,7 @@ def build_native_controls(
     _release_session_harness: Callable[[str], Coroutine[Any, Any, None]],
     _resolve_session_agent_spec: Callable[[str], Coroutine[Any, Any, AgentSpec | None]],
     _resolve_session_claude_launch_config: Callable[
-        [str], Coroutine[Any, Any, ClaudeNativeUcodeConfig | None]
+        [str], Coroutine[Any, Any, ClaudeNativeLaunchConfig | None]
     ],
     _run_turn_bg: Callable[[_JsonObject, str], Coroutine[Any, Any, None]],
     _sdk_compact_inprogress: set[str],

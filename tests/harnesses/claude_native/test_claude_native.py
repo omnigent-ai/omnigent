@@ -448,7 +448,7 @@ def test_claude_terminal_request_injects_claude_config(tmp_path, monkeypatch) ->
     Databricks gateway values to the terminal resource would leave
     Claude Code on its default provider path.
     """
-    config = claude_native.ClaudeNativeUcodeConfig(
+    config = claude_native.ClaudeNativeLaunchConfig(
         env={
             "ANTHROPIC_BASE_URL": "https://example.databricks.com/ai-gateway/anthropic",
             "CLAUDE_CODE_API_KEY_HELPER_TTL_MS": "900000",
@@ -504,7 +504,7 @@ def test_claude_terminal_request_injects_claude_config(tmp_path, monkeypatch) ->
 def test_claude_terminal_request_without_helper_preserves_credentials(
     tmp_path, monkeypatch
 ) -> None:
-    config = claude_native.ClaudeNativeUcodeConfig(
+    config = claude_native.ClaudeNativeLaunchConfig(
         env={
             "CLAUDE_CODE_USE_GATEWAY": "1",
             "ANTHROPIC_AUTH_TOKEN": "test-token",
@@ -525,7 +525,7 @@ def test_claude_terminal_request_without_helper_preserves_credentials(
 
 def test_native_config_does_not_infer_overrides_from_routable_models() -> None:
     """Provider-local ids remain opaque without a provider-supplied map."""
-    config = claude_native.ClaudeNativeUcodeConfig(
+    config = claude_native.ClaudeNativeLaunchConfig(
         env={"ANTHROPIC_BASE_URL": "https://gateway.example/anthropic"},
         api_key_helper="printf token",
         model="deployment-current",
@@ -542,7 +542,7 @@ def test_claude_terminal_request_threads_provider_model_overrides_into_settings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The CLI terminal writes an explicit provider map without parsing ids."""
-    config = claude_native.ClaudeNativeUcodeConfig(
+    config = claude_native.ClaudeNativeLaunchConfig(
         env={"ANTHROPIC_BASE_URL": "https://gateway.example/anthropic"},
         api_key_helper="printf token",
         model="deployment-current",
@@ -571,7 +571,7 @@ def test_claude_terminal_request_does_not_infer_gateway_model_overrides(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A gateway model name alone is not authoritative identity metadata."""
-    config = claude_native.ClaudeNativeUcodeConfig(
+    config = claude_native.ClaudeNativeLaunchConfig(
         env={"ANTHROPIC_BASE_URL": "https://gateway.example/anthropic"},
         api_key_helper="printf token",
         model="name-containing-claude-opus-4-8",
@@ -597,7 +597,7 @@ def test_claude_terminal_request_preserves_user_model_arg(tmp_path, monkeypatch)
     regresses, users who pass ``--model`` would silently get the
     workspace default instead of the model they explicitly requested.
     """
-    config = claude_native.ClaudeNativeUcodeConfig(
+    config = claude_native.ClaudeNativeLaunchConfig(
         env={"ANTHROPIC_BASE_URL": "https://example.databricks.com/ai-gateway/anthropic"},
         api_key_helper="printf token",
         model="databricks-claude-opus-test",
@@ -672,7 +672,7 @@ def test_ucode_config_for_profile_reads_allowlisted_claude_state(
 
     config = claude_native._ucode_config_for_profile("test-profile", refresh_models=False)
 
-    assert config == claude_native.ClaudeNativeUcodeConfig(
+    assert config == claude_native.ClaudeNativeLaunchConfig(
         env={
             "ANTHROPIC_BASE_URL": base_url,
             "CLAUDE_CODE_API_KEY_HELPER_TTL_MS": "123456",
@@ -1210,7 +1210,7 @@ def test_claude_native_model_options_follow_managed_claude_catalog(
     )
 
     config = (
-        claude_native.ClaudeNativeUcodeConfig(env={}, subscription_auth=True)
+        claude_native.ClaudeNativeLaunchConfig(env={}, subscription_auth=True)
         if subscription_auth
         else None
     )
@@ -1248,7 +1248,7 @@ def test_unpinned_family_alias_is_never_swapped_for_the_provider_default(
     instead of silently running the default.
     """
     monkeypatch.setattr(claude_native, "_CLAUDE_CODE_MANAGED_SETTINGS_PATHS", ())
-    config = claude_native.ClaudeNativeUcodeConfig(
+    config = claude_native.ClaudeNativeLaunchConfig(
         env={"ANTHROPIC_BASE_URL": "https://example.databricks.com/ai-gateway/anthropic"},
         model="databricks-claude-sonnet-4-5",
     )
@@ -1258,7 +1258,7 @@ def test_unpinned_family_alias_is_never_swapped_for_the_provider_default(
 
 def test_unpinned_family_alias_passes_through_on_the_anthropic_api() -> None:
     """The Anthropic API resolves aliases natively; never rewrite them there."""
-    config = claude_native.ClaudeNativeUcodeConfig(
+    config = claude_native.ClaudeNativeLaunchConfig(
         env={"ANTHROPIC_BASE_URL": "https://api.anthropic.com"},
         model="claude-sonnet-5",
     )
@@ -1305,7 +1305,7 @@ def test_launch_model_takes_the_custom_slot_when_no_alias_names_it(
     """A launch model gets a slot preserving its exact generation and context."""
     from omnigent.models.claude_model_vocabulary import claude_model_command_arg
 
-    config = claude_native.ClaudeNativeUcodeConfig(
+    config = claude_native.ClaudeNativeLaunchConfig(
         env={
             "ANTHROPIC_BASE_URL": "https://gateway.example/anthropic",
             alias_env: alias_model,
@@ -1340,7 +1340,7 @@ def test_launch_model_needs_no_custom_slot_when_already_speakable(
     opus_pin: str,
 ) -> None:
     """Aliases and the pinned id resolve without the extra slot."""
-    config = claude_native.ClaudeNativeUcodeConfig(
+    config = claude_native.ClaudeNativeLaunchConfig(
         env={
             "ANTHROPIC_DEFAULT_OPUS_MODEL": opus_pin,
             "ANTHROPIC_CUSTOM_MODEL_OPTION": "other-picker-model",
@@ -1365,7 +1365,7 @@ def test_managed_settings_pin_keeps_alias_passthrough_on_a_gateway(
         encoding="utf-8",
     )
     monkeypatch.setattr(claude_native, "_CLAUDE_CODE_MANAGED_SETTINGS_PATHS", (managed_settings,))
-    config = claude_native.ClaudeNativeUcodeConfig(
+    config = claude_native.ClaudeNativeLaunchConfig(
         env={"ANTHROPIC_BASE_URL": "https://example.databricks.com/ai-gateway/anthropic"},
         model="databricks-claude-sonnet-4-5",
     )
@@ -1374,11 +1374,11 @@ def test_managed_settings_pin_keeps_alias_passthrough_on_a_gateway(
 
 def test_family_alias_passes_through_when_substitution_is_not_needed() -> None:
     """Pinned (env resolves it), direct login (Claude does), or no default (nothing to swap in)."""
-    pinned = claude_native.ClaudeNativeUcodeConfig(
+    pinned = claude_native.ClaudeNativeLaunchConfig(
         env={"ANTHROPIC_DEFAULT_OPUS_MODEL": "databricks-claude-opus-4-8"},
         model="databricks-claude-sonnet-4-5",
     )
-    no_default = claude_native.ClaudeNativeUcodeConfig(env={"ANTHROPIC_BASE_URL": "https://x"})
+    no_default = claude_native.ClaudeNativeLaunchConfig(env={"ANTHROPIC_BASE_URL": "https://x"})
     assert claude_native.resolve_claude_native_model_selection("opus", pinned) == "opus"
     assert claude_native.resolve_claude_native_model_selection("opus", None) == "opus"
     assert claude_native.resolve_claude_native_model_selection("opus", no_default) == "opus"
@@ -1386,7 +1386,7 @@ def test_family_alias_passes_through_when_substitution_is_not_needed() -> None:
 
 def test_provider_config_without_pins_offers_only_the_default_model_row() -> None:
     """Gateway configs never get the subscription alias rows they cannot route."""
-    config = claude_native.ClaudeNativeUcodeConfig(
+    config = claude_native.ClaudeNativeLaunchConfig(
         env={"ANTHROPIC_BASE_URL": "https://example.databricks.com/ai-gateway/anthropic"},
         model="databricks-claude-sonnet-4-5",
     )
@@ -1400,7 +1400,7 @@ def test_provider_config_without_pins_offers_only_the_default_model_row() -> Non
     ]
     assert (
         claude_native.claude_native_model_options(
-            claude_native.ClaudeNativeUcodeConfig(env={"ANTHROPIC_BASE_URL": "https://x"})
+            claude_native.ClaudeNativeLaunchConfig(env={"ANTHROPIC_BASE_URL": "https://x"})
         )
         == []
     )
@@ -1413,7 +1413,7 @@ def test_anthropic_endpoint_config_without_pins_lists_nothing_configured() -> No
     supplies the rows for canonical endpoints, so the configured listing
     stays empty rather than inventing aliases.
     """
-    config = claude_native.ClaudeNativeUcodeConfig(
+    config = claude_native.ClaudeNativeLaunchConfig(
         env={"ANTHROPIC_BASE_URL": "https://api.anthropic.com"},
         model="claude-sonnet-5",
     )
@@ -1422,7 +1422,7 @@ def test_anthropic_endpoint_config_without_pins_lists_nothing_configured() -> No
 
 def test_sonnet_5_selection_resolves_to_the_configured_custom_model() -> None:
     """The friendly Sonnet 5 row launches the provider's routable model id."""
-    config = claude_native.ClaudeNativeUcodeConfig(
+    config = claude_native.ClaudeNativeLaunchConfig(
         env={
             "ANTHROPIC_CUSTOM_MODEL_OPTION": "system.ai.claude-sonnet-5[1m]",
         }
@@ -1445,7 +1445,7 @@ def test_sonnet_5_subscription_selection_degrades_to_the_sonnet_alias() -> None:
 
 def test_removed_sonnet_5_selection_falls_back_to_routable_databricks_sonnet() -> None:
     """A stale Sonnet 5 override cannot launch a non-gateway Anthropic id."""
-    config = claude_native.ClaudeNativeUcodeConfig(
+    config = claude_native.ClaudeNativeLaunchConfig(
         env={
             "ANTHROPIC_DEFAULT_SONNET_MODEL": "system.ai.claude-sonnet-4-6",
         }
@@ -7207,7 +7207,7 @@ async def test_prepare_claude_terminal_cold_resume_injects_external_session_id(
         *,
         command: str,
         bridge_dir: Path,
-        claude_config: claude_native.ClaudeNativeUcodeConfig | None = None,
+        claude_config: claude_native.ClaudeNativeLaunchConfig | None = None,
         append_system_prompt: str | None = None,
         allowed_tools: tuple[str, ...] = (),
     ) -> str:
@@ -7361,7 +7361,7 @@ async def test_prepare_claude_terminal_fresh_session_is_not_cold_resumed(
         *,
         command: str,
         bridge_dir: Path,
-        claude_config: claude_native.ClaudeNativeUcodeConfig | None = None,
+        claude_config: claude_native.ClaudeNativeLaunchConfig | None = None,
         append_system_prompt: str | None = None,
         allowed_tools: tuple[str, ...] = (),
     ) -> str:
@@ -11001,7 +11001,7 @@ def test_resolve_native_claude_config_global_databricks_auth_matches_session(
     (_isolated_provider_config / "config.yaml").write_text(
         yaml.safe_dump({"auth": {"type": "databricks", "profile": "oss"}})
     )
-    sentinel = claude_native.ClaudeNativeUcodeConfig(
+    sentinel = claude_native.ClaudeNativeLaunchConfig(
         env={"ANTHROPIC_BASE_URL": "https://db.example/gw"},
         api_key_helper="databricks auth token",
         model="databricks-claude",
@@ -11012,7 +11012,7 @@ def test_resolve_native_claude_config_global_databricks_auth_matches_session(
         profile: str | None,
         *,
         refresh_models: bool = True,
-    ) -> claude_native.ClaudeNativeUcodeConfig | None:
+    ) -> claude_native.ClaudeNativeLaunchConfig | None:
         if not profile:
             return None
         seen.append((profile, refresh_models))
@@ -11060,11 +11060,11 @@ def test_resolve_native_claude_config_managed_gateway_beats_global_auth(
         profile: str | None,
         *,
         refresh_models: bool = True,
-    ) -> claude_native.ClaudeNativeUcodeConfig | None:
+    ) -> claude_native.ClaudeNativeLaunchConfig | None:
         del refresh_models
         if profile:
             seen.append(profile)
-            return claude_native.ClaudeNativeUcodeConfig(env={"ANTHROPIC_BASE_URL": "x"})
+            return claude_native.ClaudeNativeLaunchConfig(env={"ANTHROPIC_BASE_URL": "x"})
         return None
 
     monkeypatch.setattr(claude_native, "_ucode_config_for_profile", _fake_ucode)
@@ -13114,7 +13114,7 @@ def test_routed_arms_repoint_the_family_aliases() -> None:
     from omnigent.models.claude_model_vocabulary import claude_model_command_arg
     from omnigent.server.smart_routing import task_v1_claude_arms
 
-    config = claude_native.ClaudeNativeUcodeConfig(
+    config = claude_native.ClaudeNativeLaunchConfig(
         env={
             "ANTHROPIC_DEFAULT_OPUS_MODEL": "databricks-claude-opus-5",
             "ANTHROPIC_DEFAULT_SONNET_MODEL": "databricks-claude-sonnet-5",
@@ -13141,7 +13141,7 @@ def test_routed_arms_repoint_the_family_aliases() -> None:
 
 
 def test_routed_arms_keep_the_existing_pin_when_no_spelling_is_servable() -> None:
-    config = claude_native.ClaudeNativeUcodeConfig(
+    config = claude_native.ClaudeNativeLaunchConfig(
         env={"ANTHROPIC_DEFAULT_OPUS_MODEL": "databricks-claude-opus-5"},
         model="databricks-claude-opus-5",
         routable_models=("databricks-claude-opus-5",),
@@ -13159,7 +13159,7 @@ def test_routed_arms_keep_the_existing_pin_when_no_spelling_is_servable() -> Non
 
 def _gateway_probe_config(**env_extra: str) -> Any:
     """A ucode-shaped config routed through a gateway endpoint."""
-    return claude_native.ClaudeNativeUcodeConfig(
+    return claude_native.ClaudeNativeLaunchConfig(
         env={
             "ANTHROPIC_BASE_URL": "https://gw.example/anthropic",
             **env_extra,
@@ -13658,7 +13658,7 @@ async def test_claude_model_catalog_marks_the_launch_pin_as_default(
         )
 
     monkeypatch.setattr(claude_native, "probe_claude_model_options", _fake_probe)
-    config = claude_native.ClaudeNativeUcodeConfig(
+    config = claude_native.ClaudeNativeLaunchConfig(
         env={
             "ANTHROPIC_BASE_URL": "https://gw.example/anthropic",
             "ANTHROPIC_DEFAULT_OPUS_MODEL": "system.ai.claude-opus-4-8[1m]",
@@ -13700,7 +13700,7 @@ async def test_custom_provider_catalog_preserves_declared_anthropic_model(
         )
 
     monkeypatch.setattr(claude_native, "probe_claude_model_options", probe)
-    config = claude_native.ClaudeNativeUcodeConfig(
+    config = claude_native.ClaudeNativeLaunchConfig(
         env={"ANTHROPIC_BASE_URL": "https://proxy.example/anthropic"},
         model=model,
         routable_models=(model,),
@@ -13726,8 +13726,8 @@ def test_catalog_fingerprint_changes_with_declared_routable_models(
     _point_claude_at(monkeypatch, tmp_path / "claude")
     (tmp_path / "claude").write_text("binary")
     kwargs = {"env": {"ANTHROPIC_BASE_URL": "https://proxy.example/anthropic"}}
-    unknown = claude_native.ClaudeNativeUcodeConfig(**kwargs)
-    declared = claude_native.ClaudeNativeUcodeConfig(
+    unknown = claude_native.ClaudeNativeLaunchConfig(**kwargs)
+    declared = claude_native.ClaudeNativeLaunchConfig(
         **kwargs, routable_models=("claude-sonnet-4-20250514",)
     )
     assert claude_native.claude_catalog_fingerprint(unknown) != (
@@ -13809,7 +13809,7 @@ def _subscription_catalog() -> list[dict[str, object]]:
         # Anthropic's own endpoint behind a key serves canonical ids too.
         (
             "claude-opus-4-8",
-            claude_native.ClaudeNativeUcodeConfig(
+            claude_native.ClaudeNativeLaunchConfig(
                 env={"ANTHROPIC_BASE_URL": "https://api.anthropic.com"},
                 api_key_helper="printf sk-key",
             ),
@@ -13824,7 +13824,7 @@ def _subscription_catalog() -> list[dict[str, object]]:
         # Gateways and Bedrock route their own spellings only.
         (
             "claude-opus-4-8",
-            claude_native.ClaudeNativeUcodeConfig(
+            claude_native.ClaudeNativeLaunchConfig(
                 env={"ANTHROPIC_BASE_URL": "https://gateway.example/anthropic"},
                 api_key_helper="printf sk-key",
             ),
@@ -13832,7 +13832,7 @@ def _subscription_catalog() -> list[dict[str, object]]:
         ),
         (
             "claude-opus-4-8",
-            claude_native.ClaudeNativeUcodeConfig(
+            claude_native.ClaudeNativeLaunchConfig(
                 env={"ANTHROPIC_BEDROCK_BASE_URL": "https://bedrock.example"},
                 api_key_helper=None,
             ),
@@ -13841,7 +13841,7 @@ def _subscription_catalog() -> list[dict[str, object]]:
     ],
 )
 def test_claude_catalog_serves_model(
-    model: str, config: claude_native.ClaudeNativeUcodeConfig | None, served: bool
+    model: str, config: claude_native.ClaudeNativeLaunchConfig | None, served: bool
 ) -> None:
     """
     Exact rows serve; a canonical id serves on a canonical endpoint when its family is listed."""
@@ -13902,7 +13902,7 @@ def test_claude_catalog_launch_spelling_refuses_an_ambiguous_fold() -> None:
     [
         (None, "Claude Code's own login"),
         (
-            claude_native.ClaudeNativeUcodeConfig(
+            claude_native.ClaudeNativeLaunchConfig(
                 env={
                     "ANTHROPIC_BASE_URL": "https://user:secret@gateway.example:8443/anthropic?sig=1"
                 },
@@ -13911,7 +13911,7 @@ def test_claude_catalog_launch_spelling_refuses_an_ambiguous_fold() -> None:
             "the gateway at https://gateway.example:8443",
         ),
         (
-            claude_native.ClaudeNativeUcodeConfig(
+            claude_native.ClaudeNativeLaunchConfig(
                 env={"ANTHROPIC_BEDROCK_BASE_URL": "https://bedrock.example/v1"},
                 api_key_helper=None,
             ),
@@ -13920,7 +13920,7 @@ def test_claude_catalog_launch_spelling_refuses_an_ambiguous_fold() -> None:
     ],
 )
 def test_claude_launch_endpoint_label_names_where_inference_goes(
-    config: claude_native.ClaudeNativeUcodeConfig | None, label: str
+    config: claude_native.ClaudeNativeLaunchConfig | None, label: str
 ) -> None:
     """
     The label names only the endpoint's origin: no path, userinfo, or query.
@@ -14681,7 +14681,7 @@ def test_configured_provider_wins_over_connect_broker(
     """Ordering non-regression: the connect-broker fallback is the LAST resort. A
     configured provider (spec / explicit default / global auth / ambient) wins even
     when a broker sidecar is present, so a normal Claude harness is never overridden."""
-    sentinel = claude_native.ClaudeNativeUcodeConfig(env={"MARK": "configured-provider"})
+    sentinel = claude_native.ClaudeNativeLaunchConfig(env={"MARK": "configured-provider"})
     # Step-2 explicit-default returns an entry → its config is used, short-circuiting.
     monkeypatch.setattr(
         "omnigent.onboarding.provider_config.default_provider_for_harness",
@@ -14712,7 +14712,7 @@ def test_configured_provider_wins_over_connect_broker_spec_branch(
     sidecar present — the broker is a last resort in the spec path too."""
     from types import SimpleNamespace
 
-    sentinel = claude_native.ClaudeNativeUcodeConfig(env={"MARK": "spec-provider"})
+    sentinel = claude_native.ClaudeNativeLaunchConfig(env={"MARK": "spec-provider"})
     monkeypatch.setattr(
         "omnigent.runtime.workflow._resolve_provider_for_build",
         lambda spec, harness_type, actual_harness: object(),  # spec resolves to a provider entry
