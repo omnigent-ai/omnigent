@@ -1703,6 +1703,9 @@ async def test_pr_link_uncertain_delivery_is_not_retried(failure):
         ("refused", True, None, "refused"),
         ("host_offline", True, None, "refused"),
         ("runner_capability_mismatch", False, None, "refused"),
+        # Refused before the server records the message, like host_offline.
+        ("sandbox_starting", False, None, "queued"),
+        ("sandbox_starting", True, None, "refused"),
         # A rate limiter refuses before the server takes the message.
         ("429", False, "2", "queued"),
         ("429", True, "2", "refused"),
@@ -1742,7 +1745,7 @@ async def test_peer_send_outage_grid(failure, persistent, hint, outcome, monkeyp
             assert 2 <= state.pauses[0] <= 2.5
         if outcome == "unconfirmed" or failure == "403" or hint == "600":
             assert state.requests == 1
-        elif failure in ("host_offline", "runner_capability_mismatch", "429"):
+        elif failure in ("host_offline", "sandbox_starting", "runner_capability_mismatch", "429"):
             assert state.requests == len(state.pauses) + 1
         elif failure == "unreachable":
             assert state.connect_failures == (len(state.pauses) + 1 if persistent else 1)
@@ -1776,7 +1779,13 @@ async def _outage_server(monkeypatch, failure, persistent, hint):
             state.requests += 1
             fails = persistent or state.requests == 1
             fault = failure if fails else "ok"
-            if body and fault not in ("host_offline", "runner_capability_mismatch", "403", "429"):
+            if body and fault not in (
+                "host_offline",
+                "sandbox_starting",
+                "runner_capability_mismatch",
+                "403",
+                "429",
+            ):
                 state.delivered.append(json.loads(body)["data"]["message"])
             if fault == "timeout":
                 await release.wait()
@@ -1791,6 +1800,7 @@ async def _outage_server(monkeypatch, failure, persistent, hint):
             response_body = b'{"queued": true}'
             if fault in (
                 "host_offline",
+                "sandbox_starting",
                 "runner_capability_mismatch",
                 "storage_unavailable",
                 "runner_unavailable",

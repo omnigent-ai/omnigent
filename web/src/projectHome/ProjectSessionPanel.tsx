@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { Maximize2Icon, XIcon } from "lucide-react";
 import { FullSessionChat } from "@/components/chat/FullSessionChat";
 import { RenderErrorBoundary } from "@/components/RenderErrorBoundary";
@@ -12,10 +13,13 @@ const HEADER_HEIGHT = "2.75rem";
 export function ProjectSessionPanel({
   sessionId,
   panelTitle,
+  notice,
   onClose,
 }: {
   sessionId: string;
   panelTitle?: string;
+  /** Shown under the header, above the transcript, such as a prompt to set up the project. */
+  notice?: ReactNode;
   onClose: () => void;
 }) {
   const { session } = useSession(sessionId);
@@ -60,12 +64,21 @@ export function ProjectSessionPanel({
         </Tooltip>
       </header>
       <div className="flex min-h-0 flex-1 flex-col">
+        {notice && (
+          // Clears the header, so the transcript starts below the notice instead of under the glass.
+          <div
+            className="shrink-0 px-3 pb-2"
+            style={{ paddingTop: `calc(${HEADER_HEIGHT} + 0.25rem)` }}
+          >
+            {notice}
+          </div>
+        )}
         <RenderErrorBoundary name="chat" resetKey={sessionId}>
           <FullSessionChat
             key={sessionId}
             sessionId={sessionId}
             evenComposerPadding
-            transcriptTopInset={HEADER_HEIGHT}
+            transcriptTopInset={notice ? undefined : HEADER_HEIGHT}
           />
         </RenderErrorBoundary>
       </div>

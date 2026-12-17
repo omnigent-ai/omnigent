@@ -24,7 +24,10 @@ from pathlib import Path
 import httpx
 import pytest
 
-from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
+from omnigent.harnesses.claude_native.bridge import (
+    _CLAUDE_HOOK_ENV_PINS,
+    claude_launch_permission_mode,
+)
 from omnigent.harnesses.claude_native.main import (
     ClaudeNativeUcodeConfig,
     build_native_claude_terminal_env,
@@ -1789,7 +1792,10 @@ async def test_auto_launch_prepares_configured_caller_settings(
             settings = json.loads((private / "claude-caller-settings.json").read_text())
             observed.append(settings)
             if not stdin_enabled:
-                assert settings["env"] == caller_env
+                # The config-edit guard pins the hook launch environment on top
+                # of the caller's env; baseline selection must not override either.
+                hook_pins = {name: os.environ.get(name, "") for name in _CLAUDE_HOOK_ENV_PINS}
+                assert settings["env"] == {**caller_env, **hook_pins}
             if real_shell is not None:
                 if command == "claude" and stdin_enabled:
                     assert settings["env"]["OMNIGENT_CLAUDE_REAL_SHELL"] == str(caller_shell)
