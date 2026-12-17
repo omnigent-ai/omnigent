@@ -954,6 +954,107 @@ def test_latest_message_items_query_omits_search_text(
     assert item.data.content[0]["text"] == "visible reply"
 
 
+def test_latest_message_items_query_sqlite_plan_drives_from_ranked_positions(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """On an unanalyzed SQLite database (no ``sqlite_stat1``), the outer join
+    must drive from ``ranked_positions`` and seek ``conversation_items`` by the
+    4-column ``ix_conversation_items_conv_type_position`` index rather than
+    scanning ``conversation_items`` outer and re-executing ``ranked_positions``
+    per row (O(N^2), see #17965).
+    """
+    from sqlalchemy import event
+    from sqlalchemy.dialects import postgresql, sqlite
+
+    from omnigent.stores.conversation_store.sqlalchemy_store import (
+        _latest_message_items_query,
+    )
+
+    conv_a = conversation_store.create_conversation(title="a")
+    conv_b = conversation_store.create_conversation(title="b")
+    for conv in (conv_a, conv_b):
+        conversation_store.append(
+            conv.id,
+            [_message(f"msg-{i}") for i in range(5)],
+        )
+
+    query = _latest_message_items_query([conv_a.id, conv_b.id], 2)
+
+    # Compiles to valid CROSS JOIN SQL on both SQLite and PostgreSQL dialects.
+    for dialect in (sqlite.dialect(), postgresql.dialect()):
+        compiled_sql = str(query.compile(dialect=dialect))
+        assert "CROSS JOIN conversation_items" in compiled_sql
+
+    with conversation_store._conv_session("explain_latest_message_items") as session:
+        if session.bind is None or session.bind.dialect.name != "sqlite":
+            pytest.skip("SQLite-specific query plan regression test")
+        conn = session.connection()
+        captured: list[tuple[str, Any]] = []
+
+        def _capture_sql(
+            _conn: Any,
+            _cursor: Any,
+            statement: str,
+            parameters: Any,
+            _context: Any,
+            _executemany: bool,
+        ) -> None:
+            captured.append((statement, parameters))
+
+        event.listen(conn, "before_cursor_execute", _capture_sql)
+        try:
+            session.execute(query).fetchall()
+        finally:
+            event.remove(conn, "before_cursor_execute", _capture_sql)
+
+        assert len(captured) == 1
+        stmt, params = captured[0]
+        raw_cursor = conn.connection.cursor()
+        try:
+            plan_rows = [
+                str(row[-1])
+                for row in raw_cursor.execute(f"EXPLAIN QUERY PLAN {stmt}", params).fetchall()
+            ]
+        finally:
+            raw_cursor.close()
+
+    # Top-level join must scan ranked_positions first, then exact-seek conversation_items.
+    scan_ranked_idx = next(
+        (i for i, detail in enumerate(plan_rows) if detail == "SCAN ranked_positions"),
+        None,
+    )
+    seek_items_idx = next(
+        (
+            i
+            for i, detail in enumerate(plan_rows)
+            if "SEARCH conversation_items USING INDEX ix_conversation_items_conv_type_position"
+            in detail
+            and "workspace_id=? AND conversation_id=? AND type=? AND position=?" in detail
+        ),
+        None,
+    )
+    assert scan_ranked_idx is not None, f"Unexpected plan: {plan_rows}"
+    assert seek_items_idx is not None, f"Unexpected plan: {plan_rows}"
+    assert scan_ranked_idx < seek_items_idx, (
+        f"Expected ranked_positions to drive outer loop before conversation_items: {plan_rows}"
+    )
+
+    # Functional sanity check on the same unanalyzed DB.
+    result = conversation_store.list_latest_message_items_for_conversations(
+        [conv_a.id, conv_b.id], per_conversation_limit=2
+    )
+    assert [
+        item.data.content[0]["text"]
+        for item in result[conv_a.id]
+        if isinstance(item.data, MessageData)
+    ] == ["msg-4", "msg-3"]
+    assert [
+        item.data.content[0]["text"]
+        for item in result[conv_b.id]
+        if isinstance(item.data, MessageData)
+    ] == ["msg-4", "msg-3"]
+
+
 def _message(text: str) -> NewConversationItem:
     """Build an assistant message item whose only text block is *text*."""
     return NewConversationItem(

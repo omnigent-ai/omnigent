@@ -32,13 +32,17 @@ from sqlalchemy import (
     or_,
     select,
     text,
+    true,
     tuple_,
     update,
 )
 from sqlalchemy.engine import CursorResult, Row
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import QueryableAttribute, Session, load_only
 from sqlalchemy.orm.attributes import flag_modified
+from sqlalchemy.sql.compiler import SQLCompiler
+from sqlalchemy.sql.selectable import Join
 
 from omnigent._wrapper_labels import UI_MODE_LABEL_KEY, WRAPPER_LABEL_KEY
 from omnigent.db.account_authority import AccountAuthority, require_active_account
@@ -1369,6 +1373,33 @@ def _remap_item_file_references(
     return changed
 
 
+class _OrderedCrossJoin(Join):
+    """
+    ``CROSS JOIN`` clause that pins left-to-right join order in SQLite.
+
+    Without ``sqlite_stat1`` statistics (the default for unanalyzed SQLite
+    databases), SQLite's query planner can flip an ordinary ``INNER JOIN`` on a
+    window-function co-routine and scan the full table on the outer loop,
+    re-executing the window sort for every row (O(N^2)). Emitting ``CROSS JOIN``
+    instructs SQLite to drive from the left-hand subquery while remaining valid
+    ANSI SQL on PostgreSQL (where the planner treats ``CROSS JOIN ... WHERE``
+    equivalently to an ``INNER JOIN``).
+    """
+
+    inherit_cache = True
+
+
+@compiles(_OrderedCrossJoin)
+def _compile_ordered_cross_join(
+    element: _OrderedCrossJoin, compiler: SQLCompiler, **kw: Any
+) -> str:
+    kw = dict(kw, asfrom=True)
+    return (
+        f"{compiler.process(element.left, **kw)} CROSS JOIN "
+        f"{compiler.process(element.right, **kw)}"
+    )
+
+
 def _latest_message_items_query(
     conversation_ids: list[str], per_conversation_limit: int
 ) -> Select[Any]:
@@ -1377,10 +1408,11 @@ def _latest_message_items_query(
 
     Ranks only ``(conversation_id, position)``, which
     ``ix_conversation_items_conv_type_position`` covers, so the window scan never
-    touches item payloads. It then joins the top-N keys back on
-    ``(workspace_id, conversation_id, position)`` to load the projected columns
-    for just those rows. The heavy ``search_text`` column is omitted because the
-    message-preview caller never reads it.
+    touches item payloads. It then drives the join from ``ranked_positions`` via
+    ``CROSS JOIN`` so SQLite cannot reorder ``conversation_items`` onto the outer
+    loop when ``sqlite_stat1`` statistics are absent, seeking each top-N key on
+    ``(workspace_id, conversation_id, type, position)``. The heavy ``search_text``
+    column is omitted because the message-preview caller never reads it.
 
     :param conversation_ids: Conversation ids to fetch messages for,
         e.g. ``["conv_child1", "conv_child2"]``.
@@ -1420,17 +1452,13 @@ def _latest_message_items_query(
             SqlConversationItem.data,
             SqlConversationItem.created_by,
         )
-        .join(
-            ranked_positions,
-            and_(
-                SqlConversationItem.conversation_id == ranked_positions.c.conversation_id,
-                SqlConversationItem.position == ranked_positions.c.position,
-            ),
-        )
+        .select_from(_OrderedCrossJoin(ranked_positions, SqlConversationItem, onclause=true()))
         .where(
             ranked_positions.c.row_num <= per_conversation_limit,
             SqlConversationItem.workspace_id == workspace_id,
+            SqlConversationItem.conversation_id == ranked_positions.c.conversation_id,
             SqlConversationItem.type == message_type,
+            SqlConversationItem.position == ranked_positions.c.position,
         )
         .order_by(SqlConversationItem.conversation_id, SqlConversationItem.position.desc())
     )
