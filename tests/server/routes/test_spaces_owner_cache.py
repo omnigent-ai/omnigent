@@ -39,11 +39,18 @@ pytestmark = pytest.mark.asyncio
 
 
 @pytest.fixture(autouse=True)
-def _no_flag_warmup(monkeypatch: pytest.MonkeyPatch) -> None:
+def _no_flag_warmup(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
     # Most cases exercise the cache right after the flag is on; the warm-up has its own test.
     from omnigent.server import spaces as spaces_routes
 
-    monkeypatch.setattr(spaces_routes, "SPACE_OWNER_FLAG_WARMUP_SECONDS", 0.0)
+    if "rollout_clock" not in request.fixturenames:
+        monkeypatch.setattr(spaces_routes, "SPACE_OWNER_FLAG_WARMUP_SECONDS", 0.0)
+
+
+@pytest.fixture
+def rollout_clock(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    # Advance only the router clock. Real entry ages keep expiry from masking a missed reset.
+    return _shifted_clock(monkeypatch)
 
 
 # The space routes' store fixture, shared with those tests.
@@ -863,7 +870,10 @@ async def _reached(event: threading.Event, write: asyncio.Task) -> None:
 
 
 async def test_a_write_started_with_the_feature_off_bars_cached_serving_after_it_turns_on(
-    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    stores: SimpleNamespace,
+    tmp_path: Path,
+    rollout_clock: list[float],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # The write is held before its record commit, the feature turns on, and a read runs. The
     # commit then lands and the write is held again, after it, before the request finishes.
@@ -924,6 +934,7 @@ async def test_a_write_started_with_the_feature_off_bars_cached_serving_after_it
             app.state.feature_flags = on
             # The first read after the feature is on warms up; the second may cache the old value.
             await client.post(base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE))
+            rollout_clock[0] += 301
             before_commit = await client.post(
                 base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
             )
@@ -1335,11 +1346,10 @@ async def test_an_old_catch_up_does_not_end_a_newer_acquisitions_grace_period(
 
 
 async def test_nothing_read_during_the_flag_warm_up_is_served_once_it_is_over(
-    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    stores: SimpleNamespace, tmp_path: Path, rollout_clock: list[float]
 ) -> None:
 
-    offset = _shifted_clock(monkeypatch)
-    monkeypatch.setattr("omnigent.server.spaces.SPACE_OWNER_FLAG_WARMUP_SECONDS", 300.0)
+    offset = rollout_clock
     owner_app = _app(stores, tmp_path, features="spaces,space_owner_cache")
     other_app = _app(stores, tmp_path, features="spaces")
     async with (
@@ -1368,7 +1378,7 @@ async def test_nothing_read_during_the_flag_warm_up_is_served_once_it_is_over(
 
 
 async def test_a_cache_from_before_a_flag_off_period_is_not_served_after_it_is_on_again(
-    stores: SimpleNamespace, tmp_path: Path
+    stores: SimpleNamespace, tmp_path: Path, rollout_clock: list[float]
 ) -> None:
     from concurrent.futures import ThreadPoolExecutor
 
@@ -1385,6 +1395,7 @@ async def test_a_cache_from_before_a_flag_off_period_is_not_served_after_it_is_o
         ) as elsewhere,
     ):
         space, base, record = await _published_record(client)
+        rollout_clock[0] += 301
         await client.post(
             base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
         )  # warm
@@ -1429,10 +1440,11 @@ async def test_a_cache_from_before_a_flag_off_period_is_not_served_after_it_is_o
         owner.answer = True
 
         # Re-enabled during a drain once more, with the whole-cache reset that the first request
-        # after it starts queued behind a busy worker. The warm-up is zero here, so only the
-        # pending reset keeps a read of another space from the cache from before. The first
+        # after it starts queued behind a busy worker. The warm-up ends while the
+        # reset still waits, so only that reset prevents a stale cache hit. The first
         # request is cancelled while its reset waits; once the reset runs, the cache serves again.
         other, other_base, other_record = await _published_record(client)
+        rollout_clock[0] += 301
         get_other = _rpc(other, "get", id=other_record["id"])
         await client.post(other_base, json=get_other, headers=_as(ALICE))  # cached
         app.state.feature_flags = off
@@ -1459,6 +1471,7 @@ async def test_a_cache_from_before_a_flag_off_period_is_not_served_after_it_is_o
             )
             # Later jobs run at once on another executor; the reset still waits for its worker.
             loop.set_default_executor(ThreadPoolExecutor(max_workers=4))
+            rollout_clock[0] += 301
             concurrent = await client.post(other_base, json=get_other, headers=_as(ALICE))
             first.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -1597,17 +1610,14 @@ class _UnknownFor(_Ownership):
 async def test_withdrawn_attestation_stops_cached_serving_until_a_warm_up_after_it_returns(
     stores: SimpleNamespace,
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    rollout_clock: list[float],
     first_after_return: str,
 ) -> None:
-    # The warm-up is shorter than an entry's max age, so only the drop when attestation returns
+    # Only the router clock advances, so the drop when attestation returns
     # keeps a space nobody read while it was withdrawn from serving its old value. The first
     # request after it returns may be a write refused because its own space's owner is unknown:
     # the drop it carries still runs, with the epoch unchanged and with a higher one.
-    from omnigent.server import spaces as spaces_routes
-
-    offset = _shifted_clock(monkeypatch)
-    monkeypatch.setattr(spaces_routes, "SPACE_OWNER_FLAG_WARMUP_SECONDS", 10.0)
+    offset = rollout_clock
     owner = _UnknownFor()
     owner_app = _app(
         stores, tmp_path / "owner", features="spaces,space_owner_cache", ownership=owner
@@ -1626,7 +1636,7 @@ async def test_withdrawn_attestation_stops_cached_serving_until_a_warm_up_after_
             "untouched": await _published(owned),
             "unknown": await _published(owned),
         }
-        offset[0] += 11  # the first warm-up is over
+        offset[0] += 301  # the first warm-up is over
         records: dict[str, dict] = {}
         for which, space in spaces.items():
             created = await owned.post(
@@ -1686,7 +1696,7 @@ async def test_withdrawn_attestation_stops_cached_serving_until_a_warm_up_after_
         assert await read() == {"title": "v2"}
         await write_elsewhere("v3")
         assert await read() == {"title": "v3"}  # still uncached during the warm-up
-        offset[0] += 11  # the restarted warm-up is over
+        offset[0] += 301  # the restarted warm-up is over
         assert await read() == {"title": "v3"}  # cached again from here
         await write_elsewhere("v4")
         assert await read() == {"title": "v3"}
@@ -1706,7 +1716,7 @@ async def test_withdrawn_attestation_stops_cached_serving_until_a_warm_up_after_
         assert await read() == {"title": "v5"}
         await write_elsewhere("v6")
         assert await read() == {"title": "v6"}  # uncached during the new warm-up
-        offset[0] += 11
+        offset[0] += 301
         assert await read() == {"title": "v6"}
         await write_elsewhere("v7")
         assert await read() == {"title": "v6"}  # cached once it is over

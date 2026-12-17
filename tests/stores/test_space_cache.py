@@ -576,9 +576,11 @@ def test_a_whole_space_drop_of_a_large_space_never_serves_an_entry_it_has_not_ye
     # miss, and one filled after the drop is served and kept.
     from omnigent.stores.space_store import cache as cache_module
 
-    monkeypatch.setattr(cache_module, "_RELEASE_CHUNK", 2)
     cache = _cache()
-    old_keys = [(SPACE, SHARED, "data/cards", "f", f"{index}.json") for index in range(5)]
+    old_keys = [
+        (SPACE, SHARED, "data/cards", "f", f"{index}.json")
+        for index in range(cache_module._RELEASE_CHUNK + 2)
+    ]
     for old_key in old_keys:
         cache.put_document(old_key, {"old": True}, cache.begin_fill(SPACE))
     fresh = (SPACE, SHARED, "data/cards", "f", "fresh.json")

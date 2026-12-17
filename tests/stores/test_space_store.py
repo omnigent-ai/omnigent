@@ -535,12 +535,13 @@ def test_a_delete_succeeds_when_its_deadline_passes_after_it_commits(
     # skip its cleanup.
     from omnigent.stores.space_store import local
 
-    monkeypatch.setattr(local, "_OWNER_SEGMENT_SIZE", 1)
     location = tmp_path / "spaces"
     store = LocalSpaceStore(str(location))
     first = store.create(ALICE, "First")
+    fillers = [store.create(ALICE, "Filler") for _ in range(local._OWNER_SEGMENT_SIZE - 1)]
     second = store.create(ALICE, "Second")
-    monkeypatch.setattr(local, "_OWNER_INDEX_WAIT_S", 0.05)
+    for filler in fillers:
+        assert store.delete(filler.id)
     clock = [1000.0]
     monkeypatch.setattr(deadline_module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     real_replace = os.replace
