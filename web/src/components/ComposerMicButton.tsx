@@ -278,16 +278,18 @@ export const ComposerMicButton = memo(function ComposerMicButton({
       }
       return true;
     };
+    // Keeps words the recognizer never finalized, before anything else ends the take.
+    const settlePending = () => {
+      const pending = interimRef.current;
+      interimRef.current = "";
+      if (!pending || discardingRef.current) return;
+      if (disabledRef.current) onInterimRef.current?.("");
+      else onTranscriptRef.current(pending);
+    };
     const handleEnd = () => {
       if (serverTakeOwnsState()) return;
       transitionRef.current = false;
-      // A recognizer can end before finalizing its last words; keep them.
-      const pending = interimRef.current;
-      interimRef.current = "";
-      if (pending && !discardingRef.current) {
-        if (disabledRef.current) onInterimRef.current?.("");
-        else onTranscriptRef.current(pending);
-      }
+      settlePending();
       if (restartTake()) return;
       webSpeechTakeRef.current = null;
       setIsListening(false);
@@ -300,6 +302,7 @@ export const ComposerMicButton = memo(function ComposerMicButton({
       // follows restarts a live take. Any other error ends it.
       if (err === "no-speech" && webSpeechTakeRef.current) return;
       webSpeechTakeRef.current = null;
+      settlePending();
       // An unavailable or blocked speech service can still use client mic
       // capture with server transcription. getUserMedia checks mic permission.
       if (
@@ -307,10 +310,6 @@ export const ComposerMicButton = memo(function ComposerMicButton({
         serverAvailableRef.current &&
         !disabledRef.current
       ) {
-        // The server take snapshots the draft next, so settle this take's partial first.
-        const pending = interimRef.current;
-        interimRef.current = "";
-        if (pending && !discardingRef.current) onTranscriptRef.current(pending);
         setIsListening(false);
         void toggleServerRef.current();
         return;
@@ -330,11 +329,12 @@ export const ComposerMicButton = memo(function ComposerMicButton({
       const speechEvent = event as SpeechRecognitionEventLike;
       let finalTranscript = "";
       let interimTranscript = "";
-      for (let i = speechEvent.resultIndex; i < speechEvent.results.length; i += 1) {
+      // Finals before resultIndex were delivered already; interim results there still stand.
+      for (let i = 0; i < speechEvent.results.length; i += 1) {
         const result = speechEvent.results[i];
         const transcript = result[0]?.transcript ?? "";
-        if (result.isFinal) finalTranscript += transcript;
-        else interimTranscript += transcript;
+        if (!result.isFinal) interimTranscript += transcript;
+        else if (i >= speechEvent.resultIndex) finalTranscript += transcript;
       }
       const trimmed = finalTranscript.trim();
       const interim = interimTranscript.trim();

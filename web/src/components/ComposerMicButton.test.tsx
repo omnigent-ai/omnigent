@@ -17,6 +17,7 @@ import { act, cleanup, fireEvent, render, renderHook, screen } from "@testing-li
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { ALT_KEY, MOD_KEY } from "@/components/KeyboardShortcut";
 import { useApproveHotkey } from "@/hooks/useApproveHotkey";
+import { useDictationInsert } from "@/hooks/useDictationInsert";
 import type { AnyBlock } from "@/lib/blocks";
 import { CapabilitiesContext } from "@/lib/CapabilitiesContext";
 import type { ServerInfo } from "@/lib/capabilities";
@@ -24,7 +25,7 @@ import type { DictationSessionEvents } from "@/lib/dictation";
 import { isMacPlatform } from "@/lib/hotkeys";
 import { AskUserQuestionForm } from "./blocks/AskUserQuestionForm";
 import { useChatStore } from "@/store/chatStore";
-import { useRef } from "react";
+import { useRef, useState } from "react";
 import { ComposerMicButton } from "./ComposerMicButton";
 
 /** Hovers the mic button and returns the tooltip it opens. */
@@ -111,6 +112,35 @@ function installSpeechRecognition() {
     removeEventListener() {}
   }
   vi.stubGlobal("SpeechRecognition", FakeRecognition);
+}
+
+/** A draft dictated into the way the composers wire it, releasing the take when listening ends. */
+function DictatedDraft() {
+  const [draft, setDraft] = useState("");
+  const dictation = useDictationInsert(draft, (next) => setDraft(next));
+  return (
+    <>
+      <output data-testid="draft">{draft}</output>
+      <ComposerMicButton
+        onTranscript={dictation.appendFinal}
+        onInterim={dictation.replaceInterim}
+        onListeningChange={(listening) => {
+          if (!listening) dictation.release();
+        }}
+      />
+    </>
+  );
+}
+
+/** A `result` event whose results are [transcript, isFinal] pairs. */
+function resultsEvent(resultIndex: number, results: [string, boolean][]) {
+  return {
+    resultIndex,
+    results: Object.assign(
+      { length: results.length },
+      results.map(([transcript, isFinal]) => ({ length: 1, isFinal, 0: { transcript } })),
+    ),
+  };
 }
 
 /** Build a SpeechRecognition `result` event carrying one transcript. */
@@ -257,6 +287,45 @@ describe("ComposerMicButton", () => {
     act(() => handlers.result?.(resultEvent("hello world")));
     expect(onTranscript).toHaveBeenCalledWith("hello world");
     expect(onInterim).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps interim words the browser didn't revise", () => {
+    render(<DictatedDraft />);
+    const button = screen.getByRole("button", { name: "Voice dictation" });
+    fireEvent.click(button);
+    act(() => handlers.start?.({}));
+    act(() =>
+      handlers.result?.(
+        resultsEvent(0, [
+          ["hello ", false],
+          ["wor", false],
+        ]),
+      ),
+    );
+    act(() =>
+      handlers.result?.(
+        resultsEvent(1, [
+          ["hello ", false],
+          ["world", false],
+        ]),
+      ),
+    );
+    expect(screen.getByTestId("draft")).toHaveTextContent("hello world");
+
+    fireEvent.click(button);
+    act(() => handlers.end?.({}));
+    expect(screen.getByTestId("draft").textContent).toBe("hello world");
+  });
+
+  it("keeps a partial exactly once when the take ends on an error", () => {
+    render(<DictatedDraft />);
+    fireEvent.click(screen.getByRole("button", { name: "Voice dictation" }));
+    act(() => handlers.start?.({}));
+    act(() => handlers.result?.(resultEvent("almost done", false)));
+
+    act(() => handlers.error?.({ error: "audio-capture" }));
+    act(() => handlers.end?.({}));
+    expect(screen.getByTestId("draft").textContent).toBe("almost done");
   });
 
   it("keeps a partial the recognizer ends without finalizing", () => {
