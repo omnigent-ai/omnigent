@@ -535,11 +535,8 @@ async def serve_tunnel(
         nonlocal http_auth_rejection_streak
         nonlocal connect_monotonic
         record_websocket_connected("runner", reconnect=ever_connected)
-        # Tell the launching host's connect watchdog this runner made it. The
-        # touch is host-side diagnostics only, so it runs off the event loop —
-        # a slow marker filesystem must not delay the hello frame or session
-        # init. OSError handling stays inside the marker call itself.
-        asyncio.get_running_loop().run_in_executor(None, touch_connect_marker)
+        # Tell the launching host's connect watchdog this runner made it.
+        touch_connect_marker()
         connected_this_attempt = True
         ever_connected = True
         login_redirect_streak = 0
