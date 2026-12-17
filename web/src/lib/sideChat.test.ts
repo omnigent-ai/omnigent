@@ -4,7 +4,8 @@ import { describe, expect, it } from "vitest";
 import type { Bubble } from "./renderItems";
 import {
   isSideChatCommand,
-  sideChatSummaryDraft,
+  sideChatHasAnswer,
+  sideChatSendToMainPrompt,
   supportsSideChat,
   usesNativeSideChatFork,
 } from "./sideChat";
@@ -67,23 +68,25 @@ function assistantBubble(texts: { text: string; phase?: "commentary" | "final_an
   } as Bubble;
 }
 
-describe("sideChatSummaryDraft", () => {
-  it("is empty until the side chat has an answer", () => {
-    expect(sideChatSummaryDraft([])).toBe("");
-    expect(sideChatSummaryDraft([assistantBubble([{ text: "  " }])])).toBe("");
+describe("sideChatHasAnswer", () => {
+  it("is false until the side chat has a final text reply", () => {
+    expect(sideChatHasAnswer([])).toBe(false);
+    expect(sideChatHasAnswer([assistantBubble([{ text: "  " }])])).toBe(false);
+    expect(sideChatHasAnswer([assistantBubble([{ text: "Looking", phase: "commentary" }])])).toBe(
+      false,
+    );
   });
 
-  it("uses the latest answer and skips commentary", () => {
-    const draft = sideChatSummaryDraft([
-      assistantBubble([{ text: "Older answer" }]),
-      assistantBubble([{ text: "Looking around", phase: "commentary" }, { text: "Use option B." }]),
-    ]);
-    expect(draft).toBe("From a side chat:\n\nUse option B.");
+  it("is true once the side chat has answered", () => {
+    expect(sideChatHasAnswer([assistantBubble([{ text: "Use option B." }])])).toBe(true);
   });
+});
 
-  it("trims a long answer to a short excerpt at a word boundary", () => {
-    const draft = sideChatSummaryDraft([assistantBubble([{ text: "word ".repeat(1000) }])]);
-    expect(draft.length).toBeLessThan(1300);
-    expect(draft.endsWith("word…")).toBe(true);
+describe("sideChatSendToMainPrompt", () => {
+  it("names the main session and the tool", () => {
+    expect(sideChatSendToMainPrompt("sess-main-1")).toBe(
+      "Please write a short summary of this side chat and send it to the main chat " +
+        "(session sess-main-1) with sys_session_message.",
+    );
   });
 });

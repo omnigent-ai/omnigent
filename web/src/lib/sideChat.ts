@@ -77,30 +77,24 @@ export interface SideChatModelSettings {
   reasoningEffort?: string | null;
 }
 
-const SIDE_CHAT_SUMMARY_PREFIX = "From a side chat:\n\n";
-const SIDE_CHAT_SUMMARY_MAX_CHARS = 1200;
+/** Whether the side chat has said something worth summarising: a final-answer text reply. */
+export function sideChatHasAnswer(bubbles: readonly Bubble[]): boolean {
+  return bubbles.some(
+    (bubble) =>
+      bubble.kind === "assistant" &&
+      bubble.items.some(
+        (item) => item.kind === "text" && item.phase !== "commentary" && item.text.trim() !== "",
+      ),
+  );
+}
 
 /**
- * Starting text for the "Send to main chat" review: the side chat's latest
- * answer, trimmed to a short excerpt. The user edits it before it is sent, so
- * this only has to be a sensible default. Empty when the side chat has no
- * answer yet.
+ * The message "Send to main chat" puts in the side chat. The agent does the summarising and
+ * delivery, so the main session is named explicitly: a side chat's agent is not told its source.
  */
-export function sideChatSummaryDraft(bubbles: readonly Bubble[]): string {
-  for (let index = bubbles.length - 1; index >= 0; index -= 1) {
-    const bubble = bubbles[index]!;
-    if (bubble.kind !== "assistant") continue;
-    const text = bubble.items
-      .flatMap((item) =>
-        item.kind === "text" && item.phase !== "commentary" ? [item.text.trim()] : [],
-      )
-      .filter((part) => part.length > 0)
-      .join("\n\n");
-    if (text.length === 0) continue;
-    if (text.length <= SIDE_CHAT_SUMMARY_MAX_CHARS) return SIDE_CHAT_SUMMARY_PREFIX + text;
-    const cut = text.slice(0, SIDE_CHAT_SUMMARY_MAX_CHARS);
-    const wordEnd = cut.lastIndexOf(" ");
-    return `${SIDE_CHAT_SUMMARY_PREFIX}${(wordEnd > 0 ? cut.slice(0, wordEnd) : cut).trimEnd()}…`;
-  }
-  return "";
+export function sideChatSendToMainPrompt(mainSessionId: string): string {
+  return (
+    "Please write a short summary of this side chat and send it to the main chat " +
+    `(session ${mainSessionId}) with sys_session_message.`
+  );
 }
