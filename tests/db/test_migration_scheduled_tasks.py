@@ -2054,3 +2054,91 @@ def test_policies_migration_retries_a_change_whose_version_stamp_was_lost(
     assert _get_current_db_revision(engine) == target
     columns = {c["name"] for c in sa.inspect(engine).get_columns("scheduled_tasks")}
     assert ("policies" in columns) is upgrading
+
+
+def _tasks_schema_and_rows(engine: Engine) -> dict[str, object]:
+    inspector = sa.inspect(engine)
+    with engine.connect() as connection:
+        rows = [tuple(row) for row in connection.execute(sa.text("SELECT * FROM scheduled_tasks"))]
+    return {
+        "columns": [
+            (column["name"], str(column["type"]), column["nullable"])
+            for column in inspector.get_columns("scheduled_tasks")
+        ],
+        "indexes": sorted(
+            (index["name"], tuple(index["column_names"]))
+            for index in inspector.get_indexes("scheduled_tasks")
+        ),
+        "checks": sorted(
+            (check.get("name") or "", check["sqltext"])
+            for check in inspector.get_check_constraints("scheduled_tasks")
+        ),
+        "rows": rows,
+    }
+
+
+@pytest.mark.parametrize("event", ["before_cursor_execute", "after_cursor_execute"])
+def test_policies_downgrade_leaves_the_table_alone_on_d1_across_interruption(
+    tmp_path: Path, event: str
+) -> None:
+    """D1 commits every statement, so a rebuild cut short would lose the table or its
+    indexes. The downgrade and its retry there never touch the table."""
+    # Reuse the local D1 dialect and Alembic registration from the migration tests.
+    import_module("tests.db.test_migration_conversation_metadata_sidebar_live_state")
+    path = tmp_path / "autocommit.db"
+    command.upgrade(_build_alembic_config(f"sqlite:///{path}"), _POLICIES_REVISION)
+    engine = sa.create_engine(f"cloudflare_d1+local_sqlite:///{path}").execution_options(
+        isolation_level="AUTOCOMMIT"
+    )
+    try:
+        tasks = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=engine)
+        with engine.connect() as connection:
+            connection.execute(
+                tasks.insert().values(
+                    id=b"a" * 16,
+                    name="nightly",
+                    prompt=b"p",
+                    rrule="FREQ=DAILY;BYHOUR=9",
+                    agent_id=b"g" * 16,
+                    timezone="UTC",
+                    created_at=1,
+                    policies=b"saved",
+                )
+            )
+        upgraded = _tasks_schema_and_rows(engine)
+        statements: list[str] = []
+
+        def record(_conn: object, _cursor: object, statement: str, *_: object) -> None:
+            statements.append(" ".join(statement.replace('"', "").split()).upper())
+
+        def interrupt(_conn: object, _cursor: object, statement: str, *_: object) -> None:
+            if statement.upper().startswith("UPDATE ALEMBIC_VERSION"):
+                raise RuntimeError("injected version-stamp interruption")
+
+        sa.event.listen(engine, "before_cursor_execute", record)
+        sa.event.listen(engine, event, interrupt)
+        try:
+            with pytest.raises(RuntimeError, match="injected version-stamp interruption"):
+                _migrate_on_one_connection(engine, _POLICIES_PREVIOUS, downgrade=True)
+        finally:
+            sa.event.remove(engine, event, interrupt)
+        try:
+            assert _tasks_schema_and_rows(engine) == upgraded
+            _migrate_on_one_connection(engine, _POLICIES_PREVIOUS, downgrade=True)
+        finally:
+            sa.event.remove(engine, "before_cursor_execute", record)
+        assert any(statement.startswith("UPDATE ALEMBIC_VERSION") for statement in statements)
+        assert not [
+            statement
+            for statement in statements
+            if "SCHEDULED_TASKS" in statement
+            and re.match(r"(CREATE|ALTER|DROP|INSERT|UPDATE|DELETE)\b", statement)
+        ]
+        assert not sa.inspect(engine).has_table("_alembic_tmp_scheduled_tasks")
+        assert _tasks_schema_and_rows(engine) == upgraded
+        assert _get_current_db_revision(engine) == _POLICIES_PREVIOUS
+        # Upgrading again finds the column and adds no second one.
+        _migrate_on_one_connection(engine, _POLICIES_REVISION)
+        assert _tasks_schema_and_rows(engine) == upgraded
+    finally:
+        engine.dispose()

@@ -21,7 +21,11 @@ then nothing uses it. Servers already running keep working; an older server
 that starts after the migration refuses the database revision it doesn't know.
 For rollback, stop every server that has this migration, downgrade to
 ``b06f7f99c355`` with one of their builds, then start the older release. The
-downgrade drops the column and every task's saved policies with it.
+downgrade drops the column and every task's saved policies with it, except on
+Cloudflare D1, where it is a compatibility rollback that keeps both: dropping
+the column rebuilds the table, which D1 runs without a transaction, so an
+interrupted rebuild could leave the table missing or without its indexes.
+Earlier releases don't read the column.
 """
 
 from __future__ import annotations
@@ -36,7 +40,8 @@ branch_labels: tuple[str, ...] | None = None
 depends_on: tuple[str, ...] | None = None
 
 # Dialects that store a value of any size in any column.
-_SQLITE_FAMILY = frozenset({"sqlite", "cloudflare_d1"})
+_D1 = "cloudflare_d1"
+_SQLITE_FAMILY = frozenset({"sqlite", _D1})
 _TABLE = "scheduled_tasks"
 _COLUMN = "policies"
 _MAX_STORED_BYTES = 8_191
@@ -71,10 +76,10 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    """Remove policies from scheduled_tasks."""
-    if not _has_column():
-        return
+    """Remove policies from scheduled_tasks, except on D1, which keeps the column."""
     bind = op.get_bind()
+    if bind.dialect.name == _D1 or not _has_column():
+        return
     if bind.dialect.name == "sqlite" and not getattr(
         bind.connection.driver_connection, "in_transaction", False
     ):
