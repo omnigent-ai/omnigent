@@ -102,6 +102,7 @@ class Feature(StrEnum):
     SAVED_MESSAGE_DELIVERY = "saved_message_delivery"
     TRANSIENT_ERROR_RETRIES = "transient_error_retries"
     SCHEDULED_RUN_SANDBOX_CLEANUP = "scheduled_run_sandbox_cleanup"
+    AUTOMATION_FAILURE_PAUSE = "automation_failure_pause"
     INBOX_SUBAGENT_READ_ONLY = "inbox_subagent_read_only"
 
 
@@ -700,6 +701,18 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="server",
         review_by_release="0.28.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.AUTOMATION_FAILURE_PAUSE,
+        description=(
+            "Pause an automation that continues a session once five of that session's turns "
+            "in a row, spanning an hour, fail on sign-in, authentication or a gone terminal, "
+            "and tell its owner once in the automation Inbox"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
         frontend_visible=False,
         default_enabled=False,
     ),

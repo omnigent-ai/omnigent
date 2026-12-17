@@ -99,7 +99,7 @@ from omnigent.factory.slack_manager_fire import (
     skip_disabled_manager_fire,
 )
 from omnigent.factory.slack_trigger import factory_target, manager_marker_policy
-from omnigent.inner._subprocess_lifecycle import to_thread_joined
+from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
 from omnigent.mcp_selection import mcp_selection_revision
 from omnigent.native.permission_modes import (
     APPROVAL_SKIPPING_PERMISSION_MODES,
@@ -1750,7 +1750,10 @@ async def _pause_after_repeated_failures(
     and this run fails with no session, so it shows in the owner's Inbox once, with the
     reason and how to resume. A task edited since the claim is left running.
     """
-    if not failure_pause_enabled():
+    flags = getattr(deps.app_state, "feature_flags", None)
+    if not failure_pause_enabled(
+        flags is not None and flags.enabled(Feature.AUTOMATION_FAILURE_PAUSE)
+    ):
         return False
     key = streak_label_key(task.id)
     labels = conv.labels
@@ -1784,37 +1787,35 @@ async def _pause_after_repeated_failures(
     reason = non_transient_failure_reason(error_code, error_message)
     mark = streak.after_pause().label_value()
 
-    async def mark_and_pause() -> bool:
+    async def mark_pause_and_record() -> bool:
         # The mark goes first, so a resumed task never counts these failures again.
         if not await save(mark, previous=stored):
             return False
-        if await _pause_for_revoked_identity(
+        if not await _pause_for_revoked_identity(
             deps,
             task,
             why=f"failed {streak.count} turns in a row in its session ({reason})",
             same_session=True,
         ):
-            return True
-        # Not paused: keep counting, so the next run tries again.
-        await save(streak.label_value(), previous=mark)
-        return False
+            # Not paused: keep counting, so the next run tries again.
+            await save(streak.label_value(), previous=mark)
+            return False
+        message = error_message.strip()
+        await recorder.finish(
+            "failed",
+            error=(
+                f"Paused this automation: its last {streak.count} runs failed in session "
+                f"{conv.id} ({reason}"
+                + (f": {message[:200]}" if message else "")
+                + "). Fix that in the session, for example by signing in again, then resume "
+                "the automation."
+            ),
+            error_code=REPEATED_FAILURES_ERROR_CODE,
+        )
+        return True
 
-    # Shielded, so a cancelled fire can't leave the mark without the pause.
-    if not await asyncio.shield(asyncio.ensure_future(mark_and_pause())):
-        return False
-    message = error_message.strip()
-    await recorder.finish(
-        "failed",
-        error=(
-            f"Paused this automation: its last {streak.count} runs failed in session "
-            f"{conv.id} ({reason}"
-            + (f": {message[:200]}" if message else "")
-            + "). Fix that in the session, for example by signing in again, then resume "
-            "the automation."
-        ),
-        error_code=REPEATED_FAILURES_ERROR_CODE,
-    )
-    return True
+    # Joined, so a cancelled fire can't pause the task without recording why.
+    return await await_joined(mark_pause_and_record())
 
 
 async def _settle_run_label(

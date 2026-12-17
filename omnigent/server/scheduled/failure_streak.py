@@ -17,21 +17,27 @@ FAILURE_STREAK_LABEL_PREFIX = "omnigent.scheduled_failure_streak."
 # The error code of the run that paused its automation.
 REPEATED_FAILURES_ERROR_CODE = "continued_session_failing"
 
-# Five failed turns in a row, spanning at least an hour, pause the automation. One or two
-# failures are often a blip, and an upstream token-service hiccup can fail every turn
-# for tens of minutes and then clear by itself, so a frequent automation needs the hour
-# too. Past that the failure is the session's state, not an incident.
+# Require an hour as well as five failures so short upstream incidents do not pause
+# frequent automations.
 PAUSE_AFTER_FAILURES = 5
 PAUSE_AFTER_SECONDS = 60 * 60
-# Turns the pause on when ``1``, ``true`` or ``on``; read on each run, off by default.
+# Also turns the pause on when ``1``, ``true`` or ``on``, besides the
+# ``automation_failure_pause`` feature; a server that predates both ignores it.
 PAUSE_ENABLED_ENV = "OMNIGENT_SCHEDULED_FAILURE_PAUSE"
 # Overrides the hour, read on each check; tests set ``0``.
 PAUSE_AFTER_SECONDS_ENV = "OMNIGENT_SCHEDULED_FAILURE_PAUSE_SECONDS"
 
 
-def failure_pause_enabled() -> bool:
-    """Whether runs count failures and pause their automation; see :data:`PAUSE_ENABLED_ENV`."""
-    return os.environ.get(PAUSE_ENABLED_ENV, "").strip().lower() in {"1", "true", "on"}
+def failure_pause_enabled(feature_on: bool) -> bool:
+    """Whether runs count failures and pause their automation.
+
+    :param feature_on: Whether the server's current flags enable ``automation_failure_pause``.
+    """
+    return feature_on or os.environ.get(PAUSE_ENABLED_ENV, "").strip().lower() in {
+        "1",
+        "true",
+        "on",
+    }
 
 
 def pause_after_seconds() -> int:

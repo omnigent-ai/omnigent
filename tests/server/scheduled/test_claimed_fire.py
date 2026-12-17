@@ -3937,3 +3937,45 @@ async def test_with_the_pause_off_a_failing_session_is_neither_counted_nor_pause
         key.startswith("omnigent.scheduled_failure_streak.") for key in session.conv.labels
     )
     assert store.get(task.id).state == "active"
+
+
+async def test_the_feature_turns_the_pause_on_and_a_cancelled_fire_still_records_it(
+    store, monkeypatch
+) -> None:
+    from omnigent.server.feature_flags import resolve_feature_flags
+
+    session = _SessionLabels(_SESSION_OLD)
+    task = _continuing_task(store, _SESSION_OLD)
+    deps = _deps(
+        store,
+        conversation_store=session,
+        app_state=SimpleNamespace(
+            feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": "automation_failure_pause"})
+        ),
+    )
+    for index in range(4):
+        session.fail(1000 + 900 * index)
+        assert not await fire_mod._pause_after_repeated_failures(
+            deps, task, session.conv, AsyncMock()
+        )
+    session.fail(1000 + 900 * 4)
+    pausing = asyncio.Event()
+    pause = fire_mod._pause_for_revoked_identity
+
+    async def slow_pause(*args: Any, **kwargs: Any) -> bool:
+        pausing.set()
+        await asyncio.sleep(0.05)
+        return await pause(*args, **kwargs)
+
+    monkeypatch.setattr(fire_mod, "_pause_for_revoked_identity", slow_pause)
+    recorder = AsyncMock()
+    fire = asyncio.ensure_future(
+        fire_mod._pause_after_repeated_failures(deps, task, session.conv, recorder)
+    )
+    await pausing.wait()
+    fire.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await fire
+    # The fire was cancelled mid-pause, yet the pause and its reason both landed.
+    assert store.get(task.id).state == "paused"
+    assert recorder.finish.await_args.kwargs["error_code"] == "continued_session_failing"

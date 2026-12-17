@@ -13,6 +13,10 @@ and Kanban card instead.
   its run with `source_session_missing` and pauses itself.
 - `workflow-missing`: an automation that runs a saved workflow its owner can no longer run
   fails its run with `workflow_missing` and pauses itself.
+- `repeated-failure-pause`: with `automation_failure_pause` on, an automation that continues a session
+  pauses itself after five of the session's turns in a row, spanning an hour, fail on sign-in,
+  authentication or a gone terminal; its run fails with `continued_session_failing` and the
+  Inbox item says to fix the session, then resume the automation.
 - `inbox-failure`: Inbox All shows the automation name, time and failure reason.
 - `session-deduplication`: a failure linked to a session creates no automation Inbox item,
   even when the session is already read or outside the loaded session pages.
