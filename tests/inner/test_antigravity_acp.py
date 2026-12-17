@@ -146,6 +146,17 @@ for line in sys.stdin:
                                                  "was not found."}})
             send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
             continue
+        if "error after tool" in text:
+            # Commentary, a tool round, then a failure line: the failure opens a new segment.
+            update("agy-1", {"sessionUpdate": "agent_message_chunk",
+                             "content": {"type": "text", "text": "Let me check."}})
+            update("agy-1", {"sessionUpdate": "tool_call", "status": "in_progress", **read_tool})
+            update("agy-1", {"sessionUpdate": "tool_call_update", "toolCallId": "tc-2",
+                             "status": "completed"})
+            update("agy-1", {"sessionUpdate": "agent_message_chunk", "content": {
+                "type": "text", "text": "\n⚠ agent executor error: Error 500, Message: boom"}})
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+            continue
         if "late warning" in text:
             # A reply whose ⚠ line comes well after its opening text is ordinary text.
             update("agy-1", {"sessionUpdate": "agent_message_chunk",
@@ -315,6 +326,19 @@ async def test_agy_error_line_split_across_chunks_fails_the_turn(tmp_path: Path)
     assert [e.message for e in errors] == [
         "⚠ NOT_FOUND (code 404): Requested entity was not found."
     ]
+
+
+@pytest.mark.asyncio
+async def test_agy_error_after_commentary_and_a_tool_round_fails_the_turn(tmp_path: Path) -> None:
+    executor, _record = _wire_executor(tmp_path)
+    try:
+        events = await _run(executor, "error after tool")
+    finally:
+        await executor.close()
+
+    assert not [e for e in events if isinstance(e, TurnComplete)]
+    errors = [e for e in events if isinstance(e, ExecutorError)]
+    assert [e.message for e in errors] == ["⚠ agent executor error: Error 500, Message: boom"]
 
 
 @pytest.mark.asyncio

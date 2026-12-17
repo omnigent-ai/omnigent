@@ -3175,6 +3175,8 @@ class AcpExecutor(Executor):
         # Steers are accepted only once the first prompt is on the wire, so they follow it.
         queue_get: asyncio.Task[_AcpJsonObject] | None = None
         error_probe = ""
+        # The newest prompt when the probed reply segment began.
+        probe_prompt_id = first.request_id
 
         def close_turn() -> None:
             """Refuse further steers and drop the queue wait, before the turn's last event."""
@@ -3303,9 +3305,15 @@ class AcpExecutor(Executor):
                 if method == _CLIENT_NOTIFICATION_SESSION_UPDATE:
                     update = params.get("update", {})
                     for event in self._handle_session_update(update):
+                        if isinstance(event, (ToolCallRequest, ToolCallComplete)):
+                            error_probe = ""
                         if isinstance(event, TextChunk):
-                            # Classify the reply's opening text only: an error line can span
-                            # chunks, and a ⚠ line later in a reply is ordinary text.
+                            # A steered prompt's reply starts a new segment too.
+                            if max(turns) != probe_prompt_id:
+                                probe_prompt_id = max(turns)
+                                error_probe = ""
+                            # Classify each segment's opening text only: an error line can
+                            # span chunks, and a ⚠ line later in a segment is ordinary text.
                             if turn_error is None and len(error_probe) < _TURN_ERROR_PROBE_CHARS:
                                 error_probe += event.text
                                 turn_error = self._turn_error_text(error_probe)
