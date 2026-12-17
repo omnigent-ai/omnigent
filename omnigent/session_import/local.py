@@ -1875,7 +1875,17 @@ def load_codex_session(
     byte_offset, byte_limit = 0, None
     head: dict[str, object] = {}
     if _over_read_budget(rollout_path):
-        head = _codex_rollout_meta(rollout_path) or {}
+        # The first record, read within the budget. A session_meta longer than that isn't
+        # read: the workspace then comes only from what the read sees, and the session
+        # isn't taken for a fork, so its read is budgeted.
+        first_record = next(
+            _codex_rollout_records(
+                rollout_path, TranscriptRead(), byte_limit=IMPORT_READ_BUDGET_BYTES
+            ),
+            None,
+        )
+        if first_record is not None and first_record[1].get("type") == "session_meta":
+            head = cast(dict[str, object], first_record[1]["payload"])
         # Past the budget, the read starts at the last compaction, as an import over the
         # caps does. A fork without one still reads all the history it inherits, so the
         # budget can't bound its read; it reads whole rather than lose its latest turns.

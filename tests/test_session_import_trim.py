@@ -27,7 +27,7 @@ from omnigent.session_import.local import (
     cap_import_items,
     load_local_session,
 )
-from omnigent.session_import.models import from_last_compaction
+from omnigent.session_import.models import SessionReadBudgetError, from_last_compaction
 from tests._helpers.claude_compaction import claude_record, retained_compaction_transcript
 
 _CLAUDE_ID = "a1b2c3d4-1234-5678-9abc-def012345670"
@@ -1022,4 +1022,13 @@ class CodexBudgetTest(BudgetTestCase):
         session = load_local_session("codex", _CODEX_ID)
         assert len(session.items) == 1 + 4 + 1 and session.later_history_omitted is True
         # Neither the search for a compaction nor the read takes the giant record whole.
+        assert max(reads) <= 4096 + 1
+        # Nor a first session_meta larger than the budget: nothing fits before it.
+        giant_meta = {"id": _CODEX_ID, "cwd": "/repo", "base_instructions": "M" * 20_000}
+        path.write_text(
+            "\n".join([_codex_line("session_meta", giant_meta), *lines]) + "\n", encoding="utf-8"
+        )
+        reads.clear()
+        with self.assertRaises(SessionReadBudgetError):
+            load_local_session("codex", _CODEX_ID)
         assert max(reads) <= 4096 + 1
