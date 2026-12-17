@@ -57,6 +57,7 @@ from omnigent.entities.session_resources import (
 )
 from omnigent.errors import (
     SESSION_AGENT_MISSING_MESSAGE,
+    SUB_AGENT_UNRESOLVED_MESSAGE,
     ErrorCategory,
     ErrorCode,
     ErrorImpact,
@@ -72,6 +73,7 @@ from omnigent.harness_availability import CODEX_CANONICAL_HARNESSES
 from omnigent.harness_capabilities import InstructionDelivery
 from omnigent.harness_plugins import (
     harness_capabilities,
+    is_parent_owned_subagent_labels,
     load_object,
     model_env_keys,
     spawn_env_builders,
@@ -370,29 +372,36 @@ def _with_credential_remedy(error: DatabricksAuthError, detail: str) -> str:
     return f"{str(error).rstrip('.')}. {detail}"
 
 
-def _warn_unresolved_sub_agent(session_id: str | None, sub_agent_name: str) -> None:
+def _sub_agent_unresolved_error(
+    session_id: str | None, sub_agent_name: str, parent_entry: object
+) -> OmnigentError:
     """
-    Log that a sub-agent name did not resolve to a declared child spec.
+    Build the failure for a sub-agent name the parent spec does not declare.
 
-    Every spec-swap site is guarded by ``if sub_spec is not None`` with no
-    ``else`` and falls back to the already-resolved PARENT spec — so a
-    renamed/removed sub-agent or stale session metadata silently boots the
-    child as a parent clone (parent prompt, tools, harness, workdir). The
-    create route now rejects an undeclared name up front, but stale rows
-    and post-create bundle edits can still reach these sites; a loud log
-    makes the fallback diagnosable instead of invisible.
+    Running such a child on the parent's spec would hand it the parent's
+    prompt, tools and harness and let it report success as the wrong agent,
+    e.g. after the sub-agent was renamed or removed from the bundle.
 
-    :param session_id: The session whose turn is resolving the spec.
-    :param sub_agent_name: The name that failed to resolve in the parent
-        spec tree.
+    :param session_id: The child session being resolved.
+    :param sub_agent_name: The undeclared name, e.g. ``"renamed_worker"``.
+    :param parent_entry: The resolved parent spec entry that was searched.
+    :returns: A ``SUB_AGENT_UNRESOLVED`` error naming both specs.
     """
+    parent_spec = _unwrap_resolved_spec(parent_entry)
+    parent_name = parent_spec.name if parent_spec is not None else None
     _logger.warning(
-        "Sub-agent %r for session %s did not resolve in the parent spec; "
-        "falling back to the parent spec (child runs with the parent's "
-        "prompt, tools and harness). Likely a renamed/removed sub-agent or "
-        "stale session metadata.",
+        "Sub-agent %r for session %s is not declared in parent spec %r; "
+        "refusing to run it on the parent spec.",
         sub_agent_name,
         session_id,
+        parent_name,
+        extra={"session_id": session_id},
+    )
+    return OmnigentError(
+        f"Sub-agent {sub_agent_name!r} is not declared in its parent agent "
+        f"{parent_name!r}: it was renamed, removed or never declared. Restore "
+        "its definition or dispatch a declared sub-agent.",
+        code=ErrorCode.SUB_AGENT_UNRESOLVED,
     )
 
 
@@ -825,6 +834,8 @@ class _SessionSnapshot:
         the fetch failed.
     :param harness: Server-reported effective harness, or the initialization
         envelope's override, for resource launches after reconnect.
+    :param parent_owned: ``True`` for a native/ACP transcript mirror, whose
+        ``sub_agent_name`` is a display name rather than a declared child.
     """
 
     ok: bool
@@ -837,6 +848,7 @@ class _SessionSnapshot:
     agent_name: str | None = None
     wrapper_label: str | None = None
     harness: str | None = None
+    parent_owned: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1452,6 +1464,8 @@ def _harness_error_response_error(response: object) -> dict[str, str]:
         if code == ErrorCode.SESSION_AGENT_MISSING:
             # A lifecycle condition the web UI explains; keep its code and text.
             return {"code": code, "message": detail or SESSION_AGENT_MISSING_MESSAGE}
+        if code == ErrorCode.SUB_AGENT_UNRESOLVED:
+            return {"code": code, "message": detail or SUB_AGENT_UNRESOLVED_MESSAGE}
         if code and detail:
             return {"message": f"{code}: {detail}"}
         if detail:
@@ -2981,6 +2995,7 @@ def create_runner_app(
             agent_name: str | None = None
             wrapper_label: str | None = None
             harness: str | None = None
+            parent_owned = False
             try:
                 resp = await server_client.get(
                     f"/v1/sessions/{session_id}", params=_SESSION_METADATA_PARAMS
@@ -3005,6 +3020,7 @@ def create_runner_app(
                     if isinstance(raw_agent_name, str) and raw_agent_name:
                         agent_name = raw_agent_name
                     wrapper_label = wrapper_label_from_labels(body.get("labels"))
+                    parent_owned = is_parent_owned_subagent_labels(body.get("labels"))
                     raw_harness = body.get("harness")
                     if isinstance(raw_harness, str) and raw_harness != "auto":
                         harness = raw_harness
@@ -3021,11 +3037,34 @@ def create_runner_app(
                 agent_name=agent_name,
                 wrapper_label=wrapper_label,
                 harness=harness,
+                parent_owned=parent_owned,
             )
             if snapshot.ok and snapshot.agent_id is not None:
                 if _session_cache_generation_is_current(session_id, generation):
                     _session_snapshot_cache[session_id] = snapshot
             return snapshot
+
+    async def _is_transcript_mirror(session_id: str, sub_agent_name: str | None) -> bool:
+        """Whether a sub-agent session is a native/ACP transcript mirror."""
+        return bool(sub_agent_name) and (await _session_snapshot(session_id)).parent_owned
+
+    async def _reject_unresolved_sub_agent(
+        session_id: str, sub_agent_name: str, parent_entry: object
+    ) -> None:
+        """
+        Refuse a sub-agent name the parent spec does not declare.
+
+        A native/ACP transcript mirror is exempt: its name is a display name
+        and it keeps resolving through its owner's spec.
+
+        :param session_id: The child session, e.g. ``"conv_child"``.
+        :param sub_agent_name: The name that missed, e.g. ``"renamed_worker"``.
+        :param parent_entry: The parent spec entry that was searched.
+        :raises OmnigentError: ``SUB_AGENT_UNRESOLVED`` for any non-mirror.
+        """
+        if (await _session_snapshot(session_id)).parent_owned:
+            return
+        raise _sub_agent_unresolved_error(session_id, sub_agent_name, parent_entry)
 
     async def _session_workspace_value(session_id: str) -> str | None:
         if session_id not in _session_workspace_cache:
@@ -3134,6 +3173,7 @@ def create_runner_app(
             parent_session_id=snapshot.parent_session_id,
             wrapper_label=wrapper_label_from_labels(snapshot.labels),
             harness=snapshot.harness_override,
+            parent_owned=is_parent_owned_subagent_labels(snapshot.labels),
         )
         _session_start_cache[session_id] = float(snapshot.created_at)
         _session_workspace_cache[session_id] = snapshot.workspace
@@ -3327,6 +3367,7 @@ def create_runner_app(
         sub_agent_name = body.sub_agent_name or await _recover_sub_agent_name(conversation_id)
         resolver_agent_id = body.agent_id or _session_agent_ids.get(conversation_id)
         resolver_cwd = await _session_runtime_cwd(conversation_id)
+        owner_spec_on_miss = await _is_transcript_mirror(conversation_id, sub_agent_name)
         try:
             effective_harness, spawn_env = await _resolve_harness_config(
                 resource_registry=resource_registry,
@@ -3337,6 +3378,7 @@ def create_runner_app(
                 harness_override=body.harness_override,
                 sub_agent_name=sub_agent_name,
                 cwd=resolver_cwd,
+                owner_spec_on_miss=owner_spec_on_miss,
             )
             generator_spec = generator_spec_for_harness(effective_harness)
             if generator_spec is None:
@@ -3352,6 +3394,7 @@ def create_runner_app(
                     harness_override=resolver_harness,
                     sub_agent_name=sub_agent_name,
                     cwd=resolver_cwd,
+                    owner_spec_on_miss=owner_spec_on_miss,
                 )
                 if resolved_harness != resolver_harness:
                     return BackgroundSessionTitleResponse(status="unsupported")
@@ -3570,7 +3613,15 @@ def create_runner_app(
                     spec_entry, _sa_name_assign
                 )
                 if _sub_entry is None:
-                    _warn_unresolved_sub_agent(session_id, _sa_name_assign)
+                    try:
+                        await _reject_unresolved_sub_agent(session_id, _sa_name_assign, spec_entry)
+                    except OmnigentError as exc:
+                        # Keep the name so later turns refuse this child too.
+                        _session_sub_agent_names[session_id] = _sa_name_assign
+                        return JSONResponse(
+                            status_code=exc.http_status,
+                            content={"error": exc.code, "detail": exc.message},
+                        )
                     _session_sub_agent_resolved[session_id] = False
                 else:
                     spec_entry = _sub_entry
@@ -6790,18 +6841,28 @@ def create_runner_app(
                 raise
             except Exception as exc:
                 owns_active_turn = owns_turn()
-                _logger.log(
-                    logging.ERROR if owns_active_turn else logging.WARNING,
-                    "turn setup failed for %s: %s",
-                    conv,
-                    exc,
-                    exc_info=True,
-                    extra={"session_id": conv},
+                # An undeclared sub-agent is a spec problem the caller fixes,
+                # already logged where it was detected; report it typed.
+                unresolved_sub_agent = (
+                    isinstance(exc, OmnigentError) and exc.code == ErrorCode.SUB_AGENT_UNRESOLVED
                 )
+                if not unresolved_sub_agent:
+                    _logger.log(
+                        logging.ERROR if owns_active_turn else logging.WARNING,
+                        "turn setup failed for %s: %s",
+                        conv,
+                        exc,
+                        exc_info=True,
+                        extra={"session_id": conv},
+                    )
                 if not owns_active_turn:
                     return
-                detail = _client_safe_error_detail(exc, context="turn setup")
-                error: dict[str, object] = {"message": f"turn setup failed: {detail}"}
+                error: dict[str, object]
+                if unresolved_sub_agent:
+                    error = {"code": ErrorCode.SUB_AGENT_UNRESOLVED, "message": str(exc)}
+                else:
+                    detail = _client_safe_error_detail(exc, context="turn setup")
+                    error = {"message": f"turn setup failed: {detail}"}
                 if not handed_off[0]:
                     identity = _input_identity(msg_body)
                     if identity:
@@ -6895,7 +6956,12 @@ def create_runner_app(
                     cached_spec = await _resolve_session_agent_spec(conv)
                     cached_spec_entry = _session_spec_cache.get(conv)
                     cached_spec_workdir = _resolved_spec_workdir(cached_spec_entry)
-                except (OmnigentError, httpx.HTTPError, RuntimeError):
+                except (OmnigentError, httpx.HTTPError, RuntimeError) as exc:
+                    if (
+                        isinstance(exc, OmnigentError)
+                        and exc.code == ErrorCode.SUB_AGENT_UNRESOLVED
+                    ):
+                        raise
                     _logger.warning(
                         "On-demand agent resolution failed for %s",
                         conv,
@@ -6909,9 +6975,10 @@ def create_runner_app(
         if _sa_name and cached_spec is not None:
             sub_entry = _native_runtime._resolve_sub_agent_spec_entry(cached_spec_entry, _sa_name)
             if sub_entry is None:
-                # Warn unless the child was confirmed resolved (True = already cached).
-                if _session_sub_agent_resolved.get(conv) is not True:
-                    _warn_unresolved_sub_agent(conv, _sa_name)
+                # The session cache only ever holds the selected child (or a
+                # mirror's owner); a fresh parent tree must declare the child.
+                if needs_start_gate:
+                    await _reject_unresolved_sub_agent(conv, _sa_name, cached_spec_entry)
             else:
                 cached_spec_entry = sub_entry
                 sub_spec = _unwrap_resolved_spec(sub_entry)
@@ -7421,6 +7488,7 @@ def create_runner_app(
                     sub_agent_name=_sub_agent_name,
                     cwd=await _session_runtime_cwd(conv_id),
                     effective_spec_entry=_gated_session_spec_entry(conv_id, harness_name),
+                    owner_spec_on_miss=await _is_transcript_mirror(conv_id, _sub_agent_name),
                 )
                 harness_name, spawn_env = launch.harness, launch.spawn_env
                 selected_spec_entry = launch.spec_entry
@@ -7442,6 +7510,11 @@ def create_runner_app(
             except _CopyOnWriteSetupError as exc:
                 return _copy_on_write_setup_failure(conv_id, exc)
             except (ValueError, OmnigentError) as exc:
+                if isinstance(exc, OmnigentError) and exc.code == ErrorCode.SUB_AGENT_UNRESOLVED:
+                    return JSONResponse(
+                        status_code=exc.http_status,
+                        content={"error": exc.code, "detail": exc.message},
+                    )
                 detail = _client_safe_error_detail(exc, context="harness config")
                 return JSONResponse(
                     status_code=exc.http_status if isinstance(exc, OmnigentError) else 400,
@@ -7811,10 +7884,6 @@ def create_runner_app(
                                         _ds_delivery.value,
                                         extra={"session_id": conv_id},
                                     )
-            # Re-warn on every turn when session-create established a miss.
-            _ds_sa = _session_sub_agent_names.get(conv_id)
-            if _ds_sa and _session_sub_agent_resolved.get(conv_id) is False:
-                _warn_unresolved_sub_agent(conv_id, _ds_sa)
             if not _owns_live_turn():
                 return
             event_body = _wrap_as_message_event(_instr_body)
@@ -9833,7 +9902,7 @@ def create_runner_app(
                         spec_entry, sub_agent_name
                     )
                     if sub_entry is None:
-                        _warn_unresolved_sub_agent(session_id, sub_agent_name)
+                        await _reject_unresolved_sub_agent(session_id, sub_agent_name, spec_entry)
                         _session_sub_agent_resolved[session_id] = False
                     else:
                         spec_entry = sub_entry
@@ -9881,11 +9950,14 @@ def create_runner_app(
 
         The cursor/opencode/kimi launch arms swallow ``OmnigentError`` and
         continue without a spec; this is their spec resolver for
-        ``_launch_native_terminal``.
+        ``_launch_native_terminal``. An undeclared sub-agent still fails, so
+        its terminal never starts as some other agent.
         """
         try:
             return await _resolve_session_agent_spec(session_id)
-        except OmnigentError:
+        except OmnigentError as exc:
+            if exc.code == ErrorCode.SUB_AGENT_UNRESOLVED:
+                raise
             return None
 
     async def _resolve_session_skills(session_id: str) -> list[SkillSpec]:
@@ -10942,6 +11014,7 @@ async def _resolve_harness_config(
     cwd: Path | None = None,
     resource_registry: SessionResourceRegistry | None = None,
     effective_spec_entry: _SpecEntry | None = None,
+    owner_spec_on_miss: bool = False,
 ) -> tuple[str, dict[str, str] | None]:
     """Resolve worker settings for callers that do not dispatch a conversation turn."""
     launch = await _resolve_harness_launch(
@@ -10954,6 +11027,7 @@ async def _resolve_harness_config(
         cwd=cwd,
         resource_registry=resource_registry,
         effective_spec_entry=effective_spec_entry,
+        owner_spec_on_miss=owner_spec_on_miss,
     )
     return launch.harness, launch.spawn_env
 
@@ -10969,6 +11043,7 @@ async def _resolve_harness_launch(
     cwd: Path | None = None,
     resource_registry: SessionResourceRegistry | None = None,
     effective_spec_entry: _SpecEntry | None = None,
+    owner_spec_on_miss: bool = False,
 ) -> _HarnessLaunch:
     """Resolve harness type + spawn-env from the agent spec.
 
@@ -10992,10 +11067,14 @@ async def _resolve_harness_launch(
         parent's. ``None`` for top-level sessions.
     :param cwd: Runtime working directory for harnesses that need it.
     :param effective_spec_entry: Trusted selected spec with launch transforms applied.
+    :param owner_spec_on_miss: ``True`` for a native/ACP transcript mirror,
+        whose display name never resolves and keeps its owner's spec.
     :returns: Selected harness, spawn environment, and the gated spec that owns them.
     :raises RuntimeError: When a spec_resolver is configured but the spec
         cannot be resolved. Callers catch this to surface a clean error
         rather than spawning an invalid harness subprocess.
+    :raises OmnigentError: ``SUB_AGENT_UNRESOLVED`` when *sub_agent_name* is
+        not declared in the resolved spec.
     """
     spec_entry = effective_spec_entry
     if spec_entry is None and agent_id and spec_resolver:
@@ -11018,7 +11097,8 @@ async def _resolve_harness_launch(
                     spec_entry, sub_agent_name
                 )
                 if sub_entry is None:
-                    _warn_unresolved_sub_agent(session_id, sub_agent_name)
+                    if not owner_spec_on_miss:
+                        raise _sub_agent_unresolved_error(session_id, sub_agent_name, spec_entry)
                 else:
                     sub_spec = _unwrap_resolved_spec(sub_entry)
                     needs_start_gate = needs_start_gate or sub_spec is not spec

@@ -11813,24 +11813,17 @@ async def test_create_session_reinit_preserves_existing_inbox() -> None:
 
 @pytest.mark.parametrize("second_turn", ["background", "known_harness"])
 @pytest.mark.asyncio
-async def test_unresolvable_sub_agent_warns_again_on_later_turns(
-    caplog: pytest.LogCaptureFixture,
-    second_turn: str,
-) -> None:
-    """A parent kept after a miss must not become a resolved child on turn 2.
+async def test_unresolvable_sub_agent_is_refused_on_later_turns(second_turn: str) -> None:
+    """A root that only shares the requested name is never run as that child.
 
-    Session creation misses on ``sub_agent_name``, warns, and caches the
-    PARENT spec for the session. Later turns read that cache instead of
-    resolving again, and decide "is this the already-resolved child?" by
-    comparing the cached spec's name against the requested name. A root
-    whose own name equals the requested sub-agent satisfies that equality,
-    so the cached parent answers as though it were the child — and the
-    warning that made turn 1 honest never fires again.
+    The root's own name equals ``sub_agent_name`` but it declares no such
+    child, so a "spec in hand is already named for the child" shortcut would
+    run the parent's instructions as the child. Session creation and every
+    later turn must refuse it as ``sub_agent_unresolved`` instead.
 
-    :param caplog: Pytest log capture, read once per turn.
     :param second_turn: Which dispatch path drives the turn after create.
     """
-    conv = f"conv_fallback_second_turn_{second_turn}"
+    conv = f"conv_unresolved_later_turn_{second_turn}"
 
     root_spec = AgentSpec(
         spec_version=1,
@@ -11851,54 +11844,54 @@ async def test_unresolvable_sub_agent_warns_again_on_later_turns(
         server_client=NullServerClient(),  # type: ignore[arg-type]
     )
     async with _runner_test_client(app) as http:
-        with caplog.at_level(logging.WARNING, logger="omnigent.runner.app"):
-            created = await http.post(
-                "/v1/sessions",
+        created = await http.post(
+            "/v1/sessions",
+            json={
+                "session_id": conv,
+                "agent_id": "ag_root",
+                "sub_agent_name": "worker",
+            },
+        )
+        assert created.status_code == 410, created.text
+        assert created.json()["error"] == "sub_agent_unresolved"
+
+        if second_turn == "background":
+            bg = await http.post(
+                f"/v1/sessions/{conv}/events",
                 json={
-                    "session_id": conv,
+                    "type": "message",
+                    "role": "user",
                     "agent_id": "ag_root",
-                    "sub_agent_name": "worker",
+                    "model": "x",
+                    "content": [{"role": "user", "content": "hi"}],
                 },
             )
-        assert created.status_code == 201, created.text
-        assert "did not resolve" in caplog.text
+            assert bg.status_code == 202, bg.text
+            await _await_bg_turn_task(conv)
+            events = await _drain_turn_events(
+                app.state.session_event_queues, conv, until_status="failed", timeout=2.0
+            )
+            failed = [
+                event
+                for event in events
+                if event.get("type") == "session.status" and event.get("status") == "failed"
+            ]
+            assert failed, f"the turn did not fail: {events!r}"
+            assert failed[-1]["error"]["code"] == "sub_agent_unresolved"
+        else:
+            streamed = await _post_stream_message(
+                http,
+                conv,
+                agent_id="ag_root",
+                harness="claude-sdk",
+                instructions="Caller-supplied instructions.",
+            )
+            assert streamed.status_code == 410, streamed.text
+            assert streamed.json()["error"] == "sub_agent_unresolved"
 
-        caplog.clear()
-        with caplog.at_level(logging.WARNING, logger="omnigent.runner.app"):
-            if second_turn == "background":
-                bg = await http.post(
-                    f"/v1/sessions/{conv}/events",
-                    json={
-                        "type": "message",
-                        "role": "user",
-                        "agent_id": "ag_root",
-                        "model": "x",
-                        "content": [{"role": "user", "content": "hi"}],
-                    },
-                )
-                assert bg.status_code == 202, bg.text
-                await _await_bg_turn_task(conv)
-                statuses = await _drain_published_statuses(
-                    app.state.session_event_queues, conv, until="idle", timeout=2.0
-                )
-                assert "failed" not in statuses
-            else:
-                streamed = await _post_stream_message(
-                    http,
-                    conv,
-                    agent_id="ag_root",
-                    harness="claude-sdk",
-                    instructions="Caller-supplied instructions.",
-                )
-                assert streamed.status_code == 200, streamed.text
-
-    assert "'worker'" in caplog.text and "did not resolve" in caplog.text, (
-        f"The {second_turn} turn reused a PARENT kept after a miss silently; "
-        f"warnings: {caplog.text!r}."
+    assert not recorder.posted_bodies, (
+        f"the {second_turn} turn ran the parent's spec as the child: {recorder.posted_bodies!r}"
     )
-    assert recorder.posted_bodies
-    composed = recorder.posted_bodies[-1].get("instructions")
-    assert isinstance(composed, str) and "Root instructions." in composed
 
 
 @pytest.mark.asyncio
@@ -14683,19 +14676,25 @@ def _contract_root_spec(*, with_child: bool) -> AgentSpec:
 class _ContractSnapshotClient(NullServerClient):
     """Session snapshot naming the requested sub-agent."""
 
-    def __init__(self, conv: str) -> None:
+    def __init__(self, conv: str, labels: dict[str, str] | None = None) -> None:
         super().__init__()
         self._conv = conv
+        self._labels = labels or {}
 
     async def get(self, url: str, **kwargs: object) -> NullServerClient._Response:
         del kwargs
         _conv = self._conv
+        _labels = self._labels
 
         class _Resp(NullServerClient._Response):
             status_code = 200
 
             def json(self) -> dict[str, object]:
-                return {"agent_id": "ag_contract_root", "sub_agent_name": "worker"}
+                return {
+                    "agent_id": "ag_contract_root",
+                    "sub_agent_name": "worker",
+                    "labels": _labels,
+                }
 
         if url.endswith(f"/v1/sessions/{_conv}"):
             return _Resp()
@@ -14703,6 +14702,8 @@ class _ContractSnapshotClient(NullServerClient):
 
 
 _CONTRACT_CALLER_INSTRUCTIONS = "Caller-supplied instructions."
+# Labels the server stamps on a Claude Code sub-agent's transcript mirror.
+_CONTRACT_MIRROR_LABELS = {"omnigent.wrapper": "claude-code-native-ui-subagent"}
 
 
 def _contract_composed_instructions(*parts: str) -> str:
@@ -14810,7 +14811,7 @@ def _contract_resolver_for(scenario: str, calls: list[str]) -> Any:
             raise RuntimeError("contract: resolver unavailable")
         if scenario == "resolver_none":
             return None
-        return _contract_root_spec(with_child=(scenario != "child_missing"))
+        return _contract_root_spec(with_child=scenario not in ("child_missing", "mirror"))
 
     return _resolver
 
@@ -14849,38 +14850,62 @@ def _contract_resolver_for(scenario: str, calls: list[str]) -> Any:
             },
             id="child_present-background",
         ),
-        # child missing: all paths agree — warn, fall back to the parent spec.
+        # child missing: every path refuses rather than running the parent's spec.
         pytest.param(
             "child_missing",
             "no_harness",
-            {
-                "status": 200,
-                "error": None,
-                "instructions": _contract_composed_instructions("Root instructions."),
-            },
-            id="child_missing-no_harness-parent",
+            {"status": 410, "error": "sub_agent_unresolved", "instructions": None},
+            id="child_missing-no_harness-410",
         ),
         pytest.param(
             "child_missing",
             "known_harness",
-            # same shape as child_present — caller text still composes additively.
-            {
-                "status": 200,
-                "instructions": _contract_composed_instructions(
-                    "Root instructions.", _CONTRACT_CALLER_INSTRUCTIONS
-                ),
-            },
-            id="child_missing-known_harness-parent",
+            {"status": 410, "error": "sub_agent_unresolved", "instructions": None},
+            id="child_missing-known_harness-410",
         ),
         pytest.param(
             "child_missing",
             "background",
             {
                 "status": 202,
+                "terminal_status": "failed",
+                "failure_code": "sub_agent_unresolved",
+                "instructions": None,
+            },
+            id="child_missing-background-failed",
+        ),
+        # A native transcript mirror's display name never resolves; it keeps
+        # running on its owner's spec on every path.
+        pytest.param(
+            "mirror",
+            "no_harness",
+            {
+                "status": 200,
+                "error": None,
+                "instructions": _contract_composed_instructions("Root instructions."),
+            },
+            id="mirror-no_harness-owner",
+        ),
+        pytest.param(
+            "mirror",
+            "known_harness",
+            {
+                "status": 200,
+                "instructions": _contract_composed_instructions(
+                    "Root instructions.", _CONTRACT_CALLER_INSTRUCTIONS
+                ),
+            },
+            id="mirror-known_harness-owner",
+        ),
+        pytest.param(
+            "mirror",
+            "background",
+            {
+                "status": 202,
                 "terminal_status": "idle",
                 "instructions": _contract_composed_instructions("Root instructions."),
             },
-            id="child_missing-background-parent",
+            id="mirror-background-owner",
         ),
         # Selection failures are JSON; failures for a selected harness use SSE.
         pytest.param(
@@ -14977,10 +15002,11 @@ async def test_cross_path_resolution_contract(
 ) -> None:
     """Pin the resolution behaviour matrix across all three dispatch paths.
 
-    Reading the table: ``child_present`` and ``child_missing`` are the
-    scenarios where all three paths agree, and for ``child_missing`` the
-    agreement is load-bearing — an unresolvable ``sub_agent_name`` gets one
-    answer (warn, then the parent's spec) no matter which transport asked.
+    Reading the table: ``child_present``, ``child_missing`` and ``mirror``
+    are the scenarios where all three paths agree. For ``child_missing`` the
+    agreement is load-bearing: an unresolvable ``sub_agent_name`` is refused
+    as ``sub_agent_unresolved`` no matter which transport asked, while a
+    native transcript mirror keeps its owner's spec.
     The remaining scenarios still record transport-driven differences that
     are intended: streaming requests reject failed or missing resolution
     before dispatch, while background requests publish terminal ``failed``
@@ -15021,7 +15047,10 @@ async def test_cross_path_resolution_contract(
         process_manager=cast(HarnessProcessManager, _FakeProcessManager(recording)),
         spec_resolver=resolver,
         runner_workspace=tmp_path,
-        server_client=_ContractSnapshotClient(conv),  # type: ignore[arg-type]
+        server_client=_ContractSnapshotClient(  # type: ignore[arg-type]
+            conv,
+            labels=_CONTRACT_MIRROR_LABELS if scenario == "mirror" else None,
+        ),
     )
     async with _runner_test_client(app) as http:
         if scenario == "cache_holds_child":
@@ -15042,10 +15071,19 @@ async def test_cross_path_resolution_contract(
         result = await _CONTRACT_ADAPTERS[path](http, conv, recording)
         if path == "background" and result.get("terminal_status") is None:
             # Background adapter needs the app's queue to drain terminal status.
-            statuses = await _drain_published_statuses(
-                app.state.session_event_queues, conv, until="failed", timeout=2.0
+            events = await _drain_turn_events(
+                app.state.session_event_queues, conv, until_status="failed", timeout=2.0
             )
-            result["terminal_status"] = statuses[-1] if statuses else None
+            statuses = [event for event in events if event.get("type") == "session.status"]
+            result["terminal_status"] = statuses[-1].get("status") if statuses else None
+            result["failure_code"] = next(
+                (
+                    event["error"].get("code")
+                    for event in statuses
+                    if isinstance(event.get("error"), dict)
+                ),
+                None,
+            )
     result["resolver_calls"] = len(calls)
 
     if child_stream:

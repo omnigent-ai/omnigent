@@ -222,6 +222,11 @@ class ErrorCode:
         session. Distinct from ``NOT_FOUND`` so terminal-ensure and
         turn-dispatch failures caused by a vanished agent are attributed to
         the lifecycle event rather than a generic runner startup fault.
+    :cvar SUB_AGENT_UNRESOLVED: The session's sub-agent name is not declared
+        in its parent spec (HTTP 410), e.g. after the sub-agent was renamed or
+        removed. The runner refuses the session rather than running it on the
+        parent's spec; the caller must restore the definition or dispatch a
+        declared name.
     :cvar UPSTREAM_CANCELLED: A backing upstream call (e.g. a gRPC
         dependency behind an embedding route) was cancelled by its peer
         mid-flight — an upstream teardown or restart, not our fault and
@@ -274,6 +279,7 @@ class ErrorCode:
     LOGIN_UNSUPPORTED = "login_unsupported"
     WORKSPACE_MISSING = "workspace_missing"
     SESSION_AGENT_MISSING = "session_agent_missing"
+    SUB_AGENT_UNRESOLVED = "sub_agent_unresolved"
     UPSTREAM_CANCELLED = "upstream_cancelled"
     UPSTREAM_PERMISSION_DENIED = "upstream_permission_denied"
     STALE_CURSOR = "stale_cursor"
@@ -284,6 +290,12 @@ class ErrorCode:
 # removed (``omnigent agent remove``), so the session can't load it.
 SESSION_AGENT_MISSING_MESSAGE = (
     "This agent no longer exists. Fork this session into another agent to continue."
+)
+
+# Client-facing text for ``SUB_AGENT_UNRESOLVED``.
+SUB_AGENT_UNRESOLVED_MESSAGE = (
+    "This session's sub-agent is not declared in its parent agent: it was renamed, "
+    "removed or never declared. Restore its definition or dispatch a declared sub-agent."
 )
 
 SESSION_AGENT_BUNDLE_MISSING_MESSAGE = (
@@ -333,6 +345,8 @@ _CODE_TO_HTTP_STATUS: dict[str, int] = {
     # 410 Gone, like WORKSPACE_MISSING: a valid request whose bound agent was
     # deleted; a retry cannot recreate it.
     ErrorCode.SESSION_AGENT_MISSING: 410,
+    # 410 Gone as well: the named sub-agent is absent from the parent spec.
+    ErrorCode.SUB_AGENT_UNRESOLVED: 410,
     # 499, not 5xx: the peer cancelling an in-flight backing call is expected
     # and retryable, so it must not read as a server fault (see the cvar).
     ErrorCode.UPSTREAM_CANCELLED: 499,
@@ -388,6 +402,9 @@ _CODE_TO_CATEGORY: dict[str, ErrorCategory] = {
     # The session's agent was deleted or rebound; the caller must recreate the
     # agent or start a new session. Not a runner/server fault.
     ErrorCode.SESSION_AGENT_MISSING: ErrorCategory.USER,
+    # The sub-agent was renamed or removed, or never declared; the caller fixes
+    # the spec or the name.
+    ErrorCode.SUB_AGENT_UNRESOLVED: ErrorCategory.USER,
     # A dependency tore down the in-flight call; the fix (if any) is upstream.
     ErrorCode.UPSTREAM_CANCELLED: ErrorCategory.UPSTREAM,
     # A dependency refused the call; whether the user lacks access there or
@@ -429,6 +446,7 @@ _CODE_TO_IMPACT: dict[str, ErrorImpact] = {
     ErrorCode.HARNESS_NOT_CONFIGURED: ErrorImpact.BLOCKING,
     ErrorCode.WORKSPACE_MISSING: ErrorImpact.BLOCKING,
     ErrorCode.SESSION_AGENT_MISSING: ErrorImpact.BLOCKING,
+    ErrorCode.SUB_AGENT_UNRESOLVED: ErrorImpact.BLOCKING,
     # Self-healing: a session state that resumes on reconnect, a routing
     # artifact the client re-addresses, and an upstream cancellation or a rate
     # limit a retry outlives. No progress is lost.
@@ -488,6 +506,7 @@ _CODE_TO_PHASE: dict[str, ErrorPhase] = {
     ErrorCode.LOGIN_UNSUPPORTED: ErrorPhase.HARNESS_SETUP,
     ErrorCode.WORKSPACE_MISSING: ErrorPhase.HARNESS_SETUP,
     ErrorCode.SESSION_AGENT_MISSING: ErrorPhase.HARNESS_SETUP,
+    ErrorCode.SUB_AGENT_UNRESOLVED: ErrorPhase.HARNESS_SETUP,
     ErrorCode.HARNESS_PROTOCOL_VIOLATION: ErrorPhase.TURN,
     ErrorCode.INTERNAL_ERROR: ErrorPhase.UNKNOWN,
     ErrorCode.STORAGE_UNAVAILABLE: ErrorPhase.REQUEST,

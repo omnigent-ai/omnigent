@@ -148,6 +148,7 @@ _OMNIGENT_PACKAGE_DIR = Path(__file__).resolve().parent.parent.parent
 _NATIVE_TERMINAL_START_FAILED_CODE = "native_terminal_start_failed"
 _NATIVE_TERMINAL_LIFECYCLE_ERROR_CODES = {
     ErrorCode.SESSION_AGENT_MISSING,
+    ErrorCode.SUB_AGENT_UNRESOLVED,
     ErrorCode.WORKSPACE_MISSING,
 }
 
@@ -9481,6 +9482,12 @@ def _native_terminal_start_error_payload(
                     f"Error ID: {error_id}."
                 ),
             }
+        if lifecycle_code == ErrorCode.SUB_AGENT_UNRESOLVED:
+            return {
+                "code": ErrorCode.SUB_AGENT_UNRESOLVED,
+                "error_id": error_id,
+                "message": f"{exc} Error ID: {error_id}.",
+            }
         return {
             "code": ErrorCode.SESSION_AGENT_MISSING,
             "error_id": error_id,
@@ -12745,9 +12752,8 @@ def _resolve_sub_agent_spec_entry(parent_entry: Any, sub_agent_name: str) -> Res
     parent_spec = _unwrap_resolved_spec(parent_entry)
     child_spec = _find_spec_by_name(parent_spec, sub_agent_name)
     if child_spec is None:
-        # Callers in runtime/workflow.py keep the parent spec on a lookup
-        # miss, which boots the child as a clone of the parent. Unsafe, but
-        # pre-existing and out of scope here — tracked separately.
+        # Runner callers refuse the miss (SUB_AGENT_UNRESOLVED) unless the
+        # session is a native transcript mirror that keeps its owner's spec.
         _logger.warning(
             "Sub-agent %r not found under spec %r; no workdir resolved",
             sub_agent_name,

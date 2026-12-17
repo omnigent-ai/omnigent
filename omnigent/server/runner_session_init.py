@@ -15,7 +15,14 @@ import httpx
 
 from omnigent.debug_logging import debug_event, runner_log_scope
 from omnigent.entities import Conversation
-from omnigent.errors import SESSION_AGENT_MISSING_MESSAGE, ErrorCategory, ErrorCode, ErrorImpact
+from omnigent.errors import (
+    SESSION_AGENT_MISSING_MESSAGE,
+    SUB_AGENT_UNRESOLVED_MESSAGE,
+    ErrorCategory,
+    ErrorCode,
+    ErrorImpact,
+    OmnigentError,
+)
 from omnigent.mcp_selection import mcp_selection_revision
 from omnigent.runner.session_init_protocol import build_runner_session_init_payload
 from omnigent.server.session_instructions import session_init_payload_with_window
@@ -68,6 +75,25 @@ def runner_response_error_body(response: httpx.Response) -> str:
     except ValueError:
         pass
     return response.text[:_BODY_SNIPPET_MAX]
+
+
+def runner_sub_agent_unresolved(response: httpx.Response) -> OmnigentError | None:
+    """
+    Return the runner's refusal of an undeclared sub-agent as a typed error.
+
+    :param response: A runner ``POST /v1/sessions`` response.
+    :returns: A ``SUB_AGENT_UNRESOLVED`` error with client-safe text, or
+        ``None`` for any other response.
+    """
+    if response.status_code != 410:
+        return None
+    try:
+        payload = response.json()
+    except ValueError:
+        return None
+    if not isinstance(payload, dict) or payload.get("error") != ErrorCode.SUB_AGENT_UNRESOLVED:
+        return None
+    return OmnigentError(SUB_AGENT_UNRESOLVED_MESSAGE, code=ErrorCode.SUB_AGENT_UNRESOLVED)
 
 
 def is_session_agent_removed(response: httpx.Response) -> bool:
@@ -447,7 +473,10 @@ class RunnerSessionInitializer:
                 self._tasks.pop(key, None)
             raise
         self.require_generation(runner_id, runner_client, generation)
-        if not runner_inference_verified(conversation, response):
+        if (
+            not runner_inference_verified(conversation, response)
+            and runner_sub_agent_unresolved(response) is None
+        ):
             response = httpx.Response(
                 409,
                 json={"error": "The runner did not accept this session's inference configuration"},

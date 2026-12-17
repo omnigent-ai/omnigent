@@ -1,4 +1,4 @@
-"""Regression: a sub-agent turn must not warn when it already holds the child.
+"""Regression: a sub-agent turn must not warn or fail when it already holds the child.
 
 Field symptom (polly dispatching a sub-agent): every turn of a healthy child
 session logged
@@ -16,12 +16,10 @@ caches the CHILD. The turn path then reads that cached spec and searches it
 ``spec.sub_agents``, and the child has no child of its own, so the lookup
 always misses and the warning fires on a session that resolved perfectly.
 
-The warning matters because it names a real, silent failure mode (a child
-booting as a clone of an orchestrator parent), so firing it on healthy
-sessions makes the genuine case unreadable. The turn path therefore still
-looks the sub-agent up unconditionally and still swaps whenever it resolves;
-only the warning is gated, suppressed on a miss where the spec in hand
-already carries the sub-agent's name.
+A genuine miss now fails the turn as ``sub_agent_unresolved`` instead of
+booting the child as a clone of its parent, so the turn path must tell the
+two apart: it still looks the sub-agent up unconditionally and swaps
+whenever it resolves, and refuses only a miss on a freshly resolved parent.
 
 Gating the LOOKUP on that same name check would be wrong, which is what the
 third test pins. A root may legally share its sub-agent's name — the
@@ -60,7 +58,7 @@ CHILD_SESSION_ID = "conv_child_worker"
 SUB_AGENT_NAME = "claude_code"
 CHILD_HARNESS = "claude-native"
 UNRESOLVABLE_SUB_AGENT_NAME = "renamed_worker"
-_WARNING_FRAGMENT = "did not resolve in the parent spec"
+_WARNING_FRAGMENT = "is not declared in parent spec"
 
 # A root may legally carry its own sub-agent's name: the uniqueness check
 # (``_check_unique_sub_agent_names``) seeds its ``seen`` set empty and only
@@ -140,8 +138,7 @@ async def _prime_spec_cache_then_turn(
     ``_session_spec_cache`` before the first turn (the live sequence is ``POST
     /v1/sessions``; the web UI's resource panels hit this one). The log
     capture is cleared between the phases so the assertions only see what the
-    TURN logged — priming legitimately warns for an unresolvable name, and
-    that warning is not what this module is about.
+    TURN logged.
 
     :param sub_agent_name: The name the server snapshot reports.
     :param caplog: pytest log capture, cleared between the phases.
@@ -217,24 +214,64 @@ async def test_declared_sub_agent_turn_does_not_warn_about_resolution(
     )
 
 
+@pytest.mark.parametrize("prime_first", [True, False], ids=["primed", "cold"])
 @pytest.mark.asyncio
-async def test_unresolvable_sub_agent_turn_still_warns(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """A name absent from the tree must still warn — that case is real.
+async def test_unresolvable_sub_agent_turn_is_refused(prime_first: bool) -> None:
+    """A name absent from the tree fails the turn instead of booting the parent.
 
-    Guards the fix against over-reach: when the cached spec is the PARENT
-    (the swap missed while priming too), the turn must keep surfacing the
-    fallback that silently boots the child as a parent clone.
+    Guards the quiet-miss shortcut against over-reach: when the spec in hand
+    is the PARENT, the child must not run with the parent's prompt, tools and
+    harness. The parent must see a typed failure rather than a completion.
+
+    :param prime_first: Whether a resource read touches the session first,
+        as the web UI's resource panels do.
     """
-    _pm, records = await _prime_spec_cache_then_turn(UNRESOLVABLE_SUB_AGENT_NAME, caplog)
-
-    warned = [r for r in records if _WARNING_FRAGMENT in r.getMessage()]
-    assert warned, (
-        "a sub-agent name absent from the parent tree produced no "
-        "unresolved-sub-agent warning; the child silently boots with the "
-        "parent's prompt, tools and harness."
+    pm = _FakeProcessManager(
+        _ScriptedHarnessClient(
+            [
+                _sse({"type": "response.created", "response": {"id": "r1"}}),
+                _sse({"type": "response.completed", "response": {"id": "r1"}}),
+            ]
+        )
     )
+    app = create_runner_app(
+        process_manager=pm,  # type: ignore[arg-type]
+        spec_resolver=_parent_spec_resolver,
+        server_client=_SubAgentSnapshotServer(UNRESOLVABLE_SUB_AGENT_NAME),  # type: ignore[arg-type]
+    )
+    async with _runner_client(app) as client:
+        if prime_first:
+            primed = await client.get(f"/v1/sessions/{CHILD_SESSION_ID}/resources")
+            assert primed.status_code == 410, f"{primed.status_code} {primed.text}"
+            assert primed.json()["error"]["code"] == "sub_agent_unresolved"
+        turn = await client.post(
+            f"/v1/sessions/{CHILD_SESSION_ID}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "agent_id": PARENT_AGENT_ID,
+                "content": [{"type": "input_text", "text": "hi"}],
+            },
+        )
+        assert turn.status_code == 202, f"{turn.status_code} {turn.text}"
+        failure: dict[str, Any] | None = None
+        for _ in range(300):
+            queue = app.state.session_event_queues.get(CHILD_SESSION_ID)
+            while queue is not None and not queue.empty():
+                event = queue.get_nowait()
+                if event.get("type") == "session.status" and event.get("status") == "failed":
+                    failure = event
+            if failure is not None:
+                break
+            await asyncio.sleep(0.01)
+
+    assert not pm.get_client_calls, (
+        f"the unresolvable sub-agent ran on {pm.get_client_calls!r}; it must not "
+        "boot with the parent's harness."
+    )
+    assert failure is not None, "the parent never saw the child's turn fail"
+    assert failure["error"]["code"] == "sub_agent_unresolved"
+    assert UNRESOLVABLE_SUB_AGENT_NAME in failure["error"]["message"]
 
 
 def _shadowed_name_spec_tree() -> AgentSpec:
