@@ -62,7 +62,7 @@ from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissi
 from omnigent.stores.project_store import ProjectStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
-from tests.server.helpers import create_test_agent
+from tests.server.helpers import build_agent_bundle, create_test_agent
 
 # ── Minimal store stubs ──────────────────────────────────────────
 
@@ -2958,7 +2958,8 @@ async def test_fork_copies_only_another_users_agent(
             ),
         }
     )
-    artifacts = _ArtifactStore({location: b"bundle-bytes"})
+    bundle = build_agent_bundle("orion")
+    artifacts = _ArtifactStore({location: bundle})
     client = TestClient(
         _build_app(
             conv_store,
@@ -2987,7 +2988,7 @@ async def test_fork_copies_only_another_users_agent(
     assert call["cloned_agent_bundle_location"].startswith(f"{copy_id}/"), (
         "the copy's bundle lives under its own id, so it lists as the forker's agent"
     )
-    assert artifacts.blobs[call["cloned_agent_bundle_location"]] == b"bundle-bytes"
+    assert artifacts.blobs[call["cloned_agent_bundle_location"]] == bundle
     assert call["created_by"] == caller
 
 
@@ -3053,7 +3054,7 @@ async def test_cross_user_fork_without_an_artifact_store_fails_before_forking() 
 async def test_failed_cross_user_fork_removes_its_copied_bundle() -> None:
     """The copy's blob is written just before the fork; a failed fork deletes it."""
     original = "30f9aa4d441e344d3eb273f8cc13e4a5/e70dc208"
-    artifacts = _ArtifactStore({original: b"bundle-bytes"})
+    artifacts = _ArtifactStore({original: build_agent_bundle("orion")})
     written: list[str] = []
     real_put = artifacts.put
 

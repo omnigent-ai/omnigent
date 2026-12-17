@@ -98,6 +98,8 @@ interface FileViewerContextType {
    * against {@link workspaceRoot}. Null when unknown.
    */
   workspaceHome: string | null;
+  /** Whether this session's managed sandbox can be resumed from the web. */
+  sandboxResumable?: boolean;
   /** Host running the session, so desktop-only file actions can check it is this machine. */
   sessionHostId?: string | null;
 }
@@ -176,4 +178,9 @@ export function useFileViewerConversationId(): string | undefined {
 export function useWorkspacePaths(): { root: string | null; home: string | null } {
   const ctx = useContext(FileViewerContext);
   return { root: ctx?.workspaceRoot ?? null, home: ctx?.workspaceHome ?? null };
+}
+
+/** Whether an unavailable workspace can be brought back by an explicit file action. */
+export function useWorkspaceSandboxResumable(): boolean {
+  return useContext(FileViewerContext)?.sandboxResumable ?? false;
 }

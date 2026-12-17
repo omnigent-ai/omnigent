@@ -6,7 +6,7 @@ import { type RightPanelCollapseState, rightPanelCollapsesItself } from "./right
 const CONTROLS = 154;
 
 const floatingTabs: RightPanelCollapseState = {
-  floatingLayoutShown: true,
+  wideTabsSidebar: true,
   tabsSidebar: true,
   tabsInDrawer: false,
   rightPanelOpen: true,
@@ -26,7 +26,7 @@ describe("rightPanelCollapsesItself", () => {
   });
 
   it.each([
-    ["without floating panes", { floatingLayoutShown: false }],
+    ["in a narrow window", { wideTabsSidebar: false }],
     ["with the classic sidebar", { tabsSidebar: false }],
     ["in a narrow window's drawer", { tabsInDrawer: true }],
     ["before the sidebar's strip has laid out", { controlsWidth: null }],
