@@ -93,19 +93,74 @@ def test_broken_legacy_policy_does_not_block_ordinary_ticket_edits(
     assert updated["title"] == "Changed"
 
 
-def test_preconversion_caller_cannot_skip_account_prelock_on_a_converted_ticket(
+@pytest.mark.parametrize("enabled", [False, True])
+def test_preconversion_caller_cannot_bypass_new_grants_or_resume_old_content(
     board: tuple[FactoryRuntime, str],
+    enabled: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     factory, project = board
     stale = _caller(board, OWNER)
     ticket = tickets.create_ticket(factory, stale, title="Before conversion")["id"]
     _explicit_approval_policy(board)
-    with pytest.raises(OmnigentError, match="reload"):
-        tickets.update_ticket(factory, stale, ticket, title="Unprotected stale edit")
+    editor = _caller(board, EDITOR)
+    view = ticket_approval_action(factory, editor, ticket)
+    signed = ticket_approval_action(
+        factory, editor, ticket, action="approve", key="legal-review", snapshot=view["snapshot"]
+    )
+    assert signed["satisfied"]
+    monkeypatch.setattr(factory, "_approval_policies_enabled", lambda: enabled)
+    for title in ("Unprotected stale edit", "Before conversion"):
+        with pytest.raises(OmnigentError, match="reload"):
+            tickets.update_ticket(factory, stale, ticket, title=title)
     assert factory.tickets.get_ticket(project, ticket).title == "Before conversion"
+    monkeypatch.setattr(factory, "_approval_policies_enabled", lambda: True)
+    assert ticket_approval_action(factory, editor, ticket)["satisfied"]
     assert (
         tickets.update_ticket(factory, _caller(board, OWNER), ticket, title="Protected edit")[
             "title"
         ]
         == "Protected edit"
     )
+    assert ticket_approval_action(factory, editor, ticket)["requirements"][0]["status"] == "stale"
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("move_stage", [False, True])
+def test_legacy_label_edits_keep_only_mains_existing_project_locks(
+    board: tuple[FactoryRuntime, str],
+    enabled: bool,
+    move_stage: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sqlalchemy.dialects import postgresql
+
+    from tests.factory.test_ticket_contracts import queries
+
+    factory, _project = board
+    owner = _caller(board, OWNER)
+    ticket = tickets.create_ticket(factory, owner, title="Legacy label edit")["id"]
+    monkeypatch.setattr(factory, "_approval_policies_enabled", lambda: enabled)
+    with queries(factory.tickets) as statements:
+        changed = tickets.update_ticket(
+            factory,
+            owner,
+            ticket,
+            add_labels=[{"key": "note", "value": "progress"}],
+            stage_id="in_progress" if move_stage else None,
+        )
+    compiled = [statement.compile(dialect=postgresql.dialect()) for statement in statements]
+    project_locks = [
+        str(statement)
+        for statement in compiled
+        if "FROM projects" in str(statement) and "FOR UPDATE" in str(statement)
+    ]
+    assert bool(project_locks) is move_stage
+    assert not any(
+        "FROM users" in str(statement) and "FOR UPDATE" in str(statement) for statement in compiled
+    )
+    assert not any(
+        "FROM project_ticket_events" in str(statement) and statement.params.get("kind_1") == 6
+        for statement in compiled
+    )
+    assert {"key": "note", "value": "progress"} in changed["labels"]

@@ -98,6 +98,7 @@ from omnigent.factory.work_rules import (
     WORK_RULES_SETTING,
     ApprovalWorkRules,
     check_work_rules_change,
+    has_approval_policy_format,
     prepare_approval_work_rules,
     project_work_rules,
     validate_work_rules,
@@ -459,11 +460,7 @@ def advance_approval_authority_generation(
     config = decode_config(row.config)
     settings = factory_settings(config)
     document = settings.get(WORK_RULES_SETTING)
-    if document is None or (
-        isinstance(document, dict)
-        and type(document.get("format")) is int
-        and document["format"] == 1
-    ):
+    if not has_approval_policy_format(document):
         return
     rules = project_work_rules(settings)
     if isinstance(rules, ApprovalWorkRules) and rules.authority_generation > 0:
@@ -695,11 +692,7 @@ class SqlAlchemyFactorySettingsStore:
             )
             if lead is None:
                 stored_rules = settings.get(WORK_RULES_SETTING)
-                if (
-                    isinstance(stored_rules, dict)
-                    and type(stored_rules.get("format")) is int
-                    and stored_rules["format"] >= 2
-                ):
+                if has_approval_policy_format(stored_rules):
                     raise OmnigentError(
                         "Restore the project's approval history before enabling Factory",
                         code=ErrorCode.CONFLICT,

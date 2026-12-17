@@ -850,3 +850,45 @@ def test_explicit_approval_gate_pauses_actions_without_state_reads_or_resurrecti
     resumed = ticket_approval_action(factory, editor, ticket)
     assert resumed["satisfied"]
     assert resumed["grants"] == granted["grants"]
+
+
+@pytest.mark.parametrize("stored", [[], {}, {"format": "1"}, {"format": 0}, {"format": True}])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_damaged_legacy_rules_preserve_sharing_and_strict_signoffs(
+    board: tuple[FactoryRuntime, str],
+    stored: object,
+    enabled: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.db.db_models import SqlProject
+    from omnigent.factory.project_settings import factory_settings
+    from omnigent.stores.project_store.sqlalchemy_store import encode_config
+
+    factory, project = board
+    owner = _caller(board, OWNER)
+    ticket = tickets.create_ticket(
+        factory,
+        _caller(board, MANAGER),
+        title="Legacy repair",
+        labels=[{"key": "kind", "value": "feature"}, {"key": "risk", "value": "Check rollout"}],
+    )["id"]
+    settings = factory_settings(owner.project.config)
+    settings["work_rules"] = stored
+    with factory.tickets._session_immediate("seed_damaged_legacy_rules") as session:
+        session.get(SqlProject, (0, project)).config = encode_config(
+            {**owner.project.config, "factory": settings}
+        )
+    monkeypatch.setattr(factory, "_approval_policies_enabled", lambda: enabled)
+    factory.access_provider.grant(
+        owner.project, "new-member@example.test", LEVEL_EDIT, actor=OWNER
+    )
+    factory.access_provider.grant(owner.project, EDITOR, LEVEL_MANAGE, actor=OWNER)
+    manager = _caller(board, MANAGER)
+    view = sign_off_actions.get_sign_offs(factory, manager, ticket)
+    assert {item["key"] for item in view["pending"]} == {"risk-ok", "product-ok"}
+    signed = sign_off_actions.approve_sign_off(
+        factory, manager, ticket, key="risk-ok", snapshot=view["snapshot"]
+    )
+    assert [item["key"] for item in signed["pending"]] == ["product-ok"]
+    current = factory.project(project)
+    assert factory_settings(current.config)["work_rules"] == stored

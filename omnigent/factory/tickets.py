@@ -120,6 +120,7 @@ from omnigent.factory.ticket_store import (
     TicketNumberConflictError,
     TicketNumberCorruptionError,
     TicketNumberExhaustedError,
+    TicketProjectConflictError,
     TicketProjectNotFoundError,
     TicketSession,
     TicketStoreError,
@@ -128,7 +129,12 @@ from omnigent.factory.ticket_store import (
     ticket_cursor,
     ticket_filter,
 )
-from omnigent.factory.work_rules import ApprovalWorkRules, InvalidWorkRules, project_work_rules
+from omnigent.factory.work_rules import (
+    ApprovalWorkRules,
+    InvalidWorkRules,
+    has_approval_policy_format,
+    project_work_rules,
+)
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 
 logger = logging.getLogger(__name__)
@@ -211,7 +217,11 @@ def _store_errors(cap_hint: str = "") -> Iterator[None]:
         yield
     except TicketEventCapError as exc:
         raise OmnigentError(f"{exc}{cap_hint}", code=ErrorCode.CONFLICT) from exc
-    except (TicketNumberConflictError, TicketNumberExhaustedError) as exc:
+    except (
+        TicketNumberConflictError,
+        TicketNumberExhaustedError,
+        TicketProjectConflictError,
+    ) as exc:
         raise OmnigentError(str(exc), code=ErrorCode.CONFLICT) from exc
     except TicketNumberCorruptionError as exc:
         raise OmnigentError(
@@ -979,11 +989,7 @@ def create_ticket(
 def _explicit_approval_context(project: Project) -> bool:
     rules = project_work_rules(factory_settings(project.config))
     stored = factory_settings(project.config).get("work_rules")
-    if (
-        isinstance(rules, InvalidWorkRules)
-        and isinstance(stored, Mapping)
-        and stored.get("format") != 1
-    ):
+    if isinstance(rules, InvalidWorkRules) and has_approval_policy_format(stored):
         raise OmnigentError(
             "Approval policy is unreadable; owner repair is required", code=ErrorCode.CONFLICT
         )
@@ -1005,6 +1011,13 @@ def _approval_write_context(
             code=ErrorCode.CONFLICT,
         )
     return explicit
+
+
+def _require_legacy_approval_context(project: Project) -> None:
+    if has_approval_policy_format(factory_settings(project.config).get("work_rules")):
+        raise OmnigentError(
+            "Approval policy changed; reload before editing the ticket", code=ErrorCode.CONFLICT
+        )
 
 
 def update_ticket(
@@ -1182,20 +1195,38 @@ def update_ticket(
             require_active_account(session, caller.principal_id)
             account_locked = True
 
-    with _store_errors():
-        written = factory.tickets.edit_ticket(
-            caller.project.id,
-            ticket_key,
-            actor=caller.actor,
-            edit_approval=edit_with_approvals,
-            read_ask=explicit or _answerable(caller, posted, audience) is not None,
-            before_lock=before_lock,
-            approval_enabled=lambda project: _approval_write_context(
-                factory, project, account_locked=account_locked
-            ),
-            lock_project=True,
-            check_project=check_project if approving else None,
+    approval_mode = _explicit_approval_context(caller.project)
+    if approval_mode and not factory.approval_policies_enabled():
+        raise OmnigentError(
+            "Explicit approval policies are unavailable on this deployment",
+            code=ErrorCode.CONFLICT,
         )
+    with _store_errors():
+        if approval_mode:
+            written = factory.tickets.edit_ticket(
+                caller.project.id,
+                ticket_key,
+                actor=caller.actor,
+                edit_approval=edit_with_approvals,
+                read_ask=explicit or _answerable(caller, posted, audience) is not None,
+                before_lock=before_lock,
+                approval_enabled=lambda project: _approval_write_context(
+                    factory, project, account_locked=account_locked
+                ),
+                lock_project=True,
+                check_project=check_project if approving else None,
+            )
+        else:
+            written = factory.tickets.edit_ticket(
+                caller.project.id,
+                ticket_key,
+                actor=caller.actor,
+                edit=edit,
+                lock_project=stage_id is not None or final or approving,
+                check_project=check_project if approving else None,
+                check_current_project=_require_legacy_approval_context,
+                latest_kind=ASK_EVENT if explicit else _answerable(caller, posted, audience),
+            )
     if written is None:
         raise _ticket_not_found()
     ticket, events = written
@@ -1400,20 +1431,37 @@ def reassign_owner(
             require_active_account(session, caller.principal_id)
             account_locked = True
 
-    with _store_errors():
-        result = factory.tickets.edit_ticket(
-            caller.project.id,
-            ticket_id,
-            actor=caller.actor,
-            edit_approval=edit_with_approvals,
-            read_ask=False,
-            before_lock=before_lock,
-            approval_enabled=lambda project: _approval_write_context(
-                factory, project, account_locked=account_locked
-            ),
-            lock_project=True,
-            check_project=check_project,
+    approval_mode = _explicit_approval_context(caller.project)
+    if approval_mode and not factory.approval_policies_enabled():
+        raise OmnigentError(
+            "Explicit approval policies are unavailable on this deployment",
+            code=ErrorCode.CONFLICT,
         )
+    with _store_errors():
+        if approval_mode:
+            result = factory.tickets.edit_ticket(
+                caller.project.id,
+                ticket_id,
+                actor=caller.actor,
+                edit_approval=edit_with_approvals,
+                read_ask=False,
+                before_lock=before_lock,
+                approval_enabled=lambda project: _approval_write_context(
+                    factory, project, account_locked=account_locked
+                ),
+                lock_project=True,
+                check_project=check_project,
+            )
+        else:
+            result = factory.tickets.edit_ticket(
+                caller.project.id,
+                ticket_id,
+                actor=caller.actor,
+                edit=edit,
+                lock_project=True,
+                check_project=check_project,
+                check_current_project=_require_legacy_approval_context,
+            )
     if result is None:
         raise _ticket_not_found()
     if result[1]:

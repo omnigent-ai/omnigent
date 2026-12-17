@@ -277,6 +277,15 @@ def approval_semantics(rules: ApprovalWorkRules) -> dict[str, Any]:
     return document
 
 
+def has_approval_policy_format(document: object) -> bool:
+    """Whether stored metadata claims approval-era history, even when invalid."""
+    return (
+        isinstance(document, Mapping)
+        and type(document.get("format")) is int
+        and document["format"] >= 2
+    )
+
+
 def prepare_approval_work_rules(
     settings: Mapping[str, Any], document: object
 ) -> ApprovalWorkRules:
@@ -286,12 +295,7 @@ def prepare_approval_work_rules(
         raise OmnigentError("Expected explicit approval work_rules", code=ErrorCode.INVALID_INPUT)
     before = project_work_rules(settings)
     stored = settings.get(WORK_RULES_SETTING)
-    if (
-        isinstance(stored, Mapping)
-        and type(stored.get("format")) is int
-        and stored["format"] >= 2
-        and not isinstance(before, ApprovalWorkRules)
-    ):
+    if has_approval_policy_format(stored) and not isinstance(before, ApprovalWorkRules):
         raise OmnigentError(
             "Unsupported or damaged approval history cannot be reset; upgrade or repair it",
             code=ErrorCode.CONFLICT,
@@ -466,11 +470,7 @@ def project_work_rules(
         return _stored_work_rules(document)
     except OmnigentError as exc:
         _log_invalid(work_rules_fingerprint(settings)[:16])
-        if (
-            isinstance(document, Mapping)
-            and type(document.get("format")) is int
-            and document["format"] >= 2
-        ):
+        if has_approval_policy_format(document):
             return InvalidWorkRules(
                 f"{exc}; approval evaluation is unavailable. Preserve its history "
                 "and use a supported policy; ordinary labels cannot substitute for grants."
@@ -493,12 +493,7 @@ def check_work_rules_change(settings: Mapping[str, Any], document: object) -> No
         )
     before = project_work_rules(settings)
     stored = settings.get(WORK_RULES_SETTING)
-    if (
-        isinstance(stored, Mapping)
-        and type(stored.get("format")) is int
-        and stored["format"] >= 2
-        and not isinstance(before, ApprovalWorkRules)
-    ):
+    if has_approval_policy_format(stored) and not isinstance(before, ApprovalWorkRules):
         raise OmnigentError(
             "Unsupported approval history cannot be overwritten", code=ErrorCode.CONFLICT
         )
