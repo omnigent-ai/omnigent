@@ -1543,11 +1543,20 @@ function WorkspaceTabsPanelImpl({
               active={active}
               keyboardTarget={ownsKeyboard}
               onNavigate={(next, navigateOptions) =>
-                void store.navigate(tab.id, next, navigateOptions).then(reportRefusal)
+                store.navigate(tab.id, next, navigateOptions).then((result) => {
+                  reportRefusal(result);
+                  return result.ok;
+                })
               }
               onOpen={(link, openOptions) => {
-                void openWorkspaceLink(conversationId, link, openOptions).then(reportRefusal);
+                const opened = openWorkspaceLink(conversationId, link, openOptions).then(
+                  (result) => {
+                    reportRefusal(result);
+                    return result.ok;
+                  },
+                );
                 onReveal?.();
+                return opened;
               }}
               files={{
                 sort: filesPanelSort,
