@@ -197,7 +197,7 @@ import {
 } from "./workspaceTabsSessions";
 import { WORKSPACE_TEXT_SEARCH_COPY } from "@/lib/workspaceTextSearchCopy";
 import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
-import { usePullRequestPageRoute } from "@/pullRequestPage/pullRequestPageRoute";
+import { usePullRequestNewPage } from "@/pullRequestPage/pullRequestPageRoute";
 import { SessionDescendantRuns } from "@/components/workflows/WorkflowRunRow";
 import { TasksPanel } from "../TasksPanel";
 import { WORKSPACE_PANEL_TABS } from "../workspacePanelTabs";
@@ -722,10 +722,10 @@ function WorkspaceTabsPanelImpl({
   const openPullRequestUrls = [
     ...new Set(knownTabs.flatMap((tab) => tabPullRequestUrl(tab) ?? [])),
   ];
-  // A PR tab is named by its title only where the new page shows: the flag on and the session's
-  // route serving it. An empty session asks for no route while the flag is off.
-  const pullRequestPageRoute = usePullRequestPageRoute(usePullRequestsV2() ? conversationId : "");
-  const newPullRequestPage = pullRequestPageRoute !== null && pullRequestPageRoute !== "loading";
+  // A PR tab is named by its title only where the new page shows. An empty session asks for no
+  // route while the flag is off.
+  const newPullRequestPage =
+    usePullRequestNewPage(usePullRequestsV2() ? conversationId : "") === true;
   const pullRequestFacts = useRecentPullRequestFacts(conversationId, [
     ...new Set([...recentPullRequestUrls, ...openPullRequestUrls]),
   ]);

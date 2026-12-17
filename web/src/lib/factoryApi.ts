@@ -1510,6 +1510,25 @@ export function updateMandate(projectId: string, mandate: string): Promise<Facto
   return send(projectPath(projectId, "/factory/settings"), "PATCH", { mandate });
 }
 
+/** Replace the projects whose Leads may read this board (owner only). */
+export async function setBoardReaders(
+  projectId: string,
+  readers: string[],
+): Promise<FactorySettings | null> {
+  const response = await authenticatedFetch(projectPath(projectId, "/factory/settings"), {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ board_readers: readers }),
+    // Replaying the whole list later could overwrite a newer edit from another device.
+    retryRateLimited: false,
+  });
+  if (!response.ok) throw await apiErrorFromResponse(response);
+  // A successful write without a settings snapshot needs a fresh read.
+  const body = await response.text();
+  const settings = body ? (JSON.parse(body) as FactorySettings | null) : null;
+  return settings?.stages && Array.isArray(settings.board_readers) ? settings : null;
+}
+
 /** Set the helper limit each role is asked to keep to (Manager or owner, in person). */
 export function updateMaxConcurrentHelpers(
   projectId: string,
@@ -1780,6 +1799,8 @@ export function setHomeSpace(projectId: string, spaceId: string | null): Promise
 /** Files and ticket attachments share the project's authorized content endpoint. */
 export interface ProjectFile {
   id: string;
+  /** Older servers omit the revision and only support viewing. */
+  revision?: string;
   filename: string;
   title: string;
   description: string;
@@ -1942,6 +1963,19 @@ export function deleteProjectFileComment(
 ): Promise<unknown> {
   return request(filePath(projectId, fileId, `/comments/${encodeURIComponent(commentId)}`), {
     method: "DELETE",
+  });
+}
+
+export function saveProjectFileContent(
+  projectId: string,
+  fileId: string,
+  revision: string,
+  text: string,
+): Promise<ProjectFile> {
+  return request(filePath(projectId, fileId, "/content"), {
+    method: "PUT",
+    headers: { "If-Match": `"${revision}"` },
+    body: text,
   });
 }
 

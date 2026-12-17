@@ -64,6 +64,7 @@ export function useSettingsAvailability(): SettingsAvailability {
   const promptSuggestions = isFeatureEnabled(info, "prompt_suggestions");
   const sessionTitleInstructions = loaded?.session_title_instructions === true;
   const proactiveAgent = loaded?.proactive_agent_available === true;
+  const memory = loaded?.memory === true;
   const pullRequestsV2 = usePullRequestsV2();
   const githubReadBudget = isFeatureEnabled(info, "github_read_budget");
   return useMemo(
@@ -84,6 +85,7 @@ export function useSettingsAvailability(): SettingsAvailability {
       promptSuggestions,
       sessionTitleInstructions,
       proactiveAgent,
+      memory,
       pullRequestsV2,
       githubReadBudget,
     }),
@@ -105,6 +107,7 @@ export function useSettingsAvailability(): SettingsAvailability {
       promptSuggestions,
       sessionTitleInstructions,
       proactiveAgent,
+      memory,
       pullRequestsV2,
       githubReadBudget,
     ],
