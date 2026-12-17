@@ -25,7 +25,8 @@ def keyset_after(
 
     :param dialect_name: The engine's dialect, e.g. ``"mysql"``.
     :param columns: The sort key, e.g. ``(SqlAgent.created_at, SqlAgent.id)``.
-    :param cursor: The last row's key values, e.g. ``(1700000000, "agent_id")``.
+    :param cursor: The last row's key values or scalar SQL expressions,
+        e.g. ``(1700000000, "agent_id")``.
     :param inclusive: Whether to include the cursor row itself.
     :param descending: Whether the walk runs in descending order.
     :returns: The predicate to add to the query's ``WHERE``.
@@ -33,7 +34,10 @@ def keyset_after(
     compare = lt if descending else gt
     compare_inclusive = le if descending else ge
     if dialect_name != "mysql":
-        return (compare_inclusive if inclusive else compare)(tuple_(*columns), cursor)
+        # A plain Python tuple binds subqueries as data. Keep expressions in SQL
+        # and use the corresponding column type to bind literals such as UUIDs.
+        bound = tuple_(*cursor, types=[column.type for column in columns])
+        return (compare_inclusive if inclusive else compare)(tuple_(*columns), bound)
     return or_(
         *(
             and_(

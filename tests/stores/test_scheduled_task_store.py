@@ -936,6 +936,11 @@ def test_list_runs_cursor_pagination(store: SqlAlchemyScheduledTaskStore) -> Non
     assert collected == expected_newest_first
     # 25 rows / page 10 -> 3 pages (10, 10, 5), last page has null cursor.
     assert pages == 3
+    runs, after = store.list_runs(
+        _uid("st_page"), after_id=collected[9], scheduled_through=1003, limit=2
+    )
+    assert [r.scheduled_at for r in runs] == [1003, 1002]
+    assert after == runs[-1].id
 
 
 def test_list_run_statuses_reads_the_newest_runs_of_a_range_up_to_its_limit(
@@ -1038,6 +1043,11 @@ def test_list_runs_cursor_pagination_ties_on_scheduled_at(
             break
     assert collected == expected
 
+    [(_, plan)] = _bounded_run_reads(
+        store, lambda: store.list_runs(_uid("st_ties"), limit=4, after_id=expected[11])
+    )
+    _assert_seeks(plan, "ix_scheduled_task_runs_scheduled_task_id", "(scheduled_at,id)<(?,?)")
+
 
 def test_list_runs_scoped_to_task(store: SqlAlchemyScheduledTaskStore) -> None:
     """``list_runs`` only returns runs for the requested task."""
@@ -1058,6 +1068,8 @@ def test_list_runs_scoped_to_task(store: SqlAlchemyScheduledTaskStore) -> None:
         run_id=_uid("sr_y"), scheduled_task_id=_uid("st_y"), status="scheduled", scheduled_at=1
     )
     assert [r.id for r in store.list_runs(_uid("st_x"))[0]] == [_uid("sr_x")]
+    assert store.list_runs(_uid("st_y"), after_id=_uid("sr_x")) == ([], None)
+    assert store.list_runs(_uid("st_x"), after_id=_uid("missing")) == ([], None)
 
 
 def test_list_runs_empty_for_unknown_task(store: SqlAlchemyScheduledTaskStore) -> None:

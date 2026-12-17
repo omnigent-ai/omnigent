@@ -19,11 +19,9 @@ from cachetools import LRUCache
 from sqlalchemy import (
     LargeBinary,
     Select,
-    and_,
     asc,
     delete,
     desc,
-    or_,
     select,
     tuple_,
     type_coerce,
@@ -2331,15 +2329,11 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                     .where(SqlScheduledTaskRun.id == after_id)
                     .scalar_subquery()
                 )
-                # DESC order: the next page holds rows whose (scheduled_at, id)
-                # sorts strictly *after* the cursor, i.e. is strictly smaller.
                 stmt = stmt.where(
-                    or_(
-                        SqlScheduledTaskRun.scheduled_at < cursor_scheduled_at,
-                        and_(
-                            SqlScheduledTaskRun.scheduled_at == cursor_scheduled_at,
-                            SqlScheduledTaskRun.id < after_id,
-                        ),
+                    self._cursor_after(
+                        (SqlScheduledTaskRun.scheduled_at, SqlScheduledTaskRun.id),
+                        (cursor_scheduled_at, after_id),
+                        descending=True,
                     )
                 )
             rows = session.execute(stmt.limit(limit + 1)).scalars().all()
