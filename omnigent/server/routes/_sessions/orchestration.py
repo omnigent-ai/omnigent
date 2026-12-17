@@ -16,8 +16,10 @@ import re
 import secrets
 import time
 import uuid
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
+from itertools import count
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import httpx
@@ -38,7 +40,7 @@ from omnigent.db.utils import (
     shared_read_scope,
 )
 from omnigent.db.workspace_cache import WorkspaceScopedCache, WorkspaceScopedSet
-from omnigent.debug_logging import debug_event, runner_log_scope
+from omnigent.debug_logging import debug_event, exception_attributes, runner_log_scope
 from omnigent.entities import (
     Agent,
     CommentsFingerprint,
@@ -10786,6 +10788,102 @@ class _RelayTransportLost(Exception):
         self.stream_ready = stream_ready
 
 
+@dataclass
+class _RunnerOutageRecord:
+    """One runner's outage traceback bookkeeping; see :func:`_outage_traceback_due`."""
+
+    # Unique to this runner's current connection era; a ready stream starts a new one.
+    epoch: int
+    # Loop time each recent era's traceback was logged, so an outage's late sibling is
+    # still silent after a later outage has logged its own.
+    logged: dict[int, float] = field(default_factory=dict)
+    # Loop time this record was last used, so pruning can drop idle runners.
+    touched_at: float = 0.0
+
+
+# custom-lint: disable-next=workspace-scoped-cache -- keyed by globally-unique runner_id
+_runner_outage_records: OrderedDict[str, _RunnerOutageRecord] = OrderedDict()
+_runner_outage_epochs = count(1)
+_RUNNER_OUTAGE_TRACEBACK_MAX = 1024
+_RUNNER_OUTAGE_ERAS_MAX = 8
+
+
+def _touch_runner_outage_record(runner_id: str, now: float) -> _RunnerOutageRecord:
+    """Return the runner's record, creating it (and pruning idle records) when absent."""
+    record = _runner_outage_records.get(runner_id)
+    if record is None:
+        # A runner that dropped wakes every session it relays at once, after the same
+        # grace; formatting a traceback for each of them would block the loop for N
+        # times the cost of one. Loop time only grows, so the least recently used
+        # records are at the front, and pruning pops expired ones from there.
+        stale_before = now - 2 * RUNNER_DISCONNECT_GRACE_S
+        while _runner_outage_records:
+            oldest = next(iter(_runner_outage_records.values()))
+            if (
+                oldest.touched_at >= stale_before
+                and len(_runner_outage_records) < _RUNNER_OUTAGE_TRACEBACK_MAX
+            ):
+                break
+            _runner_outage_records.popitem(last=False)
+        record = _RunnerOutageRecord(epoch=next(_runner_outage_epochs))
+        _runner_outage_records[runner_id] = record
+    record.touched_at = now
+    _runner_outage_records.move_to_end(runner_id)
+    return record
+
+
+def _runner_outage_epoch(runner_id: str | None, now: float) -> int | None:
+    """The runner's connection era now; a session records it when its outage begins."""
+    if runner_id is None:
+        return None
+    return _touch_runner_outage_record(runner_id, now).epoch
+
+
+def _runner_stream_recovered(runner_id: str | None, now: float) -> None:
+    """Start a new connection era for the runner: one of its relay streams is ready again."""
+    if runner_id is not None:
+        _touch_runner_outage_record(runner_id, now).epoch = next(_runner_outage_epochs)
+
+
+def _outage_traceback_due(
+    runner_id: str | None,
+    outage_started: float | None,
+    outage_epoch: int | None,
+    now: float,
+) -> bool:
+    """
+    Whether a session's outage outcome should carry the outage's traceback.
+
+    The first session to report an outage of its runner logs the traceback, and the
+    rest of that outage's sessions log their outcome without it. A session of the same
+    outage began before the logged report and in the same connection era, since a
+    ready stream of the runner starts a new era. A later outage either began after the
+    logged report or follows a recovery, so it logs anew, even when a session of an
+    earlier outage reports late.
+
+    :param runner_id: The runner whose outage the session reports; ``None`` always logs.
+    :param outage_started: Loop time this session's outage began; ``None`` always logs.
+    :param outage_epoch: The runner's connection era when this session's outage began.
+    :param now: The current loop time.
+    :returns: ``True`` when this report should log the traceback.
+    """
+    if runner_id is None or outage_started is None or outage_epoch is None:
+        return True
+    record = _touch_runner_outage_record(runner_id, now)
+    logged_at = record.logged.get(outage_epoch)
+    if logged_at is not None and logged_at >= outage_started:
+        return False
+    # Forget eras logged well before any session's grace, and keep only the newest few.
+    stale_before = now - 2 * RUNNER_DISCONNECT_GRACE_S
+    for era in [era for era, at in record.logged.items() if at < stale_before]:
+        del record.logged[era]
+    record.logged.pop(outage_epoch, None)
+    record.logged[outage_epoch] = now
+    while len(record.logged) > _RUNNER_OUTAGE_ERAS_MAX:
+        del record.logged[next(iter(record.logged))]
+    return True
+
+
 def _relinquish_session_live_state(session_id: str) -> None:
     """Drop local live state for a session now owned by another replica."""
     _session_status_cache.pop(session_id, None)
@@ -11156,12 +11254,16 @@ async def _relay_runner_stream(
     # Intake and tunnel connection here when the outage began; see the failure below.
     outage_intake: int | None = None
     outage_generation: int | None = None
+    # The runner's connection era when the outage began; see _outage_traceback_due.
+    outage_epoch: int | None = None
     retries = 0
 
     def _on_stream_ready() -> None:
         """Record one ready-confirmed recovery for the active outage."""
         nonlocal outage_id, outage_started, outage_runner_id, outage_turn_id
         nonlocal outage_bound_elsewhere
+        # Any ready stream means the runner is reachable again, even without an outage here.
+        _runner_stream_recovered(runner_id, loop.time())
         if outage_id is None or outage_started is None:
             # The first ready heartbeat is ordinary relay startup, not recovery.
             return
@@ -11219,6 +11321,7 @@ async def _relay_runner_stream(
                 outage_turn_id = _session_active_response_cache.get(session_id)
                 outage_intake = _next_status_intake()
                 outage_generation = _relay_connection_generation(runner_client)
+                outage_epoch = _runner_outage_epoch(runner_id, now)
                 _logger.info(
                     "Relay: runner transport lost for session=%s (intentional=%s, grace=%.1fs)",
                     session_id,
@@ -11288,12 +11391,16 @@ async def _relay_runner_stream(
             else:
                 decision = "idle_no_failure"
             # One row per outage outcome: which branch below fired, how long the
-            # runner was gone against the grace, and how many retries it got.
+            # runner was gone against the grace, and how many retries it got. Only the
+            # outage's first row carries the traceback; the rest name the same error.
+            traceback_due = _outage_traceback_due(
+                outage_runner_id, outage_started, outage_epoch, loop.time()
+            )
             _logger.warning(
                 "Relay: runner transport lost for session=%s (%s)",
                 session_id,
                 decision,
-                exc_info=True,
+                exc_info=traceback_due,
                 extra=debug_event(
                     "runner_stream_disconnected",
                     session_id=session_id,
@@ -11310,6 +11417,7 @@ async def _relay_runner_stream(
                     retries=retries,
                     telemetry_schema=_RELAY_TELEMETRY_SCHEMA,
                     **shutdown_state.disconnect_attributes(outage_runner_id),
+                    **({} if traceback_due else exception_attributes(lost)),
                 ),
             )
             if decision == "intentional_stop":
