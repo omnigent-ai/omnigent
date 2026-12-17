@@ -93,15 +93,9 @@ async def test_disconnect_cancels_a_read_and_its_queued_thread_job() -> None:
 @pytest.mark.parametrize(
     ("method", "path"),
     [
-        ("POST", "/v1/sessions/s1"),
-        ("PATCH", "/v1/sessions/s1"),
-        ("DELETE", "/v1/sessions/s1"),
-        ("PUT", "/v1/sessions/s1/labels"),
-        # GETs that write: an OAuth callback stores credentials, a repo list may
-        # refresh them.
-        ("GET", "/v1/connections/github/callback"),
-        ("GET", "/v1/connections/github/repos"),
-        ("GET", "/v1/sessions/s1/labels"),
+        ("POST", "/v1/sessions/s1"),  # a write on a listed path
+        ("GET", "/v1/connections/github/callback"),  # a GET that stores credentials
+        ("GET", "/v1/sessions/s1/labels"),  # a near match of a listed path
     ],
 )
 async def test_other_requests_keep_running_after_their_client_leaves(

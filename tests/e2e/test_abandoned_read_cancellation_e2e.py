@@ -140,12 +140,12 @@ def _statements(log: Path) -> list[tuple[float, bool, float, str]]:
     return [(float(at), flag == "1", float(begun), call) for at, flag, begun, call in rows]
 
 
-def _wait_until_quiet(log: Path) -> None:
-    """Return once no watched statement has started for ``_QUIET_S``: the work is done."""
+def _wait_until_quiet(log: Path, *, since: float) -> None:
+    """Return once no watched statement has started for ``_QUIET_S`` after *since*."""
     deadline = time.monotonic() + _QUIET_TIMEOUT_S
     while time.monotonic() < deadline:
-        starts = [at for at, _, _, _ in _statements(log)]
-        if not starts or time.time() - max(starts) >= _QUIET_S:
+        last = max([since, *(at for at, _, _, _ in _statements(log))])
+        if time.time() - last >= _QUIET_S:
             return
         time.sleep(0.1)
     raise AssertionError(f"statements kept starting for {_QUIET_TIMEOUT_S}s after the release")
@@ -195,8 +195,14 @@ def test_abandoned_reads_do_not_run_after_the_stall(tmp_path: Path, route: str) 
             released_at = time.time()
         finally:
             hold.unlink(missing_ok=True)
-        _wait_until_quiet(log)
+        # Abandoned work resumes once the stalled statements see the release, so the
+        # quiet window starts at the release, never before it.
+        _wait_until_quiet(log, since=released_at)
+        patient_started = time.monotonic()
+        patient = client.get(f"/v1/sessions/{patient_session}")
+        patient_ms = (time.monotonic() - patient_started) * 1000
 
+        # Read the log last, after the whole post-release observation window.
         statements = _statements(log)
         in_flight = len({call for _, stalled, _, call in statements if stalled})
         # A store call already running may finish its own statements after the release;
@@ -204,9 +210,6 @@ def test_abandoned_reads_do_not_run_after_the_stall(tmp_path: Path, route: str) 
         started_after_release = len(
             {call for _, _, begun, call in statements if begun > released_at}
         )
-        patient_started = time.monotonic()
-        patient = client.get(f"/v1/sessions/{patient_session}")
-        patient_ms = (time.monotonic() - patient_started) * 1000
         print(
             f"\n[{route}] abandoned={_ABANDONED} store calls stalled at release={in_flight} "
             f"store calls begun after release={started_after_release} "

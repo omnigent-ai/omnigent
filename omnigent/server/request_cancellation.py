@@ -1,48 +1,32 @@
 """Stop a session read's handler once its client has gone.
 
-Under uvicorn an HTTP handler keeps running after its client disconnects: only a
-streaming response's body loop listens for ``http.disconnect``. A read that is
-still waiting on the database when its tab gives up therefore runs to the end,
-and every ``asyncio.to_thread`` hop it has left joins the shared executor queue
-ahead of live requests. During a slow-database episode, impatient tabs that
-retry (and session streams that reconnect) stack up thousands of such jobs, and
-the server drains them for clients that are no longer there.
+Under uvicorn an HTTP handler keeps running after its client disconnects; only a
+streaming response's body loop listens for ``http.disconnect``. Every
+``asyncio.to_thread`` hop an abandoned read has left still joins the shared
+executor queue, ahead of live requests, so a slow database plus retrying or
+reconnecting tabs fills the queue with work for clients that are gone.
 
-:class:`ClientDisconnectCancellationMiddleware` watches ``receive()`` for the
-disconnect and cancels the request's task while no response has started.
-Cancelling the task cancels the executor job it awaits, so a queued read never
-starts. Scope:
+:class:`ClientDisconnectCancellationMiddleware` watches ``receive()`` and, when
+the client disconnects before ``http.response.start``, cancels the request's
+task. That cancels the executor job it awaits, so a queued read never starts.
 
-* Only ``GET`` on :data:`CANCELLABLE_READ_ROUTES`: the session list, one
-  session, and a session's event stream. These handlers read and probe; the
-  managed deployment already cancels them on disconnect. What else they reach
-  is safe to stop at any await: the stream's runner relay is a task of its own,
-  an OAuth credential refresh stores what the provider issued even if its
-  caller is cancelled (``await_joined``), and the pending-count and liveness
-  repairs are best-effort and recur on the next read. Every other request,
-  including GETs that write (an OAuth callback, a repo list that refreshes a
-  credential), keeps finishing after its client leaves, as before. A route
-  joins the list only once everything its handler reaches is known to be safe
-  to stop at any await.
-* Before ``http.response.start`` only: the session reads, and the stream's setup
-  reads. Once a response has started, the disconnect is passed to the app, and a
+* It applies to ``GET`` on :data:`CANCELLABLE_READ_ROUTES` only. A route belongs
+  there only if everything its handler reaches is safe to stop at any await;
+  work that must outlive the request owns its lifetime (``await_joined``,
+  ``asyncio.shield`` or a task of its own). Every other request keeps finishing
+  after its client leaves.
+* Once a response has started, the disconnect is passed to the app, and a
   streaming response ends itself as it always has.
-* Work that must outlive the request (``await_joined`` / ``to_thread_joined``,
-  ``asyncio.shield``, tasks it spawned) keeps its own semantics.
+* The handler runs in the request's own task, so context variables and the
+  outer error handling are unchanged. An outer layer that already cancels on
+  disconnect owns ``receive()`` and cancels the task itself; this middleware
+  then never cancels a second time.
+* These routes take no request body. If a GET sent a body the app never reads,
+  its second frame would wait in the one-slot handoff and hide the disconnect
+  behind it: that request just runs on.
 
-These routes take no request body. If a GET did send a body the app never reads,
-its second frame would wait in the one-slot handoff and the disconnect behind it
-would go unseen: that request simply runs on, as without this middleware.
-
-The handler keeps running in the request's own task, so context variables and
-the outer error handling behave exactly as without this middleware. A
-deployment that already cancels requests in an outer ASGI layer can wrap this
-app: the outer layer owns the disconnect and cancels the request task itself,
-and this middleware never adds a second cancellation.
-
-The ``cancel_abandoned_reads`` feature gates it. The gate is read when a request
-arrives and again when its disconnect does, so turning it off also spares reads
-already in flight: their disconnect is handed to the app, as with the gate off.
+The ``cancel_abandoned_reads`` feature gates it, read when a request arrives and
+again when its disconnect does, so turning it off also spares reads in flight.
 """
 
 from __future__ import annotations
@@ -55,7 +39,8 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from omnigent.server.feature_flags import DeploymentGate, deployment_gate_enabled
 
 _GATE_NAME = "cancel_abandoned_reads"
-# GET routes whose handlers only read, so stopping one at any await loses nothing.
+# GET routes whose handlers are safe to stop at any await. They read and probe; a
+# credential refresh they can reach owns its lifetime (await_joined).
 CANCELLABLE_READ_ROUTES: tuple[re.Pattern[str], ...] = tuple(
     re.compile(pattern)
     for pattern in (
