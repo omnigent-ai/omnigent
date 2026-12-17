@@ -221,6 +221,9 @@ function createBrowserViewRegistry({
       // Last URL we EXPLICITLY requested (not getURL(), which drifts as the page
       // navigates) — lets openOrNavigate skip reissuing loadURL on a re-mount.
       lastRequestedUrl: "",
+      // Set once the user may have browsed on from lastRequestedUrl; a redirect away leaves it false.
+      browsedFromRequestedUrl: false,
+      requestedHistoryIndex: null,
       // Enables navigation guards; renderer IPC always sets it.
       navigationPolicyEnforced: false,
       agentContext: null,
@@ -259,6 +262,7 @@ function createBrowserViewRegistry({
     installWindowOpenPolicy(entry);
     attachViewContextMenu(entry);
     attachAgentNavGuard(conversationId, entry);
+    trackBrowsingFromRequestedUrl(entry);
     attachRecentSessionInput(entry);
     return { ok: true, entry, created: true };
   }
@@ -378,6 +382,24 @@ function createBrowserViewRegistry({
     wc.on("will-frame-navigate", (event) => {
       // will-frame-navigate passes a single event whose `.url` is the target.
       guard(event, event && event.url);
+    });
+  }
+
+  // Input on the requested site may follow a link, and going back leaves its history entry.
+  function trackBrowsingFromRequestedUrl(entry) {
+    const wc = entry.view && entry.view.webContents;
+    if (!wc || typeof wc.on !== "function") return;
+    wc.on("input-event", (_event, input) => {
+      const type = input && input.type;
+      if (type !== "mouseDown" && type !== "keyDown" && type !== "rawKeyDown") return;
+      const host = hostnameOf(entry.lastRequestedUrl);
+      if (host && hostnameOf(wc.getURL()) === host) entry.browsedFromRequestedUrl = true;
+    });
+    wc.on("did-navigate", () => {
+      const index = wc.navigationHistory?.getActiveIndex?.();
+      if (typeof index !== "number") return;
+      if (entry.requestedHistoryIndex === null) entry.requestedHistoryIndex = index;
+      else if (index < entry.requestedHistoryIndex) entry.browsedFromRequestedUrl = true;
     });
   }
 
@@ -719,6 +741,8 @@ function createBrowserViewRegistry({
       // drifts with in-page nav — stops a re-mount from refreshing to the initial URL.
       if (created || force || entry.lastRequestedUrl !== url) {
         entry.lastRequestedUrl = url;
+        entry.browsedFromRequestedUrl = false;
+        entry.requestedHistoryIndex = null;
         try {
           entry.view.webContents.loadURL(url);
         } catch (e) {

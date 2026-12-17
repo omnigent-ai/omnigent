@@ -1643,6 +1643,73 @@ describe("browserIpc — Chrome cookie import", () => {
     });
   }
 
+  it("names the opened site after redirects, not after the user browsed on from it", async () => {
+    const { createBrowserViewRegistry } = require("../src/browserViewRegistry");
+    const { createBrowserViewBoundsController } = require("../src/browserViewBounds");
+    const wc = makeWebContents();
+    let currentUrl = "";
+    let historyIndex = 0;
+    wc.getURL = () => currentUrl;
+    wc.loadURL = () => {};
+    wc.navigationHistory.getActiveIndex = () => historyIndex;
+    const registry = createBrowserViewRegistry({
+      WebContentsViewCtor: () => ({ webContents: wc, setBounds() {} }),
+      createBoundsController: createBrowserViewBoundsController,
+      sendToRenderer: () => {},
+      attachToHost: () => {},
+      detachFromHost: () => {},
+    });
+    const ipcMain = makeIpcMain();
+    registerBrowserIpc({
+      ipcMain,
+      isPinnedOriginSender: () => true,
+      getRegistryForEvent: () => registry,
+      chromeCookieStore: stubStore(),
+      platform: "darwin",
+    });
+    const workspace = "https://workspace.example.com/";
+    const signIn = "https://idp.example.org/signin/verify";
+    const open = () => registry.openOrNavigate("conv_1", workspace, undefined, { force: true });
+    const commit = (url, index) => {
+      currentUrl = url;
+      historyIndex = index;
+      wc.emit("did-navigate", url);
+    };
+    const openedUrl = async () =>
+      (
+        await ipcMain.invoke(
+          "omnigent:browser-chrome-cookie-preview",
+          { sender: { send() {} } },
+          {
+            conversationId: "conv_1",
+          },
+        )
+      ).openedUrl;
+
+    open();
+    commit(signIn, 0);
+    wc.emit("input-event", { type: "keyDown" });
+    assert.equal(
+      await openedUrl(),
+      workspace,
+      "a server redirect, then typing on the sign-in page",
+    );
+
+    commit("https://news.example.net/", 1);
+    open();
+    commit(workspace, 2);
+    commit(signIn, 3);
+    assert.equal(await openedUrl(), workspace, "a script redirect after the site loaded");
+    commit("https://news.example.net/", 1);
+    assert.equal(await openedUrl(), undefined, "going back past the opened site");
+
+    open();
+    commit(workspace, 2);
+    wc.emit("input-event", { type: "mouseDown" });
+    commit("https://code.example.net/", 3);
+    assert.equal(await openedUrl(), undefined, "following a link from the opened site");
+  });
+
   it("leaves every website out of the preview when the store can't read it", async () => {
     const { ipcMain, event } = setup({ chromeCookieStore: stubStore() });
     const r = await ipcMain.invoke("omnigent:browser-chrome-cookie-preview", event, {

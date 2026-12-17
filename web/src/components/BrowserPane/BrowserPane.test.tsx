@@ -1198,7 +1198,48 @@ describe("BrowserPane Chrome cookie import", () => {
         );
         expect(bridge.browserReload).not.toHaveBeenCalled();
         expect(toast.success).toHaveBeenCalledWith("Imported 38 cookies from Chrome.");
+        await waitFor(() =>
+          expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(OPENED_URL),
+        );
       });
+
+      for (const leaves of ["unmounts", "closes its view"]) {
+        it(`neither opens nor reloads a page when the pane ${leaves} during the import`, async () => {
+          let finishImport: ((result: unknown) => void) | undefined;
+          let fireClosed:
+            ((p: { conversationId: string; reason: string | null }) => void) | undefined;
+          const bridge = installCookieBridge({
+            preview: { ...ALL_SITES_PREVIEW, openedUrl: OPENED_URL },
+          });
+          bridge.browserChromeCookieImport.mockReturnValue(
+            new Promise((resolve) => {
+              finishImport = resolve;
+            }),
+          );
+          bridge.onBrowserViewClosed.mockImplementation((cb) => {
+            fireClosed = cb;
+            return () => {};
+          });
+          const { unmount } = render(<BrowserPane conversationId="conv_opened_late" />);
+
+          fireEvent.click(
+            await screen.findByRole("button", { name: "Import cookies from Chrome" }),
+          );
+          fireEvent.click(
+            within(await screen.findByRole("dialog")).getByRole("button", {
+              name: "Import cookies",
+            }),
+          );
+          await waitFor(() => expect(bridge.browserChromeCookieImport).toHaveBeenCalled());
+          if (leaves === "unmounts") unmount();
+          else act(() => fireClosed?.({ conversationId: "conv_opened_late", reason: "agent" }));
+          await act(async () => finishImport?.(importResult));
+
+          expect(toast.success).toHaveBeenCalledWith("Imported 38 cookies from Chrome.");
+          expect(bridge.browserOpenOrNavigate).not.toHaveBeenCalled();
+          expect(bridge.browserReload).not.toHaveBeenCalled();
+        });
+      }
 
       it("reloads the sign-in page when the user unchecks that site", async () => {
         const bridge = installCookieBridge({

@@ -285,9 +285,12 @@ export function BrowserPane({
   const urlEventsRef = useRef(0);
   const urlEditsRef = useRef(0);
   const submitSequenceRef = useRef(0);
+  // Changes when the pane unmounts or its view closes, so late work can't reopen a closed view.
+  const viewLifetimeRef = useRef(0);
   useEffect(
     () => () => {
       submitSequenceRef.current++;
+      viewLifetimeRef.current++;
     },
     [conversationId],
   );
@@ -379,6 +382,7 @@ export function BrowserPane({
     const unsubClosed = bridge.onBrowserViewClosed?.((payload) => {
       if (payload.conversationId !== conversationId) return;
       viewChanged = true;
+      viewLifetimeRef.current++;
       setHasView(false);
       setPageUrl("");
       setCanGoBack(false);
@@ -596,6 +600,7 @@ export function BrowserPane({
     if (!bridge?.browserChromeCookieImport || !preview?.host || !cookieProfileId) return;
     const offered = cookieScopeOptions(preview, cookieProfileId);
     const scope = offered.includes(cookieScope) ? cookieScope : (offered[0] ?? preview.host);
+    const viewLifetime = viewLifetimeRef.current;
     setCookieBusy(true);
     try {
       const result = await bridge.browserChromeCookieImport(conversationId, {
@@ -625,6 +630,7 @@ export function BrowserPane({
       toast.success(
         `Imported ${imported} ${suffix} from Chrome${unusable > 0 ? ` (${unusable} couldn't be used)` : ""}.`,
       );
+      if (viewLifetime !== viewLifetimeRef.current) return;
       // Reloading a sign-in page only challenges again; the site it left can use the session.
       const openedUrl = openedSiteHost(preview) ? preview.openedUrl : undefined;
       if (openSiteAfterImport && openedUrl) openUrl(openedUrl);

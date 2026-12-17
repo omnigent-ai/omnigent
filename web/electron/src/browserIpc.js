@@ -966,6 +966,7 @@ function registerBrowserIpc({
   // The site this tab was explicitly opened to, when a redirect (such as to a
   // sign-in provider) left it for `host`.
   const openedUrlForEntry = (entry, host) => {
+    if (entry.browsedFromRequestedUrl) return null;
     let opened;
     try {
       opened = new URL(entry.lastRequestedUrl);
