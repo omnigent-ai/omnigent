@@ -646,6 +646,18 @@ def test_load_opencode_session_without_history(monkeypatch: pytest.MonkeyPatch) 
         load_opencode_session("ses_empty")
 
 
+def test_load_opencode_session_with_a_message_type_that_is_not_a_string_is_malformed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = _FakeImportClient(
+        session=OpenCodeSession(id="ses_bad", raw={"id": "ses_bad"}),
+        messages=[{"id": "msg_b", "type": 5, "text": "kept", "time": {"created": 1}}],
+    )
+    _use_import_client(monkeypatch, fake)
+    with pytest.raises(json.JSONDecodeError):
+        load_opencode_session("ses_bad")
+
+
 def test_load_opencode_session_with_an_unrecognised_message_type_is_skipped_as_empty(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

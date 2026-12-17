@@ -896,6 +896,15 @@ def read_kimi_wire_result(wire_path: Path, last_line: int) -> KimiWireRead:
                 row = json.loads(line)
             except ValueError:
                 row = None
+        if isinstance(row, dict) and not isinstance(row.get("type"), str):
+            # A row without a string type isn't any wire event: malformed.
+            undecodable += 1
+            continue
+        if isinstance(row, dict) and row.get("type") == "turn.prompt":
+            origin = row.get("origin")
+            if isinstance(origin, dict) and not isinstance(origin.get("kind"), str):
+                # Without a string origin kind the prompt's author is unknown: malformed.
+                undecodable += 1
         if not isinstance(row, dict):
             if idx == len(lines) - 1 and not terminated:
                 # A write still in progress: its row isn't complete, so it isn't a record.

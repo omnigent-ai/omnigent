@@ -2169,7 +2169,13 @@ def load_pi_session(
     read = TranscriptRead()
     records: list[dict[str, object]] = []
     for _, record in _transcript_records(transcript_path, read):
+        message = record.get("message")
         if not isinstance(record.get("type"), str):
+            read.undecodable += 1
+        elif record.get("type") == "message" and not (
+            isinstance(message, dict) and isinstance(message.get("role"), str)
+        ):
+            # The message is converted by its role, so without a string one it can't be read.
             read.undecodable += 1
         records.append(record)
     header = next((record for record in records if record.get("type") == "session"), {})

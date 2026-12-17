@@ -417,6 +417,105 @@ _VERDICTS = [
         json.JSONDecodeError,
         id="claude-non-string-type-is-malformed",
     ),
+    pytest.param(
+        "codex",
+        _codex,
+        [
+            _meta(_NORMAL),
+            json.dumps({"timestamp": "2026-10-03T00:00:00.000Z", "type": 5, "payload": {"x": 1}}),
+        ],
+        _NORMAL,
+        json.JSONDecodeError,
+        id="codex-non-string-type-is-malformed",
+    ),
+    pytest.param(
+        "codex",
+        _codex,
+        [
+            _meta(_NORMAL),
+            _rec(
+                "response_item",
+                {"type": "message", "role": [], "content": [{"type": "input_text", "text": "hi"}]},
+            ),
+        ],
+        _NORMAL,
+        json.JSONDecodeError,
+        id="codex-message-role-not-a-string-is-malformed",
+    ),
+    pytest.param(
+        "qwen",
+        _qwen,
+        [json.dumps({"uuid": "s0", "type": "system"}), json.dumps({"uuid": "u1", "type": 5})],
+        _QWEN_SID,
+        json.JSONDecodeError,
+        id="qwen-non-string-type-is-malformed",
+    ),
+    pytest.param(
+        "kiro",
+        _kiro,
+        [json.dumps({"kind": "ToolResults", "data": {}}), json.dumps({"kind": 5, "data": {}})],
+        _KIRO_SID,
+        json.JSONDecodeError,
+        id="kiro-non-string-kind-is-malformed",
+    ),
+    pytest.param(
+        "kimi",
+        _kimi,
+        [json.dumps({"type": "metadata"}), json.dumps({"type": 5})],
+        _KIMI_SID,
+        json.JSONDecodeError,
+        id="kimi-non-string-type-is-malformed",
+    ),
+    pytest.param(
+        "kimi",
+        _kimi,
+        [
+            json.dumps({"type": "metadata"}),
+            json.dumps(
+                {
+                    "type": "turn.prompt",
+                    "input": [{"type": "text", "text": "hi"}],
+                    "origin": {"kind": 5},
+                }
+            ),
+        ],
+        _KIMI_SID,
+        json.JSONDecodeError,
+        id="kimi-origin-kind-not-a-string-is-malformed",
+    ),
+    pytest.param(
+        "pi",
+        _pi,
+        [
+            _PI_HEADER,
+            json.dumps({"type": "message", "id": "m1", "message": {"role": [], "content": "hi"}}),
+        ],
+        _PI_SID,
+        json.JSONDecodeError,
+        id="pi-message-role-not-a-string-is-malformed",
+    ),
+    pytest.param(
+        "claude",
+        _claude,
+        [
+            *_CLAUDE_META_RECORDS,
+            json.dumps({"type": "user", "message": {"role": [], "content": "hi"}}),
+        ],
+        _CLAUDE_SID,
+        json.JSONDecodeError,
+        id="claude-user-role-not-a-string-is-malformed",
+    ),
+    pytest.param(
+        "claude",
+        _claude,
+        [
+            *_CLAUDE_META_RECORDS,
+            json.dumps({"type": "assistant", "message": {"role": 5, "content": "hi"}}),
+        ],
+        _CLAUDE_SID,
+        json.JSONDecodeError,
+        id="claude-assistant-role-not-a-string-is-malformed",
+    ),
 ]
 
 

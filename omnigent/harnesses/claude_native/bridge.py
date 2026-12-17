@@ -4665,6 +4665,10 @@ def read_transcript_items_from_offset(
             continue
         if not isinstance(entry.get("type"), str):
             undecodable_records += 1
+        elif entry["type"] in ("user", "assistant"):
+            message = entry.get("message")
+            if not (isinstance(message, dict) and isinstance(message.get("role"), str)):
+                undecodable_records += 1
         previous_response_id = active_response_id
         active_response_id, parsed = _transcript_items_from_entry(
             entry,
