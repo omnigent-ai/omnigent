@@ -20,11 +20,16 @@ from omnigent.util.http_retry import clearly_unaccepted, retry_unaccepted
 # may have been. Accepted sends return only the server's acknowledgement.
 _Delivery = Literal["refused", "unconfirmed"]
 _UNCONFIRMED_ERROR = "Delivery could not be confirmed; do not automatically resend"
-# routes_events._refuse_offline_host_send and RunnerRouter.require_runtime_support
-# raise these codes before dispatch can persist input; storage/runner unavailability can
-# follow a save. A 429 comes from a rate limiter, which refuses before the handler runs.
+# routes_events._refuse_offline_host_send, _await_managed_launch_for_send and
+# RunnerRouter.require_runtime_support raise these codes before dispatch can persist input;
+# storage/runner unavailability can follow a save. A 429 comes from a rate limiter, which
+# refuses before the handler runs.
 _UNACCEPTED_RESPONSES = frozenset(
-    {(503, ErrorCode.HOST_OFFLINE), (503, ErrorCode.RUNNER_CAPABILITY_MISMATCH)}
+    {
+        (503, ErrorCode.HOST_OFFLINE),
+        (503, ErrorCode.SANDBOX_STARTING),
+        (503, ErrorCode.RUNNER_CAPABILITY_MISMATCH),
+    }
 )
 _PERSISTED_MESSAGE = "Runner is unreachable; message was persisted but could not be delivered."
 

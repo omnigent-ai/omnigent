@@ -176,6 +176,18 @@ class BetaRevisionConflictError(BetaStoreError):
     """A revision changed since the caller read it."""
 
 
+class BetaNotCalculatedError(BetaRevisionConflictError):
+    """The merged-PR list has no finished snapshot; ``building`` says a build is underway."""
+
+    def __init__(self, message: str, *, building: bool) -> None:
+        super().__init__(message)
+        self.building = building
+
+
+class BetaRefreshBusyError(BetaRevisionConflictError):
+    """Another refresh holds the project's merged-PR build lease."""
+
+
 class _KpiHeadAdvanced(BetaRevisionConflictError):
     """A missing KPI head appeared; replay the transaction before choosing a revision."""
 
@@ -263,11 +275,13 @@ class BetaClaimTakenError(BetaStoreError):
     """Another document, which isn't known to be gone, holds the claim a write asked for.
 
     :param kind: The claim's kind.
+    :param holder_project_id: The holding project, if the claim identifies it reliably.
     """
 
-    def __init__(self, kind: str) -> None:
+    def __init__(self, kind: str, holder_project_id: str | None = None) -> None:
         super().__init__(f"another document holds this {kind}")
         self.kind = kind
+        self.holder_project_id = holder_project_id
 
 
 @dataclass(frozen=True)
@@ -1421,7 +1435,9 @@ class SqlAlchemyBetaFactoryStore:
             holder = None if held is None else _claim_holder(pair, held)
             if held is not None and holder != (project, key):
                 if holder is None or self._holds(session, workspace, pair, holder, target):
-                    raise BetaClaimTakenError(claim_kind)
+                    raise BetaClaimTakenError(
+                        claim_kind, holder_project_id=holder[0] if holder is not None else None
+                    )
                 took_over = True
             previous = (current or {}).get(pair.key_field)
             if previous != target:

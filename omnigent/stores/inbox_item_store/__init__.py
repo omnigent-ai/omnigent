@@ -67,6 +67,14 @@ class NewInboxItem:
     expires_at: int | None = None
 
 
+@dataclasses.dataclass(frozen=True)
+class InboxItemCreateResult:
+    """Created item and whether its transaction retired an existing key holder."""
+
+    item: InboxItem
+    replaced_expired: bool
+
+
 class InboxItemStore(ABC):
     """Abstract base for Inbox item persistence. Every method is scoped to one owner."""
 
@@ -94,7 +102,6 @@ class InboxItemStore(ABC):
         :param dedupe_key: A versioned key, e.g. ``"v1:3f2a..."``.
         """
 
-    @abstractmethod
     def create(self, item: NewInboxItem, *, retire_item_id: str | None = None) -> InboxItem:
         """Insert *item* as an unread item, in one transaction with its admission checks.
 
@@ -112,6 +119,17 @@ class InboxItemStore(ABC):
         :raises DuplicateInboxItemError: If another item already holds the key.
         :raises InboxSessionCapError: If the session already holds its maximum.
         :raises InboxItemTooLargeError: If a text field is too large to store.
+        """
+        return self.create_with_result(item, retire_item_id=retire_item_id).item
+
+    @abstractmethod
+    def create_with_result(
+        self, item: NewInboxItem, *, retire_item_id: str | None = None
+    ) -> InboxItemCreateResult:
+        """Like :meth:`create`, also returning the committed retirement outcome.
+
+        A concurrent expired holder may be retired even when *retire_item_id* is
+        absent. The result describes the successful write, not that preflight hint.
         """
 
     @abstractmethod

@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { toast } from "sonner";
 import { type ComponentProps, type ReactNode, useState } from "react";
@@ -26,10 +26,21 @@ const captured = vi.hoisted(() => ({
   editor: null as ComponentProps<typeof CodeMirrorFileEditor> | null,
   viewer: null as ComponentProps<typeof FileViewer> | null,
 }));
+const sandboxResume = vi.hoisted(() => ({
+  view: {
+    status: "none" as "none" | "asleep" | "resuming" | "failed",
+    failure: null as string | null,
+    availability: { available: false } as { available: boolean; reason?: string },
+    resume: vi.fn(),
+  },
+}));
 
 vi.mock("@/hooks/useFileContent", () => ({
   useFileContent: vi.fn(),
   downloadWorkspaceFile: vi.fn(),
+}));
+vi.mock("@/hooks/useSandboxResume", () => ({
+  useSandboxResume: () => sandboxResume.view,
 }));
 vi.mock("sonner", () => ({ toast: { error: vi.fn() } }));
 const sessionComments = vi.hoisted(() => ({ data: undefined as Comment[] | undefined }));
@@ -113,6 +124,10 @@ beforeEach(() => {
   captured.editor = null;
   captured.viewer = null;
   sessionComments.data = undefined;
+  sandboxResume.view.status = "none";
+  sandboxResume.view.failure = null;
+  sandboxResume.view.availability = { available: false };
+  sandboxResume.view.resume.mockReset();
   comparison.useDiff.mockClear();
   vi.mocked(useFileContent).mockReset();
 });
@@ -181,6 +196,22 @@ describe("FilesPageViewer", () => {
   it("reads the file only while its tab is on screen", () => {
     renderViewer("a.ts", { data: file("a.ts", "x") }, { active: false });
     expect(useFileContent).toHaveBeenCalledWith("conv_1", "a.ts", { visible: false });
+  });
+
+  it("shows resume progress and retry instead of spinning while the sandbox is stopped", () => {
+    sandboxResume.view.status = "resuming";
+    renderViewer("artifacts/report.md", {});
+    expect(screen.getByRole("status")).toHaveTextContent("Resuming sandbox…");
+    expect(screen.queryByLabelText("Loading artifacts/report.md")).toBeNull();
+
+    cleanup();
+    sandboxResume.view.status = "failed";
+    sandboxResume.view.failure = "The sandbox didn't come online.";
+    sandboxResume.view.availability = { available: true };
+    renderViewer("artifacts/report.md", {});
+    expect(screen.getByRole("alert")).toHaveTextContent("The sandbox didn't come online.");
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(sandboxResume.view.resume).toHaveBeenCalledOnce();
   });
 
   it("edits text in CodeMirror at the cited position, with Show changes and no Close in its toolbar", async () => {

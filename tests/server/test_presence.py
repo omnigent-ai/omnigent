@@ -252,6 +252,47 @@ async def test_root_and_subagent_viewers_share_one_list() -> None:
         await child_collector.stop()
 
 
+@pytest.mark.parametrize("stream_count", [1, 8, 32])
+async def test_broadcast_builds_one_snapshot_for_all_viewed_streams(
+    monkeypatch: pytest.MonkeyPatch, stream_count: int
+) -> None:
+    stream_ids = [ROOT] + [f"{CHILD}_{index}" for index in range(stream_count - 1)]
+    for index, stream_id in enumerate(stream_ids):
+        presence.connect(ROOT, stream_id, f"viewer-{index}@example.test", idle=False)
+
+    original_snapshot = presence.snapshot
+    snapshot_sizes: list[int] = []
+
+    def counted_snapshot(root_id: str, conversation_id: str) -> dict[str, Any]:
+        event = original_snapshot(root_id, conversation_id)
+        snapshot_sizes.append(len(event["viewers"]))
+        return event
+
+    monkeypatch.setattr(presence, "snapshot", counted_snapshot)
+    collectors = [await start_session_stream_collector(stream_id) for stream_id in stream_ids]
+    try:
+        presence.connect(ROOT, stream_ids[-1], ALICE, idle=True)
+        expected_join = original_snapshot(ROOT, ROOT)
+        join_events = []
+        for stream_id, collector in zip(stream_ids, collectors, strict=True):
+            event = await collector.next_event()
+            assert event == {**expected_join, "conversation_id": stream_id}
+            join_events.append(event)
+        assert snapshot_sizes == [stream_count + 1]
+
+        presence.connect(ROOT, stream_ids[-1], ALICE, idle=False)
+        expected_active = original_snapshot(ROOT, ROOT)
+        assert expected_active["viewers"][-1]["idle"] is False
+        for stream_id, collector in zip(stream_ids, collectors, strict=True):
+            event = await collector.next_event()
+            assert event == {**expected_active, "conversation_id": stream_id}
+        assert snapshot_sizes == [stream_count + 1, stream_count + 1]
+        assert all(event["viewers"] == expected_join["viewers"] for event in join_events)
+    finally:
+        for collector in collectors:
+            await collector.stop()
+
+
 async def test_subagent_leave_reaches_remaining_streams(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

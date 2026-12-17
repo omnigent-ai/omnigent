@@ -610,14 +610,14 @@ def test_a_shared_runner_verifies_the_callers_filed_session_without_overflow(db_
 @pytest.mark.parametrize(
     ("ancestry", "main_selects", "memo_selects", "verified", "overflow"),
     [
-        ("rejected", 17, 14, False, False),
-        ("owned", 14, 14, True, False),
-        ("missing", 12, 11, False, True),
-        ("cycle", 22, 13, False, True),
-        ("at_cap", 104, 104, True, False),
-        ("overlong", 202, 106, False, True),
-        ("shared_foreign", 219, 66, False, False),
-        ("shared_owned", 117, 66, True, False),
+        ("rejected", 17, 13, False, False),
+        ("owned", 14, 13, True, False),
+        ("missing", 12, 10, False, True),
+        ("cycle", 22, 12, False, True),
+        ("at_cap", 104, 103, True, False),
+        ("overlong", 202, 105, False, True),
+        ("shared_foreign", 219, 65, False, False),
+        ("shared_owned", 117, 65, True, False),
     ],
 )
 def test_token_origins_memoize_ancestor_reads(

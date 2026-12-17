@@ -221,7 +221,7 @@ def test_family_chevron_keeps_top_level_rows_in_one_column(
     show_harness: bool,
     phone: bool,
 ) -> None:
-    """Top-level rows share one column; the in-row chevron aligns a parent with its members.
+    """Session content shares one column, with the family chevron in the leading gutter.
 
     On a phone, a tap in the parent's leading gutter, off the icon, toggles the family
     instead of opening the parent session.
@@ -299,7 +299,7 @@ def test_family_chevron_keeps_top_level_rows_in_one_column(
     assert content_left(lead, "Lead") == family_column
     assert content_left(plain_after, "Plain after") == column
     assert left(member.get_by_role("link")) >= row_column + 16
-    assert family_column >= column + 16
+    assert family_column == column
 
     chevron = lead.get_by_role("button", name="Collapse session family")
     chevron_box = chevron.bounding_box()

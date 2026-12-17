@@ -7,7 +7,7 @@ import json
 from typing import Any
 
 from sqlalchemy import Engine, asc, desc, func, or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 
 from omnigent.db.db_models import SqlFile, Uuid16, current_workspace_id, normalize_uuid
 from omnigent.db.keyset import keyset_after
@@ -283,7 +283,11 @@ class SqlAlchemyFileStore(FileStore):
             for cursor_id, descending in ((after, is_desc), (before, not is_desc)):
                 if not cursor_id:
                     continue
-                cursor = session.get(SqlFile, (current_workspace_id(), cursor_id))
+                cursor = session.get(
+                    SqlFile,
+                    (current_workspace_id(), cursor_id),
+                    options=[load_only(SqlFile.id, SqlFile.created_at)],
+                )
                 if cursor is None:
                     return PagedList(data=[], first_id=None, last_id=None, has_more=False)
                 stmt = stmt.where(

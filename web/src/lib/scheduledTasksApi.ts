@@ -494,13 +494,15 @@ export const SHARED_SCHEDULED_TASKS_PAGE_SIZE = 50;
  * group, ordered by ID. Each task's `viewerRole` is `"viewer"`.
  *
  * @param after - The previous page's `nextCursor`, or `null` for the first page.
+ * @param signal - Cancels the page when its list refresh is abandoned.
  */
 export async function listSharedScheduledTasks(
   after: string | null,
+  signal?: AbortSignal,
 ): Promise<SharedScheduledTasksPage> {
   const params = new URLSearchParams({ limit: String(SHARED_SCHEDULED_TASKS_PAGE_SIZE) });
   if (after !== null) params.set("after", after);
-  const res = await authenticatedFetch(`/v1/scheduled-tasks/shared?${params}`);
+  const res = await authenticatedFetch(`/v1/scheduled-tasks/shared?${params}`, { signal });
   const body = await readJsonOrThrow<{
     scheduled_tasks?: ScheduledTaskWire[];
     next_cursor?: string | null;

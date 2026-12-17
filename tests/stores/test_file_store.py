@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import uuid
 from typing import Any
 
 import pytest
 from sqlalchemy import event
 
+from omnigent.db.db_models import workspace_scope
 from omnigent.db.utils import run_write_transaction
 from omnigent.entities import StoredFile
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore, merge_file_metadata
@@ -98,39 +100,104 @@ def test_list_pagination(
     file_store: SqlAlchemyFileStore, monkeypatch: pytest.MonkeyPatch, order: str
 ) -> None:
     monkeypatch.setattr("omnigent.stores.file_store.sqlalchemy_store.now_epoch", lambda: 1_000)
-    for i in range(4):
-        file_store.create(filename=f"f{i}.txt", bytes=i, session_id=_SID)
+    metadata = {"width": 6000, "details": "x" * 8192}
+    files = [
+        file_store.create(filename=f"f{i}.txt", bytes=i, session_id=_SID, source_metadata=metadata)
+        for i in range(4)
+    ]
 
     page1 = file_store.list(session_id=_SID, limit=2, order=order)
     assert len(page1.data) == 2
     assert page1.has_more is True
 
     statements: list[tuple[str, Any]] = []
+    cursor_columns: list[tuple[str, ...]] = []
 
-    def capture(_conn: Any, _cursor: Any, statement: str, params: Any, *_args: Any) -> None:
-        if statement.startswith("SELECT files.") and "LIMIT" in statement:
-            statements.append((statement, params))
+    def capture(_conn: Any, cursor: Any, statement: str, params: Any, *_args: Any) -> None:
+        if statement.startswith("SELECT files."):
+            if "LIMIT" in statement:
+                statements.append((statement, params))
+            else:
+                cursor_columns.append(tuple(column[0] for column in cursor.description))
 
-    event.listen(file_store._engine, "before_cursor_execute", capture)
+    event.listen(file_store._engine, "after_cursor_execute", capture)
     try:
         page2 = file_store.list(session_id=_SID, limit=2, after=page1.last_id, order=order)
         previous = file_store.list(session_id=_SID, limit=2, before=page2.first_id, order=order)
+        same_cursor = file_store.list(
+            session_id=_SID, after=page1.last_id, before=page1.last_id, order=order
+        )
     finally:
-        event.remove(file_store._engine, "before_cursor_execute", capture)
+        event.remove(file_store._engine, "after_cursor_execute", capture)
     assert len(page2.data) == 2
     assert page2.has_more is False
-    assert [item.id for item in previous.data] == [item.id for item in page1.data]
-    assert len({item.id for item in page1.data + page2.data}) == 4
+    assert previous.data == page1.data
+    assert previous.has_more is False
+    assert page1.data + page2.data == sorted(
+        files, key=lambda item: item.id, reverse=order == "desc"
+    )
+    assert same_cursor.data == [] and same_cursor.has_more is False
+    # The repeated cursor reuses its identity-map entry, without a second lookup.
+    assert [
+        tuple(column.removeprefix("files_") for column in columns) for columns in cursor_columns
+    ] == [("workspace_id", "id", "created_at")] * 3
+    assert len(statements) == 3
     for boundary in ("before", "after"):
         assert file_store.list(session_id=_SID, **{boundary: "0" * 32}).data == []
     if file_store._engine.dialect.name == "sqlite":
-        assert len(statements) == 2
         with file_store._engine.connect() as connection:
             for statement, params in statements:
                 plan = str(
                     connection.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, params).all()
                 )
                 assert "ix_files_session_id_created_at" in plan and "(created_at,id)" in plan, plan
+
+
+@pytest.mark.parametrize("order", ["asc", "desc"])
+@pytest.mark.parametrize("include_unscoped", [False, True])
+def test_list_cursors_remain_workspace_scoped(
+    file_store: SqlAlchemyFileStore,
+    monkeypatch: pytest.MonkeyPatch,
+    order: str,
+    include_unscoped: bool,
+) -> None:
+    monkeypatch.setattr("omnigent.stores.file_store.sqlalchemy_store.now_epoch", lambda: 1_000)
+    other_session = "bfcc6c068875253adf2f20bf30a19015"
+    files = [
+        file_store.create(f"f{i}.txt", i, session_id=session_id, file_id=f"{i:031x}a")
+        for i, session_id in enumerate(
+            (_SID, None, other_session, _SID, None, other_session, _SID), start=1
+        )
+    ]
+    with workspace_scope(42):
+        foreign = file_store.create("foreign.txt", 10, session_id=_SID)
+        file_store.create("collision.txt", 10, session_id=_SID, file_id=files[2].id)
+    visible = sorted(
+        [
+            item
+            for item in files
+            if item.session_id == _SID or (include_unscoped and item.session_id is None)
+        ],
+        key=lambda item: item.id,
+        reverse=order == "desc",
+    )
+    for cursor in files:
+        for boundary in ("after", "before"):
+            page = file_store.list(
+                session_id=_SID,
+                order=order,
+                include_unscoped=include_unscoped,
+                **{boundary: str(uuid.UUID(cursor.id)).upper()},
+            )
+            expect_lower = (boundary == "after") == (order == "desc")
+            assert page.data == [
+                item
+                for item in visible
+                if item.id != cursor.id and (item.id < cursor.id) == expect_lower
+            ]
+            assert page.has_more is False
+    for boundary in ("after", "before"):
+        assert file_store.list(session_id=_SID, **{boundary: foreign.id}).data == []
 
 
 def test_list_order_asc(file_store: SqlAlchemyFileStore) -> None:

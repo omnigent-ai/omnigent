@@ -27,6 +27,7 @@ from click.testing import CliRunner
 
 from omnigent.cli import cli as cli_group
 from omnigent.cli_diagnostics import suppresses_recovery_hint
+from omnigent.host import chrome_browser_host as chrome_browser_host_module
 from omnigent.host.chrome_browser_host import (
     ChromeBrowserHost,
     ChromeBrowserInUseError,
@@ -421,6 +422,39 @@ async def test_closing_a_session_closes_only_its_tabs(host: ChromeBrowserHost) -
     async with httpx.AsyncClient(trust_env=False) as client:
         kept = (await client.get(f"{host.cdp_url}/json/close/{tabs['session-b'][0]}")).status_code
     assert kept == 200, "session-b's tab should still be open"
+
+
+async def test_stopping_closes_a_sessions_tabs_though_the_state_file_cant_be_written(
+    host: ChromeBrowserHost, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await host.start()
+    assert await host.wait_until_launched(timeout=15)
+    viewers = {name: _FakeViewer() for name in ("session-a", "session-b")}
+    bridges = []
+    for name, viewer in viewers.items():
+        bridges.append(await _bridge(viewer, host, name))
+        await poll_until_async(lambda viewer=viewer: viewer.of_type("state"))
+    tabs = read_state(host.state_file).tabs
+
+    def locked(*_args: object, **_kwargs: object) -> None:
+        raise TimeoutError("another writer holds the state file")
+
+    # Every write the host tries, as with another writer holding the file's lock.
+    monkeypatch.setattr(chrome_browser_host_module, "update_state", locked)
+    await host.close_runner_tabs("runner-a", {"session-a": "runner-a", "session-b": "runner-b"})
+
+    async with httpx.AsyncClient(trust_env=False) as client:
+        stopped = (
+            await client.get(f"{host.cdp_url}/json/close/{tabs['session-a'][0]}")
+        ).status_code
+    assert stopped == 404, "the stopped session's tab should already be closed"
+    for viewer in viewers.values():
+        viewer.disconnect()
+    for bridge in bridges:
+        await asyncio.wait_for(bridge, timeout=5)
+    async with httpx.AsyncClient(trust_env=False) as client:
+        kept = (await client.get(f"{host.cdp_url}/json/close/{tabs['session-b'][0]}")).status_code
+    assert kept == 200, "the other session's tab should still be open"
 
 
 async def test_a_closing_tab_stays_unclaimable_until_chrome_closes_it(

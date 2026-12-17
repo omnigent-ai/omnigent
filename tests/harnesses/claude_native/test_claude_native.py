@@ -10686,6 +10686,56 @@ def test_provider_config_for_native_claude_attributes_a_unity_gateway(
     ]
 
 
+@pytest.mark.parametrize(
+    ("window", "inherited", "expected"),
+    [(None, None, None), (250_000, None, "250000"), (250_000, "90000", None)],
+)
+def test_auto_compact_window_yields_to_an_explicit_launch_env(
+    window: int | None,
+    inherited: str | None,
+    expected: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A role's window applies unless the launch env sets one; no window keeps Claude's own."""
+    monkeypatch.delenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW", raising=False)
+    if inherited is not None:
+        monkeypatch.setenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW", inherited)
+    window_kwargs = {} if window is None else {"auto_compact_window": window}
+    terminal_env = claude_native.build_native_claude_terminal_env(None, **window_kwargs)
+    assert terminal_env.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW") == expected
+
+
+def test_a_legacy_window_label_without_the_identity_binding_sets_no_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An ordinary session's copied window label never reaches Claude's environment."""
+    from omnigent.stores.conversation_store import (
+        AUTO_COMPACT_WINDOW_LABEL_KEY,
+        auto_compact_window_from_labels,
+    )
+
+    monkeypatch.delenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW", raising=False)
+    legacy = {AUTO_COMPACT_WINDOW_LABEL_KEY: "120000"}
+    window = auto_compact_window_from_labels(legacy)
+    terminal_env = claude_native.build_native_claude_terminal_env(None, auto_compact_window=window)
+    assert "CLAUDE_CODE_AUTO_COMPACT_WINDOW" not in terminal_env
+
+
+def test_the_terminal_ensure_request_window_reaches_the_claude_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A recreated terminal gets the window the server sent with its ensure, if valid."""
+    from omnigent.runner.resource_routes import _requested_auto_compact_window
+
+    monkeypatch.delenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW", raising=False)
+    terminal_env = claude_native.build_native_claude_terminal_env(
+        None, auto_compact_window=_requested_auto_compact_window({"auto_compact_window": 120_000})
+    )
+    assert terminal_env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "120000"
+    assert _requested_auto_compact_window({"auto_compact_window": 999}) is None
+    assert _requested_auto_compact_window({"auto_compact_window": True}) is None
+
+
 def test_bedrock_config_for_native_claude_static_key(monkeypatch: pytest.MonkeyPatch) -> None:
     """A ``bedrock`` provider sets the Bedrock env trio and no apiKeyHelper.
 

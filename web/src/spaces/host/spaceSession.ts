@@ -177,7 +177,6 @@ export async function openSpaceInSession(
 }
 
 interface SpaceOpenOptions {
-  keepSidebar?: boolean;
   fullScreen?: boolean;
 }
 
@@ -193,7 +192,7 @@ function settledMoveCount(appId: string): number | null {
  * Opens the space with a session behind it: the viewer's space session, or New session when they
  * have none (or theirs is gone), which then gets the space once started. A viewer who can edit
  * starts it with the coordinator instructions in the composer. `fullScreen` controls whether the
- * space fills the screen or opens docked; `keepSidebar` leaves the left sidebar as it is.
+ * space fills the screen or opens docked; the left sidebar is never changed.
  */
 export async function openSpaceFullScreen(
   app: SpaceInfo,
@@ -219,7 +218,7 @@ async function openSpaceBeside(
   app: SpaceInfo,
   sessionId: string | null,
   navigate: SpaceNavigate,
-  { keepSidebar = false, fullScreen = true }: SpaceOpenOptions,
+  { fullScreen = true }: SpaceOpenOptions,
   movesAtStart: number | null,
   stillWanted?: () => boolean,
 ): Promise<void> {
@@ -228,10 +227,7 @@ async function openSpaceBeside(
     try {
       await showSpaceInSession(app.id, sessionId);
       if (stillWanted !== undefined && !stillWanted()) return;
-      requestSpaceRailTab(sessionId, spaceRailKey(app.id), {
-        maximize: fullScreen,
-        keepSidebar,
-      });
+      requestSpaceRailTab(sessionId, spaceRailKey(app.id), { maximize: fullScreen });
       navigate(spaceSessionUrl(sessionId));
       if (movesAtStart !== null && moves.sent === movesAtStart + 1) {
         lastOpenedBeside.set(app.id, { sessionId });
@@ -273,11 +269,11 @@ export function openSpaceAtKnownSession(
   app: SpaceInfo,
   sessionId: string,
   navigate: SpaceNavigate,
-  { keepSidebar = false, fullScreen = true }: SpaceOpenOptions = {},
+  { fullScreen = true }: SpaceOpenOptions = {},
 ): Promise<void> {
   const remembered = lastOpenedBeside.get(app.id);
   const movesAtStart = settledMoveCount(app.id);
-  requestSpaceRailTab(sessionId, spaceRailKey(app.id), { maximize: fullScreen, keepSidebar });
+  requestSpaceRailTab(sessionId, spaceRailKey(app.id), { maximize: fullScreen });
   navigate(spaceSessionUrl(sessionId));
   // History moves as `navigate` returns, so this is the page the viewer was sent to. Showing
   // this space full screen there rewrites only the query; showing another space is moving on.
@@ -297,14 +293,7 @@ export function openSpaceAtKnownSession(
       lastOpenedBeside.delete(app.id);
       if (!onOpenedPage()) return undefined;
       // This answer is used as is: asking again could fail and send the viewer to New session.
-      return openSpaceBeside(
-        app,
-        sessionNow,
-        navigate,
-        { keepSidebar, fullScreen },
-        movesAtStart,
-        onOpenedPage,
-      );
+      return openSpaceBeside(app, sessionNow, navigate, { fullScreen }, movesAtStart, onOpenedPage);
     })
     .catch(() => {
       if (stillStands()) lastOpenedBeside.delete(app.id);

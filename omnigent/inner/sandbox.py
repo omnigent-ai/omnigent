@@ -69,6 +69,9 @@ HOST_SANDBOX_BACKEND_ENV = "OMNIGENT_HOST_SANDBOX_BACKEND"
 # work ``activate_sandbox`` does. ``none`` is a no-op backend so it
 # doesn't need a wrap.
 _SPAWN_WRAP_BACKENDS = frozenset({"linux_bwrap", "darwin_seatbelt"})
+# Top-level workspace dot-entries the masking backends expose when a spec
+# leaves ``cwd_allow_hidden`` unset, so a ``.venv`` project works as is.
+DEFAULT_CWD_ALLOW_HIDDEN = (".venv",)
 _IMPORT_SUFFIXES = tuple(all_suffixes())
 
 _EDITABLE_PTH_IMPORT = re.compile(r"import (__editable__[A-Za-z0-9_]+_finder); \1\.install\(\)\Z")
@@ -1011,6 +1014,34 @@ def reject_unsupported_harness_sandbox(spec: OSEnvSpec | None, harness: str) -> 
         )
 
 
+def sandbox_hides_workspace_entry(spec: OSEnvSpec | None, name: str) -> bool:
+    """
+    Whether the effective sandbox masks a top-level workspace entry from file tools.
+
+    The masking backends hide every dot-entry whose basename the spec's
+    ``cwd_allow_hidden`` (default :data:`DEFAULT_CWD_ALLOW_HIDDEN`) omits.
+    Any explicit ``mask_paths`` count as hiding it, conservatively.
+
+    :param spec: The OS environment, or ``None`` when the runner falls back to
+        the platform-default sandbox.
+    :param name: The entry's basename, e.g. ``".omnigent"``.
+    :returns: True when sandboxed file tools cannot see the entry.
+    """
+    sandbox = (spec.sandbox if spec is not None else None) or _default_sandbox_for_platform()
+    if sandbox.type not in _SPAWN_WRAP_BACKENDS:
+        return False
+    if sandbox.mask_paths:
+        return True
+    if not name.startswith("."):
+        return False
+    allowed = (
+        sandbox.cwd_allow_hidden
+        if sandbox.cwd_allow_hidden is not None
+        else DEFAULT_CWD_ALLOW_HIDDEN
+    )
+    return "*" not in allowed and name not in allowed
+
+
 def resolve_sandbox(spec: OSEnvSpec, cwd: Path) -> SandboxPolicy:
     sandbox_spec = spec.sandbox or _default_sandbox_for_platform()
     if sandbox_spec.docker_build:
@@ -1194,8 +1225,23 @@ def contained_realpath(candidate: str, prefix: str) -> str | None:
     if not probe.endswith(os.sep):
         probe += os.sep
     if probe.startswith(prefix):
-        return probe.rstrip(os.sep) or os.sep
+        resolved = probe.rstrip(os.sep) or os.sep
+        if has_unresolved_symlink(resolved):
+            return None
+        return resolved
     return None
+
+
+def has_unresolved_symlink(path: str) -> bool:
+    """Return whether a resolved absolute path still contains a symlink."""
+    current = path
+    while True:
+        if os.path.islink(current):
+            return True
+        parent = os.path.dirname(current)
+        if parent == current:
+            return False
+        current = parent
 
 
 @dataclass(frozen=True)
@@ -2270,6 +2316,15 @@ def _shared_python_runtime_entries(stdlib_roots: set[Path]) -> set[Path]:
     return entries
 
 
+def _interpreter_startup_entries(executable: Path) -> set[Path]:
+    """Name the config files this executable reads beside itself before containment."""
+    return {
+        executable.parent / "pyvenv.cfg",
+        executable.parent.parent / "pyvenv.cfg",
+        executable.with_name(executable.name + "._pth"),
+    }
+
+
 def _validate_launcher_runtime(sandbox: SandboxPolicy) -> None:
     """Reject writes to code or startup configuration used before containment."""
     if not sandbox.active or sandbox.backend_type not in _SPAWN_WRAP_BACKENDS:
@@ -2296,8 +2351,7 @@ def _validate_launcher_runtime(sandbox: SandboxPolicy) -> None:
         trees.update(prefix / name for name in ("lib", "lib64", "Lib", "DLLs"))
     for executable in _launcher_path_variants(Path(sys.executable)):
         entries.add(executable)
-        entries.add(executable.parent / "pyvenv.cfg")
-        entries.add(executable.parent.parent / "pyvenv.cfg")
+        entries.update(_interpreter_startup_entries(executable))
         trees.add(executable.parent.parent / "lib")
 
     paths = sysconfig.get_paths()

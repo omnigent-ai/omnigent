@@ -468,6 +468,7 @@ class _McpToolsListServerClient(NullServerClient):
         """
         self._tool_name = tool_name
         self.call_tool_invocations: list[tuple[str, dict[str, Any]]] = []
+        self.call_tool_headers: list[dict[str, str]] = []
 
     async def post(self, url: str, **kwargs: Any) -> NullServerClient._Response:
         """Handle MCP endpoint requests and delegate others to null parent.
@@ -508,6 +509,7 @@ class _McpToolsListServerClient(NullServerClient):
                 tool_name = params.get("name", "")
                 arguments = params.get("arguments", {})
                 self.call_tool_invocations.append((tool_name, arguments))
+                self.call_tool_headers.append(kwargs.get("headers", {}))
 
                 class _ToolsCallResponse(NullServerClient._Response):
                     def __init__(self, tn: str) -> None:

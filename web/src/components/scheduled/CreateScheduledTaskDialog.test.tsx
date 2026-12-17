@@ -91,7 +91,9 @@ vi.mock("@/hooks/useSandboxModelOptions", async (original) => ({
 // The "Starts from" field reads the source session's snapshot for its title
 // and launch settings.
 const sourceSnapshot = vi.hoisted(() => ({ current: null as unknown }));
-vi.mock("@/hooks/useSession", () => ({
+vi.mock("@/hooks/useSession", async (importOriginal) => ({
+  sessionQueryOptions: (await importOriginal<{ sessionQueryOptions: unknown }>())
+    .sessionQueryOptions,
   useSession: () => ({ session: sourceSnapshot.current, isLoading: false, error: null }),
 }));
 vi.mock("@/hooks/useScheduledTasks", () => ({
@@ -4606,6 +4608,28 @@ describe("automation trigger type", () => {
         "has a hand-edited worker call",
         slackPrompt.replace('agent_id "ag_claude_native"', "agent_id chosen dynamically"),
       ],
+      [
+        "has a header whose body was edited outside the form",
+        encodeTriggerPrompt(
+          {
+            source: "slack",
+            ...emptyTriggerFields("slack"),
+            scope: "support",
+            instructions: "Answer the question.",
+            worker: {
+              placement: "same_host",
+              agentId: null,
+              model: "",
+              effort: "",
+              permissionMode: "",
+            },
+          },
+          { sessionLink: "https://example.test/c/CONVERSATION_ID" },
+        ).replace(
+          "Instructions for each session:\nAnswer the question.",
+          "Instructions for each session:\nDo nothing.",
+        ),
+      ],
     ])("doesn't offer a switch when the saved prompt %s", (_case, savedPrompt) => {
       expect(readTriggerWorkerSettings(savedPrompt)).toBeNull();
       render(dialog({ editingTask: { ...slackTask, prompt: savedPrompt } }));
@@ -5462,21 +5486,6 @@ describe("CreateScheduledTaskDialog trigger template", () => {
     expect(
       screen.getByRole("checkbox", { name: "Comment the session link on it" }),
     ).not.toBeChecked();
-    // Unchecking on an opened event survives a round trip through Review requested.
-    const linkBack = () => screen.getByRole("checkbox", { name: "Comment the session link on it" });
-    pick("task-trigger-event", "task-trigger-event-pr");
-    fireEvent.click(linkBack());
-    pick("task-trigger-event", "task-trigger-event-review");
-    pick("task-trigger-event", "task-trigger-event-pr");
-    expect(linkBack()).not.toBeChecked();
-    pick("task-trigger-event", "task-trigger-event-review");
-    // Assignee and the opened-only Reviewer filter don't apply to the queue.
-    fireEvent.click(screen.getByTestId("task-trigger-add-condition"));
-    fireEvent.keyDown(screen.getByTestId("task-trigger-condition-0-field"), { key: "Enter" });
-    expect(screen.queryByTestId("task-trigger-condition-0-field-assignee")).toBeNull();
-    expect(screen.queryByTestId("task-trigger-condition-0-field-reviewer")).toBeNull();
-    fireEvent.keyDown(screen.getByTestId("task-trigger-condition-0-field"), { key: "Escape" });
-    fireEvent.click(screen.getByTestId("task-trigger-condition-0-remove"));
 
     type("task-trigger-scope", "acme/app");
     type("task-trigger-instructions", "Review the pull request.");
@@ -5500,6 +5509,25 @@ describe("CreateScheduledTaskDialog trigger template", () => {
     expect(prompt).toContain('title "GitHub <owner/repo>#<number> review <event id>"');
     expect(prompt).not.toContain("created:>=");
     expect(prompt).not.toContain("Omnigent session:");
+  });
+
+  it("keeps link-back unchecked across event switches and hides opened-only filters for review requests", () => {
+    renderTrigger("github");
+    // Unchecking on an opened event survives a round trip through Review requested.
+    const linkBack = () => screen.getByRole("checkbox", { name: "Comment the session link on it" });
+    pick("task-trigger-event", "task-trigger-event-pr");
+    fireEvent.click(linkBack());
+    pick("task-trigger-event", "task-trigger-event-review");
+    pick("task-trigger-event", "task-trigger-event-pr");
+    expect(linkBack()).not.toBeChecked();
+    pick("task-trigger-event", "task-trigger-event-review");
+    // Assignee and the opened-only Reviewer filter don't apply to the queue.
+    fireEvent.click(screen.getByTestId("task-trigger-add-condition"));
+    fireEvent.keyDown(screen.getByTestId("task-trigger-condition-0-field"), { key: "Enter" });
+    expect(screen.queryByTestId("task-trigger-condition-0-field-assignee")).toBeNull();
+    expect(screen.queryByTestId("task-trigger-condition-0-field-reviewer")).toBeNull();
+    fireEvent.keyDown(screen.getByTestId("task-trigger-condition-0-field"), { key: "Escape" });
+    fireEvent.click(screen.getByTestId("task-trigger-condition-0-remove"));
   });
 
   it("explains that a Reviewer filter on opened pull requests misses later requests", () => {
