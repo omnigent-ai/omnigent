@@ -767,12 +767,13 @@ async def test_a_replaced_account_loses_its_old_space_at_once_with_a_warm_owner_
 
 def _route_gate(app: Any) -> Callable[..., Any]:
     """The owner gate *app*'s spaces router installed on its routes."""
+    from omnigent.planes.routes import iter_effective_routes, original_route
     from omnigent.server import spaces as spaces_routes
 
     [gate] = {
-        type(route)._owner_gate
-        for route in app.routes
-        if getattr(type(route), "_owner_gate", spaces_routes._no_owner_gate)
+        type(original_route(route))._owner_gate
+        for route in iter_effective_routes(app.routes)
+        if getattr(type(original_route(route)), "_owner_gate", spaces_routes._no_owner_gate)
         is not spaces_routes._no_owner_gate
     }
     return gate
