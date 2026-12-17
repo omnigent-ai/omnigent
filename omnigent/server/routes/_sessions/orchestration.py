@@ -458,6 +458,7 @@ from omnigent.server.sandbox_profile_launch import (
 )
 from omnigent.server.scheduled import session_triggers
 from omnigent.server.schemas import (
+    _MAX_MANAGED_WORKSPACES,
     AgentCost,
     BackgroundTaskInfo,
     ChildSessionSummary,
@@ -5834,6 +5835,9 @@ async def _wait_for_host_bound_runner_client(
             await asyncio.gather(*outstanding, return_exceptions=True)
 
 
+_ROLE_REPO_KEYS = tuple(f"{MANAGED_REPO_LABEL_KEY}.{i}" for i in range(_MAX_MANAGED_WORKSPACES))
+
+
 def _stopped_role_sandbox(
     stopped_session_id: str,
     successor: Conversation,
@@ -5845,15 +5849,13 @@ def _stopped_role_sandbox(
     from omnigent.server.routes import sessions as _facade
     from omnigent.stores.sandbox_profile_store import PROFILE_LABEL_KEYS
 
-    # A project selects at most one repository. A second entry rules out reuse.
     previous = conversations.get_conversation(
         stopped_session_id,
         label_keys=(
             ARCHIVED_AT_LABEL_KEY,
             PROJECT_IDENTITY_LABEL_KEY,
             MANAGED_REPO_LABEL_KEY,
-            f"{MANAGED_REPO_LABEL_KEY}.0",
-            f"{MANAGED_REPO_LABEL_KEY}.1",
+            *_ROLE_REPO_KEYS,
             *PROFILE_LABEL_KEYS,
         ),
     )
@@ -5897,8 +5899,25 @@ def _can_reuse_role_sandbox(
     successor: Conversation,
     provider: str | None,
     profile: dict[str, Any] | None,
+    repos: Sequence[RepoWorkspace],
 ) -> bool:
     from omnigent.stores.sandbox_profile_store import profile_from_labels, same_profile_identity
+
+    # A project selects at most one repo. Check both label formats against the validated request.
+    if len(repos) > 1:
+        return False
+    expected = None
+    if repos:
+        repo = repos[0]
+        expected = f"{repo.url}#{repo.branch}" if repo.branch else repo.url
+    for labels in (previous.labels, successor.labels):
+        legacy = labels.get(MANAGED_REPO_LABEL_KEY)
+        if (
+            labels.get(_ROLE_REPO_KEYS[0], legacy) != expected
+            or (legacy is not None and legacy != expected)
+            or any(key in labels for key in _ROLE_REPO_KEYS[1:])
+        ):
+            return False
 
     saved = profile_from_labels(previous.labels)
     return bool(
@@ -5906,8 +5925,6 @@ def _can_reuse_role_sandbox(
         and previous.agent_id == successor.agent_id
         and host.sandbox_provider == provider
         and previous.inference_snapshot == successor.inference_snapshot
-        and read_managed_repo_workspaces(previous.labels)
-        == read_managed_repo_workspaces(successor.labels)
         and (
             (saved is None and profile is None)
             or (
@@ -6166,6 +6183,7 @@ async def _run_managed_launch(
                     saved_conversation,
                     provider or sandbox_config.default.provider,
                     profile,
+                    repos,
                 ):
                     stale = host, handoff
                 elif previous.workspace:
@@ -6213,7 +6231,7 @@ async def _run_managed_launch(
                     return False
                 if launch_task is not None:
                     _unbound_managed_launch_tasks.discard(launch_task)
-                await bind_and_launch(managed=existing, reused=True)
+                await bind_and_launch(managed=existing, reused_session=saved_conversation)
                 return True
 
             # A committed transfer must settle the launch before shutdown sees cancellation.
@@ -6363,7 +6381,7 @@ async def _bind_and_launch_managed_runner(
     sandbox_profiles: Any = None,
     sandbox_profile: dict[str, Any] | None = None,
     held_runner_id: str | None = None,
-    reused: bool = False,
+    reused_session: Conversation | None = None,
 ) -> None:
     """
     Bind a provisioned managed host to its session and launch a runner.
@@ -6384,7 +6402,7 @@ async def _bind_and_launch_managed_runner(
 
     :param session_id: Session/conversation identifier.
     :param managed: The provision result (host id + workspace).
-    :param reused: An archived role handed over the host. Never roll it back as fresh.
+    :param reused_session: Launch snapshot for a session that received the archived role host.
     :param sandbox_config: The deployment's sandbox config.
     :param tracker: The app's launch tracker.
     :param conversation_store: Store holding the session row.
@@ -6414,7 +6432,7 @@ async def _bind_and_launch_managed_runner(
             sandbox_profile=sandbox_profile,
             relaunch_host=relaunch_host,
             held_runner_id=held_runner_id,
-            reused=reused,
+            reused_session=reused_session,
         )
     )
 
@@ -6539,7 +6557,7 @@ async def _bind_and_launch_managed_runner(
                         launch.bound.set()
                     return
                 try:
-                    if relaunch_host is None and not reused:
+                    if relaunch_host is None and reused_session is None:
                         await _rollback_fresh_managed_host(
                             session_id,
                             managed,

@@ -196,6 +196,7 @@ from omnigent.stores.host_store import (
     delete_host_in_session,
     delete_unused_host_in_session,
     host_has_bindings_in_session,
+    host_is_live,
     lock_host_for_binding,
 )
 from omnigent.stores.sandbox_profile_store import (
@@ -7684,6 +7685,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 or row.sandbox_id != host.sandbox_id
                 or row.sandbox_provider != host.sandbox_provider
                 or row.status != encode_host_status(host.status)
+                or (reuse and not host_is_live(replace(host, updated_at=row.updated_at)))
                 or host_has_bindings_in_session(session, row, except_conversation_id=source_id)
             ):
                 return False

@@ -5679,6 +5679,7 @@ async def test_a_role_in_a_sandbox_project_launches_its_own_sandbox(
     "state",
     [
         "healthy",
+        "factory-off",
         "adoption-timeout",
         "offline",
         "release-fails",
@@ -5715,7 +5716,7 @@ async def test_restart_stopped_role_sandbox(
     from tests.server.helpers import FakeSandboxLauncher
     from tests.server.test_managed_hosts import _registering_host
 
-    client = client_for("factory")
+    client = client_for("" if state == "factory-off" else "factory")
     app = client._transport.app
     factory = app.state.factory
     store = factory.conversation_store
@@ -5753,6 +5754,25 @@ async def test_restart_stopped_role_sandbox(
     projects.update(
         project_id, config={"host_type": "managed", "agent_id": PROJECT_AGENT_ID}, user_id=ALICE
     )
+
+    if state == "factory-off":
+        from omnigent.factory import identity_sessions
+
+        wait = AsyncMock(wraps=identity_sessions.wait_for_local_role_starts)
+        lookup = Mock(wraps=orchestration._stopped_role_sandbox)
+        monkeypatch.setattr(identity_sessions, "wait_for_local_role_starts", wait)
+        monkeypatch.setattr(orchestration, "_stopped_role_sandbox", lookup)
+        created = await client.post(
+            "/v1/sessions",
+            json={"project_id": project_id, "host_type": "managed"},
+            headers=HEADERS,
+        )
+        assert created.status_code == 201, created.text
+        await asyncio.gather(*launches)
+        assert len(launcher.provisioned_names) == 1
+        wait.assert_not_called()
+        lookup.assert_not_called()
+        return
 
     async def start():
         response = await _start(client, project_id, "orchestrator")
@@ -5925,6 +5945,8 @@ async def test_restart_stopped_role_sandbox(
     if state in {"healthy", "adoption-timeout"}:
         from omnigent.factory import identity_sessions
 
+        reads = Mock(wraps=store.get_conversation)
+        monkeypatch.setattr(store, "get_conversation", reads)
         if state == "adoption-timeout":
             monkeypatch.setattr(identity_sessions, "_ROLE_START_WAIT", 0.05)
             caplog.set_level("INFO", logger=identity_sessions.__name__)
@@ -5999,6 +6021,7 @@ async def test_restart_stopped_role_sandbox(
             assert pending.data.content == message["data"]["content"]
             assert pending.status == "in_progress"
             return
+        reads.assert_any_call(new.id, label_keys=())
         await stop()
         _use_role_form(client, "http")
         assert (await start()).host_id == old.host_id

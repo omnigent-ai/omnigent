@@ -7853,16 +7853,26 @@ def _persist_managed_binding(
     sandbox_profile: dict[str, Any] | None = None,
     relaunch_host: Host | None = None,
     held_runner_id: str | None = None,
-    reused: bool = False,
+    reused_session: Conversation | None = None,
 ) -> Conversation:
     """Bind and check withdrawal on the resulting row, including during shutdown."""
-    if reused:
-        bound = conversation_store.get_conversation(session_id)
+    if reused_session is not None:
+        from dataclasses import replace
+
+        bound = conversation_store.get_conversation(session_id, label_keys=())
         if bound is None:
             raise ConversationNotFoundError(f"conversation {session_id!r} does not exist")
         if bound.host_id != managed.host_id:
             raise _ManagedLaunchSuperseded
-        return _drop_claude_launch_args_from_another_host(conversation_store, bound)
+        conv = replace(
+            reused_session,
+            host_id=bound.host_id,
+            workspace=bound.workspace,
+            git_branch=bound.git_branch,
+            runner_id=bound.runner_id,
+            runner_last_seen=bound.runner_last_seen,
+        )
+        return _drop_claude_launch_args_from_another_host(conversation_store, conv)
 
     snapshot = sandbox_profile or (
         sandbox_profiles.get_session_snapshot(session_id) if sandbox_profiles is not None else None

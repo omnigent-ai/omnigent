@@ -12,11 +12,14 @@ from omnigent.db.db_models import current_workspace_id
 from omnigent.entities import MessageData, NewConversationItem
 from omnigent.onboarding.sandboxes.base import SandboxCapabilityError
 from omnigent.server.managed_hosts import (
+    MANAGED_REPO_LABEL_KEY,
     REQUESTED_HOST_ID_LABEL_KEY,
     ManagedLaunchTracker,
     ManagedSandboxConfig,
     ManagedSandboxDeployment,
     launch_managed_host,
+    managed_repo_labels,
+    parse_repo_workspace,
     parse_sandbox_config,
     resume_managed_host,
     stop_archived_session_sandbox,
@@ -218,11 +221,30 @@ async def test_stopped_role_sandbox_rejects_mismatch(db_uri, mismatch):
     assert candidate is None
 
 
+async def test_role_reuse_checks_only_known_repo_keys(db_uri):
+    class ExactKeysOnly(dict):
+        def items(self):
+            pytest.fail("reuse scanned the successor's labels")
+
+    workspace = "https://example.com/org/repo#main"
+    labels = managed_repo_labels([workspace])
+    _, hosts, _, previous = await _archived_session_on_a_sandbox(db_uri, labels=labels)
+    host = hosts.get_host(previous.host_id)
+    successor = replace(previous, labels=ExactKeysOnly(labels))
+    repos = [parse_repo_workspace(workspace)]
+    args = previous, host, successor, host.sandbox_provider, None
+    assert orchestration._can_reuse_role_sandbox(*args, repos)
+    assert not orchestration._can_reuse_role_sandbox(*args, repos * 2)
+    successor.labels[f"{MANAGED_REPO_LABEL_KEY}.9"] = workspace
+    assert not orchestration._can_reuse_role_sandbox(*args, repos)
+
+
 @pytest.mark.parametrize(
     "race",
     [
         "shared",
         "generation",
+        "expired",
         "undo",
         "rearchive",
         "inactive",
@@ -235,7 +257,9 @@ async def test_stopped_role_sandbox_rejects_mismatch(db_uri, mismatch):
         "target-marked",
     ],
 )
-async def test_archived_host_handoff_requires_exclusive_unchanged_binding(db_uri, race):
+async def test_archived_host_handoff_requires_exclusive_unchanged_binding(
+    db_uri, race, monkeypatch
+):
     from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
     from tests.factory.test_session_ids import DECIMAL, _project
 
@@ -282,6 +306,11 @@ async def test_archived_host_handoff_requires_exclusive_unchanged_binding(db_uri
         conversations.create_conversation(host_id=previous.host_id, workspace="/other")
     elif race == "generation":
         host = replace(host, sandbox_id="previous-generation")
+    elif race == "expired":
+        from omnigent.stores import host_store
+
+        expired = host.updated_at + host_store.HOST_LIVENESS_TTL_S + 1
+        monkeypatch.setattr(host_store, "now_epoch", lambda: expired)
     elif race in {"undo", "rearchive"}:
         conversations.update_conversation(previous.id, archived=False)
         if race == "rearchive":
