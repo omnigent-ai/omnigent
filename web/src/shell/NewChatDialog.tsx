@@ -7412,11 +7412,10 @@ function NewChatLandingContent({
           // Permission / approval / cursor mode → CLI flag pair, persisted as
           // terminal_launch_args. Omitted for the default and non-native agents.
           // ACP harnesses take their session mode as `permission_mode`; the server
-          // validates it and keeps it on the session for the runner.
+          // validates it and keeps it on the session for the runner. Ask is sent too,
+          // so it overrides a spec that skips approval.
           permission_mode:
-            !smartRoutingHarnessSelected &&
-            acpPermissionHarness !== null &&
-            acpPermissionMode !== ACP_DEFAULT_PERMISSION_MODE
+            !smartRoutingHarnessSelected && acpPermissionHarness !== null
               ? acpPermissionMode
               : undefined,
           terminal_launch_args: smartRoutingHarnessSelected
