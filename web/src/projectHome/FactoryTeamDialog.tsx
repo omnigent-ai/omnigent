@@ -997,14 +997,15 @@ function IdentityPane({
     typeof overrides.permission_mode === "string" &&
     APPROVAL_SKIPPING_MODES.has(overrides.permission_mode);
   const tooLarge = instructionsTooLong(instructions);
-  // The agent the project itself copied for the role is no choice at all, so
-  // it reads as the project's default; an explicitly chosen agent — the stored
-  // one when it isn't the project's, or a new pick in this form — is custom.
+  // The agent the role itself was given — the copy of the project's default,
+  // whose id the role derives — is no choice at all, so it reads as the
+  // project's default; an explicitly chosen agent — the stored one when it
+  // isn't the role's copy, or a new pick in this form — is custom.
   const fromProjectDefault =
-    identity.agent_from_project === true && agentId === identityAgentId(identity);
+    identity.agent_is_role_copy === true && agentId === identityAgentId(identity);
   const ownerSetKeys =
     identity.owner_set?.filter(
-      (key) => !(key === "agent_id" && identity.agent_from_project === true),
+      (key) => !(key === "agent_id" && identity.agent_is_role_copy === true),
     ) ?? [];
   const customSettings =
     (agentId !== null && !fromProjectDefault) ||

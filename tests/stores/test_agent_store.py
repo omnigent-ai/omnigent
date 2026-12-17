@@ -21,6 +21,7 @@ from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.stores.agent_store import AgentStore
 from omnigent.stores.agent_store.sqlalchemy_store import (
     _DETACH_BATCH,
+    _RECOVERY_CURSORS,
     _USER_AGENT_READ_CAP,
     SqlAlchemyAgentStore,
 )
@@ -28,6 +29,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.statements import recorded_statements
 
 
 def test_create_and_get(agent_store: SqlAlchemyAgentStore) -> None:
@@ -1100,7 +1102,7 @@ def test_with_factory_a_personal_listing_keeps_project_agents_out_by_scope(
     """With Factory available, a project agent — a role's own, or one the owner
     forked in — stays out of the personal listing until promoted, whatever its
     description says, and no edit moves it between lists."""
-    agent_store.set_factory_available(lambda: True)  # as the server registers it
+    agent_store.set_factory_available(lambda owner: True)  # as the server registers it
     project, other_project = _project(db_uri), _project(db_uri)
     personal = _user_agent(agent_store, "personal")
     _in_project(agent_store, "first", project)
@@ -1149,7 +1151,7 @@ def test_a_flood_of_project_agents_spends_no_personal_page(
 ) -> None:
     """Project agents excluded in SQL can't exhaust the personal listing's pages:
     a picker that reads five pages of fifty still reaches an ordinary agent."""
-    agent_store.set_factory_available(lambda: True)  # as the server registers it
+    agent_store.set_factory_available(lambda owner: True)  # as the server registers it
     project = _project(db_uri)
     ordinary = _user_agent(agent_store, "ordinary")
     # Newer than the ordinary agent: enough project agents to fill every page a
@@ -1171,7 +1173,7 @@ def test_deleting_a_project_detaches_its_agents_in_batches(
     """Deleting a project makes its agents their owner's personal ones — one
     bounded, committed batch per transaction, so a refused delete still keeps
     its progress — touching no other column and deleting no row."""
-    agent_store.set_factory_available(lambda: True)  # as the server registers it
+    agent_store.set_factory_available(lambda owner: True)  # as the server registers it
     projects = SqlAlchemyProjectStore(db_uri)
     projects.set_project_agent_detachment(agent_store.detach_project_agents_for_deletion)
     project = _project(db_uri)
@@ -1260,7 +1262,7 @@ def test_a_deletion_detaches_even_with_the_factory_flag_off(
     assert kept.id in {agent.id for agent in ungated.list_user_agents(_OWNER).data}
     # Factory enabled later: the listing now filters project agents, and the
     # detached agent — no longer one — stays discoverable through it.
-    ungated.set_factory_available(lambda: True)
+    ungated.set_factory_available(lambda owner: True)
     page = ungated.list_user_agents(_OWNER)
     assert kept.id in {agent.id for agent in page.data}
 
@@ -1271,19 +1273,59 @@ def test_a_listing_returns_agents_orphaned_by_another_replica(
     """A deletion this store's detachment never reached — an older replica's —
     leaves agents scoped to a project that is gone; a personal listing returns
     them to their owner instead of hiding them with nothing left to recover
-    them through."""
-    agent_store.set_factory_available(lambda: True)  # as the server registers it
-    project = _project(db_uri)
-    orphaned = _in_project(agent_store, "role-agent", project)
+    them through. The return walks the owner's project-scoped rows in index
+    order, a bounded window at a time, so an orphan behind a full window of
+    live-project agents is still reached, within a bounded number of
+    listings."""
+    _RECOVERY_CURSORS.clear()
+    agent_store.set_factory_available(lambda owner: True)  # as the server registers it
+    # Live projects with more agents than one recovery window, spread so the
+    # orphan never lands in the first one: the walk must make progress.
+    for i in range(5):
+        for j in range(12):
+            _in_project(agent_store, f"role {i}-{j}", _project(db_uri))
+    orphan_project = _project(db_uri)
+    orphaned = _in_project(agent_store, "orphan", orphan_project)
     # The base deletion path, from before detachment existed: a store whose
     # detach was never registered deletes the project with the agent still
     # pointing at it.
-    assert SqlAlchemyProjectStore(db_uri).delete(project, user_id=_OWNER) is True
+    assert SqlAlchemyProjectStore(db_uri).delete(orphan_project, user_id=_OWNER) is True
     stranded = agent_store.get_for_factory(orphaned.id)
-    assert stranded is not None and stranded.project_id == project
+    assert stranded is not None and stranded.project_id == orphan_project
 
-    page = agent_store.list_user_agents(_OWNER)
+    # Sixty-one project-scoped entries and a fifty-entry window: the orphan
+    # is reached once every entry has been walked, wrap included.
+    for _ in range(5):
+        agent_store.list_user_agents(_OWNER)
+        if agent_store.get_for_factory(orphaned.id).project_id is None:
+            break
 
-    assert orphaned.id in {agent.id for agent in page.data}
     returned = agent_store.get_for_factory(orphaned.id)
     assert returned is not None and returned.project_id is None
+    assert orphaned.id in {agent.id for agent in agent_store.list_user_agents(_OWNER).data}
+
+
+def test_a_personal_listing_runs_no_recovery_for_an_owner_factory_is_off_for(
+    agent_store: SqlAlchemyAgentStore, clock: None, db_uri: str
+) -> None:
+    """A dynamic flag that resolves Factory off for this owner leaves the
+    listing exactly as it was: no project filter, and none of the recovery's
+    reads or writes."""
+    _RECOVERY_CURSORS.clear()
+    agent_store.set_factory_available(lambda owner: owner != _OWNER)
+    project = _project(db_uri)
+    kept = _in_project(agent_store, "role-agent", project)
+
+    with recorded_statements(db_uri) as captured:
+        page = agent_store.list_user_agents(_OWNER)
+
+    # The owner sees their project agent, as before Factory: no filter.
+    assert kept.id in {agent.id for agent in page.data}
+    # And the listing spent no statement on the project column or the
+    # projects table — recovery never ran.
+    assert not [
+        statement
+        for statement in captured
+        if "project_id" in statement and "agents" in statement.lower()
+    ]
+    assert not [statement for statement in captured if "FROM projects" in statement]

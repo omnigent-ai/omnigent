@@ -3785,16 +3785,15 @@ def create_app(
         Feature.FACTORY_FORWARDED_TURN_CAPS, None
     )
     # The personal agent listing filters project agents out in SQL, but only
-    # while Factory is available: its additive ``agents.project_id`` column
-    # exists only there, and without Factory no project agent can exist. This
-    # is the same gate Factory's own runtime reads — and the gate the listing's
-    # orphan recovery rides, since only a filtered listing can hide an agent
-    # whose project is already gone. Detachment itself is gated by schema, in
-    # the store: a project deleted while Factory is off still returns its
-    # agents, while a database without the column never hears its name.
-    agent_store.set_factory_available(
-        lambda: app.state.feature_flags.may_be_enabled(Feature.FACTORY)
-    )
+    # while Factory is on for the owner whose agents it reads: resolved live
+    # and per owner, the same gate Factory's own runtime reads — never a
+    # "might be enabled" answer, which would run the listing's orphan
+    # recovery for owners Factory is off for. Recovery rides the same gate,
+    # since only a filtered listing can hide an agent whose project is
+    # already gone. Detachment itself is gated by schema, in the store: a
+    # project deleted while Factory is off still returns its agents, while a
+    # database without the column never hears its name.
+    agent_store.set_factory_available(factory_enabled_for)
     if project_store is not None:
         project_store.set_project_agent_detachment(agent_store.detach_project_agents_for_deletion)
     # Factory's stores open lazily, only once a gated path asks for them.

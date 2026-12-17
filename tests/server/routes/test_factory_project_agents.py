@@ -198,6 +198,35 @@ async def test_identities_run_personal_project_and_server_agents_and_inherit_oth
     session = await client.get(f"/v1/sessions/{started.json()['session_id']}", headers=HEADERS)
     assert session.json()["agent_id"] == used
 
+    # Only a role's own copy reads as one: a project fork chosen explicitly is
+    # a real choice, and so is another role's copy — no agent scoped to the
+    # project masquerades as the default it came from.
+    forked = await client.post(
+        f"/v1/projects/{project_id}/agents/fork",
+        json={"agent_id": personal},
+        headers=HEADERS,
+    )
+    assert forked.status_code == 200, forked.text
+    chose_fork = await client.post(
+        f"/v1/projects/{project_id}/identities",
+        json={"name": "Fork runner", "agent_id": forked.json()["id"]},
+        headers=HEADERS,
+    )
+    assert chose_fork.status_code == 200, chose_fork.text
+    assert chose_fork.json()["agent_is_role_copy"] is False
+    minted_role = await client.post(
+        f"/v1/projects/{project_id}/identities", json={"name": "Minted"}, headers=HEADERS
+    )
+    assert minted_role.status_code == 200, minted_role.text
+    assert minted_role.json()["agent_is_role_copy"] is True
+    chose_copy = await client.post(
+        f"/v1/projects/{project_id}/identities",
+        json={"name": "Copy runner", "agent_id": minted_role.json()["agent_id"]},
+        headers=HEADERS,
+    )
+    assert chose_copy.status_code == 200, chose_copy.text
+    assert chose_copy.json()["agent_is_role_copy"] is False
+
 
 async def test_a_scanner_sensitive_role_name_never_reaches_the_projects_agents(
     client_for: Any,  # noqa: F811
@@ -267,9 +296,10 @@ async def test_deleting_a_project_returns_its_agents_to_their_owner(
     assert made.status_code == 200, made.text
     minted = made.json()["agent_id"]
     assert minted is not None
-    # The project copied this agent for the role, so the board reads it as the
-    # default it came from, not as a choice.
-    assert made.json()["agent_from_project"] is True
+    # The project copied this agent for the role — the id the role itself
+    # derives — so the board reads it as the default it came from, not as a
+    # choice.
+    assert made.json()["agent_is_role_copy"] is True
     # A session of the role's agent, running when the project goes.
     session = SqlAlchemyConversationStore(db_uri).create_conversation(
         agent_id=minted, project_id=project_id
@@ -398,7 +428,7 @@ async def test_the_owner_forks_agents_in_and_promotes_them_out_in_person(
     # The fork is a project agent, out of the owner's personal list until
     # promoted, whatever its description says.
     store = SqlAlchemyAgentStore(db_uri)
-    store.set_factory_available(lambda: True)  # as the server registers it
+    store.set_factory_available(lambda owner: True)  # as the server registers it
     assert {agent.id for agent in store.list_user_agents(ALICE).data} == {personal}
     used = await client.patch(
         f"/v1/projects/{project_id}/identities/{identity_id}",

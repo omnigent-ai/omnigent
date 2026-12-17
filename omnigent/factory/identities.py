@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import logging
 import tarfile
+import uuid
 import zlib
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -26,6 +27,7 @@ from typing import Any
 import yaml
 from sqlalchemy.orm import Session
 
+from omnigent.db.db_models import current_workspace_id
 from omnigent.db.utils import now_epoch
 from omnigent.entities import Agent, Project
 from omnigent.errors import ErrorCode, OmnigentError
@@ -49,7 +51,11 @@ from omnigent.factory.identity_store import (
     reviewer_settings,
 )
 from omnigent.factory.project_settings import factory_settings, validate_reviewers
-from omnigent.factory.role_agents import PreparedAgent, prepare_role_agent
+from omnigent.factory.role_agents import (
+    PreparedAgent,
+    prepare_role_agent,
+    role_agent_id,
+)
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.ticket_store import parse_id
 from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
@@ -175,20 +181,19 @@ def router_identity(
     return effective_router(factory_settings(project.config), [item.id for item in oldest])
 
 
-def agent_from_project(
-    factory: FactoryRuntime, project: Project, identity: ProjectIdentity
-) -> bool:
-    """Whether the identity's agent is one this project's own roles were given.
+def agent_is_role_copy(project: Project, identity: ProjectIdentity) -> bool:
+    """Whether the identity's agent is the one its role was given.
 
-    A role created without a choice gets a copy of the project's default — an
-    agent scoped to the project — while a chosen one stays by reference, one
-    of the owner's own. The view marks the copy so the board can tell the
-    project's default, which is no choice at all, from a real one.
+    A role created without a choice gets a copy of the project's default, an
+    agent whose id the role itself derives — so the comparison is a pure
+    derivation, no agent read at all, and no other agent can collide with
+    it: a fork, or another role's copy chosen by reference, never carries
+    this id. The view marks the copy so the board can tell the project's
+    default, which is no choice at all, from a real one.
     """
-    if identity.agent_id is None:
-        return False
-    agent = find_agent(factory, identity.agent_id)
-    return agent is not None and agent.project_id == project.id
+    return identity.agent_id is not None and identity.agent_id == role_agent_id(
+        current_workspace_id(), project.id, identity.id
+    )
 
 
 def identity_view(
@@ -252,7 +257,7 @@ def _view(
             owner=caller.is_owner,
         ),
         **_permission_view(identity),
-        "agent_from_project": agent_from_project(factory, project, identity),
+        "agent_is_role_copy": agent_is_role_copy(project, identity),
     }
 
 
@@ -283,7 +288,7 @@ def list_identities(
                     owner=caller.is_owner,
                 ),
                 **_permission_view(item),
-                "agent_from_project": agent_from_project(factory, project, item),
+                "agent_is_role_copy": agent_is_role_copy(project, item),
             }
             for item in page.items
         ],
@@ -340,6 +345,9 @@ def create_identity(
     if isinstance(agent_id, str) and _owner_in_person(caller):
         require_identity_agent(factory, caller.project, agent_id, name)
     minted: PreparedAgent | None = None
+    # The identity's id is drawn up front so the role's own agent — whose id
+    # derives from it — can be prepared before the row exists.
+    identity_id = uuid.uuid4().hex
     if not isinstance(agent_id, str):
         # The role's agent bundle is copied next; refuse the create first, by
         # every check the store makes, so no bundle is copied for a role the
@@ -357,7 +365,7 @@ def create_identity(
             # check under the project's lock.
             project=caller.project,
         )
-        minted = prepare_role_agent(factory, caller.project)
+        minted = prepare_role_agent(factory, caller.project, identity_id)
     identity = factory.identities.create_identity(
         caller.project.id,
         actor_user_id=caller.principal_id,
@@ -366,6 +374,7 @@ def create_identity(
         session_overrides=session_overrides,
         created_by_session_id=caller.source_session_id,
         agent_id=agent_id,
+        identity_id=identity_id,
         minted_agent=minted,
     )
     return _view(factory, caller, identity)

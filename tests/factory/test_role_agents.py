@@ -51,7 +51,7 @@ def board(
     agents = SqlAlchemyAgentStore(db_uri)
     # Factory can run here, so the owner's personal listing filters project
     # agents by scope, as the server's does.
-    agents.set_factory_available(lambda: True)
+    agents.set_factory_available(lambda owner: True)
     default = _agent(agents, artifacts, "default-agent")
     factory = FactoryRuntime(
         db_uri,

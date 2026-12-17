@@ -3137,7 +3137,7 @@ describe("the Team's layout", () => {
       owned: true,
       identities: [
         LEAD,
-        { ...DESIGNER, agent_id: "ag_role", agent_from_project: true, owner_set: ["agent_id"] },
+        { ...DESIGNER, agent_id: "ag_role", agent_is_role_copy: true, owner_set: ["agent_id"] },
       ],
     });
     renderHome();
@@ -3178,7 +3178,7 @@ describe("the Team's layout", () => {
       level: MANAGER,
       identities: [
         LEAD,
-        { ...DESIGNER, agent_id: "ag_role", agent_from_project: true, owner_set: ["agent_id"] },
+        { ...DESIGNER, agent_id: "ag_role", agent_is_role_copy: true, owner_set: ["agent_id"] },
       ],
     });
     renderHome();

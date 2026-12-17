@@ -295,10 +295,11 @@ class AgentStore(ABC):
         """
         raise NotImplementedError("this agent store does not support user agents")
 
-    def set_factory_available(self, available: Callable[[], bool]) -> None:
-        """Note when Factory can run on this server, so a personal listing that
-        can hold project agents keeps them out of it. Stores that never hold
-        project agents ignore it."""
+    def set_factory_available(self, available: Callable[[str | None], bool]) -> None:
+        """Note when Factory can run for an owner — the live, owner-resolved
+        gate Factory's runtime reads, never a "might be enabled" one — so a
+        personal listing that can hold project agents keeps them out of it.
+        Stores that never hold project agents ignore it."""
         del available
 
     def detach_project_agents(

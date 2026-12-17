@@ -1472,11 +1472,12 @@ export interface ProjectIdentity {
    */
   owner_set?: string[];
   /**
-   * Whether the role's agent is one the project gave it — a copy of the project's
-   * default made at creation — rather than one its owner chose. Absent on older
-   * servers, where a set agent is always a choice.
+   * Whether the role's agent is the one the role was given — the copy of the
+   * project's default made at creation, whose id the role itself derives —
+   * rather than one its owner chose. Absent on older servers, where a set
+   * agent is always a choice.
    */
-  agent_from_project?: boolean;
+  agent_is_role_copy?: boolean;
   /** The role's own saved permission mode; null when it inherits one. */
   saved_permission_mode?: string | null;
   retired: { retired_at: number; reason: string } | null;

@@ -30,6 +30,7 @@ from __future__ import annotations
 import logging
 import tarfile
 import tempfile
+import uuid
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
@@ -37,7 +38,7 @@ from typing import Any, Protocol
 
 import yaml
 
-from omnigent.db.utils import generate_agent_id
+from omnigent.db.db_models import current_workspace_id
 from omnigent.entities import Agent, Project
 from omnigent.errors import OmnigentError
 from omnigent.factory.agent_rules import agent_owner, find_agent, usable_by_identities
@@ -79,6 +80,26 @@ class PreparedAgent:
     bundle_location: str
     owner: str | None
     description: str | None
+
+
+#: The namespace a role's own agent id derives in. Deriving it from the role
+#: makes the copy recognizable without a provenance column: the same role
+#: always names the same agent, and a fork or another role's copy never does.
+#: An agent id is a secret to no one — authorization reads the agent's row and
+#: the owner's authority, never the id's unguessability, the same as every
+#: built-in's deterministic id — so a predictable shape gives nothing away.
+_ROLE_AGENT_ID_NAMESPACE = uuid.UUID("6d0bc14e-a076-4fcd-9890-6a4561185d9a")
+
+
+def role_agent_id(workspace_id: int, project_id: str, identity_id: str) -> str:
+    """The id of the agent a role was given — the copy Factory makes for it.
+
+    Same shape as :func:`generate_agent_id` (bare 32-char hex), but derived
+    from the role itself, so the identity that runs it can always tell its
+    own copy from any agent chosen for it, and a re-mint of a role finds the
+    copy it already has instead of piling up another.
+    """
+    return uuid.uuid5(_ROLE_AGENT_ID_NAMESPACE, f"{workspace_id}/{project_id}/{identity_id}").hex
 
 
 def default_role_agent(factory: RoleAgentSource, project: Project) -> Agent | None:
@@ -141,8 +162,9 @@ def _loads_like_the_copy(bundle: bytes) -> bool:
     return trusted == copied
 
 
-def _prepare(factory: RoleAgentSource, project: Project) -> PreparedAgent | None:
-    """Prepare a fresh agent for a new role: everything but its row.
+def _prepare(factory: RoleAgentSource, project: Project, agent_id: str) -> PreparedAgent | None:
+    """Prepare a fresh agent for a new role: everything but its row, under
+    *agent_id* — the id the role itself derives.
 
     An operator-authored default is copied only when the copy loads its spec
     unchanged; otherwise the role keeps running the default itself, by
@@ -165,7 +187,6 @@ def _prepare(factory: RoleAgentSource, project: Project) -> PreparedAgent | None
             source.name,
         )
         return None
-    agent_id = generate_agent_id()
     location = copy_agent_bundle(artifact_store, source.bundle_location, agent_id, data=bundle)
     return PreparedAgent(
         agent_id=agent_id,
@@ -176,26 +197,40 @@ def _prepare(factory: RoleAgentSource, project: Project) -> PreparedAgent | None
     )
 
 
-def prepare_role_agent(factory: RoleAgentSource, project: Project) -> PreparedAgent | None:
-    """A prepared agent for a new role, or ``None`` for it to keep inheriting.
+def prepare_role_agent(
+    factory: RoleAgentSource, project: Project, identity_id: str
+) -> PreparedAgent | None:
+    """A prepared agent for a new role — whose id the role itself derives — or
+    ``None`` for it to keep inheriting.
 
     A preparation that fails outright leaves the role running the project's
     default, as it always did when this server couldn't hold project agents.
     """
     try:
-        return _prepare(factory, project)
+        return _prepare(
+            factory,
+            project,
+            role_agent_id(current_workspace_id(), project.id, identity_id),
+        )
     except Exception:
         _logger.warning("Could not prepare an agent for a new role", exc_info=True)
         return None
 
 
-def mint_role_agent(factory: RoleAgentSource, project: Project) -> Agent | None:
+def mint_role_agent(factory: RoleAgentSource, project: Project, identity_id: str) -> Agent | None:
     """Store a fresh agent for a role that already exists, from its prepared copy.
 
     The row lands in its own transaction, so a claim that loses to the owner's
     concurrent choice (the Lead's mint) keeps it as a retained project agent.
+    The id derives from the role, so a re-mint — a claim that lost, a role
+    whose choice was cleared — finds the copy it already has, the retained
+    one, instead of piling up another.
     """
-    prepared = _prepare(factory, project)
+    agent_id = role_agent_id(current_workspace_id(), project.id, identity_id)
+    retained = factory.agent_store.get_for_factory(agent_id)
+    if retained is not None:
+        return retained
+    prepared = _prepare(factory, project, agent_id)
     if prepared is None:
         return None
     return factory.agent_store.create_project_agent(
@@ -208,10 +243,12 @@ def mint_role_agent(factory: RoleAgentSource, project: Project) -> Agent | None:
     )
 
 
-def minted_role_agent_id(factory: RoleAgentSource, project: Project) -> str | None:
+def minted_role_agent_id(
+    factory: RoleAgentSource, project: Project, identity_id: str
+) -> str | None:
     """The id of a fresh agent for an existing role, or ``None`` to keep inheriting."""
     try:
-        agent = mint_role_agent(factory, project)
+        agent = mint_role_agent(factory, project, identity_id)
     except Exception:
         _logger.warning("Could not give the role its own agent", exc_info=True)
         return None
@@ -233,7 +270,7 @@ def mint_lead_agent(factory: RoleAgentSource, project: Project, actor_user_id: s
         lead = factory.identities.get_identity(project.id, LEAD_IDENTITY_UUID)
         if lead is None or lead.agent_id is not None:
             return
-        agent_id = minted_role_agent_id(factory, project)
+        agent_id = minted_role_agent_id(factory, project, lead.id)
         if agent_id is not None:
             factory.identities.update_identity(
                 project.id, lead.id, actor_user_id=actor_user_id, agent_id_if_unset=agent_id

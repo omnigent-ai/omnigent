@@ -767,6 +767,7 @@ class SqlAlchemyProjectIdentityStore:
         session_overrides: Mapping[str, Any] | None = None,
         created_by_session_id: str | None = None,
         agent_id: object = UNCHANGED_AGENT,
+        identity_id: str | None = None,
         minted_agent: PreparedAgent | None = None,
     ) -> ProjectIdentity:
         """Create an identity; *created_by_session_id* marks one an agent made.
@@ -820,7 +821,9 @@ class SqlAlchemyProjectIdentityStore:
             )
             row = SqlProjectIdentity(
                 project_id=project_id,
-                id=uuid.uuid4().hex,
+                # The caller draws the id up front when the role's agent
+                # derives from it; everyone else gets a fresh one here.
+                id=identity_id if identity_id is not None else uuid.uuid4().hex,
                 name=stored_name,
                 instructions=stored_instructions,
                 session_overrides=stored_overrides,
