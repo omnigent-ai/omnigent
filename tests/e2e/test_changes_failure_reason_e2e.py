@@ -52,12 +52,22 @@ import pytest
 
 from omnigent.process_logging import PROCESS_LOG_FILE_ENV_VAR
 from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN
+from tests._helpers.compat import (
+    COMPAT_RUNNER_VERSION_ENV,
+    COMPAT_SERVER_VERSION_ENV,
+    compat_runner_python,
+    compat_server_python,
+    meets_min_runner_version,
+    meets_min_server_version,
+)
 from tests._helpers.server_runner import ServerRunner, server_runner
 from tests._helpers.session import bundle_files, post_session_bundle
 
+_MIN_VERSION = "0.27.0"
+
 pytestmark = [
-    pytest.mark.min_server_version("0.27.0"),
-    pytest.mark.min_runner_version("0.27.0"),
+    pytest.mark.min_server_version(_MIN_VERSION),
+    pytest.mark.min_runner_version(_MIN_VERSION),
 ]
 
 _ROW_TIMEOUT_S = 45.0
@@ -176,6 +186,17 @@ class _Stack:
 @pytest.fixture(scope="module")
 def changes_stack(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Stack]:
     """A real server and host daemon, each shipping its logs to the capture endpoint."""
+    # The module fixture is set up before the markers' autouse skips run.
+    server_version = os.environ.get(COMPAT_SERVER_VERSION_ENV) or "0"
+    if compat_server_python() is not None and not meets_min_server_version(
+        server_version, _MIN_VERSION
+    ):
+        pytest.skip(f"pinned server {server_version} predates the Changes failure reasons")
+    runner_version = os.environ.get(COMPAT_RUNNER_VERSION_ENV) or "0"
+    if compat_runner_python() is not None and not meets_min_runner_version(
+        runner_version, _MIN_VERSION
+    ):
+        pytest.skip(f"pinned runner {runner_version} predates the Changes failure reasons")
     root = tmp_path_factory.mktemp("changes_reason")
     host_log = root / "host-process.log"
     with (
