@@ -473,6 +473,8 @@ struct OmnigentWebView: UIViewRepresentable {
     /// the workspace page paints light before Omnigent applies a dark theme.
     private var coversUntilThemed = false
     private var uncoverTask: Task<Void, Never>?
+    /// How long a finished page may stay covered without reporting its theme.
+    var themedPageFallback: Duration = .seconds(10)
     private var activationTask: Task<Void, Never>?
     private var reportedWorkspaceReady = false
 
@@ -1477,6 +1479,8 @@ struct OmnigentWebView: UIViewRepresentable {
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
       guard isCurrent(webView) else { return }
+      // A pending fallback belongs to the document this one replaces.
+      uncoverTask?.cancel()
       // Failed or cancelled provisional loads leave the old document's lock intact.
       webView.scrollView.isScrollEnabled = true
       guard webStore == nil || workspaceSession != nil else { return }
@@ -1507,8 +1511,9 @@ struct OmnigentWebView: UIViewRepresentable {
       parent.model.currentURL = webView.url ?? parent.model.currentURL
       if coversUntilThemed {
         uncoverTask?.cancel()
+        let fallback = themedPageFallback
         uncoverTask = Task { @MainActor [weak self] in
-          try? await Task.sleep(nanoseconds: 10_000_000_000)
+          try? await Task.sleep(for: fallback)
           guard !Task.isCancelled else { return }
           self?.uncoverThemedPage()
         }
@@ -1553,6 +1558,7 @@ struct OmnigentWebView: UIViewRepresentable {
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
       guard isCurrent(webView) else { return }
+      uncoverTask?.cancel()
       webView.reload()
     }
 
