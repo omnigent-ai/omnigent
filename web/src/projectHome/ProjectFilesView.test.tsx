@@ -1733,13 +1733,17 @@ describe("project comment draft lifetimes", () => {
         const projectId = "cold-project";
         const draftKey = JSON.stringify([OWNER, projectId, "file"]);
         const storageKey = `omnigent:review-drafts:v1:project-file-comments:${encodeURIComponent(draftKey)}`;
+        const unseen = {
+          edits: { [comment.id]: "Stored edit" },
+          editRevisions: { [comment.id]: "stored-revision" },
+        };
         // Seed storage without warming this window's revision cache.
         window.sessionStorage.setItem(
           storageKey,
           JSON.stringify({
             v: 1,
             key: draftKey,
-            value: { body: "Stored text", selection: null, edits: {} },
+            value: { body: "Stored text", selection: null, ...unseen },
           }),
         );
         const nativeRead = Storage.prototype.getItem;
@@ -1764,14 +1768,16 @@ describe("project comment draft lifetimes", () => {
           })
           .toEqual({ body: "Pasted text", storageChanges: [] });
         refusedRead.mockRestore();
-        const recovered = readProjectFileDraft(projectId, "file", OWNER, () => {});
-        fill("File comment", "Pasted text continued");
+        const recovered = readProjectFileDraft(projectId, "file", OWNER);
+        expect.soft(recovered).toMatchObject({ body: "Pasted text", ...unseen });
         expect
-          .soft({
-            recovered: recovered?.body,
-            stored: JSON.parse(window.sessionStorage.getItem(storageKey)!).value.body,
-          })
-          .toEqual({ recovered: "Pasted text", stored: "Pasted text continued" });
+          .soft(JSON.parse(window.sessionStorage.getItem(storageKey)!).value)
+          .toEqual(recovered);
+        fill("File comment", "Pasted text continued");
+        expect.soft(JSON.parse(window.sessionStorage.getItem(storageKey)!).value).toMatchObject({
+          body: "Pasted text continued",
+          ...unseen,
+        });
         saveProjectFileDraft(projectId, "file", null, OWNER);
         return;
       }

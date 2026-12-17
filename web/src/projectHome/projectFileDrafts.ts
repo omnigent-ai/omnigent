@@ -19,10 +19,16 @@ const schema = z.object({
 });
 export type ProjectFileDraft = z.infer<typeof schema>;
 const drafts = createWindowDrafts({ namespace: "project-file-comments", schema });
-// Keep this window's revisions usable while sessionStorage refuses reads or writes.
-const memoryDrafts = new Map<string, ProjectFileDraft | null>();
-// Only these cached revisions still need to be written after storage recovers.
-const unstoredDrafts = new Set<string>();
+// After a refused first read, only local changes can override the unseen draft.
+interface PartialDraft {
+  state: "partial";
+  value: ProjectFileDraft;
+  bodyChanged: boolean;
+  selectionChanged: boolean;
+  changedEdits: Set<string>;
+}
+type CachedDraft = PartialDraft | { state: "saved" | "unsaved"; value: ProjectFileDraft | null };
+const memoryDrafts = new Map<string, CachedDraft>();
 const submissions = new Map<string, Promise<boolean>>();
 const acknowledgements = new Map<
   string,
@@ -78,13 +84,14 @@ export function readProjectFileDraft(
         }
       })
       .find((draft) => draft.key === id)?.value ?? null;
-  if (readFailed) return memoryDrafts.get(id) ?? null;
-  if (unstoredDrafts.has(id)) {
-    const current = memoryDrafts.get(id) ?? null;
+  const cached = memoryDrafts.get(id);
+  if (readFailed) return cached?.value ? retainedDraft(cached.value) : null;
+  if (cached && cached.state !== "saved") {
+    const current = cached.state === "partial" ? mergeDraft(stored, cached) : cached.value;
     saveProjectFileDraft(projectId, fileId, current, owner);
     return current;
   }
-  memoryDrafts.set(id, stored);
+  memoryDrafts.set(id, { state: "saved", value: stored });
   return stored;
 }
 
@@ -97,9 +104,7 @@ export function saveProjectFileDraft(
   if (owner === SIGNED_OUT_DRAFT_OWNER) return;
   const id = key(projectId, fileId, owner);
   const outcome = drafts.save(id, value);
-  memoryDrafts.set(id, value);
-  if (outcome === "saved") unstoredDrafts.delete(id);
-  else unstoredDrafts.add(id);
+  memoryDrafts.set(id, { state: outcome === "saved" ? "saved" : "unsaved", value });
   return outcome;
 }
 
@@ -107,21 +112,51 @@ function retainedDraft(draft: ProjectFileDraft) {
   return draft.body || Object.keys(draft.edits).length ? draft : null;
 }
 
-function applyDraftUpdate(current: ProjectFileDraft, patch: Partial<ProjectFileDraft>) {
+function mergeDraft(stored: ProjectFileDraft | null, partial: PartialDraft) {
+  if (!stored) return retainedDraft(partial.value);
+  const { value, bodyChanged, selectionChanged, changedEdits } = partial;
+  function mergeEdits(saved?: Record<string, string>, local?: Record<string, string>) {
+    const merged = Object.fromEntries(
+      Object.entries(saved ?? {}).filter(([id]) => !changedEdits.has(id)),
+    );
+    for (const id of changedEdits) {
+      if (local?.[id] !== undefined) merged[id] = local[id];
+    }
+    return merged;
+  }
+  return retainedDraft({
+    body: bodyChanged ? value.body : stored.body,
+    selection: selectionChanged ? value.selection : stored.selection,
+    revision: bodyChanged || selectionChanged ? value.revision : stored.revision,
+    edits: mergeEdits(stored.edits, value.edits),
+    editRevisions: mergeEdits(stored.editRevisions, value.editRevisions),
+  });
+}
+
+function applyDraftUpdate(
+  current: ProjectFileDraft,
+  patch: Partial<ProjectFileDraft>,
+  partial?: PartialDraft,
+) {
   const next = { ...current, ...patch };
-  if (
-    next.body !== current.body ||
-    JSON.stringify(next.selection) !== JSON.stringify(current.selection)
-  ) {
+  const bodyChanged = next.body !== current.body;
+  const selectionChanged = JSON.stringify(next.selection) !== JSON.stringify(current.selection);
+  if (bodyChanged || selectionChanged) {
+    if (partial) {
+      partial.bodyChanged ||= bodyChanged;
+      partial.selectionChanged ||= selectionChanged;
+    }
     next.revision = randomUUID();
   }
   if (next.edits !== current.edits) {
     next.editRevisions = { ...current.editRevisions };
     for (const id of new Set([...Object.keys(current.edits), ...Object.keys(next.edits)])) {
+      if (next.edits[id] === current.edits[id]) continue;
+      partial?.changedEdits.add(id);
       if (next.edits[id] === undefined) {
         const { [id]: _removed, ...remaining } = next.editRevisions;
         next.editRevisions = remaining;
-      } else if (next.edits[id] !== current.edits[id]) next.editRevisions[id] = randomUUID();
+      } else next.editRevisions[id] = randomUUID();
     }
   }
   return next;
@@ -141,11 +176,9 @@ export function updateProjectFileDraft(
   const stored = readProjectFileDraft(projectId, fileId, owner, () => {
     readFailed = true;
   });
+  const cached = memoryDrafts.get(draftKey);
   const existing =
-    stored ??
-    ((readFailed && !memoryDrafts.has(draftKey)) || owner === SIGNED_OUT_DRAFT_OWNER
-      ? fallback
-      : null);
+    stored ?? ((readFailed && !cached) || owner === SIGNED_OUT_DRAFT_OWNER ? fallback : null);
   const current: ProjectFileDraft = {
     body: "",
     selection: null,
@@ -155,11 +188,22 @@ export function updateProjectFileDraft(
   if (mode === "acknowledge" && !existing) return current;
   const patch = typeof value === "function" ? value(current) : value;
   if (mode === "acknowledge" && !Object.keys(patch).length) return current;
+  if (readFailed && (!cached || cached.state === "partial")) {
+    const partial: PartialDraft = cached ?? {
+      state: "partial",
+      value: current,
+      bodyChanged: false,
+      selectionChanged: false,
+      changedEdits: new Set(),
+    };
+    partial.value = applyDraftUpdate(current, patch, partial);
+    memoryDrafts.set(draftKey, partial);
+    return partial.value;
+  }
   const next = applyDraftUpdate(current, patch);
   const retained = retainedDraft(next);
-  if (readFailed) {
-    memoryDrafts.set(draftKey, retained);
-    unstoredDrafts.add(draftKey);
+  if (readFailed && mode !== "acknowledge") {
+    memoryDrafts.set(draftKey, { state: "unsaved", value: retained });
     return next;
   }
   const outcome = saveProjectFileDraft(projectId, fileId, retained, owner);

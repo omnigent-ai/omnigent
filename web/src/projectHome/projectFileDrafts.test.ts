@@ -1,6 +1,13 @@
 // Guards sharing of pending submissions across viewers for the same project file draft revision.
-import { describe, expect, it, vi } from "vitest";
-import { getProjectFileDraftSubmission, submitProjectFileDraft } from "./projectFileDrafts";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  acknowledgeProjectFileDraft,
+  acknowledgeProjectFileEditDraft,
+  getProjectFileDraftSubmission,
+  readProjectFileDraft,
+  submitProjectFileDraft,
+  updateProjectFileDraft,
+} from "./projectFileDrafts";
 
 describe("project file draft submissions", () => {
   const scope = ["project", "file", "owner@example.test", "revision"] as const;
@@ -60,4 +67,83 @@ describe("project file draft submissions", () => {
       await submission;
     },
   );
+});
+
+describe("project file drafts during read refusal", () => {
+  const owner = "owner@example.test";
+  const nativeRead = Storage.prototype.getItem;
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    window.sessionStorage.clear();
+  });
+
+  function refuseRead(storageKey: string) {
+    return vi.spyOn(Storage.prototype, "getItem").mockImplementation(function (
+      this: Storage,
+      entryKey,
+    ) {
+      if (entryKey === storageKey) throw new Error("Storage read refused");
+      return nativeRead.call(this, entryKey);
+    });
+  }
+
+  it("persists acknowledgements immediately for a fully loaded draft", () => {
+    const scope = ["project", "file", owner] as const;
+    const submitted = updateProjectFileDraft(
+      "project",
+      "file",
+      { body: "First", edits: { other: "Keep edit" } },
+      owner,
+    );
+    const storageKey = window.sessionStorage.key(0)!;
+    expect(JSON.parse(window.sessionStorage.getItem(storageKey)!).value.body).toBe("First");
+    refuseRead(storageKey);
+    expect(acknowledgeProjectFileDraft(...scope, submitted.revision, "First")).toBe(true);
+    expect(JSON.parse(nativeRead.call(window.sessionStorage, storageKey)!).value).toMatchObject({
+      body: "",
+      edits: submitted.edits,
+      editRevisions: submitted.editRevisions,
+    });
+    expect(acknowledgeProjectFileEditDraft(...scope, "other", submitted.editRevisions?.other)).toBe(
+      true,
+    );
+    expect(nativeRead.call(window.sessionStorage, storageKey)).toBeNull();
+  });
+
+  it("merges only changed edits and their acknowledgements from a cold cache", () => {
+    const project = "cold-project";
+    const key = JSON.stringify([owner, project, "file"]);
+    const storageKey = `omnigent:review-drafts:v1:project-file-comments:${encodeURIComponent(key)}`;
+    const comment = {
+      body: "Unseen",
+      revision: "original",
+      selection: { start_index: 1, end_index: 2, anchor_content: "a" },
+    };
+    const value = {
+      ...comment,
+      edits: { first: "Old edit", second: "Old second", other: "Untouched" },
+      editRevisions: { first: "one", second: "two", other: "three" },
+    };
+    window.sessionStorage.setItem(storageKey, JSON.stringify({ v: 1, key, value }));
+    const refusal = refuseRead(storageKey);
+    const next = updateProjectFileDraft(
+      project,
+      "file",
+      { edits: { first: "New edit", second: "Submitted" } },
+      owner,
+    );
+    expect(
+      acknowledgeProjectFileEditDraft(project, "file", owner, "second", next.editRevisions?.second),
+    ).toBe(true);
+    refusal.mockRestore();
+    expect(JSON.parse(window.sessionStorage.getItem(storageKey)!).value).toEqual(value);
+    const recovered = readProjectFileDraft(project, "file", owner);
+    expect(recovered).toEqual({
+      ...comment,
+      edits: { first: "New edit", other: "Untouched" },
+      editRevisions: { first: next.editRevisions?.first, other: "three" },
+    });
+    expect(JSON.parse(window.sessionStorage.getItem(storageKey)!).value).toEqual(recovered);
+  });
 });
