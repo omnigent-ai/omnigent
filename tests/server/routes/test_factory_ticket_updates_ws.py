@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 import omnigent.factory.ticket_updates as ticket_updates
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketStore, TicketChange
+from omnigent.planes.routes import iter_effective_routes
 from omnigent.server.auth import LEVEL_READ
 from tests._helpers.statements import recorded_statements
 from tests.server.routes.test_session_updates_ws import _recv_until
@@ -159,7 +160,7 @@ def test_off_and_no_ticket_watch_do_not_read_factory(
         client = TestClient(app)
         # A route inventory catches accidental mounting even when a handshake refuses access.
         assert (
-            any(getattr(route, "path", None) == "/v1/factory/updates" for route in app.routes)
+            any(route.path == "/v1/factory/updates" for route in iter_effective_routes(app.routes))
             is enabled
         )
         assert client.get("/v1/info").json()["ticket_activity_push"] is enabled

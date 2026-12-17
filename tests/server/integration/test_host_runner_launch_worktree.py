@@ -413,16 +413,20 @@ async def test_concurrent_source_launch_cannot_overtake_worktree_launch(
     monkeypatch.setattr(hosts_routes, "_resolve_agent_harness", _resolve_and_signal)
     session_id = await _bare_session(client, "wt-race-agent")
 
-    worktree_launch = asyncio.create_task(
-        _launch(client, session_id, git={"branch_name": "feature/b"})
-    )
-    await asyncio.wait_for(cap.create_started.wait(), timeout=budget(1.0))
+    # The events establish ordering; request preflight is not a latency assertion.
+    async with asyncio.timeout(budget(10.0)), asyncio.TaskGroup() as launches:
+        worktree_launch = launches.create_task(
+            _launch(client, session_id, git={"branch_name": "feature/b"})
+        )
+        try:
+            await cap.create_started.wait()
+            source_launch = launches.create_task(_launch(client, session_id, git=None))
+            await source_harness_resolved.wait()
+        finally:
+            create_gate.set()
 
-    source_launch = asyncio.create_task(_launch(client, session_id, git=None))
-    await asyncio.wait_for(source_harness_resolved.wait(), timeout=budget(1.0))
-    create_gate.set()
-
-    worktree_response, source_response = await asyncio.gather(worktree_launch, source_launch)
+    worktree_response = worktree_launch.result()
+    source_response = source_launch.result()
     assert worktree_response.status_code == 200, worktree_response.text
     assert source_response.status_code == 400, source_response.text
     assert len(cap.create) == 1

@@ -21,6 +21,8 @@ function loadMainHarness({
   developerMode = false,
   desktopVersionOverride,
   runningWork = { hosts: 0, localServer: false },
+  failSettingsReads = false,
+  failSettingsWrites = false,
 } = {}) {
   const userData = fs.mkdtempSync(path.join(os.tmpdir(), "omnigent-update-test-"));
   fs.writeFileSync(path.join(userData, "settings.json"), JSON.stringify(settings), "utf8");
@@ -51,6 +53,7 @@ function loadMainHarness({
     webContentsFocuses: 0,
     globalShortcuts: [],
     firstResponderActions: [],
+    dockBounces: [],
   };
 
   const sender = {
@@ -58,6 +61,7 @@ function loadMainHarness({
   };
   const win = {
     isDestroyed: () => false,
+    isFocused: () => focusedWindow === win,
     webContents: {
       getURL: () => serverUrl,
       send: (channel, payload) => calls.sent.push({ channel, payload }),
@@ -126,6 +130,7 @@ function loadMainHarness({
         calls.appExit += 1;
       },
       setAppUserModelId: () => {},
+      dock: { bounce: (kind) => calls.dockBounces.push(kind) },
     },
     BrowserWindow: Object.assign(function BrowserWindow() {}, {
       fromWebContents: (webContents) => (webContents === sender ? win : null),
@@ -226,6 +231,22 @@ function loadMainHarness({
         return true;
       },
     },
+    // Keep this plain-Node main-process harness independent of an installed
+    // Electron binary. OIDC credential behavior has its own focused tests.
+    "./oidc-credentials": {
+      signInWithBrowser: async () => ({ token: "test", expiresIn: null }),
+      refreshSession: async () => ({ token: "test", expiresIn: null }),
+      signOut: async () => {},
+      hasStoredGrant: () => false,
+      removeStoredGrant: () => false,
+    },
+    "./oidc-auth": {
+      createOidcAuth: () => ({
+        attach: async () => {},
+        detach: () => {},
+        isAttached: () => false,
+      }),
+    },
     "./omnigent_cli": {
       isExecutableFile: () => false,
       resolveCliPath: () => null,
@@ -252,7 +273,7 @@ function loadMainHarness({
   // into the menu, the IPC surface, and the before-quit install handoff.
   const source =
     fs.readFileSync(mainPath, "utf8") +
-    '\nmodule.exports.testApi = { buildMenu, registerIpc, windows, updater, workspaceSshForwards, setQuitTimeouts:(o) => { if (typeof (o && o.cleanup) === "number") quitCleanupTimeoutMs = o.cleanup; if (typeof (o && o.installFallback) === "number") quitInstallFallbackMs = o.installFallback; } }';
+    '\nmodule.exports.testApi = { buildMenu, registerIpc, signalForeground, windows, updater, workspaceSshForwards, setQuitTimeouts:(o) => { if (typeof (o && o.cleanup) === "number") quitCleanupTimeoutMs = o.cleanup; if (typeof (o && o.installFallback) === "number") quitInstallFallbackMs = o.installFallback; } }';
 
   const module = { exports: {} };
   const sandbox = {
@@ -282,6 +303,20 @@ function loadMainHarness({
     require: (specifier) => {
       if (specifier === "electron") return electron;
       if (specifier === "electron-updater") return { autoUpdater };
+      if (specifier === "node:fs" && (failSettingsReads || failSettingsWrites)) {
+        return {
+          ...fs,
+          readFileSync: failSettingsReads
+            ? () => {
+                throw new Error("settings read failed");
+              }
+            : fs.readFileSync,
+          writeFileSync: (...args) => {
+            if (failSettingsWrites) throw new Error("settings write failed");
+            return fs.writeFileSync(...args);
+          },
+        };
+      }
       if (specifier in localRequires) return localRequires[specifier];
       return mainRequire(specifier);
     },
@@ -316,6 +351,7 @@ function loadMainHarness({
       focusedWindow = next;
     },
     pendingMainImmediates: () => mainImmediates.length,
+    settingsPath: path.join(userData, "settings.json"),
     readSettings: () => JSON.parse(fs.readFileSync(path.join(userData, "settings.json"), "utf8")),
     runMainImmediates: () => {
       const pending = mainImmediates.splice(0);
@@ -342,6 +378,235 @@ function findMenuItem(menu, id) {
   }
   return null;
 }
+
+describe("macOS notification settings", () => {
+  it("bounces the dock only while no window is focused", (t) => {
+    const harness = loadMainHarness({ platform: "darwin" });
+    t.after(harness.cleanup);
+
+    harness.api.signalForeground();
+    assert.deepEqual(harness.calls.dockBounces, []);
+
+    harness.setFocusedWindow(null);
+    harness.api.signalForeground();
+    assert.deepEqual(harness.calls.dockBounces, ["informational"]);
+  });
+
+  it("preserves Always and broadcasts when only sound preferences change", (t) => {
+    const harness = loadMainHarness({
+      platform: "darwin",
+      settings: { notification_mode: "always", notification_sound_enabled: true },
+    });
+    t.after(harness.cleanup);
+    harness.api.registerIpc();
+    const save = harness.ipcHandlers.get("omnigent:set-notification-settings");
+    for (const patch of [{ soundEnabled: false }, { soundName: "Ping" }]) {
+      const before = harness.calls.sent.length;
+      const saved = save(harness.events.pinned, patch);
+      assert.equal(saved.mode, "always");
+      assert.equal(saved.soundEnabled, false);
+      assert.equal(harness.readSettings().notification_mode, "always");
+      assert.equal(harness.readSettings().notification_sound_enabled, false);
+      if (patch.soundName) {
+        assert.equal(saved.soundName, "Ping");
+        assert.equal(harness.readSettings().notification_sound_name, "Ping");
+      }
+      assert.equal(harness.calls.sent.length, before + 1);
+      assert.deepEqual(harness.calls.sent.at(-1), {
+        channel: "omnigent:notification-mode-changed",
+        payload: "always",
+      });
+    }
+  });
+
+  for (const platform of ["linux", "win32"]) {
+    it(`rejects macOS notification settings on ${platform}`, (t) => {
+      const harness = loadMainHarness({ platform });
+      t.after(harness.cleanup);
+      harness.api.registerIpc();
+      assert.equal(
+        harness.ipcHandlers.get("omnigent:get-notification-settings")(harness.events.pinned),
+        null,
+      );
+      for (const [channel, input] of [
+        ["set-notification-settings", { mode: "always" }],
+        ["preview-notification-sound", "Ping"],
+        ["open-notification-settings", undefined],
+      ]) {
+        assert.throws(
+          () => harness.ipcHandlers.get(`omnigent:${channel}`)(harness.events.pinned, input),
+          /connected macOS window/,
+        );
+      }
+      assert.deepEqual(harness.readSettings(), {});
+    });
+  }
+
+  it("rejects an unknown sound before previewing it", (t) => {
+    const harness = loadMainHarness({ platform: "darwin" });
+    t.after(harness.cleanup);
+    harness.api.registerIpc();
+    assert.throws(
+      () =>
+        harness.ipcHandlers.get("omnigent:preview-notification-sound")(
+          harness.events.pinned,
+          "missing",
+        ),
+      /Unknown notification sound/,
+    );
+  });
+
+  it("persists mode and sound, broadcasts, and preserves unrelated preferences", (t) => {
+    const harness = loadMainHarness({ platform: "darwin", settings: { unrelated: 42 } });
+    t.after(harness.cleanup);
+    harness.api.registerIpc();
+    const saved = harness.ipcHandlers.get("omnigent:set-notification-settings")(
+      harness.events.pinned,
+      { mode: "always", soundEnabled: true, soundName: "Ping" },
+    );
+    assert.equal(saved.mode, "always");
+    assert.equal(saved.soundEnabled, true);
+    assert.equal(saved.soundName, "Ping");
+    assert.equal(harness.readSettings().unrelated, 42);
+    assert.equal(harness.readSettings().notification_mode, "always");
+    assert.equal(harness.readSettings().notification_sound_name, "Ping");
+    assert.deepEqual(harness.calls.sent.at(-1), {
+      channel: "omnigent:notification-mode-changed",
+      payload: "always",
+    });
+  });
+
+  it("creates notification settings on first launch when the file is absent", (t) => {
+    const harness = loadMainHarness({ platform: "darwin" });
+    t.after(harness.cleanup);
+    fs.unlinkSync(harness.settingsPath);
+    harness.api.registerIpc();
+
+    harness.ipcHandlers.get("omnigent:set-notification-settings")(harness.events.pinned, {
+      mode: "always",
+    });
+
+    assert.equal(harness.readSettings().notification_mode, "always");
+  });
+
+  it("restores persisted preferences only for pinned senders", (t) => {
+    const harness = loadMainHarness({
+      platform: "darwin",
+      settings: {
+        notification_mode: "always",
+        notification_sound_enabled: true,
+        notification_sound_name: "Ping",
+      },
+    });
+    t.after(harness.cleanup);
+    harness.api.registerIpc();
+    const handler = harness.ipcHandlers.get("omnigent:get-notification-settings");
+    const value = handler(harness.events.pinned);
+    assert.equal(value.mode, "always");
+    assert.equal(value.soundEnabled, true);
+    assert.equal(value.soundName, "Ping");
+    assert.ok(value.sounds.includes("Glass"));
+    assert.equal(handler(harness.events.unpinned), null);
+    const mode = harness.ipcHandlers.get("omnigent:get-notification-mode");
+    assert.equal(mode(harness.events.pinned), "always");
+    assert.equal(mode(harness.events.unpinned), "when-away");
+  });
+
+  it("rejects invalid settings and untrusted mutation or preview requests", (t) => {
+    const harness = loadMainHarness({ platform: "darwin" });
+    t.after(harness.cleanup);
+    harness.api.registerIpc();
+    const save = harness.ipcHandlers.get("omnigent:set-notification-settings");
+    for (const patch of [
+      null,
+      { mode: "invalid" },
+      { soundEnabled: "true" },
+      { soundName: "missing" },
+      { soundEnabled: true, unexpected: true },
+    ]) {
+      assert.throws(() => save(harness.events.pinned, patch), /Invalid notification settings/);
+    }
+    for (const channel of [
+      "set-notification-settings",
+      "preview-notification-sound",
+      "open-notification-settings",
+    ]) {
+      assert.throws(
+        () => harness.ipcHandlers.get(`omnigent:${channel}`)(harness.events.unpinned, {}),
+        /connected macOS window/,
+      );
+    }
+    assert.deepEqual(harness.readSettings(), {});
+  });
+
+  it("does not persist or broadcast when the combined save fails", (t) => {
+    const harness = loadMainHarness({
+      platform: "darwin",
+      settings: { notification_mode: "when-away", unrelated: 42 },
+      failSettingsWrites: true,
+    });
+    t.after(harness.cleanup);
+    harness.api.registerIpc();
+
+    assert.throws(
+      () =>
+        harness.ipcHandlers.get("omnigent:set-notification-settings")(harness.events.pinned, {
+          mode: "always",
+          soundEnabled: true,
+          soundName: "Ping",
+        }),
+      /settings write failed/,
+    );
+    assert.deepEqual(harness.readSettings(), {
+      notification_mode: "when-away",
+      unrelated: 42,
+    });
+    assert.deepEqual(harness.calls.sent, []);
+  });
+
+  for (const failure of ["read", "parse"]) {
+    it(`does not overwrite or broadcast when the settings ${failure} fails`, (t) => {
+      const original = failure === "parse" ? "{not json" : JSON.stringify({ unrelated: 42 });
+      const harness = loadMainHarness({
+        platform: "darwin",
+        settings: { unrelated: 42 },
+        failSettingsReads: failure === "read",
+      });
+      t.after(harness.cleanup);
+      if (failure === "parse") fs.writeFileSync(harness.settingsPath, original, "utf8");
+      harness.api.registerIpc();
+
+      assert.throws(
+        () =>
+          harness.ipcHandlers.get("omnigent:set-notification-settings")(harness.events.pinned, {
+            mode: "always",
+          }),
+        failure === "read" ? /settings read failed/ : /JSON/,
+      );
+      assert.equal(fs.readFileSync(harness.settingsPath, "utf8"), original);
+      assert.deepEqual(harness.calls.sent, []);
+    });
+  }
+
+  it("continues broadcasting when a window closes during send", (t) => {
+    const harness = loadMainHarness({ platform: "darwin" });
+    t.after(harness.cleanup);
+    harness.api.registerIpc();
+    const first = harness.api.windows.keys().next().value;
+    first.webContents.send = () => {
+      throw new Error("Window closed");
+    };
+    const received = [];
+    harness.api.windows.set(
+      { isDestroyed: () => false, webContents: { send: (...args) => received.push(args) } },
+      { origin: "https://server.example" },
+    );
+    harness.ipcHandlers.get("omnigent:set-notification-settings")(harness.events.pinned, {
+      mode: "always",
+    });
+    assert.deepEqual(received, [["omnigent:notification-mode-changed", "always"]]);
+  });
+});
 
 function hasDebugMenu(menu) {
   return menu.template.some((item) => item.label === "Debug");

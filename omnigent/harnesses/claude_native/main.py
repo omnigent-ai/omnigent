@@ -148,6 +148,7 @@ from omnigent.models.claude_model_vocabulary import (
     claude_model_alias,
     served_canonical_overrides,
 )
+from omnigent.native._native_resume_backup import keep_original_resume_transcript
 from omnigent.native._native_resume_hint import echo_native_resume_hint
 from omnigent.native.native_coding_agents import native_shell_terminal_spec
 from omnigent.native.native_terminal import (
@@ -281,6 +282,7 @@ _CLAUDE_TOOL_ENV_SCRIPT = "claude_tool_env.sh"
 # Claude Code waits 10 minutes by default for response headers, so a request
 # whose connection died silently (e.g. across host sleep) stalls the turn.
 _CLAUDE_CODE_API_TIMEOUT_ENV = "API_TIMEOUT_MS"
+_CLAUDE_CODE_AUTO_COMPACT_WINDOW_ENV = "CLAUDE_CODE_AUTO_COMPACT_WINDOW"
 # Claude Code env vars that pin each model-tier alias to a provider-specific
 # model ID.  When set, the /model picker shows these IDs as options rather
 # than normalising to canonical Anthropic names (which the Databricks gateway
@@ -1716,6 +1718,7 @@ def build_native_claude_terminal_env(
     claude_config: ClaudeNativeUcodeConfig | None,
     *,
     client_surface: str | None = None,
+    auto_compact_window: int | None = None,
 ) -> dict[str, str]:
     """
     Build env overrides for a native Claude Code terminal process.
@@ -1735,6 +1738,9 @@ def build_native_claude_terminal_env(
     :param claude_config: Optional provider/ucode launch config, e.g.
         one carrying ``{"ANTHROPIC_BASE_URL": "https://example.com"}``.
         ``None`` means use Claude Code's own native auth.
+    :param auto_compact_window: Token count to auto-compact at, e.g. ``250000``;
+        ``None`` leaves Claude Code's own window. An explicit value already in the
+        terminal env or the process env wins.
     :returns: Environment overrides for the terminal process, e.g.
         ``{"ENABLE_TOOL_SEARCH": "true"}``.
     """
@@ -1776,6 +1782,12 @@ def build_native_claude_terminal_env(
 
         retry_env = RetryPolicy().claude_cli.env()
         terminal_env[_CLAUDE_CODE_API_TIMEOUT_ENV] = retry_env[_CLAUDE_CODE_API_TIMEOUT_ENV]
+    if (
+        auto_compact_window is not None
+        and _CLAUDE_CODE_AUTO_COMPACT_WINDOW_ENV not in terminal_env
+        and not os.environ.get(_CLAUDE_CODE_AUTO_COMPACT_WINDOW_ENV)
+    ):
+        terminal_env[_CLAUDE_CODE_AUTO_COMPACT_WINDOW_ENV] = str(auto_compact_window)
     # A raw credential can override the helper or open Claude's API-key menu.
     for name in native_claude_auth_env_unset(claude_config):
         if name in terminal_env:
@@ -5770,10 +5782,10 @@ async def _prepare_claude_terminal(
         marks. ``None`` disables output.
     :param startup_progress: Optional user-visible progress renderer,
         e.g. a handle from :func:`runner_startup_progress`.
-    :param append_system_prompt: Session startup instructions for
-        ``--append-system-prompt``, applied on fresh launch and cold
-        resume only — the hot-reattach fast path below returns before
-        this is used, so it never relaunches or duplicates the flag.
+    :param append_system_prompt: Session startup instructions. Fresh launches
+        read them from a private prompt file; a resumed conversation uses
+        SessionStart context. The hot-reattach fast path below returns before
+        this is used, so it never relaunches Claude or re-applies them.
     :returns: Prepared terminal details.
     :raises click.ClickException: If any server operation fails.
     """
@@ -6195,6 +6207,8 @@ async def _ensure_local_claude_resume_transcript(
     wrapper always rewrites it from committed Omnigent items before launch so
     Omnigent remains the source of truth when a previous local Claude JSONL
     has diverged.
+    The first local transcript it replaces is kept beside it as
+    ``<sid>.jsonl.omnigent-backup``.
 
     :param client: HTTP client pointed at the Omnigent server.
     :param session_id: Omnigent conversation id, e.g.
@@ -6289,6 +6303,9 @@ async def _ensure_local_claude_resume_transcript(
         if resume_copy:
             # Publish the marker first so import never sees an unmarked copy.
             target.with_suffix(RESUME_COPY_MARKER_SUFFIX).touch(mode=0o600)
+        else:
+            # A resume copy is Omnigent's own file; only the user's original is kept.
+            keep_original_resume_transcript(target)
         os.replace(tmp, target)
     except OSError as exc:
         raise click.ClickException(

@@ -1550,6 +1550,20 @@ def test_spec_resolve_error_detail_relays_credential_remedy(
     assert "conv_x" not in detail
 
 
+def test_spec_resolve_error_detail_says_rate_limited_plainly() -> None:
+    """A spec fetch still rate limited after its wait reads as a rate limit, not a runner fault."""
+    from omnigent.runner._entry import AgentSpecFetchError
+    from omnigent.runner.app import _spec_resolve_error_detail
+
+    error = AgentSpecFetchError(
+        "spec_resolver: GET /v1/sessions/conv_x/agent/contents failed with HTTP 429"
+    )
+
+    assert _spec_resolve_error_detail(error) == (
+        "Could not load the agent spec: rate limited by the server. Try again in a minute."
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "failure",
@@ -2319,8 +2333,13 @@ def test_direct_and_background_switch_sites_share_one_invalidation_routine() -> 
     assert "_invalidate_session_agent_state(" in sync_body
 
 
-async def _resolves_after_each_turn(conv: str, revisions: tuple[str | None, ...]) -> list[int]:
-    """Send one turn per revision (``None`` sends none); return the resolve count after each."""
+async def _resolves_after_each_turn(
+    conv: str, revisions: tuple[str | dict[str, Any] | None, ...]
+) -> list[int]:
+    """Send one turn per revision (``None`` sends none); return the resolve count after each.
+
+    A dict is posted as a session initialization body instead of a turn.
+    """
     resolved: list[str] = []
 
     async def _spec_resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
@@ -2343,6 +2362,11 @@ async def _resolves_after_each_turn(conv: str, revisions: tuple[str | None, ...]
     calls_after: list[int] = []
     async with _runner_test_client(app) as http:
         for revision in revisions:
+            if isinstance(revision, dict):
+                response = await http.post("/v1/sessions", json=revision)
+                assert response.status_code in (200, 201), response.text
+                calls_after.append(len(resolved))
+                continue
             body: dict[str, Any] = {
                 "type": "message",
                 "role": "user",
@@ -2357,6 +2381,76 @@ async def _resolves_after_each_turn(conv: str, revisions: tuple[str | None, ...]
             await _await_bg_turn_task(conv)
             calls_after.append(len(resolved))
     return calls_after
+
+
+def _init_body(conv: str, agent_revision: str | None) -> dict[str, Any]:
+    """A session initialization body; ``None`` is a server that sends no revision."""
+    from omnigent.entities import Conversation
+    from omnigent.runner.session_init_protocol import build_runner_session_init_payload
+
+    return build_runner_session_init_payload(
+        Conversation(
+            id=conv, created_at=1, updated_at=1, root_conversation_id=conv, agent_id="ag_orion"
+        ),
+        server_version="t",
+        agent_revision=agent_revision,
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_first_turn_keeps_the_spec_init_loaded_for_the_same_revision() -> None:
+    """Init records the revision its spec was loaded for, so only a change rebuilds it."""
+    conv = "conv_init_revision_kept"
+    init, same_revision, new_revision = await _resolves_after_each_turn(
+        conv, (_init_body(conv, "ag_orion/aaa"), "ag_orion/aaa", "ag_orion/bbb")
+    )
+    assert init > 0
+    assert same_revision == init, "the first turn must reuse the spec init loaded"
+    assert new_revision > same_revision, "a later change must still resolve the spec again"
+
+
+@pytest.mark.asyncio
+async def test_the_first_turn_rebuilds_the_init_spec_for_a_different_revision() -> None:
+    """A change between init and the first turn is not masked by init's revision."""
+    conv = "conv_init_revision_changed"
+    init, changed = await _resolves_after_each_turn(
+        conv, (_init_body(conv, "ag_orion/aaa"), "ag_orion/bbb")
+    )
+    assert changed > init
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy_body", [False, True], ids=["envelope", "ids-only"])
+async def test_init_from_a_server_without_a_revision_rebuilds_on_the_first_turn(
+    legacy_body: bool,
+) -> None:
+    """An older server sends no revision at init, so the first stamped turn rebuilds."""
+    conv = f"conv_init_no_revision_{legacy_body}"
+    body = _init_body(conv, None)
+    assert "agent_revision" not in body["session_init"]
+    if legacy_body:
+        del body["session_init"]
+    init, stamped, same_revision = await _resolves_after_each_turn(
+        conv, (body, "ag_orion/aaa", "ag_orion/aaa")
+    )
+    assert stamped > init
+    assert same_revision == stamped
+
+
+@pytest.mark.asyncio
+async def test_a_later_init_does_not_adopt_a_revision_for_caches_a_turn_built() -> None:
+    """Re-initializing refreshes only the spec, so the turn's own check must still run."""
+    conv = "conv_reinit_revision"
+    unstamped, _reinit, stamped = await _resolves_after_each_turn(
+        conv, (None, _init_body(conv, "ag_orion/bbb"), "ag_orion/bbb")
+    )
+    assert unstamped > 0
+    assert stamped > _reinit, "a spec cached without a revision is still rebuilt"
+    conv = "conv_reinit_revision_recorded"
+    _recorded, _reinit, changed = await _resolves_after_each_turn(
+        conv, ("ag_orion/aaa", _init_body(conv, "ag_orion/bbb"), "ag_orion/bbb")
+    )
+    assert changed > _reinit, "a re-init must not hide a change from the next turn"
 
 
 @pytest.mark.asyncio
@@ -8523,6 +8617,60 @@ async def test_session_peek_rest_projects_tool_calls_and_unknown_items() -> None
 
 
 @pytest.mark.asyncio
+async def test_session_peek_rest_keeps_error_code_and_truncated_message() -> None:
+    """REST history shows why a session failed, windowing the error message."""
+    from omnigent.runner.tool_dispatch import _execute_session_query_tool
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/sessions/conv_target/items":
+            return httpx.Response(
+                200,
+                json={
+                    "object": "list",
+                    "data": [
+                        {
+                            "id": "i2",
+                            "type": "error",
+                            "source": "execution",
+                            "code": "native_prompt_not_recorded",
+                            "message": "0123456789abcdef",
+                        },
+                        {"id": "i1", "type": "error", "source": "execution"},
+                    ],
+                },
+            )
+        if request.url.path == "/v1/sessions/conv_target":
+            return httpx.Response(200, json={"id": "conv_target", "title": "worker"})
+        raise AssertionError(f"unexpected path {request.url.path}")
+
+    async with _session_query_client(handler) as client:
+        out = json.loads(
+            await _execute_session_query_tool(
+                "sys_session_get_history",
+                json.dumps(
+                    {
+                        "conversation_id": "conv_target",
+                        "tail_items": 2,
+                        "content_max_chars": 5,
+                        "content_offset_chars": 3,
+                    }
+                ),
+                conversation_id="conv_caller",
+                server_client=client,
+            )
+        )
+
+    assert out["items"] == [
+        {"type": "error", "code": None, "message": None},
+        {
+            "type": "error",
+            "code": "native_prompt_not_recorded",
+            "message": "34567 [truncated]",
+        },
+    ]
+
+
+@pytest.mark.asyncio
 async def test_session_peek_rest_handles_empty_and_mixed_message_content() -> None:
     """REST history ignores non-text blocks and renders empty content safely."""
     from omnigent.runner.tool_dispatch import _execute_session_query_tool
@@ -10419,6 +10567,8 @@ async def test_sys_session_get_info_defaults_to_caller_session() -> None:
                     "created_at": 1,
                     "updated_at": 42,
                     "runner_id": None,
+                    # The server's liveness counts an unbound session as reachable.
+                    "runner_online": True,
                     "pending_elicitations": [],
                 },
             )
@@ -10805,16 +10955,15 @@ async def test_sys_session_get_info_projects_metadata_and_runner_connectivity(
     archived: bool,
 ) -> None:
     """
-    ``sys_session_get_info`` projects ``GET /v1/sessions/{id}`` metadata
-    and folds in live runner connectivity from ``GET
-    /v1/runners/{id}/status``, host harness readiness from ``GET
-    /v1/hosts/{id}`` and the project name from ``GET /v1/projects/{id}``.
+    ``sys_session_get_info`` projects ``GET /v1/sessions/{id}`` metadata,
+    including its runner liveness, and folds in host harness readiness from
+    ``GET /v1/hosts/{id}`` and the project name from ``GET /v1/projects/{id}``.
 
     Proves the full runner-dispatch path: read the session snapshot,
     derive the effective model (a per-session ``model_override`` wins
     over the spec's ``llm_model``), count pending approval prompts, and
     attach ``runner_online``. If the projection regressed (dropped a
-    field, skipped the runner-status call, or picked the wrong model),
+    field, skipped the liveness lookup, or picked the wrong model),
     the asserted values would differ. The transcript is intentionally
     absent — get_info is metadata-only (``sys_session_get_history`` returns
     items).
@@ -10824,7 +10973,7 @@ async def test_sys_session_get_info_projects_metadata_and_runner_connectivity(
     async def _server_handler(request: httpx.Request) -> httpx.Response:
         if request.method == "GET" and request.url.path == "/v1/sessions/conv_target":
             assert request.url.params["include_items"] == "false"
-            assert request.url.params["include_liveness"] == "false"
+            assert request.url.params["include_liveness"] == "true"
             # Usage feeds no projected field, so the costly aggregate is skipped.
             assert request.url.params["include_usage"] == "false"
             return httpx.Response(
@@ -10839,6 +10988,7 @@ async def test_sys_session_get_info_projects_metadata_and_runner_connectivity(
                     "updated_at": 84,
                     "title": "auth flow",
                     "runner_id": "runner_1",
+                    "runner_online": True,
                     "host_id": "host_1",
                     "reasoning_effort": "high",
                     "parent_session_id": "conv_parent",
@@ -10860,8 +11010,6 @@ async def test_sys_session_get_info_projects_metadata_and_runner_connectivity(
                     ],
                 },
             )
-        if request.method == "GET" and request.url.path == "/v1/runners/runner_1/status":
-            return httpx.Response(200, json={"runner_id": "runner_1", "online": True})
         if request.method == "GET" and request.url.path == "/v1/hosts/host_1":
             return httpx.Response(
                 200,
@@ -10891,8 +11039,6 @@ async def test_sys_session_get_info_projects_metadata_and_runner_connectivity(
     assert info["agent_id"] == "ag_xyz"
     assert info["agent_name"] == "researcher"
     assert info["runner_id"] == "runner_1"
-    # Live connectivity folded in from the runners status endpoint —
-    # None here would mean the best-effort status call was skipped.
     assert info["runner_online"] is True
     assert info["host_id"] == "host_1"
     assert info["configured_harnesses"] == {
@@ -10925,6 +11071,62 @@ async def test_sys_session_get_info_projects_metadata_and_runner_connectivity(
     assert "items" not in info
     assert "total_cost_usd" not in info
     assert "usage_by_model" not in info
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("snapshot_liveness", "status_online", "expected"),
+    [
+        pytest.param(True, False, True, id="tunnel-on-another-replica"),
+        pytest.param(False, True, False, id="runner-offline"),
+        pytest.param(None, True, True, id="server-without-liveness"),
+    ],
+)
+async def test_sys_session_get_info_reports_snapshot_runner_liveness(
+    snapshot_liveness: bool | None, status_online: bool, expected: bool
+) -> None:
+    """``runner_online`` follows the snapshot's liveness, which counts other replicas' tunnels.
+
+    The status endpoint sees only the tunnels of the replica that answers it, so
+    a worker whose runner tunnel is on another replica read as offline while it
+    ran. The endpoint remains the fallback when a snapshot reports no liveness.
+    """
+    from omnigent.runner.tool_dispatch import execute_tool
+
+    status_calls: list[httpx.Request] = []
+
+    async def _server_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/sessions/conv_worker":
+            liveness_requested = request.url.params.get("include_liveness") == "true"
+            return httpx.Response(
+                200,
+                json={
+                    "id": "conv_worker",
+                    "status": "running",
+                    "runner_id": "runner_worker",
+                    "runner_online": snapshot_liveness if liveness_requested else None,
+                },
+            )
+        if request.url.path == "/v1/runners/runner_worker/status":
+            status_calls.append(request)
+            return httpx.Response(
+                200, json={"runner_id": "runner_worker", "online": status_online}
+            )
+        return httpx.Response(404, json={"error": str(request.url)})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_server_handler),
+        base_url="http://server",
+    ) as server_client:
+        output = await execute_tool(
+            tool_name="sys_session_get_info",
+            arguments=json.dumps({"session_id": "conv_worker"}),
+            server_client=server_client,
+            conversation_id="conv_lead",
+        )
+
+    assert json.loads(output)["runner_online"] is expected
+    assert len(status_calls) == (1 if snapshot_liveness is None else 0)
 
 
 @pytest.mark.parametrize(
@@ -16202,6 +16404,71 @@ async def test_shared_agent_selections_are_isolated_and_revision_recovers_missed
 
 
 @pytest.mark.asyncio
+async def test_a_session_start_saying_host_chrome_is_off_stops_its_watches_then(monkeypatch):
+    """The envelope's off answer stops idle watches and an action setting up, at once."""
+    from omnigent.entities import Conversation
+    from omnigent.runner import chrome_browser_agent_watch
+    from omnigent.runner.session_init_protocol import build_runner_session_init_payload
+
+    closed: list[str] = []
+
+    class _IdleWatch:
+        ended = False
+        in_use = False
+
+        def retire(self) -> None:
+            self.ended = True
+
+        async def close(self) -> None:
+            closed.append("page-1")
+
+    monkeypatch.setattr(chrome_browser_agent_watch, "_watches", {"page-1": _IdleWatch()})
+    # Another session's first action was admitted and is still setting up.
+    admitted = chrome_browser_agent_watch.watch_generation()
+    sid = "conv_host_chrome_off"
+
+    async def resolver(agent_id, session_id=None):
+        return AgentSpec(spec_version=1, name="host-chrome-off")
+
+    app = create_runner_app(
+        process_manager=cast(
+            HarnessProcessManager, _FakeProcessManager(_RecordingHarnessClient([]))
+        ),
+        spec_resolver=resolver,
+        server_client=NullServerClient(),
+    )
+    conv = Conversation(
+        id=sid,
+        agent_id="ag_host_chrome_off",
+        runner_id="runner_test",
+        created_at=0,
+        updated_at=0,
+        root_conversation_id=sid,
+    )
+    payload = build_runner_session_init_payload(
+        conv, server_version="t", chrome_browser_agent_tools=False
+    )
+    async with _runner_test_client(app) as http:
+        response = await http.post("/v1/sessions", json=payload)
+        assert response.status_code in (200, 201), response.text
+
+    assert closed == ["page-1"]
+    assert not chrome_browser_agent_watch.has_tab_watches()
+
+    async def never_connect(url: str) -> Any:
+        raise AssertionError("the admitted action opened a watch")
+
+    with pytest.raises(chrome_browser_agent_watch.WatchesStopped):
+        await chrome_browser_agent_watch.ensure_tab_watch(
+            "page-2",
+            "ws://127.0.0.1:9/devtools/browser",
+            connect=never_connect,
+            on_end=lambda _target: None,
+            admitted=admitted,
+        )
+
+
+@pytest.mark.asyncio
 async def test_routing_flip_rebuilds_advertised_tools_without_dropping_mcp(monkeypatch):
     """A routing change reaches the advertised tools and keeps the MCP tools.
 
@@ -16460,3 +16727,65 @@ async def test_eager_mcp_cache_keeps_named_child_scope_after_revision_change(mon
             assert response.status_code == 200, response.text
             assert "Worker instructions." in recording.posted_bodies[-1]["instructions"]
             assert "Root instructions." not in recording.posted_bodies[-1]["instructions"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delivery", ["merged", "queued"])
+async def test_turn_opener_echo_survives_merged_and_queued_inputs(
+    started_manager: HarnessProcessManager,
+    delivery: str,
+) -> None:
+    import uuid
+
+    opening_id, later_id = uuid.uuid4().hex, uuid.uuid4().hex
+    session_id = uuid.uuid4().hex
+    async with httpx.AsyncClient(
+        base_url="http://server",
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json={"data": []})),
+    ) as server:
+        app = create_runner_app(process_manager=started_manager, server_client=server)
+        observed: list[dict[str, Any]] = []
+
+        def saw_start() -> bool:
+            queue = app.state.session_event_queues.get(session_id)
+            while queue is not None and not queue.empty():
+                observed.append(queue.get_nowait())
+            return any(event.get("type") == "response.in_progress" for event in observed)
+
+        async with _runner_test_client(app) as http:
+            body = {"type": "message", "role": "user", "model": "test/turn-opener"}
+            accepted = await http.post(
+                f"/v1/sessions/{session_id}/events",
+                json={
+                    **body,
+                    "persisted_item_id": opening_id,
+                    "content": [{"type": "input_text", "text": "opening"}],
+                },
+            )
+            assert accepted.status_code == 202, accepted.text
+            await poll_until_async(saw_start, timeout_s=20)
+            buffered = await http.post(
+                f"/v1/sessions/{session_id}/events",
+                json={
+                    **body,
+                    "persisted_item_id": later_id,
+                    "content": [{"type": "input_text", "text": delivery}],
+                },
+            )
+            assert buffered.status_code == 202, buffered.text
+            observed.extend(
+                await _drain_turn_events(
+                    app.state.session_event_queues,
+                    session_id,
+                    until_status="idle",
+                    timeout=20,
+                )
+            )
+    starts = [event for event in observed if event.get("type") == "response.in_progress"]
+    assert len(starts) == (2 if delivery == "merged" else 3), observed
+    assert [event.get("persisted_item_id") for event in starts] == (
+        [opening_id, opening_id] if delivery == "merged" else [opening_id, opening_id, later_id]
+    )
+    assert starts[0]["response"]["id"] == starts[1]["response"]["id"]
+    if delivery == "queued":
+        assert starts[-1]["response"]["id"] != starts[0]["response"]["id"]

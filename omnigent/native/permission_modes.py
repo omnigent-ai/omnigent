@@ -1,5 +1,7 @@
 """Native permission modes accepted by automations and their launch arguments."""
 
+from collections.abc import Collection, Sequence
+
 # Keep these mappings aligned with the web permission constants in
 # claudePermissionMode.ts and nativeHarnessModes.ts.
 PERMISSION_LAUNCH_ARGS: dict[str, dict[str, list[str]]] = {
@@ -96,6 +98,69 @@ def created_session_launch_args(harness: str | None, mode: str) -> list[str] | N
     return list(modes[mode]) or None
 
 
+def without_codex_permission_args(
+    args: Sequence[str] | None,
+    *,
+    required_value_options: Collection[str] = (),
+    stop_at_separator: bool = False,
+) -> list[str]:
+    """
+    Drop supported separated, equals-joined, and standalone Codex permission selectors.
+
+    :param args: Launch args, e.g. ``["--sandbox", "workspace-write", "--verbose"]``.
+    :param required_value_options: Other options that own their next argument, even if it
+        looks like an option.
+    :param stop_at_separator: Preserve an unowned ``--`` and all arguments after it.
+    :returns: The other args in order, e.g. ``["--verbose"]``.
+    """
+    config_keys = {
+        "approval_policy",
+        "approvals_reviewer",
+        "default_permissions",
+        "sandbox_mode",
+    }
+    value_options = {"--ask-for-approval", "-a", "--sandbox", "-s"}
+    kept: list[str] = []
+    args = list(args or ())
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if stop_at_separator and arg == "--":
+            kept.extend(args[index:])
+            break
+        if arg in required_value_options:
+            kept.extend(args[index : index + 2])
+            index += 2
+            continue
+        # A following option is never a value; e.g. a bare ``-c`` is Claude's ``--continue``.
+        has_value = index + 1 < len(args) and not args[index + 1].startswith("-")
+        if arg == "--dangerously-bypass-approvals-and-sandbox":
+            index += 1
+            continue
+        if arg in value_options:
+            index += 2 if has_value else 1
+            continue
+        if arg.startswith(("--ask-for-approval=", "-a=", "--sandbox=", "-s=")):
+            index += 1
+            continue
+        if arg in {"--config", "-c"} and has_value:
+            key, separator, _ = args[index + 1].partition("=")
+            if separator and key.strip() in config_keys:
+                index += 2
+                continue
+            kept.extend(args[index : index + 2])
+            index += 2
+            continue
+        if arg.startswith(("--config=", "-c=")):
+            key, separator, _ = arg.split("=", 1)[1].partition("=")
+            if separator and key.strip() in config_keys:
+                index += 1
+                continue
+        kept.append(arg)
+        index += 1
+    return kept
+
+
 # The shared meaning of each mode across harness vocabularies. Keep aligned with
 # ``PERMISSION_MODE_CONCEPTS`` in nativeHarnessModes.ts, which draws the mode icons.
 PERMISSION_MODE_CONCEPTS: dict[str, dict[str, str]] = {
@@ -161,3 +226,51 @@ def inherited_permission_mode(
         if mode_concept == concept and mode != "default"
     ]
     return matches[0] if len(matches) == 1 else None
+
+
+# Each harness's automatic-review mode: a reviewer, not a person, answers approval
+# prompts, and a risky action is still refused.
+AUTOMATIC_REVIEW_PERMISSION_MODES: dict[str, str] = {
+    "claude-native": "auto",
+    "codex-native": "approve-for-me",
+    "cursor-native": "auto-review",
+    "devin-native": "smart",
+}
+
+
+def automatic_review_launch_args(harness: str | None) -> list[str] | None:
+    """
+    Launch args that start *harness* in its automatic-review mode.
+
+    :param harness: The new session's canonical harness, e.g. ``"codex-native"``.
+    :returns: The CLI args, or ``None`` when the harness has no such mode, so it
+        keeps its own default rather than any mode that skips approval.
+    """
+    mode = AUTOMATIC_REVIEW_PERMISSION_MODES.get(harness or "")
+    if mode is None:
+        return None
+    return created_session_launch_args(harness, mode)
+
+
+# Each harness's explicit manual mode: a person answers every approval prompt. It is
+# named on the command line because launching without a flag takes the CLI's own
+# default, which the user's CLI settings may point at an automatic reviewer. Codex's
+# is Ask for approval: Approve for me's sandbox, with a person as the reviewer. Cursor
+# and Devin have no flag for their prompting default, so they keep it.
+MANUAL_REVIEW_PERMISSION_MODES: dict[str, str] = {
+    "claude-native": "default",
+    "codex-native": "ask-for-approval",
+}
+
+
+def manual_review_launch_args(harness: str | None) -> list[str] | None:
+    """
+    Launch args that start *harness* in its explicit manual mode.
+
+    :param harness: The new session's canonical harness, e.g. ``"claude-native"``.
+    :returns: The CLI args, or ``None`` when the harness has no flag for it.
+    """
+    mode = MANUAL_REVIEW_PERMISSION_MODES.get(harness or "")
+    if mode is None:
+        return None
+    return created_session_launch_args(harness, mode)
