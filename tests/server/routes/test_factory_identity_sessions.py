@@ -5684,6 +5684,7 @@ async def test_a_role_in_a_sandbox_project_launches_its_own_sandbox(
         "release-raises",
         "agent-changed",
         "concurrent",
+        "reuse-unarchive",
         "undo-grace",
         "undo",
         "self-archive",
@@ -5762,15 +5763,24 @@ async def test_restart_stopped_role_sandbox(
             f"/v1/projects/{project_id}/identities/orchestrator/session/stop", headers=HEADERS
         )
         assert stopped.json()["stopped"]
-        if state not in {"undo-grace", "undo"}:
-            store.set_labels(stopped.json()["session_id"], {ARCHIVED_AT_LABEL_KEY: "1"})
+        store.set_labels(stopped.json()["session_id"], {ARCHIVED_AT_LABEL_KEY: archive_time})
 
     old = await start()
+    archive_time = "1"
+    end_grace = asyncio.Event()
+    if state in {"undo-grace", "undo"}:
+        # Keep the restart one second into Undo and hold teardown until the test releases it.
+        archive_time = str(old.updated_at)
+        monkeypatch.setattr(orchestration, "now_epoch", lambda: old.updated_at + 1)
+        clock = SimpleNamespace(**vars(asyncio))
+        grace = sessions._ARCHIVE_STOP_UNDO_GRACE_S
+        clock.sleep = lambda delay: end_grace.wait() if delay == grace else asyncio.sleep(delay)
+        monkeypatch.setattr(orchestration, "asyncio", clock)
     path = f"/v1/sessions/{old.id}"
     runner = token_bound_runner_id("old-runner")
-    has_runner = state in {"undo-grace", "undo", "self-archive", "live-runner"}
+    has_runner = state in {"reuse-unarchive", "undo-grace", "undo", "self-archive", "live-runner"}
     if has_runner:
-        store.set_runner_id(old.id, runner)
+        assert store.set_runner_id(old.id, runner)
     if state == "live-runner":
         store.touch_runner_liveness([runner], old.updated_at)
     if state == "self-archive":
@@ -5842,9 +5852,26 @@ async def test_restart_stopped_role_sandbox(
         assert new.id == winner.json()["session_id"]
         assert new.host_id == old.host_id
         assert released == []
-    elif state == "healthy":
+    elif state in {"healthy", "reuse-unarchive"}:
         assert len(launcher.provisioned_names) == 1
         assert (new.host_id, new.workspace) == (old.host_id, old.workspace)
+        if state == "reuse-unarchive":
+            restored = await client.patch(path, headers=HEADERS, json={"archived": False})
+            assert restored.status_code == 200, restored.text
+            assert not store.get_conversation(old.id).archived
+            # Resume on a new sandbox and replay the message as the resume picker does.
+            app.state.startup_inputs = app.state.session_inputs
+            attached = await client.post(f"{path}/managed-host", headers=HEADERS, json={})
+            assert attached.status_code == 202, attached.text
+            await asyncio.gather(*launches)
+            assert store.get_conversation(old.id).host_id not in (None, new.host_id)
+            message = _message("Resume")
+            sent = await client.post(f"{path}/events", headers=HEADERS, json=message)
+            assert sent.status_code == 202 and sent.json()["queued"], sent.text
+            [pending] = store.list_pending_inputs(old.id)
+            assert pending.data.content == message["data"]["content"]
+            assert pending.status == "in_progress"
+            return
         await stop()
         _use_role_form(client, "http")
         assert (await start()).host_id == old.host_id
@@ -5861,6 +5888,8 @@ async def test_restart_stopped_role_sandbox(
         if state == "release-raises":
             assert "Failed to release stopped role sandbox" in caplog.text
             return
+        if state in {"missing-time", "bad-time"}:
+            assert not [record for record in caplog.records if record.exc_info]
         if state == "undo":
             undone = await client.patch(path, headers=HEADERS, json={"archived": False})
             assert undone.status_code == 200, undone.text
@@ -5873,6 +5902,7 @@ async def test_restart_stopped_role_sandbox(
         if state == "undo-grace":
             stop_runner = AsyncMock(return_value=True)
             monkeypatch.setattr(sessions, "_stop_session_host_runner", stop_runner)
+            end_grace.set()
             await orchestration._pending_archive_stops[old.id]
             assert stop_runner.await_args.args[:3] == (old.id, old.host_id, runner)
             assert launcher.stopped == ["sb-fake-1"]

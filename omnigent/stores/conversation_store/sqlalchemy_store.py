@@ -7753,6 +7753,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     target.git_branch = source.git_branch
                 # Deferred archive skips the host runner stop only once no live runner remains.
                 source.host_id = source.workspace = source.git_branch = None
+                _bind_runner(source, None)
                 return True
 
         return run_write_transaction(self._session_immediate, "handoff_archived_host", write)
