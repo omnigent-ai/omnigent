@@ -161,10 +161,11 @@ async def server_features_all_on(
             return on
     epoch = _info_epochs.get(server_client, 0)
     try:
-        info = await _read_server_info_once(server_client)
+        response = await read_server_info_response(server_client)
+        info = response.json() if response.status_code == 200 else None
     except (httpx.HTTPError, ValueError):
         return _read_failed(server_client, cached, features, keep=keep, space=retry_failed_after_s)
-    if info is None:
+    if response.status_code != 200:
         return _read_failed(server_client, cached, features, keep=keep, space=retry_failed_after_s)
     answered = info.get("features") if isinstance(info, dict) else None
     flags = (
@@ -214,20 +215,6 @@ async def read_server_info_response(
         read.add_done_callback(lambda done: _finish_server_info_read(server_client, timeout, done))
     # Shielded: one waiter's cancellation must not cancel the read the others share.
     return await asyncio.shield(read)
-
-
-async def _read_server_info_once(server_client: httpx.AsyncClient) -> object | None:
-    """
-    Read the parsed ``/v1/info`` body through the shared request.
-
-    :returns: The parsed body, or ``None`` when the server did not answer 200.
-    :raises httpx.HTTPError: When the request fails.
-    :raises ValueError: When the body is not JSON.
-    """
-    response = await read_server_info_response(server_client)
-    if response.status_code != 200:
-        return None
-    return response.json()
 
 
 def _read_failed(

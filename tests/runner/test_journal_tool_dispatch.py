@@ -1301,19 +1301,20 @@ async def test_info_reads_with_different_timeouts_are_not_shared() -> None:
 async def test_a_reconnect_detaches_a_pending_info_read() -> None:
     """A read begun before reconnect is not reused, nor cached over the new answer."""
     gate = asyncio.Event()
+    first_started = asyncio.Event()
     requests: list[httpx.Request] = []
 
     async def respond(request: httpx.Request) -> httpx.Response:
         requests.append(request)
         n = len(requests)
         if n == 1:
+            first_started.set()
             await gate.wait()
         return httpx.Response(200, json={"features": {"workflows": n == 2}})
 
     async with _client(respond) as client:
         old = asyncio.create_task(server_workflows_enabled(client))
-        await asyncio.sleep(0)
-        await asyncio.sleep(0)
+        await first_started.wait()
         invalidate_server_features(client)
         assert await server_workflows_enabled(client) is True
         assert len(requests) == 2
@@ -1323,3 +1324,19 @@ async def test_a_reconnect_detaches_a_pending_info_read() -> None:
         # The old completion neither refilled the cache nor removed a newer slot.
         assert await server_workflows_enabled(client) is True
         assert len(requests) == 2
+
+
+async def test_a_null_info_body_after_reconnect_answers_off_and_replaces_the_cache() -> None:
+    """A 200 whose body is JSON ``null`` is an answer (no features), not a failed read."""
+    body = b'{"features": {"workflows": true}}'
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=body)
+
+    async with _client(respond) as client:
+        assert await server_workflows_enabled(client) is True
+        body = b"null"
+        invalidate_server_features(client)
+        assert await server_workflows_enabled(client) is False
+        body = b'{"features": {"workflows": true}}'
+        assert await server_workflows_enabled(client) is False

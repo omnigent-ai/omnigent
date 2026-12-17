@@ -6472,7 +6472,7 @@ async def _server_has_memory(server_client: httpx.AsyncClient) -> bool:
     """
     if server_client in _memory_capable_clients:
         return True
-    # Shared with the feature-flag reads so a launch asks the server once.
+    # Concurrent callers with this timeout (a launch's prefetch and its own check) share a read.
     info = await read_server_info_response(server_client, timeout=30.0)
     if info.status_code >= 400 or info.json().get("memory") is not True:
         return False
