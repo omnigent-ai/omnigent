@@ -427,6 +427,7 @@ from omnigent.server.routes._sessions.helpers import (
     _spec_harness,
     _stable_id_reuse_is_exact_retry,
     _stop_session_via_runner,
+    _untargeted_elicitation_event,
     _usage_by_model_for_display,
     _validate_session_workspace,
     _validate_terminal_launch_args,
@@ -635,6 +636,9 @@ async def _publish_and_wait_for_harness_elicitation(
     """
     if elicitation_id is None:
         elicitation_id = f"elicit_{secrets.token_hex(16)}"
+    # Hook bodies may not name a resolve target.
+    if params.target_session_id is not None:
+        params = params.model_copy(update={"target_session_id": None})
     future: asyncio.Future[ElicitationResult] = asyncio.get_running_loop().create_future()
     # ``resolved_elsewhere`` is set when a native-side signal proves the
     # prompt was answered outside the web UI: either a mirrored tool
@@ -1516,7 +1520,9 @@ def _build_session_list_item(
     # Per-viewer read tracking, embedded so the client hydrates the unread
     # dots straight from the list (no separate fetch). Built per-user here —
     # `user_id` is the requesting caller, never broadcast to other viewers.
-    viewer_last_seen, viewer_unread = _read_state_entry(user_id, conv.id)
+    viewer_last_seen, viewer_unread, viewer_read_state_revision = _read_state_entry(
+        user_id, conv.id
+    )
     return SessionListItem(
         id=conv.id,
         agent_id=conv.agent_id,
@@ -1567,6 +1573,7 @@ def _build_session_list_item(
         ),
         viewer_last_seen=viewer_last_seen,
         viewer_unread=viewer_unread,
+        viewer_read_state_revision=viewer_read_state_revision,
         # Transient; set by the store only on a content search. The WS
         # push-stream path leaves it None (no query in flight there).
         search_snippet=conv.search_snippet,
@@ -12336,13 +12343,17 @@ async def _relay_runner_stream_once(
                             # surfaces tokens). context_tokens/window ride on the
                             # same event so the ring updates live. Threaded: store
                             # reads + SSE fan-out.
-                            # One tree load (which resolves the root with one
-                            # row read) serves both the subtree sum and the
-                            # ancestor publish below.
+                            # The tree loader verifies the root hint against fresh rows.
+                            # The snapshot itself predates this turn's usage write.
                             _subtree_usage, _usage_tree = await asyncio.to_thread(
                                 load_session_usage_and_tree_usage,
                                 session_id,
                                 conversation_store,
+                                root_conversation_id=(
+                                    terminal_snapshot.root_conversation_id
+                                    if terminal_snapshot is not None
+                                    else None
+                                ),
                             )
                             _subtree_cost = _priced_cost_for_display(_subtree_usage)
                             _usage_by_model = _usage_by_model_for_display(_subtree_usage)
@@ -12426,6 +12437,8 @@ async def _relay_runner_stream_once(
                                 },
                             }
                     if evt_type == "response.elicitation_request":
+                        # Only the server's ancestor mirrors may name a resolve target.
+                        event = _untargeted_elicitation_event(event)
                         session_stream.publish(session_id, event)
                         await asyncio.to_thread(
                             _publish_elicitation_request_to_ancestors,
@@ -17578,7 +17591,7 @@ def _read_session_snapshot_inputs(
     released before the snapshot's network lookups.
 
     :returns: The access result, the conversation (read here when the access
-        check did not), and the bound agent row, or ``None`` when the session
+        check did not), and the bound agent metadata, or ``None`` when the session
         has no agent binding, the row is gone, or its read failed.
     :raises OmnigentError: 401 / 403 / 404 from the access check, or 404 when
         the conversation does not exist.
@@ -17595,7 +17608,9 @@ def _read_session_snapshot_inputs(
         agent: Agent | None = None
         if conv.agent_id is not None:
             try:
-                agent = agent_store.get(conv.agent_id)
+                # Access is already checked. As in the session list, the snapshot
+                # needs the bundle but not get()'s reverse lookup of an owning session.
+                agent = agent_store.get_many([conv.agent_id]).get(conv.agent_id)
             except Exception:  # noqa: BLE001 - enrichment only; the snapshot retries best-effort
                 # Clear the failed transaction before subsequent shared reads.
                 rollback_shared_reads()

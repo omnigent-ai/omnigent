@@ -72,7 +72,8 @@ identity/share pages; edits remain in the existing dialogs.
 ## How to get to it (user POV)
 
 Open an enabled Factory project and select Rules. Choose a section in Rules'
-navigation, or use Copy URL in Ownership & access to share that section.
+navigation, or use Copy URL in Ownership & access to share that section. A role's
+**Edit** on the Lead's team card in chat opens that role in Agent teams.
 An authorized Edit link opens the existing dialog. Switch views with an
 unsent ticket comment or chat message, then return: the open panel and draft remain.
 Use ticket search in the board controls row to return to matching tickets on Board.

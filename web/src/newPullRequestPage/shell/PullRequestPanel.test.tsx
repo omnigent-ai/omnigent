@@ -2412,6 +2412,37 @@ describe("PullRequestPanel", () => {
     expect(within(byReviewer).queryByText("Author")).toBeNull();
   });
 
+  it("shows a github.com commenter's picture, and initials elsewhere or for a bot", () => {
+    // jsdom never loads images; a finished one lets the avatar swap its initial for it.
+    vi.stubGlobal(
+      "Image",
+      class {
+        complete = true;
+        naturalWidth = 64;
+        addEventListener() {}
+        removeEventListener() {}
+      },
+    );
+    state.info!.data!.pr!.url = "https://github.com/acme/app/pull/6000";
+    state.info!.data!.pr!.comments = [
+      { author: "octocat", body: "Looks good", created_at: null, url: null },
+      { author: "renovate[bot]", body: "Rebased", created_at: null, url: null },
+    ];
+    const { unmount } = renderComments();
+    const [human, bot] = screen.getAllByRole("listitem");
+    expect(
+      within(human).getByTestId("pull-request-author-avatar").querySelector("img"),
+    ).toHaveAttribute("src", "https://avatars.githubusercontent.com/octocat?s=64");
+    expect(bot.querySelector("img")).toBeNull();
+    expect(within(bot).getByText("R")).toBeInTheDocument();
+    unmount();
+
+    state.info!.data!.pr!.url = "https://gitlab.example.com/acme/app/-/merge_requests/6000";
+    renderComments();
+    expect(screen.queryByTestId("pull-request-author-avatar")).toBeNull();
+    expect(screen.getAllByRole("listitem")[0]!.querySelector("img")).toBeNull();
+  });
+
   it("marks incomplete checks and comments without claiming they are empty", () => {
     state.info!.data!.pr!.checks = {
       passing: 0,
@@ -5701,7 +5732,10 @@ describe("session PR selection", () => {
       renderPanel();
 
       expect(await screen.findByText(message)).toBeInTheDocument();
-      expect(screen.getByText(/No open PR for/)).toBeInTheDocument();
+      expect(screen.getByText("No PR linked to this session")).toBeInTheDocument();
+      expect(screen.getByText(/Workspace checkout:/)).toHaveTextContent(
+        "Workspace checkout: test/pr-view",
+      );
       expect(screen.queryByRole("button", { name: /Link a PR/ })).toBeNull();
     },
   );

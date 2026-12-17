@@ -12,7 +12,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, FastAPI, Query, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
 
 from omnigent.entities import Project
@@ -314,26 +314,39 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
         return await asyncio.to_thread(_settings_response, factory, project, caller)
 
     @router.put("/projects/{project_id}/factory/stages")
-    async def edit_stages(request: Request, body: StageEdit, caller: editor) -> dict[str, Any]:
+    async def edit_stages(
+        request: Request, body: StageEdit, caller: editor, background: BackgroundTasks
+    ) -> dict[str, Any]:
         """Replace the project's stages, moving removed stages' tickets (Editor or more).
 
         End stages change only in an edit that sends ``outcome``, as
         :func:`~omnigent.factory.stages.stage_change` describes.
         """
-        factory = factory_for(request, caller.project.user_id)
-        await asyncio.to_thread(
-            factory.require_coordination, caller.source_session_id, "Editing stages"
-        )
-        stages = await asyncio.to_thread(
-            factory.settings.update_stages,
-            caller.project.id,
-            actor=caller.actor,
-            actor_level=caller.level,
-            authority=caller.authority,
-            # Leave unsent fields out, so stage_change keeps completion flags and outcomes.
-            document=body.model_dump(mode="json", exclude={"moves"}, exclude_unset=True),
-            moves=body.moves,
-        )
+        # Run the edit as a ticket write, so the moved tickets' ``updated`` events are
+        # pushed after the response like any other ticket write's, not left for the outbox.
+        # They are push-only: an edit can move hundreds of tickets, and before this a stage
+        # move never reached ticket listeners or automation matching, so it still doesn't.
+        # Imported here: ticket_routes imports this module's gate.
+        from omnigent.factory.ticket_routes import run_write
+
+        def edit(factory: FactoryRuntime, caller: FactoryCaller) -> Any:
+            factory.require_coordination(caller.source_session_id, "Editing stages")
+            recorded: list[Any] = []
+            stages = factory.settings.update_stages(
+                caller.project.id,
+                actor=caller.actor,
+                actor_level=caller.level,
+                authority=caller.authority,
+                # Leave unsent fields out, so stage_change keeps completion flags and outcomes.
+                document=body.model_dump(mode="json", exclude={"moves"}, exclude_unset=True),
+                moves=body.moves,
+                recorded=recorded,
+            )
+            for event in recorded:
+                factory.ticket_events_pushed(event, (event,))
+            return stages
+
+        stages = await run_write(background, request, caller, edit)
         if stages is None:
             raise not_found()
         return stages.view()

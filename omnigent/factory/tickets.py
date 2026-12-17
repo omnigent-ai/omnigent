@@ -948,7 +948,7 @@ def create_ticket(
         return stage.id, {"stage": stage.snapshot()}
 
     with _store_errors():
-        ticket = factory.tickets.create_ticket(
+        ticket, recorded = factory.tickets.create_ticket_recording(
             caller.project.id,
             title=title,
             description=description,
@@ -963,7 +963,8 @@ def create_ticket(
             payload=created,
             events=[*_ask_events(settled), *linked],
         )
-    factory.ticket_events_written(ticket)
+    # Published as soon as the commit returns, before any read that could still fail.
+    factory.ticket_events_written(ticket, recorded)
     factory.queue_usage(
         "ticket.filed",
         project_id=caller.project.id,
@@ -1132,7 +1133,7 @@ def update_ticket(
         raise _ticket_not_found()
     ticket, events = written
     asked = next((event for event in events if event.kind == ASK_EVENT), None)
-    factory.ticket_events_written(ticket)
+    factory.ticket_events_written(ticket, events)
     return _with_ask(factory, current, ticket, asked)
 
 
@@ -1203,7 +1204,7 @@ def comment_on_ticket(
         raise _ticket_not_found()
     ticket, events = written
     [event] = [event for event in events if event.kind == "comment"]
-    factory.ticket_events_written(ticket)
+    factory.ticket_events_written(ticket, events)
     return {
         "ticket": _with_ask(factory, caller, ticket),
         "comment": _event_views(factory, caller, ticket, [event])[0],
@@ -1321,7 +1322,7 @@ def reassign_owner(
     if result is None:
         raise _ticket_not_found()
     if result[1]:
-        factory.ticket_events_written(result[0])
+        factory.ticket_events_written(result[0], result[1])
     return ticket_view(result[0], _roles_for(factory, caller.project, [result[0].labels]))
 
 

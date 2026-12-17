@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import random
+import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
@@ -56,7 +57,7 @@ from omnigent.factory.responder import (
     review_turn,
     ticket_batch_turn,
 )
-from omnigent.factory.runtime import FactoryRuntime
+from omnigent.factory.runtime import FactoryRuntime, TicketActivityChange, collect_ticket_writes
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.stages import REVIEW_STAGE_SETTING, project_stages, review_stage
 from omnigent.factory.ticket_store import (
@@ -4461,3 +4462,332 @@ async def test_recovered_skip_counts_only_the_committed_callback_choice(
     assert board.states(project, ticket) == [expected]
     assert notification_outcomes() == ({} if fault == "replay-changed-choice" else {"skipped": 1})
     assert commits == (2 if fault == "replay" else 1)
+
+
+class _Unreachable(_Sessions):
+    """A fake delivery whose first attempt can't reach the session plane, then recovers."""
+
+    def __init__(self, mode: str) -> None:
+        super().__init__()
+        self.mode = mode
+        self.attempted: list[str] = []
+
+    async def __call__(self, session: Any, text: str, **options: Any) -> bool | None:
+        self.attempted.append(options["stable_id"])
+        if len(self.attempted) == 1:
+            if self.mode == "raises":
+                raise ConnectionError("session plane unreachable")
+            return None
+        return await super().__call__(session, text, **options)
+
+
+class _Rendezvous(_Sessions):
+    """Holds each turn until two have arrived, so a push and a pass deliver one event together."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.arrived = 0
+        self.both = asyncio.Event()
+
+    async def __call__(self, session: Any, text: str, **options: Any) -> bool:
+        self.arrived += 1
+        if self.arrived == 2:
+            self.both.set()
+        await asyncio.wait_for(self.both.wait(), 5)
+        return await super().__call__(session, text, **options)
+
+
+def _written(action: Callable[[], Any]) -> list[TicketActivityChange]:
+    """The ticket writes *action* records, as a request's background push receives them."""
+    with collect_ticket_writes() as changes:
+        action()
+    return changes
+
+
+@pytest.mark.asyncio
+async def test_a_person_filing_a_ticket_is_pushed_to_the_router_once(board: _Board) -> None:
+    project = board.project()
+    lead = board.lead(project)
+    changes = _written(
+        lambda: tickets.create_ticket(board.factory, board.person(project), title="Fix the login")
+    )
+    assert changes
+    await board.worker.after_write(changes)
+    assert board.sent.to() == [lead]
+    # The outbox finds the creation already settled and sends nothing more.
+    await board.worker.run_pass()
+    assert board.sent.to() == [lead]
+
+
+@pytest.mark.asyncio
+async def test_an_agent_filed_ticket_is_not_pushed_early(board: _Board) -> None:
+    project = board.project()
+    lead = board.lead(project)
+    changes = _written(
+        lambda: tickets.create_ticket(board.factory, board.agent(project, lead), title="Agent")
+    )
+    await board.worker.after_write(changes)
+    assert board.sent.to() == []
+    [created] = [e for e in changes[0].events if e.kind == "created"]
+    assert board.factory.tickets.notification_event(created).notification_state == (
+        NOTIFICATION_DIGEST_PENDING
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mention", [False, True], ids=["plain", "mentions-router"])
+async def test_a_pushed_creation_and_first_comment_settle_as_the_outbox_does(
+    board: _Board, mention: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Push and outbox must coalesce the same first-comment handoff without duplicates."""
+    clock = FakeClock()
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: int(clock()))
+    monkeypatch.setattr(board.worker, "_clock", clock)
+
+    def write(project: Project, ticket: str | None) -> tuple[str, list[TicketActivityChange]]:
+        lead = board.factory.identities.get_identity(project.id, LEAD_IDENTITY_UUID)
+        assert lead is not None
+        text = f"@{lead.name} on it" if mention else "On it"
+        created: list[TicketActivityChange] = []
+        if ticket is None:
+            with collect_ticket_writes() as created:
+                ticket = tickets.create_ticket(
+                    board.factory, board.person(project), title="Fix the login"
+                )["id"]
+        comment = _written(lambda: board.comment(project, ticket, text))
+        return ticket, [*created, *comment]
+
+    async def settle(push: bool) -> tuple[str, list[str], tuple[list[int], list[int]]]:
+        project = board.project()
+        lead = board.lead(project)
+        ticket, changes = write(project, None)
+        before = len(board.sent.turns)
+        if push:
+            await board.worker.after_write(changes)
+        else:
+            await board.worker.run_pass()
+        turns = [turn.session_id for turn in board.sent.turns[before:]]
+        states = (
+            board.states(project, ticket, "created"),
+            board.states(project, ticket, "comment"),
+        )
+        return lead, turns, states
+
+    loop_lead, loop_turns, loop_states = await settle(push=False)
+    push_lead, push_turns, push_states = await settle(push=True)
+    assert loop_turns and set(loop_turns) == {loop_lead}
+    assert push_turns and set(push_turns) == {push_lead}
+    assert len(push_turns) == len(loop_turns)
+    assert push_states == loop_states
+    if mention:
+        # The loop coalesces a mentioned first comment into its creation's turn.
+        assert len(loop_turns) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["unreachable", "raises"])
+async def test_a_failed_push_is_delivered_by_the_outbox_with_the_same_id(
+    board: _Board, mode: str
+) -> None:
+    project = board.project()
+    lead = board.lead(project)
+    ticket = board.ticket(project)
+    flaky = _Unreachable(mode)
+    board.worker._deliver = flaky
+    changes = _written(lambda: board.comment(project, ticket, "Ship it?"))
+    await board.worker.after_write(changes)
+    # The router claim may already be recorded; either unsettled state is the outbox's.
+    [state] = board.states(project, ticket)
+    assert state in (NOTIFICATION_PENDING, NOTIFICATION_ROUTER_PENDING)
+    assert len(flaky.attempted) == 1 and flaky.turns == []
+    await board.worker.run_pass()
+    # The outbox's attempt is the second one, under the id the failed push used.
+    assert flaky.to() == [lead]
+    assert flaky.attempted == [flaky.turns[0].stable_id, flaky.turns[0].stable_id]
+    assert board.states(project, ticket) == [NOTIFICATION_QUEUED]
+
+
+@pytest.mark.asyncio
+async def test_a_push_racing_the_outbox_delivers_the_event_twice_under_one_id(
+    board: _Board,
+) -> None:
+    project = board.project()
+    lead = board.lead(project)
+    ticket = board.ticket(project)
+    rendezvous = _Rendezvous()
+    board.worker._deliver = rendezvous
+    changes = _written(lambda: board.comment(project, ticket, "Ship it?"))
+    # Both paths reach delivery before either settles, so both must deliver.
+    await asyncio.gather(board.worker.after_write(changes), board.worker.run_pass())
+    assert rendezvous.arrived == 2
+    assert rendezvous.to() == [lead, lead]
+    assert len({turn.stable_id for turn in rendezvous.turns}) == 1
+    assert board.states(project, ticket) == [NOTIFICATION_QUEUED]
+
+
+@pytest.mark.asyncio
+async def test_successive_pushes_leave_no_state_behind_without_a_pass(board: _Board) -> None:
+    project = board.project()
+    board.lead(project)
+    ticket = board.ticket(project)
+    for text in ("one", "two", "three"):
+        changes = _written(lambda text=text: board.comment(project, ticket, text))
+        await board.worker.after_write(changes)
+    assert board.worker._attempted_batches == set()
+    assert board.worker._push_admitted == 0
+
+
+@pytest.mark.asyncio
+async def test_a_full_push_queue_skips_the_push_and_leaves_the_event_pending(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = board.project()
+    lead = board.lead(project)
+    ticket = board.ticket(project)
+    changes = _written(lambda: board.comment(project, ticket, "Ship it?"))
+    monkeypatch.setattr(notifications, "PUSH_QUEUE_MAX", 0)
+    await board.worker.after_write(changes)
+    assert board.sent.to() == []
+    assert board.states(project, ticket) == [NOTIFICATION_PENDING]
+    await board.worker.run_pass()
+    assert board.sent.to() == [lead]
+
+
+@pytest.mark.asyncio
+async def test_expiry_stops_planning_before_the_next_event(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = board.project()
+    board.lead(project)
+    ticket = board.ticket(project)
+    monkeypatch.setattr(notifications, "PUSH_TIMEOUT_SECONDS", 0.05)
+    changes = [
+        *_written(lambda: board.comment(project, ticket, "one")),
+        *_written(lambda: board.comment(project, ticket, "two")),
+    ]
+    planned: list[str] = []
+    original = board.worker._event
+
+    async def slow(project_arg: Project, event: TicketEvent, *args: Any) -> int | None:
+        planned.append(event.id)
+        await asyncio.sleep(0.2)
+        return await original(project_arg, event, *args)
+
+    monkeypatch.setattr(board.worker, "_event", slow)
+    await board.worker.after_write(changes)
+    # The first event's planning was cut short; the second never started.
+    assert len(planned) == 1
+
+
+@pytest.mark.asyncio
+async def test_expiry_joins_an_in_flight_write_before_releasing_the_lock(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = board.project()
+    board.lead(project)
+    ticket = board.ticket(project)
+    monkeypatch.setattr(notifications, "PUSH_TIMEOUT_SECONDS", 0.3)
+    changes = _written(lambda: board.comment(project, ticket, "Ship it?"))
+    started = threading.Event()
+    release = threading.Event()
+    settled: list[int] = []
+    store = board.factory.tickets
+    original = store.set_notification_state
+
+    def blocking(event: Any, state: int, **options: Any) -> bool:
+        started.set()
+        release.wait(5)
+        result = original(event, state, **options)
+        settled.append(state)
+        return result
+
+    monkeypatch.setattr(store, "set_notification_state", blocking)
+    task = asyncio.create_task(board.worker.after_write(changes))
+    from tests._helpers.polling import poll_until_async
+
+    await asyncio.wait_for(asyncio.to_thread(started.wait, 5), 5)
+    loop = asyncio.get_running_loop()
+    past_deadline = loop.time() + 0.5
+    # The deadline passes while the write is still in its thread, and the lock stays held.
+    await poll_until_async(
+        lambda: loop.time() >= past_deadline and board.worker._push_lock.locked(), timeout_s=5
+    )
+    release.set()
+    await asyncio.wait_for(task, 5)
+    assert settled and not board.worker._push_lock.locked()
+
+
+@pytest.mark.asyncio
+async def test_a_digest_delivery_is_bounded_by_the_push_deadline(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stalled digest is cancelled and remains deliverable by the outbox."""
+    project = board.project()
+    lead = board.lead(project)
+    monkeypatch.setattr(notifications, "PUSH_DELIVERY_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(notifications, "PUSH_TIMEOUT_SECONDS", 10)
+    delivery: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+
+    async def stuck(session: Any, text: str, **options: Any) -> bool:
+        return await delivery
+
+    board.worker._deliver = stuck
+    # A person's new ticket is due at once, so the push delivers it as a digest.
+    changes = _written(
+        lambda: tickets.create_ticket(board.factory, board.person(project), title="Stuck")
+    )
+    async with asyncio.timeout(5):
+        await board.worker.after_write(changes)
+    assert delivery.cancelled()
+    assert board.sent.to() == []
+    # The outbox delivers it once the network is back; the failed attempt left a retry backoff
+    # that this test skips rather than waits out.
+    board.worker._deliver = board.sent
+    board.worker._retry_at.clear()
+    await board.worker.run_pass()
+    assert board.sent.to() == [lead]
+
+
+@pytest.mark.asyncio
+async def test_a_closed_background_gate_skips_the_push_and_leaves_the_outbox_its_events(
+    board: _Board,
+) -> None:
+    project = board.project()
+    lead = board.lead(project)
+    ticket = board.ticket(project)
+    gated = FactoryNotifications(
+        board.factory,
+        board.sent,
+        background_enabled=lambda: False,
+        batch_writes_enabled=lambda: board.flags.enabled(Feature.FACTORY_DIGEST_WRITES),
+    )
+    changes = _written(lambda: board.comment(project, ticket, "Ship it?"))
+    await gated.after_write(changes)
+    assert board.sent.to() == []
+    assert board.states(project, ticket) == [NOTIFICATION_PENDING]
+    await board.worker.run_pass()
+    assert board.sent.to() == [lead]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_read_after_creation_still_publishes_its_events(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = board.project()
+
+    def unavailable(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("read after commit failed")
+
+    monkeypatch.setattr(tickets, "_with_ask", unavailable)
+    published: list[Any] = []
+    remove = board.factory.on_ticket_events(published.append)
+    try:
+        with pytest.raises(RuntimeError, match="read after commit failed"):
+            tickets.create_ticket(board.factory, board.person(project), title="Committed")
+    finally:
+        remove()
+    # The ticket is committed, and its creation reached the listeners before the read failed.
+    [change] = published
+    assert [event.kind for event in change.events] == ["created"]
+    committed = board.factory.tickets.list_events(project.id, change.ticket_id).items
+    assert [event.kind for event in committed] == ["created"]

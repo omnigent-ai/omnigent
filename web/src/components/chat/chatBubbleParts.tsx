@@ -834,9 +834,16 @@ export function useAgentTurnActive(): boolean {
   return computeIsTurnActive(sessionStatus, localSending);
 }
 
+const pendingElicitationByBlocks = new WeakMap<readonly AnyBlock[], boolean>();
+
 /** Whether any elicitation card still parks the turn on the user's answer. */
 function hasPendingElicitationBlock(blocks: readonly AnyBlock[]): boolean {
-  return blocks.some(isPendingBlockingElicitation);
+  const cached = pendingElicitationByBlocks.get(blocks);
+  if (cached !== undefined) return cached;
+  // Every bubble subscribes to this value; immutable snapshots share one scan.
+  const pending = blocks.some(isPendingBlockingElicitation);
+  pendingElicitationByBlocks.set(blocks, pending);
+  return pending;
 }
 
 /**
@@ -2957,7 +2964,7 @@ export const JumpToTopButton = memo(function JumpToTopButton({
       // the safe-area inset, so add --omnigent-inset-top (0px off-shell).
       style={{ top: "calc(50px + var(--omnigent-inset-top))" }}
       className={cn(
-        "pointer-events-none absolute inset-x-0 z-40 flex justify-center transition-opacity duration-150 max-md:hidden",
+        "chat-jump-to-top pointer-events-none absolute inset-x-0 z-40 flex justify-center transition-opacity duration-150 max-md:hidden",
         visible ? "opacity-100" : "opacity-0",
       )}
     >

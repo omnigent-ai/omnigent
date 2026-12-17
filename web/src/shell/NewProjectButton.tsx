@@ -31,6 +31,7 @@ import {
 } from "@/components/ui/select";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { EmojiPicker } from "@/components/ProjectIconPicker";
+import { useStableCallback } from "@/hooks/useStableCallback";
 import { useCreateProject, useProjects } from "@/hooks/useConversations";
 import { useCloneHostRepository, useCreateHostDirectory } from "@/hooks/useHostFilesystem";
 import type { Host } from "@/hooks/useHosts";
@@ -192,6 +193,12 @@ function friendlyCloneError(error: unknown): string {
 
 const NO_COMMANDS: PaletteCommand[] = [];
 
+export interface CreatedProject {
+  id: string;
+  factory: boolean;
+  leadSessionId?: string;
+}
+
 /**
  * "New project" control in the Projects group header. Opens a dialog that
  * creates an EMPTY first-class project (`POST /v1/projects`) — the capability
@@ -214,7 +221,7 @@ export const NewProjectButton = memo(function NewProjectButton({
   inPalette = false,
 }: {
   /** Called with the project's name, and its id and whether Factory runs it. */
-  onCreated: (name: string, created: { id: string; factory: boolean }) => void;
+  onCreated: (name: string, created: CreatedProject) => void;
   hostId: string | null;
   hosts: Host[];
   hostsLoading: boolean;
@@ -324,7 +331,14 @@ export const NewProjectButton = memo(function NewProjectButton({
     }
   }, [runOn, hostId, open]);
 
-  const finishCreation = (project: Project, factory = false) => {
+  useEffect(
+    () => () => {
+      submissionGeneration.current += 1;
+    },
+    [],
+  );
+  const factoryStillAvailable = useStableCallback(() => factoryAvailable);
+  const finishCreation = (project: Project, factory = false, leadSessionId?: string) => {
     submissionGeneration.current += 1;
     setOpen(false);
     setName("");
@@ -346,7 +360,7 @@ export const NewProjectButton = memo(function NewProjectButton({
     setRepositorySubmitting(false);
     setSubmitError(null);
     setRuntimeIssue(null);
-    onCreated(project.name, { id: project.id, factory });
+    onCreated(project.name, { id: project.id, factory, leadSessionId });
     setFactoryProject(null);
     setFactoryEnabledChoice(null);
   };
@@ -359,12 +373,15 @@ export const NewProjectButton = memo(function NewProjectButton({
     try {
       const confirmed = await setFactoryEnabled(project.id, true);
       if (!confirmed.enabled) throw new Error("Factory is still off.");
+      if (submission !== submissionGeneration.current) return;
       // Best effort: Factory stays on even when the Lead can't start yet, such as with no host.
-      startLead.mutate(project.id);
+      const leadSessionId = factoryStillAvailable()
+        ? await startLead.mutateAsync(project.id).catch(() => undefined)
+        : undefined;
       if (submission !== submissionGeneration.current) return;
       queryClient.setQueryData(["factory", project.id, "opt-in"], confirmed);
       void queryClient.invalidateQueries({ queryKey: ["projects"] });
-      finishCreation(project, true);
+      finishCreation(project, factoryStillAvailable(), leadSessionId);
     } catch (error) {
       if (submission !== submissionGeneration.current) return;
       const runtimeGuidance = factoryRuntimeConfigErrorMessage(error);
@@ -531,7 +548,7 @@ export const NewProjectButton = memo(function NewProjectButton({
       {
         onSuccess: (project) => {
           if (submission !== submissionGeneration.current) return;
-          if (factoryAvailable && factoryEnabled) {
+          if (factoryStillAvailable() && factoryEnabled) {
             setFactoryProject(project);
             void enableCreatedFactory(project, submission);
           } else {

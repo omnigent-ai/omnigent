@@ -122,6 +122,7 @@ import {
   OPEN_SUBAGENTS_IN_PANEL_ENTRY,
   PROACTIVE_AGENT_ENTRY,
   PROJECT_KANBAN_BOARD_ENTRY,
+  PROJECT_KANBAN_NESTED_CARDS_ENTRY,
   SUBMIT_WITH_MOD_ENTER_ENTRY,
   TERMINAL_CLIPBOARD_ENTRY,
 } from "@/pages/settings/search/catalog/general";
@@ -171,6 +172,7 @@ import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { BrowserAgentToolsSettingsGroup } from "@/components/BrowserPane/agentTools/BrowserAgentToolsSettingsGroup";
 import { TrustedRemoteHostsSettingsGroup } from "@/components/BrowserPane/agentTools/TrustedRemoteHostsSettingsGroup";
+import { ManagedMemorySettingsGroup } from "@/pages/settings/ManagedMemorySettingsGroup";
 import {
   Select,
   SelectContent,
@@ -357,7 +359,9 @@ import {
 } from "@/lib/backgroundWorkNotifications";
 import {
   useProjectKanbanBoardPreference,
+  useProjectKanbanNestedCardsPreference,
   writeProjectKanbanBoard,
+  writeProjectKanbanNestedCards,
 } from "@/lib/projectKanbanPreferences";
 import {
   readSubmitWithModEnter,
@@ -552,6 +556,11 @@ export function SettingsPage() {
       )}
       {section === "shortcuts" && <ShortcutsSection />}
       {section === "import" && <ImportSection />}
+      {section === "managed-memory" && info !== "loading" && info.memory === true && (
+        <Section title="Manage memory">
+          <ManagedMemorySettingsGroup />
+        </Section>
+      )}
       {section === "account" && hasAuthSession && <AccountSection />}
       {section === "archived" && <ArchivedSection />}
       {section === "cli" && isElectronShell() && <LocalCliSection />}
@@ -2085,6 +2094,30 @@ function ProjectKanbanBoardControl() {
   );
 }
 
+/** Off by default: a family shares one card, in its most urgent member's lane. */
+function ProjectKanbanNestedCardsControl() {
+  const enabled = useProjectKanbanNestedCardsPreference();
+  // Only boards show cards, so the switch waits until boards are on.
+  const boardsOn = useProjectKanbanBoardPreference();
+  return (
+    <SettingsItem
+      entry={PROJECT_KANBAN_NESTED_CARDS_ENTRY}
+      className="flex items-start justify-between gap-6"
+    >
+      <SettingsEntryLabel entry={PROJECT_KANBAN_NESTED_CARDS_ENTRY} className="flex-1" />
+      <Switch
+        {...settingsControlProps(PROJECT_KANBAN_NESTED_CARDS_ENTRY)}
+        checked={enabled}
+        onCheckedChange={writeProjectKanbanNestedCards}
+        disabled={!boardsOn}
+        data-testid="project-kanban-nested-cards-toggle"
+        className="mt-0.5 shrink-0"
+        componentId="settings.general.project_kanban_nested_cards"
+      />
+    </SettingsItem>
+  );
+}
+
 /**
  * Where a plain click on a web link in chat content opens — desktop shells
  * with the embedded browser only. Off keeps the current behavior (the
@@ -2473,6 +2506,9 @@ function GeneralSection() {
         {isFeatureEnabled(info, "project_kanban") && (
           <SettingsGroup title="Projects" testId="settings-group-projects">
             <ProjectKanbanBoardControl />
+            <div className="mt-4 border-t border-border pt-4">
+              <ProjectKanbanNestedCardsControl />
+            </div>
           </SettingsGroup>
         )}
         <SettingsGroup title="Sessions" testId="settings-group-sessions">
