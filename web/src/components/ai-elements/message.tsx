@@ -741,12 +741,12 @@ export function ChatCodeBlockPre({
         <ChatCodeBlockWrapToggle onToggle={toggleCodeBlockWordWrap} wrap={wrap} />
         {showShellAction && (
           <Button
-            aria-label="Open in a new shell"
+            aria-label="Run in a new shell"
             className={CODE_BLOCK_OVERLAY_BUTTON_CLASS}
             disabled={shellCommands.disabled || isStreaming || fenceOpen || !code.trim()}
             onClick={() => shellCommands.open(code, language)}
             size="icon-sm"
-            title="Open in a new shell"
+            title="Run in a new shell"
             type="button"
             variant="ghost"
           >

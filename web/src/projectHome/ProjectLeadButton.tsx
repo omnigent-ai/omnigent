@@ -142,6 +142,9 @@ export function useProjectLeadRequest(projectId: string) {
       replaceSearch(next);
     } else if (sessionId !== null) {
       replaceSearch(new URLSearchParams(projectBoardSessionPanelSearch(next, sessionId)));
+    } else if (start.info) {
+      // Keep the request open for the next roster update.
+      toast.info(start.info, toastOptions);
     } else {
       if (start.error) toast.error(start.error.message, toastOptions);
       else toast.info(`${name} has no session`, toastOptions);
@@ -153,6 +156,7 @@ export function useProjectLeadRequest(projectId: string) {
     replaceSearch,
     refetch,
     start.starting,
+    start.info,
     start.error,
     roster.isFetching,
     roster.isError,

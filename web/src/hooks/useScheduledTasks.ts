@@ -68,11 +68,15 @@ export function scheduledTaskRunsKey(id: string): readonly unknown[] {
  * a 30 s stale window keeps quick remounts cheap and a 60 s background poll
  * catches out-of-band changes (a task created from the agent tool, or a run
  * that just fired) without hammering the server.
+ *
+ * Inactive views can set `loadIfMissing` for the guide, which waits for the
+ * first successful read but doesn't need subsequent refreshes.
  */
-export function useScheduledTasks() {
+export function useScheduledTasks({ active = true, loadIfMissing = false } = {}) {
   return useQuery<ScheduledTask[]>({
     queryKey: SCHEDULED_TASKS_KEY,
     queryFn: listScheduledTasks,
+    enabled: (query) => active || (loadIfMissing && query.state.data === undefined),
     staleTime: 30_000,
     // POLLING CONTRACT — read before reusing this hook.
     // The 60s interval only runs while a component that mounts this hook is
@@ -89,16 +93,17 @@ export function useScheduledTasks() {
 
 /**
  * The automations shared with the caller, a page at a time. Polls like
- * {@link useScheduledTasks}, under the same page-scoped contract: mount it only
- * on the Automations page. `enabled` is false where the server can't share them.
+ * {@link useScheduledTasks} while the Shared tab or a project's Automations panel is open.
  */
 export function useSharedScheduledTasks(enabled: boolean) {
   return useInfiniteQuery({
     queryKey: SHARED_SCHEDULED_TASKS_KEY,
-    queryFn: ({ pageParam }) => listSharedScheduledTasks(pageParam),
+    queryFn: ({ pageParam, signal }) => listSharedScheduledTasks(pageParam, signal),
     initialPageParam: null as string | null,
     getNextPageParam: (page) => page.nextCursor,
     enabled,
+    // A disabled observer would keep a refresh paging after the last reader leaves.
+    subscribed: enabled,
     staleTime: 30_000,
     refetchInterval: 60_000,
   });

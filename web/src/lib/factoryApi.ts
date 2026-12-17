@@ -1471,6 +1471,13 @@ export interface ProjectIdentity {
    * and the owner's agents see their values; everyone else gets these names only.
    */
   owner_set?: string[];
+  /**
+   * Whether the role's agent is the one the role was given — the copy of the
+   * project's default made at creation, whose id the role itself derives —
+   * rather than one its owner chose. Absent on older servers, where a set
+   * agent is always a choice.
+   */
+  agent_is_role_copy?: boolean;
   /** The role's own saved permission mode; null when it inherits one. */
   saved_permission_mode?: string | null;
   retired: { retired_at: number; reason: string } | null;
@@ -1508,6 +1515,25 @@ const IDENTITY_PAGE = 100;
 /** Change the project's mandate (Manager or owner, in person). */
 export function updateMandate(projectId: string, mandate: string): Promise<FactorySettings> {
   return send(projectPath(projectId, "/factory/settings"), "PATCH", { mandate });
+}
+
+/** Replace the projects whose Leads may read this board (owner only). */
+export async function setBoardReaders(
+  projectId: string,
+  readers: string[],
+): Promise<FactorySettings | null> {
+  const response = await authenticatedFetch(projectPath(projectId, "/factory/settings"), {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ board_readers: readers }),
+    // Replaying the whole list later could overwrite a newer edit from another device.
+    retryRateLimited: false,
+  });
+  if (!response.ok) throw await apiErrorFromResponse(response);
+  // A successful write without a settings snapshot needs a fresh read.
+  const body = await response.text();
+  const settings = body ? (JSON.parse(body) as FactorySettings | null) : null;
+  return settings?.stages && Array.isArray(settings.board_readers) ? settings : null;
 }
 
 /** Set the helper limit each role is asked to keep to (Manager or owner, in person). */
@@ -1780,6 +1806,8 @@ export function setHomeSpace(projectId: string, spaceId: string | null): Promise
 /** Files and ticket attachments share the project's authorized content endpoint. */
 export interface ProjectFile {
   id: string;
+  /** Older servers omit the revision and only support viewing. */
+  revision?: string;
   filename: string;
   title: string;
   description: string;
@@ -1942,6 +1970,19 @@ export function deleteProjectFileComment(
 ): Promise<unknown> {
   return request(filePath(projectId, fileId, `/comments/${encodeURIComponent(commentId)}`), {
     method: "DELETE",
+  });
+}
+
+export function saveProjectFileContent(
+  projectId: string,
+  fileId: string,
+  revision: string,
+  text: string,
+): Promise<ProjectFile> {
+  return request(filePath(projectId, fileId, "/content"), {
+    method: "PUT",
+    headers: { "If-Match": `"${revision}"` },
+    body: text,
   });
 }
 

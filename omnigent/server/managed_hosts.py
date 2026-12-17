@@ -686,11 +686,8 @@ class ManagedLaunch:
     # The scheduled-task run that began this launch, if one did. The tracker keeps one
     # entry per session, so that run tells its own launch from a later one by this.
     scheduled_run_id: str | None = None
-    # The host this launch started, as (host_id, workspace), once it runs with its
-    # armed token: from then on it can connect to any replica, so a shutdown that
-    # cancels the launch binds the session to it instead of failing the launch.
-    # Cleared when the launch starts tearing that host down.
-    handoff_host: tuple[str, str] | None = None
+    # Keep the exact sandbox generation for handoff or rollback during shutdown.
+    handoff_host: ManagedHostLaunch | None = None
     started_sandbox_id: str | None = None
 
 
@@ -5024,10 +5021,16 @@ async def _register_and_start_host(
                     f"managed host {host_id!r} changed while its sandbox was starting"
                 )
             record = updated
+        managed = ManagedHostLaunch(
+            host_id=host_id,
+            workspace=workspace,
+            sandbox_id=record.sandbox_id,
+            sandbox_provider=launcher.provider,
+        )
         # The host now runs with an armed token any replica can verify, so a shutdown
         # may hand this launch to it. Only a fresh host: a relaunch keeps its binding.
         if launch_state is not None and expected_host is None:
-            launch_state.handoff_host = (host_id, workspace)
+            launch_state.handoff_host = managed
         await _wait_for_host_online(host_store, host_id)
         startup_timer.log_online(host_id)
     except Exception as exc:
@@ -5119,12 +5122,7 @@ async def _register_and_start_host(
             status_code=502,
             detail=f"managed sandbox host startup failed: {message}",
         ) from exc
-    return ManagedHostLaunch(
-        host_id=host_id,
-        workspace=workspace,
-        sandbox_id=record.sandbox_id,
-        sandbox_provider=launcher.provider,
-    )
+    return managed
 
 
 async def _wait_for_host_online(
@@ -5278,6 +5276,7 @@ async def resume_managed_host(
     host_store: HostStore,
     config: ManagedSandboxDeployment | None,
     *,
+    session_id: str | None = None,
     repos: Sequence[RepoWorkspace] = (),
     force: bool = False,
     on_stage: SandboxStageObserver | None = None,
@@ -5314,6 +5313,7 @@ async def resume_managed_host(
     :param host_store: Persistent host registrations (cross-replica liveness).
     :param config: The deployment's managed-sandbox config, or ``None`` when
         the ``sandbox:`` section has been removed since launch.
+    :param session_id: Session requesting the wake, when known to the caller.
     :param repos: Recorded repositories to restore when an agent-sandbox wake
         recreates its Pod with ephemeral HOME. Existing clones are kept.
     :param force: Skip the DB-liveness no-op gate when the caller has local
@@ -5358,6 +5358,9 @@ async def resume_managed_host(
         launcher = _launcher_for_teardown(host, config)
         if launcher is None or not launcher.capabilities.resume_stopped or host.sandbox_id is None:
             return
+        set_session_id = getattr(launcher, "set_session_id", None)
+        if set_session_id is not None and session_id is not None:
+            set_session_id(session_id)
         # Agent-sandbox recreates its Pod and may lose HOME. Other resumable
         # providers retain their filesystem and do not need workspace prep.
         workspace_repos = repos if launcher.provider == "agent_sandbox" else ()
@@ -5688,6 +5691,9 @@ async def stop_archived_session_sandbox(
         launcher = _launcher_for_teardown(host, config)
         if launcher is None or not launcher.capabilities.resume_stopped:
             return False
+        set_session_id = getattr(launcher, "set_session_id", None)
+        if set_session_id is not None:
+            set_session_id(conv.id)
         configured = config.recorded(host.sandbox_provider).stop_on_archive
         # getattr: embedding deployments may inject duck-typed launchers.
         decide = getattr(launcher, "stop_when_archived", None)
