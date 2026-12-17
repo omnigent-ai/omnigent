@@ -265,7 +265,13 @@ class _RoleAgents:
             and previous.get("host_id") == proposed.get("host_id")
             and (mode is None or mode == previous.get("permission_mode"))
         ):
-            return
+            if mode is None:
+                return
+            # Pinning a model or disabling Smart Routing can make the harness concrete.
+            before = self._launch_settings(previous)
+            after = self._launch_settings(proposed)
+            if all(before.get(key) == after.get(key) for key in ("model", "cost_control")):
+                return
         harness, _ = self.launch(selected if isinstance(selected, str) else None, proposed, name)
         if mode is not None and harness is not None:
             role_create_permission_args(harness, mode)

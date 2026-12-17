@@ -4299,18 +4299,28 @@ async def test_default_agent_checks_modes_until_suppressed(
 
 
 @pytest.mark.parametrize(
-    ("stored_overrides", "proposed_overrides", "expected_harness"),
+    ("stored_overrides", "proposed_overrides", "expected_harness", "rejected_edit"),
     [
-        ({}, {"harness": "auto"}, None),
-        ({"harness": "auto"}, {"harness": "auto", "permission_mode": "plan"}, None),
-        ({}, {"cost_control": "on", "permission_mode": "plan"}, None),
+        ({}, {"harness": "auto"}, None, None),
+        ({"harness": "auto"}, {"harness": "auto", "permission_mode": "plan"}, None, None),
+        ({}, {"cost_control": "on", "permission_mode": "plan"}, None, None),
         (
             {},
             {"cost_control": "on", "harness": "codex-native", "permission_mode": "read-only"},
             "codex-native",
+            None,
         ),
+        ({}, {"cost_control": "on", "permission_mode": "plan"}, None, {"cost_control": "off"}),
+        ({}, {"cost_control": "on", "permission_mode": "plan"}, None, {"model": "example-model"}),
     ],
-    ids=["save-smart-routing", "change-mode-with-smart-routing", "spec-auto", "pinned-harness"],
+    ids=[
+        "save-smart-routing",
+        "change-mode-with-smart-routing",
+        "spec-auto",
+        "pinned-harness",
+        "turn-off-cost-control",
+        "pin-model",
+    ],
 )
 async def test_smart_routing_role_settings_wait_for_a_concrete_harness(
     client_for: Any,
@@ -4318,15 +4328,17 @@ async def test_smart_routing_role_settings_wait_for_a_concrete_harness(
     stored_overrides: dict[str, Any],
     proposed_overrides: dict[str, Any],
     expected_harness: str | None,
+    rejected_edit: dict[str, str] | None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     agent_id = NATIVE_AGENT_ID
     if "cost_control" in proposed_overrides:
         agent_id = uuid.uuid4().hex
+        harness = "codex-native" if rejected_edit else "claude-native"
         monkeypatch.setitem(
             AGENT_SPECS,
             agent_id,
-            ("routing-agent", "harness: claude-native\n    smart_routing_harness: auto"),
+            ("routing-agent", f"harness: {harness}\n    smart_routing_harness: auto"),
         )
     client = client_for("factory")
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
@@ -4360,6 +4372,16 @@ async def test_smart_routing_role_settings_wait_for_a_concrete_harness(
         else:
             assert view["effective_permission_mode"] == "read-only"
             assert "read-only" in view["available_permission_modes"]
+
+    if rejected_edit:
+        rejected = await client.patch(
+            f"/v1/projects/{project_id}/identities/{identity_id}",
+            json={"session_overrides": {**proposed_overrides, **rejected_edit}},
+            headers=HEADERS,
+        )
+        assert rejected.status_code == 400 and "codex-native" in rejected.text, rejected.text
+        stored = identities.get_identity(project_id, identity_id)
+        assert stored is not None and stored.session_overrides == proposed_overrides
 
 
 @pytest.mark.parametrize(
