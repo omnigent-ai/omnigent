@@ -21,7 +21,11 @@ from fastapi import FastAPI
 
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
 from omnigent.factory.runtime import FactoryRuntime
-from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
+from omnigent.runner.identity import (
+    ORCHESTRATION_SOURCE_HEADER,
+    RUNNER_TUNNEL_TOKEN_HEADER,
+    token_bound_runner_id,
+)
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, UnifiedAuthProvider
@@ -353,3 +357,196 @@ async def test_info_advertises_scope_only_while_the_flag_is_on(
     scoped_app.state.feature_flags = resolve_feature_flags({FEATURES_ENV_VAR: "memory"})
 
     assert (await client.get("/v1/info")).json()["memory_scope"] is False
+
+
+# ── Single-user server (auth_provider=None) ─────────────────────────────────
+
+
+@pytest.fixture
+def single_user_app(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    spy_store: SpyMemoryStore,
+) -> FastAPI:
+    """A default local OSS server with no sign-in provider and no permission store."""
+    monkeypatch.setenv("OMNIGENT_ADMIN_CREDENTIALS_PATH", str(tmp_path / "admin-credentials"))
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    return create_app(
+        agent_store=SqlAlchemyAgentStore(db_uri),
+        file_store=SqlAlchemyFileStore(db_uri),
+        conversation_store=SqlAlchemyConversationStore(db_uri),
+        artifact_store=artifact_store,
+        agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
+        permission_store=None,
+        project_store=SqlAlchemyProjectStore(db_uri),
+        auth_provider=None,
+        host_store=HostStore(db_uri),
+        memory_store=spy_store,
+        feature_flags=resolve_feature_flags({FEATURES_ENV_VAR: "memory,factory_memory,factory"}),
+    )
+
+
+@pytest_asyncio.fixture
+async def single_user_client(single_user_app: FastAPI) -> AsyncIterator[httpx.AsyncClient]:
+    transport = httpx.ASGITransport(app=single_user_app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
+        yield http
+
+
+def _single_user_project(db_uri: str, factory: FactoryRuntime) -> str:
+    project = SqlAlchemyProjectStore(db_uri).create(
+        uuid.uuid4().hex, f"Local {uuid.uuid4().hex[:6]}", None, None
+    )
+    factory.settings.update(project.id, actor_user_id=None, changes={"enabled": True})
+    return project.id
+
+
+def _single_user_role_session(
+    db_uri: str, project_id: str, identity_id: str, *, runner_token: str = _RUNNER_BINDING_TOKEN
+) -> str:
+    conversations = SqlAlchemyConversationStore(db_uri)
+    session = conversations.create_conversation(
+        title="Local Role Session",
+        agent_id=_agent(db_uri),
+        project_id=project_id,
+        labels={PROJECT_IDENTITY_LABEL_KEY: identity_id},
+    )
+    assert conversations.set_runner_id(session.id, token_bound_runner_id(runner_token)) is True
+    assert SqlAlchemyProjectIdentityStore(db_uri).set_active_session(
+        project_id, identity_id, session.id
+    )
+    return session.id
+
+
+def _single_user_headers(
+    session_id: str, runner_token: str | None = _RUNNER_BINDING_TOKEN
+) -> dict[str, str]:
+    headers = {ORCHESTRATION_SOURCE_HEADER: session_id}
+    if runner_token is not None:
+        headers[RUNNER_TUNNEL_TOKEN_HEADER] = runner_token
+    return headers
+
+
+async def test_single_user_lead_writes_and_reads_project_memory_and_non_lead_is_refused(
+    single_user_app: FastAPI,
+    single_user_client: httpx.AsyncClient,
+    db_uri: str,
+    spy_store: SpyMemoryStore,
+) -> None:
+    factory = single_user_app.state.factory
+    assert isinstance(factory, FactoryRuntime)
+    project_id = _single_user_project(db_uri, factory)
+    reviewer = SqlAlchemyProjectIdentityStore(db_uri).create_identity(
+        project_id, actor_user_id=None, name="Reviewer"
+    )
+    lead_session = _single_user_role_session(db_uri, project_id, LEAD_IDENTITY_UUID)
+    reviewer_session = _single_user_role_session(db_uri, project_id, reviewer.id)
+
+    wrote = await _put(
+        single_user_client,
+        _single_user_headers(lead_session),
+        "/decisions/stack",
+        "SQLite",
+        "project",
+    )
+    assert wrote.status_code == 200, wrote.text
+
+    read = await single_user_client.get(
+        "/v1/memory/entry",
+        params={"path": "/decisions/stack", "scope": "project"},
+        headers=_single_user_headers(reviewer_session),
+    )
+    assert read.status_code == 200
+    assert read.json()["content"] == "SQLite"
+
+    # Non-Lead project write is refused with 403 and makes no store call.
+    spy_store.calls.clear()
+    refused = await _put(
+        single_user_client,
+        _single_user_headers(reviewer_session),
+        "/decisions/stack",
+        "No",
+        "project",
+    )
+    assert refused.status_code == 403
+    assert spy_store.calls == []
+
+
+async def test_single_user_refuses_missing_wrong_or_mismatched_runner_token_and_archived_session(
+    single_user_app: FastAPI,
+    single_user_client: httpx.AsyncClient,
+    db_uri: str,
+    spy_store: SpyMemoryStore,
+) -> None:
+    factory = single_user_app.state.factory
+    assert isinstance(factory, FactoryRuntime)
+    project_id = _single_user_project(db_uri, factory)
+    lead_session = _single_user_role_session(db_uri, project_id, LEAD_IDENTITY_UUID)
+    other_role = SqlAlchemyProjectIdentityStore(db_uri).create_identity(
+        project_id, actor_user_id=None, name="Other"
+    )
+    other_session = _single_user_role_session(
+        db_uri, project_id, other_role.id, runner_token="other-runner-token"
+    )
+
+    spy_store.calls.clear()
+    # Missing session header.
+    assert (
+        await _put(
+            single_user_client,
+            {RUNNER_TUNNEL_TOKEN_HEADER: _RUNNER_BINDING_TOKEN},
+            "/decisions/a",
+            "x",
+            "project",
+        )
+    ).status_code == 403
+    # Missing runner token.
+    assert (
+        await _put(
+            single_user_client,
+            _single_user_headers(lead_session, runner_token=None),
+            "/decisions/a",
+            "x",
+            "project",
+        )
+    ).status_code == 403
+    # Wrong runner token.
+    assert (
+        await _put(
+            single_user_client,
+            _single_user_headers(lead_session, runner_token="wrong-token"),
+            "/decisions/a",
+            "x",
+            "project",
+        )
+    ).status_code == 403
+    # Header naming another session bound to a different runner.
+    assert (
+        await single_user_client.get(
+            "/v1/memory/entries",
+            params={"scope": "project"},
+            headers=_single_user_headers(other_session, runner_token=_RUNNER_BINDING_TOKEN),
+        )
+    ).status_code == 403
+    # Archived session is refused.
+    assert SqlAlchemyConversationStore(db_uri).update_conversation(lead_session, archived=True)
+    assert (
+        await single_user_client.get(
+            "/v1/memory/entries",
+            params={"scope": "project"},
+            headers=_single_user_headers(lead_session),
+        )
+    ).status_code == 403
+    assert spy_store.calls == []
+
+
+async def test_single_user_unscoped_memory_is_unchanged(
+    single_user_client: httpx.AsyncClient,
+) -> None:
+    wrote = await _put(single_user_client, {}, "/notes/local", "local note")
+    assert wrote.status_code == 200, wrote.text
+    got = await single_user_client.get("/v1/memory/entry", params={"path": "/notes/local"})
+    assert got.status_code == 200
+    assert got.json()["content"] == "local note"

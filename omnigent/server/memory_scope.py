@@ -13,14 +13,24 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from omnigent.db.db_models import normalize_uuid
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.agent_rules import resolved_agent
+from omnigent.server.session_orchestration import (
+    require_bound_runner,
+    require_private_bound_source,
+)
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY, Conversation
 from omnigent.stores.memory_store import ACTOR_TYPE_AGENT, ACTOR_TYPE_PROJECT, MemoryActor
+from omnigent.util.session_lifecycle import is_session_closed
 
 if TYPE_CHECKING:
+    from fastapi import Request
+
     from omnigent.factory.identities import ProjectIdentity
     from omnigent.factory.runtime import FactoryRuntime
+    from omnigent.stores.conversation_store import ConversationStore
+    from omnigent.stores.permission_store import PermissionStore
 
 MEMORY_SCOPE_AGENT = ACTOR_TYPE_AGENT
 MEMORY_SCOPE_PROJECT = ACTOR_TYPE_PROJECT
@@ -40,6 +50,82 @@ def parse_memory_scope(raw: str) -> str:
     raise OmnigentError(
         "scope must be 'agent' or 'project' when set", code=ErrorCode.INVALID_INPUT
     )
+
+
+def verified_memory_source(
+    request: Request,
+    user_id: str | None,
+    session_id: str,
+    *,
+    conversations: ConversationStore | None,
+    permissions: PermissionStore | None,
+    factory: FactoryRuntime | None,
+) -> Conversation:
+    """
+    Resolve *session_id* as a verified, runner-bound, owner-private Factory memory caller.
+
+    Multi-user requests (``user_id`` set) delegate to
+    :func:`~omnigent.server.session_orchestration.require_private_bound_source`
+    with ``owner_private=True`` and additionally reject projects where
+    :meth:`~omnigent.factory.runtime.FactoryRuntime.shares_input` holds.
+    Single-user requests (``user_id is None``) load the session, refuse missing,
+    archived or closed sessions, enforce the same runner-token binding via
+    :func:`~omnigent.server.session_orchestration.require_bound_runner`, and
+    reject projects with other editors.
+
+    :raises OmnigentError: ``FORBIDDEN`` on any missing prerequisite or failed check.
+    """
+    if factory is None or conversations is None or not session_id.strip():
+        raise OmnigentError(
+            "Factory memory scopes need a Factory role's session", code=ErrorCode.FORBIDDEN
+        )
+    if user_id is not None:
+        if permissions is None:
+            raise OmnigentError(
+                "Memory tool calls need session permissions on this server",
+                code=ErrorCode.FORBIDDEN,
+            )
+        source = require_private_bound_source(
+            request,
+            user_id,
+            conversations,
+            permissions,
+            session_id=session_id,
+            owner_private=True,
+        )
+        if factory.shares_input(user_id, source):
+            raise OmnigentError(
+                "Sessions shared with edit access cannot use Factory memory",
+                code=ErrorCode.FORBIDDEN,
+            )
+        return source
+
+    normalized = normalize_uuid(session_id.strip())
+    source = conversations.get_conversation(normalized) if normalized else None
+    if source is None:
+        raise OmnigentError("Session is not owned or available", code=ErrorCode.FORBIDDEN)
+    current: Conversation | None = source
+    seen: set[str] = set()
+    while current is not None and current.id not in seen and len(seen) < 32:
+        if current.archived or is_session_closed(current.labels, current.title):
+            raise OmnigentError(
+                f"Session {session_id} is closed or archived", code=ErrorCode.FORBIDDEN
+            )
+        seen.add(current.id)
+        current = (
+            conversations.get_conversation(current.parent_conversation_id)
+            if current.parent_conversation_id is not None
+            else None
+        )
+    require_bound_runner(request, source)
+    if source.project_id is not None:
+        project = factory.project(source.project_id)
+        if project is not None and factory.project_has_other_editors(project):
+            raise OmnigentError(
+                "Sessions shared with edit access cannot use Factory memory",
+                code=ErrorCode.FORBIDDEN,
+            )
+    return source
 
 
 def factory_memory_actor(

@@ -24,10 +24,14 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.feature_flags import Feature
-from omnigent.server.memory_scope import factory_memory_actor, parse_memory_scope
+from omnigent.server.memory_scope import (
+    factory_memory_actor,
+    parse_memory_scope,
+    verified_memory_source,
+)
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.session_orchestration import require_private_bound_source
-from omnigent.stores.conversation_store import Conversation, ConversationStore
+from omnigent.stores.conversation_store import ConversationStore
 from omnigent.stores.memory_store import (
     ACTOR_TYPE_USER,
     DEFAULT_PAGE_SIZE,
@@ -235,33 +239,44 @@ def create_memory_router(
         ):
             raise OmnigentError("Factory memory is disabled", code=ErrorCode.NOT_FOUND)
         user_id = require_user(request, auth_provider)
-        source: Conversation | None = None
-        if agent_call and user_id is not None:
-            # A tool call: the session must be the owner's and private, and the
-            # caller must be its bound runner. Without sharing state that cannot
-            # be checked, so the call is refused.
-            if permission_store is None:
-                raise OmnigentError(
-                    "Memory tool calls need session permissions on this server",
-                    code=ErrorCode.FORBIDDEN,
+        source_id = (request.headers.get(ORCHESTRATION_SOURCE_HEADER) or "").strip()
+        if scope is None:
+            if agent_call and user_id is not None:
+                # A tool call: the session must be the owner's and private, and the
+                # caller must be its bound runner. Without sharing state that cannot
+                # be checked, so the call is refused.
+                if permission_store is None:
+                    raise OmnigentError(
+                        "Memory tool calls need session permissions on this server",
+                        code=ErrorCode.FORBIDDEN,
+                    )
+                require_private_bound_source(
+                    request, user_id, conversation_store, permission_store, owner_private=True
                 )
-            source = require_private_bound_source(
-                request, user_id, conversation_store, permission_store, owner_private=True
-            )
+            if check_preference and user_settings_store is not None:
+                if not user_settings_store.get_managed_memory_enabled(user_id=user_id):
+                    raise OmnigentError(
+                        "Managed memory use is disabled in your settings",
+                        code=ErrorCode.FORBIDDEN,
+                    )
+            return actor_for_user(user_id)
+        checked_scope = parse_memory_scope(scope)
+        factory = getattr(request.app.state, "factory", None)
+        source = verified_memory_source(
+            request,
+            user_id,
+            source_id,
+            conversations=conversation_store,
+            permissions=permission_store,
+            factory=factory,
+        )
         if check_preference and user_settings_store is not None:
             if not user_settings_store.get_managed_memory_enabled(user_id=user_id):
                 raise OmnigentError(
                     "Managed memory use is disabled in your settings",
                     code=ErrorCode.FORBIDDEN,
                 )
-        if scope is None:
-            return actor_for_user(user_id)
-        checked_scope = parse_memory_scope(scope)
-        factory = getattr(request.app.state, "factory", None)
-        if factory is None or source is None:
-            raise OmnigentError(
-                "Factory memory scopes need a Factory role's session", code=ErrorCode.FORBIDDEN
-            )
+        assert factory is not None
         return factory_memory_actor(factory, source, checked_scope, writing=writing)
 
     @router.put("/memory/entry", response_model=MemoryEntryResponse)
