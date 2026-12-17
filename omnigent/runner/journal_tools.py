@@ -169,32 +169,51 @@ async def server_features_all_on(
 
 
 # Reads of ``/v1/info`` in flight per client, so callers that ask at once share one request.
-_server_info_reads: WeakKeyDictionary[httpx.AsyncClient, asyncio.Future[object]] = (
+_server_info_reads: WeakKeyDictionary[httpx.AsyncClient, asyncio.Future[httpx.Response]] = (
     WeakKeyDictionary()
 )
 
 
-async def _read_server_info_once(server_client: httpx.AsyncClient) -> object | None:
+def _finish_server_info_read(
+    server_client: httpx.AsyncClient, read: asyncio.Future[httpx.Response]
+) -> None:
+    if _server_info_reads.get(server_client) is read:
+        del _server_info_reads[server_client]
+    # Every waiter may have been cancelled; a failure nobody awaits is still handled here.
+    if not read.cancelled():
+        read.exception()
+
+
+async def read_server_info_response(
+    server_client: httpx.AsyncClient, *, timeout: float = 5.0
+) -> httpx.Response:
     """
     Read ``/v1/info``, sharing the request with any read already in flight.
+
+    The first caller's *timeout* applies to the shared request.
+
+    :returns: The response, whatever its status.
+    :raises httpx.HTTPError: When the request fails.
+    """
+    read = _server_info_reads.get(server_client)
+    if read is None:
+        # Capability discovery must not inherit a streaming client's unlimited read timeout.
+        read = asyncio.ensure_future(server_client.get("/v1/info", timeout=timeout))
+        _server_info_reads[server_client] = read
+        read.add_done_callback(lambda done: _finish_server_info_read(server_client, done))
+    # Shielded: one waiter's cancellation must not cancel the read the others share.
+    return await asyncio.shield(read)
+
+
+async def _read_server_info_once(server_client: httpx.AsyncClient) -> object | None:
+    """
+    Read the parsed ``/v1/info`` body through the shared request.
 
     :returns: The parsed body, or ``None`` when the server did not answer 200.
     :raises httpx.HTTPError: When the request fails.
     :raises ValueError: When the body is not JSON.
     """
-    pending = _server_info_reads.get(server_client)
-    if pending is not None:
-        # Shielded: one waiter's cancellation must not cancel the read the others share.
-        return await asyncio.shield(pending)
-    read: asyncio.Future[object] = asyncio.ensure_future(_fetch_server_info(server_client))
-    _server_info_reads[server_client] = read
-    read.add_done_callback(lambda _: _server_info_reads.pop(server_client, None))
-    return await asyncio.shield(read)
-
-
-async def _fetch_server_info(server_client: httpx.AsyncClient) -> object | None:
-    # Capability discovery must not inherit a streaming client's unlimited read timeout.
-    response = await server_client.get("/v1/info", timeout=5.0)
+    response = await read_server_info_response(server_client)
     if response.status_code != 200:
         return None
     return response.json()

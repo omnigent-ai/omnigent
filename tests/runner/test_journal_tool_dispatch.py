@@ -1236,3 +1236,39 @@ async def test_a_failed_shared_info_read_is_not_cached_for_later_callers() -> No
         assert await server_orchestrator_skills_enabled(client) == (False, False)
         assert await server_orchestrator_skills_enabled(client) == (True, True)
     assert len(requests) == 2
+
+
+async def test_a_shared_info_read_failing_after_all_waiters_cancel_is_handled() -> None:
+    """Cancelled waiters leave the request running; its later failure must be retrieved."""
+    import gc
+
+    from omnigent.runner.journal_tools import server_orchestrator_skills_enabled
+
+    release = asyncio.Event()
+    started = asyncio.Event()
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        started.set()
+        await release.wait()
+        raise httpx.ReadTimeout("slow", request=request)
+
+    loop = asyncio.get_running_loop()
+    unhandled: list[dict[str, Any]] = []
+    previous = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, context: unhandled.append(context))
+    try:
+        async with _client(respond) as client:
+            waiter = asyncio.create_task(server_orchestrator_skills_enabled(client))
+            await started.wait()
+            waiter.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiter
+            release.set()
+            for _ in range(5):
+                await asyncio.sleep(0)
+            gc.collect()
+            await asyncio.sleep(0)
+            assert not journal_tools._server_info_reads.get(client)
+    finally:
+        loop.set_exception_handler(previous)
+    assert unhandled == []

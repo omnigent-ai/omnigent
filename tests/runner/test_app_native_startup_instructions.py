@@ -320,21 +320,31 @@ async def test_startup_instructions_without_memory_are_unchanged(
     ) == _native_startup_instructions_from_spec(spec)
 
 
-async def test_prefetched_memory_guidance_is_awaited_instead_of_read_again() -> None:
-    """A launch that started the memory read early reuses it, once, in the same slot."""
-    from omnigent.runner.native import orchestration
+def _memory_spec() -> AgentSpec:
     from omnigent.spec.types import ToolGroupsConfig
 
-    spec = AgentSpec(
+    return AgentSpec(
         spec_version=1,
         name="claude_code",
         executor=ExecutorSpec(),
         tool_groups=ToolGroupsConfig(memory=True),
     )
-    requests: list[httpx.Request] = []
 
-    def respond(request: httpx.Request) -> httpx.Response:
+
+async def test_prefetched_memory_guidance_is_awaited_instead_of_read_again() -> None:
+    """Composition started while the prefetch is pending waits for it, with no second read."""
+    import asyncio
+
+    from omnigent.runner import tool_dispatch
+    from omnigent.runner.native import orchestration
+
+    spec = _memory_spec()
+    requests: list[httpx.Request] = []
+    release = asyncio.Event()
+
+    async def respond(request: httpx.Request) -> httpx.Response:
         requests.append(request)
+        await release.wait()
         if request.url.path == "/v1/info":
             return httpx.Response(200, json={"memory": True})
         return httpx.Response(
@@ -348,15 +358,50 @@ async def test_prefetched_memory_guidance_is_awaited_instead_of_read_again() -> 
             spec, client, "s1", workspace=None, memory_suppressed=False
         )
         assert task is not None
+        # The launch's own capability check runs while the prefetch is still pending.
+        has_memory = asyncio.create_task(tool_dispatch._server_has_memory(client))
+        compose = asyncio.create_task(
+            orchestration._native_startup_instructions(
+                spec, client, "s1", "launch note", memory_guidance_task=task
+            )
+        )
+        for _ in range(10):
+            await asyncio.sleep(0)
+        assert not compose.done()
+        assert [r.url.path for r in requests] == ["/v1/info"]
+        release.set()
+        text = await compose
+        assert await has_memory is True
         guidance = await task
         assert guidance is not None
-        requests_after_prefetch = len(requests)
-        text = await orchestration._native_startup_instructions(
-            spec, client, "s1", "launch note", memory_guidance_task=task
-        )
-        assert len(requests) == requests_after_prefetch
         assert text.index("launch note") < text.index(guidance)
         assert text.endswith(guidance)
+        assert [r.url.path for r in requests].count("/v1/info") == 1
+        assert [r.url.path for r in requests].count("/v1/memory/entries") == 3
+
+
+async def test_a_failed_launch_step_discards_the_unconsumed_memory_prefetch() -> None:
+    import asyncio
+
+    from omnigent.runner.native import orchestration
+
+    release = asyncio.Event()
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        await release.wait()
+        return httpx.Response(200, json={"memory": True, "entries": []})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), base_url="http://server.test"
+    ) as client:
+        task = orchestration._start_memory_guidance_prefetch(
+            _memory_spec(), client, "s1", workspace=None, memory_suppressed=False
+        )
+        assert task is not None
+        await asyncio.sleep(0)
+        await orchestration._discard_memory_guidance_prefetch(task)
+        assert task.cancelled()
+        await orchestration._discard_memory_guidance_prefetch(None)
 
 
 async def test_no_memory_prefetch_without_a_server_or_when_suppressed() -> None:
