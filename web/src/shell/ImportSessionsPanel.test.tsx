@@ -727,6 +727,31 @@ describe("ImportSessionsPanel import outcomes", () => {
     }
   });
 
+  it("shows an import_incomplete session's --force command as code, with no retry", async () => {
+    await runImport(
+      result({
+        failed: 1,
+        failures: [
+          failure({
+            externalSessionId: "sess-7",
+            source: "claude",
+            reason:
+              "This claude session's earlier import did not finish. Run `omnigent import --harness claude --session sess-7 --force` to replace it.",
+            code: "import_incomplete",
+            retryable: false,
+          }),
+        ],
+      }),
+    );
+
+    const row = screen.getByTestId("import-failure-item");
+    expect(row.querySelector("code")).toHaveTextContent(
+      "omnigent import --harness claude --session sess-7 --force",
+    );
+    expect(row).not.toHaveTextContent("`");
+    expect(screen.queryByTestId("import-retry")).toBeNull();
+  });
+
   it("counts only retryable failures in the retry button", async () => {
     await runImport(
       result({

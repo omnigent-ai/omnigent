@@ -149,7 +149,7 @@ function ImportFailureRow({ failure }: { failure: ImportFailureRef }) {
       className="flex flex-col gap-0.5 text-sm text-muted-foreground"
       data-testid="import-failure-item"
     >
-      <span className="text-destructive">{failure.reason}</span>
+      <span className="text-destructive">{renderTextWithInlineCode(failure.reason)}</span>
       {(failure.externalSessionId !== null || harness !== null) && (
         <span className="font-mono text-xs">
           {[harness, failure.externalSessionId].filter((p) => p !== null).join(" · ")}
