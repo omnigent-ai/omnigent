@@ -10,6 +10,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import sys
+import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, replace
@@ -28,6 +30,10 @@ _MAX_TRACKED_PINGS = 8
 # A healthy peer's last frame can predate a local stall by up to one ping
 # interval (30 s), so a stall this close to the silence explains all of it.
 _LOCAL_STALL_SLACK_S = 35.0
+# A watchdog thread names what the loop thread runs once it is this overdue.
+_STALL_WATCH_INTERVAL_S = 1.0
+_STALL_CAPTURE_AFTER_S = 2.0
+_STALL_STACK_MAX_FRAMES = 12
 
 
 class TunnelKeepaliveSettings(TypedDict, total=False):
@@ -61,6 +67,8 @@ class TunnelDiagnosticAttrs(TunnelKeepaliveSettings, total=False):
     loop_lag_s: float | None
     loop_lag_max_s: float | None
     loop_lag_max_age_s: float | None
+    loop_stall_stack: str | None
+    loop_stall_stack_age_s: float | None
     send_duration_s: float | None
     send_duration_max_s: float | None
     send_duration_max_age_s: float | None
@@ -137,6 +145,32 @@ def silence_source(silent_s: float, attrs: TunnelDiagnosticAttrs) -> str:
     return "peer"
 
 
+def stall_stack_for_lag(attrs: TunnelDiagnosticAttrs) -> str | None:
+    """Return the stack captured during the stall that ``loop_lag_s`` measured.
+
+    :param attrs: A :meth:`TunnelDiagnostics.snapshot`.
+    :returns: e.g. ``"pkg.mod:blocking_call:12 < asyncio.events:_run:89"``
+        (innermost first), or ``None`` when the latest capture predates that stall.
+    """
+    stack = attrs.get("loop_stall_stack")
+    age = attrs.get("loop_stall_stack_age_s")
+    lag = attrs.get("loop_lag_s")
+    if stack is None or age is None or lag is None or age > lag:
+        return None
+    return stack
+
+
+def _frame_summary(thread_id: int) -> str | None:
+    """Name a thread's innermost Python frames as ``module:function:line``."""
+    frame = sys._current_frames().get(thread_id)
+    names: list[str] = []
+    while frame is not None and len(names) < _STALL_STACK_MAX_FRAMES:
+        module = frame.f_globals.get("__name__", "?")
+        names.append(f"{module}:{frame.f_code.co_name}:{frame.f_lineno}")
+        frame = frame.f_back
+    return " < ".join(names) or None
+
+
 def _rounded(value: float | None) -> float | None:
     return None if value is None else round(value, 3)
 
@@ -179,6 +213,8 @@ class TunnelDiagnostics:
         self._ping_samples_dropped = 0
         self._loop_due_at: float | None = None
         self._sampler_failed = False
+        self._stall_stack: str | None = None
+        self._stall_stack_at: float | None = None
         self._report: Callable[[], None] | None = None
         self._next_report_at = 0.0
         self._frozen: TunnelDiagnosticAttrs | None = None
@@ -190,18 +226,35 @@ class TunnelDiagnostics:
 
     @contextlib.asynccontextmanager
     async def monitoring(
-        self, report: Callable[[], None], *, connection_id: str | None = None
+        self,
+        report: Callable[[], None],
+        *,
+        connection_id: str | None = None,
+        watch_stalls: bool = False,
     ) -> AsyncIterator[None]:
-        """Sample scheduling delays and report slow operations at most once/minute."""
+        """Sample scheduling delays and report slow operations at most once/minute.
+
+        :param watch_stalls: Also run a thread that names the frame blocking the
+            loop. Meant for a process's single tunnel, not per-connection servers.
+        """
         self._report = report
         self._loop_due_at = self._clock() + _SAMPLE_INTERVAL_S
         task = asyncio.create_task(self._monitor(connection_id), name="tunnel-diagnostics")
+        stop_watching = threading.Event()
+        if watch_stalls:
+            threading.Thread(
+                target=self._watch_for_stalls,
+                args=(threading.get_ident(), stop_watching),
+                name="tunnel-stall-watchdog",
+                daemon=True,
+            ).start()
         try:
             yield
         finally:
             try:
                 self.freeze()
             finally:
+                stop_watching.set()
                 task.cancel()
                 self._loop_due_at = None
                 self._report = None
@@ -232,6 +285,25 @@ class TunnelDiagnostics:
                         }
                     },
                 )
+
+    def _watch_for_stalls(self, loop_thread_id: int, stop: threading.Event) -> None:
+        """Capture the loop thread's stack once per stall, while it is still blocked.
+
+        The sampler only measures a stall after the loop resumes, when the
+        blocking frame is gone. A blocker that holds the GIL also starves this
+        thread, so a long lag with no captured stack points at native code.
+        """
+        captured_for: float | None = None
+        while not stop.wait(_STALL_WATCH_INTERVAL_S):
+            due_at = self._loop_due_at
+            if due_at is None or due_at == captured_for:
+                continue
+            if self._clock() - due_at < _STALL_CAPTURE_AFTER_S:
+                continue
+            captured_for = due_at
+            with contextlib.suppress(Exception):
+                self._stall_stack = _frame_summary(loop_thread_id)
+                self._stall_stack_at = self._clock()
 
     def _maybe_report(self, now: float) -> None:
         if self._report is not None and self._frozen is None and now >= self._next_report_at:
@@ -362,6 +434,8 @@ class TunnelDiagnostics:
             ("app_ping_rtt", self._ping_rtt),
         ):
             attrs.update(timing.attributes(name, now))
+        attrs["loop_stall_stack"] = self._stall_stack
+        attrs["loop_stall_stack_age_s"] = _age(now, self._stall_stack_at)
         for name in (
             "last_received_frame",
             "last_sent_frame",

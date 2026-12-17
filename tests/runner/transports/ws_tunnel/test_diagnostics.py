@@ -15,6 +15,7 @@ from omnigent.runner.transports.ws_tunnel.diagnostics import (
     TunnelDiagnosticAttrs,
     TunnelDiagnostics,
     silence_source,
+    stall_stack_for_lag,
 )
 from tests.budgets import budget
 
@@ -344,3 +345,44 @@ def test_silence_source_blames_a_local_stall_only_when_it_covers_the_silence(
     """A tunnel timeout is a local fault only when this loop was stalled for it."""
     attrs = cast(TunnelDiagnosticAttrs, {"loop_lag_s": loop_lag_s})
     assert silence_source(silent_s, attrs) == expected
+
+
+def _blocking_call_under_test() -> None:
+    time.sleep(0.4)
+
+
+async def test_stall_report_names_the_frame_that_blocked_the_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The watchdog captures the loop thread's frame while it is still blocked."""
+    monkeypatch.setattr(diagnostics_module, "_SAMPLE_INTERVAL_S", 0.05)
+    monkeypatch.setattr(diagnostics_module, "_SLOW_OPERATION_S", 0.1)
+    monkeypatch.setattr(diagnostics_module, "_STALL_WATCH_INTERVAL_S", 0.02)
+    monkeypatch.setattr(diagnostics_module, "_STALL_CAPTURE_AFTER_S", 0.1)
+    diagnostics = TunnelDiagnostics()
+    reports: list[TunnelDiagnosticAttrs] = []
+    async with diagnostics.monitoring(
+        lambda: reports.append(diagnostics.snapshot()), watch_stalls=True
+    ):
+        await asyncio.sleep(0.06)
+        _blocking_call_under_test()
+        await asyncio.sleep(0.1)
+    assert len(reports) == 1
+    stack = stall_stack_for_lag(reports[0])
+    assert stack is not None
+    assert stack.startswith(f"{__name__}:_blocking_call_under_test:")
+
+
+@pytest.mark.parametrize(
+    ("age_s", "lag_s", "expected"),
+    [(1.0, 3.0, "mod:f:1"), (5.0, 3.0, None), (None, 3.0, None), (1.0, None, None)],
+)
+def test_stall_stack_is_reported_only_for_the_measured_stall(
+    age_s: float | None, lag_s: float | None, expected: str | None
+) -> None:
+    """A stack captured before the measured stall does not explain it."""
+    attrs = cast(
+        TunnelDiagnosticAttrs,
+        {"loop_stall_stack": "mod:f:1", "loop_stall_stack_age_s": age_s, "loop_lag_s": lag_s},
+    )
+    assert stall_stack_for_lag(attrs) == expected

@@ -256,7 +256,7 @@ from omnigent.runner.identity import (
     runner_sign_in_is_pending,
     token_bound_runner_id,
 )
-from omnigent.runner.transports.ws_tunnel.diagnostics import TunnelDiagnostics
+from omnigent.runner.transports.ws_tunnel.diagnostics import TunnelDiagnostics, stall_stack_for_lag
 from omnigent.runner.transports.ws_tunnel.frames import (
     PingFrame,
     PongFrame,
@@ -6483,20 +6483,25 @@ class HostProcess:
         self._tunnel_diagnostics = (ws, diagnostics)
 
         def report_diagnostics() -> None:
+            snapshot = diagnostics.snapshot()
+            stall_stack = stall_stack_for_lag(snapshot)
             _logger.warning(
-                "Host tunnel scheduling or send delay",
+                "Host tunnel scheduling or send delay%s",
+                f"; event loop was blocked in {stall_stack}" if stall_stack else "",
                 extra=debug_event(
                     "host_tunnel_health",
                     host_id=self._identity.host_id,
                     connection_id=connection_id,
                     connection_age_s=round(time.monotonic() - connected_at, 3),
-                    **diagnostics.snapshot(),
+                    **snapshot,
                 ),
             )
 
         disconnect_error: BaseException | None = None
         try:
-            async with diagnostics.monitoring(report_diagnostics, connection_id=connection_id):
+            async with diagnostics.monitoring(
+                report_diagnostics, connection_id=connection_id, watch_stalls=True
+            ):
                 self._start_owner_lookup(headers)
                 _logger.info(
                     "Host tunnel connected",
