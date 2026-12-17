@@ -942,6 +942,13 @@ def _fetch_labels(
     """
     if keys == ():
         return {}
+    with query_name_scope("omnigent.conversation_store.select_conversation_labels"):
+        return _read_label_values(session, conversation_id, keys)
+
+
+def _read_label_values(
+    session: Session, conversation_id: str, keys: tuple[str, ...] | None
+) -> dict[str, str]:
     params: dict[str, Any] = {
         "workspace_id": current_workspace_id(),
         "conversation_id": conversation_id,
@@ -950,8 +957,7 @@ def _fetch_labels(
     if keys is not None:
         statement = _SELECT_LABELS_WITH_KEYS
         params["keys"] = list(keys)
-    with query_name_scope("omnigent.conversation_store.select_conversation_labels"):
-        rows = session.execute(statement, params).tuples().all()
+    rows = session.execute(statement, params).tuples().all()
     return {key: value for key, value in rows if not key.startswith(RECOVERY_LABEL_PREFIX)}
 
 
@@ -1003,6 +1009,21 @@ def _leave_family(session: Session, family_id: str, member_ids: list[str]) -> No
         .values(family_id=None)
         .execution_options(synchronize_session=False)
     )
+
+
+def _read_conversation_batch(
+    session: Session,
+    ids: list[str],
+    single: Select[Any],
+    multiple: Select[Any],
+) -> Sequence[Row[Any]]:
+    """Avoid expanding an IN parameter for a single session."""
+    workspace_id = current_workspace_id()
+    if len(ids) == 1:
+        return session.execute(
+            single, {"workspace_id": workspace_id, "conversation_id": ids[0]}
+        ).all()
+    return session.execute(multiple, {"workspace_id": workspace_id, "conversation_ids": ids}).all()
 
 
 def _fetch_labels_bulk(
@@ -2206,10 +2227,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         self, conversation_ids: list[str], *, label_keys: tuple[str, ...] | None = None
     ) -> dict[str, Conversation]:
         """
-        Bulk variant of :meth:`get_conversation` — one ``SELECT ... WHERE
-        id IN (...)`` for the rows plus one batched label query, so the
-        watch-set rescan costs a constant number of round-trips instead
-        of one per id. Missing ids are omitted from the result.
+        Bulk variant of :meth:`get_conversation`. One query each for the rows,
+        labels and metadata keeps the watch-set rescan at a constant number
+        of round-trips. Missing ids are omitted from the result.
 
         :param conversation_ids: Conversation ids to fetch,
             e.g. ``["conv_abc123", "conv_def456"]``. Duplicates are
@@ -2220,23 +2240,26 @@ class SqlAlchemyConversationStore(ConversationStore):
         """
         if not conversation_ids:
             return {}
-        workspace_id = current_workspace_id()
         with self._conv_session("get_conversations") as session:
-            rows = session.execute(
+            rows = _read_conversation_batch(
+                session,
+                list(set(conversation_ids)),
+                _SELECT_CONVERSATION_ROW,
                 _SELECT_CONVERSATION_ROWS,
-                {"workspace_id": workspace_id, "conversation_ids": list(set(conversation_ids))},
-            ).all()
-            # Batch the labels in the same session so the bulk fetch sees a
-            # consistent snapshot and avoids the per-row label fan-out that
-            # get_conversation incurs.
-            labels_by_conv = _fetch_labels_bulk(session, [row.id for row in rows], keys=label_keys)
+            )
+            row_ids = [row.id for row in rows]
+            # A single row already tells us the id of every label. Explicit key
+            # lists retain the bulk reader's opt-in to the automatic expiry label.
+            if len(row_ids) == 1 and label_keys is None:
+                labels_by_conv = {row_ids[0]: _read_label_values(session, row_ids[0], None)}
+            else:
+                labels_by_conv = _fetch_labels_bulk(session, row_ids, keys=label_keys)
         meta_rows: Sequence[Any] = []
         if rows:
             with self._session("get_conversations") as meta_sess:
-                meta_rows = meta_sess.execute(
-                    _SELECT_METADATA_ROWS,
-                    {"workspace_id": workspace_id, "conversation_ids": [row.id for row in rows]},
-                ).all()
+                meta_rows = _read_conversation_batch(
+                    meta_sess, row_ids, _SELECT_METADATA_ROW, _SELECT_METADATA_ROWS
+                )
         meta_by_id = {meta.id: meta for meta in meta_rows}
         # Core rows read by attribute like ORM rows, but have no deferred columns.
         return {

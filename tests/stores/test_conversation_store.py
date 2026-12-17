@@ -723,6 +723,29 @@ def test_get_conversations_bulk(
     assert EXPIRED_AUTOMATIC_LABEL not in ordinary[a.id].labels
     assert EXPIRED_AUTOMATIC_LABEL in explicit[a.id].labels
     assert EXPIRED_AUTOMATIC_LABEL not in explicit[b.id].labels
+    assert conversation_store.get_conversations([a.id], label_keys=(EXPIRED_AUTOMATIC_LABEL,)) == {
+        a.id: explicit[a.id]
+    }
+
+
+@pytest.mark.parametrize("store_fixture", ["conversation_store", "split_db_conversation_store"])
+def test_single_id_batch_reads_the_label_values_without_repeating_the_id(
+    request: pytest.FixtureRequest, store_fixture: str
+) -> None:
+    store: SqlAlchemyConversationStore = request.getfixturevalue(store_fixture)
+    labels = {f"key-{i}": str(i) for i in range(32)}
+    session = store.create_conversation(title="one", runner_id="one-runner", labels=labels)
+    record_expired_automatic(store, session.id, trigger=uuid.uuid4().hex, since=1)
+    with recorded_statements(engines=[store._conv_engine, store._engine]) as statements:
+        result = store.get_conversations([session.id, session.id])
+    assert result == {session.id: session}
+    assert result[session.id].labels == labels
+    reads = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
+    assert len(reads) == 3
+    [label_read] = [sql for sql in reads if "FROM conversation_labels" in sql]
+    projection = label_read.partition("FROM")[0].replace('"', "").replace("`", "")
+    assert re.findall(r"conversation_labels\.([a-z_]+)", projection) == ["key", "value"]
+    assert all(" IN (" not in sql for sql in reads)
 
 
 def test_get_conversations_empty_input_skips_query(
