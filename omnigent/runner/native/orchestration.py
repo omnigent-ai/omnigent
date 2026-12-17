@@ -3093,12 +3093,14 @@ async def _auto_create_pi_terminal(
     )
     if harness == "omp-native":
         # omp (oh-my-pi) speaks pi's RPC protocol; resolve its executable
-        # from OMNIGENT_OMP_PATH (fallback: ``omp`` on PATH) and skip the
-        # pi version floor — omp versions on its own clock.
-        import shutil as _shutil
+        # via the shared resolver (OMNIGENT_OMP_PATH override, PATH, then
+        # the global-install ladder) and skip the pi version floor — omp
+        # versions on its own clock. A missing CLI raises
+        # HARNESS_NOT_CONFIGURED with the OMNIGENT_OMP_PATH remedy, matching
+        # the codex-native harnesses instead of failing as a generic 500.
+        from omnigent.harnesses.omp_native.main import resolve_omp_executable
 
-        omp_cmd = os.environ.get("OMNIGENT_OMP_PATH", "").strip() or "omp"
-        pi_command = _shutil.which(omp_cmd) or omp_cmd
+        pi_command = resolve_omp_executable()
     else:
         pi_command = resolve_pi_executable()
         from omnigent.harnesses.pi_native.main import (
