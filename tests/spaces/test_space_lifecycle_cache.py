@@ -174,9 +174,7 @@ def test_a_creation_whose_write_passes_its_deadline_leaves_no_space(
 def test_a_create_that_fails_only_in_its_answer_leaves_the_space_it_made(
     spaces: Fixture, db_uri: str
 ) -> None:
-    # Every initialization step has landed, the draft too, and only the answer fails: the
-    # database refuses its permission read, the create's only statement. The space is not
-    # removed, as before, and reads back whole.
+    # A permission-read failure in the answer must leave the completed space intact.
     import sqlalchemy as sa
 
     from omnigent.db.utils import get_or_create_engine

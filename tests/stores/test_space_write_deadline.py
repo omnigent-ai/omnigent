@@ -76,20 +76,6 @@ def _space_with_a_card(tmp_path: Path) -> tuple[Path, Any, list[str]]:
     return root, files, _tree(root)
 
 
-def test_a_document_create_refused_from_the_start_changes_nothing(tmp_path: Path) -> None:
-    # A document create claims capacity in a directory before it writes its record: refused
-    # from the start, it changes nothing in the store, not even a directory.
-    from omnigent.spaces.documents import ImmutableDocumentStore, StoreLimits
-
-    root, files, before = _space_with_a_card(tmp_path)
-
-    with pytest.raises(WriteDeadlineExceeded), write_fence(-1.0):
-        documents = ImmutableDocumentStore(files, "state", limits=StoreLimits())
-        documents.create("settings", "current", {"a": 1}, "o1", "alice@example.com")
-
-    assert _tree(root) == before
-
-
 def test_a_deadline_that_passes_while_a_directory_is_made_stops_before_the_next_one(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

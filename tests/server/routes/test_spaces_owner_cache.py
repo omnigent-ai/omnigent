@@ -590,6 +590,37 @@ async def test_a_newly_acquired_space_is_served_uncached_until_its_grace_period_
         assert cached.json()["result"]["value"] == {"title": "v2"}
 
 
+async def test_a_rejected_catch_up_can_be_retried(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    offset = _shifted_clock(monkeypatch)
+    owner = _Ownership(True)
+    app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        space, base, record = await _published_record(client)
+        await _notified(owner.notify_acquired, space["id"])
+        offset[0] += 46
+        get = _rpc(space, "get", id=record["id"])
+        loop = asyncio.get_running_loop()
+        stopped = ThreadPoolExecutor(max_workers=1)
+        stopped.shutdown()
+        loop.set_default_executor(stopped)
+        try:
+            with pytest.raises(RuntimeError, match="cannot schedule new futures"):
+                await client.post(base, json=get, headers=_as(ALICE))
+        finally:
+            loop.set_default_executor(ThreadPoolExecutor())
+        assert _gate_bookkeeping(app)["catching_up"] == 0
+        assert _gate_bookkeeping(app)["acquired_at"] == 1
+        fetched = await client.post(base, json=get, headers=_as(ALICE))
+        assert fetched.status_code == 200, fetched.text
+        assert _gate_bookkeeping(app)["acquired_at"] == 0
+
+
 async def test_a_catch_up_cancelled_before_its_job_starts_still_releases_its_reservation(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -870,89 +901,87 @@ async def _reached(event: threading.Event, write: asyncio.Task) -> None:
     raise AssertionError("the write never reached the boundary")
 
 
-async def test_a_write_started_with_the_feature_off_bars_cached_serving_after_it_turns_on(
+@pytest.mark.parametrize(("transition", "operation"), [("enable", "replace"), ("grace", "rename")])
+async def test_uncached_write_spanning_cache_activation(
     stores: SimpleNamespace,
     tmp_path: Path,
     rollout_clock: list[float],
     monkeypatch: pytest.MonkeyPatch,
+    transition: str,
+    operation: str,
 ) -> None:
-    # The write is held before its record commit, the feature turns on, and a read runs. The
-    # commit then lands and the write is held again, after it, before the request finishes.
-    app = _app(stores, tmp_path, features="spaces")
-    on = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces,space_owner_cache"})
-    real_link = os.link
-    armed = {"on": False}
+    # Hold an uncached write on both sides of its filesystem commit. Eligibility changes
+    # during the first pause. No read may cache the old value while the write is pending.
+    owner = _Ownership(True)
+    enabled = "spaces,space_owner_cache"
+    features = "spaces" if transition == "enable" else enabled
+    app = _app(stores, tmp_path, features=features, ownership=owner)
     entered = threading.Event()
-    resume_commit = threading.Event()
+    resume = threading.Event()
     committed = threading.Event()
-    resume_after_commit = threading.Event()
+    finish = threading.Event()
+    rename = operation == "rename"
+    syscall = "replace" if rename else "link"
+    commit = getattr(os, syscall)
 
-    def held_link(source, target, *args, **kwargs):  # type: ignore[no-untyped-def]
-        if (
-            armed["on"]
-            and "/data/cards/" in posix_path(target)
-            and "/.creates/" not in posix_path(target)
-        ):
-            armed["on"] = False
-            entered.set()
-            resume_commit.wait(10)
-            result = real_link(source, target, *args, **kwargs)
-            committed.set()
-            resume_after_commit.wait(10)
-            return result
-        return real_link(source, target, *args, **kwargs)
+    def held_commit(source, target, *args, **kwargs):  # type: ignore[no-untyped-def]
+        path = posix_path(target)
+        matches = (
+            path.endswith("/space.json")
+            if rename
+            else ("/data/cards/" in path and "/.creates/" not in path)
+        )
+        if not matches or entered.is_set():
+            return commit(source, target, *args, **kwargs)
+        entered.set()
+        assert resume.wait(10)
+        result = commit(source, target, *args, **kwargs)
+        committed.set()
+        assert finish.wait(10)
+        return result
 
-    monkeypatch.setattr(os, "link", held_link)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
-        space = await _published(client)
-        base = f"/v1/spaces/{space['id']}/rpc"
-        created = await client.post(
-            base,
-            json=_rpc(space, "create", value={"title": "v1"}, operation_id="c1"),
-            headers=_as(ALICE),
-        )
-        record = created.json()["result"]
+        space, base, record = await _published_record(client)
+        metadata = f"/v1/spaces/{space['id']}"
+        if transition == "grace":
+            rollout_clock[0] += 301
+            await _notified(owner.notify_acquired, space["id"])
 
-        armed["on"] = True
-        write = asyncio.create_task(
-            client.post(
-                base,
-                json=_rpc(
-                    space,
-                    "replace",
-                    id=record["id"],
-                    if_version=record["version"],
-                    value={"title": "v2"},
-                    operation_id="r2",
-                ),
-                headers=_as(ALICE),
+        async def read() -> Any:
+            if rename:
+                return (await client.get(metadata, headers=_as(ALICE))).json()["name"]
+            result = await client.post(
+                base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
             )
+            return result.json()["result"]["value"]
+
+        monkeypatch.setattr(os, syscall, held_commit)
+        write = asyncio.create_task(
+            client.patch(metadata, json={"name": "Gamma"}, headers=_as(ALICE))
+            if rename
+            else _replace(client, space, record, record["version"], "v2", "r2")
         )
         try:
             await _reached(entered, write)
-            app.state.feature_flags = on
-            # The first read after the feature is on warms up; the second may cache the old value.
-            await client.post(base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE))
-            rollout_clock[0] += 301
-            before_commit = await client.post(
-                base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
-            )
-            resume_commit.set()
+            if transition == "enable":
+                app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": enabled})
+                await read()  # start the flag warm-up
+                rollout_clock[0] += 301
+            else:
+                rollout_clock[0] += 46
+            assert await read() == ("Board" if rename else {"title": "v1"})
+            resume.set()
             await _reached(committed, write)
-            after_commit = await client.post(
-                base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
-            )
-            resume_after_commit.set()
-            assert (await asyncio.wait_for(write, 10)).status_code == 200
+            expected = "Gamma" if rename else {"title": "v2"}
+            assert await read() == expected
         finally:
-            # Released on every path, so a failing test never leaves the write or the loop waiting.
-            resume_commit.set()
-            resume_after_commit.set()
-
-    assert before_commit.json()["result"]["value"] == {"title": "v1"}
-    assert after_commit.json()["result"]["value"] == {"title": "v2"}
+            resume.set()
+            finish.set()
+            response = await asyncio.wait_for(write, 10)
+        assert response.status_code == 200, response.text
+        assert await read() == expected
 
 
 async def test_a_read_during_a_fallback_write_held_at_commit_is_not_admitted_to_the_cache(
@@ -1847,67 +1876,6 @@ async def test_turning_the_cache_off_keeps_fencing_writes_through_the_drain(
         app.state.feature_flags = on
 
     assert readback.json()["result"]["value"] == {"title": "v3"}
-
-
-async def test_a_cached_read_never_admits_a_value_an_uncached_rename_is_still_replacing(
-    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # A rename runs uncached during the grace period and stalls after its commit. Reads during
-    # the stall must see the committed name, not a record the cache filled before the commit.
-
-    # Only the router's clock moves; the write deadline keeps real time.
-    offset = _shifted_clock(monkeypatch)
-    started = threading.Event()
-    commit_gate = threading.Event()
-    committed = threading.Event()
-    finish_gate = threading.Event()
-    real_replace = os.replace
-    armed = {"on": False}  # armed once the setup is done, just before the rename
-
-    def replace_in_steps(source, target, *args, **kwargs):  # type: ignore[no-untyped-def]
-        # The rename's metadata commit (the replace onto space.json): held before it, and again
-        # after it has committed, so the rename is still in flight while reads run.
-        if armed["on"] and posix_path(target).endswith("/space.json"):
-            armed["on"] = False
-            started.set()
-            commit_gate.wait(10)
-            result = real_replace(source, target, *args, **kwargs)
-            committed.set()
-            finish_gate.wait(10)
-            return result
-        return real_replace(source, target, *args, **kwargs)
-
-    monkeypatch.setattr(os, "replace", replace_in_steps)
-    owner = _Ownership(True)
-    app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://test"
-    ) as client:
-        space = await _published(client)
-        base = f"/v1/spaces/{space['id']}"
-        await _notified(owner.notify_acquired, space["id"])
-
-        armed["on"] = True
-        rename = asyncio.create_task(
-            client.patch(base, json={"name": "Gamma"}, headers=_as(ALICE))
-        )
-        try:
-            assert await asyncio.to_thread(started.wait, 10)
-            offset[0] += 46  # the grace period is over while the rename is still in flight
-            before_commit = await client.get(base, headers=_as(ALICE))
-            assert before_commit.json()["name"] == "Board"
-
-            commit_gate.set()
-            assert await asyncio.to_thread(committed.wait, 10)
-            after_commit = await client.get(base, headers=_as(ALICE))
-            assert after_commit.json()["name"] == "Gamma"
-        finally:
-            # Released and settled on every path, so a failed check leaves no rename waiting.
-            commit_gate.set()
-            finish_gate.set()
-            renamed = await rename
-        assert renamed.status_code == 200, renamed.text
-        assert (await client.get(base, headers=_as(ALICE))).json()["name"] == "Gamma"
 
 
 async def test_an_ownership_loss_during_a_drain_refuses_the_accepted_write(

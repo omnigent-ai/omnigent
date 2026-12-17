@@ -1053,7 +1053,8 @@ def create_spaces_router(
                 del catching_up[space_id]
             current = acquired_at.get(space_id)
             retired = current is not None and current[0] == generation
-            if retired:
+            # A failed drop releases the reservation but the next request must retry it.
+            if retired and error is None:
                 del acquired_at[space_id]
             if not done.done():
                 if error is not None:
@@ -1078,7 +1079,10 @@ def create_spaces_router(
             else:
                 _post(("caught_up", space_id, generation, done, None))
 
-        loop.run_in_executor(None, reset)
+        try:
+            loop.run_in_executor(None, reset)
+        except Exception as error:  # noqa: BLE001 - the executor rejected the job
+            _apply(("caught_up", space_id, generation, done, error))
         return done
 
     def _on_acquired(space_id: str) -> None:

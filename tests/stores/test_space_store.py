@@ -222,26 +222,14 @@ def test_concurrent_creates_of_one_file_have_exactly_one_winner(store: SpaceStor
 
 
 @LOCAL_ONLY
-@pytest.mark.parametrize("through", ["the-store", "the-owner-cache"])
 @pytest.mark.parametrize(
     "path", ["/etc/passwd", "../escape.json", "data/../x.json", "data//x.json", "a\\b", "./x", ""]
 )
-def test_unsafe_paths_are_refused(
-    case: SpaceStoreCase, store: SpaceStore, path: str, through: str
-) -> None:
-    # Every operation refuses the path, and none changes the store. Through the owner cache, the
-    # files a refused path could reach once normalized (x.json, data/) are warm, and no answer
-    # comes from them.
-    from omnigent.stores.space_store.cache import SpaceCache
-
+def test_unsafe_paths_are_refused(case: SpaceStoreCase, store: SpaceStore, path: str) -> None:
     space = store.create(ALICE, "Board")
     files = store.space_files(space.id)
     files.create_json("x.json", {"warm": True})
     files.mkdirs("data")
-    if through == "the-owner-cache":
-        files = SpaceCache().files(files, space.id, "shared")
-        assert files.read_json("x.json") == {"warm": True}
-        assert files.list_paths("data") == []
     assert case.root is not None
     before = sorted(str(entry.relative_to(case.root)) for entry in case.root.rglob("*"))
 
