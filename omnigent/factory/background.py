@@ -1,12 +1,20 @@
 """Deployment-provided principal scopes for Factory background content reads."""
 
+from __future__ import annotations
+
+import asyncio
 import sys
-from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import AbstractContextManager, asynccontextmanager, contextmanager, nullcontext
+from typing import TYPE_CHECKING
 
 from omnigent.db.account_authority import account_authority_scope
 from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.db.envelope import EnvelopeCipherUnavailableError, EnvelopeWorkspaceError
+
+if TYPE_CHECKING:
+    from omnigent.entities import Project
+    from omnigent.factory.runtime import FactoryRuntime
 
 OwnsProject = Callable[[str], bool]
 BackgroundScope = Callable[[int], AbstractContextManager[None]]
@@ -54,8 +62,18 @@ def background_scope(workspace_id: int) -> Iterator[None]:
             scope.__exit__(None, None, None)
 
 
-@contextmanager
-def project_background_scope(workspace_id: int, owner_id: str | None) -> Iterator[None]:
-    """Run in the project's workspace as its owner without loading an account generation."""
-    with background_scope(workspace_id), account_authority_scope(owner_id, None):
-        yield
+@asynccontextmanager
+async def project_background_scope(
+    runtime: FactoryRuntime, workspace_id: int, project_id: str
+) -> AsyncIterator[Project | None]:
+    """Refresh the project gate under the workspace principal, then bind its owner."""
+    with background_scope(workspace_id):
+        project = await asyncio.to_thread(runtime.project, project_id)
+        owner_id = project.user_id if project is not None else None
+        generation = (
+            await asyncio.to_thread(runtime.tickets.notification_owner_generation, owner_id)
+            if owner_id is not None
+            else None
+        )
+        with account_authority_scope(owner_id, generation):
+            yield project

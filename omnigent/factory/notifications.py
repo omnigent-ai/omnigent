@@ -785,25 +785,20 @@ class FactoryNotifications:
     async def _project_events(
         self, workspace_id: int, project_id: str, events: Sequence[PendingNotification]
     ) -> bool:
+        try:
+            async with project_background_scope(
+                self._runtime, workspace_id, project_id
+            ) as project:
+                if project is None:
+                    await self._settle_all(events, NOTIFICATION_SKIPPED)
+                    return False
+                return await self._scoped_project_events(project, events)
+        except BackgroundScopeUnavailableError:
+            _logger.warning("Background principal unavailable in workspace %d", workspace_id)
+        except EnvelopeCipherUnavailableError:
+            _logger.warning("Notification storage unavailable for project %s", project_id)
         with workspace_scope(workspace_id):
-            project = await asyncio.to_thread(
-                self._runtime.project, project_id, refresh_gate=False
-            )
-            if project is None:
-                await self._settle_all(events, NOTIFICATION_SKIPPED)
-                return False
-            try:
-                with project_background_scope(workspace_id, project.user_id):
-                    try:
-                        return await self._scoped_project_events(project, events)
-                    except EnvelopeCipherUnavailableError:
-                        _logger.warning(
-                            "Notification storage unavailable for project %s", project_id
-                        )
-                        return await self._expire_unopened(events)
-            except BackgroundScopeUnavailableError:
-                _logger.warning("Background principal unavailable in workspace %d", workspace_id)
-                return await self._expire_unopened(events)
+            return await self._expire_unopened(events)
 
     async def _expire_unopened(self, events: Sequence[PendingNotification]) -> bool:
         again = False

@@ -1690,8 +1690,11 @@ async def test_each_project_is_read_and_delivered_in_its_workspace_as_its_owner(
     assert set(decoded_workspaces) == {0, 7}
     delivered = {(turn.session_id, turn.workspace_id, turn.account) for turn in board.sent.turns}
     assert delivered == {(home_lead, 0, OWNER), (away_lead, 7, "away@example.com")}
+    # The initial project lookup warms the beta gate before owner-scoped delivery checks.
     assert set(board.flag_reads) == {
+        (OWNER, 0, None),
         (OWNER, 0, OWNER),
+        ("away@example.com", 7, None),
         ("away@example.com", 7, "away@example.com"),
     }
 
@@ -2317,6 +2320,44 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("hook, revoke", [(False, False), (True, False), (True, True)])
+async def test_poll_binds_owner_generation(board: _Board, hook: bool, revoke: bool) -> None:
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.server.accounts_store import SqlAlchemyAccountStore
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+
+    project = board.project()
+    lead = board.lead(project)
+    ticket = board.ticket(project)
+    board.comment(project, ticket, "Check the owner")
+    accounts = SqlAlchemyAccountStore(board.db_uri)
+    permissions = SqlAlchemyPermissionStore(board.db_uri)
+    owner = accounts.create_user_with_password(OWNER, "initial")
+    assert owner.account_generation is not None
+    rejected = []
+
+    async def deliver(*args, **kwargs):
+        if revoke:
+            accounts.update_password(OWNER, "rotated", revoke_sessions=True)
+        try:
+            permissions.validate_account_authority(OWNER)
+        except OmnigentError as error:
+            rejected.append(error.code)
+            raise
+        return await board.sent(*args, **kwargs)
+
+    worker = FactoryNotifications(
+        board.factory, deliver, owns_project=(lambda key: key == project.id) if hook else None
+    )
+    await worker.run_pass()
+    assert rejected == ([ErrorCode.UNAUTHORIZED] if revoke else [])
+    assert board.sent.to() == ([] if revoke else [lead])
+    assert board.states(project, ticket) == [
+        NOTIFICATION_PENDING if revoke else NOTIFICATION_QUEUED
+    ]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("throws", [False, True])
 async def test_project_owners_split_delivery(board: _Board, throws: bool) -> None:
     first, second = board.project("1" * 32), board.project("2" * 32)
@@ -2340,6 +2381,7 @@ async def test_project_owners_split_delivery(board: _Board, throws: bool) -> Non
     assert other.to() == [second_lead]
     assert checked == [first.id, second.id]
     assert sum("FROM projects " in sql for sql in statements) == 2  # immediate and digest
+    assert sum("FROM users " in sql for sql in statements) == 2
     replica = FactoryNotifications(
         board.factory, board.sent, owns_project=lambda key: key == first.id
     )
@@ -2372,6 +2414,7 @@ async def test_quiet_project_loss_and_gate(board: _Board) -> None:
 @pytest.mark.asyncio
 async def test_foreign_page_advances_without_retry(board: _Board, monkeypatch: pytest.MonkeyPatch):
     project = board.project()
+    board.lead(project)
     ticket = board.ticket(project)
     for text in ("one", "two"):
         board.comment(project, ticket, text)
@@ -2383,10 +2426,12 @@ async def test_foreign_page_advances_without_retry(board: _Board, monkeypatch: p
     worker = FactoryNotifications(board.factory, board.sent, owns_project=lambda _: False)
     assert not await worker.run_pass()
     assert worker._lane_cursors[0] is not None
+    assert board.states(project, ticket) == [NOTIFICATION_PENDING] * 2
+    assert board.sent.turns == []
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("digests, scans", [(False, 5), (True, 7)])
+@pytest.mark.parametrize("digests, scans", [(False, 5), (True, 7), (True, 0)])
 async def test_project_poll_skips_outbox_election(board, monkeypatch, digests, scans):
     interval = asyncio.get_running_loop().create_future()
 
@@ -2397,18 +2442,24 @@ async def test_project_poll_skips_outbox_election(board, monkeypatch, digests, s
     monkeypatch.setattr(
         notifications, "asyncio", SimpleNamespace(**(vars(asyncio) | {"sleep": sleep}))
     )
+    checked = []
     worker = FactoryNotifications(
         board.factory,
         board.sent,
-        owns_project=lambda _: True,
+        owns_project=lambda key: checked.append(key) or True,
         elect_scanner=lambda: True,
         batch_writes_enabled=lambda: digests,
     )
+    worker._defer_batch((0, "quiet", "input"))
     try:
         with recorded_statements(engines=[sa.Engine]) as statements:
-            worker.start(turn_end_enabled=lambda: True)
+            worker.start(turn_end_enabled=lambda: scans > 0)
             worker.wake()
             assert await asyncio.wait_for(interval, 5) == 60
+        if not scans:
+            assert statements == checked == []
+            return
+        assert checked == ["quiet"]
         assert sum("project_ticket_events" in sql for sql in statements) == scans
         assert sum("beta_factory_queue" in sql for sql in statements) == (2 if digests else 0)
     finally:
@@ -2891,7 +2942,7 @@ async def test_background_provider_outage_isolated_and_aged_events_expire(
         assert await board.worker.run_pass()
     if phase in {"flag", "flag-handoff"}:
         assert (
-            sum(statement.lstrip().upper().startswith("SELECT") for statement in statements) == 8
+            sum(statement.lstrip().upper().startswith("SELECT") for statement in statements) == 9
         )
     with workspace_scope(7):
         assert board.states(project, ticket) == [pending_state]
