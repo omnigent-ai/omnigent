@@ -10,6 +10,7 @@ import {
   MessagesSquareIcon,
   MinimizeIcon,
   MonitorPlayIcon,
+  PencilIcon,
   PlusIcon,
   TerminalIcon,
   XIcon,
@@ -97,8 +98,8 @@ import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useQuery } from "@tanstack/react-query";
 import { authenticatedFetch } from "@/lib/identity";
 import { MobilePanelDrawer } from "./MobilePanelDrawer";
-import { useFloatingPanesShown } from "./useFloatingPanes";
-import { WorkspaceRailEdgeHandle, WorkspaceRailGutterHandle } from "./WorkspaceRailResizeHandle";
+import { InlineRenameInput } from "./InlineRenameInput";
+import { WorkspaceRailEdgeHandle } from "./WorkspaceRailResizeHandle";
 import { SUBAGENT_TAB_FALLBACK_LABEL, SubagentTabPane, useSubagentTabLabels } from "./SubagentTab";
 import { type SubagentPanelOpener, SubagentPanelOpenerContext } from "./subagentPanelOpener";
 import { SideChatPane } from "@/components/chat/SideChatPane";
@@ -107,6 +108,7 @@ import { useCanStartSideChat, useIsSessionOwner } from "@/hooks/usePermissions";
 import { supportsSideChat } from "@/lib/sideChat";
 import { startSideChat, stopSideChat } from "./sideChatLifecycle";
 import { subagentSessionIdFromTab } from "@/lib/subagentTabs";
+import { USER_SESSION_TITLE_MAX_CHARS } from "@/lib/sessionTitles";
 import { useSessionAgent } from "@/hooks/useAgents";
 import type { SessionLiveness } from "@/hooks/useSessionLiveness";
 import {
@@ -213,6 +215,15 @@ interface OpenTabCloseActions {
 }
 
 const NO_CLOSING_TERMINALS: readonly string[] = [];
+/** Frames a content-search focus request keeps trying before it gives up. */
+const SEARCH_FOCUS_FRAMES = 10;
+/** User actions that cancel a pending content-search focus request. */
+const SEARCH_FOCUS_ABANDON_EVENTS = ["pointerdown", "keydown", "focusin"] as const;
+
+/** Whether *event* is the content-search shortcut, Cmd/Ctrl+Shift+F. */
+function isContentSearchChord(event: globalThis.KeyboardEvent): boolean {
+  return event.code === "KeyF" && hasCommandModifier(event) && event.shiftKey && !event.altKey;
+}
 
 const OPEN_TAB_ACTIVE_CLASS =
   "bg-[color-mix(in_srgb,var(--muted-foreground)_15%,var(--card))] text-foreground";
@@ -224,16 +235,92 @@ const OPEN_TAB_INACTIVE_CLASS =
   "text-muted-foreground hover:bg-[color-mix(in_srgb,var(--muted-foreground)_15%,var(--card))] hover:text-foreground";
 
 /**
- * Right-click menu for an open tab (Close / Close other tabs / Close all tabs). Icon-only
- * tabs also get a tooltip naming them.
+ * Inline editor for a tab's name; a blank name restores the default label. `onDone`
+ * gets whether the edit ended from the keyboard (Enter or Escape).
+ */
+function SideChatNameInput({
+  label,
+  onRename,
+  onDone,
+  className,
+}: {
+  label: string;
+  onRename: (name: string) => void;
+  onDone: (fromKeyboard: boolean) => void;
+  className?: string;
+}) {
+  // Rekeying can change the live label without changing the user's draft.
+  const initialLabel = useRef(label).current;
+  return (
+    <InlineRenameInput
+      initialValue={initialLabel}
+      ariaLabel="Side chat name"
+      maxLength={USER_SESSION_TITLE_MAX_CHARS}
+      onCommit={(name, via) => {
+        if (name.trim() !== initialLabel) onRename(name);
+        onDone(via === "enter");
+      }}
+      onCancel={() => onDone(true)}
+      className={cn(
+        "min-w-0 rounded-sm bg-transparent px-1 text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring/60",
+        className,
+      )}
+    />
+  );
+}
+
+/**
+ * Whether a tab's name is being edited. An edit ended with Enter or Escape puts focus
+ * back on the tab, so tab shortcuts keep acting on the rail; a click away leaves it there.
+ */
+function useTabRename(onRenamingChange?: (renaming: boolean) => void) {
+  const [renaming, setRenaming] = useState(false);
+  const tabButtonRef = useRef<HTMLButtonElement>(null);
+  const refocusTab = useRef(false);
+  const renamingRef = useRef(false);
+  const notifyRef = useRef(onRenamingChange);
+  notifyRef.current = onRenamingChange;
+  useEffect(
+    () => () => {
+      if (renamingRef.current) notifyRef.current?.(false);
+    },
+    [],
+  );
+  useEffect(() => {
+    if (renaming || !refocusTab.current) return;
+    refocusTab.current = false;
+    tabButtonRef.current?.focus();
+  }, [renaming]);
+  return {
+    renaming,
+    tabButtonRef,
+    start: () => {
+      renamingRef.current = true;
+      notifyRef.current?.(true);
+      setRenaming(true);
+    },
+    finish: (fromKeyboard: boolean) => {
+      renamingRef.current = false;
+      notifyRef.current?.(false);
+      refocusTab.current = fromKeyboard;
+      setRenaming(false);
+    },
+  };
+}
+
+/**
+ * Right-click menu for an open tab (Rename when offered, Close / Close other tabs / Close
+ * all tabs). Icon-only tabs also get a tooltip naming them.
  */
 function OpenTabMenu({
   label,
   actions,
+  onRename,
   children,
 }: {
   label: string;
   actions: OpenTabCloseActions;
+  onRename?: () => void;
   children: ReactElement;
 }) {
   const compact = useCompactWorkspaceTabs();
@@ -254,6 +341,12 @@ function OpenTabMenu({
       <ContextMenuContent onCloseAutoFocus={(event) => event.preventDefault()}>
         {/* The native browser view would otherwise paint over the menu. */}
         <SuppressBrowserView />
+        {onRename && (
+          <>
+            <ContextMenuItem onSelect={onRename}>Rename</ContextMenuItem>
+            <ContextMenuSeparator />
+          </>
+        )}
         <ContextMenuItem disabled={!actions.close} onSelect={actions.close}>
           Close
         </ContextMenuItem>
@@ -282,7 +375,8 @@ function OpenTabMenu({
 
 /**
  * An open panel, browser or side-chat tab: icon, label and close button. When the strip
- * is crowded only the icon shows, plus the close button on the active tab.
+ * is crowded only the icon shows, plus the close button on the active tab. With
+ * `onRename`, double-clicking the tab or its menu's Rename edits the label in place.
  */
 function OpenTab({
   label,
@@ -292,6 +386,8 @@ function OpenTab({
   labelClassName,
   onSelect,
   onClose,
+  onRename,
+  onRenamingChange,
   closeActions,
   selectDisabled = false,
   closeDisabled = false,
@@ -303,6 +399,8 @@ function OpenTab({
   labelClassName?: string;
   onSelect: () => void;
   onClose: () => void;
+  onRename?: (name: string) => void;
+  onRenamingChange?: (renaming: boolean) => void;
   closeActions: OpenTabCloseActions;
   /** The tab can't be picked for now, as a Chrome tab while Draw holds another's page. */
   selectDisabled?: boolean;
@@ -310,8 +408,33 @@ function OpenTab({
   closeDisabled?: boolean;
 }) {
   const compact = useCompactWorkspaceTabs();
+  const rename = useTabRename(onRenamingChange);
+  const startRename = onRename ? rename.start : undefined;
+  if (rename.renaming && onRename) {
+    return (
+      <div
+        ref={tabRef}
+        className={cn(
+          "flex h-[24px] shrink-0 items-center gap-1 rounded-md px-2 text-ui font-medium leading-5",
+          OPEN_TAB_ACTIVE_CLASS,
+        )}
+      >
+        <Icon className="size-4 shrink-0" />
+        <SideChatNameInput
+          label={label}
+          onRename={onRename}
+          onDone={rename.finish}
+          className="w-[16ch]"
+        />
+      </div>
+    );
+  }
   return (
-    <OpenTabMenu label={label} actions={closeDisabled ? {} : { ...closeActions, close: onClose }}>
+    <OpenTabMenu
+      label={label}
+      actions={closeDisabled ? {} : { ...closeActions, close: onClose }}
+      onRename={startRename}
+    >
       <div
         ref={tabRef}
         className={cn(
@@ -321,6 +444,7 @@ function OpenTab({
         )}
       >
         <button
+          ref={rename.tabButtonRef}
           type="button"
           role="tab"
           aria-label={label}
@@ -329,6 +453,7 @@ function OpenTab({
           className="flex min-w-0 flex-1 items-center gap-1 disabled:opacity-50"
           disabled={selectDisabled}
           onClick={onSelect}
+          onDoubleClick={startRename}
           onAuxClick={(event) => {
             if (event.button === 1) {
               event.preventDefault();
@@ -352,6 +477,80 @@ function OpenTab({
         )}
       </div>
     </OpenTabMenu>
+  );
+}
+
+/**
+ * A tab in the mobile Side chats drawer. A nameable tab is renamed by double-tapping it
+ * or, when selected, with its Rename button, which keyboards and screen readers reach.
+ */
+function SideChatDrawerTab({
+  label,
+  active,
+  subagent,
+  onSelect,
+  onClose,
+  onRename,
+  onRenamingChange,
+}: {
+  label: string;
+  active: boolean;
+  subagent: boolean;
+  onSelect: () => void;
+  onClose: () => void;
+  onRename?: (name: string) => void;
+  onRenamingChange?: (renaming: boolean) => void;
+}) {
+  const rename = useTabRename(onRenamingChange);
+  return (
+    <div
+      className={cn(
+        "flex h-8 shrink-0 items-center gap-1.5 rounded-md px-2 text-ui font-medium",
+        active ? "bg-muted text-foreground" : "text-muted-foreground",
+      )}
+    >
+      {rename.renaming && onRename ? (
+        <SideChatNameInput
+          label={label}
+          onRename={onRename}
+          onDone={rename.finish}
+          className="w-[16ch]"
+        />
+      ) : (
+        <>
+          <button
+            ref={rename.tabButtonRef}
+            type="button"
+            role="tab"
+            aria-selected={active}
+            className="flex items-center gap-1"
+            onClick={onSelect}
+            onDoubleClick={onRename ? rename.start : undefined}
+          >
+            {subagent && <BotIcon className="size-4 shrink-0" />}
+            <span className="max-w-[16ch] truncate">{label}</span>
+          </button>
+          {active && onRename && (
+            <button
+              type="button"
+              aria-label={`Rename ${label}`}
+              className="flex size-6 items-center justify-center rounded"
+              onClick={rename.start}
+            >
+              <PencilIcon className="size-3.5" />
+            </button>
+          )}
+        </>
+      )}
+      <button
+        type="button"
+        aria-label={`Close ${label}`}
+        className="flex size-6 items-center justify-center rounded"
+        onClick={onClose}
+      >
+        <XIcon className="size-3.5" />
+      </button>
+    </div>
   );
 }
 
@@ -1350,7 +1549,6 @@ function WorkspacePanelImpl({
     routed: !contained,
     panelOpen: open,
   });
-  const floatingPanes = useFloatingPanesShown();
   // The server refuses everyone but the root's owner grant, admins included, so others get
   // no entry or tab. Until the session says, a restored tab waits rather than closing.
   const sessionOwner = useIsSessionOwner(conversationId);
@@ -1753,15 +1951,7 @@ function WorkspacePanelImpl({
   useEffect(() => {
     if (!showContentSearch || !showFilesPanel || pending || isMobile) return;
     const handleKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (
-        event.code !== "KeyF" ||
-        !hasCommandModifier(event) ||
-        !event.shiftKey ||
-        event.altKey ||
-        event.repeat ||
-        event.isComposing
-      )
-        return;
+      if (!isContentSearchChord(event) || event.repeat || event.isComposing) return;
       event.preventDefault();
       event.stopPropagation();
       onRightRailTabChange("content-search");
@@ -1791,9 +1981,39 @@ function WorkspacePanelImpl({
       setContentSearchFocusSession(null);
       return;
     }
-    if (!open || inert) return;
-    contentSearchInputRef.current?.focus();
-    setContentSearchFocusSession(null);
+    // A reopening rail may not take focus on its first frame, so retry for a few frames.
+    let frame = 0;
+    let attempts = 0;
+    // A press, key or focus move by the user while the request waits wins over the retry.
+    // Window capture sees keys that other window-capture shortcuts stop from propagating.
+    const abandon = (event: Event) => {
+      if (event.type === "focusin" && event.target === contentSearchInputRef.current) return;
+      // Pressing or holding the shortcut again asks for the same focus, so it keeps the retry.
+      if (event instanceof globalThis.KeyboardEvent && isContentSearchChord(event)) return;
+      cancelAnimationFrame(frame);
+      setContentSearchFocusSession(null);
+    };
+    for (const type of SEARCH_FOCUS_ABANDON_EVENTS) {
+      window.addEventListener(type, abandon, true);
+    }
+    const focusSearch = () => {
+      const input = contentSearchInputRef.current;
+      input?.focus();
+      attempts += 1;
+      if ((input !== null && document.activeElement === input) || attempts >= SEARCH_FOCUS_FRAMES) {
+        setContentSearchFocusSession(null);
+        return;
+      }
+      frame = requestAnimationFrame(focusSearch);
+    };
+    // A rail that is closed or inert, such as a narrow window still widening, waits to try.
+    if (open && !inert) focusSearch();
+    return () => {
+      cancelAnimationFrame(frame);
+      for (const type of SEARCH_FOCUS_ABANDON_EVENTS) {
+        window.removeEventListener(type, abandon, true);
+      }
+    };
   }, [
     contentSearchFocusSession,
     conversationId,
@@ -1804,12 +2024,23 @@ function WorkspacePanelImpl({
     terminalShown,
   ]);
   const subagentTabLabels = useSubagentTabLabels(sideChats.tabs);
-  // Number only side chats so their labels stay put as sub-agent tabs open and close.
+  // Number only side chats so their labels stay put as sub-agent tabs open and close
+  // (or are renamed); a user-chosen name replaces the number.
   const chatTabLabels: Record<string, string> = {};
   let sideChatNumber = 0;
   for (const tabId of sideChats.tabs) {
-    chatTabLabels[tabId] = subagentTabLabels[tabId] ?? `Side chat ${++sideChatNumber}`;
+    if (subagentTabLabels[tabId] !== undefined) {
+      chatTabLabels[tabId] = subagentTabLabels[tabId];
+      continue;
+    }
+    sideChatNumber += 1;
+    chatTabLabels[tabId] = sideChats.names[tabId] ?? `Side chat ${sideChatNumber}`;
   }
+  // Side chats (not sub-agent tabs) can be named once the account is known.
+  const renameSideChatFor = (tabId: string) =>
+    sideChats.canRename && subagentSessionIdFromTab(tabId) === null
+      ? (name: string) => sideChats.rename(tabId, name)
+      : undefined;
   const railInertRef = useInertRef<HTMLElement>(inert ?? false, railRef);
   const maskPlaceholderRef = useMaskFocusPark(masked, railRef);
   const selectedSideChat = sideChats.selected;
@@ -1971,8 +2202,6 @@ function WorkspacePanelImpl({
       menuAlign={menuAlign}
     />
   );
-  // Floating panes leave a gutter beside the rail; dragging it resizes the rail too.
-  const gutterHandle = floatingPanes && !contained && !maximized;
   const shortcutFor = (tab: RightRailTab) => {
     const index = visiblePermanentTabs.findIndex((candidate) => candidate === tab);
     return index === -1 ? undefined : String(index + 1);
@@ -2482,13 +2711,7 @@ function WorkspacePanelImpl({
         style={{ width: maximized ? "100%" : width }}
       >
         {/* Left-edge horizontal resize handle — suppressed while maximized. */}
-        {!maximized && (
-          <WorkspaceRailEdgeHandle
-            handleProps={handleProps}
-            pending={pending}
-            bare={gutterHandle}
-          />
-        )}
+        {!maximized && <WorkspaceRailEdgeHandle handleProps={handleProps} pending={pending} />}
         {/* The default nav tab comes first; the remaining tabs keep their relative order. */}
         {/* Narrow rails use the picker for fixed panels, leaving room for open tabs. */}
         <div
@@ -2614,7 +2837,7 @@ function WorkspacePanelImpl({
                   const active = sideChatSelected && sideChats.selected === childId;
                   return (
                     <OpenTab
-                      key={childId}
+                      key={sideChats.tabKey(childId)}
                       label={chatTabLabels[childId] ?? childId}
                       icon={
                         subagentSessionIdFromTab(childId) === null ? MessagesSquareIcon : BotIcon
@@ -2627,6 +2850,8 @@ function WorkspacePanelImpl({
                         onRightRailTabChange("sidechat");
                       }}
                       onClose={() => void closeSideChat(childId)}
+                      onRename={renameSideChatFor(childId)}
+                      onRenamingChange={(renaming) => sideChats.setRenaming(childId, renaming)}
                       closeActions={closeActionsFor(`sidechat:${childId}`)}
                     />
                   );
@@ -2944,14 +3169,6 @@ function WorkspacePanelImpl({
     <>
       {rail}
       {isMobile && <SpaceMobileDrawer state={spaceRail} />}
-      {gutterHandle && (
-        <WorkspaceRailGutterHandle
-          onMouseDown={handleProps.onMouseDown}
-          pending={pending}
-          railWidth={width}
-          shown={open}
-        />
-      )}
       {/* The rail is `hidden` on phones, so the drawer renders beside it. A
         portal to the body would escape the embed's scoped styles. */}
       {isMobile && (
@@ -2968,40 +3185,18 @@ function WorkspacePanelImpl({
             aria-label="Side chats"
             className="flex shrink-0 items-center gap-1 overflow-x-auto border-border border-b px-2 py-1.5"
           >
-            {sideChats.tabs.map((childId) => {
-              const active = sideChats.selected === childId;
-              const label = chatTabLabels[childId] ?? childId;
-              return (
-                <div
-                  key={childId}
-                  className={cn(
-                    "flex h-8 shrink-0 items-center gap-1.5 rounded-md px-2 text-ui font-medium",
-                    active ? "bg-muted text-foreground" : "text-muted-foreground",
-                  )}
-                >
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={active}
-                    className="flex items-center gap-1"
-                    onClick={() => sideChats.select(childId)}
-                  >
-                    {subagentSessionIdFromTab(childId) !== null && (
-                      <BotIcon className="size-4 shrink-0" />
-                    )}
-                    <span className="max-w-[16ch] truncate">{label}</span>
-                  </button>
-                  <button
-                    type="button"
-                    aria-label={`Close ${label}`}
-                    className="flex size-6 items-center justify-center rounded"
-                    onClick={() => closeSideChat(childId)}
-                  >
-                    <XIcon className="size-3.5" />
-                  </button>
-                </div>
-              );
-            })}
+            {sideChats.tabs.map((childId) => (
+              <SideChatDrawerTab
+                key={sideChats.tabKey(childId)}
+                label={chatTabLabels[childId] ?? childId}
+                active={sideChats.selected === childId}
+                subagent={subagentSessionIdFromTab(childId) !== null}
+                onSelect={() => sideChats.select(childId)}
+                onClose={() => void closeSideChat(childId)}
+                onRename={renameSideChatFor(childId)}
+                onRenamingChange={(renaming) => sideChats.setRenaming(childId, renaming)}
+              />
+            ))}
             {onNewSideChat && (
               <Button
                 type="button"
