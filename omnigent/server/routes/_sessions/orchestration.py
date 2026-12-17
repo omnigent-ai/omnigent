@@ -4120,7 +4120,10 @@ async def _persist_external_conversation_item_unlocked(
             and not agent_message_candidate
             and not _is_kiro_native_session(conv)
         ):
-            drained = pending_inputs.resolve_oldest(session_id, hold=True)
+            # An input queued while the echo was being prepared can't be its source.
+            drained = pending_inputs.resolve_oldest(
+                session_id, hold=True, only=echo_forms.prepared
+            )
             if drained is not None:
                 match_method = "fifo_fallback"
                 # The mirror's true owner may be any entry still queued, so none

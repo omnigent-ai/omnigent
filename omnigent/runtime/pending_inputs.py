@@ -852,7 +852,9 @@ def resolve(
         return _drained_input(entry) if entry is not None else None
 
 
-def resolve_oldest(conversation_id: str, *, hold: bool = False) -> DrainedInput | None:
+def resolve_oldest(
+    conversation_id: str, *, hold: bool = False, only: frozenset[str] | None = None
+) -> DrainedInput | None:
     """
     Drain the oldest pending entry (FIFO) and return it.
 
@@ -880,6 +882,8 @@ def resolve_oldest(conversation_id: str, *, hold: bool = False) -> DrainedInput 
     :param hold: Keep the entry in place, marked held, instead of removing it;
         the caller settles it with :func:`release` once the persist landed or
         :func:`restore` if it did not. Entries already held are skipped.
+    :param only: Consider only these pending ids, e.g. an echo's
+        :attr:`EchoForms.prepared`, so an input queued after the echo isn't taken.
     :returns: The drained :class:`DrainedInput`, or ``None`` when no
         entry was pending, or only held or interrupted ones remain.
     """
@@ -894,7 +898,7 @@ def resolve_oldest(conversation_id: str, *, hold: bool = False) -> DrainedInput 
             (
                 pid
                 for pid, entry in _active_entries(entries, now)
-                if not entry.held and not entry.interrupted
+                if not entry.held and not entry.interrupted and (only is None or pid in only)
             ),
             None,
         )
