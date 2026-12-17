@@ -492,22 +492,69 @@ def test_create_worktree_failed_checkout_of_existing_branch_keeps_branch(
     assert _branch_exists(git_repo, "have")
 
 
-def test_create_worktree_failed_add_keeps_branch_created_concurrently(
+def test_create_worktree_failed_branch_creation_keeps_branch_created_afterwards(
     git_repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A branch another request created after the pre-check survives this add failing."""
-    real_run = git_worktree_module._run_git_within_budget
+    """A branch another operation creates after this request failed to lock it survives."""
+    lock = git_repo / ".git" / "refs" / "heads" / "contested.lock"
+    lock.touch()
+    real_exec = git_worktree_module._exec_git
 
-    def create_branch_first(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        if args[:2] == ["worktree", "add"]:
+    def release_lock_to_competitor(
+        args: list[str], **kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        result = real_exec(args, **kwargs)
+        if lock.exists() and "contested.lock" in result.stderr:
+            lock.unlink()
             _git(git_repo, "branch", "contested")
-        return real_run(args, **kwargs)
+        return result
 
-    monkeypatch.setattr(git_worktree_module, "_run_git_within_budget", create_branch_first)
-    with pytest.raises(WorktreeError, match="already exists"):
+    monkeypatch.setattr(git_worktree_module, "_exec_git", release_lock_to_competitor)
+    with pytest.raises(WorktreeError, match="cannot lock ref"):
         create_worktree(repo_path=str(git_repo), branch_name="contested")
 
     assert _branch_exists(git_repo, "contested")
+
+
+@pytest.mark.parametrize(
+    ("competing_git_args", "branch_survives"),
+    [
+        pytest.param((), False, id="unused"),
+        pytest.param(("worktree", "add", "../competitor", "contested"), True, id="checked-out"),
+        pytest.param(("branch", "--force", "contested", "HEAD~1"), True, id="moved"),
+    ],
+)
+def test_create_worktree_failed_checkout_deletes_branch_only_while_unused(
+    git_repo: Path,
+    unwritable_checkout: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    competing_git_args: tuple[str, ...],
+    branch_survives: bool,
+) -> None:
+    """A failed add deletes its new branch unless another operation took it over first."""
+    _git(git_repo, "config", "branch.autoSetupMerge", "always")
+    real_run = git_worktree_module._run_git_within_budget
+
+    def compete_after_add(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        result = real_run(args, **kwargs)
+        if args[:2] == ["worktree", "add"]:
+            unwritable_checkout.unlink()
+            if competing_git_args:
+                _git(git_repo, *competing_git_args)
+        return result
+
+    monkeypatch.setattr(git_worktree_module, "_run_git_within_budget", compete_after_add)
+    with pytest.raises(WorktreeError, match="git worktree add failed"):
+        create_worktree(repo_path=str(git_repo), branch_name="contested")
+
+    assert _branch_exists(git_repo, "contested") == branch_survives
+    tracking = subprocess.run(
+        ["git", "config", "--get-regexp", r"^branch\.contested\."],
+        cwd=git_repo,
+        capture_output=True,
+        text=True,
+    )
+    assert bool(tracking.stdout) == branch_survives, tracking.stdout
 
 
 def test_create_worktree_non_repo_fails(tmp_path: Path) -> None:

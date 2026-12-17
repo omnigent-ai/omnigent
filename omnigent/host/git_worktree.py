@@ -464,34 +464,59 @@ def _local_branch_exists(repo_root: str, branch_name: str) -> bool:
     )
 
 
-def _delete_branch_left_by_failed_add(repo_root: str, branch_name: str, stderr: str) -> None:
-    """Delete the branch a failed ``git worktree add -b`` created.
+def _create_branch(
+    repo_path: str, repo_root: str, branch_name: str, base_branch: str | None
+) -> str:
+    """Create ``branch_name`` as ``git worktree add -b`` would and return its commit.
 
-    Git creates the branch before populating the worktree and keeps it when that
-    fails, so a retry with the same name would be refused. Git itself refuses to
-    delete a branch that is checked out, and a branch another request created
-    first is left alone. Failures are logged; the add error is what the caller reports.
+    :param repo_path: Selected checkout whose ``HEAD`` is the default start point.
+    :param repo_root: Main work-tree root, e.g. ``"/Users/alice/myrepo"``.
+    :param branch_name: Branch to create, e.g. ``"worktree-1a2b3c4d"``.
+    :param base_branch: Start point, e.g. ``"origin/main"``; ``None`` uses ``HEAD``.
+    :returns: The commit the new branch points at.
+    :raises WorktreeError: If git cannot create or resolve the branch.
+    """
+    created = _run_git(
+        ["branch", "--end-of-options", branch_name, base_branch or "HEAD"], cwd=repo_path
+    )
+    if created.returncode != 0:
+        raise _git_error("could not create branch", created)
+    commit = _run_git(["rev-parse", "--verify", f"refs/heads/{branch_name}"], cwd=repo_root)
+    if commit.returncode != 0:
+        raise _git_error("could not resolve the new branch", commit)
+    return commit.stdout.strip()
+
+
+def _delete_unused_branch(repo_root: str, branch_name: str, created_commit: str) -> None:
+    """Delete a branch this create made after its ``git worktree add`` failed.
+
+    Git keeps the branch when populating the worktree fails, so a retry with the
+    same name would be refused. The branch is kept if a worktree has it checked
+    out or it no longer points at ``created_commit``. Failures are logged; the
+    add error is what the caller reports.
 
     :param repo_root: Main work-tree root, e.g. ``"/Users/alice/myrepo"``.
-    :param branch_name: Branch the add was asked to create, e.g. ``"worktree-1a2b3c4d"``.
-    :param stderr: The failed add's stderr.
+    :param branch_name: The branch :func:`_create_branch` made, e.g. ``"worktree-1a2b3c4d"``.
+    :param created_commit: The commit :func:`_create_branch` returned.
     """
-    if f"a branch named '{branch_name}' already exists" in stderr:
-        return
     try:
-        if not _local_branch_exists(repo_root, branch_name):
+        if any(worktree.branch == branch_name for worktree in list_worktrees(repo_path=repo_root)):
             return
-        result = _run_git(["branch", "-D", "--end-of-options", branch_name], cwd=repo_root)
+        deleted = _run_git(
+            ["update-ref", "-d", f"refs/heads/{branch_name}", created_commit], cwd=repo_root
+        )
+        if deleted.returncode == 0:
+            _run_git(["config", "--remove-section", f"branch.{branch_name}"], cwd=repo_root)
     except WorktreeError:
         _logger.warning(
             "Could not delete branch %s after a failed add", branch_name, exc_info=True
         )
         return
-    if result.returncode != 0:
+    if deleted.returncode != 0:
         _logger.warning(
             "Could not delete branch %s after a failed add: %s",
             branch_name,
-            result.stderr.strip(),
+            deleted.stderr.strip(),
         )
 
 
@@ -597,12 +622,12 @@ def create_worktree(
     """Create a git worktree with a new — or existing — branch checked out.
 
     Resolves the repo root, picks a collision-free sibling directory,
-    and runs ``git worktree add -b`` (fetching once if ``base_branch``
+    creates the branch and runs ``git worktree add`` (fetching once if ``base_branch``
     isn't locally resolvable). With ``existing_branch`` the branch must
     already exist and not be checked out in any live worktree; stale
     registrations (a worktree whose directory was deleted from disk)
-    are pruned first, and the branch is checked out without ``-b`` —
-    the recreate path for a deleted worktree.
+    are pruned first, and the branch is checked out without being
+    created — the recreate path for a deleted worktree.
 
     :param repo_path: Absolute path inside the source repo — the
         directory the user picked, e.g. ``"/Users/alice/myrepo"``.
@@ -731,26 +756,23 @@ def _create_worktree(
     worktree_path = _resolve_worktree_path(repo_root, branch_name)
     worktree_path.parent.mkdir(parents=True, exist_ok=True)
 
-    if existing_branch:
-        # --end-of-options: treat the branch as a rev, never a git flag
-        # (argv-only, no shell). No ``-b`` — the branch already exists.
-        add_args = ["worktree", "add", str(worktree_path), "--end-of-options", branch_name]
-    else:
-        add_args = ["worktree", "add", "-b", branch_name, str(worktree_path)]
+    # --end-of-options: treat the branch as a rev, never a git flag (argv-only, no shell).
+    add_args = ["worktree", "add", str(worktree_path), "--end-of-options", branch_name]
+    created_commit: str | None = None
+    if not existing_branch:
+        # Creating the branch first shows it is this request's to delete if the add fails.
+        created_commit = _create_branch(repo_path, repo_root, branch_name, base_branch)
         if validated_commit is not None:
-            # Let Git set up tracking from the requested ref before checking out the pinned commit.
+            # The branch already tracks the requested ref; the pinned commit is checked out below.
             add_args.insert(2, "--no-checkout")
-        if base_branch is not None:
-            add_args += ["--end-of-options", base_branch]
-    # Resolve HEAD in the selected checkout; placement still uses the main repository.
     result = _run_git_within_budget(
         add_args, cwd=repo_path, deadline=work_deadline, budget_s=budget_s
     )
     if result.returncode != 0:
-        if not existing_branch:
+        if created_commit is not None:
             # The cleanup may use the reserve kept back for a pinned rollback.
             _CREATE_DEADLINE.set((deadline, budget_s))
-            _delete_branch_left_by_failed_add(repo_root, branch_name, result.stderr)
+            _delete_unused_branch(repo_root, branch_name, created_commit)
         raise _git_error("git worktree add failed", result)
     if validated_commit is not None:
         try:
