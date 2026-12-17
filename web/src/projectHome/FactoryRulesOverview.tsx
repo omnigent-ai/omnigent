@@ -60,7 +60,7 @@ function Section({
 function profile(value: FactoryLandingProfile | null | undefined) {
   if (value === undefined) return "Not available yet";
   if (value === null) return "Not configured; no landing allowance is configured";
-  return `${value.allowed ? "Allowed" : "Not allowed"}; configured requirements: ${value.requires.join(", ")}`;
+  return `${value.allowed ? "Allowed" : "Not allowed"}; configured requirements: ${(value.requires ?? []).join(", ")}`;
 }
 
 /** Existing settings plus bounded roster/share pages; never a resolved policy engine. */

@@ -76,14 +76,14 @@ function LandingFields({
           {workRuleSignOffs.map(({ label, name }) => (
             <label key={label} className="flex items-center gap-2">
               <Checkbox
-                checked={profile.requires.includes(label)}
-                disabled={label === "approved" || saved?.requires.includes(label)}
+                checked={(profile.requires ?? []).includes(label)}
+                disabled={label === "approved" || saved?.requires?.includes(label)}
                 onCheckedChange={(checked) =>
                   onChange({
                     ...profile,
                     requires: checked
-                      ? [...profile.requires, label]
-                      : profile.requires.filter((item) => item !== label),
+                      ? [...(profile.requires ?? []), label]
+                      : (profile.requires ?? []).filter((item) => item !== label),
                   })
                 }
               />
