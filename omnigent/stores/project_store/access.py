@@ -228,3 +228,12 @@ class DefaultProjectAccessProvider:
     def cleanup_project_grants(self, project: Project, *, session: Session) -> bool:
         del project, session
         return True
+
+
+@runtime_checkable
+class ProjectApprovalIdentityProvider(Protocol):
+    """Explicit transactional identity lineage capability for trusted approval grants."""
+
+    def approval_signer_facts(self, project: Project, user_ids: list[str], *, session: Session):
+        """Resolve at most 33 exact identities; unsupported lifecycle evidence is unavailable."""
+        ...

@@ -1106,6 +1106,64 @@ def test_work_rules_settings_validation_grid(
             assert refused.value.code == ErrorCode.CONFLICT, (path, value)
 
 
+@pytest.mark.parametrize(
+    ("document", "status"),
+    [
+        (None, "invalid"),
+        ({}, "invalid"),
+        ([], "invalid"),
+        ({"format": True}, "invalid"),
+        ({"format": False}, "invalid"),
+        ({"format": "1"}, "invalid"),
+        ({"format": "2"}, "invalid"),
+        ({"format": 1.0}, "invalid"),
+        ({"format": 0}, "invalid"),
+        ({"format": -1}, "invalid"),
+        ({"format": 1, "kinds": []}, "invalid"),
+        ({"format": 2, "requirements": []}, "invalid"),
+        ({"format": 3}, "unsupported"),
+    ],
+)
+def test_work_rules_state_never_invents_a_usable_policy(document: object, status: str) -> None:
+    from copy import deepcopy
+
+    from omnigent.factory.work_rules import inspect_work_rules
+
+    settings = {"work_rules": document, "mandate": "Keep this setting"}
+    before = deepcopy(settings)
+    state = inspect_work_rules(settings)
+    assert state.status == status
+    assert state.rules is None
+    assert state.error and "work_rules" in state.error
+    assert settings == before
+
+
+def test_work_rules_state_distinguishes_absent_from_saved_legacy_defaults() -> None:
+    from copy import deepcopy
+
+    from omnigent.factory.work_rules import (
+        default_work_rules,
+        inspect_work_rules,
+        project_work_rules,
+    )
+
+    settings: dict[str, Any] = {"mandate": "Keep this setting"}
+    absent = inspect_work_rules(settings)
+    assert absent.status == "unconfigured"
+    assert absent.rules is None and absent.error is None
+    assert "work_rules" not in settings
+    legacy = default_work_rules()
+    assert project_work_rules(settings) == legacy
+
+    settings["work_rules"] = legacy.document()
+    before = deepcopy(settings)
+    saved = inspect_work_rules(settings)
+    assert saved.status == "legacy"
+    assert saved.rules == legacy and saved.error is None
+    assert project_work_rules(settings) == legacy
+    assert settings == before
+
+
 def test_absent_work_rules_preserve_the_legacy_kind_and_landing_contract() -> None:
     # Guards the nine-index/four-landing distinction, requester gates and legacy label spelling.
     from omnigent.factory.signoffs import land_gate, pending_sign_offs
@@ -1322,3 +1380,106 @@ def test_a_same_workspace_read_of_opened_settings_makes_no_key_call(
     finally:
         set_envelope_cipher(None, domain=FACTORY_ENVELOPE_DOMAIN)
         clear_opened_settings_cache()
+
+
+def test_explicit_approval_save_is_owner_only_concurrent_and_preserves_unrelated_settings(
+    projects: SqlAlchemyProjectStore, settings: SqlAlchemyFactorySettingsStore
+) -> None:
+    from omnigent.factory.work_rules import default_work_rules, work_rules_fingerprint
+
+    project_id = uuid.uuid4().hex
+    projects.create(project_id, "Approval policy", OWNER)
+    original = settings.update(
+        project_id, actor_user_id=OWNER, changes={"enabled": True, "mandate": "Keep this mandate"}
+    )
+    snapshot = factory_settings(original.config)
+    document = default_work_rules().document()
+    document.update(format=2, approvals=[], requirements=[])
+    for kind in document["kinds"]:
+        for profile in kind["land"].values():
+            if profile is not None:
+                profile.pop("requires")
+    token = work_rules_fingerprint(snapshot)
+    for actor, level in ((MANAGER, LEVEL_MANAGE), ("editor@example.test", LEVEL_EDIT)):
+        with pytest.raises(OmnigentError) as denied:
+            settings.update(
+                project_id,
+                actor_user_id=actor,
+                actor_level=level,
+                changes={"work_rules": document},
+                expected_work_rules=token,
+                confirm_approval_conversion=True,
+            )
+        assert denied.value.code == ErrorCode.FORBIDDEN
+    for arguments in ({}, {"expected_work_rules": token}):
+        with pytest.raises(OmnigentError) as unconfirmed:
+            settings.update(
+                project_id, actor_user_id=OWNER, changes={"work_rules": document}, **arguments
+            )
+        assert unconfirmed.value.code == ErrorCode.CONFLICT
+    saved = settings.update(
+        project_id,
+        actor_user_id=OWNER,
+        changes={"work_rules": document},
+        expected_work_rules=token,
+        confirm_approval_conversion=True,
+    )
+    current = factory_settings(saved.config)
+    assert current["mandate"] == "Keep this mandate"
+    assert current["work_rules"]["semantic_revision"] == 1
+    assert current["work_rules"]["authority_generation"] == 1
+    with pytest.raises(OmnigentError, match="changed"):
+        settings.update(
+            project_id,
+            actor_user_id=OWNER,
+            changes={"work_rules": document},
+            expected_work_rules=token,
+            confirm_approval_conversion=True,
+        )
+    with pytest.raises(OmnigentError, match="legacy overwrite"):
+        settings.update(
+            project_id,
+            actor_user_id=OWNER,
+            changes={"work_rules": default_work_rules().document()},
+            expected_work_rules=work_rules_fingerprint(current),
+        )
+    saved = settings.update(
+        project_id,
+        actor_user_id=OWNER,
+        changes={"work_rules": current["work_rules"]},
+        expected_work_rules=work_rules_fingerprint(current),
+    )
+    final = factory_settings(saved.config)["work_rules"]
+    assert final["save_revision"] == 2
+    assert final["semantic_revision"] == 1
+
+
+def test_approval_epoch_encoding_failure_keeps_the_locked_config_unchanged(monkeypatch) -> None:
+    from omnigent.factory import work_rules
+    from omnigent.factory.project_settings import advance_approval_authority_generation
+
+    document = work_rules.default_work_rules().document()
+    document.update(format=2, approvals=[], requirements=[], authority_generation=9)
+    for kind in document["kinds"]:
+        for profile in kind["land"].values():
+            if profile is not None:
+                profile.pop("requires")
+    canonical = work_rules.validate_work_rules(document).document()
+    row = SqlProject(
+        id=uuid.uuid4().hex,
+        user_id=OWNER,
+        name="Epoch boundary",
+        config=encode_config({"factory": {"work_rules": canonical}}),
+    )
+    before = row.config
+    monkeypatch.setattr(
+        work_rules, "WORK_RULES_MAX_STORED", len(json.dumps(canonical, separators=(",", ":")))
+    )
+    with pytest.raises(OmnigentError, match="stored characters"):
+        advance_approval_authority_generation(row)
+    assert row.config == before
+    row.config = encode_config({"factory": {"work_rules": {"format": 3}}})
+    before = row.config
+    with pytest.raises(OmnigentError, match="generation is unavailable"):
+        advance_approval_authority_generation(row)
+    assert row.config == before

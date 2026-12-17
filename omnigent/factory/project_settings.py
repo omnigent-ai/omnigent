@@ -95,7 +95,10 @@ from omnigent.factory.ticket_store import (
 )
 from omnigent.factory.work_rules import (
     WORK_RULES_SETTING,
+    ApprovalWorkRules,
     check_work_rules_change,
+    prepare_approval_work_rules,
+    project_work_rules,
     validate_work_rules,
     work_rules_fingerprint,
 )
@@ -448,6 +451,31 @@ def _room_refusal(cause: OmnigentError, lead: str, shorten: str, plain: str) -> 
     )
 
 
+def advance_approval_authority_generation(row: SqlProject) -> None:
+    """Maintain grant invalidation in the caller's already project-locked transaction."""
+    config = decode_config(row.config)
+    settings = factory_settings(config)
+    document = settings.get(WORK_RULES_SETTING)
+    if document is None or (
+        isinstance(document, dict)
+        and type(document.get("format")) is int
+        and document["format"] == 1
+    ):
+        return
+    rules = project_work_rules(settings)
+    if not isinstance(rules, ApprovalWorkRules) or rules.authority_generation < 1:
+        raise OmnigentError(
+            "Approval authority generation is unavailable", code=ErrorCode.CONFLICT
+        )
+    next_document = rules.model_copy(
+        update={"authority_generation": rules.authority_generation + 1}
+    ).document()
+    settings[WORK_RULES_SETTING] = validate_work_rules(next_document).document()
+    config[FACTORY_CONFIG_KEY] = settings
+    row.config = encode_config(config)
+    row.updated_at = now_epoch()
+
+
 class SqlAlchemyFactorySettingsStore:
     """Reads and writes ``projects.config.factory`` on the shared Omnigent database.
 
@@ -562,6 +590,8 @@ class SqlAlchemyFactorySettingsStore:
         changes: Mapping[str, Any],
         actor_level: int | None = None,
         expected_config: Mapping[str, Any] | str | None = None,
+        expected_work_rules: str | None = None,
+        confirm_approval_conversion: bool = False,
         authorize: Callable[[Project, Session], None] | None = None,
     ) -> Project | None:
         """Merge *changes* into the project's Factory settings; a ``None`` value removes a key.
@@ -635,6 +665,16 @@ class SqlAlchemyFactorySettingsStore:
                 (current_workspace_id(), project_id, LEAD_IDENTITY_UUID),
             )
             if lead is None:
+                stored_rules = settings.get(WORK_RULES_SETTING)
+                if (
+                    isinstance(stored_rules, dict)
+                    and type(stored_rules.get("format")) is int
+                    and stored_rules["format"] >= 2
+                ):
+                    raise OmnigentError(
+                        "Restore the project's approval history before enabling Factory",
+                        code=ErrorCode.CONFLICT,
+                    )
                 if enabled is not True:
                     raise OmnigentError(
                         "Turn Factory on for the project before changing its Factory settings.",
@@ -645,6 +685,75 @@ class SqlAlchemyFactorySettingsStore:
                 fresh: dict[str, Any] = {REVIEWER_CHOICE_OPEN_SETTING: True}
                 settings = fresh
             if WORK_RULES_SETTING in checked:
+                proposed = checked[WORK_RULES_SETTING]
+                current_rules = project_work_rules(settings)
+                replacement = isinstance(current_rules, ApprovalWorkRules) or (
+                    isinstance(proposed, dict) and proposed.get("format") == 2
+                )
+                if (
+                    expected_work_rules is not None
+                    and expected_work_rules != work_rules_fingerprint(settings)
+                ):
+                    raise OmnigentError(
+                        "Approval policy changed; reload and review before saving",
+                        code=ErrorCode.CONFLICT,
+                    )
+                if replacement:
+                    if expected_work_rules is None:
+                        raise OmnigentError(
+                            "Reload the policy before saving; its revision is required",
+                            code=ErrorCode.CONFLICT,
+                        )
+                    if (
+                        not isinstance(current_rules, ApprovalWorkRules)
+                        and not confirm_approval_conversion
+                    ):
+                        raise OmnigentError(
+                            "Confirm conversion after reviewing legacy protections "
+                            "and approval reset",
+                            code=ErrorCode.CONFLICT,
+                        )
+                    if not isinstance(proposed, dict) or proposed.get("format") != 2:
+                        raise OmnigentError(
+                            "Keep the explicit approval policy; legacy overwrite is unavailable",
+                            code=ErrorCode.CONFLICT,
+                        )
+                    converted = prepare_approval_work_rules(settings, proposed)
+                    member_ids = {
+                        member
+                        for definition in converted.approvals
+                        for member in definition.authority.member_ids
+                    }
+                    if row.user_id in member_ids:
+                        raise _invalid(
+                            "Select owner included rather than naming the project owner"
+                        )
+                    existing_ids = (
+                        {
+                            member
+                            for definition in current_rules.approvals
+                            for member in definition.authority.member_ids
+                        }
+                        if isinstance(current_rules, ApprovalWorkRules)
+                        else set()
+                    )
+                    if member_ids - existing_ids:
+                        from omnigent.db.db_models import SqlProjectShare
+
+                        for member_id in sorted(member_ids - existing_ids):
+                            member = session.get(
+                                SqlProjectShare, (current_workspace_id(), project_id, member_id)
+                            )
+                            if (
+                                member is None
+                                or member.user_id != member_id
+                                or member.level not in (LEVEL_EDIT, LEVEL_MANAGE)
+                            ):
+                                raise _invalid(
+                                    f"Approver {member_id} needs current project "
+                                    "Edit access or higher"
+                                )
+                    checked[WORK_RULES_SETTING] = converted.document()
                 check_work_rules_change(settings, checked[WORK_RULES_SETTING])
             if EXTRA_REVIEWERS_SETTING not in checked:
                 normalize_extra_reviewers(session, project_id, settings)

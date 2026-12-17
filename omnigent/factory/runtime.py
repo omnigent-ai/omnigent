@@ -1637,6 +1637,38 @@ class FactoryRuntime:
         )
         return level if level in GRANTABLE_LEVELS else None
 
+    def approval_signer_facts(self, project: Project, user_ids: list[str], *, session: Session):
+        """Return only explicitly supported transactional approval identity facts."""
+        from omnigent.factory.approval_policy import APPROVAL_GRANTS_MAX, SignerFacts
+
+        if len(user_ids) > APPROVAL_GRANTS_MAX + 1:
+            raise ValueError("Too many approval signers")
+        resolver = getattr(self._access_provider, "approval_signer_facts", None)
+        if resolver is None:
+            return {
+                user: SignerFacts(
+                    user,
+                    True,
+                    None,
+                    False,
+                    unavailable_reason="Access provider cannot verify approval lifecycle",
+                )
+                for user in user_ids
+            }
+        facts = resolver(project, user_ids, session=session)
+        return {
+            user: facts[user]
+            if (
+                user in facts
+                and facts[user].principal_id == user
+                and (user == project.user_id or self._sharing_on_for(user))
+            )
+            else SignerFacts(
+                user, True, None, False, unavailable_reason="Project sharing is paused"
+            )
+            for user in user_ids
+        }
+
     def project_cleanup_level(self, project: Project, user_id: str | None) -> int | None:
         """Stored access for cleanup, independent of Factory flags and encrypted roles."""
         if project.user_id == user_id:
