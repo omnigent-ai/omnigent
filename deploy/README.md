@@ -76,10 +76,8 @@ deploy/
 ├── tailscale/         ← Tailscale (private access from phone/tablet/laptop
 │   └── README.md         via tailnet; Funnel for cloud sandbox dial-back)
 │
-├── daytona/           ← Daytona sandbox-provider guide + the Cloudflare
-│   ├── wrangler.toml     Worker egress relay for its free tier; NOT a
-│   ├── src/index.js      server deploy target. See its README.md.
-│   └── README.md
+├── daytona/           ← Daytona sandbox-provider guide (CLI-launched and
+│   └── README.md         managed hosts); NOT a server deploy target.
 │
 ├── blaxel/            ← Blaxel sandbox-provider guide + managed-host config;
 │   └── README.md         NOT a server deploy target.
@@ -226,6 +224,30 @@ to browsers (e.g. `docker compose up` with no proxy, reached over
 plain HTTP). That's fine for a single window; put a proxy in front once
 you or your team routinely open several.
 
+## Turning on space sharing
+
+Spaces (the `spaces` feature) can be shared when the server's permission
+store keeps space grants (the server reports `space_sharing: true`). A grant
+names a username, and a store that keeps grants removes an account's grants
+when it is deleted and refuses to register that username again until they are
+gone. So:
+
+1. Upgrade every server replica first, then turn on `spaces`. If it is already
+   on, finish the rolling upgrade before anyone shares a space: an older
+   replica can delete an account and register its username again without
+   removing the grants, and the new account inherits them.
+2. Once anyone has shared a space, don't run a release without space sharing
+   against that store, even with `spaces` turned off: turning the feature off
+   leaves the grants in place, and that release's account deletion and
+   registration would let a new account inherit them. Roll back further only
+   after removing the grants, which drops every share.
+
+Spaces with per-viewer collections are refused by releases from before them,
+so while replicas are mixed, or after a rollback, those spaces don't load there
+rather than keep private records as shared ones.
+
+See [`designs/SPACES.md`](../designs/SPACES.md) for details.
+
 ## Execution model
 
 Omnigent runs in two pieces that talk to each other over a
@@ -348,8 +370,8 @@ omnigent sandbox connect --provider modal --sandbox-id <id> --server https://you
 > [!NOTE]
 > Modal caps sandbox lifetime at 24 hours. Re-run `create` + `connect` to
 > roll the host onto a fresh sandbox. Daytona and Islo have no Omnigent-imposed
-> lifetime cap; Daytona free-tier orgs restrict egress to an allowlist; see
-> [`daytona/README.md`](daytona/README.md) for the relay workaround. E2B
+> lifetime cap; Daytona Tier 1/2 orgs restrict egress to an allowlist; see
+> [`daytona/README.md`](daytona/README.md#prerequisites) for your options. E2B
 > shares Modal's 24-hour cap **and** boots from a pre-built E2B *template*
 > rather than a registry image — build it once first; see
 > [`e2b/README.md`](e2b/README.md).
@@ -492,6 +514,8 @@ sandbox:
   islo:
     env: [OPENAI_API_KEY, GIT_TOKEN]
 ```
+
+Daytona can also reference Daytona Secrets created in your Daytona organization: `sandbox.daytona.secrets` maps a sandbox env var name to a secret name, the sandbox sees only a placeholder, and Daytona substitutes the real value into HTTPS request headers sent to the secret's allowed hosts. See [`daytona/README.md`](daytona/README.md#server-managed-sandboxes).
 
 Using a **Claude subscription** instead of an API key? Run
 `claude setup-token` on your own machine and store the resulting long-lived
@@ -643,8 +667,16 @@ admins: [you@yourcompany.com]         # who can manage members
 across when you switch, so they keep their sessions and admin rights:
 
 ```bash
-omnigent debug migrate-accounts-to-oidc <database-url> --domain yourcompany.com
+omnigent debug migrate-accounts-to-oidc <database-url> --domain yourcompany.com \
+  --space-dir /data/spaces
 ```
+
+`--space-dir` is the server's space directory (`<data dir>/spaces` unless
+the config sets `space_location`), so the command can refuse users who own
+spaces instead of cutting them off. A `--config` whose file sets
+`space_location` works too; pass `--no-spaces` instead for a server that
+never kept any. Without any of these it checks only this machine's default
+space directory, and warns when there is none.
 
 For the provider-specific walkthroughs (GitHub OAuth, Google Workspace,
 generic OIDC), see

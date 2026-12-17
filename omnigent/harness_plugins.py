@@ -458,7 +458,7 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         fork_history=_FH.NONE,
         shell_tool_name="run_command",
         shell_tool_prompt=_SHELL_PROMPT,
-        instruction_delivery=_ID.NOT_DELIVERED,
+        instruction_delivery=_ID.AGENT_STARTUP_ADDITIVE,
         workspace_file_mentions=True,
     ),
     "goose-native": _C(
@@ -620,6 +620,20 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         _EF.OPENAI,
         _MF.GPT,
         _AU.OMNIGENT_CREDENTIAL,
+        subagents=False,
+        interrupt=True,
+        streaming=True,
+        instruction_delivery=_ID.COMPOSED_PER_TURN,
+    ),
+    # Genie Code CLI serves codex's app-server protocol; it signs in and picks
+    # its model through its own onboarding.
+    "genie": _C(
+        _IM.CLI_SUBPROCESS,
+        _EL.JSONRPC,
+        _RS.WARM_REATTACH,
+        _EF.OPENAI,
+        _MF.MULTI,
+        _AU.OWN_AUTH,
         subagents=False,
         interrupt=True,
         streaming=True,
@@ -790,6 +804,7 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
             "cursor",
             "cursor-native",
             "devin-native",
+            "genie",
             "goose",
             "goose-native",
             "hermes",
@@ -823,6 +838,7 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
         "copilot": "omnigent.inner.copilot_harness",
         "cursor": "omnigent.inner.cursor_harness",
         "cursor-native": "omnigent.inner.cursor_native_harness",
+        "genie": "omnigent.inner.genie_harness",
         "goose": "omnigent.inner.goose_harness",
         "goose-native": "omnigent.inner.goose_native_harness",
         "hermes": "omnigent.inner.hermes_harness",
@@ -950,6 +966,9 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
         "codex-native": BackgroundTitleGeneratorSpec(
             "omnigent.runner.background_titles.codex_native:generate_background_title"
         ),
+        "genie": BackgroundTitleGeneratorSpec(
+            "omnigent.runner.background_titles.sdk:generate_background_title"
+        ),
     },
     harness_labels={
         "antigravity": "Antigravity",
@@ -958,6 +977,7 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
         "copilot": "Copilot",
         "cursor": "Cursor",
         "devin-native": "Devin",
+        "genie": "Genie",
         "hermes": "Hermes",
         # openai-agents is intentionally omitted from the picker catalog: it
         # stays a valid harness for YAML specs (and the credential-free

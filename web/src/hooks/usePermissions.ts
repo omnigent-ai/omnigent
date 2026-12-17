@@ -1,3 +1,4 @@
+import { useProjectFileScope } from "@/projectHome/projectFileViewerScope";
 import { useLoadedConversations } from "@/hooks/useSidebarData";
 /**
  * TanStack Query hooks for session, automation and workflow permissions CRUD.
@@ -26,6 +27,7 @@ import {
   isOwnerLevel,
   listAutomationPermissions,
   listPermissions,
+  listSpacePermissions,
   listWorkflowPermissions,
   revokePermission,
   revokeSharePermission,
@@ -54,6 +56,7 @@ function grantListQuery(rawTarget: ShareTarget | null, enabled: boolean) {
     queryFn: () => {
       if (target!.kind === "session") return listPermissions(target!.id);
       if (target!.kind === "workflow") return listWorkflowPermissions(target!.id);
+      if (target!.kind === "space") return listSpacePermissions(target!.id);
       return listAutomationPermissions(target!.id);
     },
     enabled: enabled && !!target,
@@ -108,6 +111,8 @@ function invalidateAfterShareChange(qc: QueryClient, target: ShareTarget): void 
   void qc.invalidateQueries({ queryKey: permissionsKey(target) });
   // The server shares an automation's continued session at once.
   if (target.kind === "automation") invalidateSessionGrants(qc);
+  // A change can be the viewer's own access, which every open view of the space shows.
+  if (target.kind === "space") void qc.invalidateQueries({ queryKey: ["spaces"] });
   void qc.invalidateQueries({ queryKey: ["conversations"] });
   void qc.invalidateQueries({ queryKey: ["project-sessions"] });
   void qc.invalidateQueries({ queryKey: PINNED_CONVERSATIONS_KEY });
@@ -115,7 +120,8 @@ function invalidateAfterShareChange(qc: QueryClient, target: ShareTarget): void 
 
 /**
  * Grant or update a permission. Invalidates the grants and session lists on
- * success. An automation or a workflow is shared at read access whatever `level` says.
+ * success. An automation or a workflow is shared at read access whatever `level` says;
+ * a space at the level given.
  */
 export function useGrantPermission(target: ShareTarget) {
   const qc = useQueryClient();
@@ -129,6 +135,10 @@ export function useGrantPermission(target: ShareTarget) {
       level: number;
       ensureMinimum?: boolean;
     }): Promise<ShareGrant> => {
+      if (target.kind === "space")
+        return ensureMinimum
+          ? grantSharePermission(target, userId, level, true)
+          : grantSharePermission(target, userId, level);
       if (target.kind !== "session") return grantSharePermission(target, userId, LEVEL_READ);
       return ensureMinimum
         ? grantPermission(target.id, userId, level, true)
@@ -155,9 +165,11 @@ export function useRevokePermission(target: ShareTarget) {
  * `null` permission level (single-user mode) is treated as unrestricted.
  */
 export function useCanEdit(conversationId: string): boolean {
+  const projectFile = useProjectFileScope(conversationId);
   const { data: conversationsData } = useLoadedConversations();
   const { session: activeSession, isLoading: sessionLoading } = useSession(conversationId);
   return useMemo(() => {
+    if (projectFile) return projectFile.level >= 2;
     const conversations = conversationsData?.pages.flatMap((p) => p.data);
     const activeConv = conversations?.find((c) => c.id === conversationId) ?? null;
     const permissionLevel = derivePermissionLevel(
@@ -168,7 +180,7 @@ export function useCanEdit(conversationId: string): boolean {
       conversationsData !== undefined,
     );
     return permissionLevel == null || permissionLevel >= 2;
-  }, [conversationsData, conversationId, activeSession, sessionLoading]);
+  }, [projectFile, conversationsData, conversationId, activeSession, sessionLoading]);
 }
 
 /**

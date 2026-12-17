@@ -265,6 +265,14 @@ def test_setup_gateway_reaches_real_agy_through_fresh_local_daemon(
                     if results:
                         control_results[stage] = results
                     parts = [{"text": f"{stage}_DONE" if results else f"{stage}_RESULT_MISSING"}]
+            authored_context = {
+                "systemInstruction": request.get("systemInstruction"),
+                "contents": [c for c in request.get("contents", []) if c.get("role") != "model"],
+            }
+            if "AGY-STARTUP" in json.dumps(authored_context):
+                for part in parts:
+                    if "text" in part:
+                        part["text"] = "AGY-STARTUP " + part["text"]
             response = {
                 "candidates": [
                     {
@@ -297,6 +305,8 @@ def test_setup_gateway_reaches_real_agy_through_fresh_local_daemon(
             "OMNIGENT_LOCAL_SINGLE_USER": "1",
             "OMNIGENT_DISABLE_CATALOG_LOOKUP": "1",
             "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
+            # The background daemon drops unlisted variables; an agy self-update ends its session.
+            "OMNIGENT_RUNNER_ENV_PASSTHROUGH": "AGY_CLI_DISABLE_AUTO_UPDATE",
             "NO_PROXY": "127.0.0.1,localhost",
         }
     )
@@ -362,10 +372,10 @@ def test_setup_gateway_reaches_real_agy_through_fresh_local_daemon(
                 "setup",
                 "--no-internal-beta",
                 stdin="\n".join(
-                    ["7", "3", "1", "3", "gateway-test", "q", "q", "q"]
+                    ["8", "3", "1", "3", "gateway-test", "q", "q", "q"]
                     if databricks
                     else [
-                        "7",
+                        "8",
                         "3",
                         "1",
                         "2",
@@ -425,7 +435,15 @@ def test_setup_gateway_reaches_real_agy_through_fresh_local_daemon(
                 client,
                 str(client.base_url).rstrip("/"),
                 harness="antigravity",
-                metadata={"host_id": host["host_id"], "workspace": str(workspace)},
+                instructions="Begin every reply with AGY-STARTUP.",
+                metadata={
+                    "host_id": host["host_id"],
+                    "workspace": str(workspace),
+                    "terminal_launch_args": [
+                        "--settings",
+                        json.dumps({"trustedWorkspaces": [str(workspace.resolve())]}),
+                    ],
+                },
             )
             session_id = created["session_id"]
             agent_id = created["agent_id"]
@@ -444,6 +462,7 @@ def test_setup_gateway_reaches_real_agy_through_fresh_local_daemon(
             page.get_by_role("button", name="Send", exact=True).click()
             replies = page.locator('[data-testid="message-bubble"][data-role="assistant"]')
             expect(replies.filter(has_text="GATEWAY_SETUP_OK")).to_have_count(1, timeout=90_000)
+            expect(replies.filter(has_text="AGY-STARTUP GATEWAY_SETUP_OK")).to_have_count(1)
             expect(page.get_by_test_id("working-indicator")).to_have_count(0, timeout=30_000)
             assert tool_completed.is_set(), "gateway did not receive the real file tool result"
             assert any("GATEWAY_SETUP_OK" in json.dumps(r.get("contents")) for r in captured)
@@ -517,6 +536,9 @@ def test_setup_gateway_reaches_real_agy_through_fresh_local_daemon(
             expect(page.get_by_test_id("working-indicator")).to_have_count(0, timeout=30_000)
             expect(page.get_by_test_id("error-pill")).to_have_count(0)
             expect(replies).to_have_count(3)
+            expect(
+                replies.filter(has_text="AGY-STARTUP GATEWAY_RECALL_OK: GATEWAY_TOOL_RESULT")
+            ).to_have_count(2)
             after_resume = transcript()
             assert after_resume[: len(before_resume)] == before_resume
             assert [item["type"] for item in after_resume[len(before_resume) :]] == [

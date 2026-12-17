@@ -7,7 +7,9 @@ import { SessionOverview } from "./SessionOverview";
 const useSessionWorktreesMock = vi.fn();
 const useWorkspaceChangedFilesMock = vi.fn();
 
-vi.mock("@/hooks/useSession", () => ({
+vi.mock("@/hooks/useSession", async (importOriginal) => ({
+  sessionQueryOptions: (await importOriginal<{ sessionQueryOptions: unknown }>())
+    .sessionQueryOptions,
   useSession: () => ({ session: { hostId: "host-1", workspace: "/repo" } }),
 }));
 vi.mock("@/hooks/useSessionWorktrees", () => ({
