@@ -11079,6 +11079,16 @@ def _seed_session_read_variants(store: SqlAlchemyConversationStore) -> list[str]
                 updated_at=1,
             )
         )
+        # Not a recovery label: the prefix is matched case-sensitively.
+        session.execute(
+            insert(SqlConversationLabel).values(
+                workspace_id=current_workspace_id(),
+                conversation_id=orphan.id,
+                key=RECOVERY_LABEL_PREFIX.upper() + "phase",
+                value="kept",
+                updated_at=1,
+            )
+        )
     return [parent.id, child.id, orphan.id]
 
 
@@ -11133,6 +11143,7 @@ def test_session_reads_return_what_orm_row_loads_return(
     duplicate ids, workspace isolation, and single- and split-database stores.
     """
     from omnigent.db.db_models import workspace_scope
+    from omnigent.session_recovery import RECOVERY_LABEL_PREFIX
 
     store: SqlAlchemyConversationStore = request.getfixturevalue(store_fixture)
     ids = _seed_session_read_variants(store)
@@ -11155,6 +11166,10 @@ def test_session_reads_return_what_orm_row_loads_return(
         assert store.get_conversations([*ids, ids[0], missing], label_keys=label_keys) == expected
     if label_keys == ():
         assert not any("conversation_labels" in sql for sql in statements), statements
+    if label_keys is None:
+        # The database, not Python, leaves out the recovery rows of an unfiltered read.
+        assert RECOVERY_LABEL_PREFIX.upper() + "phase" in expected[ids[2]].labels  # type: ignore[union-attr]
+        assert any("conversation_labels" in sql and "substr" in sql.lower() for sql in statements)
 
     with workspace_scope(101):
         assert store.get_conversation(ids[0], label_keys=label_keys) is None

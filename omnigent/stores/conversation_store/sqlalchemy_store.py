@@ -910,6 +910,19 @@ _SELECT_BULK_LABELS = select(
 _SELECT_BULK_LABELS_WITH_KEYS = _SELECT_BULK_LABELS.where(
     _CONVERSATION_LABELS.c.key.in_(bindparam("keys", expanding=True))
 )
+
+
+def _not_recovery_label(exact: Callable[[Any], Any] = lambda expression: expression) -> Any:
+    """Match labels outside the recovery prefix; ``LIKE`` would ignore ASCII case on SQLite."""
+    prefix = RECOVERY_LABEL_PREFIX
+    return exact(func.substr(_CONVERSATION_LABELS.c.key, 1, len(prefix))) != exact(literal(prefix))
+
+
+# An unfiltered bulk read drops every recovery label, so those rows are not fetched.
+_SELECT_BULK_LABELS_WITHOUT_RECOVERY = _SELECT_BULK_LABELS.where(_not_recovery_label())
+_SELECT_BULK_LABELS_WITHOUT_RECOVERY_MYSQL = _SELECT_BULK_LABELS.where(
+    _not_recovery_label(_mysql_byte_exact)
+)
 _SELECT_ITEM_ROWS = select(
     _CONVERSATION_ITEMS.c.id,
     _CONVERSATION_ITEMS.c.response_id,
@@ -1050,7 +1063,11 @@ def _fetch_labels_bulk(
         "workspace_id": current_workspace_id(),
         "conversation_ids": list(conversation_ids),
     }
-    statement = _SELECT_BULK_LABELS
+    statement = (
+        _SELECT_BULK_LABELS_WITHOUT_RECOVERY_MYSQL
+        if session.get_bind().dialect.name == "mysql"
+        else _SELECT_BULK_LABELS_WITHOUT_RECOVERY
+    )
     if keys is not None:
         statement = _SELECT_BULK_LABELS_WITH_KEYS
         params["keys"] = list(keys)
