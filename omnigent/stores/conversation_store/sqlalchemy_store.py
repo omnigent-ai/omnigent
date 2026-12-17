@@ -748,7 +748,7 @@ def _upsert_prepared_labels(
     updates: dict[str, str],
     updated_at: int,
     *,
-    known_changed: bool = False,
+    skip_pre_read: bool = False,
 ) -> None:
     """UPSERT label values already normalized for the persistence schema.
 
@@ -758,13 +758,13 @@ def _upsert_prepared_labels(
     skip the write entirely when the whole batch already matches; other
     dialects' ``merge`` fallback restamps every key in a batch it writes.
 
-    :param known_changed: The caller already read these keys and passes only
-        values that differ, so the pre-write read is skipped.
+    :param skip_pre_read: Write directly when the caller already checked the keys
+        or needs the dialect's atomic upsert regardless of their current values.
     """
     if not updates:
         return
     dialect = session.bind.dialect.name if session.bind is not None else ""
-    if not known_changed and not _upsert_skips_unchanged_rows(dialect):
+    if not skip_pre_read and not _upsert_skips_unchanged_rows(dialect):
         stored = _stored_label_values(session, conversation_id, list(updates))
         if all(
             stored.get(key) == value and not _label_stamp_is_read(key)
@@ -5400,7 +5400,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 conversation_id,
                 {SCHEDULED_TASK_ACTIVITY_LABEL_KEY: run_id},
                 stamp,
-                known_changed=True,
+                skip_pre_read=True,
             )
 
     @staticmethod
@@ -5479,7 +5479,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         }
         changed = {key: value for key, value in labels.items() if stored.get(key) != value}
         if changed:
-            _upsert_prepared_labels(session, conversation_id, changed, stamp, known_changed=True)
+            _upsert_prepared_labels(session, conversation_id, changed, stamp, skip_pre_read=True)
 
     def list_projects(
         self,
@@ -7768,25 +7768,32 @@ class SqlAlchemyConversationStore(ConversationStore):
                     target.git_branch = source.git_branch
                     # Move only this host's routing marker so internal wakes keep its shard.
                     routing_key = _SANDBOX_REQUESTED_HOST_ID_LABEL_KEY
-                    move_marker = (
-                        update(SqlConversationLabel)
+                    delete_marker = (
+                        delete(SqlConversationLabel)
                         .where(
                             SqlConversationLabel.workspace_id == workspace,
                             SqlConversationLabel.conversation_id == source_id,
                             SqlConversationLabel.key == routing_key,
                             SqlConversationLabel.value == host.host_id,
                         )
-                        .values(conversation_id=target_id, updated_at=now_epoch())
                         .execution_options(synchronize_session=False)
                     )
                     if self._conv_engine.dialect.name in ("mysql", "mariadb"):
-                        move_marker = move_marker.where(
+                        delete_marker = delete_marker.where(
                             _mysql_byte_exact(SqlConversationLabel.key)
                             == _mysql_byte_exact(literal(routing_key)),
                             _mysql_byte_exact(SqlConversationLabel.value)
                             == _mysql_byte_exact(literal(host.host_id)),
                         )
-                    conversations.execute(move_marker)
+                    deleted = cast(_RowCountResult, conversations.execute(delete_marker))
+                    if deleted.rowcount == 1:
+                        _upsert_prepared_labels(
+                            conversations,
+                            target_id,
+                            {routing_key: host.host_id},
+                            now_epoch(),
+                            skip_pre_read=True,
+                        )
                 # Deferred archive skips the host runner stop only once no live runner remains.
                 source.host_id = source.workspace = source.git_branch = None
                 _bind_runner(source, None)

@@ -232,6 +232,7 @@ async def test_stopped_role_sandbox_rejects_mismatch(db_uri, mismatch):
         "codec",
         "keyed",
         "other-host",
+        "target-marked",
     ],
 )
 async def test_archived_host_handoff_requires_exclusive_unchanged_binding(db_uri, race):
@@ -244,7 +245,10 @@ async def test_archived_host_handoff_requires_exclusive_unchanged_binding(db_uri
     conversations.set_conversation_project(previous.id, project)
     if race == "runner":
         conversations.set_runner_id(previous.id, "runner")
-    marker = {"keyed": previous.host_id, "other-host": "another-host"}.get(race)
+    keyed = race in {"keyed", "target-marked"}
+    marker = "another-host" if race == "other-host" else None
+    if keyed:
+        marker = previous.host_id
     if marker is not None:
         conversations.set_labels(previous.id, {REQUESTED_HOST_ID_LABEL_KEY: marker})
     conversations.set_labels(previous.id, {ARCHIVED_AT_LABEL_KEY: "1"})
@@ -255,7 +259,9 @@ async def test_archived_host_handoff_requires_exclusive_unchanged_binding(db_uri
     assert SqlAlchemyProjectIdentityStore(db_uri).set_active_session(
         project, LEAD_IDENTITY_UUID, previous.id if race == "inactive" else successor.id
     )
-    if race in {"codec", "keyed", "other-host"}:
+    if race == "target-marked":
+        conversations.set_labels(successor.id, {REQUESTED_HOST_ID_LABEL_KEY: "another-host"})
+    if keyed or race in {"codec", "other-host"}:
         assert conversations.handoff_archived_host(
             replace(previous, id=DECIMAL.to_public(previous.id)),
             replace(successor, id=DECIMAL.to_public(successor.id)),
@@ -267,7 +273,6 @@ async def test_archived_host_handoff_requires_exclusive_unchanged_binding(db_uri
         source = conversations.get_conversation(previous.id)
         target = conversations.get_conversation(successor.id)
         assert source.host_id is None and target.host_id == host.host_id
-        keyed = race == "keyed"
         assert target.labels.get(REQUESTED_HOST_ID_LABEL_KEY) == (host.host_id if keyed else None)
         assert source.labels.get(REQUESTED_HOST_ID_LABEL_KEY) == (None if keyed else marker)
         assert ARCHIVED_AT_LABEL_KEY not in target.labels
