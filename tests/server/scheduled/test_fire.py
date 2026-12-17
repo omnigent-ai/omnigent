@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import threading
 import time
@@ -52,9 +53,9 @@ from omnigent.server.routes._host_worktree import (
     worktree_root_fingerprint,
 )
 from omnigent.server.scheduled import fire as fire_mod
+from omnigent.server.scheduled.dispatch_scheduler import TRIGGER_POLL_SECONDS
 from omnigent.server.scheduled.fire import (
     BUSY_QUIET_SECONDS,
-    BUSY_RECHECK_SECONDS,
     BUSY_SKIP_MAX_SECONDS,
     CONTEXT_FULL_ERROR_CODE,
     FireDeps,
@@ -111,7 +112,9 @@ class _FakeConversation:
     parent_conversation_id: str | None = None
     root_conversation_id: str = ""
     terminal_launch_args: list[str] | None = None
+    harness_override: str | None = None
     title: str | None = None
+    project_id: str | None = None
 
     def __post_init__(self) -> None:
         self.root_conversation_id = self.root_conversation_id or self.id
@@ -185,13 +188,19 @@ class FakeAgentCache:
         harness: str = "claude-native",
         reasoning_effort: str | None = None,
         permission_mode: str | None = None,
+        *,
+        executor_type: str | None = None,
     ) -> None:
         self._harness = harness
         self._reasoning_effort = reasoning_effort
         self._permission_mode = permission_mode
+        self._executor_type = executor_type
 
     def load(self, agent_id: str, bundle_location: str, **_: Any) -> _FakeLoadedAgent:
-        return _FakeLoadedAgent(self._harness, self._reasoning_effort, self._permission_mode)
+        loaded = _FakeLoadedAgent(self._harness, self._reasoning_effort, self._permission_mode)
+        if self._executor_type is not None:
+            loaded.spec.executor.type = self._executor_type
+        return loaded
 
     def load_spec(self, agent_id: str, bundle_location: str, **_: Any) -> Any:
         from omnigent.spec import AgentSpec, ExecutorSpec
@@ -388,6 +397,7 @@ class FakeConversationStore:
             host_id=kwargs.get("host_id"),
             git_branch=kwargs.get("git_branch"),
             labels=dict(kwargs.get("labels", {})),
+            harness_override=kwargs.get("harness_override"),
         )
         self.created.append(kwargs)
         return conv
@@ -411,8 +421,11 @@ class FakeConversationStore:
         if action == "begin":
             self.swap_label(conversation_id, SCHEDULED_TASK_RUN_LABEL_KEY, run_id)
 
-    def clear_host_binding(self, conversation_id: str, **kwargs: Any) -> None:
+    def clear_host_binding(
+        self, conversation_id: str, *, return_conversation: bool = True, **kwargs: Any
+    ) -> _FakeConversation | None:
         self.updated.append({"id": conversation_id, "clear_host_binding": kwargs})
+        return _FakeConversation(id=conversation_id, agent_id="") if return_conversation else None
 
     def fork_conversation(self, source_conversation_id: str, **kwargs: Any) -> _FakeConversation:
         self._seq += 1
@@ -967,14 +980,17 @@ async def test_every_fired_session_starts_with_the_task_mcp_services(
 
 
 class FakeProjectStore:
-    def __init__(self, existing: set[tuple[str, str | None]]) -> None:
+    def __init__(
+        self, existing: set[tuple[str, str | None]], *, config: dict[str, Any] | None = None
+    ) -> None:
         self.existing = existing
         self.lookups: list[tuple[str, str | None]] = []
+        self.config = config or {}
 
     def get(self, project_id: str, *, user_id: str | None) -> SimpleNamespace | None:
         self.lookups.append((project_id, user_id))
         found = (project_id, user_id) in self.existing
-        return SimpleNamespace(id=project_id) if found else None
+        return SimpleNamespace(id=project_id, config=self.config) if found else None
 
 
 @pytest.mark.asyncio
@@ -1331,7 +1347,11 @@ async def test_permission_mode_launch_options(
     task = _task(permission_mode=mode)
     deps = _claude_agent_deps(FakeScheduledTaskStore(), FakeConversationStore(), harness=harness)
 
-    launch_args, labels = await fire_mod._permission_mode_launch_options(deps, task)
+    agent = deps.agent_store.get(task.agent_id)
+    selected = await fire_mod.scheduled_agent_harness(agent, deps.agent_cache)
+    launch_args, labels = await fire_mod._permission_mode_launch_options(
+        deps, task, agent=agent, harness=selected
+    )
 
     assert launch_args == args
     assert labels == ({CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY: "1"} if bypass else {})
@@ -1339,39 +1359,114 @@ async def test_permission_mode_launch_options(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("harness", "mode", "args", "bypass"),
+    ("harness", "mode", "args", "bypass", "project_harness"),
     [
-        ("claude-native", "acceptEdits", ["--permission-mode", "acceptEdits"], False),
-        ("codex-native", "default", None, False),
-        ("codex-native", "bypass", None, True),
+        ("claude-native", "acceptEdits", ["--permission-mode", "acceptEdits"], False, None),
+        ("codex-native", "default", None, False, None),
+        ("codex-native", "bypass", None, True, None),
+        pytest.param("claude-sdk", None, None, False, None, id="legacy-sdk-wrapper"),
+        pytest.param(
+            "claude-native",
+            "default",
+            ["--permission-mode", "default"],
+            False,
+            "codex-native",
+            id="shared-mode-before-harness-hints",
+        ),
+        pytest.param(
+            "claude-native",
+            "acceptEdits",
+            ["--permission-mode", "acceptEdits"],
+            False,
+            "codex-native",
+            id="saved-before-harness-hints",
+        ),
     ],
 )
 async def test_permission_mode_becomes_terminal_launch_args(
+    db_uri: str,
+    tmp_path: Path,
     harness: str,
-    mode: str,
+    mode: str | None,
     args: list[str] | None,
     bypass: bool,
+    project_harness: str | None,
 ) -> None:
-    """Each saved permission choice reaches its native launch representation."""
-    conv_store = FakeConversationStore()
-    store = FakeScheduledTaskStore(rows={"task_1": _task(permission_mode=mode)})
+    """Each persisted permission choice reaches its native launch representation."""
+    from omnigent.runtime.agent_cache import AgentCache
+    from omnigent.server.routes._sessions.helpers import _native_coding_agent_for_session
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+    from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
+
+    agents = SqlAlchemyAgentStore(db_uri)
+    artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
+    agent_id = generate_agent_id()
+    name = "claude-native-ui" if harness.startswith("claude-") else f"{harness}-ui"
+    bundle = build_agent_bundle(
+        name, executor={"type": "omnigent", "config": {"harness": harness}}, include_llm=False
+    )
+    location = bundle_location(agent_id, bundle)
+    artifacts.put(location, bundle)
+    agents.create(agent_id, name, location)
+    cache = AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "cache")
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user(RESERVED_USER_LOCAL)
+    projects = SqlAlchemyProjectStore(db_uri)
+    project = projects.create(
+        uuid.uuid4().hex,
+        "Automation",
+        RESERVED_USER_LOCAL,
+        config={"harness": project_harness} if project_harness else {},
+    )
+    store = SqlAlchemyScheduledTaskStore(db_uri)
+    # Persist directly as an older server did, before hints affected validation.
+    task = store.create(
+        uuid.uuid4().hex,
+        "Automation",
+        "Review changes",
+        "FREQ=HOURLY",
+        None,
+        agent_id,
+        "UTC",
+        permission_mode=mode,
+        project_id=project.id,
+        host_id=_SQL_HOST_ID,
+        workspace="/repo",
+    )
+    conversations = SqlAlchemyConversationStore(db_uri)
+    launched = []
 
     async def _launch(conv: Any, task: Any) -> None:
-        return None
+        launched.append(conv.id)
 
-    on_fire = build_on_fire(
-        _claude_agent_deps(store, conv_store, harness=harness),
-        launch_dispatch=_launch,
+    deps = _deps(
+        store,
+        agent_store=agents,
+        agent_cache=cache,
+        artifact_store=artifacts,
+        conversation_store=conversations,
+        permission_store=permissions,
+        project_store=projects,
+        host_registry=FakeHostRegistry({_SQL_HOST_ID}),
     )
-    await on_fire(0, "task_1")
+    await build_on_fire(deps, launch_dispatch=_launch)(0, task.id)
     await _drain()
 
-    assert len(conv_store.created) == 1
-    assert conv_store.created[0]["terminal_launch_args"] == args
+    (run,) = store.list_runs(task.id)[0]
+    assert run.status == "running"
+    assert len(launched) == 1
+    session = conversations.get_conversation(launched[0])
+    assert session is not None
+    assert session.terminal_launch_args == args
+    assert session.harness_override is None
 
-    assert conv_store.created[0]["labels"].get(CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY) == (
-        "1" if bypass else None
-    )
+    expected = "claude-native" if harness == "claude-sdk" else harness
+    wrapper = "claude-code-native-ui" if expected == "claude-native" else "codex-native-ui"
+    assert session.labels["omnigent.wrapper"] == wrapper
+    delivery = _native_coding_agent_for_session(session)
+    assert delivery is not None and delivery.harness == expected
+    assert session.labels.get(CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY) == ("1" if bypass else None)
+    assert store.get(task.id).permission_mode == mode
 
 
 @pytest.mark.asyncio
@@ -1475,9 +1570,20 @@ async def test_spec_reasoning_effort_seeded_at_fire() -> None:
 
 
 @pytest.mark.asyncio
-async def test_task_reasoning_effort_overrides_spec_at_fire() -> None:
+@pytest.mark.parametrize("missing_update", [False, True])
+async def test_task_reasoning_effort_overrides_spec_at_fire(
+    missing_update: bool, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
     """An explicit task effort wins over the spec default."""
     conv_store = FakeConversationStore()
+    if missing_update:
+        update = conv_store.update_conversation
+
+        def vanished(*args: Any, **kwargs: Any):
+            update(*args, **kwargs)
+            return
+
+        monkeypatch.setattr(conv_store, "update_conversation", vanished)
     store = FakeScheduledTaskStore(rows={"task_1": _task(reasoning_effort="low")})
 
     async def _launch(conv: Any, task: Any) -> None:
@@ -1492,6 +1598,12 @@ async def test_task_reasoning_effort_overrides_spec_at_fire() -> None:
 
     assert any(u.get("reasoning_effort") == "low" for u in conv_store.updated)
     assert not any(u.get("reasoning_effort") == "high" for u in conv_store.updated)
+    if missing_update:
+        assert any(
+            record.levelno == logging.WARNING
+            and "launch settings were not saved" in record.message
+            for record in caplog.records
+        )
 
 
 @pytest.mark.asyncio
@@ -1514,24 +1626,59 @@ async def test_no_reasoning_effort_when_spec_has_none() -> None:
 
 
 @pytest.mark.asyncio
-async def test_native_wrapper_task_stamps_terminal_first_labels() -> None:
-    """A native-CLI (Pi) automation session gets the terminal-first labels.
-
-    Interactive New Chat stamps ``omnigent.ui = terminal`` + the wrapper label
-    so the web UI shows the Chat/Terminal switcher; the fire path must stamp the
-    same labels or the session renders Chat-only with no way to its terminal.
-    """
-    from omnigent.native.native_coding_agents import PI_NATIVE_AGENT_NAME
-
+@pytest.mark.parametrize(
+    ("name", "harness", "mode", "wrapper", "project_harness", "executor_type"),
+    [
+        ("pi-native-ui", "pi-native", None, "pi-native-ui", None, None),
+        ("claude-native-ui", "codex-native", "read-only", "codex-native-ui", None, None),
+        pytest.param(
+            "assistant",
+            "claude-native",
+            None,
+            None,
+            "codex-native",
+            "omnigent",
+            id="ordinary-project",
+        ),
+        pytest.param(
+            "assistant",
+            "claude-native",
+            None,
+            None,
+            "codex-native",
+            "agents_sdk",
+            id="invalid-project-override",
+        ),
+    ],
+)
+async def test_native_wrapper_task_stamps_terminal_first_labels(
+    name: str,
+    harness: str,
+    mode: str | None,
+    wrapper: str | None,
+    project_harness: str | None,
+    executor_type: str | None,
+) -> None:
+    """Native sessions get terminal UI, and only registered wrappers get a wrapper label."""
     conv_store = FakeConversationStore()
-    store = FakeScheduledTaskStore(rows={"task_1": _task()})
+    store = FakeScheduledTaskStore(
+        rows={
+            "task_1": _task(
+                permission_mode=mode,
+                project_id="proj_1" if project_harness else None,
+            )
+        }
+    )
     deps = _deps(
         store,
         conversation_store=conv_store,
         agent_store=FakeAgentStore(
-            {"ag_1": _FakeAgent("ag_1", bundle_location="ag_1/hash", name=PI_NATIVE_AGENT_NAME)}
+            {"ag_1": _FakeAgent("ag_1", bundle_location="ag_1/hash", name=name)}
         ),
-        agent_cache=FakeAgentCache(harness="pi-native"),
+        agent_cache=FakeAgentCache(harness=harness, executor_type=executor_type),
+        project_store=FakeProjectStore(
+            {("proj_1", RESERVED_USER_LOCAL)}, config={"harness": project_harness}
+        ),
     )
 
     async def _launch(conv: Any, task: Any) -> None:
@@ -1541,10 +1688,18 @@ async def test_native_wrapper_task_stamps_terminal_first_labels() -> None:
     await on_fire(0, "task_1")
     await _drain()
 
-    assert conv_store.label_writes["conv_1"] == {
-        "omnigent.ui": "terminal",
-        "omnigent.wrapper": PI_NATIVE_AGENT_NAME,
-    }
+    expected_labels = {"omnigent.ui": "terminal"}
+    if wrapper is not None:
+        expected_labels["omnigent.wrapper"] = wrapper
+    assert conv_store.label_writes["conv_1"] == expected_labels
+    assert conv_store.created[0].get("harness_override") is None
+    if mode is not None:
+        assert conv_store.created[0]["terminal_launch_args"] == [
+            "--sandbox",
+            "read-only",
+            "--ask-for-approval",
+            "on-request",
+        ]
 
 
 @pytest.mark.asyncio
@@ -4434,8 +4589,9 @@ async def test_a_continue_waits_for_the_first_sandbox_still_provisioning(
     monkeypatch.setattr(sessions, "ensure_runner_connected", _connected)
     monkeypatch.setattr(fire_mod, "_send_prompt", AsyncMock())
     store = FakeScheduledTaskStore(rows={"task_1": task})
+    hosts = FakeHostStore()
     dispatch = fire_mod._make_reuse_dispatch(
-        _deps(store, conversation_store=conv_store, managed_launches=tracker)
+        _deps(store, conversation_store=conv_store, managed_launches=tracker, host_store=hosts)
     )
 
     sending = asyncio.create_task(dispatch(conv_store.existing["conv_prev"], task))
@@ -4445,6 +4601,7 @@ async def test_a_continue_waits_for_the_first_sandbox_still_provisioning(
         await asyncio.sleep(0.05)
     assert not sending.done() and reached == []
     conv_store.existing["conv_prev"] = _continued_session(host_id=own, workspace="/ws")
+    hosts.hosts[own] = _FakeHost(own, RESERVED_USER_LOCAL, sandbox_provider="agent_sandbox")
     tracker.finish("conv_prev")
     await sending
 
@@ -4482,21 +4639,45 @@ async def test_a_sandbox_continue_never_reaches_a_runner_outside_its_sandbox(
 
 
 @pytest.mark.asyncio
-async def test_continue_dispatch_failure_records_a_failed_run() -> None:
+@pytest.mark.parametrize(
+    "failure", ["unreachable", "runner-unavailable", "unexpected", "ownership"]
+)
+async def test_continue_dispatch_failure_records_a_failed_run(
+    failure: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    from omnigent.errors import ErrorCode, OmnigentError
+
     conv_store = _ExistingConversationStore(_continued_session())
     store = FakeScheduledTaskStore(rows={"task_1": _continuing_task()})
 
-    async def _launch(conv: Any, task: Any) -> None:
-        raise RuntimeError("runner never came up")
+    error = {
+        "unreachable": fire_mod._SessionUnreachableError("no runner can be reached or woken"),
+        "runner-unavailable": OmnigentError(
+            "runner unavailable", code=ErrorCode.RUNNER_UNAVAILABLE
+        ),
+        "unexpected": RuntimeError("runner never came up"),
+        "ownership": fire_mod._CannotLaunchScheduledFire(
+            "host not owned", error_code="host_not_owned"
+        ),
+    }[failure]
 
-    await build_on_fire(_deps(store, conversation_store=conv_store), launch_dispatch=_launch)(
-        0, "task_1"
-    )
-    await _drain()
+    async def _launch(conv: Any, task: Any) -> None:
+        raise error
+
+    with caplog.at_level(logging.WARNING, logger=fire_mod._logger.name):
+        await build_on_fire(_deps(store, conversation_store=conv_store), launch_dispatch=_launch)(
+            0, "task_1"
+        )
+        await _drain()
 
     assert [(run["status"], run["error_code"], run["conversation_id"]) for run in store.runs] == [
-        ("failed", "launch_failed", "conv_prev")
+        ("failed", "host_not_owned" if failure == "ownership" else "launch_failed", "conv_prev")
     ]
+    records = [record for record in caplog.records if record.name == fire_mod._logger.name]
+    logged_exception = failure in ("unexpected", "ownership")
+    expected_level = logging.ERROR if logged_exception else logging.WARNING
+    assert [record.levelno for record in records] == [expected_level]
+    assert (records[0].exc_info is not None) == logged_exception
 
 
 # Whether a runner that never connected makes its startup ``rate_limited``, by the
@@ -4842,7 +5023,7 @@ async def test_cancelled_session_creation_waits_for_writes_before_cleanup(
             entered.set()
             await release.wait()
 
-    async def presentation(*args: Any) -> dict[str, str]:
+    async def presentation(*args: Any, **kwargs: Any) -> dict[str, str]:
         if stage == "presentation":
             entered.set()
             await release.wait()
@@ -4857,7 +5038,7 @@ async def test_cancelled_session_creation_waits_for_writes_before_cleanup(
 
     monkeypatch.setattr(_host_worktree, "create_worktree_on_host", create_worktree)
     monkeypatch.setattr(conversations, "create_conversation", create_conversation)
-    monkeypatch.setattr(fire_mod, "_fire_project_id", project)
+    monkeypatch.setattr(fire_mod, "_fire_project", project)
     monkeypatch.setattr(fire_mod, "_presentation_labels", presentation)
     monkeypatch.setattr(helpers, "_remove_session_worktree_best_effort", remove)
     deps = _deps(
@@ -5068,7 +5249,9 @@ _SESSION_APPROVAL_SKIPPING_MODE_CASES: list[
 def test_session_approval_skipping_mode(
     labels: dict[str, str], launch_args: list[str] | None, expected: str | None
 ) -> None:
-    conv = SimpleNamespace(labels=labels, terminal_launch_args=launch_args)
+    conv = SimpleNamespace(
+        labels=labels, terminal_launch_args=launch_args, harness_override=None, agent_id=None
+    )
 
     assert fire_mod.session_approval_skipping_mode(conv) == expected
 
@@ -5079,7 +5262,16 @@ def test_session_approval_skipping_mode(
         (["--permission-mode=bypassPermissions"], True),
         (["--permission-mode=dontAsk"], True),
         (["--ask-for-approval=never"], True),
-        (["-a", "never"], False),
+        (["-a", "never"], True),
+        # Codex's own reading: legacy Full Access, typed flags winning, and TOML comments.
+        (["-c", 'default_permissions=":danger-full-access"'], True),
+        (["-a", "never", "-c", 'approval_policy="on-request"'], True),
+        (["-c", 'approval_policy="never" # note'], True),
+        (["-a", "on-request"], False),
+        # Config too deeply nested for the parser counts as skipping, instead of raising.
+        (["-c", "network.example=" + "[" * 500 + "0" + "]" * 500], True),
+        # A file profile's policy is only known at launch, so it counts as skipping.
+        (["--profile", "open"], True),
         (["--ask-for-approval", "never", "--ask-for-approval", "on-request", "-a", "never"], True),
         (["--permission-mode=auto"], False),
         (["--append-system-prompt=--dangerously-skip-permissions"], False),
@@ -5100,7 +5292,9 @@ def test_session_approval_skipping_mode_never_misses_main() -> None:
             for needle in fire_mod._APPROVAL_SKIPPING_LAUNCH_ARGS
         )
         if main_refuses:
-            conv = SimpleNamespace(labels={}, terminal_launch_args=launch_args)
+            conv = SimpleNamespace(
+                labels={}, terminal_launch_args=launch_args, harness_override=None, agent_id=None
+            )
             assert fire_mod.session_approval_skipping_mode(conv) is not None, launch_args
 
 
@@ -5141,6 +5335,18 @@ def test_new_session_run_titles_carry_the_fire_time_in_the_task_timezone(
 # ── Runs that start from a copy of a session ───────────────────────────────
 
 
+def test_a_factory_slack_manager_run_sends_the_sender_note_with_its_saved_prompt() -> None:
+    """Sender facts reach a Slack manager at run time, so its saved prompt never changes."""
+    from omnigent.factory.beta.slack_manager import manager_configuration
+    from omnigent.factory.slack_trigger import MANAGER_SENDER_FACTS_NOTE
+
+    saved = manager_configuration("1" * 32, "2" * 32, "C0FORWARD")["prompt"]
+    text = fire_mod._task_event(_task(prompt=saved)).data["content"][0]["text"]
+    assert "omnigent-trigger" not in text
+    assert text.startswith("This automation watches Slack")
+    assert text.index(MANAGER_SENDER_FACTS_NOTE) < text.index("<omnigent-automation-context>")
+
+
 def test_a_run_from_a_session_sends_its_instructions_or_the_opener_when_empty() -> None:
     assert run_prompt_text(_task(prompt="Do the work.")) == "Do the work."
     assert run_prompt_text(_task(source_session_id="conv_source", prompt=" ")) == (
@@ -5151,17 +5357,32 @@ def test_a_run_from_a_session_sends_its_instructions_or_the_opener_when_empty() 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("role", "mode", "harness", "spec_mode", "refused"),
+    ("role", "mode", "harness", "spec_mode", "refused", "override"),
     [
-        (False, None, "claude-native", None, False),
-        (False, "bypassPermissions", "claude-native", None, False),
-        (True, None, "claude-native", None, False),
-        (True, "default", "claude-native", None, False),
-        (True, "bypassPermissions", "claude-native", None, True),
-        (True, "default", "claude-native", "bypassPermissions", True),
-        (True, None, "cursor-native", None, True),
-        (True, "ask", "cursor-native", None, False),
-        (True, "read-only", "codex-native", None, False),
+        (False, None, "claude-native", None, False, None),
+        (False, "bypassPermissions", "claude-native", None, False, None),
+        (True, None, "claude-native", None, False, None),
+        (True, "default", "claude-native", None, False, None),
+        (True, "bypassPermissions", "claude-native", None, True, None),
+        (True, "default", "claude-native", "bypassPermissions", True, None),
+        (True, None, "cursor-native", None, True, None),
+        (True, "ask", "cursor-native", None, False, None),
+        (True, "read-only", "codex-native", None, False, None),
+        pytest.param(
+            True,
+            "default",
+            "claude-native",
+            None,
+            False,
+            "codex-native",
+            id="role-source-override",
+        ),
+        pytest.param(
+            False, None, "claude-sdk", None, False, "codex-native", id="sdk-source-override"
+        ),
+        pytest.param(
+            False, None, "kiro-native", None, True, "codex-native", id="unsupported-native"
+        ),
     ],
 )
 async def test_a_run_starts_from_a_copy_of_the_source_session(
@@ -5170,6 +5391,7 @@ async def test_a_run_starts_from_a_copy_of_the_source_session(
     harness: str,
     spec_mode: str | None,
     refused: bool,
+    override: str | None,
 ) -> None:
     from omnigent.factory.role_launch import role_permission_args
     from omnigent.stores.conversation_store import ROLE_APPROVAL_REQUIRED_LABEL_KEY
@@ -5177,7 +5399,7 @@ async def test_a_run_starts_from_a_copy_of_the_source_session(
     conv_store = FakeConversationStore()
     labels = {ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1"} if role else {}
     conv_store.get_conversation = lambda conversation_id: _FakeConversation(  # type: ignore[method-assign]
-        id=conversation_id, agent_id="ag_1", labels=labels
+        id=conversation_id, agent_id="ag_1", labels=labels, harness_override=override
     )
     store = FakeScheduledTaskStore(
         rows={"task_1": _task(source_session_id="conv_source", permission_mode=mode)}
@@ -5192,7 +5414,9 @@ async def test_a_run_starts_from_a_copy_of_the_source_session(
             store,
             conversation_store=conv_store,
             agent_store=FakeAgentStore({"ag_1": _FakeAgent("ag_1", bundle_location="ag_1/hash")}),
-            agent_cache=FakeAgentCache(harness, permission_mode=spec_mode),
+            agent_cache=FakeAgentCache(
+                harness, permission_mode=spec_mode, executor_type="omnigent"
+            ),
         ),
         launch_dispatch=_launch,
     )
@@ -5203,17 +5427,22 @@ async def test_a_run_starts_from_a_copy_of_the_source_session(
     if refused:
         assert conv_store.forked == [] and conv_store.host_bindings == [] and launched == []
         assert [(run["status"], run["error_code"]) for run in store.runs] == [
-            ("failed", "permission_mode_not_allowed")
+            (
+                "failed",
+                "permission_mode_not_allowed" if role else "source_session_incompatible",
+            )
         ]
         return
     (fork,) = conv_store.forked
     if role:
         assert fork["extra_labels"][ROLE_APPROVAL_REQUIRED_LABEL_KEY] == "1"
         assert fork["override_terminal_launch_args"] == role_permission_args(harness, mode)
+    assert not any(update.get("harness_override") for update in conv_store.updated)
     assert (fork["source_id"], fork["agent_id"]) == ("conv_source", "ag_1")
     assert fork["title"].startswith("nightly (")
     # The run rebuilds its native transcript from its own copy, never another session's file.
     assert fork["resume_source_native_session"] is False
+    assert fork["carry_history_into_native"] is (harness != "claude-sdk")
     # It plans its own work: the source's journal stays behind.
     assert fork["copy_journal"] is False
     assert {
@@ -6173,13 +6402,15 @@ def _busy_until_check(
     )
     sched_store = Mock(list_runs=Mock(return_value=(runs, None)))
     conversation_store = Mock(get_session_activity=Mock(return_value=activity))
-    return build_busy_until(_deps(sched_store, conversation_store=conversation_store))
+    check = build_busy_until(_deps(sched_store, conversation_store=conversation_store))
+    # The scheduler passes the trigger's poll delay; these cases use its default.
+    return lambda task, now: check(task, now, TRIGGER_POLL_SECONDS)
 
 
 @pytest.mark.parametrize(
     ("session_mode", "live_status", "minutes_since_last_run", "wait_seconds"),
     [
-        pytest.param("continue", "running", 2, BUSY_RECHECK_SECONDS, id="turn-in-progress"),
+        pytest.param("continue", "running", 2, TRIGGER_POLL_SECONDS, id="turn-in-progress"),
         # Never later than ten minutes after the latest poll.
         pytest.param("continue", "waiting", 9, 60, id="waiting-on-approval-until-backstop"),
         pytest.param(
@@ -6254,7 +6485,7 @@ async def test_a_late_poll_counts_the_ten_minutes_from_the_current_time() -> Non
     # A Run now went out five minutes before this poll was due.
     check = _busy_until_check("running", due - 5 * 60)
     task = _task(session_mode="continue", session_id="sess_busy_check", next_run_at=due)
-    assert await check(task, due) == due + BUSY_RECHECK_SECONDS
+    assert await check(task, due) == due + TRIGGER_POLL_SECONDS
     # Dispatched half an hour late, the poll is sent even though the session looks busy.
     assert await check(task, due + 30 * 60) is None
 
@@ -6264,7 +6495,7 @@ async def test_the_ten_minutes_count_from_when_the_latest_poll_went_out() -> Non
     # The latest poll was due half an hour ago but only went out two minutes ago.
     check = _busy_until_check("running", due - 30 * 60, fired_at=due - 2 * 60)
     task = _task(session_mode="continue", session_id="sess_busy_check", next_run_at=due)
-    assert await check(task, due) == due + BUSY_RECHECK_SECONDS
+    assert await check(task, due) == due + TRIGGER_POLL_SECONDS
 
 
 async def test_the_ten_minutes_count_from_the_tasks_latest_firing() -> None:
@@ -6278,7 +6509,7 @@ async def test_the_ten_minutes_count_from_the_tasks_latest_firing() -> None:
         next_run_at=due,
         last_run_at=due - 2 * 60,
     )
-    assert await check(task, due) == due + BUSY_RECHECK_SECONDS
+    assert await check(task, due) == due + TRIGGER_POLL_SECONDS
 
 
 @pytest.mark.parametrize("status", ["scheduled", "starting"])
@@ -6287,13 +6518,13 @@ async def test_a_poll_still_being_delivered_counts_as_busy(status) -> None:
     # The session looks quiet, but the previous poll is still on its way, e.g. in a sandbox.
     check = _busy_until_check("idle", due - 60, fired_at=due - 60, status=status)
     task = _task(session_mode="continue", session_id="sess_busy_check", next_run_at=due)
-    assert await check(task, due) == due + BUSY_RECHECK_SECONDS
+    assert await check(task, due) == due + TRIGGER_POLL_SECONDS
 
 
 @pytest.mark.parametrize(
     ("pending", "wait_seconds"),
     [
-        pytest.param(1, BUSY_RECHECK_SECONDS, id="approval-pending"),
+        pytest.param(1, TRIGGER_POLL_SECONDS, id="approval-pending"),
         pytest.param(0, None, id="nothing-pending"),
     ],
 )
@@ -6350,3 +6581,261 @@ def test_a_loop_timer_fires_its_prompt_as_a_tagged_message() -> None:
         "is_meta": True,
         "content": [{"type": "input_text", "text": wake}],
     }
+
+
+async def test_continuation_interprets_profile_arguments_for_the_sessions_harness(
+    db_uri: str,
+) -> None:
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    conversations = SqlAlchemyConversationStore(db_uri)
+    task = _task(agent_id="a" * 32, permission_mode="auto", host_id=None, workspace=None)
+    for harness, expected_code in (
+        ("claude-native", None),
+        ("codex-native", fire_mod.UNATTENDED_PERMISSION_ERROR_CODE),
+    ):
+        session = conversations.create_conversation(
+            agent_id=task.agent_id,
+            harness_override=harness,
+            terminal_launch_args=["-p", "hi"],
+        )
+        saved = conversations.get_conversation(session.id)
+        problem = fire_mod.check_continued_session(
+            task, saved, host_store=None, permission_store=None
+        )
+        assert (problem[1] if problem else None) == expected_code
+
+
+@pytest.mark.parametrize(
+    ("task_owner", "host_owner", "host_generation", "expected"),
+    [
+        ("owner", "owner", "generation", True),
+        ("owner", "other", "generation", False),
+        ("owner", "owner", "old-generation", False),
+        (None, "other", None, True),
+    ],
+)
+def test_sandbox_host_ownership_uses_the_current_account(
+    task_owner: str | None, host_owner: str, host_generation: str | None, expected: bool
+) -> None:
+    task = _sandbox_continue_task(user_id=task_owner, account_generation="generation")
+    host = _FakeHost("host", host_owner, account_generation=host_generation)
+    assert fire_mod._task_owns_host(task, host) is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("host_case", ["owner", "other", "old-generation", "missing", "error"])
+async def test_sandbox_continue_validates_the_registered_host(host_case: str) -> None:
+    task = _sandbox_continue_task(user_id="owner", account_generation="generation")
+    host_id = continued_sandbox_host_id(task.id, task.workspace_id)
+    host = _FakeHost(
+        host_id,
+        "other" if host_case == "other" else "owner",
+        account_generation="old-generation" if host_case == "old-generation" else "generation",
+        sandbox_provider="box",
+    )
+    hosts = FakeHostStore({} if host_case == "missing" else {host_id: host})
+    if host_case == "error":
+        hosts.get_host = Mock(side_effect=RuntimeError("store unavailable"))
+    deps = _deps(FakeScheduledTaskStore(), host_store=hosts, sandbox_config=_FakeSandboxConfig())
+    if host_case in ("owner", "missing"):
+        assert (await fire_mod._resolve_effective_task(deps, task)).host_id is None
+    else:
+        with pytest.raises(fire_mod._CannotLaunchScheduledFire) as raised:
+            await fire_mod._resolve_effective_task(deps, task)
+        assert raised.value.error_code == (
+            "host_store_failed" if host_case == "error" else "host_not_owned"
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner_matches", [True, False])
+async def test_sandbox_continuation_binding_checks_the_host_owner(owner_matches: bool) -> None:
+    task = _sandbox_continue_task(
+        user_id="owner", account_generation="generation", last_run_conversation_id="conv_prev"
+    )
+    host_id = continued_sandbox_host_id(task.id, task.workspace_id)
+    host = _FakeHost(
+        host_id,
+        "owner" if owner_matches else "other",
+        account_generation="generation",
+        sandbox_provider="box",
+    )
+    conv = _continued_session(host_id=host_id, workspace="/ws")
+    hosts = FakeHostStore({host_id: host})
+    deps = _deps(
+        FakeScheduledTaskStore(),
+        host_store=hosts,
+        conversation_store=_ExistingConversationStore(conv),
+    )
+    assert await fire_mod._continued_host_binding(deps, task) == (
+        (host_id, "/ws") if owner_matches else None
+    )
+    problem = fire_mod.continued_session_placement_problem(task, conv, host_store=hosts)
+    assert (problem[1] if problem else None) == (None if owner_matches else "host_not_owned")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("host_case", ["owner", "other", "old-generation", "missing", "error"])
+async def test_sandbox_reuse_checks_ownership_before_waking(
+    monkeypatch: pytest.MonkeyPatch, host_case: str
+) -> None:
+    from omnigent.server.routes import sessions
+
+    task = _sandbox_continue_task(user_id="owner", account_generation="generation")
+    host_id = continued_sandbox_host_id(task.id, task.workspace_id)
+    conv = _continued_session(host_id=host_id)
+    host = _FakeHost(
+        host_id,
+        "other" if host_case == "other" else "owner",
+        account_generation="old-generation" if host_case == "old-generation" else "generation",
+        sandbox_provider="box",
+    )
+    hosts = FakeHostStore({} if host_case == "missing" else {host_id: host})
+    if host_case == "error":
+        hosts.get_host = Mock(side_effect=RuntimeError("store unavailable"))
+    wake = AsyncMock(return_value=(object(), conv))
+    send = AsyncMock()
+    monkeypatch.setattr(sessions, "ensure_runner_connected", wake)
+    monkeypatch.setattr(fire_mod, "_send_prompt", send)
+    dispatch = fire_mod._make_reuse_dispatch(_deps(FakeScheduledTaskStore(), host_store=hosts))
+    if host_case == "owner":
+        await dispatch(conv, task)
+        wake.assert_awaited_once()
+        send.assert_awaited_once()
+    else:
+        with pytest.raises(fire_mod._CannotLaunchScheduledFire) as raised:
+            await dispatch(conv, task)
+        expected = {"missing": "host_not_found", "error": "host_store_failed"}.get(
+            host_case, "host_not_owned"
+        )
+        assert raised.value.error_code == expected
+        assert fire_mod._launch_failure(raised.value)["error_code"] == expected
+        wake.assert_not_awaited()
+        send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("host_case", ["owner", "other", "old-generation"])
+async def test_sandbox_start_checks_ownership_before_launching(
+    monkeypatch: pytest.MonkeyPatch, host_case: str
+) -> None:
+    from omnigent.server.managed_hosts import ManagedLaunchTracker
+    from omnigent.server.routes import sessions
+
+    task = _sandbox_continue_task(user_id="owner", account_generation="generation")
+    host_id = continued_sandbox_host_id(task.id, task.workspace_id)
+    host = _FakeHost(
+        host_id,
+        "other" if host_case == "other" else "owner",
+        account_generation="old-generation" if host_case == "old-generation" else "generation",
+        sandbox_provider="box",
+    )
+    tracker = ManagedLaunchTracker()
+
+    async def launch(**kwargs: Any) -> None:
+        kwargs["tracker"].finish(kwargs["session_id"])
+
+    run_launch = AsyncMock(side_effect=launch)
+    fail_run = AsyncMock()
+    monkeypatch.setattr(sessions, "_run_managed_launch", run_launch)
+    monkeypatch.setattr(sessions, "_publish_sandbox_status", Mock())
+    monkeypatch.setattr(
+        sessions,
+        "_start_managed_launch_task",
+        lambda _session_id, coro, **_kwargs: asyncio.create_task(coro),
+    )
+    monkeypatch.setattr(fire_mod, "_end_failed_first_start", fail_run)
+    monkeypatch.setattr(fire_mod, "clear_manager_initializing", AsyncMock())
+    deps = _deps(
+        FakeScheduledTaskStore(),
+        host_store=FakeHostStore({host_id: host}),
+        sandbox_config=_FakeSandboxConfig(),
+        managed_launches=tracker,
+    )
+    start = fire_mod._make_managed_sandbox_start(deps)
+    launch_task = start(
+        _continued_session(),
+        task,
+        host_id,
+        fire_mod._LaunchErrorCodes(before_binding="before", after_binding="after"),
+    )
+    if host_case == "owner":
+        await launch_task
+        run_launch.assert_awaited_once()
+        assert run_launch.await_args.kwargs["relaunch_host"] is host
+        fail_run.assert_not_awaited()
+    else:
+        with pytest.raises(fire_mod._CannotLaunchScheduledFire):
+            await launch_task
+        run_launch.assert_not_awaited()
+        assert fail_run.await_args.args[4] == "host_not_owned"
+        assert tracker.get("conv_prev").settled.is_set()
+
+
+@pytest.mark.asyncio
+async def test_sandbox_host_store_failure_records_a_failed_fire() -> None:
+    task = _sandbox_continue_task()
+    hosts = FakeHostStore()
+    hosts.get_host = Mock(side_effect=RuntimeError("store unavailable"))
+    store = FakeScheduledTaskStore(rows={task.id: task})
+    conversations = FakeConversationStore()
+    deps = _deps(
+        store,
+        host_store=hosts,
+        conversation_store=conversations,
+        sandbox_config=_FakeSandboxConfig(),
+    )
+    await build_on_fire(deps)(0, task.id)
+    await _drain()
+    assert [run["error_code"] for run in store.runs] == ["host_store_failed"]
+    assert conversations.created == []
+
+
+@pytest.mark.asyncio
+async def test_sandbox_join_refusal_records_its_code() -> None:
+    task = _sandbox_continue_task(last_run_conversation_id="conv_prev")
+    host_id = continued_sandbox_host_id(task.id, task.workspace_id)
+    host = _FakeHost(host_id, "local", sandbox_provider="box")
+    conv = _continued_session(host_id=host_id, workspace="/ws")
+    store = FakeScheduledTaskStore(rows={task.id: task})
+    deps = _deps(
+        store,
+        host_store=FakeHostStore({host_id: host}),
+        conversation_store=_ExistingConversationStore(conv),
+        sandbox_config=_FakeSandboxConfig(),
+    )
+
+    async def refuse(_conv: Any, _task: Any) -> None:
+        raise fire_mod._CannotLaunchScheduledFire("host not owned", error_code="host_not_owned")
+
+    await build_on_fire(deps, launch_dispatch=refuse)(0, task.id)
+    await _drain()
+    assert [run["error_code"] for run in store.runs] == ["host_not_owned"]
+
+
+@pytest.mark.asyncio
+async def test_missing_sandbox_host_keeps_the_existing_session_binding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.server.routes import sessions
+
+    task = _sandbox_continue_task(session_id="conv_prev")
+    host_id = continued_sandbox_host_id(task.id, task.workspace_id)
+    store = FakeScheduledTaskStore(rows={task.id: task})
+    conversations = _ExistingConversationStore(
+        _continued_session(host_id=host_id, workspace="/ws")
+    )
+    wake = AsyncMock()
+    monkeypatch.setattr(sessions, "ensure_runner_connected", wake)
+    deps = _deps(
+        store,
+        conversation_store=conversations,
+        host_store=FakeHostStore(),
+        sandbox_config=_FakeSandboxConfig(),
+    )
+    await build_on_fire(deps)(0, task.id)
+    await _drain()
+    assert [run["error_code"] for run in store.runs] == ["host_not_found"]
+    assert store.released == []
+    wake.assert_not_awaited()

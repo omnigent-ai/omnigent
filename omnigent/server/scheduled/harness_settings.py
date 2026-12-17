@@ -492,20 +492,37 @@ async def validate_scheduled_permission_support(
     agent: Any,
     agent_cache: Any,
     continues_session: bool = False,
-) -> None:
+    one_time_session: Conversation | None = None,
+    source: Conversation | None = None,
+) -> str | None:
     """Reject modes belonging to a different harness, or an inherited approval-skipping mode.
 
     :param continues_session: Whether the task continues a session. Without a mode of its
         own, the task wakes that session in the session's mode, so nothing is inherited.
+    :param one_time_session: A session that fire must wake and cannot replace.
     """
     if permission_mode is None:
         if continues_session:
-            return
+            return None
         problem = await inherited_approval_skipping_problem(agent, agent_cache)
         if problem is not None:
             raise OmnigentError(problem, code=ErrorCode.INVALID_INPUT)
-        return
-    harness = await scheduled_agent_harness(agent, agent_cache)
+        if source is None:
+            return None
+    if one_time_session is not None:
+        from omnigent.server.routes._sessions.helpers import _resolve_harness
+
+        harness = await asyncio.to_thread(
+            _resolve_harness, one_time_session, agent=agent, agent_cache=agent_cache
+        )
+    else:
+        harness = await scheduled_agent_harness(agent, agent_cache)
+    if source is not None:
+        await role_source_launch_options(
+            source, agent, permission_mode, agent_cache, harness_override=harness
+        )
+    if permission_mode is None:
+        return harness
     if harness is None:
         raise OmnigentError(
             "Cannot resolve the agent's harness to validate permission_mode; try again later",
@@ -517,3 +534,4 @@ async def validate_scheduled_permission_support(
             f"{_permission_mode_choices(harness)}",
             code=ErrorCode.INVALID_INPUT,
         )
+    return harness

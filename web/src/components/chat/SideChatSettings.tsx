@@ -38,6 +38,7 @@ import { updateSession } from "@/lib/sessionsApi";
 import { parentIdFromLabels } from "@/lib/sessionHost";
 import { sideChatSettingsMutationKey, type SideChatModelSettings } from "@/lib/sideChat";
 import type { Session } from "@/lib/types";
+import { isSupersededWrite } from "@/lib/supersededWrite";
 
 /** Model controls always address this pane's session, independent of the active main chat. */
 export function SideChatSettings({
@@ -93,6 +94,8 @@ export function SideChatSettings({
       }));
     },
     onError: (cause) => {
+      // A newer change replaced this one while it waited out a rate limit; it reports for itself.
+      if (isSupersededWrite(cause)) return;
       const message =
         cause instanceof Error ? cause.message : "Couldn't update side chat settings.";
       setError(message);

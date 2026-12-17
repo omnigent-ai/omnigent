@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import queue
+import re
 import shlex
 import shutil
 import socket
@@ -21,9 +22,11 @@ import textwrap
 import threading
 import time
 import unicodedata
+import uuid
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
+from datetime import UTC, datetime
 from http.client import BadStatusLine, RemoteDisconnected
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import pairwise
@@ -56,6 +59,7 @@ from omnigent.harnesses.claude_native.bridge import (
     display_cost_approval_popup,
     ensure_claude_workspace_trusted,
     inject_interrupt,
+    inject_run_in_background,
     inject_user_message,
     is_auth_slash_command,
     kill_session,
@@ -81,6 +85,7 @@ from omnigent.harnesses.claude_native.bridge import (
 )
 from omnigent.inner.native_attachments import materialize_attachment
 from omnigent.native import native_cost_popup, policy_allow_cache
+from omnigent.runtime.tool_call_deadline import cover_tool_call_deadline
 from omnigent.util.reasoning_effort import CLAUDE_EFFORTS
 from tests._helpers.live_server import terminate_process
 from tests._helpers.native_bridge import isolated_subprocess_bridge_root, write_dead_owner_marker
@@ -127,6 +132,16 @@ def _composer_pane(draft: str = "") -> str:
 def _load_invocation_settings(args: list[str]) -> dict[str, Any]:
     settings_path = Path(args[args.index("--settings") + 1])
     return json.loads(settings_path.read_text(encoding="utf-8"))
+
+
+# Hook commands run with a pinned PATH export whose directories may contain
+# "python" in their names; interpreter checks apply to the command body.
+_PATH_EXPORT_RE = re.compile(r"PATH=(?:'[^']*'|[^;])*; export PATH; ")
+
+
+def _command_without_pinned_path(command: str) -> str:
+    """The hook command with its ``PATH=...; export PATH;`` prefixes removed."""
+    return _PATH_EXPORT_RE.sub("", command)
 
 
 @pytest.fixture
@@ -415,7 +430,12 @@ def test_serve_mcp_offers_only_relay_tools(tmp_path: Path) -> None:
         bridge_dir,
     )
     assert called["isError"] is True
-    assert json.loads(called["content"][0]["text"]) == {"error": "unknown tool: 'sys_os_shell'"}
+    assert json.loads(called["content"][0]["text"]) == {
+        "error": (
+            "Omnigent tools aren't available: this session's connection files are missing. "
+            "If this doesn't clear within a few seconds, restart the session."
+        )
+    }
 
 
 def test_ensure_secure_dir_succeeds_without_getuid(
@@ -961,6 +981,63 @@ def test_background_agent_mark_rescans_a_rewritten_transcript(
     assert reader.read() is False
     _append_entries(transcript_path, padding)
     assert reader.read() is False
+
+
+_HOOK_COMMAND = "check-work-is-committed.sh"
+
+
+def _record(entry_type: str, **fields: Any) -> dict[str, Any]:
+    return {
+        "type": entry_type,
+        "uuid": str(uuid.uuid4()),
+        # Claude stamps records when it writes them, at millisecond resolution.
+        "timestamp": datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+        "isSidechain": False,
+        **fields,
+    }
+
+
+def _stop_hook_summary(*hook_errors: str) -> dict[str, Any]:
+    return _record(
+        "system",
+        subtype="stop_hook_summary",
+        hookCount=2,
+        hookErrors=list(hook_errors),
+        preventedContinuation=False,
+        hasOutput=bool(hook_errors),
+        stopReason="",
+        level="suggestion",
+    )
+
+
+def _blocked_stop(
+    reason: str = "Commit your work before finishing.", **fields: Any
+) -> list[dict[str, Any]]:
+    """What Claude Code writes when a Stop hook exits 2 with ``reason`` on stderr."""
+    return [
+        _record(
+            "user",
+            isMeta=True,
+            message={
+                "role": "user",
+                "content": f"Stop hook feedback:\n[{_HOOK_COMMAND}]: {reason}\n",
+            },
+            **fields,
+        ),
+        _stop_hook_summary(f"[{_HOOK_COMMAND}]: {reason}\n"),
+    ]
+
+
+def test_a_stop_hook_feedback_prompt_is_not_mirrored_to_the_chat(tmp_path: Path) -> None:
+    transcript = tmp_path / "transcript.jsonl"
+    transcript.write_text("".join(json.dumps(record) + "\n" for record in _blocked_stop()))
+
+    result = claude_native_bridge.read_transcript_items_from_offset(
+        transcript, 0, start_line=0, agent_name="claude"
+    )
+
+    assert result.items == []
+    assert result.stop_hook_feedback_at is not None
 
 
 @pytest.mark.parametrize("updated_file", ["hook_identity", "model_vocabulary"])
@@ -4555,7 +4632,9 @@ def test_generated_claude_subprocesses_pin_runner_tmpdir(
         for hook in entry["hooks"]
         if "/venv/bin/python" in hook["command"]
     ]
-    assert len(python_commands) == 21
+    assert len(python_commands) == 23
+    elicitation_command = settings["hooks"]["Elicitation"][0]["hooks"][0]["command"]
+    assert elicitation_command in python_commands
     expected_tmpdir = f"env TMPDIR={shlex.quote(str(runner_tmpdir))}"
     assert all(expected_tmpdir in command for command in python_commands)
 
@@ -5025,18 +5104,56 @@ def test_augment_claude_args_keeps_auto_compaction_on(tmp_path: Path) -> None:
 
 
 # Omnigent tools Claude runs without its own prompt or auto-mode classifier: scheduled-task
-# changes get Omnigent's human review, and a workflow run's timer and journal calls happen
-# unattended.
+# changes get Omnigent's human review, and the rest are called unattended or only read or
+# change the session's own work. Memory tools go through a hook instead.
 _OMNIGENT_ALLOW_RULES = (
     "mcp__omnigent__sys_session_compact",
     "mcp__omnigent__sys_scheduled_task_create",
     "mcp__omnigent__sys_scheduled_task_update",
-    "mcp__omnigent__sys_timer_set",
-    "mcp__omnigent__sys_timer_cancel",
     "mcp__omnigent__sys_journal_read",
     "mcp__omnigent__sys_journal_write_plan",
     "mcp__omnigent__sys_journal_write_status",
     "mcp__omnigent__sys_journal_write_note",
+    "mcp__omnigent__sys_timer_set",
+    "mcp__omnigent__sys_timer_cancel",
+    "mcp__omnigent__sys_reminder_set",
+    "mcp__omnigent__sys_workflow_list",
+    "mcp__omnigent__sys_workflow_load",
+    "mcp__omnigent__sys_workflow_save",
+    "mcp__omnigent__sys_workflow_request_input",
+    "mcp__omnigent__sys_read_inbox",
+    "mcp__omnigent__sys_session_list",
+    "mcp__omnigent__sys_session_get_info",
+    "mcp__omnigent__sys_session_get_history",
+    "mcp__omnigent__sys_scheduled_task_list",
+    "mcp__omnigent__sys_list_models",
+    "mcp__omnigent__sys_advise_models",
+    "mcp__omnigent__sys_agent_list",
+    "mcp__omnigent__sys_agent_get",
+    "mcp__omnigent__sys_policy_registry",
+    "mcp__omnigent__sys_terminal_list",
+    "mcp__omnigent__sys_terminal_read",
+    "mcp__omnigent__sys_files_list",
+    "mcp__omnigent__sys_files_download",
+    "mcp__omnigent__sys_user_inbox_list",
+    "mcp__omnigent__load_skill",
+    "mcp__omnigent__read_skill_file",
+    "mcp__omnigent__list_comments",
+    "mcp__omnigent__sys_space_list",
+    "mcp__omnigent__sys_space_get",
+    "mcp__omnigent__sys_space_describe",
+    "mcp__omnigent__sys_space_action_list",
+    "mcp__omnigent__sys_space_comment_list",
+    "mcp__omnigent__sys_space_revision_get",
+    "mcp__omnigent__sys_session_rename",
+    "mcp__omnigent__sys_session_link_pr",
+    "mcp__omnigent__sys_project_update",
+    "mcp__omnigent__sys_trigger_subscription_update",
+    "mcp__omnigent__sys_cancel_task",
+    "mcp__omnigent__sys_cancel_async",
+    "mcp__omnigent__sys_user_inbox_post",
+    "mcp__omnigent__update_comment",
+    "mcp__omnigent__ui_open_file",
 )
 
 
@@ -5104,7 +5221,11 @@ def test_augment_claude_args_omits_attachment_rule_for_pattern_cache_path(
         )
     )
 
-    assert settings.get("permissions") == {
+    # This test covers allow rules and the mode.
+    permissions = dict(settings.get("permissions") or {})
+    permissions.pop("ask", None)
+    permissions.pop("deny", None)
+    assert permissions == {
         **(expected_permissions or {}),
         "allow": list(_OMNIGENT_ALLOW_RULES),
     }
@@ -7434,17 +7555,23 @@ def test_inject_slash_command_outlasts_slow_submit_acceptance(
     ]
 
 
-def test_inject_interrupt_sends_escape_keystroke(
+@pytest.mark.parametrize(
+    ("inject", "key"),
+    [(inject_interrupt, "Escape"), (inject_run_in_background, "C-b")],
+)
+def test_inject_control_key_sends_named_keystroke(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    inject: Callable[[Path], None],
+    key: str,
 ) -> None:
     """
-    inject_interrupt issues ``tmux send-keys ... Escape`` on the pane.
+    The interrupt and run-in-background helpers send one named tmux key.
 
-    Without the ``-l`` flag, tmux interprets ``Escape`` as the key
-    name (the single ASCII byte 0x1b). If the flag leaks in or the
-    keyword changes, Claude won't see a cancel and the Omnigent stop
-    button silently degrades back to a no-op.
+    Without the ``-l`` flag, tmux interprets ``Escape`` and ``C-b`` as
+    key names (0x1b and Ctrl+B). If the flag leaks in or the keyword
+    changes, Claude won't see a cancel or a background request and the
+    web control silently does nothing.
     """
     bridge_dir = tmp_path / "bridge"
     write_tmux_target(
@@ -7475,9 +7602,9 @@ def test_inject_interrupt_sends_escape_keystroke(
         return _FakeCompleted()
 
     monkeypatch.setattr("subprocess.run", _fake_run)
-    inject_interrupt(bridge_dir)
+    inject(bridge_dir)
 
-    # One tmux call: send Escape (no literal flag). If 2+, a stray
+    # One tmux call: send the key (no literal flag). If 2+, a stray
     # Enter or extra key was appended; if 0, the call was skipped.
     assert len(captured) == 1, f"Expected 1 tmux send-keys call, got {len(captured)}."
     assert captured[0] == [
@@ -7488,7 +7615,7 @@ def test_inject_interrupt_sends_escape_keystroke(
         "send-keys",
         "-t",
         "claude:0.0",
-        "Escape",
+        key,
     ]
 
 
@@ -8806,6 +8933,106 @@ async def test_channel_server_relays_active_omnigent_tools(
         if relay is not None:
             relay.close()
         terminate_process(proc, timeout_s=5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", ["advertisement", "url", "token"])
+async def test_missing_relay_context_explains_restart_and_recovers(
+    tmp_path: Path, missing: str
+) -> None:
+    """Guard actionable errors without preventing a restored real relay from working."""
+
+    async def execute_tool(name: str, arguments: dict[str, object]) -> object:
+        return {"tool": name, "arguments": arguments}
+
+    relay = start_tool_relay(
+        bridge_dir=tmp_path,
+        tools=[{"name": "sys_custom", "parameters": {"type": "object"}}],
+        tool_executor=execute_tool,
+        loop=asyncio.get_running_loop(),
+    )
+    advertisement = tmp_path / "tool_relay.json"
+    saved = advertisement.read_text()
+    params = {"name": "sys_custom", "arguments": {"value": "hello"}}
+    try:
+        if missing == "advertisement":
+            advertisement.unlink()
+        else:
+            damaged = json.loads(saved)
+            del damaged[missing]
+            advertisement.write_text(json.dumps(damaged))
+        result = await asyncio.to_thread(
+            claude_native_bridge._handle_mcp_request, "tools/call", params, tmp_path
+        )
+        assert result == {
+            "isError": True,
+            "content": [
+                {
+                    "type": "text",
+                    "text": json.dumps(
+                        {
+                            "error": (
+                                "Omnigent tools aren't available: this session's connection "
+                                "files are missing. If this doesn't clear within a few "
+                                "seconds, restart the session."
+                            )
+                        }
+                    ),
+                }
+            ],
+        }
+        advertisement.write_text(saved)
+        restored = await asyncio.to_thread(
+            claude_native_bridge._handle_mcp_request, "tools/call", params, tmp_path
+        )
+        assert json.loads(restored["content"][0]["text"]) == {
+            "tool": "sys_custom",
+            "arguments": {"value": "hello"},
+        }
+    finally:
+        relay.close()
+
+
+@pytest.mark.parametrize("state", ["starting", "lost"])
+def test_missing_relay_discovery_distinguishes_startup_and_lost_folders(
+    tmp_path: Path, state: str
+) -> None:
+    """Real folders catch startup false alarms and one session hiding another's warning."""
+    folders = [tmp_path / "first_session", tmp_path / "second_session"]
+    for folder in folders:
+        folder.mkdir()
+        if state == "starting":
+            (folder / "bridge.json").write_text(json.dumps({"active_session_id": folder.name}))
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            textwrap.dedent("""\
+            import json
+            import logging
+            import sys
+            from pathlib import Path
+            from omnigent.harnesses.claude_native.bridge import _handle_mcp_request
+
+            logging.basicConfig(level=logging.WARNING)
+            for folder in sys.argv[1:]:
+                for _ in range(3):
+                    print(json.dumps(_handle_mcp_request("tools/list", {}, Path(folder))))
+            """),
+            *(str(folder) for folder in folders),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert [json.loads(line) for line in result.stdout.splitlines()] == [{"tools": []}] * 6
+    if state == "starting":
+        assert result.stderr == ""
+    else:
+        for folder in folders:
+            assert result.stderr.count(f"session={folder.name} ") == 1
+            assert result.stderr.count(f"missing={folder / 'tool_relay.json'}") == 1
+        assert result.stderr.count("Omnigent tools aren't available:") == 2
 
 
 def test_call_relay_tool_returns_mcp_error_on_read_timeout(
@@ -13582,6 +13809,11 @@ _DETAILED_TRANSCRIPT_PANE = """\
 _WRAPPED_DETAILED_TRANSCRIPT_PANE = _DETAILED_TRANSCRIPT_PANE.replace(
     "ctrl+o to toggle", "ctrl+o to\n  toggle"
 )
+# Claude Code 2.1.325 lists scroll and open-in-editor keys in the same footer.
+_SCROLL_DETAILED_TRANSCRIPT_PANE = _DETAILED_TRANSCRIPT_PANE.replace(
+    "ctrl+o to toggle · ? for shortcuts",
+    "ctrl+o to toggle · ↑↓ scroll · v to open in code · ? for shortcuts",
+)
 
 # A sliver-height pane holding a multi-line draft: Claude Code renders the
 # box's opening rule and the draft's first row, then runs out of screen —
@@ -15025,6 +15257,8 @@ _WRAPPED_BTW_PANE = "\n".join(
         (_DETAILED_TRANSCRIPT_PANE, False),
         (_DETAILED_TRANSCRIPT_PANE, True),
         (_WRAPPED_DETAILED_TRANSCRIPT_PANE, False),
+        (_SCROLL_DETAILED_TRANSCRIPT_PANE, False),
+        (_SCROLL_DETAILED_TRANSCRIPT_PANE, True),
     ],
     ids=[
         "reverse-search",
@@ -15043,6 +15277,8 @@ _WRAPPED_BTW_PANE = "\n".join(
         "detailed-transcript",
         "detailed-transcript-after-preflight",
         "wrapped-detailed-transcript",
+        "scroll-detailed-transcript",
+        "scroll-detailed-transcript-after-preflight",
     ],
 )
 def test_inject_user_message_restores_an_occupied_input_box_first(
@@ -15163,8 +15399,33 @@ def test_a_single_transcript_view_frame_does_not_draw_a_toggle(
         (_DETAILED_TRANSCRIPT_PANE + _IDLE_PANE, False),
         (_composer_pane(_DETAILED_TRANSCRIPT_PANE), False),
         (_DETAILED_TRANSCRIPT_PANE.split("\n", 2)[2], False),
+        (_SCROLL_DETAILED_TRANSCRIPT_PANE, True),
+        (_SCROLL_DETAILED_TRANSCRIPT_PANE.replace("ctrl+o to", "ctrl+o to\n "), True),
+        (_SCROLL_DETAILED_TRANSCRIPT_PANE.removesuffix("          verbose\n"), True),
+        (_SCROLL_DETAILED_TRANSCRIPT_PANE + _IDLE_PANE, False),
+        (_composer_pane(_SCROLL_DETAILED_TRANSCRIPT_PANE), False),
+        (
+            _SCROLL_DETAILED_TRANSCRIPT_PANE.replace("? for shortcuts", "? for shortcuts, please"),
+            False,
+        ),
+        (_SCROLL_DETAILED_TRANSCRIPT_PANE.replace(" · v to open in code", ""), False),
     ],
-    ids=["view", "wrapped", "no-verbose", "old-composer", "quoted", "draft", "no-rule"],
+    ids=[
+        "view",
+        "wrapped",
+        "no-verbose",
+        "old-composer",
+        "quoted",
+        "draft",
+        "no-rule",
+        "scroll-view",
+        "scroll-wrapped",
+        "scroll-no-verbose",
+        "scroll-quoted",
+        "scroll-draft",
+        "scroll-trailing-text",
+        "scroll-partial-keys",
+    ],
 )
 def test_detailed_transcript_view_requires_its_live_footer(pane: str, expected: bool) -> None:
     assert claude_native_bridge._detailed_transcript_view_shown(pane) is expected
@@ -16516,7 +16777,8 @@ def test_message_display_shell_command_round_trips(tmp_path: Path) -> None:
     args = augment_claude_args((), bridge_dir=tmp_path)
     settings = _load_invocation_settings(args)
     command = settings["hooks"]["MessageDisplay"][0]["hooks"][0]["command"]
-    assert "python" not in command, f"per-chunk path must not spawn python: {command}"
+    body = _command_without_pinned_path(command)
+    assert "python" not in body, f"per-chunk path must not spawn python: {command}"
 
     payload = {
         "hook_event_name": "MessageDisplay",
@@ -16561,7 +16823,8 @@ def test_statusline_shell_command_captures_and_chains(
     args = augment_claude_args((), bridge_dir=tmp_path)
     settings = _load_invocation_settings(args)
     command = settings["statusLine"]["command"]
-    assert "python" not in command, f"statusLine path must not spawn python: {command}"
+    body = _command_without_pinned_path(command)
+    assert "python" not in body, f"statusLine path must not spawn python: {command}"
 
     payload = json.dumps(
         {
@@ -16880,10 +17143,12 @@ async def test_policy_hook_command_answers_inside_no_policy_allow_window(
 
 
 @pytest.mark.asyncio
-async def test_relay_answer_for_a_switched_bridge_opens_no_window(
+async def test_relay_refuses_a_switched_bridge_and_opens_no_window(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The relay evaluates its own session, so a bridge that moved on gets no window."""
+    """A relay refuses a bridge that has switched sessions."""
+    from urllib.error import HTTPError
+
     client = _ScriptedPolicyClient(_NO_POLICY_ALLOW)
     relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, client)
     try:
@@ -16891,12 +17156,16 @@ async def test_relay_answer_for_a_switched_bridge_opens_no_window(
         config = json.loads(config_path.read_text()) if config_path.exists() else {}
         config_path.write_text(json.dumps({**config, "active_session_id": "conv_switched"}))
 
-        body = await asyncio.to_thread(
-            _relay_request_raw, bridge_dir, "/hook/claude/evaluate-policy", _PRE_TOOL_USE_PAYLOAD
-        )
+        with pytest.raises(HTTPError) as error:
+            await asyncio.to_thread(
+                _relay_request_raw,
+                bridge_dir,
+                "/hook/claude/evaluate-policy",
+                _PRE_TOOL_USE_PAYLOAD,
+            )
 
-        assert body == ""
-        assert client.calls == 1
+        assert error.value.code == 409
+        assert client.calls == 0
         assert policy_allow_cache._read_state(bridge_dir)[0] == 0
     finally:
         relay.close()
@@ -17146,6 +17415,8 @@ async def test_curl_evaluate_policy_command_round_trips(
     bridge dir with no relay must replay stdin into the Python hook
     (which owns the direct-server path and fail-closed shaping).
     """
+    # This test injects curl and date through PATH.
+    monkeypatch.setenv("OMNIGENT_CLAUDE_CONFIG_EDIT_GUARD_ENABLED", "0")
     client = _ScriptedPolicyClient({"result": "POLICY_ACTION_DENY", "reason": "curl says no"})
     relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, client)
     try:
@@ -17309,6 +17580,8 @@ async def test_curl_evaluate_policy_command_keeps_the_relay_token_private(
     refusing proxy, the verdict would come from the Python fallback ("ask")
     instead of the relay ("deny").
     """
+    # This test injects curl through PATH.
+    monkeypatch.setenv("OMNIGENT_CLAUDE_CONFIG_EDIT_GUARD_ENABLED", "0")
     client = _ScriptedPolicyClient({"result": "POLICY_ACTION_DENY", "reason": "curl says no"})
     relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, client)
     try:
@@ -17575,7 +17848,12 @@ def test_lifecycle_hook_runs_python_after_a_timeout_that_sent_nothing(
     if shutil.which(shell) is None:
         pytest.skip(f"{shell} is not installed")
     python, runs = _fake_hook_python(tmp_path)
-    settings = claude_native_bridge.build_hook_settings(tmp_path, python_executable=str(python))
+    # This test injects curl through PATH.
+    with pytest.MonkeyPatch.context() as guard_off:
+        guard_off.setenv("OMNIGENT_CLAUDE_CONFIG_EDIT_GUARD_ENABLED", "0")
+        settings = claude_native_bridge.build_hook_settings(
+            tmp_path, python_executable=str(python)
+        )
     command = _unmatched_hook_command(settings, "UserPromptSubmit", "/hook/claude/event")
     payload = json.dumps({"hook_event_name": "UserPromptSubmit"})
     (tmp_path / "tool_relay.env").write_text(
@@ -18577,6 +18855,74 @@ def test_approval_wait_marker_tracks_a_parked_permission_hook(
     )
 
 
+def test_dead_approval_wait_owner_does_not_hold_input(tmp_path: Path, monkeypatch) -> None:
+    """A killed hook must not leave its prompt holding input for the full TTL."""
+    from omnigent.native.owner_claim import current_boot_id, current_pid_namespace
+
+    if current_pid_namespace() is None or (
+        sys.platform.startswith("linux") and current_boot_id() is None
+    ):
+        pytest.skip("qualified process identity is unavailable")
+    bridge_dir = tmp_path / "claude-native" / "session-bridge"
+    (bridge_dir.parent / "approval-waits").mkdir(parents=True)
+    script = """
+import os, sys
+from pathlib import Path
+from omnigent.harnesses.claude_native.bridge import (
+    approval_wait_marker_path, hold_approval_wait_marker,
+)
+marker = approval_wait_marker_path('conv_test', bridge_dir=Path(sys.argv[1]))
+with hold_approval_wait_marker(marker):
+    print(marker, flush=True)
+    os._exit(0)
+"""
+    run = subprocess.run(
+        [sys.executable, "-I", "-c", script, str(bridge_dir)],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+    )
+    marker = Path(run.stdout.strip())
+    assert marker.exists()
+    assert not claude_native_bridge.approval_wait_is_fresh("conv_test", bridge_dir=bridge_dir)
+    assert marker.exists(), "a reader must not unlink a marker a newer owner may reuse"
+    live_marker = claude_native_bridge.approval_wait_marker_path(
+        "conv_test", bridge_dir=bridge_dir
+    )
+    with claude_native_bridge.hold_approval_wait_marker(live_marker):
+        assert claude_native_bridge.fresh_approval_wait_markers(
+            "conv_test", bridge_dir=bridge_dir
+        ) == [live_marker.name]
+    # A recycled PID is indistinguishable from the original alive owner here.
+    monkeypatch.setattr("omnigent.inner._proc.process_alive", lambda _pid: True)
+    assert claude_native_bridge.approval_wait_is_fresh("conv_test", bridge_dir=bridge_dir)
+
+
+def test_approval_wait_owner_claims_fail_closed(tmp_path: Path, monkeypatch) -> None:
+    """Keep unknown, other-namespace and live or reused owners as pending."""
+    from omnigent.native.owner_claim import current_pid_namespace, write_owner_claim
+
+    own_namespace = current_pid_namespace()
+    bridge_dir = tmp_path / "claude-native" / "session-bridge"
+    (bridge_dir.parent / "approval-waits").mkdir(parents=True)
+    marker = claude_native_bridge.approval_wait_marker_path("conv_test", bridge_dir=bridge_dir)
+    marker.touch()
+    assert claude_native_bridge.approval_wait_is_fresh("conv_test", bridge_dir=bridge_dir)
+
+    # A same-namespace PID that still exists, including a reused PID, is conservative.
+    write_owner_claim(marker.parent, filename=marker.name)
+    assert claude_native_bridge.approval_wait_is_fresh("conv_test", bridge_dir=bridge_dir)
+    monkeypatch.setattr("omnigent.inner._proc.process_alive", lambda _pid: False)
+    monkeypatch.setattr("omnigent.native.owner_claim.current_pid_namespace", lambda: "other")
+    assert claude_native_bridge.approval_wait_is_fresh("conv_test", bridge_dir=bridge_dir)
+    monkeypatch.setattr("omnigent.native.owner_claim.current_pid_namespace", lambda: None)
+    assert claude_native_bridge.approval_wait_is_fresh("conv_test", bridge_dir=bridge_dir)
+    monkeypatch.setattr("omnigent.native.owner_claim.current_pid_namespace", lambda: own_namespace)
+    monkeypatch.setattr("omnigent.native.owner_claim.current_boot_id", lambda: "other-boot")
+    assert claude_native_bridge.approval_wait_is_fresh("conv_test", bridge_dir=bridge_dir)
+
+
 def test_hold_approval_wait_marker_refreshes_until_released(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -19279,3 +19625,56 @@ def test_read_resume_cost_baseline_ignores_a_malformed_record(
     (tmp_path / "resume_cost_baseline.json").write_text(json.dumps(record), encoding="utf-8")
 
     assert claude_native_bridge.read_resume_cost_baseline(tmp_path) is None
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments", "expected"),
+    [
+        ("sys_os_shell", {"command": "ls"}, None),
+        ("sys_os_shell", {"timeout": 900}, 900.0),
+        ("sys_os_shell", {"timeout": True}, None),
+        ("sys_os_shell", {"timeout": "900"}, None),
+        ("sys_os_shell", {"timeout": 10**400}, claude_native_bridge._TOOL_CALL_MAX_TIMEOUT_S),
+        ("sys_os_shell", {"timeout": -(10**400)}, 0.0),
+        ("slow__wait", {"timeout": 900}, None),
+    ],
+)
+def test_shell_timeout_reads_only_a_shell_command_timeout(
+    name: str, arguments: dict[str, object], expected: float | None
+) -> None:
+    """Only ``sys_os_shell`` defines a ``timeout`` argument as its own time limit."""
+    assert claude_native_bridge._shell_timeout_s(name, arguments) == expected
+
+
+@pytest.mark.asyncio
+async def test_budget_follows_requested_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A call that asks for a longer timeout outlives the default budget, but not its own."""
+    monkeypatch.setattr(claude_native_bridge, "_TOOL_CALL_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(claude_native_bridge, "_TOOL_CALL_MAX_TIMEOUT_S", 1.0)
+    monkeypatch.setattr(claude_native_bridge, "_TOOL_CALL_TIMEOUT_MARGIN_S", 0.0)
+
+    async def executor(name: str, arguments: dict[str, object]) -> object:
+        if name == "slow__wait":
+            cover_tool_call_deadline(0.5)
+        await asyncio.sleep(0.2)
+        return {"ok": True}
+
+    loop = asyncio.get_running_loop()
+    default = await asyncio.to_thread(
+        claude_native_bridge._run_relay_tool, executor, loop, "sys_os_shell", {}
+    )
+    extended = await asyncio.to_thread(
+        claude_native_bridge._run_relay_tool, executor, loop, "sys_os_shell", {"timeout": 0.5}
+    )
+    covered = await asyncio.to_thread(
+        claude_native_bridge._run_relay_tool, executor, loop, "slow__wait", {}
+    )
+    outlived = await asyncio.to_thread(
+        claude_native_bridge._run_relay_tool, executor, loop, "sys_os_shell", {"timeout": 0.08}
+    )
+
+    assert default["isError"]
+    assert "timed out after 0.05s" in json.loads(default["content"][0]["text"])["error"]
+    assert "timed out after 0.08s" in json.loads(outlived["content"][0]["text"])["error"]
+    assert not extended.get("isError")
+    assert not covered.get("isError")

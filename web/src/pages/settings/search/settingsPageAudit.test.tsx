@@ -402,11 +402,10 @@ const OMNI_ADVISOR_PROMPT: SettingsRoute = {
   url: "/v1/proactive-agent/prompt",
   body: { prompt: "Be useful.", default_prompt: "Be useful.", overridden: false },
 };
-const FLOATING_PANES_UNAVAILABLE =
-  "Shows only where sidebar v2 or floating panes is on; the web › sidebar v2 scenario checks it.";
-const APPEARANCE_HIDES = { "pane-corners": FLOATING_PANES_UNAVAILABLE };
 const PULL_REQUESTS_V2_OFF =
   "Shows only where Pull Requests v2 is on; the web › pull requests v2 scenario checks it.";
+const READ_BUDGET_OFF =
+  "Shows only where the server's github_read_budget is on; the web › GitHub read budget scenario checks it.";
 const CHROME_BROWSER_OFF =
   "Shows only where the server offers the Chrome browser; the web › Chrome browser scenario checks it.";
 const GENERAL_WEB_HIDES = {
@@ -421,8 +420,10 @@ const GENERAL_WEB_HIDES = {
   "trusted-remote-hosts": DESKTOP_ONLY,
   "admin-view": ADMIN_VIEW_NOT_LOADED,
   "project-kanban-board": PROJECT_KANBAN_OFF,
+  "project-kanban-nested-cards": PROJECT_KANBAN_OFF,
   "proactive-agent": PROACTIVE_AGENT_OFF,
   "pull-request-open-destination": PULL_REQUESTS_V2_OFF,
+  "pull-request-refresh": READ_BUDGET_OFF,
 };
 const TITLES_LOADED = "0 / 500 characters";
 const TITLES_SAVED = "16 / 500 characters";
@@ -542,6 +543,29 @@ function harnessPageScenario(harness: NativeHarnessId): SettingsAuditScenario {
 }
 
 const SCENARIOS: readonly SettingsAuditScenario[] = [
+  {
+    section: "notifications",
+    scenario: "desktop notification settings",
+    ready: [{ row: "notification-mode" }],
+    setup: () => {
+      vi.stubGlobal("omnigentDesktop", {
+        kind: "electron",
+        getNotificationSettings: async () => ({
+          mode: "when-away",
+          soundEnabled: false,
+          soundName: "Glass",
+          sounds: ["Glass", "Ping"],
+        }),
+      });
+    },
+    actions: [
+      {
+        name: "notification sound choices",
+        open: () => userEvent.click(screen.getByRole("combobox", { name: "Notification sound" })),
+        witness: { option: "Ping" },
+      },
+    ],
+  },
   {
     section: "general",
     scenario: "desktop trusted hosts",
@@ -705,6 +729,69 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     states: { "session-title-instructions": ["loaded"] },
   },
   {
+    section: "managed-memory",
+    scenario: "web memory",
+    info: { memory: true },
+    routes: [
+      { url: "/v1/settings/managed-memory", body: { enabled: true } },
+      {
+        url: "/v1/memory/entries?page_size=25",
+        body: { entries: [{ path: "memory-a", description: "A memory" }], next_page_token: null },
+      },
+      { url: "/v1/memory/entry?path=memory-a", status: 500, body: {} },
+    ],
+    ready: ["A memory", "Use managed memory"],
+    states: { "managed-memory": ["loaded", "preference-loaded", "path-filter"] },
+    actions: [
+      {
+        name: "delete memories",
+        origin: "managed-memory:delete",
+        prepare: () => userEvent.click(screen.getByRole("checkbox", { name: "Select memory-a" })),
+        open: () =>
+          userEvent.click(screen.getByRole("button", { name: "Delete selected memories" })),
+        witness: "Delete selected memories?",
+      },
+    ],
+    inlineActions: [
+      {
+        name: "memory detail error",
+        open: () => userEvent.click(screen.getByRole("button", { name: "View memory" })),
+        witness: "Could not load memory.",
+        states: {
+          "managed-memory": ["loaded", "detail-error", "preference-loaded", "path-filter"],
+        },
+        close: () => userEvent.click(screen.getByRole("button", { name: "View memory" })),
+      },
+    ],
+  },
+  {
+    section: "managed-memory",
+    scenario: "web memory list error",
+    info: { memory: true },
+    routes: [
+      { url: "/v1/memory/entries?page_size=25", status: 500, body: {} },
+      { url: "/v1/settings/managed-memory", status: 500, body: {} },
+    ],
+    ready: ["Could not load memories."],
+    states: {
+      "managed-memory": ["error", "preference-error", "path-filter"],
+    },
+  },
+  {
+    section: "managed-memory",
+    scenario: "web memory search",
+    info: { memory: true, memory_search: true },
+    routes: [
+      { url: "/v1/settings/managed-memory", body: { enabled: true } },
+      {
+        url: "/v1/memory/entries?page_size=25",
+        body: { entries: [], next_page_token: null },
+      },
+    ],
+    ready: ["Search memories", "Use managed memory"],
+    states: { "managed-memory": ["loaded", "preference-loaded", "search"] },
+  },
+  {
     section: "general",
     scenario: "web › pull requests v2",
     info: {
@@ -713,6 +800,16 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     ready: [TITLES_LOADED],
     hides: Object.fromEntries(
       Object.entries(GENERAL_WEB_HIDES).filter(([id]) => id !== "pull-request-open-destination"),
+    ),
+    states: { "session-title-instructions": ["loaded"] },
+  },
+  {
+    section: "general",
+    scenario: "web › GitHub read budget",
+    info: { features: { ...SERVER_INFO.features, github_read_budget: true } },
+    ready: [TITLES_LOADED],
+    hides: Object.fromEntries(
+      Object.entries(GENERAL_WEB_HIDES).filter(([id]) => id !== "pull-request-refresh"),
     ),
     states: { "session-title-instructions": ["loaded"] },
   },
@@ -1059,7 +1156,6 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
   },
   {
     section: "appearance",
-    hides: APPEARANCE_HIDES,
     scenario: "web",
     ready: ["Settings data"],
     // Collapsing project sessions is on by default, so its page size shows.
@@ -1091,7 +1187,6 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
   },
   {
     section: "appearance",
-    hides: APPEARANCE_HIDES,
     scenario: "web › custom palette",
     setup: () => writeThemePalette("custom"),
     ready: ["Background tint"],
@@ -1111,7 +1206,6 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
   },
   {
     section: "appearance",
-    hides: APPEARANCE_HIDES,
     scenario: "web › agents failed to load",
     routes: [{ url: "/v1/agents", status: 500, body: {} }],
     ready: ["Couldn't load this server's harnesses and agents."],
@@ -1119,7 +1213,6 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
   },
   {
     section: "appearance",
-    hides: APPEARANCE_HIDES,
     scenario: "web › in a Databricks embed",
     embedded: true,
     setup: () =>
@@ -1203,14 +1296,14 @@ function withoutBaselineControls(
 /** Renders the real page at `path` under its providers, kept mounted until the audit ends. */
 function renderSettingsPage(
   path: string,
-  info: Partial<ServerInfo> = {},
+  info: Partial<ServerInfo> | "loading" = {},
   embedded = false,
 ): QueryClient {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const settings = <SettingsPage />;
   render(
     <QueryClientProvider client={client}>
-      <CapabilitiesProvider info={{ ...SERVER_INFO, ...info }}>
+      <CapabilitiesProvider info={info === "loading" ? info : { ...SERVER_INFO, ...info }}>
         <TooltipProvider>
           <MemoryRouter initialEntries={[path]}>
             {embedded ? <EmbeddedProvider>{settings}</EmbeddedProvider> : settings}
@@ -1256,6 +1349,30 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+});
+
+it.each([
+  ["/settings/managed-memory", "loading", "General"],
+  ["/settings/managed-memory", { memory: undefined }, "General"],
+  ["/settings/managed-memory", { memory: false }, "General"],
+  ["/settings/general", { memory: false }, "General"],
+  ["/settings/import", { memory: false }, "Import sessions"],
+  ["/settings/general", { memory: true }, "General"],
+  ["/settings/import", { memory: true }, "Import sessions"],
+] as const)("does not fetch memory on %s with capability %j", async (path, info, heading) => {
+  resetScenario();
+  const routes = settingsRouteTable(ROUTES);
+  vi.stubGlobal("fetch", routes.fetch);
+  const client = renderSettingsPage(path, info);
+  expect(await screen.findByRole("heading", { name: heading })).toBeVisible();
+  await waitUntilSettled({ client, routes });
+  const requests = [...routes.answered(), ...routes.unmatched, ...routes.inFlight()];
+  expect(
+    requests.filter(
+      (request) =>
+        request.includes("/v1/memory/") || request.includes("/v1/settings/managed-memory"),
+    ),
+  ).toEqual([]);
 });
 
 /** What auditing a set of scenarios found, and what rendered, for the whole page's checks. */
@@ -1504,6 +1621,7 @@ const LEFT_OUT_ENTRIES: Readonly<Record<string, string>> = {
   ),
   "admin-view": ADMIN_VIEW_NOT_LOADED,
   "project-kanban-board": PROJECT_KANBAN_OFF,
+  "project-kanban-nested-cards": PROJECT_KANBAN_OFF,
   "proactive-agent": PROACTIVE_AGENT_OFF,
   // A page with tabs keeps its tab list above its rows, and its MCP list and Credential card in
   // tabs, so none of its rows is audited yet.

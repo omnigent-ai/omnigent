@@ -2,7 +2,6 @@ import {
   Fragment,
   forwardRef,
   memo,
-  useCallback,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -12,6 +11,7 @@ import {
   type RefObject,
 } from "react";
 import { cn } from "@/lib/utils";
+import { composeRefs } from "@/lib/composeRefs";
 import {
   MD_BOLD,
   MD_CODE,
@@ -558,14 +558,7 @@ export const ComposerHighlightLayer = forwardRef<
 ) {
   const layerRef = useRef<HTMLDivElement | null>(null);
   const overlayRef = useRef<HTMLDivElement | null>(null);
-  const setLayerRef = useCallback(
-    (node: HTMLDivElement | null) => {
-      layerRef.current = node;
-      if (typeof ref === "function") ref(node);
-      else if (ref) ref.current = node;
-    },
-    [ref],
-  );
+  const setLayerRef = useMemo(() => composeRefs(layerRef, ref), [ref]);
   useItalicSlant(layerRef, overlayRef, hidden);
   const items = useMemo(() => {
     const copies = new Map<number, number>();

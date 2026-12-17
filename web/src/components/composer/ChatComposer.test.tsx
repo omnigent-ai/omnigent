@@ -1,6 +1,7 @@
 import {
   createRef,
   useState,
+  version,
   type FormEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
@@ -15,7 +16,7 @@ import {
   COMPOSER_LABELS_MIN_GAP_PX,
   MAX_HIGHLIGHTED_DRAFT_LENGTH,
 } from "./ChatComposer";
-import { composerTargetOf } from "./engine/composerInput";
+import { composerTargetOf, type ComposerTextTarget } from "./engine/composerInput";
 import * as composerMarkdown from "@/lib/composerMarkdown";
 import { MD_BOLD, MD_CODE, MD_FENCE, MD_ITALIC, MD_MARKER } from "@/lib/composerMarkdown";
 import { highlightLayerRenderHooks } from "./ComposerHighlightLayer";
@@ -78,6 +79,42 @@ describe("ChatComposer", () => {
     caretToEnd(input);
     fireEvent.keyDown(input, { key: " " });
     expect(input).toHaveValue(expected);
+  });
+
+  it.each([false, true])("detaches forwarded root and input refs (engine=%s)", (withEngine) => {
+    const rootSeen: (HTMLDivElement | null)[] = [];
+    const inputSeen: (ComposerTextTarget | null)[] = [];
+    const rootCleanup = vi.fn();
+    const inputCleanup = vi.fn();
+    const { unmount } = render(
+      <ChatComposer
+        {...(withEngine ? { engine: "textarea" as const } : {})}
+        ref={(element) => {
+          rootSeen.push(element);
+          return element ? rootCleanup : undefined;
+        }}
+        input={{
+          "aria-label": "Draft",
+          ref: (element: ComposerTextTarget | null) => {
+            inputSeen.push(element);
+            return element ? inputCleanup : undefined;
+          },
+        }}
+        keyboard={{ submitWithModEnter: false, preventsKeyboardSubmit: false }}
+        actions={{ leading: null, trailing: null }}
+      />,
+    );
+    const root = rootSeen[0];
+    const input = screen.getByRole("textbox");
+    expect(root).toBeInstanceOf(HTMLDivElement);
+    expect(inputSeen).toEqual([input]);
+    unmount();
+    // React 18 calls the refs with null; React 19 calls their cleanups.
+    const onReact18 = version.startsWith("18.");
+    expect(rootSeen).toEqual(onReact18 ? [root, null] : [root]);
+    expect(inputSeen).toEqual(onReact18 ? [input, null] : [input]);
+    expect(rootCleanup).toHaveBeenCalledTimes(onReact18 ? 0 : 1);
+    expect(inputCleanup).toHaveBeenCalledTimes(onReact18 ? 0 : 1);
   });
 
   it("marks its textarea as a composer input target", () => {
@@ -360,18 +397,21 @@ describe("ChatComposer", () => {
       shouldSubmitFromKeyboard: false,
       shouldPreferSendOverCompletion: false,
       shouldSteerAllFromKeyboard: false,
+      shouldInterruptAndSendFromKeyboard: false,
     });
     fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
     expect(onKeyDown).toHaveBeenLastCalledWith(expect.anything(), {
       shouldSubmitFromKeyboard: true,
       shouldPreferSendOverCompletion: true,
       shouldSteerAllFromKeyboard: false,
+      shouldInterruptAndSendFromKeyboard: false,
     });
     fireEvent.keyDown(input, { key: "Enter", ctrlKey: true, shiftKey: true });
     expect(onKeyDown).toHaveBeenLastCalledWith(expect.anything(), {
       shouldSubmitFromKeyboard: false,
       shouldPreferSendOverCompletion: false,
       shouldSteerAllFromKeyboard: true,
+      shouldInterruptAndSendFromKeyboard: false,
     });
     onKeyDown.mockClear();
     rerender(
@@ -385,6 +425,15 @@ describe("ChatComposer", () => {
       shouldSubmitFromKeyboard: true,
       shouldPreferSendOverCompletion: false,
       shouldSteerAllFromKeyboard: true,
+      shouldInterruptAndSendFromKeyboard: false,
+    });
+    // Mod+Alt+Enter interrupts and sends in either mode; no other intent claims it.
+    fireEvent.keyDown(input, { key: "Enter", metaKey: true, altKey: true });
+    expect(onKeyDown).toHaveBeenLastCalledWith(expect.anything(), {
+      shouldSubmitFromKeyboard: false,
+      shouldPreferSendOverCompletion: false,
+      shouldSteerAllFromKeyboard: false,
+      shouldInterruptAndSendFromKeyboard: true,
     });
     onKeyDown.mockClear();
     rerender(

@@ -843,6 +843,33 @@ def test_chat_width_scales_while_prose_remains_readable(
             paragraph = page.get_by_text(marker, exact=False)
             assert box(paragraph)["width"] == pytest.approx(80 * widths["ch"], abs=TOLERANCE)
 
+        # Between 64rem and 67.5rem of pane the column's centered padding still
+        # starves its content box below 64rem, so prose must stay on 80ch —
+        # a pane-width query any narrower would widen prose here.
+        pane_box = box(page.locator('[class~="@container/chat"]'))
+        target_low, target_high = 1032, 1072
+        for _ in range(5):
+            pane_width = page.evaluate(
+                "document.querySelector('.chat-conversation-content').clientWidth"
+            )
+            if target_low <= pane_width <= target_high:
+                break
+            handle = box(workspace.get_by_label("Resize panel"))
+            x, y = handle["x"] + handle["width"] / 2, handle["y"] + handle["height"] / 2
+            page.mouse.move(x, y)
+            page.mouse.down()
+            page.mouse.move(pane_box["x"] + (target_low + target_high) / 2, y, steps=10)
+            page.mouse.up()
+            page.wait_for_timeout(150)
+        assert (
+            target_low
+            <= page.evaluate("document.querySelector('.chat-conversation-content').clientWidth")
+            <= target_high
+        )
+        for marker in ("Responsive prose width marker.", "Responsive table width marker."):
+            paragraph = page.get_by_text(marker, exact=False)
+            assert box(paragraph)["width"] == pytest.approx(80 * widths["ch"], abs=TOLERANCE)
+
 
 def test_composer_fits_available_space_while_resizing(
     page: Page,

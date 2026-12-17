@@ -88,7 +88,8 @@ vi.mock("@/shell/fileTree/FilesTreeMatches", () => ({
     </div>
   ),
 }));
-vi.mock("@/hooks/useSession", () => ({
+vi.mock("@/hooks/useSession", async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
   useSession: () => ({ session: { permissionLevel: null } }),
 }));
 vi.mock("@/shell/fileTree/FilesTree", async (importOriginal) => {
@@ -363,6 +364,16 @@ describe("FilesPageTree", () => {
     await userEvent.click(options());
     await userEvent.click(screen.getByRole("menuitem", { name: "Go to parent folder" }));
     expect(rememberedBrowseLocation("conv_1")).toBe("/work/repo/src");
+  });
+
+  it("steps up a folder from its header as its ⋯ does, back to the working folder", () => {
+    rememberBrowseLocation("conv_1", "/work/repo/src");
+    renderTree(listed([entry("src/a.ts")]));
+    const up = () => screen.getByRole("button", { name: "Go to parent folder" });
+    fireEvent.click(up());
+    expect(rememberedBrowseLocation("conv_1")).toBeNull();
+    // At the working folder, a viewer who can't browse outside it has nowhere above to go.
+    expect(up()).toHaveAttribute("aria-disabled", "true");
   });
 
   it("lists an opened folder again on Refresh, showing what it holds now", async () => {

@@ -124,7 +124,7 @@ describe("useSessionImportStore", () => {
     await first;
   });
 
-  it("refreshes the session list every 5s only while the import is in flight", async () => {
+  it("refreshes only after imported rows arrive, coalescing each batch for 5s", async () => {
     vi.useFakeTimers();
     const stream = pendingImport();
     const queryClient = new QueryClient();
@@ -134,16 +134,107 @@ describe("useSessionImportStore", () => {
       .getState()
       .start({ hostId: "host_1", source: "all", limit: 25 }, queryClient);
     expect(invalidate).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(5000);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(invalidate).not.toHaveBeenCalled();
+
+    stream.session({ id: "c1", title: "One" });
+    await vi.advanceTimersByTimeAsync(4000);
+    stream.session({ id: "c2", title: "Two" });
+    await vi.advanceTimersByTimeAsync(1000);
     expect(invalidate).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(invalidate).toHaveBeenCalledTimes(1);
+
+    stream.session({ id: "c3", title: "Three" });
     await vi.advanceTimersByTimeAsync(5000);
     expect(invalidate).toHaveBeenCalledTimes(2);
 
     stream.resolve(DONE);
     await run;
-    // One final refresh when the stream settles, then the cadence stops.
+    // Completion still refreshes once, including any server writes without a row frame.
     expect(invalidate).toHaveBeenCalledTimes(3);
     await vi.advanceTimersByTimeAsync(20_000);
     expect(invalidate).toHaveBeenCalledTimes(3);
+  });
+
+  it("waits for a slow refresh before scheduling rows received during it", async () => {
+    vi.useFakeTimers();
+    const stream = pendingImport();
+    const queryClient = new QueryClient();
+    const invalidate = spyInvalidate(queryClient);
+    let finishRefresh!: () => void;
+    invalidate.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          finishRefresh = resolve;
+        }),
+    );
+
+    const run = useSessionImportStore
+      .getState()
+      .start({ hostId: "host_1", source: "all", limit: 25 }, queryClient);
+    stream.session({ id: "c1", title: "One" });
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(invalidate).toHaveBeenCalledTimes(1);
+
+    stream.session({ id: "c2", title: "Two" });
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(invalidate).toHaveBeenCalledTimes(1);
+    finishRefresh();
+    await vi.advanceTimersByTimeAsync(4999);
+    expect(invalidate).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(invalidate).toHaveBeenCalledTimes(2);
+
+    stream.resolve(DONE);
+    await run;
+    expect(invalidate).toHaveBeenCalledTimes(3);
+  });
+
+  it("drops pending refreshes when the stream settles", async () => {
+    vi.useFakeTimers();
+    const stream = pendingImport();
+    const queryClient = new QueryClient();
+    const invalidate = spyInvalidate(queryClient);
+
+    const run = useSessionImportStore
+      .getState()
+      .start({ hostId: "host_1", source: "all", limit: 25 }, queryClient);
+    stream.session({ id: "c1", title: "One" });
+    stream.resolve(DONE);
+    await run;
+    expect(invalidate).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(invalidate).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("does not restart a pending refresh after the stream settles during a read", async () => {
+    vi.useFakeTimers();
+    const stream = pendingImport();
+    const queryClient = new QueryClient();
+    const invalidate = spyInvalidate(queryClient);
+    let finishRefresh!: () => void;
+    invalidate.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          finishRefresh = resolve;
+        }),
+    );
+
+    const run = useSessionImportStore
+      .getState()
+      .start({ hostId: "host_1", source: "all", limit: 25 }, queryClient);
+    stream.session({ id: "c1", title: "One" });
+    await vi.advanceTimersByTimeAsync(5000);
+    stream.session({ id: "c2", title: "Two" });
+    stream.resolve(DONE);
+    await run;
+    expect(invalidate).toHaveBeenCalledTimes(2);
+
+    finishRefresh();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(invalidate).toHaveBeenCalledTimes(2);
+    expect(vi.getTimerCount()).toBe(0);
   });
 });

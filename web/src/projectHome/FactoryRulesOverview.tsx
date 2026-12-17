@@ -19,12 +19,13 @@ import { isEndStage } from "@/lib/factoryStages";
 import { StageIcon } from "./FactoryStageAppearance";
 import { useLocation, useRebasePath } from "@/lib/routing";
 import { getShareableAppLink } from "@/lib/shareLink";
+import { FactoryBoardReadersField } from "./FactoryBoardReadersField";
 import { FactoryHelperLimitField } from "./FactoryHelperLimitField";
 import { FactorySessionDefaults } from "./FactorySessionDefaults";
 import { AttentionCount } from "./FactoryAttentionBadges";
 import { pendingProposalsLabel, usePendingMandateProposals } from "./usePendingMandateProposals";
 
-export type RulesSectionKey = "mandate" | "stages" | "approvals" | "people" | "advanced";
+export type RulesSectionKey = "mandate" | "stages" | "approvals" | "team" | "people" | "advanced";
 
 const signOffs = [
   { name: "Review", label: "approved" },
@@ -113,7 +114,7 @@ export function FactoryRulesOverview({
   const manage = settings.permission_level >= LEVEL_MANAGE;
   const pendingProposals = usePendingMandateProposals(
     projectId,
-    manage,
+    active && manage && !refusal.data,
     settings.beta_available === true,
   );
   // Observe Team's cache without changing its query function or starting a read.
@@ -178,7 +179,9 @@ export function FactoryRulesOverview({
     void client.cancelQueries({ queryKey: factorySharesKey(projectId) });
   }, [refused, client, projectId]);
   if (refused)
-    return <p role="status">Rules are unavailable. Reload the page to check access again.</p>;
+    return active ? (
+      <p role="status">Rules are unavailable. Reload the page to check access again.</p>
+    ) : null;
   const pages = identities.isError ? [] : (identities.data?.pages ?? []);
   const roles = [
     ...new Map(pages.flatMap((page) => page.data).map((role) => [role.id, role])).values(),
@@ -415,9 +418,11 @@ export function FactoryRulesOverview({
           </div>
           <p>
             {owner ? "You own this project." : "You do not own this project."} Your access:{" "}
-            {({ 1: "Viewer", 2: "Editor", 3: "Manager", 4: "Owner" } as Record<number, string>)[
-              settings.permission_level
-            ] ?? "Not available yet"}
+            {owner
+              ? "Owner"
+              : (({ 1: "Viewer", 2: "Editor", 3: "Manager", 4: "Owner" } as Record<number, string>)[
+                  settings.permission_level
+                ] ?? "Not available yet")}
             .
           </p>
           {!manage ? (
@@ -439,16 +444,25 @@ export function FactoryRulesOverview({
             <p role="status">Loading shared access…</p>
           ) : (
             <>
-              <p>Loaded shares (the owner is not listed):</p>
-              <ul>
-                {shares.data?.pages
-                  .flatMap((page) => page.data)
-                  .map((share) => (
-                    <li key={share.user_id}>
-                      {share.user_id} · {share.level}
-                    </li>
-                  ))}
-              </ul>
+              <p>The owner has implicit access and is not listed here.</p>
+              {shares.data?.pages.some((page) => page.data.length > 0) ? (
+                <>
+                  <p>Explicit shared-access grants:</p>
+                  <ul>
+                    {shares.data.pages
+                      .flatMap((page) => page.data)
+                      .map((share) => (
+                        <li key={share.user_id}>
+                          {share.user_id} · {share.level}
+                        </li>
+                      ))}
+                  </ul>
+                </>
+              ) : (
+                <p>
+                  {shares.hasNextPage ? "No explicit shares loaded yet." : "No explicit shares."}
+                </p>
+              )}
               {shares.hasNextPage && (
                 <Button
                   variant="outline"
@@ -469,11 +483,15 @@ export function FactoryRulesOverview({
                 its chats, files or mandate. Anyone with access to a listed project may see what its
                 Lead reads here. The reading session still needs access to this project.
               </p>
-              <p>
-                Board readers:{" "}
-                {settings.board_readers?.join(", ") ||
-                  (settings.board_readers ? "None configured" : "Not available yet")}
-              </p>
+              {settings.board_readers ? (
+                <FactoryBoardReadersField
+                  key={projectId}
+                  projectId={projectId}
+                  readers={settings.board_readers}
+                />
+              ) : (
+                <p>Board readers: Not available yet</p>
+              )}
             </div>
           )}
         </Section>
@@ -494,8 +512,11 @@ export function FactoryRulesOverview({
               </Button>
             )}
           </div>
-          {!onSettings && manage && selected === "advanced" && (
-            <FactorySessionDefaults projectId={projectId} enabled={active} />
+          {!onSettings && manage && (
+            <FactorySessionDefaults
+              projectId={projectId}
+              enabled={active && selected === "advanced"}
+            />
           )}
           {!onSettings && !manage && (
             <p className="text-muted-foreground">

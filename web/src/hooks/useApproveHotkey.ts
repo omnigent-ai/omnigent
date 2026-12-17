@@ -22,6 +22,7 @@
 // prompt that mounted moments earlier.
 
 import { useEffect } from "react";
+import { isClaudeMcpUrlConsent } from "@/lib/claudeMcpUrl";
 import { create } from "zustand";
 
 import { schemaFields } from "@/components/blocks/ElicitationSchemaForm";
@@ -100,7 +101,9 @@ export function approveHotkeyTarget(blocks: readonly AnyBlock[]): string | null 
     if (!isPendingElicitation(block)) continue;
     if (block.nativeDelivery && block.nativeDelivery.state !== "ready") return null;
     const takesAPlainVerdict =
-      !block.askUserQuestion && schemaFields(block.requestedSchema).length === 0;
+      !block.askUserQuestion &&
+      !isClaudeMcpUrlConsent(block.policyName, block.url) &&
+      schemaFields(block.requestedSchema).length === 0;
     return takesAPlainVerdict ? block.elicitationId : null;
   }
   return null;
@@ -147,9 +150,11 @@ export function isDraftingTarget(target: EventTarget | null): boolean {
   return target.isContentEditable && (target.textContent ?? "").trim().length > 0;
 }
 
-export function useApproveHotkey(isMac = isMacPlatform()): void {
+export function useApproveHotkey(isMac = isMacPlatform(), disabled = false): void {
   const isEmbedded = useIsEmbedded();
   useEffect(() => {
+    if (disabled) return;
+
     const handler = (e: globalThis.KeyboardEvent): void => {
       // Embedded, keys from the host page around the app aren't the app's.
       const embedRoot = getEmbedRoot();
@@ -194,5 +199,5 @@ export function useApproveHotkey(isMac = isMacPlatform()): void {
       window.removeEventListener("keydown", handler, true);
       useApproveHotkeyBindings.setState((state) => ({ count: state.count - 1 }));
     };
-  }, [isMac, isEmbedded]);
+  }, [disabled, isMac, isEmbedded]);
 }

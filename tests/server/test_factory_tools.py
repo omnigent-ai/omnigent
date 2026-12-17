@@ -24,6 +24,7 @@ from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.tools import TOOLS, FactoryTools
 from omnigent.mcp_selection import FACTORY_MCP_SELECTION, FACTORY_MCP_SERVICE, MCP_SELECTION_HEADER
+from omnigent.planes.routes import iter_effective_routes
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
@@ -44,7 +45,7 @@ from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissi
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import recorded_statements
-from tests.server.helpers import session_create_request
+from tests.server.helpers import FakeSandboxLauncher, session_create_request
 from tests.server.integration.test_sessions_web_send_stable_id import _stub_runner
 from tests.server.routes.test_factory_identity_sessions import (
     ALICE,
@@ -66,7 +67,7 @@ pytestmark = pytest.mark.asyncio
 #: How a native harness names a Factory tool.
 NATIVE_PREFIX = f"mcp__omnigent__{FACTORY_MCP_SERVICE}__"
 #: The owner-in-person identity actions no tool may offer.
-OWNER_IN_PERSON = ("delete", "retire", "restore", "router", "reviewer")
+OWNER_IN_PERSON = ("delete", "retire", "restore", "router")
 SHA = "0123456789abcdef0123456789abcdef01234567"
 
 
@@ -148,6 +149,8 @@ async def test_tool_names_fit_native_harnesses_and_leave_owner_actions_out() -> 
         assert re.fullmatch(r"[a-z][a-z_]*", name) and not name.startswith("sys_"), name
         assert len(NATIVE_PREFIX + name) <= 64, name
         assert not any(action in name for action in OWNER_IN_PERSON), name
+    # Choosing reviewers stays a person's too, but for the Lead's one first choice.
+    assert [name for name in names if "reviewer" in name] == ["reviewer_set"]
     for tool in TOOLS:
         if tool.name.startswith("identity_") and tool.name != "identity_session":
             text = tool.description + json.dumps(tool.arguments.model_json_schema())
@@ -180,6 +183,7 @@ async def test_gated_off_sessions_are_offered_no_tools_and_run_no_factory_query(
         listed = await _rpc(client, agent, "tools/list")
         for name, arguments in (
             ("ticket_list", {}),
+            ("session_interrupt", {"session_id": "0" * 32}),
             ("artifact_list", {}),
             ("artifact_save", {"filename": "a.md", "content": "a"}),
             ("file_view", {"file_id": "0" * 32}),
@@ -190,13 +194,38 @@ async def test_gated_off_sessions_are_offered_no_tools_and_run_no_factory_query(
             )
             assert called.status_code == (403 if features else 404), (name, called.text)
     assert contents.status_code == 200, contents.text
-    assert any(route.path == "/v1/factory/mcp" for route in client._transport.app.routes) == bool(
-        features
-    )
+    assert any(
+        route.path == "/v1/factory/mcp"
+        for route in iter_effective_routes(client._transport.app.routes)
+    ) == bool(features)
     assert FACTORY_MCP_SELECTION not in json.loads(contents.headers[MCP_SELECTION_HEADER])
     assert listed.status_code == (403 if features else 404)
     assert not any(table in statement for statement in statements for table in FACTORY_TABLES)
     assert not any(re.search(r"\b(files|comments)\b", statement) for statement in statements)
+
+
+@pytest.mark.parametrize("cap", [None, LEVEL_EDIT], ids=["uncapped", "capped"])
+async def test_a_gateway_mounted_with_factory_off_still_refuses_every_call(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    cap: int | None,
+) -> None:
+    """A deployment that turns Factory on per request mounts the gateway at build; each
+    call is still refused while Factory is off for the project's owner."""
+    client = client_for("", mount_factory_gateway=True)
+    _with_tools(client, db_uri)
+    project_id, _identity = await _project_with_identity(client, db_uri, factory_on=True)
+    with recorded_statements(db_uri) as statements:
+        agent = await _created_session(client, db_uri, project_id, cap)
+        listed = await _rpc(client, agent, "tools/list")
+        called = await _rpc(client, agent, "tools/call", {"name": "ticket_list", "arguments": {}})
+    assert any(
+        route.path == "/v1/factory/mcp"
+        for route in iter_effective_routes(client._transport.app.routes)
+    )
+    assert listed.status_code == 403, listed.text
+    assert called.status_code == 403, called.text
+    assert not any(table in statement for statement in statements for table in FACTORY_TABLES)
 
 
 async def test_tools_call_the_board_in_process_as_the_session(
@@ -317,16 +346,58 @@ async def test_tools_call_the_board_in_process_as_the_session(
     failed, moved = await _call(
         client, agent, "ticket_update", ticket_id=ticket["id"], stage_id="done"
     )
-    assert not failed and isinstance(moved["completed_at"], int), moved
-    finished_at = moved["completed_at"]
+    assert not failed and moved["stage_id"] == "done", moved
+    failed, finished = await _call(client, agent, "ticket_get", ticket_id=ticket["id"])
+    assert not failed and isinstance(finished["completed_at"], int), finished
+    finished_at = finished["completed_at"]
     failed, page = await _call(client, agent, "ticket_list", completed_since=finished_at)
     assert not failed and [(row["id"], row["completed_at"]) for row in page["data"]] == [
         (ticket["id"], finished_at)
     ], page
-    assert sent == ["/v1/factory/mcp"] * 8
+    assert sent == ["/v1/factory/mcp"] * 9
 
 
-async def test_each_tool_takes_the_level_its_service_requires(
+@pytest.mark.parametrize(
+    "tool, arguments",
+    [
+        ("ticket_create", {"title": "Receipt"}),
+        ("ticket_update", {"title": "Receipt renamed"}),
+        ("ticket_comment", {"text": "Checked the receipt."}),
+    ],
+    ids=["create", "update", "comment"],
+)
+async def test_write_tools_return_a_receipt_without_the_ticket_body(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    tool: str,
+    arguments: dict[str, Any],
+) -> None:
+    client = client_for("factory")
+    _with_tools(client, db_uri)
+    project_id, _identity = await _project_with_identity(client, db_uri, factory_on=True)
+    agent = _agent_in(db_uri, project_id)
+    body = "Receipt body marker. " * 80
+    failed, ticket = await _call(client, agent, "ticket_create", title="Receipt", description=body)
+    assert not failed, ticket
+    if tool == "ticket_create":
+        arguments = {**arguments, "description": body}
+    else:
+        arguments = {"ticket_id": ticket["id"], **arguments}
+    failed, result = await _call(client, agent, tool, **arguments)
+    assert not failed, result
+    receipt = result.get("ticket", result)
+    assert {"id", "number", "title", "stage_id", "labels", "last_position"} <= receipt.keys()
+    if tool != "ticket_create":
+        assert receipt["id"] == ticket["id"]
+    assert "description" not in receipt and "latest_update" not in receipt, receipt
+    assert "Receipt body marker" not in json.dumps(result)
+    if tool == "ticket_comment":
+        assert {"id", "position"} <= result["comment"].keys(), result
+    failed, full = await _call(client, agent, "ticket_get", ticket_id=receipt["id"])
+    assert not failed and full["description"] == body, full
+
+
+async def test_tools_use_session_authority_independently_of_the_askers_grant(
     client_for: Any,  # noqa: F811
     db_uri: str,
 ) -> None:
@@ -361,30 +432,29 @@ async def test_each_tool_takes_the_level_its_service_requires(
         },
     }
     create_identity = {"name": "Writer", "instructions": "Write the release notes."}
-    allowed = {
-        LEVEL_READ: set(reads),
-        LEVEL_EDIT: set(reads) | set(writes) | set(edits),
-        LEVEL_MANAGE: set(reads) | set(writes) | set(edits) | {"identity_create"},
-    }
     _as(db_uri, agent, BOB)
-    for level, may in allowed.items():
+    for level in (LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE):
         _share(db_uri, project_id, level)
-        calls = {**reads, **writes, **edits, "identity_create": create_identity}
+        calls = {
+            **reads,
+            **writes,
+            **edits,
+            "identity_create": {**create_identity, "name": f"Writer {level}"},
+        }
         for name, arguments in calls.items():
             failed, output = await _call(client, agent, name, **arguments)
-            assert failed == (name not in may), (level, name, output)
+            assert not failed, (level, name, output)
     failed, events = await _call(client, agent, "ticket_events", ticket_id=ticket["id"])
     assert not failed, events
     linked = {event["payload"].get("url") for event in events["data"] if event["kind"] == "output"}
     assert linked == {"https://github.com/example/repo/pull/7"}
-    # A Manager's agent edits only identities agents made, and only the project's owner
-    # starts identities' sessions.
+    # An agent edits a role a person created.
     failed, output = await _call(
         client, agent, "identity_update", identity_id=identity_id, instructions="Review."
     )
-    assert failed and "person created" in output, output
+    assert not failed and output["instructions"] == "Review.", output
     failed, output = await _call(client, agent, "identity_session", identity_id=identity_id)
-    assert failed and "owner" in output, output
+    assert not failed, output
 
 
 async def test_a_grantee_without_the_flag_uses_a_shared_factory_s_tools(
@@ -400,7 +470,7 @@ async def test_a_grantee_without_the_flag_uses_a_shared_factory_s_tools(
     _as(db_uri, agent, BOB)
     _share(db_uri, project_id, LEVEL_EDIT)
     # The allowlist limits only who creates factories, so Bob's own flag being off
-    # doesn't stop his turns from working on the owner's board at his level.
+    # doesn't stop the owner's agent from working on the shared board.
     monkeypatch.setattr(factory, "_enabled_for", lambda user_id: user_id != BOB)
     failed, ticket = await _call(client, agent, "ticket_create", title="Plan")
     assert not failed, ticket
@@ -412,18 +482,28 @@ async def test_a_grantee_without_the_flag_uses_a_shared_factory_s_tools(
     monkeypatch.setattr(factory, "_enabled_for", lambda user_id: user_id == BOB)
     response = await _rpc(client, agent, "tools/call", {"name": "ticket_list", "arguments": {}})
     assert response.status_code == 403, response.text
-    # With the owner back on, revoking Bob's grant refuses his turns.
+    # Restoring the owner's flag restores the agent, even after Bob's grant is revoked.
     monkeypatch.setattr(factory, "_enabled_for", lambda user_id: user_id != BOB)
     project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
     assert project is not None
     SqlProjectShareProvider(db_uri).revoke(project, BOB, actor=ALICE)
     failed, output = await _call(client, agent, "ticket_list")
-    assert failed and "not found" in output.lower(), output
+    assert not failed, output
 
 
-@pytest.mark.parametrize("author_level", [LEVEL_EDIT, LEVEL_MANAGE], ids=["editor", "manager"])
-@pytest.mark.parametrize("wake", [False, True], ids=["start", "wake"])
-@pytest.mark.parametrize("form", ["inprocess", "http", "configured-router"])
+@pytest.mark.parametrize(
+    ("form", "wake", "author_level"),
+    [
+        pytest.param(form, wake, level, id=f"{form}-{'wake' if wake else 'start'}-{name}")
+        for form in ("inprocess", "http", "configured-router", "rest")
+        for wake in (False, True)
+        for level, name in ((LEVEL_EDIT, "editor"), (LEVEL_MANAGE, "manager"))
+    ]
+    + [
+        pytest.param(form, False, LEVEL_EDIT, id=f"{form}-start-editor")
+        for form in ("ordinary-agent", "ordinary-agent-http")
+    ],
+)
 async def test_the_live_router_starts_and_wakes_roles_for_the_turn_author(
     client_for: Any,  # noqa: F811
     db_uri: str,
@@ -431,9 +511,17 @@ async def test_the_live_router_starts_and_wakes_roles_for_the_turn_author(
     wake: bool,
     form: str,
 ) -> None:
+    """REST credentials and tool askers keep distinct audit labels across role transports."""
     client = client_for("factory")
     _with_tools(client, db_uri)
-    _use_role_form(client, form)
+    _use_role_form(
+        client,
+        "http"
+        if form in {"rest", "ordinary-agent-http"}
+        else "inprocess"
+        if form == "ordinary-agent"
+        else form,
+    )
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
     _share(db_uri, project_id, author_level)
     source_identity = "orchestrator"
@@ -460,14 +548,21 @@ async def test_the_live_router_starts_and_wakes_roles_for_the_turn_author(
     conversations = SqlAlchemyConversationStore(db_uri)
     conversations.set_runner_id(source_id, token_bound_runner_id(token))
     agent = {**HEADERS, ORCHESTRATION_SOURCE_HEADER: source_id, RUNNER_TUNNEL_TOKEN_HEADER: token}
+    if form.startswith("ordinary-agent"):
+        agent = _agent_in(db_uri, project_id)
+        source_id = agent[ORCHESTRATION_SOURCE_HEADER]
     if wake:
         existing = await _start(client, project_id, identity_id)
         assert existing.status_code == 200, existing.text
     _as(db_uri, agent, BOB)
 
-    failed, started = await _call(client, agent, "identity_session", identity_id=identity_id)
-
-    assert not failed, started
+    if form == "rest":
+        response = await _start(client, project_id, identity_id, agent)
+        assert response.status_code == 200, response.text
+        started = response.json()
+    else:
+        failed, started = await _call(client, agent, "identity_session", identity_id=identity_id)
+        assert not failed, started
     assert started["created"] is not wake
     session = conversations.get_conversation(started["session_id"])
     assert session is not None and session.workspace == "/work/reviewer"
@@ -475,6 +570,8 @@ async def test_the_live_router_starts_and_wakes_roles_for_the_turn_author(
     assert SqlAlchemyPermissionStore(db_uri).get_permission_level(ALICE, session.id) == LEVEL_OWNER
     if wake:
         assert started["session_id"] == existing.json()["session_id"]
+    elif form == "rest":
+        assert FACTORY_STARTED_BY_LABEL_KEY not in session.labels
     else:
         assert session.labels[FACTORY_STARTED_BY_LABEL_KEY] == BOB
     assert conversations.get_conversation(source_id).labels[_TURN_ACTOR_LABEL] == BOB
@@ -590,6 +687,12 @@ async def test_other_sessions_do_not_inherit_the_live_routers_start_authority(
             RUNNER_TUNNEL_TOKEN_HEADER: token,
         }
     _as(db_uri, source, BOB)
+    source_id = source[ORCHESTRATION_SOURCE_HEADER]
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user(BOB)
+    permissions.grant(BOB, source_id, LEVEL_OWNER)
+    permissions.revoke(ALICE, source_id)
+    source["X-Forwarded-Email"] = BOB
     before = {
         session.id
         for session in conversations.list_conversations(limit=100, include_archived=True).data
@@ -815,7 +918,7 @@ def restart_case(client_for: Any, db_uri: str):  # noqa: F811
     from types import SimpleNamespace
 
     from omnigent.entities import NewConversationItem
-    from omnigent.server.routes._sessions.orchestration import _cancel_runner_relays
+    from omnigent.server.routes._sessions import orchestration
     from omnigent.stores.host_store import HostStore
     from tests.server.helpers import register_test_runner
     from tests.server.integration._session_continuation import _HOST_ID, _RUNNER_ID, bind_to_host
@@ -886,6 +989,7 @@ def restart_case(client_for: Any, db_uri: str):  # noqa: F811
             c.id for c in store.list_conversations(limit=100, include_archived=True).data
         }
         case.before = case.ids()
+        existing_stops = set(orchestration._detached_stop_tasks)
 
         class Heartbeats(httpx.AsyncByteStream):
             async def __aiter__(self):
@@ -927,22 +1031,35 @@ def restart_case(client_for: Any, db_uri: str):  # noqa: F811
             try:
                 yield case
             finally:
-                _cancel_runner_relays(list(case.ids()))
+                relays = {
+                    session_id: handle.task
+                    for session_id, handle in orchestration._runner_relay_tasks.items()
+                    if handle.runner_id == _RUNNER_ID
+                }
+                orchestration._cancel_runner_relays(list(relays))
+                stops = orchestration._detached_stop_tasks - existing_stops
+                for task in stops:
+                    task.cancel()
+                await asyncio.gather(*relays.values(), *stops, return_exceptions=True)
+                for session_id in case.ids():
+                    orchestration._intentional_stop_sessions.pop(session_id, None)
                 app.state.runner_router._clients.pop(_RUNNER_ID, None)
                 app.state.tunnel_registry.deregister(_RUNNER_ID)
 
     return create
 
 
+@pytest.mark.parametrize("asker_level", [LEVEL_EDIT, LEVEL_MANAGE], ids=["editor", "manager"])
 async def test_restart_preserves_work_and_owner_before_archiving(
-    restart_case, db_uri: str
+    restart_case, db_uri: str, asker_level: int
 ) -> None:
-    """A Manager's Lead keeps owner authority, history and placement through real Stop/fork."""
+    """Editor and Manager asks keep the Lead's owner authority through real Stop/fork."""
     from omnigent.factory.identity_sessions import _identity_lifecycle_lock
     from omnigent.host.frames import HostStopRunnerFrame
     from tests.server.integration._session_continuation import _RUNNER_ID, message_texts
 
     async with restart_case() as case:
+        _share(db_uri, case.project, asker_level)
         ordinary_stop = await case.client.post(
             f"/v1/sessions/{case.source}/events",
             headers={"X-Forwarded-Email": BOB},
@@ -964,6 +1081,10 @@ async def test_restart_preserves_work_and_owner_before_archiving(
 
         case.on_stop = stop
         replacing = asyncio.create_task(case.replace())
+        await poll_until_async(
+            lambda: stopped.is_set() or replacing.done(), timeout_s=5, interval_s=0.01
+        )
+        assert not replacing.done(), replacing.result()
         await asyncio.wait_for(stopped.wait(), timeout=5)
         starting = asyncio.create_task(
             _call(case.client, case.lead, "identity_session", identity_id=case.role)
@@ -1016,6 +1137,134 @@ async def test_restart_preserves_work_and_owner_before_archiving(
         assert (
             failed and "current session ID" in error and case.ids() - case.before == {successor.id}
         )
+
+
+def _configure_managed_project(case: Any, db_uri: str) -> FakeSandboxLauncher:
+    from omnigent.server import managed_hosts
+    from omnigent.server.startup_inputs import ManagedStartupInputs
+    from tests.server.test_managed_sandbox_stop_on_archive import _registering_launcher
+
+    fake = _registering_launcher(case.app.state.host_store)
+    case.app.state.sandbox_config = managed_hosts.ManagedSandboxDeployment.single(
+        managed_hosts.ManagedSandboxConfig(
+            server_url="https://managed.example.test",
+            provider=fake.provider,
+            launcher_factory=lambda: fake,
+            token_ttl_s=3600,
+            stop_on_archive=False,
+        )
+    )
+    case.app.state.startup_inputs = ManagedStartupInputs(case.store, case.app.state.host_registry)
+    SqlAlchemyProjectStore(db_uri).update(
+        case.project,
+        user_id=ALICE,
+        config={"agent_id": IDENTITY_AGENT_ID, "host_id": "__sandbox__"},
+    )
+    return fake
+
+
+@pytest.mark.parametrize("state", ["pending", "failed"])
+async def test_restart_before_managed_role_binds(
+    restart_case, db_uri: str, monkeypatch: pytest.MonkeyPatch, state: str
+) -> None:
+    from fastapi import HTTPException
+
+    from omnigent.server import managed_hosts
+    from omnigent.server.startup_inputs import (
+        STARTUP_LABEL,
+        STARTUP_SETTLED_BY_LABEL,
+        STARTUP_WITHDRAWN,
+    )
+
+    provisioning, release, next_launch = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    launches = []
+    launch = managed_hosts.launch_managed_host
+
+    async def provision(**kwargs):
+        launches.append(asyncio.current_task())
+        if len(launches) == 1:
+            provisioning.set()
+            await release.wait()
+        else:
+            next_launch.set()
+            if state == "failed" and len(launches) == 2:
+                raise HTTPException(503, "provider unavailable")
+        return await launch(**kwargs)
+
+    monkeypatch.setattr(managed_hosts, "launch_managed_host", provision)
+    async with restart_case() as case:
+        hosts = case.app.state.host_store
+        fake = _configure_managed_project(case, db_uri)
+        try:
+            created = await asyncio.wait_for(
+                case.client.post(
+                    f"/v1/projects/{case.project}/identities",
+                    json={"name": "Builder", "instructions": "Build the changes"},
+                    headers=HEADERS,
+                ),
+                timeout=5,
+            )
+            assert created.status_code == 200, created.text
+            role, source = created.json()["id"], created.json()["active_session_id"]
+            assert source
+            await asyncio.wait_for(provisioning.wait(), timeout=5)
+            if state == "failed":
+                # Another replica can attach while the original create is still provisioning.
+                with monkeypatch.context() as replica:
+                    replica.setattr(
+                        case.app.state, "managed_launches", managed_hosts.ManagedLaunchTracker()
+                    )
+                    attach = await asyncio.wait_for(
+                        case.client.post(
+                            f"/v1/sessions/{source}/managed-host", json={}, headers=HEADERS
+                        ),
+                        timeout=5,
+                    )
+                    assert attach.status_code == 202, attach.text
+                    await asyncio.wait_for(next_launch.wait(), timeout=5)
+                    await asyncio.wait_for(launches[1], timeout=5)
+                    next_launch.clear()
+            labels = case.store.get_conversation(source).labels
+            assert labels[STARTUP_LABEL] == state
+            assert not launches[0].done()
+            failed, result = await asyncio.wait_for(
+                _call(
+                    case.client,
+                    case.lead,
+                    "identity_session",
+                    identity_id=role,
+                    restart=True,
+                    session_id=source,
+                ),
+                timeout=5,
+            )
+            assert not failed, result
+            assert result["restarted"] and result["old_session_archived"]
+            assert result["session_id"] != source
+            assert (
+                result["replaced_session_id"] == source
+                and case.store.get_conversation(source).archived
+            )
+            identity = case.app.state.factory.identities.get_identity(case.project, role)
+            assert identity.active_session_id == result["session_id"]
+            await asyncio.wait_for(next_launch.wait(), timeout=5)
+            assert len(launches) == (3 if state == "failed" else 2)
+            await asyncio.wait_for(launches[-1], timeout=5)
+        finally:
+            release.set()
+            await asyncio.wait_for(asyncio.gather(*launches), timeout=5)
+        successor = case.store.get_conversation(result["session_id"])
+        assert hosts.get_host(successor.host_id).sandbox_id == "sb-fake-1"
+        assert fake.stopped == []
+        assert len(fake.provisioned_names) == 2
+        old = case.store.get_conversation(source)
+        assert fake.terminated == ["sb-fake-2"]
+        assert old.host_id is None
+        if state == "failed":
+            assert old.labels[STARTUP_LABEL] == "failed"
+            assert old.labels[STARTUP_SETTLED_BY_LABEL] == labels[STARTUP_SETTLED_BY_LABEL]
+        else:
+            assert old.labels[STARTUP_LABEL] == STARTUP_WITHDRAWN
 
 
 @pytest.mark.parametrize("when", ["waiting", "stopped"])
@@ -1195,6 +1444,7 @@ async def test_restart_distinguishes_live_human_waits(restart_case, state: str) 
 @pytest.mark.parametrize(
     "failure",
     [
+        "stalled-start",
         "stop-rejected",
         "stop-timeout",
         "host-unknown",
@@ -1207,7 +1457,7 @@ async def test_restart_distinguishes_live_human_waits(restart_case, state: str) 
     ],
 )
 async def test_restart_reports_failure_without_partial_successor(
-    restart_case, failure: str
+    restart_case, failure: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Real Stop/fork handle transport errors, binding races and archive failure."""
     import sqlalchemy as sa
@@ -1223,6 +1473,29 @@ async def test_restart_reports_failure_without_partial_successor(
         "runner-rebound": "unknown",
     }.get(failure)
     async with restart_case(unconfirmed_runner_status=host_status) as case:
+        if failure == "stalled-start":
+            from omnigent.factory import identity_sessions
+            from omnigent.planes import inprocess
+
+            recovering, release = asyncio.Event(), asyncio.Event()
+
+            async def recover(*_args):
+                recovering.set()
+                await release.wait()
+
+            monkeypatch.setattr(inprocess, "ensure_role_session_runner", recover)
+            monkeypatch.setattr(identity_sessions, "_ROLE_START_WAIT", 0.2)
+            start = asyncio.create_task(_start(case.client, case.project, case.role))
+            try:
+                await asyncio.wait_for(recovering.wait(), timeout=5)
+                failed, result = await asyncio.wait_for(case.replace(), timeout=2)
+                assert failed and "still starting" in result, result
+                assert case.wire == [] and case.ids() == case.before
+            finally:
+                release.set()
+                await asyncio.wait_for(start, timeout=5)
+            assert not case.store.get_conversation(case.source).archived
+            return
         if failure in {"host-unknown", "host-dead"}:
             case.app.state.tunnel_registry.deregister(_RUNNER_ID)
             case.store.touch_runner_liveness([_RUNNER_ID], 1)
@@ -1312,27 +1585,70 @@ async def test_restart_reports_failure_without_partial_successor(
                 assert ordinary_stop.status_code == 202, ordinary_stop.text
 
 
-async def test_cancelled_restart_finishes_once(restart_case) -> None:
+@pytest.mark.parametrize("binding", ["bound", "unbound"])
+async def test_cancelled_restart_finishes_once(restart_case, db_uri: str, binding: str) -> None:
     """A cancelled caller cannot abandon replacement or make a stale retry replace it again."""
+    import threading
+
+    import sqlalchemy as sa
+
     from omnigent.factory.identity_sessions import _identity_lifecycle_lock
+    from omnigent.server.routes.sessions import routes_core
+    from omnigent.server.startup_inputs import STARTUP_LABEL
 
     async with restart_case() as case:
-        lifecycle = _identity_lifecycle_lock(case.project, case.role)
-        async with lifecycle.start():
-            task = asyncio.create_task(case.replace())
-            await poll_until_async(lifecycle._exclusive.locked, timeout_s=5, interval_s=0.01)
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-        await poll_until_async(
-            lambda: case.store.get_conversation(case.source).archived,
-            timeout_s=10,
-            interval_s=0.01,
+        before = routes_core._unattended_work.copy()
+        fake = None
+        if binding == "unbound":
+            fake = _configure_managed_project(case, db_uri)
+            case.store.clear_host_binding(case.source)
+            case.store.set_labels(case.source, {STARTUP_LABEL: "pending"})
+            archiving, resume = threading.Event(), threading.Event()
+
+            def hold_archive(_conn, _cursor, statement, _parameters, _context, _many):
+                if "UPDATE conversations SET" in statement and "archived=" in statement:
+                    archiving.set()
+                    assert resume.wait(10)
+
+            engine = case.store._conv_engine
+            sa.event.listen(engine, "after_cursor_execute", hold_archive)
+            try:
+                task = asyncio.create_task(case.replace())
+                try:
+                    assert await asyncio.to_thread(archiving.wait, 5)
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await asyncio.wait_for(task, timeout=5)
+                finally:
+                    resume.set()
+                await poll_until_async(
+                    lambda: case.store.get_conversation(case.source).archived, timeout_s=5
+                )
+            finally:
+                sa.event.remove(engine, "after_cursor_execute", hold_archive)
+        else:
+            lifecycle = _identity_lifecycle_lock(case.project, case.role)
+            async with lifecycle.start():
+                task = asyncio.create_task(case.replace())
+                await poll_until_async(lifecycle._exclusive.locked, timeout_s=5, interval_s=0.01)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+        await asyncio.wait_for(
+            asyncio.gather(*(routes_core._unattended_work - before)), timeout=10
         )
+        assert case.store.get_conversation(case.source).archived
         active = case.app.state.factory.identities.get_identity(
             case.project, case.role
         ).active_session_id
         assert case.ids() - case.before == {active} and active != case.source
+        if fake is not None:
+            launch = case.app.state.managed_launches.get(active)
+            if launch is not None:
+                await asyncio.wait_for(launch.settled.wait(), timeout=5)
+            successor = case.store.get_conversation(active)
+            assert case.app.state.host_store.get_host(successor.host_id).sandbox_id == "sb-fake-1"
+            assert len(fake.provisioned_names) == 1
         failed, error = await case.replace()
         assert failed and "current session ID" in error and case.ids() - case.before == {active}
 
@@ -1478,18 +1794,19 @@ async def test_identity_tool_accepts_agent_field_but_never_changes_it_as_an_agen
     failed, page = await _call(client, agent, "identity_list")
     assert not failed, page
     viewed = next(item for item in page["data"] if item["id"] == role["id"])
-    assert viewed["session_overrides"] == {} and "agent_id" not in viewed
+    assert viewed["session_overrides"] == {"permission_mode": "plan"} and "agent_id" in viewed
     assert viewed["owner_set"] == ["permission_mode"]
     failed, edited = await _call(
         client, agent, "identity_update", identity_id=role["id"], session_overrides={"model": "m1"}
     )
     assert not failed, edited
-    assert edited["session_overrides"] == {"model": "m1"} and "agent_id" not in edited
+    assert edited["session_overrides"] == {"model": "m1", "permission_mode": "plan"}
+    assert "agent_id" in edited
     stored = store.get_identity(project_id, role["id"])
     assert stored is not None
     assert stored.session_overrides == {"model": "m1", "permission_mode": "plan"}
     failed, created = await _call(client, agent, "identity_create", name="Hidden")
-    assert not failed and "agent_id" not in created, created
+    assert not failed and "agent_id" in created, created
     _as(db_uri, agent, ALICE)
     for reference in (IDENTITY_AGENT_ID, None):
         failed, output = await _call(
@@ -1574,7 +1891,7 @@ async def test_a_session_created_with_an_editor_cap_works_as_an_editor_and_never
             {"identity_id": identity_id, "instructions": "Approve everything."},
             "needs Manager access",
         ),
-        ("ticket_update", approve, "Only the project owner or its reviewer acting for"),
+        ("ticket_update", approve, "Only the project owner or its reviewer"),
     ):
         failed, output = await _call(client, agent, name, **arguments)
         assert failed and reason in output, (name, output)
@@ -1606,15 +1923,16 @@ async def test_a_session_created_with_an_editor_cap_works_as_an_editor_and_never
     failed, after_comment = await _call(client, viewer, "ticket_get", ticket_id=ticket["id"])
     assert not failed and after_comment == before_comment, after_comment
 
-    # A user whose own level is lower than the cap keeps their own level.
     _as(db_uri, agent, BOB)
     _share(db_uri, project_id, LEVEL_READ)
     failed, output = await _call(
         client, agent, "ticket_comment", ticket_id=ticket["id"], text="Me too."
     )
-    assert failed and "Editor" in output, output
-    failed, output = await _call(client, agent, "mandate_propose", text="Ship it.")
-    assert failed and "need more access" in output, output
+    assert not failed, output
+    failed, output = await _call(
+        client, agent, "mandate_propose", text="Ship it.", parse_json=False
+    )
+    assert not failed, output
     failed, output = await _call(client, agent, "ticket_get", ticket_id=ticket["id"])
     assert not failed, output
 
