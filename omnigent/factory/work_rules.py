@@ -239,6 +239,12 @@ def _log_invalid(fingerprint: str) -> None:
     )
 
 
+def work_rules_fingerprint(settings: Mapping[str, Any]) -> str:
+    """Identify the saved registry independently of JSON key order and other settings."""
+    document = settings.get(WORK_RULES_SETTING)
+    return hashlib.sha256(json.dumps(document, sort_keys=True).encode()).hexdigest()
+
+
 def project_work_rules(settings: Mapping[str, Any]) -> WorkRules | InvalidWorkRules:
     """Read versioned policy without breaking project reads or granting fallback authority."""
     if WORK_RULES_SETTING not in settings:
@@ -247,10 +253,7 @@ def project_work_rules(settings: Mapping[str, Any]) -> WorkRules | InvalidWorkRu
     try:
         return validate_work_rules(document)
     except OmnigentError as exc:
-        fingerprint = hashlib.sha256(json.dumps(document, sort_keys=True).encode()).hexdigest()[
-            :16
-        ]
-        _log_invalid(fingerprint)
+        _log_invalid(work_rules_fingerprint(settings)[:16])
         return InvalidWorkRules(
             f"{exc}; the owner must repair work_rules with a complete valid document. "
             "Without a valid prior policy, every profile must be blocked, require all four "

@@ -59,6 +59,7 @@ from omnigent.stores.host_store import HostStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.polling import poll_until_async
 from tests._helpers.session import bundle_files
+from tests._helpers.statements import recorded_statements
 from tests.server.helpers import create_test_agent
 from tests.server.routes.test_factory_identity_sessions import _agent_in
 from tests.server.routes.test_factory_routes import (
@@ -868,8 +869,13 @@ async def test_identity_start_inherits_project_launch_defaults(
     assert started.status_code == 200, started.text
     assert started.json()["created"] is True
     inherited = resolved[0]
+    # The role got its own agent at creation, a copy of the project's default.
+    stored = app.state.factory.identities.get_identity(project_id, identity_id)
+    assert stored is not None and stored.agent_id is not None and stored.agent_id != agent_id
+    minted = app.state.factory.agent_store.get_for_factory(stored.agent_id)
+    assert minted is not None and minted.name == "role"
     assert (inherited.agent_id, inherited.host_id, inherited.workspace) == (
-        agent_id,
+        stored.agent_id,
         "saved-host",
         "/work/project",
     )
@@ -1017,6 +1023,30 @@ async def test_a_manager_is_refused_each_launch_override_the_owner_sets(
     assert cleared.status_code == 200 and cleared.json()["owner_set"] == []
 
 
+async def test_listing_roles_sharing_an_agent_reads_no_agent_rows(
+    board: Any, db_uri: str, tmp_path: Path
+) -> None:
+    """Two roles sharing one chosen agent list without one agent read per
+    role: a role's own copy is derived from the role, never looked up."""
+    client, _app, project_id = board
+    agent_id = _server_agent(db_uri, tmp_path)
+    for name in ("First", "Second"):
+        created = await client.post(
+            _url(project_id), json={"name": name, "agent_id": agent_id}, headers=AS_ALICE
+        )
+        assert created.status_code == 200, created.text
+
+    with recorded_statements(db_uri) as captured:
+        listed = await client.get(_url(project_id), headers=AS_ALICE)
+
+    assert listed.status_code == 200, listed.text
+    listed_names = {item["name"] for item in listed.json()["data"]}
+    assert {"First", "Second"} <= listed_names
+    # Provenance is a pure derivation, so the listing reads no agent row at
+    # all — for either role, whatever agent they share.
+    assert not [statement for statement in captured if "FROM agents" in statement]
+
+
 async def test_only_the_owner_and_the_owners_agents_see_owner_only_settings(
     board: Any, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1036,6 +1066,8 @@ async def test_only_the_owner_and_the_owners_agents_see_owner_only_settings(
     owner_view = created.json()
     assert owner_view["agent_id"] == agent_id and owner_view["session_overrides"] == overrides
     assert owner_view["owner_set"] == ["agent_id", "permission_mode", "workspace"]
+    # A chosen agent is the owner's pick, not the role's own copy.
+    assert owner_view["agent_is_role_copy"] is False
     hidden = {key: value for key, value in owner_view.items() if key != "agent_id"}
     hidden["session_overrides"] = {"model": "m1"}
     url = _url(project_id, f"/{owner_view['id']}")

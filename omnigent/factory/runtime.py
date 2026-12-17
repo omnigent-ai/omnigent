@@ -38,6 +38,7 @@ from omnigent.db.utils import get_or_create_engine, make_named_managed_session_m
 from omnigent.entities import Agent, Conversation, Project, ScheduledTask
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.agent_rules import (
+    agent_owner,
     find_agent,
     require_agent_keeps_approval,
     resolved_agent_id,
@@ -1929,8 +1930,8 @@ class FactoryRuntime:
             self._stop_beta_hooks = hooks.register(self)
 
     def prepare_project_deletion(self, project: Project) -> bool:
-        """Drain files, folders and file comments while the project still exists so
-        incomplete cleanup can retry."""
+        """Drain files, folders and file comments while the project still
+        exists so incomplete cleanup can retry."""
         if not self.tables_ready() or FACTORY_CONFIG_KEY not in project.config:
             return True
         if self.tickets.count_project_tickets(project.id, limit=1):
@@ -1938,6 +1939,33 @@ class FactoryRuntime:
         if not self._delete_project_files(project.id):
             return False
         return self._delete_project_file_review(project.id)
+
+    def detach_deleted_project_agents(self, project: Project) -> None:
+        """Return a committed deletion's agents to their owner, bounded and
+        best-effort — never inside the deletion's transaction.
+
+        Runs once the project's row is gone, so a deletion that failed before
+        it left its agents exactly where they were, project-scoped. One batch
+        per call: whatever it leaves is an orphan the personal listing's
+        recovery returns to the owner. Follows the deletion's own readiness —
+        a project whose Factory tables were not ready was deleted by the base
+        path, which did no Factory work — and the detach gates itself on top:
+        schema, and the owner's live Factory flag, so this spends nothing a
+        server with Factory off wouldn't. A failure is logged, never raised,
+        for the project is already deleted.
+        """
+        if self.agent_store is None or not self.tables_ready():
+            return
+        try:
+            self.agent_store.detach_project_agents(
+                project.id, owner=agent_owner(project), max_batches=1
+            )
+        except Exception:
+            _logger.warning(
+                "Could not return the deleted project %s's agents to their owner",
+                project.id,
+                exc_info=True,
+            )
 
     def delete_project_data(
         self, project: Project, *, user_ids: Sequence[str] | None = None

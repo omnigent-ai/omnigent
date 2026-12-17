@@ -87,6 +87,7 @@ from omnigent.inner.executor import (
     describe_exception,
 )
 from omnigent.inner.os_env import OSEnvironment, create_os_environment
+from omnigent.native.native_policy_hook import decode_json_object_arguments
 from omnigent.process_logging import current_process_log_path, display_log_path
 
 from .sandbox import (
@@ -1323,7 +1324,8 @@ class AcpExecutor(Executor):
             action: str | None
             try:
                 verdict = await policy_eval(
-                    "PHASE_TOOL_CALL", {"name": tool_name, "arguments": tool_input}
+                    "PHASE_TOOL_CALL",
+                    {"name": tool_name, "arguments": decode_json_object_arguments(tool_input)},
                 )
                 action = getattr(verdict, "action", None)
             except Exception as exc:  # noqa: BLE001 — fail open to elicitation

@@ -1667,7 +1667,7 @@ describe("PullRequestPanel", () => {
     expect(screen.getByRole("status")).toHaveTextContent(
       "Request lookup failed. Try again shortly.",
     );
-    expect(screen.queryByText(/No open PR for/)).not.toBeInTheDocument();
+    expect(screen.queryByText("No PR linked to this session")).not.toBeInTheDocument();
   });
 
   it("keeps the no-PR state and linking available when another provider fails", () => {
@@ -1676,7 +1676,7 @@ describe("PullRequestPanel", () => {
     state.info!.data!.discovery_warnings = ["GitLab discovery failed. Refresh to retry."];
     renderPanel();
 
-    expect(screen.getByText(/No open PR for/)).toBeInTheDocument();
+    expect(screen.getByText("No PR linked to this session")).toBeInTheDocument();
     // The empty state shows the panel title, with no provider to name.
     expect(screen.getByRole("heading", { name: "Pull Requests" })).not.toHaveAttribute("title");
     expect(screen.getByText("Pull Requests")).not.toHaveClass("sr-only");
@@ -2765,11 +2765,13 @@ describe("PullRequestPanel", () => {
     expect(screen.queryByText("No changes vs base.")).not.toBeInTheDocument();
   });
 
-  it("shows a no-open-PR empty state (naming the branch) and hides the diff", () => {
+  it("shows a no-PR empty state (with the checkout's branch as context) and hides the diff", () => {
     state.info!.data!.pr = null;
     renderPanel();
-    expect(screen.getByText(/No open PR for/)).toBeInTheDocument();
-    expect(screen.getByText("test/pr-view")).toBeInTheDocument();
+    expect(screen.getByText("No PR linked to this session")).toBeInTheDocument();
+    expect(screen.getByText(/Workspace checkout:/)).toHaveTextContent(
+      "Workspace checkout: test/pr-view",
+    );
     expect(screen.queryByTestId("diff")).toBeNull();
     expect(screen.queryByRole("button", { name: "Link a PR" })).not.toBeInTheDocument();
   });
@@ -3977,7 +3979,7 @@ describe("session PR selection", () => {
       renderPanel();
 
       expect(await screen.findByText(message)).toBeInTheDocument();
-      expect(screen.getByText(/No open PR for/)).toBeInTheDocument();
+      expect(screen.getByText("No PR linked to this session")).toBeInTheDocument();
       expect(screen.queryByRole("button", { name: /Link a PR/ })).toBeNull();
     },
   );
