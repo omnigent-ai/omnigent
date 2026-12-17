@@ -1871,6 +1871,33 @@ async def test_a_large_no_checkout_clone_does_not_fail_the_changes_listing(
     assert [entry["path"] for entry in response.json()["data"]] == ["alpha/same.txt"]
 
 
+async def test_a_no_checkout_workspace_reports_nothing_checked_out(
+    client: httpx.AsyncClient,
+    registry: SessionResourceRegistry,
+    workspace: Path,
+    tmp_path: Path,
+    request: pytest.FixtureRequest,
+) -> None:
+    """A workspace that is itself a no-checkout clone gets an error, not its files as deleted."""
+    _changed_repository(tmp_path / "source")
+    clone = tmp_path / "clone"
+    subprocess.run(
+        ["git", "clone", "-q", "--no-checkout", str(tmp_path / "source"), str(clone)],
+        env=_git_env(),
+        check=True,
+        capture_output=True,
+    )
+    (clone / ".git").rename(workspace / ".git")
+    request.addfinalizer(registry._primary_envs["conv_test"].close)
+
+    path = f"/v1/sessions/conv_test/resources/environments/{DEFAULT_ENVIRONMENT_ID}/changes"
+    response = await client.get(path)
+
+    assert response.status_code == 500, response.text
+    assert response.json()["error"]["code"] == "git_status_failed"
+    assert "no checked-out files" in response.json()["error"]["message"]
+
+
 # ── Concurrent /changes listings ─────────────────────────────────────────────
 
 
