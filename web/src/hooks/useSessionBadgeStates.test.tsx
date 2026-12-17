@@ -116,17 +116,31 @@ describe("useSessionBadgeStates", () => {
     },
   );
 
-  it("does not rerender badges for unrelated changes or tokens with the same classification", () => {
+  it("skips folder scans and renders when streamed text leaves a badge unchanged", () => {
     const entry = live([text("Hello")]);
+    const conversations = [
+      ...Array.from({ length: 249 }, (_, index) => ({ ...row(), id: `idle-${index}` })),
+      row(),
+    ];
     let renders = 0;
-    renderHook(() => {
+    const { result } = renderHook(() => {
       renders++;
-      return useSessionBadgeStates([row()]);
+      return useSessionBadgeStates(conversations);
     });
     const initialRenders = renders;
-    act(() => entry.setState({ blocks: [text("Hello again")] }));
+    const peek = vi.spyOn(conversationRegistry, "peek");
+    const updates = 40;
+    act(() => {
+      for (let index = 0; index < updates; index++) {
+        entry.setState({ blocks: [text(`Hello ${index}`)] });
+      }
+    });
     act(() => conversationRegistry.acquire("unrelated").setState({ sessionStatus: "failed" }));
     expect(renders).toBe(initialRenders);
+    expect(peek.mock.calls.length).toBeLessThanOrEqual(updates);
+
+    act(() => entry.setState({ blocks: [text("API Error: Rate limited")] }));
+    expect(result.current.at(-1)).toEqual({ kind: "error" });
   });
 
   it.each(["label", "loaded transcript"])(
