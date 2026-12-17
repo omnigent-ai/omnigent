@@ -52,9 +52,8 @@ async def test_hidden_update_lifecycle(
 ) -> None:
     isolate_native_bridge_roots(tmp_path / "bridges", monkeypatch)
     monkeypatch.setattr("omnigent.harnesses.devin_native.bridge._BRIDGE_ROOT", tmp_path / "devin")
-    for state in ("_latest", "_given", "_pending", "_nonce_session"):
+    for state in ("_latest", "_given", "_pending"):
         monkeypatch.setattr(instructions, state, {})
-    monkeypatch.setattr(instructions, "_prompt_channel", set())
     old_text = "Old mandate. 日本語"
     new_text = "New mandate. 日本語 <guidance>✓</guidance>" * 300
     store = SqlAlchemyConversationStore(db_uri)
@@ -178,13 +177,12 @@ async def test_hidden_update_lifecycle(
                     instructions._given.clear()
                     await turn()
                     assert context("instructions-update") == ""
-                    # An unknown process takes the current text as baseline, then the prompt.
-                    assert instructions.uses_prompt_channel(session_id)
+                    assert session_id not in instructions._given
                 else:
                     await turn(failed=True)
                 bridge.prepare_bridge_dir(session_id, bridge_id=bridge_id, workspace=tmp_path)
-                instructions.remember_launched_instructions(
-                    session_id, instructions.latest_session_instructions(session_id), prompt=False
+                instructions.remember_given_instructions(
+                    session_id, instructions.latest_session_instructions(session_id)
                 )
                 assert context("instructions-update") == context("startup-context") == ""
                 await refresh("Newest mandate.")

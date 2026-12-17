@@ -256,6 +256,7 @@ from omnigent.runner.subagent_work import (
 from omnigent.runtime import routing_stamp, set_remote_routing_available
 from omnigent.runtime.harnesses.process_manager import HarnessProcessManager, NoLiveHarnessError
 from omnigent.runtime.project_instructions_notice import (
+    PROJECT_INSTRUCTION_NOTICE_TURN_KEY,
     neutralize_person_text,
     with_instructions_update,
 )
@@ -8205,20 +8206,25 @@ def create_runner_app(
             instructions_update = None
             given_instructions = None
             if is_native_harness(harness_name) and body.get("role", "user") == "user":
-                # A person's look-alike tags can't pose as the nonce block added below.
-                event_body["content"] = neutralize_person_text(event_body.get("content"))
+                noted = uses_prompt_channel(conv_id)
+                if noted:
+                    # A person's look-alike tags can't pose as the nonce block added below.
+                    event_body["content"] = neutralize_person_text(event_body.get("content"))
                 given_instructions = latest_session_instructions(conv_id)
                 instructions_update = session_instructions_update(conv_id)
-                hidden = harness_name == "claude-native" and not uses_prompt_channel(conv_id)
+                hidden = harness_name == "claude-native" and not noted
                 prompt_content = None
                 if instructions_update and not hidden:
-                    prompt_content = with_instructions_update(
-                        event_body.get("content"),
-                        instructions_update,
-                        session_instructions_nonce(conv_id),
-                    )
-                    if prompt_content is event_body.get("content"):
-                        # Deferred to the next text-only turn.
+                    # Only a server that strips the block from this turn's echo sets the key.
+                    if noted and body.get(PROJECT_INSTRUCTION_NOTICE_TURN_KEY) is True:
+                        prompt_content = with_instructions_update(
+                            event_body.get("content"),
+                            instructions_update,
+                            session_instructions_nonce(conv_id),
+                        )
+                    if prompt_content is None or prompt_content is event_body.get("content"):
+                        # Pending until a text-only turn whose echo the server strips.
+                        prompt_content = None
                         instructions_update = None
                 if instructions_update and harness_name == "claude-native":
                     from omnigent.harnesses.claude_native.bridge import (

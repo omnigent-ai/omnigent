@@ -157,6 +157,7 @@ from omnigent.runtime.policies.builder import (
 from omnigent.runtime.policies.engine import PolicyEngine
 from omnigent.runtime.project_instructions_notice import (
     CAP_PROJECT_INSTRUCTION_NOTICE,
+    PROJECT_INSTRUCTION_NOTICE_TURN_KEY,
     normalize_person_text,
     strip_instructions_update_content,
 )
@@ -8731,6 +8732,8 @@ def _build_native_terminal_message_event(
 
     # So the session's runner hears host Chrome turned on: an off answer isn't re-read.
     event.update(host_chrome_turn_flag())
+    # This server strips a leading notice block from the turn's echo (see the match below).
+    event[PROJECT_INSTRUCTION_NOTICE_TURN_KEY] = True
     # The web's stable id for this message rides along so the runner can name
     # it on a turn that fails before the harness receives it; the relay then
     # settles exactly that queued entry (see _settle_undelivered_native_input).

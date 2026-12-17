@@ -1,9 +1,10 @@
 """Compose project instruction updates for running native sessions.
 
 Claude launched by this runner reads them from hidden runtime context. Other native
-harnesses, and a Claude process this runner did not launch, get a nonce-bound block at
-the start of the next text-only user message. The nonce is named only in the launch
-instructions, and look-alike tags in a person's forwarded text are neutralized first.
+harnesses launched with Factory project text get a nonce-bound block at the start of the
+next text-only user message, when the dispatching server can strip it from the echo. The
+nonce is named only in the launch instructions, and look-alike tags in those sessions'
+forwarded person text are neutralized first.
 """
 
 from __future__ import annotations
@@ -24,6 +25,10 @@ from omnigent.runtime.pending_inputs import is_command_text
 CAP_PROJECT_INSTRUCTION_REFRESH = "project_instruction_refresh"
 #: Runner hello capability: person text is neutralized and prompt notices may lead it.
 CAP_PROJECT_INSTRUCTION_NOTICE = "project_instruction_notice"
+#: Turn body key: the dispatching server strips a leading notice block from this turn's echo.
+PROJECT_INSTRUCTION_NOTICE_TURN_KEY = "project_instruction_notice"
+#: First line of Factory's own notice, which leads every session's Factory project text.
+FACTORY_PROJECT_NOTICE_HEADING = "## Factory project notice"
 
 SAVED_OUTPUT_PREVIEW_NOTICE = "If this is a saved-output preview, read the whole saved file now."
 PROJECT_INSTRUCTIONS_UPDATED_NOTICE = (
@@ -47,6 +52,7 @@ _KEY_FILE = "project-instructions.key"
 _LOOKALIKE_TAG = re.compile(
     r"<(?=[\W_]*" + r"[\W_]*".join("omnigentprojectinstructions") + ")", re.IGNORECASE
 )
+_FACTORY_TEXT = re.compile(rf"^{re.escape(FACTORY_PROJECT_NOTICE_HEADING)}$", re.MULTILINE)
 _LEADING_BLOCK = re.compile(
     rf'\A\s*<{_TAG} nonce="[0-9a-f]{{32}}">.*?</{_TAG}>[ \t]*(?:\r?\n)*', re.DOTALL
 )
@@ -126,9 +132,12 @@ def session_nonce(session_id: str, data_dir: Path | None = None) -> str:
 
 
 def with_update_channel_note(text: str | None, session_id: str) -> str | None:
-    """Append the note naming this session's nonce when a launch carries project guidance."""
-    if not text:
-        return None
+    """Append the note naming this session's nonce when a launch carries Factory project text.
+
+    Other launch text, such as a fork environment's, is returned unchanged.
+    """
+    if not text or _FACTORY_TEXT.search(text) is None:
+        return text or None
     nonce = session_nonce(session_id)
     note = (
         "Omnigent may later send this session's current project instructions through its "

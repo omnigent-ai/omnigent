@@ -7,8 +7,8 @@ by a turn when the session has no terminal yet. An envelope with ``""`` clears t
 saved text. An envelope without the field leaves it as it was; the server leaves
 the field out when it could not read a provider. The framework skills the server
 offers a session (``session_skills``) are kept the same way.
-A process without a launch record, e.g. after a runner restart, takes the saved text it
-first sees as its baseline and gets later changes in the prompt, so nothing is re-announced.
+A process without a launch record, e.g. after a runner restart, gets no update until its
+next launch, since nothing records what it was told.
 Terminal-only users receive edits on the next routed message or relaunch.
 An update read by a prompt that a policy or routing hook then blocks arrives with the
 next change, or at the session's next launch.
@@ -35,7 +35,7 @@ _given: dict[str, str | None] = {}
 # Marks a session whose last delivery attempt failed, so the next turn always retries.
 _UNRESOLVED = object()
 _pending: dict[str, object] = {}
-# Sessions whose process reads updates from its prompt rather than hidden Claude context.
+# Sessions launched with the nonce note, whose process reads updates from its prompt.
 _prompt_channel: set[str] = set()
 # The session whose id named a transferred Claude process's launch nonce.
 _nonce_session: dict[str, str] = {}
@@ -103,14 +103,15 @@ def remember_launched_instructions(session_id: str, text: str | None, *, prompt:
 
 
 def launch_session_instructions(session_id: str) -> str | None:
-    """Return a prompt-channel launch's saved text with its nonce note, and record it."""
+    """Return a non-Claude launch's saved text, noted when it has Factory text, and record it."""
     text = latest_session_instructions(session_id)
-    remember_launched_instructions(session_id, text, prompt=True)
-    return with_update_channel_note(text, session_id)
+    noted = with_update_channel_note(text, session_id)
+    remember_launched_instructions(session_id, text, prompt=noted != text)
+    return noted
 
 
 def uses_prompt_channel(session_id: str) -> bool:
-    """Whether *session_id*'s process gets updates as a nonce block in its prompt."""
+    """Whether *session_id*'s process was told the nonce, so its prompt may carry updates."""
     return session_id in _prompt_channel
 
 
@@ -140,11 +141,8 @@ def transfer_session_instructions(source_session_id: str, target_session_id: str
 
 
 def session_instructions_update(session_id: str) -> str | None:
-    """Return changed text for a known process, recording an unknown one's baseline."""
+    """Return the changed text for a process this runner launched, or ``None``."""
     if session_id not in _given:
-        if session_id in _latest:
-            remember_given_instructions(session_id, _latest[session_id] or None)
-            _prompt_channel.add(session_id)
         return None
     current = latest_session_instructions(session_id)
     # A cancelled turn may have consumed an edit that has since been reverted.

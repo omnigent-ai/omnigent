@@ -12,7 +12,6 @@ from omnigent.runner.app import (
     _native_startup_instructions_from_spec,
 )
 from omnigent.runner.native.orchestration import _opencode_session_instructions_from_spec
-from omnigent.runtime.project_instructions_notice import with_update_channel_note
 from omnigent.runtime.prompt import WORKSPACE_IMAGE_INSTRUCTION
 from omnigent.spec.types import AgentSpec, ExecutorSpec
 
@@ -124,7 +123,7 @@ async def test_startup_instructions_end_with_the_session_instructions(
     assert await _native_startup_instructions(spec, None, "sess", "ROUTING NOTE") == without
     latest_instructions["sess"] = "Project guidance."
     assert await _native_startup_instructions(spec, None, "sess", "ROUTING NOTE") == (
-        f"{without}\n\n{with_update_channel_note('Project guidance.', 'sess')}"
+        f"{without}\n\nProject guidance."
     )
 
 
@@ -250,11 +249,7 @@ async def test_antigravity_startup_rule_is_ready_before_terminal_launch(
             "---\ntrigger: always_on\n---\n\n"
             f"Keep the session's authored instructions.\n\n{WORKSPACE_IMAGE_INSTRUCTION}"
             "\n\nMEMORY GUIDANCE"
-            + (
-                f"\n\n{with_update_channel_note(session_instructions, 'sess')}"
-                if session_instructions
-                else ""
-            )
+            + (f"\n\n{session_instructions}" if session_instructions else "")
             + "\n"
         ]
     assert memory_guidance == [(client, "sess", spec, workspace)]

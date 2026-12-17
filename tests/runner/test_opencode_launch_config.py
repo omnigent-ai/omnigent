@@ -14,7 +14,6 @@ import omnigent.harnesses.opencode_native.provider as provider
 import omnigent.runner._entry as runner_entry
 import omnigent.runner.native.orchestration as orchestration
 from omnigent.runner.resource_registry import SessionResourceRegistry
-from omnigent.runtime.project_instructions_notice import with_update_channel_note
 from omnigent.spec import AgentSpec, MCPServerConfig
 
 
@@ -335,10 +334,7 @@ async def test_cold_boot_agents_md_ends_with_the_session_instructions(
     agents_md = bridge.bridge_dir_for_bridge_id("conv_launch") / "xdg-config/opencode/AGENTS.md"
     plain = orchestration._opencode_session_instructions_from_spec(spec)
     expected = provider.write_opencode_instructions(
-        tmp_path / "expected",
-        f"{plain}\n\n{with_update_channel_note(instructions, 'conv_launch')}"
-        if instructions
-        else plain,
+        tmp_path / "expected", f"{plain}\n\n{instructions}" if instructions else plain
     )
     assert expected is not None
     assert agents_md.read_bytes() == expected.read_bytes()

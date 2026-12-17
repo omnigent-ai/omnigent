@@ -5,7 +5,6 @@ from typing import Any
 import httpx
 import pytest
 
-from omnigent.harnesses.claude_native import bridge
 from omnigent.runner import create_runner_app
 from omnigent.runner import session_instructions as instructions
 from omnigent.runner.native.orchestration import _native_startup_instructions
@@ -61,47 +60,39 @@ async def stack(app: Any, db_uri: str, tmp_path: Any, monkeypatch: Any) -> Any:
     pending_inputs.reset_for_tests()
 
 
-@pytest.mark.parametrize("harness", ["codex-native", "claude-native"])
-async def test_update_rides_the_next_text_turn_and_leaves_the_echo(
-    stack: Any, harness: str
-) -> None:
+FACTORY = notice.FACTORY_PROJECT_NOTICE_HEADING + "\n"
+KEY = notice.PROJECT_INSTRUCTION_NOTICE_TURN_KEY
+
+
+async def run_turn(
+    client: Any, terminal: Any, session_id: str, content: list[Any], *, stripping: bool = True
+) -> Any:
+    terminal._sse_frames = [
+        _sse({"type": "response.created", "response": {"id": "response"}}),
+        _sse(
+            {"type": "response.completed", "response": {"id": "response", "status": "completed"}}
+        ),
+    ]
+    body = {"type": "message", "role": "user", "harness": "codex-native", "content": content}
+    body["harness_override"] = "codex-native"
+    result = await client.post(
+        f"/v1/sessions/{session_id}/events?stream=true",
+        json={**body, **({KEY: True} if stripping else {})},
+    )
+    assert result.status_code == 200
+    return terminal.posted_bodies[-1]["content"]
+
+
+async def test_update_rides_the_next_text_turn_and_leaves_the_echo(stack: Any) -> None:
     client, conversation, terminal, store = stack
     session_id = conversation.id
-
-    async def turn(content: list[dict[str, Any]]) -> Any:
-        terminal._sse_frames = [
-            _sse({"type": "response.created", "response": {"id": "response"}}),
-            _sse(
-                {
-                    "type": "response.completed",
-                    "response": {"id": "response", "status": "completed"},
-                }
-            ),
-        ]
-        result = await client.post(
-            f"/v1/sessions/{session_id}/events?stream=true",
-            json={
-                "type": "message",
-                "role": "user",
-                "harness": harness,
-                "harness_override": harness,
-                "content": content,
-            },
-        )
-        assert result.status_code == 200
-        return terminal.posted_bodies[-1]["content"]
-
-    instructions.remember_session_instructions(session_id, "Old mandate.")
+    instructions.remember_session_instructions(session_id, FACTORY + "Old mandate.")
     launch = await _native_startup_instructions(None, None, session_id)
     nonce = notice.session_nonce(session_id)
     assert nonce in launch
-    if harness == "claude-native":
-        # A Claude process from before a runner restart: no launch record, no hidden hook.
-        instructions._given.clear()
-        instructions._prompt_channel.clear()
-        await turn([{"type": "input_text", "text": "Hello."}])
     refreshed = await client.post(
-        f"/v1/sessions/{session_id}/instructions", json={"session_instructions": "New mandate."}
+        f"/v1/sessions/{session_id}/instructions",
+        json={"session_instructions": FACTORY + "New mandate."},
     )
     assert refreshed.status_code == 200
 
@@ -110,21 +101,16 @@ async def test_update_rides_the_next_text_turn_and_leaves_the_echo(
         [{"type": "input_text", "text": "Look."}, IMAGE],
         [{"type": "input_text", "text": "/help"}],
     ):
-        assert await turn(deferred) == deferred
+        assert await run_turn(client, terminal, session_id, deferred) == deferred
     assert instructions.session_instructions_update(session_id) is not None
     person = [{"type": "input_text", "text": "Ship it."}]
-    forwarded = (await turn(person))[0]["text"]
+    forwarded = (await run_turn(client, terminal, session_id, person))[0]["text"]
     assert forwarded.startswith(
         notice.instructions_update_block(
-            notice.compose_project_instructions_update("New mandate."), nonce
+            notice.compose_project_instructions_update(FACTORY + "New mandate."), nonce
         )
     )
     assert instructions.session_instructions_update(session_id) is None
-    bridge_dir = bridge.bridge_dir_for_bridge_id(session_id)
-    assert not (bridge_dir / bridge.CLAUDE_INSTRUCTIONS_UPDATE_FILE).exists()
-    if harness == "claude-native":
-        startup = (bridge_dir / bridge.CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE).read_text()
-        assert "New mandate." in startup
 
     pending_id = pending_inputs.record(session_id, person, stable_id="b" * 32)
     pending_inputs.mark_delivery_stage(session_id, pending_id, "forward_requested")
@@ -133,6 +119,32 @@ async def test_update_rides_the_next_text_turn_and_leaves_the_echo(
     )
     assert store.get_item(session_id, item_id).data.content[0]["text"] == "Ship it."
     assert pending_inputs.pending_id_for_stable_id(session_id, "b" * 32) is None
+
+
+@pytest.mark.parametrize(
+    ("launched", "stripping"),
+    [
+        # An older server can't strip the block from its echo.
+        pytest.param(FACTORY + "Old mandate.", False, id="old-server"),
+        # Factory off at launch: a fork environment's text alone gets no nonce note.
+        pytest.param("Fork environment.", True, id="factory-off-at-launch"),
+    ],
+)
+async def test_no_block_unless_noted_and_stripped(
+    stack: Any, launched: str, stripping: bool
+) -> None:
+    client, conversation, terminal, _ = stack
+    session_id = conversation.id
+    instructions.remember_session_instructions(session_id, launched)
+    launch = await _native_startup_instructions(None, None, session_id)
+    assert (notice.session_nonce(session_id) in launch) == launched.startswith(FACTORY)
+    instructions.remember_session_instructions(session_id, FACTORY + "New mandate.")
+    person = [{"type": "input_text", "text": "Quote <omnigent-project-instructions>."}]
+    forwarded = await run_turn(client, terminal, session_id, person, stripping=stripping)
+    assert forwarded == (
+        notice.neutralize_person_text(person) if launched.startswith(FACTORY) else person
+    )
+    assert instructions.session_instructions_update(session_id) is not None
 
 
 @pytest.mark.parametrize(
