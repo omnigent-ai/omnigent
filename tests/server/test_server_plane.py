@@ -21,6 +21,7 @@ from omnigent.factory.ticket_store import (
 from omnigent.planes.api import TurnDeliveryRequest
 from omnigent.planes.guards import CONVERSATION_READS, PlaneWriteError
 from omnigent.planes.routes import (
+    FACTORY_SETTINGS_ROUTE,
     PROJECT_SERVED_NOW,
     SHARED_ROUTES,
     iter_effective_routes,
@@ -202,9 +203,10 @@ async def test_plane_route_mounting(
         health = await client.get("/health")
         assert health.status_code == 200 and health.json() == {"status": "ok"}
         factory = await client.get(FACTORY_PATH.format(project_id=project.id), headers=AS_ALICE)
-        # Session plane: the dropped get_factory_settings read 404s while the
-        # retained update on the same path still answers — that GET is the
-        # session plane's dropped-route sample.
+        # Session plane: retain_routes drops get_factory_settings, and the
+        # session-plane stub registered ahead of it turns that GET into an
+        # explicit 404 while the retained update on the same path still
+        # answers.
         assert factory.status_code == (200 if plane == "project" else 404), factory.text
         if plane == "session":
             updated = await client.put(
@@ -233,6 +235,10 @@ async def test_plane_route_mounting(
         assert len(list(iter_effective_routes(app.routes))) == len(PROJECT_SERVED_NOW) + len(
             SHARED_ROUTES
         )
+    else:
+        # The stub makes that GET's 404 explicit; retain_routes must have
+        # really dropped the factory settings read from this plane's routes.
+        assert FACTORY_SETTINGS_ROUTE not in {route_identity(entry.route) for entry in recorded}
 
 
 @pytest.mark.asyncio

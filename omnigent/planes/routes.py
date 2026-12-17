@@ -95,6 +95,10 @@ def retain_routes(routes: list[BaseRoute], keep: Callable[[Any], bool]) -> None:
     2645-2656) — would keep dispatching the dropped routes. fastapi itself
     constructs fresh markers exactly this way when it flattens a parent
     (fastapi routing.py:1675-1679).
+
+    ``keep`` judges each include marker independently and by route-object
+    identity, so a route included under two prefixes stays served wherever
+    ``keep`` accepts its view under that prefix.
     """
     retained: list[BaseRoute] = []
     for route in routes:
@@ -134,7 +138,9 @@ def _pruned_clone(router: Any, kept_ids: set[int]) -> Any | None:
     The clone shares the immutable route objects but owns fresh route lists
     and include markers, so serving from it reaches neither the original
     router (see ``retain_routes``) nor any marker cache predating the prune.
-    Returns ``None`` when nothing survives the prune.
+    Returns ``None`` when nothing survives the prune. ``_low_priority_routes``
+    and ``_frontend_routes`` stay shared and unfiltered — keep() never sees
+    them; omnigent registers no frontend routes today.
     """
     clone = copy.copy(router)
     retained: list[BaseRoute] = []

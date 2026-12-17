@@ -702,6 +702,64 @@ async def test_middleware_extracts_session_id_from_path(
     assert captured_sids[0] == "conv_test123"
 
 
+@pytest.mark.asyncio
+async def test_middleware_route_label_keeps_path_converters() -> None:
+    """Metric route labels keep converter suffixes on included routes.
+
+    A ``{path:path}`` route served through an included router (a marker on
+    fastapi 0.162) is read through different halves of the original-route /
+    prefix-applied-view pair by the metric label (post-routing) and the audit
+    start row (pre-routing) — both must keep the ``:path`` converter and agree.
+    """
+    from fastapi import APIRouter
+    from starlette.requests import Request
+
+    from omnigent.server.app import _HttpMetricsMiddleware, _resolve_audit_route
+
+    captured: list[str] = []
+
+    def spy(method: str, route: str) -> None:
+        captured.append(route)
+
+    files = APIRouter()
+
+    @files.get("/files/{relative_path:path}")
+    async def get_file(session_id: str, relative_path: str) -> dict[str, str]:
+        return {}
+
+    inner = FastAPI()
+    inner.include_router(files, prefix="/v1/sessions/{session_id}")
+    metrics = ServerPerformanceMetrics()
+    metrics.record_route = spy  # type: ignore[method-assign]
+    # add_middleware, as production wires it: the middleware must see the
+    # FastAPI scope (with "app") that routing sets up.
+    inner.add_middleware(
+        _HttpMetricsMiddleware,
+        metrics=metrics,
+        otel=ServerMetricsOtelPublisher(meter=_FakeMeter()),
+        auth_provider=None,
+    )
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=inner), base_url="http://test"
+    ) as client:
+        response = await client.get("/v1/sessions/conv123/files/a/b.txt")
+    assert response.status_code == 200, response.text
+
+    expected = "/v1/sessions/{session_id}/files/{relative_path:path}"
+    assert captured == [expected]
+    scope: Scope = {
+        "type": "http",
+        "method": "GET",
+        "path": "/v1/sessions/conv123/files/a/b.txt",
+        "headers": [],
+        "app": inner,
+        "router": inner.router,
+    }
+    _operation, start_template, _session_id = _resolve_audit_route(Request(scope))
+    assert start_template == expected
+
+
 def test_otel_publisher_emits_snapshot_values_and_counter_deltas() -> None:
     """
     The OTEL publisher exports every snapshot metric value.

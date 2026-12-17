@@ -1469,12 +1469,14 @@ def _matched_route_path(request: Request) -> str | None:
     )
     if getattr(effective, "original_route", None) is route:
         # Trust the prefix-applied view only when it describes this very route;
-        # read it the way fastapi's own dispatch does (routing.py:1859-1861):
-        # the context's starlette copy first (plain routes and mounts under an
-        # include carry their template only there), then its own fields.
+        # read its ``path`` — the template with converters intact, e.g.
+        # ``{relative_path:path}``, so pre-routing audit rows, post-routing
+        # rows and metric labels agree — from the context's starlette copy
+        # first (plain routes and mounts under an include carry their template
+        # only there), then the context's own field.
         return (
-            getattr(getattr(effective, "starlette_route", None), "path_format", None)
-            or getattr(effective, "path_format", None)
+            getattr(getattr(effective, "starlette_route", None), "path", None)
+            or getattr(effective, "path", None)
             or route_path
         )
     return route_path
@@ -1495,24 +1497,29 @@ def request_route_template_for_metrics(request: Request) -> str:
     return _matched_route_path(request) or _UNMATCHED_ROUTE_TEMPLATE
 
 
-def _effective_route_views(app: FastAPI) -> tuple[Any, ...]:
+def _effective_route_views(app: FastAPI) -> Sequence[Any]:
     """The app's routes flattened to prefix-applied views, cached between mutations.
 
-    Rebuilding fastapi 0.162's flattened view on every request dominated the
-    audit middleware's matching cost, so the tuple is cached on ``app.state``.
-    The key combines fastapi's routes-version — which every fastapi-native
-    mutation bumps (``add_api_route``, ``include_router``, ...; fastapi
-    routing.py:2691, 2700, 2789, 3076, 3160) — with an epoch that direct
-    ``routes`` edits bump explicitly (``_bump_route_views_epoch``), because
-    in-place list edits change no version, and pruning can even leave the
-    nested version sums unchanged (see ``retain_routes``).
+    fastapi 0.162 hides included routes behind markers, so the audit
+    middleware needs the flattened view, and rebuilding it per request
+    dominated the middleware's cost — hence the cache on ``app.state``.
+    The key is an epoch plus the route-list length: the epoch is bumped by
+    every direct ``routes`` list edit (the plane filter, the session-plane
+    stub insert) and once at the end of ``create_app``, where every
+    production route change happens; the length catches the fastapi-native
+    appends (``add_api_route``, ``include_router``, ``mount``, ...) an
+    O(1) check can see without walking fastapi's per-marker routes-version
+    — that walk was itself ~40% of the steady-state cost, and its version
+    sums can stay unchanged across in-place edits anyway (see
+    ``retain_routes``). Code that edits routes on a served app beyond a
+    plain append must call ``_bump_route_views_epoch``. On older fastapi
+    the route list already is the effective view, so the live list is
+    returned uncached — a cache there would hide later-added routes.
     """
     router = app.router
-    version = getattr(router, "_get_routes_version", None)
-    key = (
-        getattr(app.state, "_route_views_epoch", 0),
-        version() if callable(version) else None,
-    )
+    if not hasattr(router, "_get_routes_version"):
+        return router.routes
+    key = (getattr(app.state, "_route_views_epoch", 0), len(router.routes))
     cached = getattr(app.state, "_effective_route_views", None)
     if cached is not None and cached[0] == key:
         return cached[1]
@@ -1522,7 +1529,13 @@ def _effective_route_views(app: FastAPI) -> tuple[Any, ...]:
 
 
 def _bump_route_views_epoch(app: FastAPI) -> None:
-    """Invalidate the cached effective-route views after a direct route edit."""
+    """Invalidate the cached effective-route views after a route change.
+
+    Called after direct ``routes`` list edits, and once at the end of
+    ``create_app``; code that changes a served app's routes beyond a plain
+    append must call it too, or the audit middleware keeps matching the
+    old view.
+    """
     app.state._route_views_epoch = getattr(app.state, "_route_views_epoch", 0) + 1
 
 
@@ -7530,6 +7543,9 @@ def create_app(
 
     install_stream_event_schemas(app)
     register_component_models(app, SESSION_CREATE_BODY_MODELS)
+    # The last route change in create_app (mounts included): the audit
+    # middleware's route-view cache is valid from here on.
+    _bump_route_views_epoch(app)
     return app
 
 
