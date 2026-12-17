@@ -2896,6 +2896,65 @@ async def test_nested_agent_starts_in_its_creators_permission_mode(
 
 
 @pytest.mark.parametrize(
+    ("creator_launch_args", "expected"),
+    [
+        pytest.param(
+            PERMISSION_LAUNCH_ARGS["genie"]["approve-for-me"],
+            PERMISSION_LAUNCH_ARGS["genie"]["approve-for-me"],
+            id="inherits-approve-for-me",
+        ),
+        # Only a person picks full access, so the child asks instead of inheriting it.
+        pytest.param(
+            PERMISSION_LAUNCH_ARGS["genie"]["full-access"],
+            PERMISSION_LAUNCH_ARGS["genie"]["ask-for-approval"],
+            id="full-access-asks",
+        ),
+        # An unflagged creator runs with full access too.
+        pytest.param(
+            None, PERMISSION_LAUNCH_ARGS["genie"]["ask-for-approval"], id="unflagged-asks"
+        ),
+    ],
+)
+async def test_an_agent_created_genie_session_never_starts_unflagged(
+    creator_client, auth_app, db_uri, monkeypatch, creator_launch_args, expected
+):
+    """A Genie session an agent starts names a mode, so it can't get full access by default."""
+    from omnigent.server.routes.sessions import routes_core
+    from tests._helpers.session import post_session_bundle
+    from tests.server.helpers import build_agent_bundle
+    from tests.server.integration.test_sessions_permissions import _register_online_host
+
+    bundle = build_agent_bundle("genie-run", executor={"config": {"harness": "genie"}})
+    created = await post_session_bundle(creator_client.post, "/v1/sessions", bundle)
+    assert created.status_code == 201, created.text
+    creator = created.json()
+    host_id = uuid4().hex
+    _register_online_host(auth_app, host_id, "alice")
+    auth_app.state.host_store.upsert_on_connect(host_id, "workflow-run-host", "alice")
+    store = SqlAlchemyConversationStore(db_uri)
+    store.set_host_id(creator["session_id"], host_id, workspace="/tmp")
+    store.update_conversation(creator["session_id"], terminal_launch_args=creator_launch_args)
+    creator_client.headers.update(_bind_runner(db_uri, creator["session_id"]))
+    monkeypatch.setattr(auth_app.state.host_registry, "send_text", _answer_workspace_and_launch)
+
+    async def launch(**kwargs):
+        pass
+
+    monkeypatch.setattr(routes_core, "_run_managed_launch", launch)
+    result = json.loads(
+        await execute_tool(
+            tool_name="sys_session_create",
+            arguments=json.dumps({"agent_id": creator["agent_id"], "placement": "same_host"}),
+            server_client=creator_client,
+            conversation_id=creator["session_id"],
+        )
+    )
+    assert result.get("conversation_id"), result
+    worker = store.get_conversation(result["conversation_id"])
+    assert worker.terminal_launch_args == expected
+
+
+@pytest.mark.parametrize(
     ("placement", "filed"),
     [
         ("same_host", "own"),

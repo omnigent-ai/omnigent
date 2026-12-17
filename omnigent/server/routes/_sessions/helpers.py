@@ -302,6 +302,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _unbound_managed_launch_tasks,
     build_policy_engine,
     deny_sentinel,
+    genie_permission_turn_fields,
     get_agent_cache,
     get_caps,
     get_server_host_registry,
@@ -9783,6 +9784,7 @@ async def _dispatch_skill_slash_command_to_runner(
     # time and never forwarded verbatim.
     if conv.harness_override is not None and conv.harness_override != "auto":
         runner_body["harness_override"] = conv.harness_override
+    runner_body.update(genie_permission_turn_fields(conv))
 
     try:
         await runner_client.post(
@@ -12450,20 +12452,26 @@ _SPEC_PERMISSION_KEYS = ("permission_mode", "exec_mode", "yolo")
 
 def _session_live_permission_mode(conv: Conversation) -> tuple[str, str] | None:
     """
-    The harness and permission mode a Claude Code session is running in now.
+    The harness and permission mode a Claude Code or Genie session is running in now.
 
-    The mode label tracks switches made after launch, so it wins over the launch
-    flags it may have replaced. Other harnesses, Codex included, report nothing:
-    their recorded mode can go stale or be left to config, so it isn't passed on.
+    Claude Code's mode label tracks switches made after launch, so it wins over the
+    launch flags it may have replaced. Genie's mode is its launch flag. Other harnesses,
+    Codex included, report nothing: their recorded mode can go stale or be left to
+    config, so it isn't passed on.
 
     :param conv: The session row, e.g. a sub-agent's parent.
     :returns: ``(harness, mode)``, e.g. ``("claude-native", "auto")``, or ``None``
-        when the session isn't a Claude Code session with a known mode.
+        when the session isn't a Claude Code or flagged Genie session with a known mode.
     """
     from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
+    from omnigent.native.permission_modes import genie_permission_mode_from_launch_args
 
     native_agent = _native_coding_agent_for_session(conv)
-    if native_agent is None or native_agent.harness != _CLAUDE_NATIVE_HARNESS:
+    if native_agent is None:
+        # Genie isn't a native CLI; its flag names the harness, as only Genie reads it.
+        genie_mode = genie_permission_mode_from_launch_args(conv.terminal_launch_args)
+        return ("genie", genie_mode) if genie_mode is not None else None
+    if native_agent.harness != _CLAUDE_NATIVE_HARNESS:
         return None
     mode = conv.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
     mode = mode or claude_launch_permission_mode(list(conv.terminal_launch_args or []))

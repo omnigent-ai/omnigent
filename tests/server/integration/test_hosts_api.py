@@ -19,6 +19,7 @@ from omnigent.host.frames import (
     CAP_CHROME_COPY_SIGN_INS,
     CAP_CHROME_PROFILE_SETUP,
     CAP_CHROME_PROFILE_SETUP_CONFIG,
+    CAP_GENIE_PERMISSION_MODES,
     CAP_HARNESS_ACCOUNTS,
     CAP_HARNESS_LOGIN,
     CAP_LONG_SESSION_MESSAGES,
@@ -434,6 +435,27 @@ async def test_long_session_message_support_follows_the_live_host(
     assert detail["long_session_messages_supported"] is supported
     # A replica without the tunnel can't confirm support.
     assert unverified["long_session_messages_supported"] is False
+
+
+@pytest.mark.parametrize(
+    ("capabilities", "supported"),
+    [([CAP_GENIE_PERMISSION_MODES], True), ([], False)],
+    ids=["current-host", "older-host"],
+)
+async def test_genie_permission_mode_support_follows_the_live_host(
+    db_uri: str, capabilities: list[str], supported: bool
+) -> None:
+    """New Chat offers Genie's modes only on a host whose runners apply them."""
+    app, registry, _hs, _cs = _build_host_api_app(db_uri)
+    _comm = await _connect_host(app, registry, capabilities=capabilities)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        listed = (await client.get("/v1/hosts")).json()["hosts"][0]
+        detail = (await client.get(f"/v1/hosts/{_HOST_ID}")).json()
+
+    # An older host's runner ignores the mode and runs Genie with full access.
+    assert listed["genie_permission_modes_supported"] is supported
+    assert detail["genie_permission_modes_supported"] is supported
 
 
 @pytest.mark.parametrize(

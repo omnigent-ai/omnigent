@@ -90,6 +90,12 @@ CAP_PLUGINS = "plugins"
 CAP_SKILL_CONTENT = "skill_content"
 CAP_WORKFLOWS = "workflows"
 CAP_MCP_TOOLS = "mcp_tools"
+# The host answers ``host.permission_policy``: the permission modes a harness's admin
+# policy forbids (Genie's ``requirements.toml``), which the New Chat picker greys out:
+CAP_PERMISSION_POLICY = "permission_policy"
+# The host's runners apply a Genie session's permission mode (``--genie-permission-mode``);
+# an older runner ignores it and runs Genie with full access:
+CAP_GENIE_PERMISSION_MODES = "genie_permission_modes"
 CAP_MCP_SERVER_ENABLED = "mcp_server_enabled"
 CAP_REFRESH_HARNESSES = "refresh_harnesses"
 CAP_HARNESS_ACCOUNTS = "harness_accounts"
@@ -144,6 +150,8 @@ HOST_CAPABILITIES: list[str] = [
     CAP_SKILL_CONTENT,
     CAP_WORKFLOWS,
     CAP_MCP_TOOLS,
+    CAP_PERMISSION_POLICY,
+    CAP_GENIE_PERMISSION_MODES,
     CAP_MCP_SERVER_ENABLED,
     CAP_MCP_REGISTRY,
     CAP_TCP_EGRESS,
@@ -338,6 +346,8 @@ class HostFrameKind(str, Enum):
     SET_MCP_SERVER_ENABLED_RESULT = "host.set_mcp_server_enabled_result"
     MCP_TOOLS = "host.mcp_tools"
     MCP_TOOLS_RESULT = "host.mcp_tools_result"
+    PERMISSION_POLICY = "host.permission_policy"
+    PERMISSION_POLICY_RESULT = "host.permission_policy_result"
     HARNESS_STARTUP = "host.harness_startup"
     HARNESS_STARTUP_RESULT = "host.harness_startup_result"
     MCP_SERVERS = "host.mcp_servers"
@@ -1678,6 +1688,35 @@ class HostMcpToolsResultFrame:
 
 
 @dataclass
+class HostPermissionPolicyFrame:
+    """Server → host: which permission modes ``harness``'s admin policy forbids here.
+
+    :param request_id: Correlates the result, e.g. ``"9f2c41d0a7b3e655"``.
+    :param harness: Harness id, e.g. ``"genie"``.
+    """
+
+    request_id: str
+    harness: str
+
+
+@dataclass
+class HostPermissionPolicyResultFrame:
+    """Host → server: the forbidden permission modes, each with a short reason.
+
+    :param status: ``"ok"``, or ``"failed"`` when the policy couldn't be read.
+    :param forbidden_modes: Mode id to reason, e.g.
+        ``{"full-access": "Your Genie admin policy doesn't allow full access"}``; empty
+        when nothing is forbidden or the harness has no policy reader.
+    :param error: A non-sensitive failure summary.
+    """
+
+    request_id: str
+    status: str
+    forbidden_modes: dict[str, str] = field(default_factory=dict)
+    error: str | None = None
+
+
+@dataclass
 class HostImportedLocalSession:
     """One local transcript the host read, normalized for import.
 
@@ -2108,6 +2147,8 @@ HostFrame = (
     | HostSetMcpServerEnabledResultFrame
     | HostMcpToolsFrame
     | HostMcpToolsResultFrame
+    | HostPermissionPolicyFrame
+    | HostPermissionPolicyResultFrame
     | HostHarnessStartupFrame
     | HostHarnessStartupResultFrame
     | HostMcpServersFrame
@@ -2879,6 +2920,24 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "error": frame.error,
             }
         )
+    if isinstance(frame, HostPermissionPolicyFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.PERMISSION_POLICY.value,
+                "request_id": frame.request_id,
+                "harness": frame.harness,
+            }
+        )
+    if isinstance(frame, HostPermissionPolicyResultFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.PERMISSION_POLICY_RESULT.value,
+                "request_id": frame.request_id,
+                "status": frame.status,
+                "forbidden_modes": frame.forbidden_modes,
+                "error": frame.error,
+            }
+        )
     if isinstance(frame, HostHarnessStartupFrame):
         return _encode_payload(
             {
@@ -3620,6 +3679,13 @@ def _decode_known_host_frame(
             )
         case HostFrameKind.MCP_TOOLS_RESULT:
             return _decode_mcp_tools_result(msg)
+        case HostFrameKind.PERMISSION_POLICY:
+            return HostPermissionPolicyFrame(
+                request_id=_required_str(msg, "request_id"),
+                harness=_required_str(msg, "harness"),
+            )
+        case HostFrameKind.PERMISSION_POLICY_RESULT:
+            return _decode_permission_policy_result(msg)
         case HostFrameKind.IMPORT_LOCAL:
             return _decode_import_local(msg)
         case HostFrameKind.IMPORT_LOCAL_BY_ID:
@@ -4591,6 +4657,36 @@ def _decode_mcp_tools_result(msg: _JsonObject) -> HostMcpToolsResultFrame:
         return HostMcpToolsResultFrame(
             request_id=request_id, status="failed", error="malformed MCP tools reply"
         )
+
+
+# Bounds on a permission-policy reply; a harness has a handful of modes.
+_MAX_FORBIDDEN_MODES = 32
+_MAX_FORBIDDEN_MODE_TEXT = 300
+
+
+def _decode_permission_policy_result(msg: _JsonObject) -> HostPermissionPolicyResultFrame:
+    request_id = _required_str(msg, "request_id")
+    raw = msg.get("forbidden_modes", {})
+    if (
+        not isinstance(raw, dict)
+        or len(raw) > _MAX_FORBIDDEN_MODES
+        or not all(
+            isinstance(mode, str)
+            and isinstance(reason, str)
+            and len(mode) <= _MAX_FORBIDDEN_MODE_TEXT
+            and len(reason) <= _MAX_FORBIDDEN_MODE_TEXT
+            for mode, reason in raw.items()
+        )
+    ):
+        return HostPermissionPolicyResultFrame(
+            request_id=request_id, status="failed", error="malformed permission policy reply"
+        )
+    return HostPermissionPolicyResultFrame(
+        request_id=request_id,
+        status=_required_str(msg, "status"),
+        forbidden_modes=dict(raw),
+        error=_optional_nullable_str(msg, "error"),
+    )
 
 
 def _decode_import_local(msg: _JsonObject) -> HostImportLocalFrame:

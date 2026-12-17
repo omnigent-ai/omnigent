@@ -46,6 +46,7 @@ from omnigent.inner import _proc
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task, close_subprocess_transport
 from omnigent.inner.agent_env import strip_desktop_session_env
 from omnigent.native.owner_claim import owner_is_gone, read_owner_claim, write_owner_claim
+from omnigent.native.permission_modes import GENIE_PERMISSION_MODE_ENV
 from omnigent.runner.identity import strip_runner_auth_secrets
 from omnigent.runtime.harnesses import _HARNESS_MODULES
 from omnigent.runtime.harnesses._harness_zygote_client import (
@@ -496,6 +497,8 @@ class _SubprocessEntry:
         apply it in-process.
     :param acp_config: ACP startup options, excluding the live model selection.
     :param os_env_config: Serialized OS policy installed when this worker started.
+    :param permission_mode: The harness's permission mode env value at spawn (``None``
+        when the spawn env set none). Fixed for the subprocess, like the model.
     """
 
     def __init__(
@@ -507,6 +510,7 @@ class _SubprocessEntry:
         model: str | None = None,
         acp_config: dict[str, str] | None = None,
         os_env_config: str | None = None,
+        permission_mode: str | None = None,
     ) -> None:
         self.process = process
         self.client = client
@@ -515,7 +519,17 @@ class _SubprocessEntry:
         self.model = model
         self.acp_config = acp_config or {}
         self.os_env_config = os_env_config
+        self.permission_mode = permission_mode
         self.last_used_at: float = 0.0
+
+
+def _permission_mode_env_key(harness: str) -> str | None:
+    """
+    Return the env var that fixes *harness*'s permission mode at spawn, or ``None``.
+
+    :param harness: Canonical harness name, e.g. ``"genie"``.
+    """
+    return GENIE_PERMISSION_MODE_ENV if harness == "genie" else None
 
 
 def _model_env_key(harness: str) -> str:
@@ -938,6 +952,19 @@ class HarnessProcessManager:
                     harness,
                 )
                 respawn_reason = "harness_respawn_agent_switch"
+            elif (
+                entry is not None
+                and harness != "any"
+                and env is not None
+                and (mode_key := _permission_mode_env_key(harness)) is not None
+                and entry.permission_mode != env.get(mode_key, os.environ.get(mode_key))
+            ):
+                # The mode is read once at spawn, so a turn with another mode respawns.
+                _logger.info(
+                    "permission mode changed for conversation %s; respawning",
+                    conversation_id,
+                )
+                respawn_reason = "harness_respawn_permission_mode_switch"
             elif (
                 entry is not None
                 and harness != "any"
@@ -1468,6 +1495,7 @@ class HarnessProcessManager:
                 model=(env or {}).get(_model_env_key(harness)),
                 acp_config=_acp_startup_config(env) if harness == "acp" else None,
                 os_env_config=effective_env.get(_os_env_key(harness)),
+                permission_mode=effective_env.get(_permission_mode_env_key(harness) or ""),
             )
         except BaseException:
             # From spawn onward the process must have exactly one owner:

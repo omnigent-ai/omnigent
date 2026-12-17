@@ -1184,6 +1184,30 @@ def host_interactive_shells_for_request(
     return normalize_interactive_shells(host_registry.interactive_shells(host_id))
 
 
+def genie_permission_turn_fields(conv: Any) -> dict[str, str]:
+    """Turn-body field with a Genie session's permission mode from its launch args.
+
+    Sent on every turn, so a mode the owner changed reaches the runner. A turn without
+    it runs in the mode the runner last knew for the session.
+
+    :param conv: The session's conversation, e.g. ``Conversation``.
+    :returns: ``{"genie_permission_mode": mode}`` when the args name a mode or the session
+        is pinned to Genie, else ``{}``.
+    """
+    from omnigent.native.permission_modes import (
+        genie_permission_mode_from_launch_args,
+        genie_session_permission_mode,
+    )
+
+    if conv is None or conv.harness_override not in (None, "genie"):
+        return {}
+    args = conv.terminal_launch_args
+    if conv.harness_override is None and genie_permission_mode_from_launch_args(args) is None:
+        # Most of these sessions aren't Genie; an unflagged Genie one keeps its init mode.
+        return {}
+    return {"genie_permission_mode": genie_session_permission_mode(args)}
+
+
 def set_server_host_registry(host_registry: HostRegistry | None) -> None:
     """Stash the live host registry for asleep-session catalog refills.
 

@@ -103,6 +103,7 @@ from omnigent.mcp_selection import mcp_selection_revision
 from omnigent.native.permission_modes import (
     APPROVAL_SKIPPING_PERMISSION_MODES,
     PERMISSION_LAUNCH_ARGS,
+    genie_session_permission_mode,
 )
 from omnigent.scheduled_context import current_scheduled_run
 from omnigent.server.auth import (
@@ -1749,6 +1750,12 @@ def _launch_args_approval_skipping_mode(
     launch_args: Sequence[str], *, harness: str | None = None
 ) -> str | None:
     """Check original arguments first, then permission options using equals spellings."""
+    from omnigent.harness_aliases import canonicalize_harness
+
+    if canonicalize_harness(harness) == "genie":
+        # Genie reads its own flag; with none, a session runs with full access.
+        genie_mode = genie_session_permission_mode(launch_args)
+        return genie_mode if genie_mode in APPROVAL_SKIPPING_PERMISSION_MODES else None
     options = list(launch_args)
     for needle in _APPROVAL_SKIPPING_LAUNCH_ARGS:
         if launch_args_contain(options, needle):
@@ -1766,8 +1773,6 @@ def _launch_args_approval_skipping_mode(
     for needle in _APPROVAL_SKIPPING_LAUNCH_ARGS:
         if launch_args_contain(launch_args, needle):
             return " ".join(needle)
-    from omnigent.harness_aliases import canonicalize_harness
-
     # An unresolved harness keeps the conservative policy check.
     if canonicalize_harness(harness) in (
         None,
@@ -1819,7 +1824,10 @@ def session_approval_skipping_mode(
     from omnigent.server.routes._sessions.helpers import _resolve_harness
 
     launch_args = getattr(conv, "terminal_launch_args", None) or ()
-    harness = _resolve_harness(conv, agents_by_id=agents_by_id) if launch_args else None
+    harness = _resolve_harness(conv, agents_by_id=agents_by_id)
+    # An unflagged Genie session runs with full access, so its empty args skip approval.
+    if not launch_args and harness != "genie":
+        return None
     return _launch_args_approval_skipping_mode(launch_args, harness=harness)
 
 
@@ -1894,8 +1902,12 @@ def check_continued_session(
     if conv.agent_id != task.agent_id:
         return "the session runs a different agent", "continued_session_incompatible"
     # A task without a mode wakes the session in whatever mode it is in.
-    session_mode = session_approval_skipping_mode(conv, agents_by_id=agents_by_id)
-    if session_mode is not None and _asks_for_approval(task):
+    session_mode = (
+        session_approval_skipping_mode(conv, agents_by_id=agents_by_id)
+        if _asks_for_approval(task)
+        else None
+    )
+    if session_mode is not None:
         return (
             f"the session is in permission mode {session_mode!r}, which skips approval, but the "
             f"automation selects {task.permission_mode!r}, which asks for it; switch the session "
@@ -2412,12 +2424,15 @@ async def _permission_mode_launch_options(
     deps: FireDeps, task: ScheduledTask
 ) -> tuple[list[str] | None, dict[str, str]]:
     """Translate a saved mode, failing if its harness or launch options cannot be resolved."""
+    agent: Any = None
+    agent_read = False
     if task.source_session_id is not None:
         source = await asyncio.to_thread(
             deps.conversation_store.get_conversation, task.source_session_id
         )
         if source is not None:
             agent = await asyncio.to_thread(deps.agent_store.get, task.agent_id)
+            agent_read = True
             try:
                 role_options = await role_source_launch_options(
                     source, agent, task.permission_mode, deps.agent_cache
@@ -2428,10 +2443,15 @@ async def _permission_mode_launch_options(
                 ) from exc
             if role_options is not None:
                 return role_options
-    if task.permission_mode is None:
-        return None, {}
-    agent = await asyncio.to_thread(deps.agent_store.get, task.agent_id)
+    if not agent_read:
+        agent = await asyncio.to_thread(deps.agent_store.get, task.agent_id)
     harness = await scheduled_agent_harness(agent, deps.agent_cache)
+    if task.permission_mode is None:
+        # Nobody watches an automation's runs, so a Genie one with no saved mode lets
+        # Genie's reviewer approve, rather than run unflagged with full access.
+        if harness == "genie":
+            return list(PERMISSION_LAUNCH_ARGS["genie"]["approve-for-me"]), {}
+        return None, {}
     if harness is None:
         raise _CannotLaunchScheduledFire(
             "Cannot resolve the agent's harness to apply the saved permission setting. "

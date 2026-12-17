@@ -502,16 +502,33 @@ def _validate_session_approval_edit(
     codex_might_skip = (
         not skips_approval and bool(body.terminal_launch_args) and _update_skips_approval(body)
     )
+    # Genie runs with full access when its args name no mode, so even [] can skip approval.
+    genie_might_skip = (
+        not skips_approval
+        and body.terminal_launch_args is not None
+        and _update_skips_approval(body, harness="genie")
+    )
     role_needs_harness = role_edit and (
         body.permission_mode is not None
         or body.approval_mode is not None
         or body.terminal_launch_args is not None
     )
     harness = None
-    if (agent_scoped and (skips_approval or codex_might_skip)) or role_needs_harness:
+    if (
+        agent_scoped and (skips_approval or codex_might_skip or genie_might_skip)
+    ) or role_needs_harness:
         harness = _resolve_harness(session, agent_store=agent_store, agent_cache=agent_cache)
     if codex_might_skip:
         skips_approval = canonicalize_harness(harness) in (None, "codex-native")
+    if genie_might_skip and not skips_approval:
+        from omnigent.native.permission_modes import genie_permission_mode_from_launch_args
+
+        # An unresolved harness counts as Genie only for a session that carries Genie's flag.
+        skips_approval = canonicalize_harness(harness) == "genie" or (
+            harness is None
+            and session is not None
+            and genie_permission_mode_from_launch_args(session.terminal_launch_args) is not None
+        )
     _validate_factory_role_edit(session, body, harness=harness, skips_approval=skips_approval)
     return skips_approval
 

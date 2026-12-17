@@ -14,6 +14,7 @@ import {
   useDetectedCredentials,
   useHostFileMentions,
   useHostModelOptions,
+  useHostPermissionPolicy,
   useHosts,
   useRefreshHarnessAccounts,
   useInstallHarness,
@@ -813,6 +814,37 @@ describe("useInstallHarness + useInstallingHarnesses (concurrent installs)", () 
       "codex-native": false,
       "pi-native": true,
     });
+  });
+});
+
+describe("useHostPermissionPolicy", () => {
+  const forbidden = { "full-access": "Your Genie admin policy doesn't allow full access" };
+
+  it("loads the modes the selected host's admin policy forbids", async () => {
+    fetchMock.mockResolvedValueOnce(mockResponse({ forbidden_modes: forbidden }));
+    const { result } = renderHook(() => useHostPermissionPolicy("host_1", "genie", true), {
+      wrapper,
+    });
+    await waitFor(() => expect(result.current.data).toEqual(forbidden));
+    expect(fetchMock.mock.calls[0][0]).toBe("/v1/hosts/host_1/harnesses/genie/permission-policy");
+  });
+
+  it.each([
+    ["an error response", mockResponse({ detail: "host offline" }, 409)],
+    ["a malformed body", mockResponse({ forbidden_modes: { "full-access": 1 } })],
+  ])("greys out nothing for %s", async (_label, response) => {
+    fetchMock.mockResolvedValueOnce(response);
+    const { result } = renderHook(() => useHostPermissionPolicy("host_1", "genie", true), {
+      wrapper,
+    });
+    await waitFor(() => expect(result.current.data).toEqual({}));
+  });
+
+  it("does not ask without a host or while disabled", async () => {
+    renderHook(() => useHostPermissionPolicy(null, "genie", true), { wrapper });
+    renderHook(() => useHostPermissionPolicy("host_1", "genie", false), { wrapper });
+    await Promise.resolve();
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });
 

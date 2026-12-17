@@ -24,6 +24,7 @@ from omnigent.db.db_models import SqlHost
 from omnigent.db.utils import get_or_create_engine, now_epoch
 from omnigent.host.frames import (
     CAP_MCP_TOOLS,
+    CAP_PERMISSION_POLICY,
     CAP_SKILL_CONTENT,
     SERVER_CAP_TMUX_READINESS,
     SERVER_CAPABILITIES_HEADER,
@@ -36,6 +37,8 @@ from omnigent.host.frames import (
     HostLaunchRunnerResultFrame,
     HostMcpToolsFrame,
     HostMcpToolsResultFrame,
+    HostPermissionPolicyFrame,
+    HostPermissionPolicyResultFrame,
     HostPluginsResultFrame,
     HostSkillContentFrame,
     HostSkillContentResultFrame,
@@ -61,6 +64,7 @@ from omnigent.server.managed_hosts import (
 )
 from omnigent.server.routes.host_tunnel import create_host_tunnel_router
 from omnigent.server.routes.mcp_tools import create_mcp_tools_router
+from omnigent.server.routes.permission_policy import create_permission_policy_router
 from omnigent.server.routes.skill_content import create_skill_content_router
 from omnigent.stores.host_store import HostStore
 from tests._helpers.polling import poll_until_async
@@ -2545,6 +2549,42 @@ async def test_malformed_mcp_tools_reply_returns_502(
     assert response.status_code == 502
     assert response.json() == {"detail": "host MCP tools lookup failed"}
     assert not conn.pending_mcp_tools
+    await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+
+
+async def test_the_permission_policy_route_answers_through_the_tunnel(
+    host_app: tuple[FastAPI, HostRegistry, HostStore],
+) -> None:
+    """The route's frame reaches the host, and only its own result answers it."""
+    import httpx
+
+    app, registry, store = host_app
+    app.include_router(create_permission_policy_router(registry, store), prefix="/v1")
+    comm = await _connect_route(app, _TUNNEL_PATH)
+    await _send_hello_and_wait(comm, registry)
+    conn = registry.get(_HOST_ID)
+    assert conn is not None
+    conn.hello.capabilities.append(CAP_PERMISSION_POLICY)
+    forbidden = {"full-access": "Your Genie admin policy doesn't allow full access"}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        task = asyncio.create_task(
+            client.get(f"/v1/hosts/{_HOST_ID}/harnesses/genie/permission-policy")
+        )
+        sent = await comm.receive_output(timeout=budget(2.0))
+        request = decode_host_frame(sent["text"])
+        assert isinstance(request, HostPermissionPolicyFrame)
+        assert request.harness == "genie"
+        for request_id in ("someone-else", request.request_id):
+            result = HostPermissionPolicyResultFrame(
+                request_id=request_id, status="ok", forbidden_modes=forbidden
+            )
+            await comm.send_input({"type": "websocket.receive", "text": encode_host_frame(result)})
+        response = await asyncio.wait_for(task, timeout=budget(2.0))
+    assert response.status_code == 200
+    assert response.json() == {"forbidden_modes": forbidden}
+    assert not conn.pending_permission_policy
     await comm.send_input({"type": "websocket.disconnect", "code": 1000})
 
 

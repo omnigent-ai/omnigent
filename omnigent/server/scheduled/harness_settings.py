@@ -189,7 +189,7 @@ def launch_args_contain(args: Sequence[str], needle: Sequence[str]) -> bool:
 
 # Harnesses whose launch settings are read with the CLI's own parsing, so a session
 # they start can take their creator's mode.
-_INHERITED_MODE_HARNESSES = frozenset({"claude-native", "codex-native"})
+_INHERITED_MODE_HARNESSES = frozenset({"claude-native", "codex-native", "genie"})
 
 
 # Codex's built-in permission profiles, as the sandbox each one selects.
@@ -235,6 +235,10 @@ def _launch_permission_mode(session: Conversation, harness: str) -> str | None:
     # Everything after ``--`` is prompt text, not an option.
     options = launch_args[: launch_args.index("--")] if "--" in launch_args else launch_args
     modes = PERMISSION_LAUNCH_ARGS.get(harness, {})
+    if harness == "genie":
+        from omnigent.native.permission_modes import genie_permission_mode_from_launch_args
+
+        return genie_permission_mode_from_launch_args(options)
     if harness == "claude-native":
         from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
 
@@ -322,10 +326,9 @@ def session_skips_scheduled_task_review(session: Conversation, harness: str | No
     mode = _launch_permission_mode(session, harness)
     if mode is None or session_permission_mode(session, harness) != mode:
         return False
-    return (
-        mode in APPROVAL_SKIPPING_PERMISSION_MODES
-        or PERMISSION_MODE_CONCEPTS.get(harness, {}).get(mode) == "automatic"
-    )
+    # Genie's reviewer never sees Omnigent's tools, so its automatic mode keeps the review.
+    automatic = PERMISSION_MODE_CONCEPTS.get(harness, {}).get(mode) == "automatic"
+    return mode in APPROVAL_SKIPPING_PERMISSION_MODES or (automatic and harness != "genie")
 
 
 def creator_session_launch_options(
@@ -338,10 +341,10 @@ def creator_session_launch_options(
     """The creator's permission mode for a session that *creator* starts.
 
     A session another session starts can do without asking what its creator can.
-    ``None`` keeps the new session's agent default: the harness isn't Claude Code or
-    Codex, the two run different harnesses, the creator's mode cannot be told, or it
-    skips approval and the new session runs off the creator's host, where the user
-    never chose that mode.
+    ``None`` keeps the new session's agent default: the harness isn't Claude Code,
+    Codex or Genie, the two run different harnesses, the creator's mode cannot be told,
+    or it skips approval and the new session runs Genie or runs off the creator's host,
+    where the user never chose that mode.
 
     :param creator: The session that starts the new one.
     :param harness: The new session's harness, e.g. ``"codex-native"``.
@@ -358,6 +361,9 @@ def creator_session_launch_options(
         return None
     mode = session_permission_mode(creator, harness)
     if mode is None or (mode in APPROVAL_SKIPPING_PERMISSION_MODES and not on_creator_host):
+        return None
+    if harness == "genie" and mode in APPROVAL_SKIPPING_PERMISSION_MODES:
+        # An agent-created Genie session asks instead (see genie_agent_created_launch_args).
         return None
     return permission_mode_launch_options(harness, mode)
 

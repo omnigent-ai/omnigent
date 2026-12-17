@@ -50,6 +50,11 @@ const PERMISSION_MODE_CONCEPTS: Record<string, Record<string, PermissionModeConc
     default: "manual",
     skip: "full-access",
   },
+  genie: {
+    "ask-for-approval": "manual",
+    "approve-for-me": "automatic",
+    "full-access": "full-access",
+  },
 };
 
 const NATIVE_HARNESS_ALIASES: Record<string, string> = {
@@ -253,6 +258,54 @@ export const CODEX_NATIVE_APPROVAL_MODES: NativeHarnessMode[] = [
   },
 ];
 
+// Genie's own `/permissions` rows, sent as launch-arg tokens the runner maps to Genie's
+// thread settings (PERMISSION_LAUNCH_ARGS["genie"] in permission_modes.py). A session
+// with no token runs in Full Access, so the picker starts there too.
+export const GENIE_DEFAULT_PERMISSION_MODE = "full-access";
+export const GENIE_PERMISSION_MODES: NativeHarnessMode[] = [
+  {
+    value: "ask-for-approval",
+    label: "Ask for approval",
+    description: "Edit and run in the workspace; asks before internet access or edits elsewhere",
+    args: ["--genie-permission-mode", "ask-for-approval"],
+  },
+  {
+    value: "approve-for-me",
+    label: "Approve for me",
+    description: "Genie's reviewer approves low-risk actions outside the workspace for you",
+    args: ["--genie-permission-mode", "approve-for-me"],
+  },
+  {
+    value: "full-access",
+    label: "Full Access",
+    description: "Edit any file and access the internet without approval",
+    args: ["--genie-permission-mode", "full-access"],
+  },
+];
+
+/**
+ * The Genie mode a start can launch with on a host: ``mode`` unless the host's admin policy
+ * forbids it, else the first allowed one in picker order. When the policy forbids every
+ * mode, ``mode`` stays and the runner narrows it to what the policy allows.
+ */
+export function genieAllowedPermissionMode(
+  mode: string,
+  forbidden: Readonly<Record<string, string>>,
+): string {
+  if (!Object.hasOwn(forbidden, mode)) return mode;
+  return (
+    GENIE_PERMISSION_MODES.find((option) => !Object.hasOwn(forbidden, option.value))?.value ?? mode
+  );
+}
+
+/** A Genie pick's launch args; a value that isn't a Genie row asks, since no flag is Full Access. */
+export function genieLaunchArgs(mode: string): string[] {
+  const row =
+    GENIE_PERMISSION_MODES.find((option) => option.value === mode) ??
+    GENIE_PERMISSION_MODES.find((option) => option.value === "ask-for-approval");
+  return row?.args ?? ["--genie-permission-mode", "ask-for-approval"];
+}
+
 // Conversation-label key for the DANGEROUS codex full-bypass opt-in. When
 // set to "1" the runner launches Codex with
 // `--dangerously-bypass-approvals-and-sandbox` (no approval prompts, no
@@ -295,6 +348,8 @@ export const APPROVAL_SKIPPING_PERMISSION_MODES: ReadonlySet<string> = new Set([
 export const NEW_AUTOMATION_PERMISSION_MODES: Readonly<Record<string, string>> = {
   "claude-native": "auto",
   "codex-native": "approve-for-me",
+  // Genie's reviewer needs Genie 0.6.0 or later; an older Genie asks instead.
+  genie: "approve-for-me",
 };
 
 /** Create-time permission choices shared by New Chat and automations. */
@@ -310,6 +365,8 @@ export function nativePermissionOptions(harness: string | null | undefined) {
       return AGY_NATIVE_SKIP_MODES;
     case "devin-native":
       return DEVIN_NATIVE_PERMISSION_MODES;
+    case "genie":
+      return GENIE_PERMISSION_MODES;
     default:
       return [];
   }
@@ -328,6 +385,8 @@ export function nativeDefaultPermissionMode(harness: string | null | undefined):
       return AGY_NATIVE_DEFAULT_SKIP_MODE;
     case "devin-native":
       return DEVIN_NATIVE_DEFAULT_PERMISSION_MODE;
+    case "genie":
+      return GENIE_DEFAULT_PERMISSION_MODE;
     default:
       return null;
   }

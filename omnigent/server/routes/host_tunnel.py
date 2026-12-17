@@ -77,6 +77,7 @@ from omnigent.host.frames import (
     HostMcpServersResultFrame,
     HostMcpToolsResultFrame,
     HostModelOptionsResultFrame,
+    HostPermissionPolicyResultFrame,
     HostPluginsResultFrame,
     HostProbeAccountsResultFrame,
     HostRecoverSessionsFrame,
@@ -1451,6 +1452,11 @@ async def _receive_loop(
             tools_future = conn.pending_mcp_tools.pop(frame.request_id, None)
             if tools_future is not None and not tools_future.done():
                 tools_future.set_result(frame)
+            continue
+        if isinstance(frame, HostPermissionPolicyResultFrame):
+            policy_future = conn.pending_permission_policy.pop(frame.request_id, None)
+            if policy_future is not None and not policy_future.done():
+                policy_future.set_result(frame)
             continue
         if isinstance(frame, HostImportLocalSessionFrame):
             queue = conn.pending_import_local.get(frame.request_id)
