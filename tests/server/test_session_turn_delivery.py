@@ -1018,6 +1018,29 @@ async def test_dispatched_ticket_digest_can_attribute_a_follow_up(
             source_event_id=event.id,
         )
         assert follow_up["requested_by"] == follow_up["owner_id"] == "source-owner@example.test"
+        store.append(
+            session.id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id=PENDING_INPUT_RESPONSE_ID,
+                    data=MessageData(
+                        role="user", content=[{"type": "input_text", "text": "New request"}]
+                    ),
+                    created_by=author,
+                )
+            ],
+        )
+        deliberate = tickets.create_ticket(
+            factory,
+            caller,
+            title="Human-requested follow-up",
+            source_ticket_id=source["id"],
+            source_event_id=event.id,
+        )
+        assert deliberate["requested_by"] == deliberate["owner_id"] == author
+        created = factory.tickets.list_events(project_id, deliberate["id"], limit=1).items[0]
+        assert created.actor == caller.actor
     finally:
         release.set()
         await inputs.shutdown()

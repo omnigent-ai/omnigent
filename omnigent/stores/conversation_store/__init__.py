@@ -1411,6 +1411,7 @@ class ConversationStore(ABC):
         type: str | None = None,
         *,
         before_position: int | None = None,
+        include_pending: bool = False,
     ) -> PagedList[ConversationItem]:
         """
         Return items in a conversation with cursor-based pagination.
@@ -1434,6 +1435,7 @@ class ConversationStore(ABC):
             with this type are returned, e.g. ``"compaction"``. ``None``
             means return all types.
         :param before_position: Exclusive transcript position bound captured by a turn event.
+        :param include_pending: Include saved inputs awaiting dispatch; default hides them.
         :returns: A :class:`PagedList` of
             :class:`ConversationItem` objects.
         :raises omnigent.errors.StaleCursorError: If the ``after``/``before``

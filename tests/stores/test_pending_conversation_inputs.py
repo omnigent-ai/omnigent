@@ -244,6 +244,9 @@ def test_bound_pending_read_and_failed_claim_does_not_change_history(db_uri):
     )
     assert len(store.list_pending_inputs(session.id)) == MAX_PENDING_INPUTS
     assert store.list_items(session.id).data == []
+    latest = store.list_items(session.id, limit=2, order="desc", include_pending=True)
+    assert latest.data == list(reversed(saved[-2:]))
+    assert latest.has_more
     if not db_uri.startswith("sqlite"):
         return  # The plan check below uses SQLite's EXPLAIN syntax.
     with store._conv_session("test_pending_query_plan") as db:

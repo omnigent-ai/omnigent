@@ -123,6 +123,8 @@ class TicketCreate(BaseModel):
             "The server requires a settled digest reserved for this session, matching audit "
             "actor, eligible event author, event age at most 15 minutes and input saved "
             "within 5 minutes, no longer pending. Long queue/turn delays use caller attribution. "
+            "The digest must be the newest user message within the latest 32 saved items, "
+            "including queued inputs; a later user message or exhausted window uses caller. "
             "Missing/unverified evidence uses caller attribution. "
             "Direct or legacy deliveries without a digest reservation also use caller."
         ),

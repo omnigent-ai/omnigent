@@ -1178,6 +1178,7 @@ def test_follow_up_resolves_source_and_authority_in_write_transaction(
         "human",
         "different_actor",
         "other_recipient",
+        "singleton_other_recipient",
         "other_source",
         "missing_event",
         "missing_input",
@@ -1191,12 +1192,18 @@ def test_follow_up_resolves_source_and_authority_in_write_transaction(
         "no_reservation",
         "explicit_caller",
         "no_evidence",
+        "later_user",
+        "later_pending_user",
+        "later_assistant",
+        "window_boundary",
+        "window_exhausted",
     ],
 )
 def test_follow_up_requires_reserved_recent_delivery(
     service: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
     from omnigent.db.db_models import SqlConversationItem
+    from omnigent.entities import MessageData, NewConversationItem
     from omnigent.factory import follow_ups
     from omnigent.factory.board_scan import SYSTEM_ACTOR
     from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
@@ -1219,12 +1226,58 @@ def test_follow_up_requires_reserved_recent_delivery(
     elif case == "owner":
         actor = EventActor(user_id=owner.user_id)
         caller = replace(caller, user_id=owner.user_id)
-    if case == "other_recipient":
+    if case in ("other_recipient", "singleton_other_recipient"):
         recipient = uuid.uuid4().hex
         conversations.create_conversation(conversation_id=recipient, project_id=owner.project.id)
     event, input_id = saved_ticket_digest(
-        factory, owner.project.id, source["id"], recipient, actor, singleton=case == "singleton"
+        factory,
+        owner.project.id,
+        source["id"],
+        recipient,
+        actor,
+        singleton=case in ("singleton", "singleton_other_recipient"),
     )
+    if case in ("other_recipient", "singleton_other_recipient"):
+        # Matching input content/id in another session cannot replace its reservation.
+        assert caller.source_session_id is not None
+        conversations.append(
+            caller.source_session_id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id="delivered-turn",
+                    stable_id=input_id,
+                    data=MessageData(role="user", content=[]),
+                    created_by=actor.user_id,
+                )
+            ],
+        )
+    if case.startswith(("later_", "window_")):
+        count = (
+            follow_ups.RECENT_INPUT_ITEMS - (case == "window_boundary")
+            if case.startswith("window_")
+            else 1
+        )
+        conversations.append(
+            recipient,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id=PENDING_INPUT_RESPONSE_ID
+                    if case == "later_pending_user"
+                    else "subsequent-turn",
+                    data=MessageData(
+                        role="user"
+                        if case in ("later_user", "later_pending_user")
+                        else "assistant",
+                        agent=None if case in ("later_user", "later_pending_user") else "agent",
+                        content=[],
+                    ),
+                    created_by=actor.user_id,
+                )
+                for _ in range(count)
+            ],
+        )
     if case == "different_actor":
         caller = replace(caller, user_id=owner.user_id)
     if case == "other_source":
@@ -1284,7 +1337,14 @@ def test_follow_up_requires_reserved_recent_delivery(
             else (uuid.uuid4().hex if case == "missing_event" else event.id),
             follow_up_for="caller" if case == "explicit_caller" else None,
         )
-    verified = case in ("batch", "singleton", "system", "owner")
+    verified = case in (
+        "batch",
+        "singleton",
+        "system",
+        "owner",
+        "later_assistant",
+        "window_boundary",
+    )
     assert (
         result["requested_by"]
         == result["owner_id"]
@@ -1299,6 +1359,10 @@ def test_follow_up_requires_reserved_recent_delivery(
     assert len(event_reads) <= (1 if case in ("explicit_caller", "no_evidence") else 2)
     input_reads = [sql for sql in statements if "FROM conversation_items" in sql]
     assert len(input_reads) <= (0 if case in ("explicit_caller", "no_evidence") else 1)
+    assert all(
+        "ORDER BY conversation_items.position DESC" in sql and "LIMIT" in sql
+        for sql in input_reads
+    )
 
 
 def test_ticket_number_backfill_is_bounded_ordered_and_resumable(

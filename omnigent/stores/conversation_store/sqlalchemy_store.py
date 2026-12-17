@@ -935,7 +935,7 @@ _SELECT_BULK_LABELS = select(
 _SELECT_BULK_LABELS_WITH_KEYS = _SELECT_BULK_LABELS.where(
     _CONVERSATION_LABELS.c.key.in_(bindparam("keys", expanding=True))
 )
-_SELECT_ITEM_ROWS = select(
+_SELECT_ITEM_ROWS_WITH_PENDING = select(
     _CONVERSATION_ITEMS.c.id,
     _CONVERSATION_ITEMS.c.response_id,
     _CONVERSATION_ITEMS.c.created_at,
@@ -947,7 +947,9 @@ _SELECT_ITEM_ROWS = select(
 ).where(
     _CONVERSATION_ITEMS.c.workspace_id == bindparam("workspace_id"),
     _CONVERSATION_ITEMS.c.conversation_id == bindparam("conversation_id"),
-    _CONVERSATION_ITEMS.c.response_id != PENDING_INPUT_RESPONSE_ID,
+)
+_SELECT_ITEM_ROWS = _SELECT_ITEM_ROWS_WITH_PENDING.where(
+    _CONVERSATION_ITEMS.c.response_id != PENDING_INPUT_RESPONSE_ID
 )
 _SELECT_PENDING_INPUTS_TO_SETTLE = (
     select(SqlConversationItem)
@@ -4852,6 +4854,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         type: str | None = None,
         *,
         before_position: int | None = None,
+        include_pending: bool = False,
     ) -> PagedList[ConversationItem]:
         """
         List items in a conversation with cursor-based pagination.
@@ -4870,6 +4873,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             with this type are returned, e.g. ``"compaction"``. ``None``
             means return all types.
         :param before_position: Exclusive transcript position bound captured by a turn event.
+        :param include_pending: Include saved inputs awaiting dispatch; default hides them.
         :returns: A :class:`PagedList` of
             :class:`ConversationItem` objects.
         """
@@ -4880,7 +4884,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             # column (roughly mirrors the message body) that this read path never
             # touches; on Postgres it is TOAST-ed, so omitting it skips a detoast
             # and roughly halves the bytes pulled per row on a chatty conversation.
-            stmt = _SELECT_ITEM_ROWS
+            stmt = _SELECT_ITEM_ROWS_WITH_PENDING if include_pending else _SELECT_ITEM_ROWS
             parameters = {
                 "workspace_id": current_workspace_id(),
                 "conversation_id": conversation_id,

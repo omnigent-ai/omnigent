@@ -26,6 +26,7 @@ if TYPE_CHECKING:
 # Background digests can wait ten minutes before delivery.
 EVENT_MAX_AGE_SECONDS = 15 * 60
 INPUT_MAX_AGE_SECONDS = 5 * 60
+RECENT_INPUT_ITEMS = 32
 
 
 def verified_source_event(
@@ -35,11 +36,7 @@ def verified_source_event(
     event_id: str,
     session: Session,
 ) -> bool:
-    """Require a recent, settled digest for this session and the current audit actor.
-
-    Direct/legacy deliveries without a recipient reservation use caller attribution.
-    A later human turn by the same actor remains indistinguishable within the age bound.
-    """
+    """Require a settled digest with no subsequent user input in a bounded history."""
     recipient = caller.source_session_id
     conversations = factory.conversation_store
     if recipient is None or conversations is None:
@@ -69,15 +66,21 @@ def verified_source_event(
             if batch.session_id != recipient:
                 return False
             input_id = batch.input_id
-        item = conversations.get_item(recipient, input_id)
-        return (
-            item is not None
-            and item.type == "message"
-            and isinstance(item.data, MessageData)
-            and item.data.role == "user"
-            and item.response_id != PENDING_INPUT_RESPONSE_ID
-            and item.created_by == event.actor.user_id
-            and 0 <= now - item.created_at <= INPUT_MAX_AGE_SECONDS
+        # Inspect one indexed tail, without paging or filtering past newer input.
+        recent = conversations.list_items(
+            recipient, limit=RECENT_INPUT_ITEMS, order="desc", include_pending=True
         )
+        for item in recent.data:
+            if item.type == "message":
+                if not isinstance(item.data, MessageData):
+                    return False
+                if item.data.role == "user":
+                    return (
+                        item.id == input_id
+                        and item.response_id != PENDING_INPUT_RESPONSE_ID
+                        and item.created_by == event.actor.user_id
+                        and 0 <= now - item.created_at <= INPUT_MAX_AGE_SECONDS
+                    )
+        return False
     except (EnvelopeDecodeError, ValueError):
         return False
