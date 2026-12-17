@@ -357,9 +357,12 @@ _OUTPUT_LIMIT_ERROR = re.compile(
     r"\A\s*(?:API Error:\s*)?(?:"
     r"(?:Claude['’]s )?response exceeded the [\d,]+ output token maximum\b"
     r"|Output limit reached\s*[—:-]\s*the response exceeded the model['’]s maximum output length\b"
-    r"|Claude Code ended the turn with an API error \(max_output_tokens\))",
+    r"|Claude Code ended the turn with an API error \(max_output_tokens\)"
+    r"|Incomplete response returned, reason: max_output_tokens\b)",
     re.IGNORECASE,
 )
+# Codex's own report that the thread no longer fits the model's context window.
+_CODEX_CONTEXT_WINDOW_FULL = "codex ran out of room in the model's context window"
 # Mid-stream upstream failures the gateway usually recovers from on its own;
 # the runner itself stays healthy, so the turn can be continued by the user.
 _TRANSIENT_UPSTREAM_FRAGMENTS = (
@@ -372,6 +375,14 @@ _TRANSIENT_UPSTREAM_FRAGMENTS = (
     "und_err_headers_timeout",
     "headers timeout error",
     "stream ended before a terminal response event",
+    # Claude Code's wordings for a request that never reached, or lost, the gateway.
+    "can't reach the api server",
+    "can’t reach the api server",
+    "went to sleep mid-response",
+    "connection dropped (econnreset)",
+    "connection refused — a firewall or proxy may be blocking it",
+    # Pi's wording for a provider response it could not parse.
+    "provider stopped with: malformed_",
 )
 _CLAUDE_RESPONSE_STOPPED_MESSAGE = (
     "api error: the response stopped arriving. the response above may be incomplete."
@@ -393,7 +404,12 @@ _CONTENT_POLICY_REFUSAL = re.compile(
     r"\A\s*(?:API Error:\s+[^\r\n]+?(?:['’]s safeguards flagged this (?:message|session)\b"
     r"| can['’]t help with this\. Start a new session to continue\b)"
     r"|(?:API Error:\s+)?Claude Code is unable to respond to this request, "
-    r"which appears to violate our Usage Policy\b)",
+    r"which appears to violate our Usage Policy\b"
+    # The provider's own refusals, relayed verbatim by Claude Code and Codex.
+    r"|(?:API Error:\s+)?This content was flagged for possible cybersecurity risk\b"
+    r"|This request was blocked by our safety systems\b"
+    r"|Invalid prompt: your prompt was flagged as potentially violating our usage policy\b"
+    r"|API Error:\s+400 BAD_REQUEST: Request to model \S+ was blocked due to: SAFETY\b)",
     re.IGNORECASE,
 )
 # Codex's report that a model provider's ``auth.command`` gave it no token, e.g.
@@ -445,7 +461,7 @@ def classify_native_turn_error(code: str, message: str) -> str:
         return "client_update_required"
     if _CONTENT_POLICY_REFUSAL.search(message):
         return "content_policy_refusal"
-    if is_request_size_rejection(message):
+    if is_request_size_rejection(message) or _CODEX_CONTEXT_WINDOW_FULL in lowered:
         return "context_length_exceeded"
     if _OUTPUT_LIMIT_ERROR.search(message):
         return "output_limit_exceeded"
@@ -459,7 +475,7 @@ def classify_native_turn_error(code: str, message: str) -> str:
         status in _TRANSIENT_UPSTREAM_STATUSES
         or _UPSTREAM_CANCELLED_ENVELOPE.search(message)
         or any(fragment in lowered for fragment in _TRANSIENT_UPSTREAM_FRAGMENTS)
-        or lowered.strip().removesuffix(".") == "request timed out"
+        or lowered.strip().startswith("request timed out")
         or lowered.strip() == _CLAUDE_RESPONSE_STOPPED_MESSAGE
     ):
         return "transient_upstream_error"
