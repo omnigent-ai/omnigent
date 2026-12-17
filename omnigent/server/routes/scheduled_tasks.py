@@ -1022,6 +1022,30 @@ def _inbox_cursor_task_id(task_id: str) -> str:
         return task_id
 
 
+def _timestamp_cursor(value: str | None, detail: str) -> tuple[int, str] | None:
+    """Parse a ``timestamp:task_id`` cursor from a previous page.
+
+    :raises HTTPException: 422 with *detail* when the cursor is malformed.
+    """
+    if value is None:
+        return None
+    try:
+        timestamp, task_id = value.split(":", 1)
+        cursor = (int(timestamp), _inbox_cursor_task_id(task_id))
+        if not 0 <= cursor[0] <= 2**63 - 1:
+            raise ValueError("invalid timestamp")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=detail) from exc
+    return cursor
+
+
+# Page size of GET /scheduled-tasks when ``after`` is given without ``limit``, the
+# most one page may ask for, and the batch an unpaged request reads its tasks in.
+_TASK_LIST_DEFAULT_PAGE_SIZE = 50
+_TASK_LIST_MAX_PAGE_SIZE = 200
+_TASK_LIST_READ_BATCH_SIZE = 500
+
+
 class CloneScheduledTaskRequest(BaseModel):
     """Optional body for ``POST /v1/scheduled-tasks/{id}/clone``."""
 
@@ -2385,17 +2409,25 @@ def create_scheduled_tasks_router(
             ) from exc
         return {"timezone": body.timezone}
 
-    @router.get("/scheduled-tasks", response_model=dict[str, list[dict[str, Any]]])
+    @router.get("/scheduled-tasks", response_model=dict[str, Any])
     async def list_scheduled_tasks(
         request: Request,
         kind: Literal["automation", "all"] = Query(default="automation"),
+        limit: int | None = Query(default=None, ge=1, le=_TASK_LIST_MAX_PAGE_SIZE),
+        after: str | None = Query(
+            default=None, max_length=256, description="Cursor: a previous page's next_cursor"
+        ),
     ) -> JSONResponse:
-        """List the caller's scheduled tasks.
+        """List the caller's scheduled tasks, oldest first.
 
         Lists automations unless *kind* is ``all``, so the reminders and timers agents
         set for their own sessions stay off the Automations page. The kind filter runs
         in the query, so listing automations never reads an agent's timers. There is no
         reminders-only view; a selective view needs an indexed, paginated query first.
+
+        With *limit* or *after*, returns one page (default 50) and its ``next_cursor``;
+        a page can be short, or empty while ``next_cursor`` is set. Without either it
+        returns every task, read in bounded batches, and ``next_cursor`` is ``null``.
 
         Lazy-on-read stale backstop: before returning, force-fail any of this
         owner's runs still ``running`` past the 6h max age (``incomplete``), so
@@ -2408,16 +2440,27 @@ def create_scheduled_tasks_router(
         """
         owner = _owner(request)
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
-        tasks = [
-            t
-            for t in await asyncio.to_thread(
-                store.list,
-                owner_user_id=owner_id,
-                exclude_agent_ids=PROACTIVE_AGENT_IDS,
+        cursor = _timestamp_cursor(after, "Invalid scheduled tasks cursor")
+        paged = limit is not None or after is not None
+        page_size = (
+            (limit or _TASK_LIST_DEFAULT_PAGE_SIZE) if paged else _TASK_LIST_READ_BATCH_SIZE
+        )
+        tasks: list[ScheduledTask] = []
+        while True:
+            page, cursor, _ = await asyncio.to_thread(
+                store.list_owner_page,
+                owner_id,
+                after=cursor,
+                limit=page_size,
                 kinds=None if kind == "all" else ("automation",),
             )
-            if owns_scheduled_task(t, owner_id)
-        ]
+            tasks.extend(
+                t
+                for t in page
+                if t.agent_id not in PROACTIVE_AGENT_IDS and owns_scheduled_task(t, owner_id)
+            )
+            if paged or cursor is None:
+                break
         task_ids = [t.id for t in tasks]
         running = await asyncio.to_thread(store.list_running_runs_for_tasks, task_ids)
         # Force-fail stale orphans FIRST so the completion badge below reports a
@@ -2436,7 +2479,8 @@ def create_scheduled_tasks_router(
                         next_run_at=_next_run_at(t, request),
                     )
                     for t in tasks
-                ]
+                ],
+                "next_cursor": f"{cursor[0]}:{cursor[1]}" if cursor is not None else None,
             }
         )
 
@@ -2450,17 +2494,7 @@ def create_scheduled_tasks_router(
         """Latest sessionless failures; a session-linked failure shows on its session instead."""
         owner = _owner(request)
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
-        cursor = None
-        if after is not None:
-            try:
-                timestamp, task_id = after.split(":", 1)
-                cursor = (int(timestamp), _inbox_cursor_task_id(task_id))
-                if not 0 <= cursor[0] <= 2**63 - 1:
-                    raise ValueError("invalid timestamp")
-            except ValueError as exc:
-                raise HTTPException(
-                    status_code=422, detail="Invalid automation Inbox cursor"
-                ) from exc
+        cursor = _timestamp_cursor(after, "Invalid automation Inbox cursor")
         # One query per listed automation: keep it off the event loop.
         failures, next_cursor = await asyncio.to_thread(
             store.list_inbox_failures,
