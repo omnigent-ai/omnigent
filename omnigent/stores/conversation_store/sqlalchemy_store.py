@@ -5346,12 +5346,14 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
                 if item.stable_id is not None:
                     batch_stable[item.stable_id] = persisted[-1]
-            # One executemany for the batch: positions are pre-allocated above so
-            # the rows carry no inter-row dependency, and a single round-trip
-            # persists all N. A per-row ORM add round-trips per item, which
-            # dominates append latency against a remote managed Postgres.
             if row_values:
-                session.execute(insert(SqlConversationItem), row_values)
+                # Otherwise the ORM omits created_by on unattributed items and
+                # splits the batch at each change in attribution.
+                session.execute(
+                    insert(SqlConversationItem),
+                    row_values,
+                    execution_options={"render_nulls": len(row_values) > 1},
+                )
             insert_fts_bulk(session, fts_rows)
             self._fold_latest_activity_error(session, conversation_id, fresh_items, now)
             self._record_scheduled_run_activity(
