@@ -3189,6 +3189,23 @@ def test_an_overlapping_occurrence_is_recorded_as_skipped(
     )
 
 
+def test_an_occurrence_can_be_skipped_for_another_reason(
+    store: SqlAlchemyScheduledTaskStore,
+) -> None:
+    task = store.update(_due_task(store).id, overlap_mode="allow")
+    now = task.next_run_at
+    skipped = store.skip_overlapping_occurrence(
+        task,
+        now=now,
+        next_run_at=now + 3600,
+        host_id=task.host_id,
+        running_since=None,
+        error_code="session_awaiting_answer",
+    )
+    assert (skipped.status, skipped.error_code) == ("skipped", "session_awaiting_answer")
+    assert store.get(task.id).next_run_at == now + 3600
+
+
 def test_a_skipped_occurrence_supersedes_a_waiting_retry(
     store: SqlAlchemyScheduledTaskStore,
 ) -> None:

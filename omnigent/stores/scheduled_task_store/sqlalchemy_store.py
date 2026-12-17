@@ -3077,6 +3077,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         next_run_at: int,
         host_id: str | None,
         running_since: int | None,
+        error_code: str = "previous_run_active",
     ) -> ScheduledTaskRun | None:
         """Record the due occurrence as ``skipped``; see the protocol."""
 
@@ -3089,7 +3090,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 if not unfinished:
                     # No run is known to be going; a later poll starts this occurrence.
                     return None
-            return _skipped_run_values(now, "previous_run_active")
+            return _skipped_run_values(now, error_code)
 
         return self._record_due_occurrence(
             task,

@@ -748,9 +748,15 @@ def _session_is_busy(session_id: str, session: Any) -> bool:
     from omnigent.server.routes._sessions.helpers import _session_status_from_cache
 
     running = _session_status_from_cache(session_id, session.live_status) == "running"
-    # A native session can report idle while it waits on an approval or a question.
-    waiting = session.runner_id is not None and bool(session.pending_elicitation_count)
-    return running or waiting
+    return running or _session_awaits_answer(session)
+
+
+def _session_awaits_answer(session: Any) -> bool:
+    """Whether a native session waits on an approval or a question.
+
+    Such a session can report idle while it waits, so it is checked apart from its status.
+    """
+    return session.runner_id is not None and bool(session.pending_elicitation_count)
 
 
 def build_session_busy(deps: FireDeps) -> Callable[[ScheduledTask], Awaitable[bool]]:
@@ -765,6 +771,21 @@ def build_session_busy(deps: FireDeps) -> Callable[[ScheduledTask], Awaitable[bo
         return session is not None and _session_is_busy(task.session_id or "", session)
 
     return session_busy
+
+
+def build_session_awaits_answer(deps: FireDeps) -> Callable[[ScheduledTask], Awaitable[bool]]:
+    """Build the persistent scheduler's check of whether a task's continued session waits.
+
+    Unlike :func:`build_session_busy`, a turn in progress doesn't count: a prompt sent
+    behind it still queues. Only an unanswered approval or question keeps the session
+    from taking it, since nothing runs until a person answers.
+    """
+
+    async def session_awaits_answer(task: ScheduledTask) -> bool:
+        session = await _continued_session_activity(deps, task)
+        return session is not None and _session_awaits_answer(session)
+
+    return session_awaits_answer
 
 
 def build_busy_until(deps: FireDeps) -> Callable[[ScheduledTask, int, int], Awaitable[int | None]]:
