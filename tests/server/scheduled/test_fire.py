@@ -58,6 +58,7 @@ from omnigent.server.scheduled.fire import (
     BUSY_QUIET_SECONDS,
     BUSY_SKIP_MAX_SECONDS,
     CONTEXT_FULL_ERROR_CODE,
+    REFUSED_SESSION_ERROR_CODE,
     FireDeps,
     build_busy_until,
     build_on_fire,
@@ -3962,6 +3963,63 @@ async def test_continue_sends_nothing_while_the_session_context_is_full(
         assert launched == []
         assert (run["status"], run["error_code"]) == ("failed", CONTEXT_FULL_ERROR_CODE)
         assert "/compact" in run["error"]
+    else:
+        assert [conv.id for conv in launched] == ["conv_prev"]
+        assert run["status"] == "succeeded"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error_code", "error_message", "failed_ago_s", "refused"),
+    [
+        ("budget_exhausted", "Budget exhausted", 600, True),
+        # The runner stores the generic code; the budget text classifies it.
+        (
+            "native_turn_error",
+            'API Error: 403 Budget "team-budget" has reached its limit of $100.',
+            600,
+            True,
+        ),
+        ("claude_sdk_auth_failed", "Not logged in", 600, True),
+        ("databricks_sign_in_pending", "Claude Code is waiting for a sign-in", 600, True),
+        # The hour has passed: the budget may have reset, so the prompt goes in.
+        ("budget_exhausted", "Budget exhausted", 2 * 60 * 60, False),
+        # A failure without a recorded time is not held against the session.
+        ("budget_exhausted", "Budget exhausted", None, False),
+        # Other failures still get the next prompt, as before.
+        ("native_turn_error", "API Error: 500 upstream error", 600, False),
+    ],
+    ids=[
+        "budget",
+        "budget-from-text",
+        "sdk-auth",
+        "sign-in-pending",
+        "budget-an-hour-ago",
+        "budget-untimed",
+        "other-error",
+    ],
+)
+async def test_continue_sends_nothing_for_an_hour_after_the_session_refused_a_prompt(
+    error_code: str, error_message: str, failed_ago_s: int | None, refused: bool
+) -> None:
+    """A session that refused its last prompt for budget or credentials rests for an hour."""
+    labels = {
+        "omnigent.last_task_error_code": error_code,
+        "omnigent.last_task_error_message": error_message,
+    }
+    if failed_ago_s is not None:
+        labels["omnigent.last_task_error_at"] = str(int(time.time()) - failed_ago_s)
+    conv_store = _ExistingConversationStore(_continued_session(labels=labels))
+    store = FakeScheduledTaskStore(rows={"task_1": _continuing_task()})
+
+    launched = await _fire_once(_deps(store, conversation_store=conv_store))
+
+    [run] = store.runs
+    if refused:
+        assert launched == []
+        assert (run["status"], run["error_code"]) == ("failed", REFUSED_SESSION_ERROR_CODE)
+        assert "refused its last prompt" in run["error"]
+        assert "again in about 50 minutes" in run["error"]
     else:
         assert [conv.id for conv in launched] == ["conv_prev"]
         assert run["status"] == "succeeded"

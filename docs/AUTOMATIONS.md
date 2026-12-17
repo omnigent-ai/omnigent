@@ -81,6 +81,8 @@ When first firings overlap, the first session recorded on the automation wins. E
 | The automation's cost cap could not be set on the session; any cap it already had stays | `failed` | `continued_session_budget_failed` |
 | A first run could not record its new session on the automation | `failed` | `session_record_failed` |
 | The session runs a different agent, on a different host or workspace than the task pins, in a sandbox when the task targets a connected host (or the reverse), or, for a `managed_sandbox` task, outside the sandbox the task started | `failed` | `continued_session_incompatible` |
+| The session's last turn overflowed its context window; every prompt fails until `/compact` runs in it | `failed` | `continued_session_context_full` |
+| The session refused its last prompt less than an hour ago because its model budget is exhausted or its credentials need a sign-in; the automation tries the session again an hour after the refusal | `failed` | `continued_session_refusing_prompts` |
 
 Send `session_id: null` in a `PATCH` (**Start a new session on the next run** in the edit dialog) so the next firing creates a new session that later firings continue. A `PATCH` that changes `agent_id`, `host_id`, `workspace`, or `execution_target` without sending `session_id` does the same, since the old session cannot follow the change, and switching to `session_mode: "new"` clears `session_id`.
 

@@ -129,7 +129,10 @@ from omnigent.server.routes._session_create_validation import (
     validate_session_agent,
     validate_session_model_metadata,
 )
-from omnigent.server.routes._sessions.common import _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY
+from omnigent.server.routes._sessions.common import (
+    _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
+    _LAST_TASK_ERROR_AT_LABEL_KEY,
+)
 from omnigent.server.routes._sessions.helpers import (
     _announce_session_added,
     _session_status_from_cache,
@@ -1726,6 +1729,21 @@ def _recovery_hint(task: ScheduledTask) -> str:
 
 UNATTENDED_PERMISSION_ERROR_CODE = "permission_mode_not_allowed"
 CONTEXT_FULL_ERROR_CODE = "continued_session_context_full"
+REFUSED_SESSION_ERROR_CODE = "continued_session_refusing_prompts"
+# Turn failures no prompt can clear: a model budget resets on its own schedule, and
+# credentials come back only once the owner signs in again.
+_PROMPT_REFUSING_ERROR_CODES = frozenset(
+    {
+        "budget_exhausted",
+        "claude_sdk_auth_failed",
+        "codex_provider_auth_failed",
+        "databricks_sign_in_pending",
+    }
+)
+# A frequent automation otherwise sends a prompt every firing into a session that
+# refuses each one. The session is tried again this long after the refusal, so a
+# budget reset or a sign-in is noticed within the hour.
+_REFUSED_SESSION_RETRY_S = 60 * 60
 
 # Launch flags that start a native CLI without an approval gate, for sessions whose
 # live mode has no label; Codex's full bypass is what spec-derived args emit for ``yolo``.
@@ -1916,7 +1934,27 @@ def check_continued_session(
             "runs in it",
             CONTEXT_FULL_ERROR_CODE,
         )
+    if last_error is not None and last_error["code"] in _PROMPT_REFUSING_ERROR_CODES:
+        refused_ago_s = _seconds_since_label(conv.labels.get(_LAST_TASK_ERROR_AT_LABEL_KEY))
+        if refused_ago_s is not None and refused_ago_s < _REFUSED_SESSION_RETRY_S:
+            retry_in_min = max(1, round((_REFUSED_SESSION_RETRY_S - refused_ago_s) / 60))
+            return (
+                f"the session refused its last prompt ({last_error['code']}) "
+                f"{round(refused_ago_s / 60)} minutes ago, so this run sent none; the "
+                f"automation tries the session again in about {retry_in_min} minutes",
+                REFUSED_SESSION_ERROR_CODE,
+            )
     return None
+
+
+def _seconds_since_label(value: str | None) -> float | None:
+    """Age of a label holding a Unix timestamp, or ``None`` when it holds none."""
+    if not value:
+        return None
+    try:
+        return max(0.0, time.time() - int(value))
+    except ValueError:
+        return None
 
 
 def continued_session_placement_problem(
