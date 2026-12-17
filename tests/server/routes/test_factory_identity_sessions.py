@@ -5679,6 +5679,7 @@ async def test_a_role_in_a_sandbox_project_launches_its_own_sandbox(
     "state",
     [
         "healthy",
+        "adoption-timeout",
         "offline",
         "release-fails",
         "release-raises",
@@ -5921,26 +5922,32 @@ async def test_restart_stopped_role_sandbox(
             assert released == [("sb-fake-1", new.id, new.host_id)]
         assert new.labels.get(STARTUP_LABEL) != "failed"
         return
-    if state == "healthy":
-        from omnigent.factory.identity_sessions import _identity_lifecycle_lock
+    if state in {"healthy", "adoption-timeout"}:
+        from omnigent.factory import identity_sessions
 
-        # Hold the create reply until the launch waits for adoption or finishes too early.
-        lifecycle = _identity_lifecycle_lock(project_id, old.labels[PROJECT_IDENTITY_LABEL_KEY])
-        wait = lifecycle._starts_finished.wait
+        if state == "adoption-timeout":
+            monkeypatch.setattr(identity_sessions, "_ROLE_START_WAIT", 0.05)
+            caplog.set_level("INFO", logger=identity_sessions.__name__)
+        lifecycle = identity_sessions._identity_lifecycle_lock(project_id, "orchestrator")
+        wait = lifecycle.wait_for_starts
         reached = asyncio.Event()
         create = app.state.role_sessions.create
 
-        async def waiting():
+        async def waiting(timeout):
             reached.set()
-            return await wait()
+            await wait(timeout)
 
         async def delayed_reply(request):
             reply = await create(request)
-            launches[-1].add_done_callback(lambda _: reached.set())
-            await asyncio.wait_for(reached.wait(), budget(5))
+            if state == "adoption-timeout":
+                # Adoption cannot finish until the background launch proceeds on its own.
+                await asyncio.wait_for(launches[-1], budget(5))
+            else:
+                launches[-1].add_done_callback(lambda _: reached.set())
+                await asyncio.wait_for(reached.wait(), budget(5))
             return reply
 
-        monkeypatch.setattr(lifecycle._starts_finished, "wait", waiting)
+        monkeypatch.setattr(lifecycle, "wait_for_starts", waiting)
         monkeypatch.setattr(app.state.role_sessions, "create", delayed_reply)
     if state == "concurrent":
         # Two independent creators. The HTTP loser stays unarchived and launches first.
@@ -6031,7 +6038,9 @@ async def test_restart_stopped_role_sandbox(
             assert stop_runner.await_args.args[:3] == (old.id, old.host_id, runner)
             assert launcher.stopped == ["sb-fake-1"]
         assert released == []
-        assert handoff.call_count == (1 if state == "late-turn" else 0)
+        if state == "adoption-timeout":
+            assert "Timed out waiting for role starts" in caplog.text
+        assert handoff.call_count == (1 if state in {"late-turn", "adoption-timeout"} else 0)
 
 
 async def _filed_session(client: httpx.AsyncClient, project_id: str, **fields: Any) -> str:

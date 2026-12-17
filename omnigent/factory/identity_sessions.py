@@ -102,6 +102,9 @@ class _IdentityLifecycleLock:
             if not self._starts:
                 self._starts_finished.set()
 
+    async def wait_for_starts(self, timeout: float) -> None:
+        await asyncio.wait_for(self._starts_finished.wait(), timeout=timeout)
+
     async def acquire(self) -> None:
         await self._exclusive.acquire()
         try:
@@ -119,8 +122,12 @@ _identity_lifecycle_locks: WeakValueDictionary[tuple[int, str, str], _IdentityLi
 )
 
 
+def _identity_lifecycle_key(project_id: str, identity_id: str) -> tuple[int, str, str]:
+    return current_workspace_id(), project_id, identity_key(identity_id) or identity_id
+
+
 def _identity_lifecycle_lock(project_id: str, identity_id: str) -> _IdentityLifecycleLock:
-    key = (current_workspace_id(), project_id, identity_id)
+    key = _identity_lifecycle_key(project_id, identity_id)
     lock = _identity_lifecycle_locks.get(key)
     if lock is None:
         lock = _IdentityLifecycleLock()
@@ -130,9 +137,15 @@ def _identity_lifecycle_lock(project_id: str, identity_id: str) -> _IdentityLife
 
 async def wait_for_local_role_starts(project_id: str, identity_id: str) -> None:
     """Let local starts adopt their session before a background sandbox handoff."""
-    lifecycle = _identity_lifecycle_locks.get((current_workspace_id(), project_id, identity_id))
+    lifecycle = _identity_lifecycle_locks.get(_identity_lifecycle_key(project_id, identity_id))
     if lifecycle is not None:
-        await lifecycle._starts_finished.wait()
+        try:
+            await lifecycle.wait_for_starts(_ROLE_START_WAIT)
+        except TimeoutError:
+            # The locked handoff still requires the successor to be active.
+            _logger.info(
+                "Timed out waiting for role starts in project %s for %s", project_id, identity_id
+            )
 
 
 def _agent_launch_settings(agent: Agent | None) -> tuple[object, ...] | None:
@@ -343,9 +356,7 @@ async def start_identity_session(
                 target_account_scope(starter_authority.user_id, starter_authority.generation)
             )
         stack.enter_context(scope)
-        async with _identity_lifecycle_lock(
-            caller.project.id, identity_key(identity_id) or identity_id
-        ).start():
+        async with _identity_lifecycle_lock(caller.project.id, identity_id).start():
             return await _start_identity_session(
                 request,
                 factory,
