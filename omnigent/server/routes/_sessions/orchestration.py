@@ -157,6 +157,7 @@ from omnigent.runtime.policies.builder import (
 from omnigent.runtime.policies.engine import PolicyEngine
 from omnigent.runtime.project_instructions_notice import (
     CAP_PROJECT_INSTRUCTION_NOTICE,
+    PROJECT_INSTRUCTION_NOTICE_DIGEST_KEY,
     PROJECT_INSTRUCTION_NOTICE_TURN_KEY,
     normalize_person_text,
     strip_instructions_update_content,
@@ -3900,18 +3901,6 @@ async def _persist_external_conversation_item_serialized(
         )
 
 
-# Stages of an input the runner may have led with a project-instructions notice.
-_NOTICE_DISPATCHED_STAGES = frozenset(
-    {
-        "forward_requested",
-        "forward_accepted",
-        "native_turn_started",
-        "native_turn_accepted",
-        "native_turn_completed",
-    }
-)
-
-
 async def _persist_external_conversation_item_unlocked(
     session_id: str,
     conv: Conversation,
@@ -4029,8 +4018,8 @@ async def _persist_external_conversation_item_unlocked(
         match_method = matched.match_method
         unmatched_notice = False
         if drained is None and notice_runner:
-            stripped = strip_instructions_update_content(item.data.content)
-            if stripped is not item.data.content:
+            stripped, digest = strip_instructions_update_content(item.data.content)
+            if digest is not None:
                 matched = pending_inputs.resolve_matching_text(
                     session_id,
                     _message_text(stripped) or "",
@@ -4040,11 +4029,10 @@ async def _persist_external_conversation_item_unlocked(
                     text_normalizer=text_normalizer,
                 )
                 drained = matched.matched
-                # Strip only for the one input already dispatched to the runner.
+                # Strip only the exact block the runner reported adding to this input.
                 if (
                     drained is not None
-                    and drained.stable_id is not None
-                    and drained.last_delivery_stage in _NOTICE_DISPATCHED_STAGES
+                    and drained.notice_digest == digest
                     and matched.match_method in {"normalized_text", "attachment_normalized_text"}
                 ):
                     match_method = matched.match_method
@@ -4594,6 +4582,7 @@ def _record_native_input_lifecycle(session_id: str, event: Mapping[str, Any]) ->
     raw_response = event.get("response")
     response_id = raw_response.get("id") if isinstance(raw_response, dict) else None
     native_turn_id = event.get("native_turn_id")
+    digest = event.get(PROJECT_INSTRUCTION_NOTICE_DIGEST_KEY)
     cause_class: pending_inputs.NativeInputCauseClass | None = None
     if event_type == "response.failed" and _failed_event_undelivered(event):
         stage = "rejected_before_handoff"
@@ -4612,6 +4601,7 @@ def _record_native_input_lifecycle(session_id: str, event: Mapping[str, Any]) ->
         reason_code=_native_input_reason_code(event),
         native_turn_id=native_turn_id if isinstance(native_turn_id, str) else None,
         lifecycle_response_id=response_id if isinstance(response_id, str) else None,
+        notice_digest=digest if isinstance(digest, str) else None,
     )
 
 

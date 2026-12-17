@@ -30,7 +30,7 @@ def test_person_cannot_open_a_notice(tag: str, shape: str) -> None:
     assert "<" not in json.dumps(neutral)
     assert json.dumps(content) == original
     neutral_text = notice.normalize_person_text(text)
-    assert notice.strip_instructions_update(neutral_text) == neutral_text
+    assert notice.strip_instructions_update(neutral_text) == (neutral_text, None)
 
 
 @pytest.mark.parametrize(
@@ -60,7 +60,7 @@ def test_notice_leads_only_text_only_turns(content: object, leads: bool) -> None
         return
     text = updated if isinstance(updated, str) else updated[0].get("text") or updated[0]["content"]
     assert text.startswith(notice.instructions_update_block("New mandate.", NONCE))
-    assert notice.strip_instructions_update(text) == "Ship it."
+    assert notice.strip_instructions_update(text)[0] == "Ship it."
 
 
 @pytest.mark.parametrize(

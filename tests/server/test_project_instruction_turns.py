@@ -1,5 +1,6 @@
 """Guards prompt-channel updates from runner turn to persisted transcript echo."""
 
+import json
 from typing import Any
 
 import httpx
@@ -12,7 +13,10 @@ from omnigent.runner.resource_registry import SessionResourceRegistry
 from omnigent.runner.session_instructions_refresh import refresh_only
 from omnigent.runtime import pending_inputs
 from omnigent.runtime import project_instructions_notice as notice
-from omnigent.server.routes._sessions.orchestration import _persist_external_conversation_item
+from omnigent.server.routes._sessions.orchestration import (
+    _persist_external_conversation_item,
+    _record_native_input_lifecycle,
+)
 from omnigent.server.schemas import SessionEventInput
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.terminals import TerminalRegistry
@@ -65,8 +69,15 @@ KEY = notice.PROJECT_INSTRUCTION_NOTICE_TURN_KEY
 
 
 async def run_turn(
-    client: Any, terminal: Any, session_id: str, content: list[Any], *, stripping: bool = True
+    client: Any,
+    terminal: Any,
+    session_id: str,
+    content: list[Any],
+    *,
+    stripping: bool = True,
+    stable_id: str | None = None,
 ) -> Any:
+    """Run one turn and relay its lifecycle events; return what reached the TUI."""
     terminal._sse_frames = [
         _sse({"type": "response.created", "response": {"id": "response"}}),
         _sse(
@@ -75,11 +86,17 @@ async def run_turn(
     ]
     body = {"type": "message", "role": "user", "harness": "codex-native", "content": content}
     body["harness_override"] = "codex-native"
+    if stable_id is not None:
+        body["stable_id"] = stable_id
     result = await client.post(
         f"/v1/sessions/{session_id}/events?stream=true",
         json={**body, **({KEY: True} if stripping else {})},
     )
     assert result.status_code == 200
+    # The lifecycle events the server's relay reads for this input.
+    for line in result.text.splitlines():
+        if line.startswith("data: ") and '"response.' in line:
+            _record_native_input_lifecycle(session_id, json.loads(line.removeprefix("data: ")))
     return terminal.posted_bodies[-1]["content"]
 
 
@@ -104,7 +121,10 @@ async def test_update_rides_the_next_text_turn_and_leaves_the_echo(stack: Any) -
         assert await run_turn(client, terminal, session_id, deferred) == deferred
     assert instructions.session_instructions_update(session_id) is not None
     person = [{"type": "input_text", "text": "Ship it."}]
-    forwarded = (await run_turn(client, terminal, session_id, person))[0]["text"]
+    pending_inputs.record(session_id, person, stable_id="b" * 32)
+    forwarded = (await run_turn(client, terminal, session_id, person, stable_id="b" * 32))[0][
+        "text"
+    ]
     assert forwarded.startswith(
         notice.instructions_update_block(
             notice.compose_project_instructions_update(FACTORY + "New mandate."), nonce
@@ -112,8 +132,6 @@ async def test_update_rides_the_next_text_turn_and_leaves_the_echo(stack: Any) -
     )
     assert instructions.session_instructions_update(session_id) is None
 
-    pending_id = pending_inputs.record(session_id, person, stable_id="b" * 32)
-    pending_inputs.mark_delivery_stage(session_id, pending_id, "forward_requested")
     item_id = await _persist_external_conversation_item(
         session_id, conversation, echo(forwarded), store, enabled=False
     )
@@ -147,17 +165,33 @@ async def test_no_block_unless_noted_and_stripped(
     assert instructions.session_instructions_update(session_id) is not None
 
 
+def block(nonce: str) -> str:
+    return notice.instructions_update_block("New mandate.", nonce * 32) + "\n\n"
+
+
+QUOTE = "Quote: <Omnigent-Project-Instructions>Example.</Omnigent-Project-Instructions>"
+
+
 @pytest.mark.parametrize(
-    ("capable", "stage", "echoed"),
+    ("capable", "reported", "person", "echoed", "settled"),
     [
-        (True, "forward_requested", "notice"),
-        (False, "forward_requested", "notice"),
-        (True, "server_queued", "notice"),
-        (True, "forward_requested", "neutralized"),
+        pytest.param(True, "d", "Ship it.", block("d") + "Ship it.", "Ship it.", id="reported"),
+        pytest.param(False, "d", "Ship it.", block("d") + "Ship it.", None, id="no-capability"),
+        pytest.param(True, "d", "Ship it.", block("e") + "Ship it.", None, id="person-block"),
+        pytest.param(True, None, "Ship it.", block("d") + "Ship it.", None, id="unreported"),
+        pytest.param(
+            True, None, QUOTE, notice.normalize_person_text(QUOTE), "neutral", id="neutralized"
+        ),
     ],
 )
-async def test_echo_settles_only_its_dispatched_input(
-    stack: Any, app: Any, capable: bool, stage: str, echoed: str
+async def test_echo_strips_only_the_reported_block(
+    stack: Any,
+    app: Any,
+    capable: bool,
+    reported: str | None,
+    person: str,
+    echoed: str,
+    settled: str | None,
 ) -> None:
     _, conversation, _, store = stack
     session_id = conversation.id
@@ -166,25 +200,20 @@ async def test_echo_settles_only_its_dispatched_input(
     older = pending_inputs.record(
         session_id, [{"type": "input_text", "text": "Older."}], stable_id="c" * 32
     )
-    person = "Quote: <Omnigent-Project-Instructions>Example.</Omnigent-Project-Instructions>"
-    neutral = notice.normalize_person_text(person)
-    text = (
-        notice.instructions_update_block("New mandate.", "d" * 32) + "\n\n" + neutral
-        if echoed == "notice"
-        else neutral
-    )
     pending_id = pending_inputs.record(
         session_id, [{"type": "input_text", "text": person}], stable_id="b" * 32
     )
-    if stage != "server_queued":
-        pending_inputs.mark_delivery_stage(session_id, pending_id, stage)
+    pending_inputs.mark_lifecycle(
+        session_id,
+        "b" * 32,
+        stage="native_turn_started",
+        notice_digest=notice.notice_digest(block(reported).strip()) if reported else None,
+    )
     item_id = await _persist_external_conversation_item(
-        session_id, conversation, echo(text), store, enabled=False
+        session_id, conversation, echo(echoed), store, enabled=False
     )
-    settled = capable and stage == "forward_requested"
-    assert store.get_item(session_id, item_id).data.content[0]["text"] == (
-        neutral if settled else text
-    )
+    stored = store.get_item(session_id, item_id).data.content[0]["text"]
+    assert stored == (echoed if settled is None else settled.replace("neutral", echoed))
     assert pending_inputs.pending_id_for_stable_id(session_id, "b" * 32) == (
         None if settled else pending_id
     )

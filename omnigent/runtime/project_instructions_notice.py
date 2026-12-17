@@ -27,6 +27,8 @@ CAP_PROJECT_INSTRUCTION_REFRESH = "project_instruction_refresh"
 CAP_PROJECT_INSTRUCTION_NOTICE = "project_instruction_notice"
 #: Turn body key: the dispatching server strips a leading notice block from this turn's echo.
 PROJECT_INSTRUCTION_NOTICE_TURN_KEY = "project_instruction_notice"
+#: Lifecycle event key: the digest of the block the runner led this input with.
+PROJECT_INSTRUCTION_NOTICE_DIGEST_KEY = "project_instruction_notice_digest"
 #: First line of Factory's own notice, which leads every session's Factory project text.
 FACTORY_PROJECT_NOTICE_HEADING = "## Factory project notice"
 
@@ -54,7 +56,7 @@ _OPENING_RUN = re.compile(r"<[\W_]*+")
 _TAG_NAME = re.compile(r"[\W_]*+".join("omnigentprojectinstructions"), re.IGNORECASE)
 _FACTORY_TEXT = re.compile(rf"^{re.escape(FACTORY_PROJECT_NOTICE_HEADING)}$", re.MULTILINE)
 _LEADING_BLOCK = re.compile(
-    rf'\A\s*<{_TAG} nonce="[0-9a-f]{{32}}">.*?</{_TAG}>[ \t]*(?:\r?\n)*', re.DOTALL
+    rf'\A\s*(<{_TAG} nonce="[0-9a-f]{{32}}">.*?</{_TAG}>)[ \t]*(?:\r?\n)*', re.DOTALL
 )
 
 
@@ -221,19 +223,28 @@ def with_instructions_update(content: Any, update: str, nonce: str) -> Any:
     return [{**first, "text": led}, *content[1:]]
 
 
-def strip_instructions_update(text: str) -> str:
-    """Remove only a leading well-formed block from a transcript echo."""
-    return _LEADING_BLOCK.sub("", text, count=1)
+def notice_digest(block: str) -> str:
+    """Identify a block without revealing its nonce, so the server can match its echo."""
+    return hashlib.sha256(block.encode()).hexdigest()
 
 
-def strip_instructions_update_content(content: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def strip_instructions_update(text: str) -> tuple[str, str | None]:
+    """Remove a leading well-formed block from an echo, returning the text and its digest."""
+    if (match := _LEADING_BLOCK.match(text)) is None:
+        return text, None
+    return text[match.end() :], notice_digest(match.group(1))
+
+
+def strip_instructions_update_content(
+    content: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], str | None]:
     """Strip a leading block from the first text block; return *content* itself if none."""
     for index, block in enumerate(content):
         text = block.get("text")
         if not isinstance(text, str):
             continue
-        stripped = strip_instructions_update(text)
-        if stripped == text:
-            return content
-        return [*content[:index], {**block, "text": stripped}, *content[index + 1 :]]
-    return content
+        stripped, digest = strip_instructions_update(text)
+        if digest is None:
+            return content, None
+        return [*content[:index], {**block, "text": stripped}, *content[index + 1 :]], digest
+    return content, None

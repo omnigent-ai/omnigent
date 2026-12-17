@@ -258,6 +258,7 @@ class DrainedInput:
     reason_code: str | None = None
     native_turn_id: str | None = None
     lifecycle_response_id: str | None = None
+    notice_digest: str | None = None
     uncertain: bool = False
     created_at: float | None = None
     recorded_at: float | None = None
@@ -350,6 +351,8 @@ class _Entry:
     reason_code: str | None = None
     native_turn_id: str | None = None
     lifecycle_response_id: str | None = None
+    # Digest of the project-instructions block the runner led this input with.
+    notice_digest: str | None = None
     retired: bool = False
     delivery_held_at: float | None = None
 
@@ -631,6 +634,7 @@ def mark_lifecycle(
     reason_code: str | None = None,
     native_turn_id: str | None = None,
     lifecycle_response_id: str | None = None,
+    notice_digest: str | None = None,
 ) -> str | None:
     """Attach one identity-linked runner lifecycle edge to a queued input."""
     if stage not in _DELIVERY_STAGES:
@@ -667,6 +671,8 @@ def mark_lifecycle(
             entry.native_turn_id = native_turn_id
         if lifecycle_response_id is not None:
             entry.lifecycle_response_id = lifecycle_response_id
+        if notice_digest is not None and re.fullmatch(r"[0-9a-f]{64}", notice_digest):
+            entry.notice_digest = notice_digest
         return entry.pending_id
 
 
@@ -984,6 +990,7 @@ def restore(conversation_id: str, drained: DrainedInput) -> None:
         reason_code=drained.reason_code,
         native_turn_id=drained.native_turn_id,
         lifecycle_response_id=drained.lifecycle_response_id,
+        notice_digest=drained.notice_digest,
         created_at=(
             drained.created_at
             if _shell_command_text(drained.content) and drained.created_at is not None
@@ -1296,6 +1303,7 @@ def _drained_input(entry: _Entry) -> DrainedInput:
         reason_code=entry.reason_code,
         native_turn_id=entry.native_turn_id,
         lifecycle_response_id=entry.lifecycle_response_id,
+        notice_digest=entry.notice_digest,
         created_at=entry.created_at,
         recorded_at=entry.recorded_at,
         delivery_held_at=entry.delivery_held_at,
