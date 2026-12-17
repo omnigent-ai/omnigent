@@ -3939,6 +3939,7 @@ async def _persist_external_conversation_item_unlocked(
     # only holds them and puts them back afterwards.
     skipped_pending: list[pending_inputs.DrainedInput] = []
     uncertain_pending: list[pending_inputs.DrainedInput] = []
+    deferred_pending: list[pending_inputs.DrainedInput] = []
     held_older: list[pending_inputs.DrainedInput] = []
     if drains_pending_inputs and item.type == "message" and isinstance(item.data, MessageData):
         # Match the mirror to its entry by text: a pasted message the TUI never
@@ -3958,6 +3959,7 @@ async def _persist_external_conversation_item_unlocked(
         )
         drained = matched.matched
         match_method = matched.match_method
+        deferred_pending = matched.deferred
         if agent_message_candidate:
             # Ambiguous markup can be direct terminal input. Only its exact
             # pending match is evidence of a web submission; preserve others.
@@ -4183,6 +4185,18 @@ async def _persist_external_conversation_item_unlocked(
             or ("turn_interrupted" if uncertain.interrupted else "prior_fifo_attribution"),
             matched_item_id=persisted.id,
             matched_response_id=persisted.response_id,
+            matched_pending_id=cleared_pending_id,
+            match_method=match_method,
+        )
+    for deferred in deferred_pending:
+        # Still queued: the runner handed it to the agent after the matched input.
+        log_input_event(
+            _logger,
+            "native_input_settle_deferred",
+            session_id=session_id,
+            attributes=pending_inputs.delivery_attributes(deferred),
+            outcome="handed_over_after_matched_input",
+            matched_item_id=persisted.id,
             matched_pending_id=cleared_pending_id,
             match_method=match_method,
         )
