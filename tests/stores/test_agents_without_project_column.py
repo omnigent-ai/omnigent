@@ -314,6 +314,29 @@ async def test_agent_and_bundle_routes_never_name_project_id(
     assert all("project_id" not in schema.get("properties", {}) for schema in agent_schemas)
 
 
+def test_detachment_names_the_project_column_only_where_the_schema_has_it(
+    no_column_db_uri: str, fresh_workspace: int
+) -> None:
+    """On a database without the project column, detaching a deleted project's
+    agents runs no statement that names it and detaches nothing."""
+    from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+
+    store = SqlAlchemyAgentStore(no_column_db_uri)
+
+    def exercise() -> None:
+        # The pre-deletion drain, and the deletion sweep through it: both run
+        # one bounded batch inside their own transaction.
+        assert store.detach_project_agents(uuid4().hex, owner=f"owner-{fresh_workspace}") is True
+
+    with workspace_scope(fresh_workspace):
+        with recorded_statements(no_column_db_uri) as captured:
+            exercise()
+
+    on_agents = [statement for statement in captured if _ON_AGENTS.search(statement)]
+    assert [statement for statement in on_agents if "project_id" in statement] == []
+    assert [statement for statement in on_agents if "UPDATE" in statement] == []
+
+
 def test_factory_code_reads_and_writes_project_id_explicitly(db_uri: str) -> None:
     """The column still works for code that sets it and loads it with ``undefer``."""
     engine = get_or_create_engine(db_uri)

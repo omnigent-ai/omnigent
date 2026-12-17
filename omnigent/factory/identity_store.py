@@ -283,7 +283,11 @@ def _owner_only_changes(before: str | None, after: str | None) -> list[str]:
 
 
 def _require_owner_in_person(
-    project: SqlProject, actor_user_id: str | None, by_agent: bool, keys: list[str], verb: str
+    project: SqlProject | Project,
+    actor_user_id: str | None,
+    by_agent: bool,
+    keys: list[str],
+    verb: str,
 ) -> None:
     """Owner-only overrides choose what runs with the owner's credentials, so only
     the owner, in person, sets them."""
@@ -294,7 +298,7 @@ def _require_owner_in_person(
         )
 
 
-def _require_attributable(project: SqlProject, actor_user_id: str | None) -> None:
+def _require_attributable(project: SqlProject | Project, actor_user_id: str | None) -> None:
     """Without a user only a single-user server's owner, who has none, may write."""
     if actor_user_id is None and project.user_id is not None:
         raise OmnigentError(
@@ -659,7 +663,7 @@ class SqlAlchemyProjectIdentityStore:
     def _refuse_creation(
         self,
         session: Session,
-        project: SqlProject,
+        project: SqlProject | Project,
         *,
         actor_user_id: str | None,
         by_agent: bool,
@@ -702,6 +706,7 @@ class SqlAlchemyProjectIdentityStore:
         session_overrides: Mapping[str, Any] | None = None,
         created_by_session_id: str | None = None,
         agent_id: object = UNCHANGED_AGENT,
+        project: Project | None = None,
     ) -> None:
         """Every check a create makes, answered once without writing.
 
@@ -710,6 +715,11 @@ class SqlAlchemyProjectIdentityStore:
         this lets a caller refuse a create before it spends the copy. It reads
         nothing under a lock; the create re-runs every check under the project's,
         where a concurrent writer can still refuse it.
+
+        A caller that already loaded the project passes it as *project*, so the
+        precheck never re-reads a row its caller just read; the unlocked snapshot
+        establishes no consistency boundary either way, and the create's locked
+        revalidation is what answers races.
 
         :raises OmnigentError: What :meth:`create_identity` raises, short of races.
         """
@@ -729,12 +739,14 @@ class SqlAlchemyProjectIdentityStore:
 
         def check(session: Session) -> None:
             require_active_account(session, actor_user_id)
-            project = session.get(SqlProject, (current_workspace_id(), project_id))
-            if project is None:
-                raise _project_not_found()
+            snapshot = project
+            if snapshot is None:
+                snapshot = session.get(SqlProject, (current_workspace_id(), project_id))
+                if snapshot is None:
+                    raise _project_not_found()
             self._refuse_creation(
                 session,
-                project,
+                snapshot,
                 actor_user_id=actor_user_id,
                 by_agent=creator is not None,
                 stored_overrides=stored_overrides,

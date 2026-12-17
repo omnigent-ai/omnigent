@@ -267,6 +267,9 @@ async def test_deleting_a_project_returns_its_agents_to_their_owner(
     assert made.status_code == 200, made.text
     minted = made.json()["agent_id"]
     assert minted is not None
+    # The project copied this agent for the role, so the board reads it as the
+    # default it came from, not as a choice.
+    assert made.json()["agent_from_project"] is True
     # A session of the role's agent, running when the project goes.
     session = SqlAlchemyConversationStore(db_uri).create_conversation(
         agent_id=minted, project_id=project_id

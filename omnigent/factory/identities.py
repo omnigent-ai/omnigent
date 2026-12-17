@@ -175,6 +175,22 @@ def router_identity(
     return effective_router(factory_settings(project.config), [item.id for item in oldest])
 
 
+def agent_from_project(
+    factory: FactoryRuntime, project: Project, identity: ProjectIdentity
+) -> bool:
+    """Whether the identity's agent is one this project's own roles were given.
+
+    A role created without a choice gets a copy of the project's default — an
+    agent scoped to the project — while a chosen one stays by reference, one
+    of the owner's own. The view marks the copy so the board can tell the
+    project's default, which is no choice at all, from a real one.
+    """
+    if identity.agent_id is None:
+        return False
+    agent = find_agent(factory, identity.agent_id)
+    return agent is not None and agent.project_id == project.id
+
+
 def identity_view(
     identity: ProjectIdentity,
     settings: Mapping[str, Any],
@@ -236,6 +252,7 @@ def _view(
             owner=caller.is_owner,
         ),
         **_permission_view(identity),
+        "agent_from_project": agent_from_project(factory, project, identity),
     }
 
 
@@ -266,6 +283,7 @@ def list_identities(
                     owner=caller.is_owner,
                 ),
                 **_permission_view(item),
+                "agent_from_project": agent_from_project(factory, project, item),
             }
             for item in page.items
         ],
@@ -334,6 +352,10 @@ def create_identity(
             session_overrides=session_overrides,
             created_by_session_id=caller.source_session_id,
             agent_id=agent_id,
+            # The caller already holds this project; the precheck re-reads
+            # nothing it can take from the snapshot. The create re-runs every
+            # check under the project's lock.
+            project=caller.project,
         )
         minted = prepare_role_agent(factory, caller.project)
     identity = factory.identities.create_identity(

@@ -1041,6 +1041,8 @@ async def test_only_the_owner_and_the_owners_agents_see_owner_only_settings(
     owner_view = created.json()
     assert owner_view["agent_id"] == agent_id and owner_view["session_overrides"] == overrides
     assert owner_view["owner_set"] == ["agent_id", "permission_mode", "workspace"]
+    # A chosen agent is the owner's pick, not the project's own copy.
+    assert owner_view["agent_from_project"] is False
     hidden = {key: value for key, value in owner_view.items() if key != "agent_id"}
     hidden["session_overrides"] = {"model": "m1"}
     url = _url(project_id, f"/{owner_view['id']}")

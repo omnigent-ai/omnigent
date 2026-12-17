@@ -28,7 +28,6 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
-from tests._helpers.statements import recorded_statements
 
 
 def test_create_and_get(agent_store: SqlAlchemyAgentStore) -> None:
@@ -1239,11 +1238,11 @@ def test_deleting_a_project_detaches_its_agents_in_batches(
     }
 
 
-def test_deleting_a_project_names_the_agents_column_only_under_the_gate(
+def test_a_deletion_detaches_even_with_the_factory_flag_off(
     agent_store: SqlAlchemyAgentStore, clock: None, db_uri: str
 ) -> None:
-    """Without the Factory gate a deletion detaches nothing and names the
-    project column nowhere, as on a database that doesn't have it yet."""
+    """A project deleted while Factory is off still returns its agents, so
+    enabling Factory later cannot strand them on a project that is gone."""
     ungated = SqlAlchemyAgentStore(db_uri)
     projects = SqlAlchemyProjectStore(db_uri)
     projects.set_project_agent_detachment(ungated.detach_project_agents_for_deletion)
@@ -1251,16 +1250,40 @@ def test_deleting_a_project_names_the_agents_column_only_under_the_gate(
     _turn_on_factory(db_uri, project)
     kept = _in_project(ungated, "role-agent", project)
 
-    with recorded_statements(db_uri) as captured:
-        assert projects.delete(project, user_id=_OWNER) is True
+    # No Factory gate is registered: only the schema, which has the column.
+    assert projects.delete(project, user_id=_OWNER) is True
 
-    assert not [
-        statement
-        for statement in captured
-        if "project_id" in statement and "agents" in statement.lower()
-    ]
-    # Nothing detached: the agent stays a project agent, and the gate-off
-    # personal listing still reads it, as it always did.
-    still = ungated.get_for_factory(kept.id)
-    assert still is not None and still.project_id == project
+    # The agent is its owner's own again, and the flag-off listing reads it,
+    # as it always did — with the flag off there is no filter to hide behind.
+    detached = ungated.get_for_factory(kept.id)
+    assert detached is not None and detached.project_id is None
     assert kept.id in {agent.id for agent in ungated.list_user_agents(_OWNER).data}
+    # Factory enabled later: the listing now filters project agents, and the
+    # detached agent — no longer one — stays discoverable through it.
+    ungated.set_factory_available(lambda: True)
+    page = ungated.list_user_agents(_OWNER)
+    assert kept.id in {agent.id for agent in page.data}
+
+
+def test_a_listing_returns_agents_orphaned_by_another_replica(
+    agent_store: SqlAlchemyAgentStore, clock: None, db_uri: str
+) -> None:
+    """A deletion this store's detachment never reached — an older replica's —
+    leaves agents scoped to a project that is gone; a personal listing returns
+    them to their owner instead of hiding them with nothing left to recover
+    them through."""
+    agent_store.set_factory_available(lambda: True)  # as the server registers it
+    project = _project(db_uri)
+    orphaned = _in_project(agent_store, "role-agent", project)
+    # The base deletion path, from before detachment existed: a store whose
+    # detach was never registered deletes the project with the agent still
+    # pointing at it.
+    assert SqlAlchemyProjectStore(db_uri).delete(project, user_id=_OWNER) is True
+    stranded = agent_store.get_for_factory(orphaned.id)
+    assert stranded is not None and stranded.project_id == project
+
+    page = agent_store.list_user_agents(_OWNER)
+
+    assert orphaned.id in {agent.id for agent in page.data}
+    returned = agent_store.get_for_factory(orphaned.id)
+    assert returned is not None and returned.project_id is None

@@ -1471,6 +1471,12 @@ export interface ProjectIdentity {
    * and the owner's agents see their values; everyone else gets these names only.
    */
   owner_set?: string[];
+  /**
+   * Whether the role's agent is one the project gave it — a copy of the project's
+   * default made at creation — rather than one its owner chose. Absent on older
+   * servers, where a set agent is always a choice.
+   */
+  agent_from_project?: boolean;
   /** The role's own saved permission mode; null when it inherits one. */
   saved_permission_mode?: string | null;
   retired: { retired_at: number; reason: string } | null;

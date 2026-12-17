@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import builtins
+import logging
+import weakref
 from collections.abc import Callable
 from typing import cast
 
+import sqlalchemy as sa
 from sqlalchemy import CursorResult, and_, asc, case, desc, select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import inspect as sa_inspect
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from omnigent.db.converters import sql_agent_to_entity
@@ -19,6 +23,7 @@ from omnigent.db.db_models import (
 )
 from omnigent.db.enum_codecs import encode_agent_kind
 from omnigent.db.keyset import keyset_after
+from omnigent.db.query_context import query_name_scope
 from omnigent.db.utils import (
     SchemaPolicy,
     get_or_create_conversation_engine,
@@ -35,10 +40,43 @@ from omnigent.stores.agent_store import _UNSET, AgentStore, is_original_agent
 # ponytail: fixed read cap per "my agents" call. A user with more fork/switch
 # copies than this newer than an original sees that original only on a later
 # page; upgrade path is a column marking copies.
+_logger = logging.getLogger(__name__)
+
 _USER_AGENT_READ_CAP = 50
 # One detachment batch per statement, bounded like the identity cleanup a
 # project deletion runs beside it.
 _DETACH_BATCH = 200
+
+#: Whether ``agents.project_id`` exists, asked once per engine: the schema is
+#: at head wherever :func:`get_or_create_engine` upgrades it, so a store built
+#: on an engine knows its columns for the process's life. Keyed by engine, and
+#: engines are keyed by URI, so a database upgraded between stores is only ever
+#: seen through the engine that upgraded it.
+_PROJECT_COLUMN_READY: weakref.WeakKeyDictionary[sa.Engine, bool] = weakref.WeakKeyDictionary()
+
+
+def _project_column_ready(engine: sa.Engine) -> bool:
+    """Whether this database already has Factory's additive ``agents.project_id``.
+
+    Detachment must run whenever the column exists — a project deleted while
+    Factory is off must not leave its agents pointing at it — and must never
+    name the column on a database that hasn't applied the revision. A failed
+    look is not cached: it reads as "not ready", the safe side, and the next
+    store on the engine asks again.
+    """
+    ready = _PROJECT_COLUMN_READY.get(engine)
+    if ready is not None:
+        return ready
+    try:
+        with query_name_scope("omnigent.agent_store.inspect_project_column"):
+            columns = sa_inspect(engine).get_columns("agents")
+    except SQLAlchemyError:
+        return False
+    ready = any(column["name"] == "project_id" for column in columns)
+    _PROJECT_COLUMN_READY[engine] = ready
+    return ready
+
+
 #: Bounded detachment attempts per delete, like project deletion's other drains.
 _DETACH_MAX_BATCHES = 50
 
@@ -103,6 +141,9 @@ class SqlAlchemyAgentStore(AgentStore):
         # can run, its additive ``agents.project_id`` column exists, so the
         # personal listing can filter project agents in SQL.
         self._factory_available: Callable[[], bool] | None = None
+        # Schema readiness, asked once above: what detachment may touch, where
+        # the Factory gate above is what a listing may show.
+        self._project_column_ready = _project_column_ready(self._engine)
 
     def set_factory_available(self, available: Callable[[], bool]) -> None:
         """Note when Factory can run on this server — the gate its runtime uses.
@@ -609,11 +650,11 @@ class SqlAlchemyAgentStore(AgentStore):
         (see :meth:`AgentStore.detach_project_agents`).
 
         Each batch commits on its own, so a caller asked to retry continues
-        where the last one stopped instead of replaying every row. Without
-        the Factory gate no project agent can exist, so opening even one
-        transaction would be wasted work.
+        where the last one stopped instead of replaying every row. Where the
+        database has no project column no project agent can exist, so opening
+        even one transaction would be wasted work.
         """
-        if self._factory_available is None or not self._factory_available():
+        if not self._project_column_ready:
             return True
 
         def write(session: Session) -> int:
@@ -649,11 +690,12 @@ class SqlAlchemyAgentStore(AgentStore):
         caller holds the project row's lock, and every insert of a project
         agent takes the same lock, so an agent racing the deletion is either
         detached here or its insert finds the project gone. Names the
-        additive project column, so it runs only under the Factory gate;
-        without Factory no project agent can exist, and the rows stay as
-        they are.
+        additive project column, so it runs only where the database has it:
+        a project deleted while Factory is off must not leave its agents
+        pointing at it, and a database that hasn't applied the revision must
+        never hear the column's name.
         """
-        if self._factory_available is None or not self._factory_available():
+        if not self._project_column_ready:
             return 0
         owned = (
             SqlAgent.created_by == owner if owner is not None else SqlAgent.created_by.is_(None)
@@ -744,7 +786,94 @@ class SqlAlchemyAgentStore(AgentStore):
         :returns: The page; ``last_id`` is the last row read.
         :raises StaleCursorError: When the *after* row no longer exists.
         """
+        # While the filter is active, an agent scoped to a project that is
+        # already gone would be hidden with nothing left to recover it
+        # through, so the listing first returns such orphans to the owner —
+        # this page then finds them where the filter reads.
+        if self._factory_available is not None and self._factory_available():
+            self._recover_orphaned_project_agents(owner)
         return self._list_owned(owner, None, limit, after)
+
+    def _recover_orphaned_project_agents(self, owner: str | None) -> None:
+        """Return agents whose project is gone to their owner, one bounded
+        window per personal listing.
+
+        An older replica, or a deletion this store's detachment never reached,
+        can leave an agent scoped to a project that no longer exists; once
+        Factory is on, the personal listing's filter would hide it with
+        nothing left to recover it through — its project's listing and
+        promotion die with the project. Each listing reads one window of the
+        owner's newest project-scoped rows and detaches the ones whose
+        project is gone, exactly what the deletion would have done. Bounded
+        by construction: the window, the projects lookup and the update each
+        touch at most that many rows, on the owner/project index and the
+        projects' key. Best-effort — a failure never fails the listing — and
+        an owner with more project agents than the window may need a later
+        listing to reach the older ones. Names the project column, so it runs
+        only where the database has it, under the same gate as the filter.
+        """
+        if not self._project_column_ready:
+            return
+        owned = (
+            SqlAgent.created_by == owner if owner is not None else SqlAgent.created_by.is_(None)
+        )
+        try:
+            with self._session("recover_orphaned_project_agents") as session:
+                window = builtins.list(
+                    session.execute(
+                        select(SqlAgent.id, SqlAgent.project_id)
+                        .with_hint(
+                            SqlAgent,
+                            "FORCE INDEX (ix_agents_owner_project_created)",
+                            dialect_name="mysql",
+                        )
+                        .where(
+                            SqlAgent.workspace_id == current_workspace_id(),
+                            SqlAgent.kind == encode_agent_kind("user"),
+                            owned,
+                            SqlAgent.project_id.isnot(None),
+                        )
+                        .order_by(desc(SqlAgent.created_at), desc(SqlAgent.id))
+                        .limit(_USER_AGENT_READ_CAP)
+                    )
+                )
+                if not window:
+                    return
+                live = set(
+                    session.scalars(
+                        select(SqlProject.id).where(
+                            SqlProject.workspace_id == current_workspace_id(),
+                            SqlProject.id.in_(project_id for _agent_id, project_id in window),
+                        )
+                    )
+                )
+                orphans = [agent_id for agent_id, project_id in window if project_id not in live]
+            if not orphans:
+                return
+
+            def write(session: Session) -> None:
+                session.execute(
+                    update(SqlAgent)
+                    .prefix_with(
+                        "/* queryName=omnigent.agent_store.recover_orphaned_project_agents */",
+                        dialect="mysql",
+                    )
+                    .where(
+                        SqlAgent.workspace_id == current_workspace_id(),
+                        SqlAgent.id.in_(orphans),
+                    )
+                    .values(project_id=None, updated_at=now_epoch())
+                )
+
+            run_write_transaction(
+                self._session_immediate, "recover_orphaned_project_agents", write
+            )
+        except SQLAlchemyError:
+            # Recovery rides on a listing; it must never fail the ride.
+            _logger.debug(
+                "Could not return an orphaned project agent to its owner",
+                exc_info=True,
+            )
 
     def _list_owned(
         self,
