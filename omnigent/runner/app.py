@@ -5226,12 +5226,15 @@ def create_runner_app(
         target = _active_turns[conv_id]
         return not (isinstance(target, asyncio.Task) and target.done())
 
+    def _has_unread_inbox(conv_id: str) -> bool:
+        inbox = _session_inboxes.get(conv_id)
+        return inbox is not None and not inbox.empty()
+
     def _awaits_subagent_results(conv_id: str) -> bool:
         """Whether the session's own sub-agents still run, or a wake will bring their results."""
         if has_active_subagent_work(conv_id):
             return True
-        inbox = _session_inboxes.get(conv_id)
-        if inbox is None or inbox.empty():
+        if not _has_unread_inbox(conv_id):
             return False
         return conv_id in _subagent_wake_pending or bool(_session_message_buffers.get(conv_id))
 
@@ -5239,8 +5242,9 @@ def create_runner_app(
         """Publish ``idle`` after a stop that found no turn, so a stale server ``running`` clears.
 
         Skipped while work remains (a turn, an in-flight response or a buffered message), after a
-        failed setup, and for sessions this runner never initialized. A sub-agent stopped while it
-        waits on its own sub-agents reports ``cancelled`` to its parent.
+        failed setup, and for sessions this runner never initialized. A sub-agent stopped while its
+        own sub-agents run or their results sit unread, even after a failed wake, reports
+        ``cancelled`` to its parent.
         """
         if conv_id in _active_turns or _session_message_buffers.get(conv_id):
             return
@@ -5253,7 +5257,9 @@ def create_runner_app(
         )
         if known:
             _publish_turn_status(conv_id, "idle")
-            if not _is_native_harness(conv_id) and _awaits_subagent_results(conv_id):
+            if not _is_native_harness(conv_id) and (
+                has_active_subagent_work(conv_id) or _has_unread_inbox(conv_id)
+            ):
                 _mark_subagent_terminal_and_wake(conv_id, status="cancelled", output=None)
 
     async def _settle_codex_native_stop(conv_id: str) -> None:

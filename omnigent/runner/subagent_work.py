@@ -1593,9 +1593,11 @@ def _format_async_result_wake_notice(
     )
 
 
+# DOTALL: dispatch titles may span lines.
 _INBOX_WAKE_NOTICE = re.compile(
     r"\[System: (?:sub-agent .+|background task \S+ \(.+\)) finished \(\w+\) — "
-    r"(?:\d+ )?results? waiting in inbox\. Call sys_read_inbox to collect\.\]"
+    r"(?:\d+ )?results? waiting in inbox\. Call sys_read_inbox to collect\.\]",
+    re.DOTALL,
 )
 
 

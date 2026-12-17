@@ -7448,12 +7448,12 @@ async def test_scaffold_subagent_wake_defers_report_only_while_results_are_unrea
                 {
                     "type": "input_text",
                     "text": subagent_work._format_subagent_wake_notice(
-                        agent="researcher", title="auth review", status="completed", pending=None
+                        agent="researcher", title="auth\nreview", status="completed", pending=None
                     ),
                 }
             ],
             True,
-            id="subagent-notice",
+            id="multiline-title-notice",
         ),
         pytest.param(
             [
@@ -13695,6 +13695,23 @@ async def test_interrupt_cleanup_is_scoped_to_turn_generation(replacement: str) 
         app.state.active_turns.pop(conv, None)
 
 
+class _WakeOutageServerClient(NullServerClient):
+    """Answers wake POSTs into one session with 503, like a server mid-outage."""
+
+    def __init__(self, session_id: str) -> None:
+        self._events_path = f"/v1/sessions/{session_id}/events"
+        self.failed_posts = 0
+        self.retries_exhausted = asyncio.Event()
+
+    async def post(self, url: str, **kwargs: Any) -> Any:
+        if url != self._events_path:
+            return await super().post(url, **kwargs)
+        self.failed_posts += 1
+        if self.failed_posts == subagent_work._WAKE_POST_MAX_ATTEMPTS:
+            self.retries_exhausted.set()
+        return httpx.Response(503, request=httpx.Request("POST", f"http://server{url}"))
+
+
 async def _stop_session_without_a_turn(
     stop_type: str, setup: str, *, parent_inbox: asyncio.Queue[dict[str, Any]] | None = None
 ) -> tuple[httpx.Response, list[str]]:
@@ -13711,10 +13728,15 @@ async def _stop_session_without_a_turn(
             subagent_work.register_subagent_work(
                 parent_session_id=parent, child_session_id=conv, agent="judge", title="review"
             )
+        server_client = (
+            _WakeOutageServerClient(conv)
+            if setup == "unread_result_wake_failed"
+            else NullServerClient()
+        )
         pm = _RecoveryFakeProcessManager(_RecoveryScriptedHarnessClient([]))
         app = create_runner_app(
             process_manager=pm,  # type: ignore[arg-type]
-            server_client=NullServerClient(),  # type: ignore[arg-type]
+            server_client=server_client,  # type: ignore[arg-type]
         )
         if setup not in {"unknown_session", "cache_only_session"}:
             await pm.get_client(conv, _TEST_HARNESS_NAME)
@@ -13726,12 +13748,17 @@ async def _stop_session_without_a_turn(
             subagent_work.register_subagent_work(
                 parent_session_id=conv, child_session_id=child, agent="worker", title="task"
             )
-        elif setup == "unread_result_wake_in_flight":
+        elif setup in {"unread_result_wake_in_flight", "unread_result_wake_failed"}:
             subagent_work._session_inboxes_ref[conv] = asyncio.Queue()
             subagent_work.register_subagent_work(
                 parent_session_id=conv, child_session_id=child, agent="worker", title="task"
             )
             app.state.mark_subagent_terminal_and_wake(child, status="completed", output="done")
+            if isinstance(server_client, _WakeOutageServerClient):
+                await asyncio.wait_for(server_client.retries_exhausted.wait(), timeout=5.0)
+                # Let the wake task record the failure after its last POST returns.
+                for _ in range(10):
+                    await asyncio.sleep(0)
         elif setup == "in_flight_response":
             pm.mark_in_flight(conv, "resp_live")
         elif setup == "buffered_message":
@@ -13794,12 +13821,13 @@ async def test_stop_without_a_turn_leaves_remaining_work_to_report(
     [
         ("subagent_running", ["cancelled"]),
         ("unread_result_wake_in_flight", ["cancelled"]),
+        ("unread_result_wake_failed", ["cancelled"]),
         ("no_turn_slot", []),
     ],
 )
 @pytest.mark.asyncio
 async def test_stop_without_a_turn_cancels_a_subagent_waiting_on_its_own_subagents(
-    stop_type: str, setup: str, reported: list[str]
+    stop_type: str, setup: str, reported: list[str], _no_wake_backoff: list[float]
 ) -> None:
     """A sub-agent stopped between turns while awaiting its sub-agents reports ``cancelled``."""
     parent_inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
