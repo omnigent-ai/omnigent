@@ -85,6 +85,7 @@ from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
+from tests.budgets import budget
 from tests.db.test_envelope import _XorCipher
 from tests.factory._beta_helpers import FakeClock
 from tests.server.test_factory_lifecycle import _app
@@ -4835,7 +4836,7 @@ async def test_expiry_joins_an_in_flight_write_before_releasing_the_lock(
     project = board.project()
     board.lead(project)
     ticket = board.ticket(project)
-    monkeypatch.setattr(notifications, "PUSH_TIMEOUT_SECONDS", 0.3)
+    monkeypatch.setattr(notifications, "PUSH_TIMEOUT_SECONDS", budget(0.3))
     changes = _written(lambda: board.comment(project, ticket, "Ship it?"))
     started = threading.Event()
     release = threading.Event()
@@ -4845,7 +4846,7 @@ async def test_expiry_joins_an_in_flight_write_before_releasing_the_lock(
 
     def blocking(event: Any, state: int, **options: Any) -> bool:
         started.set()
-        release.wait(5)
+        release.wait(budget(5))
         result = original(event, state, **options)
         settled.append(state)
         return result
@@ -4854,15 +4855,18 @@ async def test_expiry_joins_an_in_flight_write_before_releasing_the_lock(
     task = asyncio.create_task(board.worker.after_write(changes))
     from tests._helpers.polling import poll_until_async
 
-    await asyncio.wait_for(asyncio.to_thread(started.wait, 5), 5)
+    assert await asyncio.wait_for(asyncio.to_thread(started.wait, budget(5)), budget(5)), (
+        "the notification write never started before the push deadline"
+    )
     loop = asyncio.get_running_loop()
-    past_deadline = loop.time() + 0.5
+    past_deadline = loop.time() + budget(0.5)
     # The deadline passes while the write is still in its thread, and the lock stays held.
     await poll_until_async(
-        lambda: loop.time() >= past_deadline and board.worker._push_lock.locked(), timeout_s=5
+        lambda: loop.time() >= past_deadline and board.worker._push_lock.locked(),
+        timeout_s=budget(5),
     )
     release.set()
-    await asyncio.wait_for(task, 5)
+    await asyncio.wait_for(task, budget(5))
     assert settled and not board.worker._push_lock.locked()
 
 
