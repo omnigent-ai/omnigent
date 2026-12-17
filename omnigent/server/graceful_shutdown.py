@@ -43,7 +43,23 @@ class ShutdownSignalingServer(uvicorn.server.Server):
     ``finally`` (step 4) is too late: SSE generators waiting on a heartbeat are
     already force-cancelled at step 3 (spurious ``CancelledError``). Draining
     before step 2 lets them exit cleanly within the graceful window.
+
+    With *default_executor_workers*, :meth:`serve` first sizes the loop's
+    default executor (see :mod:`omnigent.server.default_executor`).
     """
+
+    def __init__(
+        self, config: uvicorn.Config, *, default_executor_workers: int | None = None
+    ) -> None:
+        super().__init__(config)
+        self._default_executor_workers = default_executor_workers
+
+    async def serve(self, sockets: list[socket.socket] | None = None) -> None:
+        if self._default_executor_workers is not None:
+            from omnigent.server.default_executor import install_server_default_executor
+
+            install_server_default_executor(self._default_executor_workers)
+        await super().serve(sockets)
 
     async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
         import asyncio
@@ -62,12 +78,14 @@ class ShutdownSignalingServer(uvicorn.server.Server):
         await super().shutdown(sockets)
 
 
-def serve(config: uvicorn.Config) -> None:
+def serve(config: uvicorn.Config, *, default_executor_workers: int | None = None) -> None:
     """Run ``config`` through :class:`ShutdownSignalingServer` with ``uvicorn.run()``'s
     exit contract: Ctrl-C exits quietly, and a failed ASGI lifespan startup exits
     ``STARTUP_FAILURE`` (3) so failure-only restart policies bring the server back.
+    *default_executor_workers* sizes the loop's default executor, e.g. from
+    :func:`omnigent.server.default_executor.server_threadpool_max_workers`.
     """
-    server = ShutdownSignalingServer(config)
+    server = ShutdownSignalingServer(config, default_executor_workers=default_executor_workers)
     with contextlib.suppress(KeyboardInterrupt):
         server.run()
     if not server.started:

@@ -371,6 +371,7 @@ try:
     spaces_serving.append(app.state.spaces_available)
 
     if __name__ == "__main__":
+        from omnigent.server.default_executor import server_threadpool_max_workers
         from omnigent.server.graceful_shutdown import SERVER_GRACEFUL_SHUTDOWN_TIMEOUT_S, serve
 
         logger.info("Starting omnigent on 0.0.0.0:%d", PORT)
@@ -387,7 +388,7 @@ try:
             # Matches `omnigent server`.
             timeout_graceful_shutdown=SERVER_GRACEFUL_SHUTDOWN_TIMEOUT_S,
         )
-        serve(config)
+        serve(config, default_executor_workers=server_threadpool_max_workers(DB_URI))
 
 except Exception:  # noqa: BLE001 — startup catch-all; we want every failure logged
     logger.error("FATAL: omnigent failed to start:\n%s", traceback.format_exc())

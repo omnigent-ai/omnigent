@@ -525,6 +525,7 @@ def main() -> None:
 
         import uvicorn
 
+        from omnigent.server.default_executor import server_threadpool_max_workers
         from omnigent.server.graceful_shutdown import SERVER_GRACEFUL_SHUTDOWN_TIMEOUT_S, serve
         from omnigent.util.tunnel_limits import uvicorn_tunnel_kwargs
 
@@ -542,7 +543,10 @@ def main() -> None:
             # SIGKILLs it. Matches `omnigent server`.
             timeout_graceful_shutdown=SERVER_GRACEFUL_SHUTDOWN_TIMEOUT_S,
         )
-        serve(config)
+        serve(
+            config,
+            default_executor_workers=server_threadpool_max_workers(resolved_config.database_url),
+        )
     except Exception:  # noqa: BLE001 — startup catch-all so failures land in logs
         logger.error("FATAL: omnigent server failed to start:\n%s", traceback.format_exc())
         # Keep the process alive briefly so the container log capture has time
