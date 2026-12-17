@@ -220,6 +220,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
     ConversationNotFoundError,
     muted_labels,
+    runner_seen_is_fresh,
 )
 from omnigent.util.session_lifecycle import is_session_closed
 
@@ -754,6 +755,28 @@ def _session_is_busy(session_id: str, session: Any) -> bool:
     return running or waiting
 
 
+# How an OpenCode provider retry starts its ``blocked_on`` label (``_post_retry_status`` in
+# the OpenCode forwarder): the turn is still working, and no person is asked anything.
+_PROVIDER_RETRY_BLOCKED_ON_PREFIX = "Retrying"
+
+
+def _session_awaits_answer(session: Any) -> bool:
+    """Whether a native session waits on an approval or a question from a live runner.
+
+    Such a session can report idle while it waits, so it is checked apart from its status.
+    A terminal prompt with no web card (Claude Code's own question or permission dialog)
+    shows only as the reason its agent is parked, ``blocked_on``. A provider retry also
+    sets ``blocked_on`` while its turn works on, so it doesn't count. A dead runner's
+    prompts died with it, though its persisted count stays until it reconnects.
+    """
+    if session.runner_id is None or not runner_seen_is_fresh(session.runner_last_seen):
+        return False
+    if session.pending_elicitation_count:
+        return True
+    blocked_on = getattr(session, "blocked_on", None)
+    return bool(blocked_on) and not blocked_on.startswith(_PROVIDER_RETRY_BLOCKED_ON_PREFIX)
+
+
 def build_session_busy(deps: FireDeps) -> Callable[[ScheduledTask], Awaitable[bool]]:
     """Build the persistent scheduler's check of whether a task's continued session is busy.
 
@@ -766,6 +789,21 @@ def build_session_busy(deps: FireDeps) -> Callable[[ScheduledTask], Awaitable[bo
         return session is not None and _session_is_busy(task.session_id or "", session)
 
     return session_busy
+
+
+def build_session_awaits_answer(deps: FireDeps) -> Callable[[ScheduledTask], Awaitable[bool]]:
+    """Build the persistent scheduler's check of whether a task's continued session waits.
+
+    Unlike :func:`build_session_busy`, a turn in progress doesn't count: a prompt sent
+    behind it still queues. Only an unanswered approval or question keeps the session
+    from taking it, since nothing runs until a person answers.
+    """
+
+    async def session_awaits_answer(task: ScheduledTask) -> bool:
+        session = await _continued_session_activity(deps, task)
+        return session is not None and _session_awaits_answer(session)
+
+    return session_awaits_answer
 
 
 def build_busy_until(deps: FireDeps) -> Callable[[ScheduledTask, int, int], Awaitable[int | None]]:

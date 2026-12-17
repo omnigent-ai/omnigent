@@ -3311,6 +3311,7 @@ def create_app(
                 build_on_fire,
                 build_on_missed,
                 build_run_now,
+                build_session_awaits_answer,
                 build_session_busy,
             )
 
@@ -3368,6 +3369,7 @@ def create_app(
                         build_busy_until(fire_deps) if dispatch_hooks.on_fire is None else None
                     ),
                     session_busy=build_session_busy(fire_deps),
+                    session_awaits_answer=build_session_awaits_answer(fire_deps),
                     groups_events=dispatch_hooks.groups_events,
                     poll_seconds=dispatch_config.poll_seconds,
                     renewal_seconds=dispatch_config.renewal_seconds,

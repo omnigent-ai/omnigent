@@ -625,6 +625,7 @@ describe("describeRunFailure", () => {
       stage: "Schedule",
       reason: "Another run was already queued behind the previous run.",
     });
+    expect(describeRunFailure("session_awaiting_answer", "skipped").reason).toContain("approval");
   });
 
   it("points settings failures at editing the automation", () => {
