@@ -23,7 +23,7 @@ it("keeps a refused submission independent of other scopes and newer revisions",
   expect(results).toEqual([false, true, true, true, true]);
 });
 
-describe("project file drafts during read refusal", () => {
+describe("project file drafts during storage failures", () => {
   const owner = "owner@example.test";
   const nativeRead = Storage.prototype.getItem;
 
@@ -85,6 +85,54 @@ describe("project file drafts during read refusal", () => {
       revision: updated.revision,
     });
   });
+
+  it.each(["POST", "DELETE"])(
+    "recovers the saved forms after %s while a newer draft exceeds quota",
+    async (method) => {
+      const project = `quota-${method}`;
+      const scope = [project, "file", owner] as const;
+      const saved = updateProjectFileDraft(
+        project,
+        "file",
+        { body: "First", edits: { first: "Edited", other: "Keep edit" } },
+        owner,
+      );
+      const nativeWrite = Storage.prototype.setItem;
+      vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (
+        this: Storage,
+        key,
+        value,
+      ) {
+        if (value.length > 1024) throw new Error("Quota exceeded");
+        nativeWrite.call(this, key, value);
+      });
+      const large = "x".repeat(2048);
+      const change =
+        method === "POST"
+          ? { selection: { start_index: 0, end_index: large.length, anchor_content: large } }
+          : { body: large };
+      const newer = updateProjectFileDraft(project, "file", change, owner);
+      const edits = method === "POST" ? saved.edits : { other: "Keep edit" };
+      const editRevisions =
+        method === "POST" ? saved.editRevisions : { other: saved.editRevisions?.other };
+      if (method === "POST") {
+        expect(acknowledgeProjectFileDraft(...scope, saved.revision, saved.body)).toBe(false);
+      } else {
+        acknowledgeProjectFileEditDraft(...scope, "first", DELETED_PROJECT_FILE_COMMENT);
+      }
+      expect(readProjectFileDraft(...scope)).toEqual({ ...newer, edits, editRevisions });
+
+      vi.resetModules();
+      const refreshed = await import("./projectFileDrafts");
+      const recovered = refreshed.readProjectFileDraft(...scope);
+      expect(recovered).toMatchObject({
+        body: method === "POST" ? "" : saved.body,
+        selection: null,
+      });
+      expect(recovered?.edits).toEqual(edits);
+      expect(recovered?.editRevisions).toEqual(editRevisions);
+    },
+  );
 
   const partialAcknowledgements = [
     "POST",

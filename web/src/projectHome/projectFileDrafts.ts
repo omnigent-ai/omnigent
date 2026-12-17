@@ -276,17 +276,7 @@ export function updateProjectFileDraft(
     return partial.value;
   }
   const next = applyDraftUpdate(current, patch);
-  const retained = retainedDraft(next);
-  const outcome = saveProjectFileDraft(projectId, fileId, retained, owner);
-  if (mode === "acknowledge" && outcome === "failed" && typeof value === "function") {
-    // Unsaved text may exceed quota. Recheck the submitted revision against the last save.
-    const persisted = drafts.loadAll().find((draft) => draft.key === draftKey)?.value;
-    if (!persisted) return next;
-    const acknowledgement = value(persisted);
-    if (Object.keys(acknowledgement).length) {
-      drafts.save(draftKey, retainedDraft(applyDraftUpdate(persisted, acknowledgement)));
-    }
-  }
+  saveProjectFileDraft(projectId, fileId, retainedDraft(next), owner);
   return next;
 }
 
@@ -307,6 +297,43 @@ export function subscribeProjectFileDraftAcknowledgement(
   };
 }
 
+function acknowledgeDraftForm(
+  projectId: string,
+  fileId: string,
+  owner: string,
+  revision: EditAcknowledgement,
+  matches: (draft: ProjectFileDraft) => boolean,
+  commentId?: string,
+  fallback?: ProjectFileDraft | null,
+) {
+  const id = key(projectId, fileId, owner);
+  let cleared = false;
+  const next = updateProjectFileDraft(
+    projectId,
+    fileId,
+    (current) => {
+      cleared = matches(current);
+      return cleared ? clearDraftForm(current, commentId) : {};
+    },
+    owner,
+    owner === SIGNED_OUT_DRAFT_OWNER ? fallback : undefined,
+    revision === DELETED_PROJECT_FILE_COMMENT ? "delete" : "acknowledge",
+    commentId,
+  );
+  // Quota can leave a different revision in storage. Clear it independently of the live form.
+  if (memoryDrafts.get(id)?.state === "unsaved") {
+    const persisted = drafts.loadAll().find((draft) => draft.key === id)?.value;
+    if (persisted && matches(persisted)) {
+      const updated = applyDraftUpdate(persisted, clearDraftForm(persisted, commentId));
+      drafts.save(id, retainedDraft(updated));
+    }
+  }
+  if (cleared) {
+    for (const listener of acknowledgements.get(id) ?? []) listener(revision, next, commentId);
+  }
+  return cleared;
+}
+
 export function acknowledgeProjectFileDraft(
   projectId: string,
   fileId: string,
@@ -314,29 +341,19 @@ export function acknowledgeProjectFileDraft(
   revision: string | undefined,
   body: string,
 ) {
-  let cleared = false;
   if (owner === SIGNED_OUT_DRAFT_OWNER) {
+    let cleared = false;
     for (const listener of acknowledgements.get(key(projectId, fileId, owner)) ?? [])
       cleared = listener(revision, { body: "", selection: null, edits: {} }) || cleared;
     return cleared;
   }
-  const next = updateProjectFileDraft(
+  return acknowledgeDraftForm(
     projectId,
     fileId,
-    (current) => {
-      if (current.revision !== revision || current.body.trim() !== body) return {};
-      cleared = true;
-      return clearDraftForm(current);
-    },
     owner,
-    undefined,
-    "acknowledge",
+    revision,
+    (draft) => draft.revision === revision && draft.body.trim() === body,
   );
-  if (cleared) {
-    for (const listener of acknowledgements.get(key(projectId, fileId, owner)) ?? [])
-      listener(revision, next);
-  }
-  return cleared;
 }
 
 /** PATCH clears its submitted revision. DELETE retires every edit of the removed comment. */
@@ -348,24 +365,14 @@ export function acknowledgeProjectFileEditDraft(
   revision: EditAcknowledgement,
   fallback?: ProjectFileDraft | null,
 ) {
-  const deleted = revision === DELETED_PROJECT_FILE_COMMENT;
-  let cleared = false;
-  const next = updateProjectFileDraft(
+  return acknowledgeDraftForm(
     projectId,
     fileId,
-    (current) => {
-      if (!deleted && current.editRevisions?.[commentId] !== revision) return {};
-      cleared = true;
-      return clearDraftForm(current, commentId);
-    },
     owner,
-    owner === SIGNED_OUT_DRAFT_OWNER ? fallback : undefined,
-    deleted ? "delete" : "acknowledge",
+    revision,
+    (draft) =>
+      revision === DELETED_PROJECT_FILE_COMMENT || draft.editRevisions?.[commentId] === revision,
     commentId,
+    fallback,
   );
-  if (cleared) {
-    for (const listener of acknowledgements.get(key(projectId, fileId, owner)) ?? [])
-      listener(revision, next, commentId);
-  }
-  return cleared;
 }

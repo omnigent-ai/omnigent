@@ -729,6 +729,11 @@ function CommentCard({
     setTimeout(() => textareaRef.current?.focus(), 0);
   }
 
+  function cancelEdit() {
+    setEditing(false);
+    onEditDraftChange?.(null);
+  }
+
   function saveEdit() {
     if (!projectComment) {
       if (editBody.trim()) onEdit?.(editBody.trim());
@@ -790,7 +795,7 @@ function CommentCard({
             }}
             onKeyDown={(e) => {
               if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) saveEdit();
-              if (e.key === "Escape") setEditing(false);
+              if (e.key === "Escape") cancelEdit();
             }}
           />
           <div className="flex gap-1.5">
@@ -803,15 +808,7 @@ function CommentCard({
             >
               Save
             </Button>
-            <Button
-              type="button"
-              size="xs"
-              variant="ghost"
-              onClick={() => {
-                setEditing(false);
-                onEditDraftChange?.(null);
-              }}
-            >
+            <Button type="button" size="xs" variant="ghost" onClick={cancelEdit}>
               Cancel
             </Button>
           </div>

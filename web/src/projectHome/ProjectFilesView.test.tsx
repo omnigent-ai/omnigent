@@ -1525,7 +1525,14 @@ describe("Factory files", () => {
       expect(comments().getByLabelText("Edit file comment")).toHaveValue(
         "Keep this unsaved review edit",
       );
-      fireEvent.click(comments().getByRole("button", { name: "Cancel" }));
+      if (canonical) {
+        fireEvent.keyDown(comments().getByLabelText("Edit file comment"), { key: "Escape" });
+        cleanup();
+        mount(viewerTree, client, ["/?artifact=file"]);
+        fireEvent.click(await waitFor(() => comments().getByRole("button", { name: /^Resolved/ })));
+        expect(comments().queryByLabelText("Edit file comment")).toBeNull();
+        expect(comments().getByText("Target review")).toBeVisible();
+      } else fireEvent.click(comments().getByRole("button", { name: "Cancel" }));
       const link = await preview().findByRole("link", { name: "Related notes" });
       fireEvent.click(link);
       await waitFor(() =>
@@ -2063,7 +2070,7 @@ describe("project comment draft lifetimes", () => {
     }
   });
   it.each(["hidden", "reopened", "newer", "ABA", "quota"])(
-    "acknowledges a successful edit after its card unmounts: %s",
+    "acknowledges only its submitted PATCH revision: %s",
     async (lifetime) => {
       const state = await serve();
       state.comments = [{ ...comment }];
@@ -2078,14 +2085,16 @@ describe("project comment draft lifetimes", () => {
       const newBody = quota ? "x".repeat(2048) : savedBody;
       if (quota) fill("File comment", newBody);
       click("Save comment");
-      click("Hide comments");
-      if (lifetime !== "hidden") {
-        click("Show comments");
+      if (lifetime === "reopened") {
+        await waitFor(() => expect(writes(state)).toHaveLength(1));
+        cleanup();
+        mount(undefined, client);
+        expect(await screen.findByLabelText("Edit file comment")).toHaveValue("Submitted edit");
+      } else if (lifetime === "hidden") click("Hide comments");
+      else if (lifetime === "newer" || lifetime === "ABA") {
         const input = screen.getByLabelText("Edit file comment");
-        if (lifetime === "newer" || lifetime === "ABA") {
-          fireEvent.change(input, { target: { value: "Newer edit" } });
-          if (lifetime === "ABA") fireEvent.change(input, { target: { value: "Submitted edit" } });
-        }
+        fireEvent.change(input, { target: { value: "Newer edit" } });
+        if (lifetime === "ABA") fireEvent.change(input, { target: { value: "Submitted edit" } });
       }
       await act(async () => finish());
       await waitFor(() => expect(client.isMutating()).toBe(0));
