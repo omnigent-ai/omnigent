@@ -4385,9 +4385,12 @@ async def test_a_role_whose_agent_bundle_is_unreadable_refuses_a_changed_mode(
     )
     if cold or transient or cached:
         harness = bundle if explicit_modes else "codex-native"
+        executor = f"harness: {harness}"
+        if bundle == "cursor-native":
+            executor += "\n    permission_mode: auto"
         LocalArtifactStore(str(tmp_path / "artifacts")).put(
             f"{BROKEN_AGENT_ID}/bundle",
-            bundle_files({"config.yaml": _spec("broken-agent", f"harness: {harness}")}),
+            bundle_files({"config.yaml": _spec("broken-agent", executor)}),
         )
     if cached:
         cache.load_spec(BROKEN_AGENT_ID, f"{BROKEN_AGENT_ID}/bundle")
@@ -4449,6 +4452,14 @@ async def test_a_role_whose_agent_bundle_is_unreadable_refuses_a_changed_mode(
     if explicit_modes:
         assert role["effective_harness"] == bundle
         assert set(role["available_permission_modes"]) == explicit_modes
+        if bundle == "cursor-native":
+            repaired = await client.patch(
+                url,
+                json={"session_overrides": {"permission_mode": "auto-review"}},
+                headers=HEADERS,
+            )
+            assert repaired.status_code == 200, repaired.text
+            assert repaired.json()["effective_permission_mode"] == "auto-review"
         return
     assert role["effective_harness"] == ("codex-native" if bundle == "cold-native" else None)
     if bundle == "derive-error":

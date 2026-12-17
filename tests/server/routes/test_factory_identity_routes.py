@@ -1135,13 +1135,14 @@ async def test_a_manager_is_refused_each_launch_override_the_owner_sets(
     assert cleared.status_code == 200 and cleared.json()["owner_set"] == []
 
 
-async def test_listing_roles_sharing_an_agent_reads_no_agent_rows(
+async def test_listing_roles_sharing_an_agent_reads_it_once(
     board: Any, db_uri: str, tmp_path: Path
 ) -> None:
-    """Two roles sharing one chosen agent list without one agent read per
-    role: a role's own copy is derived from the role, never looked up."""
+    """Permission display reads the shared agent once. Copy detection adds no reads."""
     client, _app, project_id = board
     agent_id = _server_agent(db_uri, tmp_path)
+    # The Lead inherits the same agent the two roles explicitly choose.
+    SqlAlchemyProjectStore(db_uri).update(project_id, user_id=ALICE, config={"agent_id": agent_id})
     for name in ("First", "Second"):
         created = await client.post(
             _url(project_id), json={"name": name, "agent_id": agent_id}, headers=AS_ALICE
@@ -1152,11 +1153,11 @@ async def test_listing_roles_sharing_an_agent_reads_no_agent_rows(
         listed = await client.get(_url(project_id), headers=AS_ALICE)
 
     assert listed.status_code == 200, listed.text
-    listed_names = {item["name"] for item in listed.json()["data"]}
-    assert {"First", "Second"} <= listed_names
-    # Provenance is a pure derivation, so the listing reads no agent row at
-    # all — for either role, whatever agent they share.
-    assert not [statement for statement in captured if "FROM agents" in statement]
+    roles = listed.json()["data"]
+    assert {"First", "Second"} <= {role["name"] for role in roles}
+    assert all(role["effective_harness"] == "claude-native" for role in roles)
+    assert all(not role["agent_is_role_copy"] for role in roles)
+    assert len([statement for statement in captured if "FROM agents" in statement]) == 1
 
 
 async def test_only_the_owner_and_the_owners_agents_see_owner_only_settings(
