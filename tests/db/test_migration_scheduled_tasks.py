@@ -2056,27 +2056,6 @@ def test_policies_migration_retries_a_change_whose_version_stamp_was_lost(
     assert ("policies" in columns) is upgrading
 
 
-def _tasks_schema_and_rows(engine: Engine) -> dict[str, object]:
-    inspector = sa.inspect(engine)
-    with engine.connect() as connection:
-        rows = [tuple(row) for row in connection.execute(sa.text("SELECT * FROM scheduled_tasks"))]
-    return {
-        "columns": [
-            (column["name"], str(column["type"]), column["nullable"])
-            for column in inspector.get_columns("scheduled_tasks")
-        ],
-        "indexes": sorted(
-            (index["name"], tuple(index["column_names"]))
-            for index in inspector.get_indexes("scheduled_tasks")
-        ),
-        "checks": sorted(
-            (check.get("name") or "", check["sqltext"])
-            for check in inspector.get_check_constraints("scheduled_tasks")
-        ),
-        "rows": rows,
-    }
-
-
 @pytest.mark.parametrize("event", ["before_cursor_execute", "after_cursor_execute"])
 def test_policies_downgrade_leaves_the_table_alone_on_d1_across_interruption(
     tmp_path: Path, event: str
@@ -2105,7 +2084,7 @@ def test_policies_downgrade_leaves_the_table_alone_on_d1_across_interruption(
                     policies=b"saved",
                 )
             )
-        upgraded = _tasks_schema_and_rows(engine)
+        upgraded = _scheduled_tasks_schema_and_rows(engine)
         statements: list[str] = []
 
         def record(_conn: object, _cursor: object, statement: str, *_: object) -> None:
@@ -2123,7 +2102,7 @@ def test_policies_downgrade_leaves_the_table_alone_on_d1_across_interruption(
         finally:
             sa.event.remove(engine, event, interrupt)
         try:
-            assert _tasks_schema_and_rows(engine) == upgraded
+            assert _scheduled_tasks_schema_and_rows(engine) == upgraded
             _migrate_on_one_connection(engine, _POLICIES_PREVIOUS, downgrade=True)
         finally:
             sa.event.remove(engine, "before_cursor_execute", record)
@@ -2135,10 +2114,10 @@ def test_policies_downgrade_leaves_the_table_alone_on_d1_across_interruption(
             and re.match(r"(CREATE|ALTER|DROP|INSERT|UPDATE|DELETE)\b", statement)
         ]
         assert not sa.inspect(engine).has_table("_alembic_tmp_scheduled_tasks")
-        assert _tasks_schema_and_rows(engine) == upgraded
+        assert _scheduled_tasks_schema_and_rows(engine) == upgraded
         assert _get_current_db_revision(engine) == _POLICIES_PREVIOUS
         # Upgrading again finds the column and adds no second one.
         _migrate_on_one_connection(engine, _POLICIES_REVISION)
-        assert _tasks_schema_and_rows(engine) == upgraded
+        assert _scheduled_tasks_schema_and_rows(engine) == upgraded
     finally:
         engine.dispose()
