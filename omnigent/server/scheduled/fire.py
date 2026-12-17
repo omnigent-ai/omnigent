@@ -751,16 +751,25 @@ def _session_is_busy(session_id: str, session: Any) -> bool:
     return running or _session_awaits_answer(session)
 
 
+# How an OpenCode provider retry starts its ``blocked_on`` label (``_post_retry_status`` in
+# the OpenCode forwarder): the turn is still working, and no person is asked anything.
+_PROVIDER_RETRY_BLOCKED_ON_PREFIX = "Retrying"
+
+
 def _session_awaits_answer(session: Any) -> bool:
     """Whether a native session waits on an approval or a question.
 
     Such a session can report idle while it waits, so it is checked apart from its status.
     A terminal prompt with no web card (Claude Code's own question or permission dialog)
-    shows only as the reason its agent is parked, ``blocked_on``.
+    shows only as the reason its agent is parked, ``blocked_on``. A provider retry also
+    sets ``blocked_on`` while its turn works on, so it doesn't count.
     """
-    return session.runner_id is not None and (
-        bool(session.pending_elicitation_count) or bool(getattr(session, "blocked_on", None))
-    )
+    if session.runner_id is None:
+        return False
+    if session.pending_elicitation_count:
+        return True
+    blocked_on = getattr(session, "blocked_on", None)
+    return bool(blocked_on) and not blocked_on.startswith(_PROVIDER_RETRY_BLOCKED_ON_PREFIX)
 
 
 def build_session_busy(deps: FireDeps) -> Callable[[ScheduledTask], Awaitable[bool]]:

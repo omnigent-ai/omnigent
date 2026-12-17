@@ -6306,6 +6306,10 @@ async def test_a_continued_session_is_busy_while_it_works_or_waits_on_its_owner(
         pytest.param("idle", 1, None, True, id="waiting-on-approval"),
         # A terminal prompt with no web card shows as a running session parked on it.
         pytest.param("running", 0, "permission prompt", True, id="waiting-on-terminal-prompt"),
+        # An OpenCode provider retry parks nothing on a person: its turn is still working.
+        pytest.param(
+            "running", 0, "Retrying (attempt 2): 429 slow down", False, id="provider-retry"
+        ),
         pytest.param("idle", 0, None, False, id="idle"),
         pytest.param(None, None, None, False, id="session-gone"),
     ],
