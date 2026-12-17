@@ -48,8 +48,8 @@ def agy_model_options() -> list[dict[str, object]]:
     """Return agy's model catalog as picker rows, cached for a few minutes.
 
     :returns: Rows ``{"id": "gemini-3.1-pro-low", "displayName": "Gemini 3.1
-        Pro (Low)", "isDefault": True}``; empty when agy is signed out and no
-        Omnigent credential is configured.
+        Pro (Low)", "isDefault": False}``, none marked default; empty when agy is
+        signed out and no Omnigent credential is configured.
     :raises AgyModelCatalogError: When agy is missing or the probe fails.
     """
     try:
@@ -134,7 +134,7 @@ def probe_acp_model_catalog(
     :param api_key: The Gemini key agy authenticates with; the catalog itself is
         built in, so a Databricks placeholder key works.
     :param timeout_s: Bound on the whole exchange.
-    :returns: Picker rows marking agy's ``currentModelId`` as the default.
+    :returns: Picker rows, none marked default (see :func:`_catalog_rows`).
     :raises AgyModelCatalogError: On a startup failure, RPC error, or timeout.
     """
     deadline = time.monotonic() + timeout_s
@@ -165,10 +165,13 @@ def probe_acp_model_catalog(
 
 
 def _catalog_rows(models: object) -> list[dict[str, object]]:
-    """Map ACP ``models`` (``availableModels`` + ``currentModelId``) to picker rows."""
+    """Map ACP ``models.availableModels`` to picker rows.
+
+    The scratch agy's ``currentModelId`` is agy's built-in default, not the
+    user's configured one, so no row is marked default.
+    """
     if not isinstance(models, dict):
         raise AgyModelCatalogError("agy reported no model catalog")
-    current = models.get("currentModelId")
     rows: list[dict[str, object]] = []
     for entry in models.get("availableModels") or []:
         if not isinstance(entry, dict):
@@ -181,7 +184,7 @@ def _catalog_rows(models: object) -> list[dict[str, object]]:
             {
                 "id": model_id,
                 "displayName": name if isinstance(name, str) and name else model_id,
-                "isDefault": model_id == current,
+                "isDefault": False,
             }
         )
     return rows

@@ -70,7 +70,8 @@ def test_probe_reads_agys_catalog_in_a_throwaway_home(tmp_path: Path) -> None:
 
     assert rows == [
         {"id": "gemini-4-neon-high", "displayName": "Gemini 4 Neon (High)", "isDefault": False},
-        {"id": "gemini-3.1-pro-low", "displayName": "Gemini 3.1 Pro (Low)", "isDefault": True},
+        # The scratch agy's currentModelId isn't the user's configured default.
+        {"id": "gemini-3.1-pro-low", "displayName": "Gemini 3.1 Pro (Low)", "isDefault": False},
         {"id": "bare-id", "displayName": "bare-id", "isDefault": False},
     ]
     sent = json.loads(record.read_text())
