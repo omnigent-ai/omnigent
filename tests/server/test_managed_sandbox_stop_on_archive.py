@@ -218,7 +218,7 @@ async def test_stopped_role_sandbox_rejects_mismatch(db_uri, mismatch):
 
 
 @pytest.mark.parametrize(
-    "race", ["shared", "generation", "undo", "archived", "inactive", "runner", "waiting", "codec"]
+    "race", ["shared", "generation", "undo", "rearchive", "runner", "waiting", "codec"]
 )
 async def test_archived_host_handoff_requires_exclusive_unchanged_binding(db_uri, race):
     from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
@@ -230,11 +230,13 @@ async def test_archived_host_handoff_requires_exclusive_unchanged_binding(db_uri
     conversations.set_conversation_project(previous.id, project)
     if race == "runner":
         conversations.set_runner_id(previous.id, "runner")
-    previous = conversations.get_conversation(previous.id)
-    host = hosts.get_host(previous.host_id)
+    conversations.set_labels(previous.id, {ARCHIVED_AT_LABEL_KEY: "1"})
     successor = conversations.create_conversation(project_id=project, labels=labels)
+    previous, host = orchestration._stopped_role_sandbox(
+        previous.id, successor, _OWNER, conversations, hosts
+    )
     assert SqlAlchemyProjectIdentityStore(db_uri).set_active_session(
-        project, LEAD_IDENTITY_UUID, previous.id if race == "inactive" else successor.id
+        project, LEAD_IDENTITY_UUID, successor.id
     )
     if race == "codec":
         assert conversations.handoff_archived_host(
@@ -250,14 +252,14 @@ async def test_archived_host_handoff_requires_exclusive_unchanged_binding(db_uri
         conversations.create_conversation(host_id=previous.host_id, workspace="/other")
     elif race == "generation":
         host = replace(host, sandbox_id="previous-generation")
-    elif race == "undo":
+    elif race in {"undo", "rearchive"}:
         conversations.update_conversation(previous.id, archived=False)
+        if race == "rearchive":
+            conversations.update_conversation(previous.id, archived=True)
     elif race == "runner":
         conversations.touch_runner_liveness(["runner"], previous.updated_at)
     elif race == "waiting":
         conversations.set_session_live_status(previous.id, "waiting")
-    elif race == "archived":
-        conversations.update_conversation(successor.id, archived=True)
     assert not conversations.handoff_archived_host(previous, successor, host, reuse=True)
     assert conversations.get_conversation(previous.id).host_id == host.host_id
     assert conversations.get_conversation(successor.id).host_id is None

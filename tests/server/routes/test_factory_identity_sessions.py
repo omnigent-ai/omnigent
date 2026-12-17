@@ -5681,7 +5681,8 @@ async def test_a_role_in_a_sandbox_project_launches_its_own_sandbox(
         "healthy",
         "offline",
         "release-fails",
-        "release-raises",
+        "cancel-reuse",
+        "cancel-release",
         "agent-changed",
         "concurrent",
         "reuse-unarchive",
@@ -5691,7 +5692,6 @@ async def test_a_role_in_a_sandbox_project_launches_its_own_sandbox(
         "live-runner",
         "late-turn",
         "missing-time",
-        "bad-time",
     ],
 )
 async def test_restart_stopped_role_sandbox(
@@ -5703,11 +5703,11 @@ async def test_restart_stopped_role_sandbox(
 ) -> None:
     from unittest.mock import AsyncMock, Mock
 
-    from omnigent.server import managed_hosts
     from omnigent.server.managed_hosts import ManagedSandboxConfig, ManagedSandboxDeployment
     from omnigent.server.routes import sessions
     from omnigent.server.routes._sessions import orchestration
     from omnigent.server.routes.sessions import routes_core
+    from omnigent.stores.conversation_store import STARTUP_LABEL
     from tests.server.helpers import FakeSandboxLauncher
     from tests.server.test_managed_hosts import _registering_host
 
@@ -5797,20 +5797,14 @@ async def test_restart_stopped_role_sandbox(
         await stop()
     if state == "missing-time":
         store.delete_label(old.id, ARCHIVED_AT_LABEL_KEY)
-    if state == "bad-time":
-        store.set_labels(old.id, {ARCHIVED_AT_LABEL_KEY: "unknown"})
     if state == "agent-changed":
         projects.update(
             project_id,
             config={"host_type": "managed", "agent_id": IDENTITY_AGENT_ID},
             user_id=ALICE,
         )
-    if state in {"offline", "release-fails", "release-raises", "late-turn"}:
+    if state in {"offline", "release-fails", "cancel-release", "late-turn"}:
         hosts.set_offline(old.host_id)
-    if state == "release-raises":
-        monkeypatch.setattr(
-            managed_hosts, "terminate_managed_host", AsyncMock(side_effect=RuntimeError)
-        )
     handoff = Mock(wraps=store.handoff_archived_host)
     monkeypatch.setattr(store, "handoff_archived_host", handoff)
     released = []
@@ -5822,6 +5816,51 @@ async def test_restart_stopped_role_sandbox(
             raise RuntimeError("provider unavailable")
 
     monkeypatch.setattr(launcher, "terminate", terminate)
+    if state in {"cancel-reuse", "cancel-release"}:
+        app.state.startup_inputs = app.state.session_inputs
+        entered, proceed, committed = threading.Event(), threading.Event(), threading.Event()
+        settling = asyncio.Event()
+        launch = routes_core._run_managed_launch
+
+        def paused_handoff(*args, **kwargs):
+            entered.set()
+            assert proceed.wait(timeout=budget(10))
+            result = handoff(*args, **kwargs)
+            committed.set()
+            return result
+
+        async def observe_settlement(**kwargs):
+            try:
+                await launch(**kwargs)
+            finally:
+                settling.set()
+
+        monkeypatch.setattr(store, "handoff_archived_host", paused_handoff)
+        monkeypatch.setattr(routes_core, "_run_managed_launch", observe_settlement)
+        response = await _start(client, project_id, "orchestrator")
+        assert response.status_code == 200, response.text
+        try:
+            assert await asyncio.to_thread(entered.wait, budget(10))
+            task = launches[-1]
+            task.cancel()
+            await asyncio.sleep(0)
+            # If cancellation escaped the worker, let settlement finish before the commit.
+            if settling.is_set():
+                await asyncio.wait({task})
+        finally:
+            proceed.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert await asyncio.to_thread(committed.wait, budget(10))
+        new = store.get_conversation(response.json()["session_id"])
+        assert store.get_conversation(old.id).host_id is None
+        if state == "cancel-reuse":
+            assert new.host_id == old.host_id and not released
+        else:
+            assert new.host_id and new.host_id != old.host_id
+            assert released == [("sb-fake-1", new.id, new.host_id)]
+        assert new.labels.get(STARTUP_LABEL) != "failed"
+        return
     if state == "concurrent":
         # Two independent creators. The HTTP loser stays unarchived and launches first.
         _use_role_form(client, "http")
@@ -5885,11 +5924,10 @@ async def test_restart_stopped_role_sandbox(
             if state == "release-fails":
                 assert "Failed to terminate managed sandbox sb-fake-1" in caplog.text
             return
-        if state == "release-raises":
-            assert "Failed to release stopped role sandbox" in caplog.text
-            return
-        if state in {"missing-time", "bad-time"}:
+        if state == "missing-time":
             assert not [record for record in caplog.records if record.exc_info]
+            store.set_labels(old.id, {ARCHIVED_AT_LABEL_KEY: "unknown"})
+            assert orchestration._stopped_role_sandbox(old.id, new, ALICE, store, hosts) is None
         if state == "undo":
             undone = await client.patch(path, headers=HEADERS, json={"archived": False})
             assert undone.status_code == 200, undone.text

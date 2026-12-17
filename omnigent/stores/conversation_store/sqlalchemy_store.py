@@ -7724,6 +7724,17 @@ class SqlAlchemyConversationStore(ConversationStore):
             with self._profile_label_session(
                 session, operation="handoff_archived_host"
             ) as conversations:
+                # Undo and re-archive can renew the grace while leaving archived true.
+                archived_at = (
+                    select(SqlConversationLabel.value)
+                    .where(
+                        SqlConversationLabel.workspace_id == workspace,
+                        SqlConversationLabel.conversation_id == source_id,
+                        SqlConversationLabel.key == ARCHIVED_AT_LABEL_KEY,
+                    )
+                    .with_for_update()
+                    .scalar_subquery()
+                )
                 states = {
                     row.id: row
                     for row in conversations.execute(
@@ -7731,6 +7742,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                             SqlConversation.id,
                             SqlConversation.archived,
                             SqlConversation.next_position,
+                            archived_at.label("archived_at"),
                         )
                         .where(
                             SqlConversation.workspace_id == workspace,
@@ -7742,6 +7754,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 if (
                     len(states) != 2
                     or not states[source_id].archived
+                    or states[source_id].archived_at != previous.labels.get(ARCHIVED_AT_LABEL_KEY)
                     or states[target_id].archived
                     # Without a relay status, only an empty session is known not to have a turn.
                     or (source.live_status is None and states[source_id].next_position != 0)

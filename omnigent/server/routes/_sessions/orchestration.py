@@ -6162,7 +6162,7 @@ async def _run_managed_launch(
                     profile,
                 ):
                     stale = host, handoff
-                elif previous.workspace and await asyncio.to_thread(handoff, reuse=True):
+                elif previous.workspace and await to_thread_joined(handoff, reuse=True):
                     reused = ManagedHostLaunch(
                         host.host_id, previous.workspace, host.sandbox_id, host.sandbox_provider
                     )
@@ -6222,15 +6222,20 @@ async def _run_managed_launch(
             from omnigent.server.managed_hosts import terminate_managed_host
 
             host, handoff = stale
-            try:
-                if await asyncio.to_thread(handoff, reuse=False):
-                    await terminate_managed_host(
-                        host, host_store, sandbox_config, keep_if_bound=True
+
+            async def release_stopped_sandbox() -> None:
+                try:
+                    if await asyncio.to_thread(handoff, reuse=False):
+                        await terminate_managed_host(
+                            host, host_store, sandbox_config, keep_if_bound=True
+                        )
+                except Exception:
+                    logging.getLogger(__name__).warning(
+                        "Failed to release stopped role sandbox for %s", session_id, exc_info=True
                     )
-            except Exception:
-                logging.getLogger(__name__).warning(
-                    "Failed to release stopped role sandbox for %s", session_id, exc_info=True
-                )
+
+            # Once detached, the old sandbox has no session left to trigger cleanup.
+            await await_joined(release_stopped_sandbox())
 
 
 _LAUNCH_SUPERSEDED_REASON = "sandbox launch was superseded during provisioning"
