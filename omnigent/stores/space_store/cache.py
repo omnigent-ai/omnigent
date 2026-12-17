@@ -177,7 +177,11 @@ def _release(detached: list[Any]) -> None:
 class SpaceCache:
     """Bounded, in-memory file cache shared by one process's spaces.
 
-    :param max_bytes: Total bytes of cached entries.
+    Budgets cover active entries. A reset detaches the old tables and frees them in chunks
+    outside the lock. New entries can coexist with those tables until reclamation finishes,
+    so process memory can temporarily exceed the budgets.
+
+    :param max_bytes: Total bytes of active cache entries.
     :param per_space_bytes: Bytes one space may hold; a space over it evicts its own oldest
         entries first, so one large space cannot push out every other.
     :param max_age_seconds: How long an entry may be served after it was filled. An older entry is

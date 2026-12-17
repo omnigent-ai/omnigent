@@ -2374,14 +2374,7 @@ async def test_a_write_admitted_before_a_reacquisition_is_refused_after_it(
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=held), base_url="http://test"
     ) as client:
-        space = await _published(client)
-        base = f"/v1/spaces/{space['id']}/rpc"
-        created = await client.post(
-            base,
-            json=_rpc(space, "create", value={"title": "v1"}, operation_id="c1"),
-            headers=_as(ALICE),
-        )
-        record = created.json()["result"]
+        space, base, record = await _published_record(client)
         write = asyncio.create_task(
             client.post(
                 base,
@@ -2447,14 +2440,7 @@ async def test_repeated_cancellation_of_an_uncached_request_still_lets_cached_se
             transport=httpx.ASGITransport(app=other_app), base_url="http://test"
         ) as other,
     ):
-        space = await _published(client)
-        base = f"/v1/spaces/{space['id']}/rpc"
-        created = await client.post(
-            base,
-            json=_rpc(space, "create", value={"title": "v1"}, operation_id="c1"),
-            headers=_as(ALICE),
-        )
-        record = created.json()["result"]
+        space, base, record = await _published_record(client)
         await _notified(owner.notify_acquired, space["id"])  # grace period: this read is uncached
 
         stalling["on"] = True
