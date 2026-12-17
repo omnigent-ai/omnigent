@@ -347,6 +347,7 @@ import { ChatPaneBody } from "@/shell/ChatPaneBody";
 import { MainTerminalSurface } from "@/shell/MainTerminalSurface";
 import { usePendingAppPaneDrop } from "@/shell/appPanes";
 import { PaneDropPreview } from "@/shell/PaneDropPreview";
+import { BELOW_SESSION_HEADER } from "@/shell/sessionHeaderInset";
 import { useChatInPanes } from "@/shell/panesViewGate";
 import { UNTITLED_CONVERSATION_LABEL } from "@/shell/sidebarNav";
 import { NewChatLandingScreen } from "@/shell/NewChatDialog";
@@ -1997,7 +1998,19 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
   return (
     <ChatPullRequestReferenceScope sessionId={isTempConvId(conversationId) ? null : conversationId}>
       {terminalSurfaces}
-      {chatTabDrop ? <PaneDropPreview drop={chatTabDrop} /> : null}
+      {chatTabDrop ? (
+        // The hidden panes' own box, which the drop was measured in, drawn over the composer.
+        <div
+          className={cn(
+            "pointer-events-none absolute inset-0 z-30 flex flex-col",
+            BELOW_SESSION_HEADER,
+          )}
+        >
+          <div className="relative min-h-0 flex-1">
+            <PaneDropPreview drop={chatTabDrop} />
+          </div>
+        </div>
+      ) : null}
       {!showTerminal && (
         <ChatPaneBody sessionId={conversationId ?? ""} host={chatPaneHost} marked={chatMarked}>
           {/* The scrolling transcript column owns every streaming-hot store

@@ -188,6 +188,21 @@ def test_a_sidebar_shell_dragged_over_a_split_previews_once_in_the_main_column(
     expect(sidebar.get_by_role("tab", name=re.compile(r"^zsh"))).to_have_count(0)
 
 
+# Whether the shown drop spot is what's drawn at `x`, `y`; the spot itself takes no pointer, and
+# the hidden panes keep their own.
+_DRAWN_ON_TOP_AT = """
+([x, y]) => {
+  const spot = [...document.querySelectorAll("[data-pane-drop]")].find((el) =>
+    el.checkVisibility({ opacityProperty: true, visibilityProperty: true })
+  );
+  spot.style.pointerEvents = "auto";
+  const top = document.elementFromPoint(x, y);
+  spot.style.pointerEvents = "";
+  return top === spot;
+}
+"""
+
+
 def test_a_sidebar_shell_dragged_over_a_lone_chat_previews_its_spot(
     page: Page, panes_session: tuple[str, str]
 ) -> None:
@@ -211,9 +226,15 @@ def test_a_sidebar_shell_dragged_over_a_lone_chat_previews_its_spot(
     )
     assert where == ["main column"], where
     _capture(page, "tab-drop-over-lone-chat")
-    column = _box(previews.first.locator("xpath=.."))
-    assert _inside(_box(previews.first), column), (_box(previews.first), column)
-    assert column["x"] + column["width"] <= rail["x"] + 1, (column, rail)
+    # It's the right half of the hidden panes, below the session header, where the drop splits.
+    panes = _box(page.locator(f'[data-split-panes="{session_id}"]'))
+    half = {**panes, "x": panes["x"] + panes["width"] / 2, "width": panes["width"] / 2}
+    preview = _box(previews.first)
+    assert all(abs(preview[edge] - half[edge]) <= 1 for edge in half), (preview, half)
+    # And it's drawn over the composer, its workspace bar included.
+    bar = _box(page.locator(".composer-context-bar").first)
+    on_top = page.evaluate(_DRAWN_ON_TOP_AT, [preview["x"] + 10, bar["y"] + bar["height"] / 2])
+    assert on_top, "the composer's bar is drawn over the drop spot"
 
     page.mouse.up()
     expect(previews).to_have_count(0)
