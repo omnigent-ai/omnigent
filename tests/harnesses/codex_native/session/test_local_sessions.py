@@ -356,6 +356,7 @@ def test_run_codex_native_does_not_require_local_codex_binary(
         model: str | None,
         prompt: str | None,
         auto_open_conversation: bool,
+        project_name: str | None,
     ) -> None:
         """
         Record that the remote daemon path was selected.
@@ -372,6 +373,7 @@ def test_run_codex_native_does_not_require_local_codex_binary(
             model,
             prompt,
             auto_open_conversation,
+            project_name,
         )
         remote_called = True
 

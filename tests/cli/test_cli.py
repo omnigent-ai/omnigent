@@ -800,6 +800,76 @@ def test_codex_command_resume_binds_session_and_passes_unknown_args(
     assert captured["resume_picker"] is False
 
 
+@pytest.mark.parametrize(
+    ("command", "launcher", "capture"),
+    [
+        (
+            "claude",
+            "omnigent.harnesses.claude_native.main.run_claude_native",
+            _fake_run_claude_native_capture,
+        ),
+        (
+            "codex",
+            "omnigent.harnesses.codex_native.main.run_codex_native",
+            _fake_run_codex_native_capture,
+        ),
+    ],
+)
+def test_native_launch_project_option_is_not_forwarded_to_the_harness(
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+    launcher: str,
+    capture: Callable[[dict[str, object]], Callable[..., None]],
+) -> None:
+    """``--project`` is an Omnigent launch option; the harness CLI rejects it as its own flag."""
+    captured: dict[str, object] = {}
+    monkeypatch.setattr("omnigent.cli._load_effective_config", dict)
+    monkeypatch.setattr(
+        "omnigent.cli._ensure_backend", lambda server: server or "http://localhost:0"
+    )
+    monkeypatch.setattr(launcher, capture(captured))
+
+    result = CliRunner().invoke(
+        cli, [command, "--server", "https://example.com", "--project", "factory-workers"]
+    )
+
+    assert result.exit_code == 0, result.output
+    forwarded = tuple(cast(tuple[str, ...], captured["extra_args"]))
+    assert "--project" not in forwarded and "factory-workers" not in forwarded, forwarded
+    assert "--project" in CliRunner().invoke(cli, [command, "--help"]).output
+    assert captured["project_name"] == "factory-workers"
+
+
+@pytest.mark.parametrize("command", ["claude", "codex"])
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (["--project", "factory-workers", "--resume", "conv_old"], "combined with --resume"),
+        (["--project", "factory-workers", "--resume"], "combined with --resume"),
+        (["--project", "factory-workers", "--session", "conv_old"], "combined with --resume"),
+        (["--project", "factory-workers", "--smart-routing"], "combined with --smart-routing"),
+        (["--project", "  "], "must not be empty"),
+    ],
+)
+def test_native_launch_project_option_rejects_launches_without_a_new_session(
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+    args: list[str],
+    message: str,
+) -> None:
+    """``--project`` only files a fresh session, so other launches fail before any side effect."""
+    monkeypatch.setattr("omnigent.cli._load_effective_config", dict)
+    monkeypatch.setattr(
+        "omnigent.cli._ensure_backend",
+        lambda *_: pytest.fail("invalid args must not start the backend"),
+    )
+
+    result = CliRunner().invoke(cli, [command, *args])
+
+    assert result.exit_code == 2, result.output
+    assert message in result.output
+
+
 def test_codex_command_bare_resume_requests_picker(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

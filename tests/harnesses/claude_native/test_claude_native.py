@@ -2471,6 +2471,7 @@ async def test_prepare_daemon_terminal_reports_progress_steps(
         bridge_id: str | None,
         claude_args: tuple[str, ...] = (),
         terminal_launch_args: list[str] | None = None,
+        project_id: str | None = None,
     ) -> str:
         """
         Return a fresh session id and assert persisted launch args.
@@ -2481,6 +2482,7 @@ async def test_prepare_daemon_terminal_reports_progress_steps(
         :param claude_args: Launch args the effort stamp reads.
         :param terminal_launch_args: Claude launch args persisted on
             the session for the runner to apply.
+        :param project_id: Project the session is filed in.
         :returns: Fixed conversation id.
         """
         del client
@@ -2488,6 +2490,7 @@ async def test_prepare_daemon_terminal_reports_progress_steps(
         assert bridge_id is None
         assert claude_args == ("--print", "hi")
         assert terminal_launch_args == ["--print", "hi"]
+        assert project_id == "proj_launch"
         return "conv_daemon_progress"
 
     async def fake_wait_for_host_online(
@@ -2608,6 +2611,7 @@ async def test_prepare_daemon_terminal_reports_progress_steps(
         host_id="host_progress",
         workspace="/workspace",
         startup_progress=progress,
+        project_id="proj_launch",
     )
 
     assert prepared.session_id == "conv_daemon_progress"

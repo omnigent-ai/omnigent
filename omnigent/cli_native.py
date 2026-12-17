@@ -55,6 +55,46 @@ def _late_bound(
     return proxy
 
 
+def _strip_project_name(
+    ctx: click.Context, param: click.Parameter, value: str | None
+) -> str | None:
+    """Trim a ``--project`` name, rejecting a blank one before any side effects."""
+    if value is None:
+        return None
+    if not value.strip():
+        raise click.BadParameter("must not be empty.", ctx=ctx, param=param)
+    return value.strip()
+
+
+_project_option = click.option(
+    "--project",
+    "project_name",
+    default=None,
+    metavar="NAME",
+    callback=_strip_project_name,
+    help="File the new session in this project, creating the project if it doesn't exist.",
+)
+
+
+def _reject_project_with(project_name: str | None, *, resuming: bool, smart_routing: bool) -> None:
+    """
+    Reject ``--project`` on launches that don't create a session here.
+
+    :param project_name: The ``--project`` name, or ``None``.
+    :param resuming: ``True`` when the invocation targets an existing session.
+    :param smart_routing: ``True`` when Smart Routing creates the session.
+    :raises click.UsageError: When *project_name* is set with either.
+    """
+    if project_name is None:
+        return
+    if resuming:
+        raise click.UsageError(
+            "--project files a new session, so it cannot be combined with --resume."
+        )
+    if smart_routing:
+        raise click.UsageError("--project cannot be combined with --smart-routing.")
+
+
 def register_native_commands(cli: click.Group) -> None:
     """Define and register the native coding-agent subcommands on *cli*.
 
@@ -186,6 +226,7 @@ def register_native_commands(cli: click.Group) -> None:
             "you type in the TUI is what gets routed, so this takes no -p."
         ),
     )
+    @_project_option
     @click.argument("claude_args", nargs=-1, type=click.UNPROCESSED)
     @observe_native_startup("claude-native")
     def claude(
@@ -198,6 +239,7 @@ def register_native_commands(cli: click.Group) -> None:
         claude_command: str | None,
         prompt: str | None,
         smart_routing: bool,
+        project_name: str | None,
         claude_args: tuple[str, ...],
     ) -> None:
         # Param docs live in comments — Click uses the docstring for --help.
@@ -210,6 +252,7 @@ def register_native_commands(cli: click.Group) -> None:
         # :param prompt: Optional initial TUI prompt.
         # :param smart_routing: When True, arm Smart Routing for the session so
         #     the first typed message picks the model.
+        # :param project_name: Project to file the new session in.
         # :param claude_args: Pass-through args for ``claude``.
         """Launch Claude Code with Omnigent.
 
@@ -220,6 +263,7 @@ def register_native_commands(cli: click.Group) -> None:
           omnigent claude --resume                  # interactive picker
           omnigent claude --server https://<app>.databricksapps.com
           omnigent claude --smart-routing           # first message picks the model
+          omnigent claude --project "nightly triage"
         """
         _reject_native_on_windows("claude")
         if smart_routing:
@@ -259,6 +303,11 @@ def register_native_commands(cli: click.Group) -> None:
                 or choice.conversation_id is not None
                 or session_id is not None
             )
+        _reject_project_with(
+            project_name,
+            resuming=choice.picker or choice.conversation_id is not None or session_id is not None,
+            smart_routing=smart_routing,
+        )
         startup_profiler.mark("arguments validated")
 
         # Ensure the host daemon (local when ``--server`` is omitted/empty,
@@ -313,6 +362,7 @@ def register_native_commands(cli: click.Group) -> None:
             auto_open_conversation=auto_open_conversation,
             startup_profiler=startup_profiler,
             command=resolved_command,
+            project_name=project_name,
         )
 
     @cli.command(
@@ -369,6 +419,7 @@ def register_native_commands(cli: click.Group) -> None:
             "you type in the TUI is what gets routed, so this takes no -p."
         ),
     )
+    @_project_option
     @click.argument("codex_args", nargs=-1, type=click.UNPROCESSED)
     @observe_native_startup("codex-native")
     def codex(
@@ -378,6 +429,7 @@ def register_native_commands(cli: click.Group) -> None:
         model: str | None,
         prompt: str | None,
         smart_routing: bool,
+        project_name: str | None,
         codex_args: tuple[str, ...],
     ) -> None:
         # Param docs live in comments — Click uses the docstring for --help.
@@ -388,6 +440,7 @@ def register_native_commands(cli: click.Group) -> None:
         # :param prompt: Optional first prompt.
         # :param smart_routing: When True, arm Smart Routing for the session so
         #     the first typed message picks the model.
+        # :param project_name: Project to file the new session in.
         # :param codex_args: Pass-through args for ``codex`` before ``resume``.
         """Launch Codex with Omnigent.
 
@@ -398,6 +451,7 @@ def register_native_commands(cli: click.Group) -> None:
           omnigent codex --resume                  # interactive picker
           omnigent codex --server https://<app>.databricksapps.com
           omnigent codex --smart-routing           # first message picks the model
+          omnigent codex --project "nightly triage"
         """
         _reject_native_on_windows("codex")
         if smart_routing:
@@ -416,6 +470,11 @@ def register_native_commands(cli: click.Group) -> None:
                 or choice.conversation_id is not None
                 or session_id is not None
             )
+        _reject_project_with(
+            project_name,
+            resuming=choice.picker or choice.conversation_id is not None or session_id is not None,
+            smart_routing=smart_routing,
+        )
         _reject_reserved_codex_transport_args(codex_args)
 
         from omnigent.harness_startup_config import resolve_harness_command
@@ -459,6 +518,7 @@ def register_native_commands(cli: click.Group) -> None:
             prompt=prompt,
             auto_open_conversation=auto_open_conversation,
             command=resolved_command,
+            project_name=project_name,
         )
 
     @cli.command(
