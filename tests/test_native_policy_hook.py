@@ -21,43 +21,83 @@ import pytest
 
 from omnigent.native import native_policy_hook
 from omnigent.native.native_policy_hook import (
+    _MAX_ARGUMENT_NESTING_DEPTH,
+    REQUEST_ENCODING_FAILED_ERROR,
     TOOL_FAILED_PAYLOAD_KEY,
     _is_login_redirect_or_unauthorized,
-    decode_json_object_arguments,
     evaluation_response_to_hook_output,
     fail_ask_hook_output,
     fail_closed_hook_output,
     hook_payload_to_evaluation_request,
     post_evaluate_with_retry,
 )
+from tests.native_hook_helpers import route_policy_client_to
 
 # Valid JSON nested deeper than the decoder's recursion limit.
 _DEEPLY_NESTED_JSON = '{"path": ' + "[" * 10_000 + "]" * 10_000 + "}"
 
 
+def _object_nested(levels: int) -> str:
+    return '{"a":' * levels + "1" + "}" * levels
+
+
+_AT_DEPTH_LIMIT_JSON = _object_nested(_MAX_ARGUMENT_NESTING_DEPTH)
+_PAST_DEPTH_LIMIT_JSON = _object_nested(_MAX_ARGUMENT_NESTING_DEPTH + 1)
+
+
 @pytest.mark.parametrize(
-    ("arguments", "expected"),
+    ("tool_input", "expected"),
     [
         ('{"command": "ls"}', {"command": "ls"}),
         ('{"changes": [{"path": "a.py"}]}', {"changes": [{"path": "a.py"}]}),
+        (_AT_DEPTH_LIMIT_JSON, json.loads(_AT_DEPTH_LIMIT_JSON)),
         ("*** Begin Patch\n*** End Patch\n", "*** Begin Patch\n*** End Patch\n"),
-        ('"just a string"', '"just a string"'),
         ('["not", "an", "object"]', '["not", "an", "object"]'),
+        ('"just a string"', '"just a string"'),
+        (_PAST_DEPTH_LIMIT_JSON, _PAST_DEPTH_LIMIT_JSON),
         (_DEEPLY_NESTED_JSON, _DEEPLY_NESTED_JSON),
-        ({"command": "ls"}, {"command": "ls"}),
     ],
     ids=[
         "json-object-decodes",
         "nested-json-object-decodes",
-        "freeform-text-unchanged",
-        "json-string-unchanged",
-        "json-array-unchanged",
-        "deep-nesting-unchanged",
-        "dict-unchanged",
+        "nesting-at-the-limit-decodes",
+        "freeform-text-stays-a-string",
+        "json-array-stays-a-string",
+        "json-string-stays-a-string",
+        "nesting-past-the-limit-stays-a-string",
+        "deep-nesting-stays-a-string",
     ],
 )
-def test_decode_json_object_arguments(arguments: object, expected: object) -> None:
-    assert decode_json_object_arguments(arguments) == expected
+def test_pre_tool_use_decodes_only_bounded_json_object_arguments(
+    tool_input: str, expected: object
+) -> None:
+    """The producer sends a JSON-object argument decoded, and every other input as its text."""
+    request = hook_payload_to_evaluation_request(
+        "PreToolUse", {"tool_name": "apply_patch", "tool_input": tool_input}
+    )
+    assert request is not None
+    assert request["event"]["data"]["arguments"] == expected  # type: ignore[index]
+
+
+def test_an_unencodable_request_body_returns_an_error_without_raising(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A body httpx cannot encode is reported as a failure, never raised to the hook."""
+
+    def never_reached(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("an unencodable body must not reach the transport")
+
+    route_policy_client_to(monkeypatch, never_reached)
+    response, error = post_evaluate_with_retry(
+        "http://127.0.0.1:8787/v1/sessions/conv_x/policies/evaluate",
+        {},
+        {"event": {"data": {"arguments": object()}}},
+        read_timeout=1.0,
+        hook_label="test hook",
+    )
+    assert response is None
+    assert error is not None
+    assert error.startswith(REQUEST_ENCODING_FAILED_ERROR)
 
 
 def test_pre_tool_use_maps_to_phase_tool_call() -> None:
