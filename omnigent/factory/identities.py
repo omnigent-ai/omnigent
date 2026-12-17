@@ -49,7 +49,7 @@ from omnigent.factory.identity_store import (
     reviewer_settings,
 )
 from omnigent.factory.project_settings import factory_settings, validate_reviewers
-from omnigent.factory.role_agents import forget_role_agent, minted_role_agent_id
+from omnigent.factory.role_agents import minted_role_agent_id
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.ticket_store import parse_id
 from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
@@ -321,23 +321,21 @@ def create_identity(
     # Anyone else is refused the key itself by the store.
     if isinstance(agent_id, str) and _owner_in_person(caller):
         require_identity_agent(factory, caller.project, agent_id, name)
+    # A create that fails after the mint keeps the minted agent: it is published
+    # and selectable, so taking it back could pull it from under a chooser.
     minted = None
     if not isinstance(agent_id, str):
         minted = minted_role_agent_id(factory, caller.project, name)
-    try:
-        identity = factory.identities.create_identity(
-            caller.project.id,
-            actor_user_id=caller.principal_id,
-            name=name,
-            instructions=instructions,
-            session_overrides=session_overrides,
-            created_by_session_id=caller.source_session_id,
-            agent_id=agent_id,
-            minted_agent_id=minted,
-        )
-    except Exception:
-        forget_role_agent(factory, caller.project, minted)
-        raise
+    identity = factory.identities.create_identity(
+        caller.project.id,
+        actor_user_id=caller.principal_id,
+        name=name,
+        instructions=instructions,
+        session_overrides=session_overrides,
+        created_by_session_id=caller.source_session_id,
+        agent_id=agent_id,
+        minted_agent_id=minted,
+    )
     return _view(factory, caller, identity)
 
 

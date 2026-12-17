@@ -519,9 +519,15 @@ def copy_agent_bundle(
     redacted_name: str | None = None,
     operator_authored: bool = False,
     cross_user: bool = False,
+    data: bytes | None = None,
 ) -> str:
-    """Store a copy of the bundle at *location* under *new_agent_id*; return its location."""
-    data = _read_bundle_for_copy(artifact_store, location)
+    """Store a copy of the bundle at *location* under *new_agent_id*; return its location.
+
+    *data* supplies the bundle bytes a caller already read, so one read can
+    serve a check made before the copy; the store is still used for the put.
+    """
+    if data is None:
+        data = _read_bundle_for_copy(artifact_store, location)
     if redacted_name is not None:
         data = redacted_agent_bundle(redacted_name, data, operator_authored=operator_authored)
     elif cross_user:

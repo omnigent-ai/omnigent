@@ -951,6 +951,7 @@ class SqlAlchemyProjectIdentityStore:
         instructions: str | None = None,
         session_overrides: Mapping[str, Any] | None = None,
         agent_id: object = UNCHANGED_AGENT,
+        agent_id_if_unset: str | None = None,
     ) -> ProjectIdentity | None:
         """Change the given fields; replace the editable session override overlay.
 
@@ -959,6 +960,11 @@ class SqlAlchemyProjectIdentityStore:
         but never its owner-only overrides. Omitted owner-only keys are preserved
         unless the owner edits in person. The Lead keeps its name.
 
+        *agent_id_if_unset* claims that agent id, inside this write transaction,
+        only while the identity still names none: a Factory mint for a fresh Lead
+        lands this way, and an agent the owner chose while it was minted stands.
+        It is not a person's choice, so it needs no owner-in-person check.
+
         :returns: The identity, or ``None`` when it doesn't exist.
         """
         key = self._key(project_id, identity_id)
@@ -966,6 +972,9 @@ class SqlAlchemyProjectIdentityStore:
             return None
         stored_name = _name(name) if name is not None else None
         stored_instructions = _instructions(instructions) if instructions is not None else None
+        stored_claim = (
+            _agent_reference(agent_id_if_unset) if agent_id_if_unset is not None else None
+        )
         found: list[dict[str, Any]] = []
         if by_agent:
             if stored_name is not None:
@@ -1016,6 +1025,8 @@ class SqlAlchemyProjectIdentityStore:
             if agent_id is not UNCHANGED_AGENT:
                 _require_owner_in_person(project, actor_user_id, by_agent, ["agent_id"], "set")
                 row.agent_id = _agent_reference(agent_id)
+            elif stored_claim is not None and row.agent_id is None:
+                row.agent_id = stored_claim
             if session_overrides is not None:
                 next_overrides = stored_overrides
                 if by_agent or project.user_id != actor_user_id:

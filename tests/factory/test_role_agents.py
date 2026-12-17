@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import threading
 import uuid
+from collections import Counter
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -13,7 +15,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import identities, project_agents
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
-from omnigent.factory.role_agents import MINTED_AGENT_MARKER, mint_lead_agent
+from omnigent.factory.role_agents import MINTED_AGENT_MARKER, is_minted_role_agent, mint_lead_agent
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.runtime.agent_cache import AgentCache
@@ -159,15 +161,25 @@ def test_a_chosen_agent_stays_by_reference(board: Any) -> None:
     assert chosen_id in personal
 
 
-def test_a_failed_create_leaves_no_minted_agent_behind(board: Any) -> None:
-    factory, project_id, agents, _artifacts, _default = board
+def test_a_failed_create_leaves_the_minted_agent_behind(board: Any) -> None:
+    """A published agent is selectable, so a failed create never takes it back."""
+    factory, project_id, agents, _artifacts, default = board
     owner = _caller(factory, project_id)
     first = _role(factory, owner, "PM")
     before = {item.id for item in agents.list_project_agents(OWNER, project_id).data}
     with pytest.raises(OmnigentError) as taken:
         _role(factory, owner, "pm")
     assert taken.value.code == ErrorCode.ALREADY_EXISTS
-    assert {item.id for item in agents.list_project_agents(OWNER, project_id).data} == before
+    # The role wasn't created, but its minted agent stays: someone may already
+    # have found it in the project's list and chosen it.
+    after = {item.id for item in agents.list_project_agents(OWNER, project_id).data}
+    orphaned = after - before
+    assert len(orphaned) == 1
+    assert agents.get_for_factory(next(iter(orphaned))).description is not None
+    personal = {item.id for item in agents.list_user_agents(OWNER).data}
+    assert not orphaned & personal
+    # Nothing else was disturbed.
+    assert agents.get(default) is not None
     assert agents.get(first["agent_id"]) is not None
 
 
@@ -289,3 +301,139 @@ def test_a_fork_of_a_minted_agent_is_the_owners_own(board: Any) -> None:
     identities.delete_identity(factory, owner, other["id"])
     identities.delete_identity(factory, owner, pm["id"])
     assert agents.get(forked.id) is not None
+
+
+class _PausableArtifacts:
+    """An artifact store whose reads of one location wait for a release."""
+
+    def __init__(self, inner: LocalArtifactStore, location: str) -> None:
+        self._inner = inner
+        self._location = location
+        self.waiting = threading.Event()
+        self.gate = threading.Event()
+
+    def get(self, key: str) -> bytes:
+        if key == self._location:
+            self.waiting.set()
+            self.gate.wait()
+        return self._inner.get(key)
+
+    def put(self, key: str, data: bytes) -> None:
+        self._inner.put(key, data)
+
+
+def test_a_lead_claim_yields_to_a_concurrent_choice(board: Any) -> None:
+    """The Lead's mint lands only while no agent was chosen meanwhile."""
+    factory, project_id, agents, artifacts, default = board
+    source = agents.get(default)
+    assert source is not None
+    pausable = _PausableArtifacts(artifacts, source.bundle_location)
+    factory.artifact_store = pausable
+    minting = threading.Thread(
+        target=mint_lead_agent, args=(factory, factory.project(project_id), OWNER)
+    )
+    minting.start()
+    # Wait until the mint is inside its bundle read, past its Lead read.
+    assert pausable.waiting.wait(timeout=30)
+    chosen = _agent(agents, artifacts, "chosen-by-owner")
+    # While the mint waits, the owner picks an agent for the Lead in person.
+    picked = factory.identities.update_identity(
+        project_id, LEAD_IDENTITY_UUID, actor_user_id=OWNER, agent_id=chosen
+    )
+    assert picked is not None and picked.agent_id == chosen
+    pausable.gate.set()
+    minting.join(timeout=30)
+    assert not minting.is_alive()
+
+    lead = factory.identities.get_identity(project_id, LEAD_IDENTITY_UUID)
+    assert lead is not None and lead.agent_id == chosen
+    # The unused mint stays as a retained project agent, out of the owner's list.
+    retained = {
+        agent.id
+        for agent in agents.list_project_agents(OWNER, project_id).data
+        if agent.id != chosen and is_minted_role_agent(agent)
+    }
+    assert len(retained) == 1
+    personal = {agent.id for agent in agents.list_user_agents(OWNER).data}
+    assert not retained & personal
+
+
+class _CountingArtifacts:
+    """An artifact store that counts each location's reads."""
+
+    def __init__(self, inner: LocalArtifactStore) -> None:
+        self._inner = inner
+        self.reads: Counter[str] = Counter()
+
+    def get(self, key: str) -> bytes:
+        self.reads[key] += 1
+        return self._inner.get(key)
+
+    def put(self, key: str, data: bytes) -> None:
+        self._inner.put(key, data)
+
+
+def test_minting_reads_the_default_bundle_once(board: Any) -> None:
+    """One read serves the compatibility check and the copy: creation is a hot path."""
+    factory, project_id, agents, artifacts, default = board
+    recorder = _CountingArtifacts(artifacts)
+    factory.artifact_store = recorder
+    role = _role(factory, _caller(factory, project_id), "PM")
+    assert role["agent_id"] is not None
+    source = agents.get(default)
+    assert source is not None
+    assert recorder.reads[source.bundle_location] == 1
+
+
+def test_a_skillful_operator_default_is_copied(board: Any, db_uri: str) -> None:
+    """Skills, in a default and its sub-agents, don't keep a safe copy from landing."""
+    factory, project_id, agents, artifacts, _default = board
+    default = uuid.uuid4().hex
+    artifacts.put(
+        f"{default}/bundle",
+        bundle_files(
+            {
+                "config.yaml": (
+                    b"spec_version: 1\nname: skillful-default\n"
+                    b"executor:\n  config:\n    harness: claude-native\n"
+                ),
+                "skills/demo/SKILL.md": (
+                    b"---\nname: demo\ndescription: Demo skill.\n---\n\nRun the demo.\n"
+                ),
+                "agents/helper/config.yaml": (
+                    b"spec_version: 1\nname: helper\n"
+                    b"executor:\n  config:\n    harness: claude-native\n"
+                ),
+                "agents/helper/skills/nested/SKILL.md": (
+                    b"---\nname: nested\ndescription: Nested skill.\n---\n\nHelp inside.\n"
+                ),
+            }
+        ),
+    )
+    agents.create(default, "skillful-default", f"{default}/bundle")
+    updated = SqlAlchemyProjectStore(db_uri).update(
+        project_id, user_id=OWNER, config={"agent_id": default}
+    )
+    assert updated is not None
+
+    role = _role(factory, _caller(factory, project_id), "PM")
+    identity = factory.identities.get_identity(project_id, role["id"])
+    assert identity is not None and identity.agent_id is not None
+    copied = agents.get_for_factory(identity.agent_id)
+    assert copied is not None
+    spec = factory.agent_cache.load_spec(copied.id, copied.bundle_location)
+    assert [skill.name for skill in spec.skills] == ["demo"]
+    assert [skill.name for skill in spec.sub_agents[0].skills] == ["nested"]
+    # The copy carries the same skills, in the default and its sub-agent, that
+    # the operator default does. (Each load roots its skills at its own
+    # extraction directory, so directories are not compared across loads; the
+    # mint itself compares both provenances over one extraction.)
+    source = agents.get(default)
+    assert source is not None
+    source_spec = factory.agent_cache.load_spec(source.id, source.bundle_location, expand_env=True)
+
+    def carried(agent_spec: Any) -> list[tuple[str, str, str]]:
+        return [(s.name, s.description, s.content) for s in agent_spec.skills]
+
+    assert carried(spec) == carried(source_spec)
+    assert carried(spec.sub_agents[0]) == carried(source_spec.sub_agents[0])
