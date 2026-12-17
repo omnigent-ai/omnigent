@@ -1617,6 +1617,40 @@ def test_a_create_whose_metadata_write_fails_does_not_leave_its_conversation(
         assert _count(conv_db, "conversation_labels") == 0
 
 
+def test_a_create_whose_metadata_commits_before_failing_keeps_both_rows_deletable(
+    omnigent_db: Path,
+    conv_db: Path,
+    store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A metadata write that committed but then failed (a lost acknowledgement) isn't undone."""
+    from omnigent.stores.conversation_store import (
+        ConversationCreateIncompleteError,
+        sqlalchemy_store,
+    )
+
+    real = sqlalchemy_store.run_write_transaction
+
+    def faulty(session_maker: Any, label: str, work: Any) -> Any:
+        result = real(session_maker, label, work)
+        if label == "insert_conversation_metadata":
+            raise ConnectionError(f"connection lost after {label} committed")
+        return result
+
+    monkeypatch.setattr(sqlalchemy_store, "run_write_transaction", faulty)
+    with pytest.raises(ConversationCreateIncompleteError) as caught:
+        store.create_conversation(title="t", labels={"k": "v"})
+    monkeypatch.setattr(sqlalchemy_store, "run_write_transaction", real)
+    assert "insert_conversation_metadata" in str(caught.value.__cause__)
+    # Neither row is orphaned: the conversation keeps its metadata.
+    assert _count(conv_db, "conversations") == 1
+    assert _count(omnigent_db, "omnigent_conversation_metadata") == 1
+    [conv_id] = _col(conv_db, "conversations", "id")
+    assert asyncio.run(store.delete_conversation(conv_id))
+    assert _count(conv_db, "conversations") == 0
+    assert _count(omnigent_db, "omnigent_conversation_metadata") == 0
+
+
 def test_a_caller_named_create_whose_metadata_write_fails_keeps_its_conversation(
     conv_db: Path, store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
