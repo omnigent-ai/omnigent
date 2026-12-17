@@ -5,10 +5,11 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from omnigent.runtime.routing_settings import RoutingSettings
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from omnigent.runtime.routing_settings import RoutingSettings
     from omnigent.server.routing_backend import RoutingBackends
     from omnigent.server.smart_routing import RoutingClient
     from omnigent.spec.types import LLMConfig, PolicySpec
@@ -17,13 +18,10 @@ if TYPE_CHECKING:
 def _default_routing_settings() -> RoutingSettings:
     """Build the default :class:`RoutingSettings`.
 
-    Sourced from the import-light routing_settings module, not
-    omnigent.server.smart_routing: this factory runs on the runner's event
-    loop at session init, and the server module would pull ``omnigent.db``
-    (SQLAlchemy) into runner processes.
+    Read from the import-light routing_settings module, not
+    omnigent.server.smart_routing: importing the server module here would
+    pull ``omnigent.db`` (SQLAlchemy) into runner processes at session init.
     """
-    from omnigent.runtime.routing_settings import RoutingSettings
-
     return RoutingSettings()
 
 
