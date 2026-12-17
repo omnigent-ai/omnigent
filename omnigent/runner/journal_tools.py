@@ -70,6 +70,8 @@ class _ServerFeatures:
     features: dict[str, bool]
     stale: bool = False
     fetched_at: float = field(default_factory=time.monotonic)
+    # Unlike fetched_at, this is not renewed by partial feature stamps.
+    full_read_at: float | None = None
     # When a read for a caller that spaces out retries last failed.
     failed_at: float | None = None
 
@@ -168,7 +170,7 @@ async def server_features_all_on(
         if isinstance(answered, dict)
         else {}
     )
-    _server_features[server_client] = _ServerFeatures(flags)
+    _server_features[server_client] = _ServerFeatures(flags, full_read_at=time.monotonic())
     return all(flags.get(feature) is True for feature in features)
 
 
@@ -180,6 +182,8 @@ def _read_failed(
     keep: bool,
     space: float | None,
 ) -> bool:
+    if cached is not None:
+        cached.full_read_at = None
     if space is not None:
         # Marked stale too when nothing was cached, so other callers still read at once.
         entry = cached if cached is not None else _ServerFeatures({}, stale=True)
@@ -216,11 +220,20 @@ async def server_session_triggers_enabled(server_client: httpx.AsyncClient | Non
     read_at = _session_triggers_read_at.get(server_client)
     due = read_at is None or now - read_at >= _SESSION_TRIGGERS_RECHECK_S
     cached = _server_features.get(server_client)
-    if due and cached is not None:
+    full_read_at = cached.full_read_at if cached is not None else None
+    recent_full_read = (
+        cached is not None
+        and not cached.stale
+        and full_read_at is not None
+        and now - full_read_at < _SESSION_TRIGGERS_RECHECK_S
+    )
+    if due and cached is not None and not recent_full_read:
         cached.stale = True
     enabled = await server_feature_enabled(server_client, "session_triggers")
     if due:
-        _session_triggers_read_at[server_client] = now
+        _session_triggers_read_at[server_client] = (
+            full_read_at if recent_full_read and full_read_at is not None else now
+        )
     return enabled
 
 

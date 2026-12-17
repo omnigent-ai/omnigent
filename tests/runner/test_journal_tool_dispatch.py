@@ -123,6 +123,119 @@ async def test_workflow_tool_advertisement_follows_the_server_not_the_host(
     assert "sys_session_list" in names
 
 
+@pytest.mark.parametrize("trigger_enabled", [False, True])
+@pytest.mark.parametrize("delay", [0, 59])
+async def test_session_triggers_reuse_a_recent_full_feature_read(
+    monkeypatch: pytest.MonkeyPatch, trigger_enabled: bool, delay: int
+) -> None:
+    clock = [1_000.0]
+    monkeypatch.setattr(journal_tools.time, "monotonic", lambda: clock[0])
+    features = {"workflows": True, "session_triggers": trigger_enabled}
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        assert request.url.path == "/v1/info"
+        return httpx.Response(200, json={"features": dict(features)})
+
+    async with _client(respond) as client:
+        assert await server_workflows_enabled(client) is True
+        clock[0] += delay
+        assert await server_session_triggers_enabled(client) is trigger_enabled
+        assert len(requests) == 1
+        features["session_triggers"] = not trigger_enabled
+        clock[0] += 60 - delay
+        assert await server_session_triggers_enabled(client) is not trigger_enabled
+        assert len(requests) == 2
+
+
+async def test_unrelated_feature_stamp_does_not_refresh_a_full_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [1_000.0]
+    monkeypatch.setattr(journal_tools.time, "monotonic", lambda: clock[0])
+    answers = iter([{"workflows": True}, {"workflows": True, "session_triggers": True}])
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"features": next(answers)})
+
+    async with _client(respond) as client:
+        assert await server_workflows_enabled(client) is True
+        clock[0] += 61
+        record_server_features(client, {"workflows": True})
+        assert await server_session_triggers_enabled(client) is True
+        assert len(requests) == 2
+
+
+async def test_recent_full_feature_read_is_not_used_after_invalidation() -> None:
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"features": {"workflows": True}})
+
+    async with _client(respond) as client:
+        assert await server_workflows_enabled(client) is True
+        invalidate_server_features(client)
+        assert await server_session_triggers_enabled(client) is False
+        assert len(requests) == 2
+
+
+async def test_failed_session_trigger_refresh_keeps_and_retries_the_last_answer() -> None:
+    responses = iter(
+        [
+            httpx.Response(200, json={"features": {"session_triggers": True}}),
+            httpx.Response(503),
+            httpx.Response(200, json={"features": {"session_triggers": False}}),
+        ]
+    )
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return next(responses)
+
+    assert await server_session_triggers_enabled(None) is False
+    async with _client(respond) as client:
+        assert await server_session_triggers_enabled(client) is True
+        invalidate_server_features(client)
+        assert await server_session_triggers_enabled(client) is True
+        assert await server_session_triggers_enabled(client) is False
+        assert len(requests) == 3
+
+
+@pytest.mark.parametrize("retry_failed_after_s", [None, 60.0])
+async def test_session_triggers_retry_after_a_feature_read_fails(
+    retry_failed_after_s: float | None,
+) -> None:
+    responses = iter(
+        [
+            httpx.Response(200, json={"features": {"workflows": True, "session_triggers": True}}),
+            httpx.Response(503),
+            httpx.Response(200, json={"features": {"workflows": True, "session_triggers": False}}),
+        ]
+    )
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return next(responses)
+
+    async with _client(respond) as client:
+        assert await server_workflows_enabled(client) is True
+        assert not await server_features_all_on(
+            client,
+            ("workflows",),
+            keep_last_on_failure=False,
+            retry_failed_after_s=retry_failed_after_s,
+            recheck_on_after_s=0,
+        )
+        assert await server_session_triggers_enabled(client) is False
+        assert len(requests) == 3
+
+
 async def test_the_session_triggers_answer_follows_a_live_flag_change(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
