@@ -29,11 +29,16 @@ class SysSessionMessageTool(Tool):
             "Send a message to another session the user owns or that was shared directly "
             "with them with edit access or higher. Use it only when the user "
             "explicitly asks, directly or in their instructions. For your own subagents, "
-            "use sys_session_send. The receiver sees it as a user message from your "
-            "session ID, so make it self-contained. Replies are not forwarded; read them "
-            "with sys_session_get_history. `queued` means accepted, not run. Never resend "
-            "an uncertain delivery automatically. An associated Slack automation manager "
-            "may use lead (or orchestrator) to message its project's live router."
+            "use sys_session_send. The server delivers it as a user message labeled with "
+            "your session ID, so make it self-contained. Replies are not forwarded; read "
+            "them with sys_session_get_history, or if you need an answer back, explicitly "
+            "ask the receiver in the message to reply with sys_session_message (omit "
+            "reply requests on FYIs, final replies, and one-way forwards to avoid "
+            "ping-pong loops). A receiver's sys_session_message call may require "
+            "native approval, so an unattended receiver without pre-approval may stop "
+            "on a prompt. `queued` means accepted, not run. Never resend an uncertain "
+            "delivery automatically. An associated Slack automation manager may use lead "
+            "(or orchestrator) to message its project's live router."
         )
 
     def get_schema(self) -> dict[str, Any]:

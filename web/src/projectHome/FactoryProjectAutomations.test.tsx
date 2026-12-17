@@ -16,6 +16,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { showToast } from "@/components/ui/toast";
+import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
 import * as api from "@/lib/scheduledTasksApi";
@@ -122,16 +123,18 @@ function renderPanel({
   return render(
     <QueryClientProvider client={client}>
       <CapabilitiesProvider info={info}>
-        <MemoryRouter initialEntries={["/projects/Payments"]}>
-          <FactoryProjectAutomations
-            projectId={PROJECT_ID}
-            projectName="Payments"
-            owner={owner}
-            focusOnOpen={false}
-            onClose={() => {}}
-          />
-          <LocationProbe />
-        </MemoryRouter>
+        <TooltipProvider>
+          <MemoryRouter initialEntries={["/projects/Payments"]}>
+            <FactoryProjectAutomations
+              projectId={PROJECT_ID}
+              projectName="Payments"
+              owner={owner}
+              focusOnOpen={false}
+              onClose={() => {}}
+            />
+            <LocationProbe />
+          </MemoryRouter>
+        </TooltipProvider>
       </CapabilitiesProvider>
     </QueryClientProvider>,
   );
@@ -287,10 +290,10 @@ describe("FactoryProjectAutomations", () => {
       ),
     ).toEqual(["Open First", "Open Second", "Open Third"]);
     expect(vi.mocked(api.listSharedScheduledTasks).mock.calls).toEqual([
-      [null],
-      ["cursor_1"],
-      ["cursor_2"],
-      ["cursor_3"],
+      [null, expect.any(AbortSignal)],
+      ["cursor_1", expect.any(AbortSignal)],
+      ["cursor_2", expect.any(AbortSignal)],
+      ["cursor_3", expect.any(AbortSignal)],
     ]);
   });
 
@@ -312,7 +315,10 @@ describe("FactoryProjectAutomations", () => {
     expect(screen.queryByText("No automations are filed in this project yet.")).toBeNull();
     // A failed page stops the reading until Try again, rather than retrying on its own.
     await act(() => Promise.resolve());
-    expect(vi.mocked(api.listSharedScheduledTasks).mock.calls).toEqual([[null], ["cursor_1"]]);
+    expect(vi.mocked(api.listSharedScheduledTasks).mock.calls).toEqual([
+      [null, expect.any(AbortSignal)],
+      ["cursor_1", expect.any(AbortSignal)],
+    ]);
     fireEvent.click(within(alert).getByRole("button", { name: "Try again" }));
     expect(await screen.findByRole("button", { name: "Open Second" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Open First" })).toBeInTheDocument();

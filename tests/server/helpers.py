@@ -14,6 +14,7 @@ from typing import Any, ClassVar
 
 import click
 import httpx
+import pytest
 import yaml
 from asgiref.testing import ApplicationCommunicator
 from fastapi import FastAPI
@@ -1450,3 +1451,30 @@ def install_recording_runner(
 
     monkeypatch.setattr("omnigent.server.routes.sessions._get_runner_client", get_runner_client)
     return runner
+
+
+def record_calling_threads(
+    monkeypatch: pytest.MonkeyPatch,
+    target: object,
+    *method_names: str,
+) -> list[int]:
+    """Wrap instance methods so every call records the thread it runs on.
+
+    Lets a test assert that a store or artifact call made from an async handler ran
+    off the event loop thread, e.g. ``assert loop_thread not in recorded``.
+
+    :param monkeypatch: Pytest fixture that restores the original methods after the test.
+    :param target: The store instance whose methods are wrapped.
+    :param method_names: Names of the methods to record, e.g. ``"list"``.
+    :returns: The list the wrappers append thread identifiers to, in call order.
+    """
+    calling_threads: list[int] = []
+    for method_name in method_names:
+        real_method = getattr(target, method_name)
+
+        def recording(*args: Any, _real: Callable[..., Any] = real_method, **kwargs: Any) -> Any:
+            calling_threads.append(threading.get_ident())
+            return _real(*args, **kwargs)
+
+        monkeypatch.setattr(target, method_name, recording)
+    return calling_threads

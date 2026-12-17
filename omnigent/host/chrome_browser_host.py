@@ -46,6 +46,7 @@ from omnigent.runner.chrome_browser_state import (
     CHROME_BROWSER_STATE_FILE_ENV,
     ChromeBrowserState,
     chrome_browser_dir,
+    read_state,
     state_file_path,
     update_state,
 )
@@ -657,7 +658,8 @@ class ChromeBrowserHost:
         runner that last showed its tabs, such as one ``/clear`` continued it on.
         Pop-ups an ended session's tabs opened while nobody watched close too.
         Each tab stays unclaimable until Chrome confirms its close; one that
-        fails stays queued and is retried on the next stop.
+        fails stays queued and is retried on the next stop. The tabs close even
+        when the state file can't be written: nothing would close them later.
 
         :param runner_id: The stopped runner.
         :param launches: Session id -> the runner launched for it last, among the
@@ -688,7 +690,15 @@ class ChromeBrowserHost:
                         progressed = True
             closing.extend(state.closing_tabs)
 
-        await asyncio.to_thread(update_state, self._state_file, mark)
+        try:
+            await asyncio.to_thread(update_state, self._state_file, mark)
+        except Exception:  # The tabs still close, from the file as it reads now.
+            _logger.warning(
+                "Could not record the stopped session's Chrome tabs; closing them anyway",
+                exc_info=True,
+            )
+            closing.clear()
+            mark(await asyncio.to_thread(read_state, self._state_file))
         if not closing or self._port is None:
             return
         closed = await self._close_targets(closing)
@@ -696,7 +706,10 @@ class ChromeBrowserHost:
         def forget(state: ChromeBrowserState) -> None:
             state.closing_tabs = [tab for tab in state.closing_tabs if tab not in closed]
 
-        await asyncio.to_thread(update_state, self._state_file, forget)
+        try:
+            await asyncio.to_thread(update_state, self._state_file, forget)
+        except Exception:  # A session's next claim drops tabs Chrome no longer has.
+            _logger.warning("Could not record the closed Chrome tabs", exc_info=True)
 
     async def _list_pages(self) -> list[Mapping[str, object]]:
         """Chrome's pages with their openers; empty when Chrome doesn't answer."""

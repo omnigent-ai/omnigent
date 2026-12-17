@@ -371,6 +371,7 @@ async def _settled(
     inputs: ManagedStartupInputs, session_id: str, sent: Sequence[str] = ()
 ) -> None:
     with _input_wait(inputs, session_id, sent):
+        # A stopped drain may need its five-second receipt check before it exits.
         await poll_until_async(lambda: not inputs._drains, timeout_s=DELIVERY_TIMEOUT_S)
 
 

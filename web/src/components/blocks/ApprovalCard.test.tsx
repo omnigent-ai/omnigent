@@ -69,6 +69,31 @@ describe("ApprovalCard — binary approve/reject", () => {
     expect(screen.queryByTestId("approval-card-options")).toBeNull();
   });
 
+  it("keeps pending approvals visible but non-actionable in read-only sessions", () => {
+    const onSubmit = vi.fn();
+    render(
+      <ApprovalCard
+        elicitationId="elic_read_only"
+        message="Approve running rm -rf /tmp/cache?"
+        phase="tool_call"
+        policyName="approve_shell_commands"
+        contentPreview="rm -rf /tmp/cache"
+        requestedSchema={{}}
+        status="pending"
+        response={null}
+        readOnly
+        onSubmit={onSubmit}
+      />,
+    );
+
+    expect(screen.getByText("Approve running rm -rf /tmp/cache?")).toBeInTheDocument();
+    expect(
+      screen.getByText("This session is read only, so this request can't be answered here."),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("button")).toBeNull();
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
+
   describe("the approve chord in the Approve button tooltip", () => {
     const pending = (elicitationId: string, requestedSchema: object = {}) => ({
       type: "elicitation",
@@ -875,6 +900,271 @@ describe("ApprovalCard — Codex MCP persistence choices", () => {
     expect(submitSpy).toHaveBeenLastCalledWith("elic_codex_mcp", "accept", undefined, {
       persist: "always",
     });
+  });
+});
+
+describe("ApprovalCard — Claude MCP URL consent", () => {
+  it.each(
+    [
+      ["Allow link", "accept"],
+      ["Decline", "decline"],
+      ["Cancel", "cancel"],
+    ].flatMap(([label, action]) =>
+      ["claude_native_mcp_elicitation", "claude_sdk_mcp_elicitation"].map((policyName) => [
+        label,
+        action,
+        policyName,
+      ]),
+    ),
+  )("sends %s as %s without opening the URL for %s", (label, action, policyName) => {
+    const submit = vi.fn();
+    render(
+      <ApprovalCard
+        elicitationId="elic_url"
+        message="Authorize the fixture"
+        phase="mcp_elicitation"
+        policyName={policyName}
+        contentPreview=""
+        requestedSchema={{}}
+        url="https://example.com/authorize"
+        status="pending"
+        response={null}
+        onSubmit={submit}
+      />,
+    );
+    const link = screen.getByRole("link", { name: /open approval page/i });
+    expect(link).toHaveAttribute("href", "https://example.com/authorize");
+    fireEvent.click(screen.getByRole("button", { name: label }));
+    expect(submit).toHaveBeenCalledWith("elic_url", action);
+  });
+
+  it("does not alter other external URL cards", () => {
+    render(
+      <ApprovalCard
+        elicitationId="elic_other"
+        message="Authorize"
+        phase="mcp_elicitation"
+        policyName="other"
+        contentPreview=""
+        requestedSchema={{}}
+        url="https://example.com/authorize"
+        status="pending"
+        response={null}
+      />,
+    );
+    expect(screen.getByRole("link", { name: /open approval page/i })).toBeDefined();
+    expect(screen.queryByRole("button", { name: "Allow link" })).toBeNull();
+  });
+});
+
+describe("ApprovalCard — MCP multi-select", () => {
+  it.each([
+    [{ type: "string", enum: ["basic", "pro"] }, [], {}],
+    [{ type: "string", enum: ["basic", "pro"], default: "pro" }, ["answer"], { answer: "pro" }],
+  ])("preserves optional and default single-choice answers", (answer, required, expected) => {
+    const submit = vi.fn();
+    render(
+      <ApprovalCard
+        elicitationId="elic_single"
+        message="Choose"
+        phase="mcp_elicitation"
+        policyName="claude_native_mcp_elicitation"
+        contentPreview=""
+        requestedSchema={{ type: "object", properties: { answer }, required }}
+        status="pending"
+        response={null}
+        onSubmit={submit}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Submit" }));
+    expect(submit).toHaveBeenCalledWith("elic_single", "accept", expected);
+  });
+
+  it("lets an optional choice be cleared without sending it", () => {
+    const submit = vi.fn();
+    render(
+      <ApprovalCard
+        elicitationId="elic_optional"
+        message="Choose"
+        phase="mcp_elicitation"
+        policyName="claude_native_mcp_elicitation"
+        contentPreview=""
+        requestedSchema={{
+          type: "object",
+          properties: {
+            note: { type: "string", default: "ready" },
+            tier: { type: "string", enum: ["basic", "pro"] },
+          },
+        }}
+        status="pending"
+        response={null}
+        onSubmit={submit}
+      />,
+    );
+    const tier = screen.getByRole("combobox", { name: "tier" });
+    fireEvent.change(tier, { target: { value: "value:pro" } });
+    fireEvent.change(tier, { target: { value: "" } });
+    const button = screen.getByRole("button", { name: "Submit" });
+    expect(button).not.toBeDisabled();
+    fireEvent.click(button);
+    expect(submit).toHaveBeenCalledWith("elic_optional", "accept", { note: "ready" });
+  });
+
+  it.each([
+    {
+      type: "string",
+      oneOf: [
+        { const: "", title: "Empty" },
+        { const: "a", title: "A" },
+      ],
+      default: "",
+    },
+    { type: "string", enum: ["", "a"], default: "" },
+  ])("distinguishes the empty string choice from the placeholder", (answer) => {
+    const submit = vi.fn();
+    render(
+      <ApprovalCard
+        elicitationId="elic_empty"
+        message="Choose"
+        phase="mcp_elicitation"
+        policyName="claude_native_mcp_elicitation"
+        contentPreview=""
+        requestedSchema={{ type: "object", properties: { answer }, required: ["answer"] }}
+        status="pending"
+        response={null}
+        onSubmit={submit}
+      />,
+    );
+    expect(screen.getByRole("combobox", { name: /answer/i })).toHaveValue("value:");
+    fireEvent.click(screen.getByRole("button", { name: "Submit" }));
+    expect(submit).toHaveBeenCalledWith("elic_empty", "accept", { answer: "" });
+  });
+
+  it("submits the selected values as an array", () => {
+    const submit = vi.fn();
+    render(
+      <ApprovalCard
+        elicitationId="elic_multi"
+        message="Choose channels"
+        phase="mcp_elicitation"
+        policyName="claude_native_mcp_elicitation"
+        contentPreview=""
+        requestedSchema={{
+          type: "object",
+          properties: {
+            channels: {
+              type: "array",
+              items: { type: "string", enum: ["alpha", "beta", "gamma"] },
+              minItems: 1,
+            },
+          },
+          required: ["channels"],
+        }}
+        status="pending"
+        response={null}
+        onSubmit={submit}
+      />,
+    );
+    const button = screen.getByRole("button", { name: "Submit" });
+    expect(button).toBeDisabled();
+    fireEvent.click(screen.getByRole("checkbox", { name: "alpha" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "gamma" }));
+    fireEvent.click(button);
+    expect(submit).toHaveBeenCalledWith("elic_multi", "accept", { channels: ["alpha", "gamma"] });
+  });
+
+  it("sends a declared empty-string default and false / zero defaults", () => {
+    const submit = vi.fn();
+    render(
+      <ApprovalCard
+        elicitationId="elic_defaults"
+        message="Confirm values"
+        phase="mcp_elicitation"
+        policyName="claude_native_mcp_elicitation"
+        contentPreview=""
+        requestedSchema={{
+          type: "object",
+          properties: {
+            note: { type: "string", default: "" },
+            count: { type: "integer", default: 0 },
+            notify: { type: "boolean", default: false },
+          },
+          required: ["note", "count", "notify"],
+        }}
+        status="pending"
+        response={null}
+        onSubmit={submit}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Submit" }));
+    expect(submit).toHaveBeenCalledWith("elic_defaults", "accept", {
+      note: "",
+      count: 0,
+      notify: false,
+    });
+  });
+
+  it("shows titled MCP options and sends their constants", () => {
+    const submit = vi.fn();
+    render(
+      <ApprovalCard
+        elicitationId="elic_titled"
+        message="Choose"
+        phase="mcp_elicitation"
+        policyName="claude_native_mcp_elicitation"
+        contentPreview=""
+        requestedSchema={{
+          type: "object",
+          properties: {
+            tier: {
+              type: "string",
+              oneOf: [
+                { const: "basic", title: "Basic" },
+                { const: "pro", title: "Professional" },
+              ],
+            },
+            channels: {
+              type: "array",
+              items: {
+                anyOf: [
+                  { const: "a", title: "Alpha" },
+                  { const: "b", title: "Beta" },
+                ],
+              },
+            },
+          },
+          required: ["tier", "channels"],
+        }}
+        status="pending"
+        response={null}
+        onSubmit={submit}
+      />,
+    );
+    fireEvent.change(screen.getByRole("combobox", { name: /tier/i }), {
+      target: { value: "value:pro" },
+    });
+    fireEvent.click(screen.getByRole("checkbox", { name: "Beta" }));
+    fireEvent.click(screen.getByRole("button", { name: "Submit" }));
+    expect(submit).toHaveBeenCalledWith("elic_titled", "accept", { tier: "pro", channels: ["b"] });
+  });
+
+  it("shows legacy enum labels when answer is the only field", () => {
+    render(
+      <ApprovalCard
+        elicitationId="elic_legacy"
+        message="Choose"
+        phase="mcp_elicitation"
+        policyName="claude_native_mcp_elicitation"
+        contentPreview=""
+        requestedSchema={{
+          type: "object",
+          properties: { answer: { type: "string", enum: ["b"], enumNames: ["Beta"] } },
+        }}
+        status="pending"
+        response={null}
+      />,
+    );
+    expect(screen.getByRole("option", { name: "Beta" })).toHaveValue("value:b");
   });
 });
 
@@ -2816,6 +3106,24 @@ describe("Kiro approval delivery", () => {
       native_delivery_attempt: "reject-attempt",
     });
   });
+
+  it("offers no retry in a read-only session", () => {
+    render(
+      <MemoryRouter>
+        <TooltipProvider>
+          <ApprovalCard
+            {...props}
+            onSubmit={vi.fn()}
+            readOnly
+            nativeDelivery={{ state: "unconfirmed", attempt: "second", action: "accept" }}
+          />
+        </TooltipProvider>
+      </MemoryRouter>,
+    );
+    expect(screen.getByText(/previous attempt may still be pending/)).toBeVisible();
+    expect(screen.getByText(/this request can't be answered here/)).toBeVisible();
+    expect(screen.queryByRole("button", { name: /retry/i })).not.toBeInTheDocument();
+  });
 });
 
 describe("question custom selection and editing", () => {
@@ -2914,7 +3222,9 @@ describe("ApprovalCard — answers that didn't reach the server", () => {
 
     expect(screen.getByText(/Approve running rm -rf/)).toBeInTheDocument();
     expect(screen.getByText("rm -rf /tmp/cache")).toBeInTheDocument();
-    expect(screen.getByText("Waiting for an editor.")).toBeInTheDocument();
+    expect(
+      screen.getByText("Only people with edit access can answer this request."),
+    ).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /approve/i })).toBeNull();
     expect(screen.queryByRole("button", { name: /reject/i })).toBeNull();
   });
@@ -2935,7 +3245,9 @@ describe("ApprovalCard — answers that didn't reach the server", () => {
     expect(within(questions).getByText("Vue")).toBeInTheDocument();
     expect(screen.queryByRole("radio")).toBeNull();
     expect(screen.queryByRole("button", { name: /submit|cancel/i })).toBeNull();
-    expect(screen.getByText("Waiting for an editor.")).toBeInTheDocument();
+    expect(
+      screen.getByText("Only people with edit access can answer this request."),
+    ).toBeInTheDocument();
   });
 
   it("says a send failed offline and resends the same verdict on Retry", () => {
@@ -2967,7 +3279,9 @@ describe("ApprovalCard — answers that didn't reach the server", () => {
 
     expect(screen.getByText(/Approve running rm -rf/)).toBeInTheDocument();
     expect(screen.getByText("rm -rf /tmp/cache")).toBeInTheDocument();
-    expect(screen.getByText("Waiting for an editor.")).toBeInTheDocument();
+    expect(
+      screen.getByText("Only people with edit access can answer this request."),
+    ).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
     expect(screen.queryByRole("button", { name: /approve/i })).toBeNull();
   });
@@ -3022,7 +3336,9 @@ describe("ApprovalCard — unconfirmed native delivery and answers that didn't r
     render(nativeCard({ answerable: false }));
 
     expect(screen.getByText(/Approve running rm -rf/)).toBeInTheDocument();
-    expect(screen.getByText("Waiting for an editor.")).toBeInTheDocument();
+    expect(
+      screen.getByText("Only people with edit access can answer this request."),
+    ).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /retry sending/i })).toBeNull();
   });
 
@@ -3031,7 +3347,9 @@ describe("ApprovalCard — unconfirmed native delivery and answers that didn't r
       nativeCard({ onSubmit: vi.fn(), sendFailure: { reason: "forbidden", action: "accept" } }),
     );
 
-    expect(screen.getByText("Waiting for an editor.")).toBeInTheDocument();
+    expect(
+      screen.getByText("Only people with edit access can answer this request."),
+    ).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /retry/i })).toBeNull();
   });
 

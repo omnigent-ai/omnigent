@@ -78,6 +78,7 @@ from omnigent.models.pi_model_compatibility import (
     pi_generic_model_json_entry,
     pi_model_is_reasoning,
     pi_model_json_entry,
+    pi_model_with_level_map,
     pi_model_with_thinking_defaults,
     unsupported_in_pi,
 )
@@ -1051,6 +1052,7 @@ def _build_models_json(
                     and model_catalog.model_family_token(model) == "claude"
                 ):
                     model_entry["reasoning"] = True
+            model_entry = pi_model_with_level_map(model_entry)
             if provider["api"] == "anthropic-messages":
                 model_entry = pi_model_with_thinking_defaults(model_entry)
             entry = dict(model_entry)
@@ -3164,13 +3166,21 @@ class PiExecutor(Executor):
         }
         if images:
             command["images"] = images
+        # Consume the pending interrupt before awaiting the write: the prompt
+        # above already carries its marker, and an ``interrupt_session()`` that
+        # lands while the write is parked on a full pipe sets the flag for
+        # *this* turn, so clearing it afterwards would erase that request.
+        consumed_abort = state is not None and state.abort_requested
+        if state is not None:
+            state.abort_requested = False
         try:
             await rpc.send_command(command)
         except Exception as exc:  # noqa: BLE001 — executor boundary surfaces prompt-send errors as ExecutorError
+            if state is not None and consumed_abort:
+                # The prompt never reached Pi, so its marker is still owed.
+                state.abort_requested = True
             yield ExecutorError(message=f"Failed to send prompt to Pi: {exc}")
             return
-        if state is not None:
-            state.abort_requested = False
 
         # Read events until the turn boundary: ``agent_settled`` on pi >= 0.80.4,
         # where one prompt may span several ``agent_end`` runs (retry, compaction,

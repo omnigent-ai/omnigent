@@ -23,7 +23,12 @@ identity/share pages; edits remain in the existing dialogs.
   instructions; Stages shows the stages/review stage; Who approves what shows
   configured ticket kinds, start guidance, landing profiles and team routing.
   Ownership & access shows the caller's access and permitted sharing details;
-  Advanced holds Session defaults. Rules does not infer effective sign-off policy
+  Advanced holds Session defaults: Managers pick Default model and Default effort
+  from dropdowns filled from the project agent's model list and its supported
+  levels, or every level when those aren't known. A saved value the lists lack
+  still shows. With no model list available to the viewer, the model dropdown
+  says so and offers only Agent default and the saved model.
+  Rules does not infer effective sign-off policy
   or product approvers; unsupported fields are explicitly unavailable.
   Invalid stored work rules are shown as needing owner repair, separately from an
   older server that does not return work rules.
@@ -67,7 +72,8 @@ identity/share pages; edits remain in the existing dialogs.
 ## How to get to it (user POV)
 
 Open an enabled Factory project and select Rules. Choose a section in Rules'
-navigation, or use Copy URL in Ownership & access to share that section.
+navigation, or use Copy URL in Ownership & access to share that section. A role's
+**Edit** on the Lead's team card in chat opens that role in Agent teams.
 An authorized Edit link opens the existing dialog. Switch views with an
 unsent ticket comment or chat message, then return: the open panel and draft remain.
 Use ticket search in the board controls row to return to matching tickets on Board.

@@ -1,4 +1,4 @@
-import { useQuery } from "@tanstack/react-query";
+import { queryOptions, useQuery } from "@tanstack/react-query";
 import { useProjects } from "@/hooks/useConversations";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -11,6 +11,7 @@ import {
 } from "@/lib/factoryApi";
 import { useSearchParams } from "@/lib/routing";
 import { PROJECT_ID_PARAM } from "./projectHomeNavigation";
+import { isLastingRefusal } from "@/lib/queryRetry";
 import { ApiError } from "@/lib/sessionsApi";
 import { dropDraftsOnRefusal, factoryDraftSender } from "./factoryTicketDrafts";
 
@@ -58,6 +59,19 @@ export async function findSharedProject(
   if (cursors.has(page.next_cursor)) throw new Error("Shared project paging did not advance");
   cursors.add(page.next_cursor);
   return findSharedProject(projectName, page.next_cursor, cursors, projectId);
+}
+
+/**
+ * The shared-project lookup by name. Every observer of it uses these options, so a refetch
+ * that one of them drives never retries and always runs the real lookup.
+ */
+export function sharedProjectLookupOptions(projectName: string) {
+  return queryOptions({
+    queryKey: [...FACTORY_SHARED_PROJECT_KEY, projectName],
+    queryFn: () => findSharedProject(projectName),
+    retry: false,
+    staleTime: 30_000,
+  });
 }
 
 /**
@@ -113,13 +127,7 @@ export function useFactoryProject(projectName: string): {
   const ownId = ownerFeatureOn ? (ownProject?.id ?? null) : null;
   const lookShared =
     featureOn && !requestedId && projects.data !== undefined && ownProject === undefined;
-  const shared = useQuery({
-    queryKey: [...FACTORY_SHARED_PROJECT_KEY, projectName],
-    queryFn: () => findSharedProject(projectName),
-    enabled: lookShared,
-    retry: false,
-    staleTime: 30_000,
-  });
+  const shared = useQuery({ ...sharedProjectLookupOptions(projectName), enabled: lookShared });
   const sharedAmbiguous = shared.error instanceof AmbiguousFactoryProjectError;
   const sharedLookupFailed =
     lookShared &&
@@ -137,8 +145,7 @@ export function useFactoryProject(projectName: string): {
     staleTime: 30_000,
   });
   const unavailable = settings.error instanceof ApiError && settings.error.status === 404;
-  const denied =
-    settings.error instanceof ApiError && [401, 403, 404].includes(settings.error.status);
+  const denied = isLastingRefusal(settings.error);
   return {
     owner: ownProject !== undefined,
     betaAvailable: featureOn && !denied && settings.data?.beta_available === true,

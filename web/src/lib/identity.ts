@@ -18,9 +18,11 @@
 import { observeServerResponse } from "./serverRestart";
 import { supersededWriteError } from "./supersededWrite";
 import {
+  parseRetryAfterMs,
   RATE_LIMIT_BASE_MS,
   RATE_LIMIT_MAX_MS,
   RATE_LIMITED_WAIT_MAX_MS,
+  rateLimitedFinalTryAt,
   rateLimitWaitMs,
 } from "./throttleWindow";
 import { stripBasePath, withBasePath } from "./basePath";
@@ -709,12 +711,13 @@ export interface AuthenticatedRequestInit extends RequestInit {
    */
   retryRateLimited?: boolean;
   /**
-   * What this write replaces, such as `session:<id>:title`. A newer write with
-   * the same key supersedes this one while it waits out a rate limit, since its
-   * retry would land after the newer write and undo it; this one then rejects
-   * with a superseded-write error. A write without a key retries on its own.
+   * What this write replaces, such as `session:<id>:title`, or one key per field
+   * when it sets several. A newer write sharing any key supersedes this one while
+   * it waits out a rate limit, since its retry would land after the newer write and
+   * undo it; this one then rejects with a superseded-write error. A write without a
+   * key retries on its own.
    */
-  replaces?: string;
+  replaces?: string | readonly string[];
 }
 
 export async function authenticatedFetch(
@@ -726,19 +729,35 @@ export async function authenticatedFetch(
   const method = (options?.method ?? "GET").toUpperCase();
   const retries = options?.retryRateLimited === true && method !== "GET" && method !== "HEAD";
   if (!retries) return send();
-  const key = options?.replaces;
-  if (key === undefined) return sendRetryingRateLimits(send, options?.signal, null);
-  // This write replaces what an older one with the same key set: if that one is still
+  const replaces = options?.replaces;
+  const keys = replaces === undefined ? [] : typeof replaces === "string" ? [replaces] : replaces;
+  if (keys.length === 0) return sendRetryingRateLimits(send, options?.signal, null);
+  // This write replaces what an older one sharing a key set: if that one is still
   // retrying, its retry would land after this write and undo it.
   replacementSeq += 1;
-  const write = { key, seq: replacementSeq };
-  latestReplacements.set(key, write.seq);
-  waitingReplacements.get(key)?.abort(supersededWriteError());
+  const write = { keys, seq: replacementSeq };
+  for (const key of keys) {
+    latestReplacements.set(key, write.seq);
+    waitingReplacements.get(key)?.abort(supersededWriteError());
+  }
   try {
     return await sendRetryingRateLimits(send, options?.signal, write);
   } finally {
-    if (latestReplacements.get(key) === write.seq) latestReplacements.delete(key);
+    for (const key of keys) {
+      if (latestReplacements.get(key) === write.seq) latestReplacements.delete(key);
+    }
   }
+}
+
+/** A write that names what it replaces, by key, and its place among such writes. */
+interface ReplacementWrite {
+  keys: readonly string[];
+  seq: number;
+}
+
+/** Whether a newer write sharing one of its keys has gone out since *write*. */
+function isReplaced(write: ReplacementWrite): boolean {
+  return write.keys.some((key) => latestReplacements.get(key) !== write.seq);
 }
 
 /** The latest replacement write sent for each key, by its sequence number. */
@@ -751,14 +770,16 @@ let replacementSeq = 0;
 async function sendRetryingRateLimits(
   send: () => Promise<Response>,
   signal: AbortSignal | null | undefined,
-  write: { key: string; seq: number } | null,
+  write: ReplacementWrite | null,
 ): Promise<Response> {
   let response = await send();
   const since = Date.now();
-  // The minute's budget ends the retries; the doubling backoff fits at most 7 in it.
+  // The minute's budget ends the retries; the doubling backoff fits at most 7 in it, then
+  // one last try at its edge.
   for (let retry = 0; response.status === 429; retry += 1) {
+    const retryAfterMs = parseRetryAfterMs(response.headers?.get("Retry-After") ?? null);
     // eslint-disable-next-line no-await-in-loop -- each retry waits out the window first
-    if (!(await waitToRetry(write, since, retry, signal))) break;
+    if (!(await waitToRetry(write, since, retry, retryAfterMs, signal))) break;
     // eslint-disable-next-line no-await-in-loop -- the retry itself
     response = await sendRetry(send, write);
   }
@@ -773,10 +794,10 @@ async function sendRetryingRateLimits(
  */
 async function sendRetry(
   send: () => Promise<Response>,
-  write: { key: string; seq: number } | null,
+  write: ReplacementWrite | null,
 ): Promise<Response> {
   if (write === null) return send();
-  const superseded = () => latestReplacements.get(write.key) !== write.seq;
+  const superseded = () => isReplaced(write);
   let response: Response;
   try {
     response = await send();
@@ -790,32 +811,35 @@ async function sendRetry(
 }
 
 /**
- * Wait for a write's next retry. A newer write of the same fields stops the
+ * Wait for a write's next retry. A newer write sharing one of its keys stops the
  * wait (see `authenticatedFetch`), rejecting with a superseded-write error.
  *
  * @returns `false` when the minute's budget ends the retries.
  */
 async function waitToRetry(
-  write: { key: string; seq: number } | null,
+  write: ReplacementWrite | null,
   since: number,
   retry: number,
+  retryAfterMs: number | null,
   signal: AbortSignal | null | undefined,
 ): Promise<boolean> {
-  if (write === null) return waitOutRateLimitWindow(since, retry, [signal]);
+  if (write === null) return waitOutRateLimitWindow(since, retry, retryAfterMs, [signal]);
   // Superseded while its last try was in flight: don't take the newer write's place as the
   // one waiting, or a write after that would stop this one instead of the newer.
-  if (latestReplacements.get(write.key) !== write.seq) throw supersededWriteError();
+  if (isReplaced(write)) throw supersededWriteError();
   const waiting = new AbortController();
-  waitingReplacements.set(write.key, waiting);
+  for (const key of write.keys) waitingReplacements.set(key, waiting);
   let more: boolean;
   try {
-    more = await waitOutRateLimitWindow(since, retry, [signal, waiting.signal]);
+    more = await waitOutRateLimitWindow(since, retry, retryAfterMs, [signal, waiting.signal]);
   } finally {
-    if (waitingReplacements.get(write.key) === waiting) waitingReplacements.delete(write.key);
+    for (const key of write.keys) {
+      if (waitingReplacements.get(key) === waiting) waitingReplacements.delete(key);
+    }
   }
   // One that went out while this one's last try was in flight replaces it too, even when
   // the budget would end the retries: giving up with a 429 would roll back the newer write.
-  if (latestReplacements.get(write.key) !== write.seq) throw supersededWriteError();
+  if (isReplaced(write)) throw supersededWriteError();
   return more;
 }
 
@@ -827,24 +851,54 @@ async function waitToRetry(
  * seconds. If another response's 429 lengthened the window meanwhile, wait that
  * out too, but only once, like the session-updates socket's redial: other
  * panels' 429s keep lengthening it, and waiting on each one could spend the
- * whole budget without ever retrying.
+ * whole budget without ever retrying. A wait that would end past the budget is
+ * cut to its edge for one last try, as for a message send (`rateLimitedRetryAt`).
  *
  * @param since - When the budget started: the first refusal.
  * @param retry - How many retries came before this one.
+ * @param retryAfterMs - The latest refusal's `Retry-After`, or `null` when it gave none.
  * @param signals - Each stops the wait, rejecting with its reason.
- * @returns `false` when a wait would end past the budget, which a timer that
- *   fired late (a hidden tab, a sleeping laptop) can't stretch either.
+ * @returns `false` when even the last try would come past the budget, which a
+ *   timer that fired late (a hidden tab, a sleeping laptop) can't stretch either.
  */
 async function waitOutRateLimitWindow(
   since: number,
   retry: number,
+  retryAfterMs: number | null,
   signals: readonly (AbortSignal | null | undefined)[],
 ): Promise<boolean> {
+  // When this refusal's own hint runs out, so a last try after a wait has served it doesn't
+  // count it again.
+  const hintEndsAt = Date.now() + (retryAfterMs ?? 0);
   const backoff = Math.min(RATE_LIMIT_BASE_MS * 2 ** retry, RATE_LIMIT_MAX_MS);
   const waitMs = Math.max(rateLimitWaitMs(), backoff / 2 + Math.random() * backoff);
-  if (!(await waitWithinBudget(waitMs, since, signals))) return false;
+  if (!(await waitWithinBudget(waitMs, since, signals))) {
+    return waitForFinalTry(since, hintEndsAt, signals);
+  }
   const deferMs = rateLimitWaitMs();
-  if (deferMs > 0 && !(await waitWithinBudget(deferMs, since, signals))) return false;
+  if (deferMs > 0 && !(await waitWithinBudget(deferMs, since, signals))) {
+    return waitForFinalTry(since, hintEndsAt, signals);
+  }
+  return Date.now() - since <= RATE_LIMITED_WAIT_MAX_MS;
+}
+
+/**
+ * Wait for the last try at the budget's edge. It doesn't wait out the page's window,
+ * which other panels' 429s keep lengthening, only what's left of this write's own
+ * `Retry-After`, which ends at `hintEndsAt`.
+ *
+ * @returns `false` when even that try would come past the budget, including after a
+ *   timer that fired late.
+ */
+async function waitForFinalTry(
+  since: number,
+  hintEndsAt: number,
+  signals: readonly (AbortSignal | null | undefined)[],
+): Promise<boolean> {
+  const at = rateLimitedFinalTryAt(since, Math.max(0, hintEndsAt - Date.now()));
+  if (at === null) return false;
+  await waitUnlessAborted(at - Date.now(), signals);
+  for (const signal of signals) signal?.throwIfAborted();
   return Date.now() - since <= RATE_LIMITED_WAIT_MAX_MS;
 }
 
@@ -1084,11 +1138,13 @@ async function fetchWithIdentity(
     isHostKeyless(derivedHostId) &&
     (await _isWrongReplica(res))
   ) {
-    // We sent this keyless BECAUSE the host was demoted, yet it still came back
-    // wrong_replica — so keying was not the problem (e.g. the host re-registered
-    // keyed after a CLI upgrade). Clear the demotion so the next request
-    // re-evaluates by trying keyed again.
+    // Keyless was the demoted host's route and still missed, so keying is the fix
+    // (e.g. it re-registered keyed). Clear the demotion and re-send THIS request
+    // once keyed; a keyed miss is returned as-is.
     clearHostKeyless(derivedHostId);
+    const keyedHeaders = new Headers(headers);
+    keyedHeaders.set(SLICE_KEY_HEADER, derivedHostId);
+    res = await retryAttempt({ ...init, headers: keyedHeaders, cache: "no-store" }, {});
   }
 
   if (

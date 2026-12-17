@@ -1,6 +1,8 @@
-import { useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef } from "react";
 
-const wakeRequests = new Set<(sessionId: string) => void>();
+import { isSlashCommandText } from "@/components/SlashCommandMenu";
+
+const wakeRequests = new Set<(sessionId: string, onRejected?: () => void) => boolean>();
 
 /**
  * Whether an explicit host-requiring view action (such as picking Files,
@@ -46,34 +48,78 @@ export function useSandboxAutoWake(
   const latest = useRef({ canWake, wake });
   latest.current = { canWake, wake };
   // Session-scoped explicit intent recorded while eligibility is still loading.
-  const pendingSessionId = useRef<string | null>(null);
-  if (pendingSessionId.current !== null && pendingSessionId.current !== sessionId) {
-    pendingSessionId.current = null;
-  }
+  const pending = useRef<{ sessionId: string; onRejected: Set<() => void> } | null>(null);
 
   useEffect(() => {
     if (!sessionId) return;
-    const onRequest = (requested: string) => {
-      if (requested !== sessionId) return;
+    const onRequest = (requested: string, onRejected?: () => void): boolean => {
+      if (requested !== sessionId) return false;
       if (latest.current.canWake === null) {
-        pendingSessionId.current = sessionId;
-        return;
+        pending.current ??= { sessionId, onRejected: new Set() };
+        if (onRejected) pending.current.onRejected.add(onRejected);
+        return true;
       }
-      pendingSessionId.current = null;
-      if (latest.current.canWake) latest.current.wake();
+      const previous = pending.current;
+      pending.current = null;
+      if (!latest.current.canWake) {
+        if (previous) for (const reject of previous.onRejected) reject();
+        return false;
+      }
+      latest.current.wake();
+      return true;
     };
     wakeRequests.add(onRequest);
     return () => {
       wakeRequests.delete(onRequest);
-      if (pendingSessionId.current === sessionId) {
-        pendingSessionId.current = null;
+      if (pending.current?.sessionId === sessionId) {
+        for (const onRejected of pending.current.onRejected) onRejected();
+        pending.current = null;
       }
     };
   }, [sessionId]);
 
   useEffect(() => {
-    if (!sessionId || pendingSessionId.current !== sessionId || canWake === null) return;
-    pendingSessionId.current = null;
+    if (!sessionId || pending.current?.sessionId !== sessionId || canWake === null) return;
+    const request = pending.current;
+    pending.current = null;
     if (canWake) latest.current.wake();
+    else for (const onRejected of request.onRejected) onRejected();
   }, [sessionId, canWake]);
+}
+
+/** A typed prompt longer than this many characters warms its session's asleep sandbox. */
+export const SANDBOX_PREWARM_PROMPT_CHARS = 5;
+
+/**
+ * Wake the session's asleep sandbox once per draft and mounted composer when its own edit
+ * passes {@link SANDBOX_PREWARM_PROMPT_CHARS}; a restored or recalled draft or slash command
+ * doesn't. A refused request, or emptying `draftText` as a send does, lets an edit ask again.
+ */
+export function useSandboxPrewarmOnTyping(
+  sessionId: string | null,
+  draftText: string,
+): (typedText: string) => void {
+  // The session the current draft has already asked to warm.
+  const requestedFor = useRef<{ sessionId: string } | null>(null);
+  const draftEmpty = draftText.trim() === "";
+  useEffect(() => {
+    if (draftEmpty) requestedFor.current = null;
+  }, [draftEmpty]);
+  return useCallback(
+    (typedText: string) => {
+      if (!sessionId || requestedFor.current?.sessionId === sessionId) return;
+      const trimmed = typedText.trim();
+      if (trimmed.length <= SANDBOX_PREWARM_PROMPT_CHARS || isSlashCommandText(trimmed)) return;
+      const request = { sessionId };
+      requestedFor.current = request;
+      const onRejected = () => {
+        if (requestedFor.current === request) requestedFor.current = null;
+      };
+      for (const listener of wakeRequests) {
+        if (listener(sessionId, onRejected)) return;
+      }
+      onRejected();
+    },
+    [sessionId],
+  );
 }

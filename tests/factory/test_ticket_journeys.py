@@ -1,5 +1,7 @@
 """Ticket journeys through HTTP, project access, the service and the database."""
 
+import hashlib
+import json
 import time
 import uuid
 from collections.abc import Iterator
@@ -14,6 +16,8 @@ import sqlalchemy as sa
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
+from omnigent.db.db_models import SqlProjectTicket, SqlProjectTicketSession
+from omnigent.errors import OmnigentError
 from omnigent.factory import ticket_store, tickets
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.server import github_pr_status
@@ -610,6 +614,110 @@ async def test_search_and_owner_filters_page_at_the_public_maximum(board: Any) -
     await call("GET", "?owner=missing&after=" + owner["next_cursor"], status=400)
     await call("GET", "/search?q=login&after=x:y", status=400)
     await call("GET", "/lanes?group=owner&after=" + "x" * 1401, status=422)
+
+
+async def test_number_search_puts_the_named_ticket_first_without_longer_numbers(
+    board: Any, server: Any, db_uri: str
+) -> None:
+    """Guards number search: direct read, exact-number mentions, access and word search."""
+    call = board.request
+    made = [await call("POST", title=f"Filler {index}") for index in range(12)]
+    target = made[1]
+    number = target["number"]
+    assert number is not None
+    longer = await call(
+        "POST", title="Release notes", description=f"Production T-{number}65 rolled out"
+    )
+    mention = await call(
+        "POST",
+        title="Follow-up",
+        description=f"Supersedes T-{number}3. " + "Notes. " * 60 + f"Blocked on #{number} today",
+    )
+    newest = await call("POST", title=f"Retry T{number}")
+    await call("PATCH", "/" + target["id"], stage_id="done", comment=FINAL, final=True)
+    for form in (f"T-{number}", f"t-{number}", f"T{number}", f"#{number}", f" T-{number} "):
+        found = (await call("GET", "/search?q=" + form.replace("#", "%23")))["data"]
+        assert found[0]["id"] == target["id"], form
+        assert sorted(item["id"] for item in found[1:]) == sorted([newest["id"], mention["id"]])
+        assert found[0]["match"] == {"field": "number", "snippet": ""}
+        quoted = next(item for item in found if item["id"] == mention["id"])
+        assert quoted["match"]["snippet"].endswith(f"Blocked on #{number} today")
+    counts = (await call("GET", f"/summary?q=T-{number}"))["stages"]
+    assert {stage["id"]: stage["count"] for stage in counts if stage["count"]} == {
+        "open": 2,
+        "done": 1,
+    }
+    expected = [item["id"] for item in found]
+    owned = (await call("GET", f"/search?q=T-{number}&owner={ALICE}"))["data"]
+    assert [item["id"] for item in owned] == expected
+    assert (await call("GET", f"/search?q=T-{number}&owner=missing"))["data"] == []
+    assert (await call("GET", "/search?q=T-999"))["data"] == []
+    words = (await call("GET", f"/search?q=production+T-{number}65"))["data"]
+    assert [item["id"] for item in words] == [longer["id"]]
+    fillers = (await call("GET", "/search?q=filler&limit=50"))["data"]
+    assert sorted(item["id"] for item in fillers) == sorted(item["id"] for item in made)
+    assert all(item["match"]["field"] == "title" for item in fillers)
+    for filtered in ("", f"&owner={ALICE}"):
+        cursor, pages = None, []
+        while True:
+            suffix = f"&after={cursor}" if cursor else ""
+            page = await call("GET", f"/search?q=T-{number}&limit=1{filtered}{suffix}")
+            assert len(page["data"]) <= 1
+            pages += [item["id"] for item in page["data"]]
+            if not (cursor := page["next_cursor"]):
+                break
+        assert pages == expected, filtered
+    # Servers that predate number search refuse its cursors with their usual 400.
+    first = await call("GET", f"/search?q=T-{number}&limit=1&owner={ALICE}")
+    plain = await call("GET", f"/search?q=T-{number}&limit=1")
+    old_mark = _main_search_mark(board.project, f"t-{number}", ALICE)
+    for refused, fingerprint in ((first, old_mark), (plain, None)):
+        with pytest.raises(OmnigentError):
+            tickets._store_cursor(refused["next_cursor"], fingerprint)
+    await call("GET", f"/search?q=T-{number}", user=AS_BOB, status=404)
+
+
+def _main_search_mark(project: str, term: str, owner: str | None) -> str:
+    """The filtered-search cursor fingerprint servers without number search compute."""
+    scope = [0, project, ALICE, "search", None, [term], None, owner]
+    return hashlib.sha256(json.dumps(scope, separators=(",", ":")).encode()).hexdigest()[:16]
+
+
+async def test_number_search_continues_an_older_servers_cursor_without_skipping(
+    board: Any, db_uri: str
+) -> None:
+    """Guards rolling deploys: an older server's search cursor loses no ticket here."""
+    call = board.request
+    order = (15, 14, 12)
+    ids = {}
+    for number in range(1, 16):
+        title = "Work T-12" if number in order else f"Filler {number}"
+        ids[number] = (await call("POST", title=title))["id"]
+    # Each match gets its own creation second, the highest number newest, as on a real board.
+    stamps = {number: 1_700_000_000 + number for number in order}
+    with sa.create_engine(db_uri).begin() as connection:
+        for number, stamp in stamps.items():
+            connection.execute(
+                sa.update(SqlProjectTicket)
+                .where(SqlProjectTicket.id == ids[number])
+                .values(created_at=stamp)
+            )
+    matches = [ids[number] for number in order]
+    resume = f"{stamps[order[0]]}:{matches[0]}"
+    mark = _main_search_mark(board.project, "t-12", ALICE)
+    for filtered, cursor, old_mark in (
+        ("", resume, None),
+        (f"&owner={ALICE}", f"f1.{mark}.{resume}", mark),
+    ):
+        delivered = [matches[0]]
+        while cursor:
+            page = await call("GET", f"/search?q=T-12&limit=1{filtered}&after={cursor}")
+            delivered += [item["id"] for item in page["data"]]
+            if cursor := page["next_cursor"]:
+                # Every cursor this server hands out is one an older server refuses.
+                with pytest.raises(OmnigentError):
+                    tickets._store_cursor(cursor, old_mark)
+        assert delivered == matches, filtered
 
 
 async def test_activity_capacity_preserves_stage_moves_and_final_updates(
@@ -1357,6 +1465,153 @@ async def test_list_card_wait_contract(board: Any, reason: Any, waiting: Any, ki
             }
 
 
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "quiet",
+        "moving",
+        "reminded",
+        "waiting",
+        "untimed-wait",
+        "subagents",
+        "failed-background",
+        "overflow",
+    ],
+)
+async def test_list_card_stall_clock_follows_the_scanner(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
+    """Guards the card's stall clock: the scanner's activity signal, skipping its own reminders."""
+    from omnigent.factory.assignees import identity_assignee
+    from omnigent.factory.board_scan import SYSTEM_ACTOR, SYSTEM_MESSAGE_PREFIX
+    from omnigent.factory.ticket_store import EventActor
+
+    real_now = ticket_store.now_epoch
+    long_ago = real_now() - 3 * 3600
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: long_ago)
+    role = board.factory.identities.create_identity(
+        board.project, actor_user_id=ALICE, name="Builder"
+    )
+    labels = [{"key": "assignee", "value": identity_assignee(role.id)}]
+    if scenario == "waiting":
+        labels.append({"key": "waiting", "value": "2030-01-01T10:00Z Later"})
+    if scenario == "untimed-wait":
+        labels.append({"key": "waiting", "value": "tomorrow Check the schema"})
+    ticket = board.factory.tickets.create_ticket(
+        board.project,
+        title="Stuck work",
+        description="",
+        stage_id="in_progress",
+        actor=EventActor(user_id=ALICE),
+        labels=labels,
+    )
+    monkeypatch.setattr(ticket_store, "now_epoch", real_now)
+    if scenario == "moving":
+        await board.request("POST", f"/{ticket.id}/comments", text="Still on it")
+    if scenario in ("subagents", "failed-background", "overflow"):
+        from omnigent.db.utils import now_epoch
+        from omnigent.stores.conversation_store.sqlalchemy_store import (
+            SqlAlchemyConversationStore,
+        )
+        from tests.server.test_project_access_provider import _seed_session
+
+        # The one linked session is waiting on its sub-agents, or its turn failed while its
+        # background work still runs: either way, work is still going on.
+        # For overflow, three readable idle sessions fill the card's sample while the oldest
+        # link, outside it, still runs.
+        sessions = SqlAlchemyConversationStore(db_uri)
+        states = {
+            "subagents": ["waiting"],
+            "failed-background": ["failed"],
+            "overflow": ["running", "idle", "idle", "idle"],
+        }[scenario]
+        linked = []
+        for state in states:
+            session_id = _seed_session(db_uri, ALICE)
+            linked.append(session_id)
+            sessions.set_conversation_project(session_id, board.project)
+            sessions.set_runner_id(session_id, "busy-runner")
+            sessions.set_session_live_status(session_id, state)
+            if scenario == "failed-background":
+                sessions.set_background_work_running(session_id, True, runner_id="busy-runner")
+            await board.request("PUT", f"/{ticket.id}/sessions/{session_id}")
+            # Links are sampled newest first, so each one is made a second after the last.
+            with board.factory.tickets._engine.begin() as connection:
+                connection.execute(
+                    sa.update(SqlProjectTicketSession)
+                    .where(SqlProjectTicketSession.session_id == session_id)
+                    .values(created_at=now_epoch() + len(linked))
+                )
+        sessions.touch_runner_liveness(["busy-runner"], now_epoch())
+    if scenario == "reminded":
+        board.factory.tickets.append_scan_reminder(
+            ticket,
+            event_id=uuid.uuid4().hex,
+            actor=EventActor(user_id=ALICE, agent_id=SYSTEM_ACTOR),
+            text=SYSTEM_MESSAGE_PREFIX + "The ticket has stalled.",
+        )
+    listed = (await board.request("GET"))["data"][0]
+    stall = listed["card_status"]["stall"]
+    if scenario == "overflow":
+        assert listed["card_status"]["agents_total"] == 4 and stall is None
+        # With the running session unlinked, every link is in view and idle.
+        await board.request("DELETE", f"/{ticket.id}/sessions/{linked[0]}")
+        assert (await board.request("GET"))["data"][0]["card_status"]["stall"] is not None
+    elif scenario in ("waiting", "subagents", "failed-background"):
+        assert stall is None
+    elif scenario == "untimed-wait":
+        # An untimed wait's clock runs from the last activity, and shows the day it waits.
+        assert stall == {"idle_since": long_ago, "after_s": 24 * 3600}
+    elif scenario == "quiet" or scenario == "reminded":
+        assert stall == {"idle_since": long_ago, "after_s": 1800}
+    else:
+        assert stall["after_s"] == 1800 and stall["idle_since"] > long_ago
+
+
+async def test_list_card_stall_reads_stay_flat_as_the_page_grows(board: Any, db_uri: str) -> None:
+    """Guards the stall clock's read budget: a page costs the same reads at one card or many."""
+    from omnigent.factory.assignees import identity_assignee
+    from omnigent.factory.ticket_store import EventActor
+
+    role = board.factory.identities.create_identity(
+        board.project, actor_user_id=ALICE, name="Builder"
+    )
+
+    def file_stalled_cards(count: int) -> None:
+        for _ in range(count):
+            board.factory.tickets.create_ticket(
+                board.project,
+                title="Stalled card",
+                description="",
+                stage_id="in_progress",
+                actor=EventActor(user_id=ALICE),
+                labels=[{"key": "assignee", "value": identity_assignee(role.id)}],
+            )
+
+    async def selects(stalled: bool = True) -> list[str]:
+        with recorded_statements(db_uri) as observed:
+            listed = await board.request("GET", "?limit=100")
+        assert all(bool(row["card_status"]["stall"]) is stalled for row in listed["data"])
+        return [sql for sql in observed if sql.lstrip().upper().startswith("SELECT")]
+
+    file_stalled_cards(1)
+    await selects()
+    one_card = await selects()
+    file_stalled_cards(99)
+    hundred_cards = await selects()
+    assert len(hundred_cards) == len(one_card), hundred_cards
+    # The page's own role reads; the stall check reuses them instead of adding a fourth.
+    assert sum("project_identities" in sql for sql in one_card) == 3, one_card
+    # The stall clock's whole cost is its one batched activity read, as the PR promises.
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+    SqlAlchemyProjectStore(db_uri).update(
+        board.project, user_id=ALICE, config={"reliability": {"enabled": False}}
+    )
+    without_stalls = await selects(stalled=False)
+    assert len(hundred_cards) - len(without_stalls) == 1, without_stalls
+
+
 @pytest.mark.parametrize("count", [1, 100])
 @pytest.mark.parametrize("access_mode", ["direct", "project", "restricted"])
 async def test_list_card_query_budget_is_constant(
@@ -1422,8 +1677,8 @@ async def test_list_card_query_budget_is_constant(
         return [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
 
     extra = len(selects(observed)) - len(selects(baseline))
-    assert extra == {"direct": 11, "project": 15, "restricted": 18}[access_mode], selects(observed)
-    assert len(selects(observed)) == {"direct": 15, "project": 21, "restricted": 24}[access_mode]
+    assert extra == {"direct": 11, "project": 15, "restricted": 17}[access_mode], selects(observed)
+    assert len(selects(observed)) == {"direct": 15, "project": 21, "restricted": 23}[access_mode]
     assert len(listed["data"]) == count
     assert all(row["card_status"]["agents_total"] == 4 for row in listed["data"])
     assert all(len(row["card_status"]["agents"]) == 3 for row in listed["data"])
