@@ -1413,7 +1413,7 @@ describe("shell command paste", () => {
     );
   }
 
-  it("pastes once into the connected shell without adding another editor", async () => {
+  it("pastes and runs once in the connected shell without adding another editor", async () => {
     render(<DraftTerminal />);
     await waitFor(() => expect(terminalSessionMock.instances).toHaveLength(1));
     const terminal = terminalSessionMock.instances[0];
@@ -1425,6 +1425,7 @@ describe("shell command paste", () => {
     expect(terminal.pasteCommand).toHaveBeenCalledExactlyOnceWith(
       "printf hello\npwd",
       expect.any(Function),
+      { submit: true },
     );
     expect(terminal.focus).toHaveBeenCalledOnce();
     act(() => terminal.onState({ kind: "closed", code: 4405, reason: "detached" }));
