@@ -164,6 +164,9 @@ class AhpConnection:
         transport already identified the user (*user_id*).
     :param user_id: The user identified by the transport, or ``None``.
     :param server_version: Reported in ``serverInfo``, e.g. ``"0.40.0"``.
+    :param on_auth_expired: Called when the signed-in token expires without
+        a new one; the transport closes the socket. Until then every request
+        is refused and no stream runs.
     """
 
     def __init__(
@@ -174,8 +177,10 @@ class AhpConnection:
         authenticator: Authenticator | None = None,
         user_id: str | None = None,
         server_version: str | None = None,
+        on_auth_expired: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self._send_raw = send
+        self._on_auth_expired = on_auth_expired
         self._send_lock = asyncio.Lock()
         self._backend_factory = backend_factory
         self._authenticator = authenticator
@@ -441,8 +446,29 @@ class AhpConnection:
                 "auth/required",
                 {"channel": ROOT_URI, "resource": resources[0], "reason": "expired"},
             )
+            # A new token cancels this task; reaching expiry means none came.
+            await asyncio.sleep(max(0.0, expires_at - time.time()))
+            await self._expire_auth()
 
         self._auth_refresh = asyncio.ensure_future(_refresh())
+
+    async def _expire_auth(self) -> None:
+        """Stop acting for the user once their token has expired."""
+        _logger.info("AHP sign-in expired; closing the connection")
+        self._authenticated = False
+        streams = [view.stream_task for view in self._views.values() if view.stream_task]
+        for task in streams:
+            task.cancel()
+        for task in streams:
+            with contextlib.suppress(BaseException):
+                await task
+        for view in self._views.values():
+            view.stream_task = None
+        backend, self._backend = self._backend, None
+        if backend is not None:
+            await backend.aclose()
+        if self._on_auth_expired is not None:
+            await self._on_auth_expired()
 
     async def _publish_agents(self) -> None:
         agents = await self._agent_infos()

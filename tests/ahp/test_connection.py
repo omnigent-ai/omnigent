@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import time
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -28,8 +30,9 @@ def _user(item_id: str, text: str) -> dict[str, Any]:
 
 
 class _Authenticator:
-    def __init__(self) -> None:
+    def __init__(self, expires_in: float | None = None) -> None:
         self.tokens: list[str] = []
+        self.expires_in = expires_in
 
     def protected_resources(self) -> list[dict[str, Any]]:
         return [RESOURCE]
@@ -38,7 +41,8 @@ class _Authenticator:
         self.tokens.append(token)
         if token != "good-token":
             raise AhpError(AhpErrorCode.AUTH_REQUIRED, "Invalid or expired token")
-        return AuthGrant(user_id="dev@example.com", expires_at=None)
+        expires = None if self.expires_in is None else time.time() + self.expires_in
+        return AuthGrant(user_id="dev@example.com", expires_at=expires)
 
 
 @pytest.fixture
@@ -293,6 +297,69 @@ async def test_session_stream_stops_when_the_chat_is_unsubscribed(
     )
 
     await poll_until_async(lambda: backend.stream_count("conv_1") == 0)
+
+
+async def test_an_expired_sign_in_stops_the_connection(backend: FakeBackend) -> None:
+    client = Client()
+    expired: list[bool] = []
+
+    async def on_expired() -> None:
+        expired.append(True)
+
+    connection = AhpConnection(
+        client.send,
+        backend_factory=lambda _user_id: backend,
+        authenticator=_Authenticator(expires_in=0.3),
+        on_auth_expired=on_expired,
+    )
+    try:
+        await _initialize(connection, client)
+        await client.request(
+            connection, "authenticate", {"resource": RESOURCE["resource"], "token": "good-token"}
+        )
+        await client.request(connection, "subscribe", {"channel": CHAT})
+        await poll_until_async(lambda: backend.stream_count("conv_1") == 1)
+        # The token is about to expire, so the client is asked for a new one at once.
+        asked = await client.wait_for(lambda frame: frame.get("method") == "auth/required")
+        await poll_until_async(lambda: expired == [True])
+        refused = await client.request(connection, "listSessions")
+    finally:
+        await connection.close()
+
+    assert asked["params"]["reason"] == "expired"
+    assert refused["error"]["code"] == AhpErrorCode.AUTH_REQUIRED
+    assert backend.stream_count("conv_1") == 0
+    assert backend.closed
+
+
+async def test_a_new_token_keeps_the_connection_signed_in(backend: FakeBackend) -> None:
+    client = Client()
+    expired: list[bool] = []
+    authenticator = _Authenticator(expires_in=0.5)
+
+    async def on_expired() -> None:
+        expired.append(True)
+
+    connection = AhpConnection(
+        client.send,
+        backend_factory=lambda _user_id: backend,
+        authenticator=authenticator,
+        on_auth_expired=on_expired,
+    )
+    try:
+        await _initialize(connection, client)
+        sign_in = {"resource": RESOURCE["resource"], "token": "good-token"}
+        await client.request(connection, "authenticate", sign_in)
+        authenticator.expires_in = 3600
+        await client.wait_for(lambda frame: frame.get("method") == "auth/required")
+        await client.request(connection, "authenticate", sign_in)
+        await asyncio.sleep(0.8)
+        listed = await client.request(connection, "listSessions")
+    finally:
+        await connection.close()
+
+    assert expired == []
+    assert "result" in listed
 
 
 async def test_sessions_need_sign_in_when_an_authenticator_is_set(backend: FakeBackend) -> None:

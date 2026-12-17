@@ -119,6 +119,7 @@ def _oidc_provider() -> UnifiedAuthProvider:
         client_id="11111111-2222-3333-4444-555555555555",
         jwks_uri="https://login.example.com/keys",
         email_claim="preferred_username",
+        skip_email_verification=True,
         cookie_secret=b"0" * 32,
         session_cookie_name="ap_session",
     )
@@ -136,6 +137,7 @@ def test_entra_server_asks_the_client_to_sign_in(monkeypatch: pytest.MonkeyPatch
         "ahp_host",
         auth_provider=_oidc_provider(),
         permission_store=cast(PermissionStore, _Users()),
+        admitted=lambda _email: True,
     )
 
     with TestClient(app) as client, client.websocket_connect("/v1/ahp") as socket:
@@ -150,13 +152,21 @@ def test_entra_server_asks_the_client_to_sign_in(monkeypatch: pytest.MonkeyPatch
     assert calls == []
 
 
+def test_entra_sign_in_needs_the_web_admission_policy(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OMNIGENT_AHP_ENTRA_RESOURCE", "api://omnigent-test")
+
+    plan = _plan_auth(_oidc_provider(), cast(PermissionStore, _Users()))
+
+    assert plan.unsupported == "OIDC without an admission policy"
+
+
 def test_entra_server_calls_the_api_with_a_token_minted_for_the_user(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("OMNIGENT_AHP_ENTRA_RESOURCE", "api://omnigent-test")
     provider = _oidc_provider()
 
-    plan = _plan_auth(provider, cast(PermissionStore, _Users()))
+    plan = _plan_auth(provider, cast(PermissionStore, _Users()), lambda _email: True)
 
     assert plan.unsupported is None
     assert plan.mint is not None

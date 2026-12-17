@@ -274,6 +274,7 @@ if TYPE_CHECKING:
     from omnigent.inner.native_attachments import FilesystemAttachmentPolicy
     from omnigent.onboarding.acp_auth import AcpAgentEntry
     from omnigent.planes.api import RoleSessions, SessionEvents, TurnDelivery
+    from omnigent.server.admin_list import AdminList
 
 _logger = logging.getLogger(__name__)
 
@@ -2473,6 +2474,43 @@ def _runner_owner_from_bound_sessions(conversation_store: Any, runner_id: str) -
         if owner is not None:
             return owner
     return None
+
+
+def _ahp_admission(
+    auth_provider: AuthProvider | None,
+    permission_store: PermissionStore | None,
+    admin_list: "AdminList",
+    account_store: Any | None,
+    allowed_domains: list[str] | None,
+    schema_kwargs: "SchemaOptions",
+) -> Callable[[str], bool] | None:
+    """Build the web sign-in admission check for AHP's Entra sign-in.
+
+    Mirrors the policy the OIDC auth router applies (domain allowlist, admin
+    list, opt-in invites), so a user refused on the web is refused in VS Code.
+
+    :returns: ``OidcAdmissionPolicy.is_admitted``, or ``None`` outside OIDC mode.
+    """
+    from omnigent.server.auth import UnifiedAuthProvider
+
+    oidc = getattr(auth_provider, "_oidc_config", None)
+    if not isinstance(auth_provider, UnifiedAuthProvider) or oidc is None:
+        return None
+    from omnigent.server.oidc_access import OidcAdmissionPolicy, resolve_allowed_domains_path
+
+    invites = account_store
+    if invites is None and oidc.allow_invites and permission_store is not None:
+        from omnigent.server.accounts_store import SqlAlchemyAccountStore
+
+        invites = SqlAlchemyAccountStore(permission_store.storage_location, **schema_kwargs)
+    policy = OidcAdmissionPolicy(
+        env_allowed_domains=oidc.allowed_domains,
+        domains_file_path=resolve_allowed_domains_path(),
+        admin_list=admin_list,
+        invited_lookup=invites if oidc.allow_invites else None,
+        config_allowed_domains=frozenset(allowed_domains or ()) or None,
+    )
+    return policy.is_admitted
 
 
 def create_app(
@@ -5546,7 +5584,18 @@ def create_app(
     # Agent Host Protocol for VS Code (omnigent/ahp). The route refuses
     # connections unless the ahp_host feature is on, read per connection.
     app.include_router(
-        create_ahp_router(auth_provider=auth_provider, permission_store=permission_store),
+        create_ahp_router(
+            auth_provider=auth_provider,
+            permission_store=permission_store,
+            admitted=_ahp_admission(
+                auth_provider,
+                permission_store,
+                admin_list,
+                account_store,
+                allowed_domains,
+                schema_kwargs,
+            ),
+        ),
         prefix="/v1",
         tags=["ahp"],
     )

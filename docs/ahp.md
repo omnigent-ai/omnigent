@@ -115,10 +115,20 @@ token expires. Optional settings:
 | `OMNIGENT_AHP_ENTRA_USER_CLAIM` | `OMNIGENT_OIDC_EMAIL_CLAIM` | Claim holding the user's email, e.g. `preferred_username`. |
 
 A token is accepted only when it is a delegated user token carrying one of the
-scopes, signed by the tenant, for an accepted audience, and only for a user
-who has already signed in to Omnigent in a browser. The AHP path never creates
-users, so the web sign-in's admission rules (allowed domains, admin list,
-invites) still decide who gets in.
+scopes, signed by the tenant, for an accepted audience. Its user claim then
+goes through the same checks as web sign-in:
+
+- `email` must carry `email_verified`. Any other claim, such as Entra's
+  `preferred_username`, needs `OMNIGENT_OIDC_SKIP_EMAIL_VERIFICATION`, which
+  web sign-in with that claim already requires.
+- The user must pass the admission rules (allowed domains, admin list,
+  invites) at every sign-in, so removing a domain also locks out VS Code.
+- The user must already have signed in to Omnigent in a browser. The AHP path
+  never creates users.
+
+When a token expires without VS Code sending a new one, the host stops the
+connection's streams, refuses further requests and closes the socket; VS Code
+reconnects and signs in again.
 
 ## Deployment notes
 

@@ -31,10 +31,17 @@ Who may connect
 ---------------
 
 A token is accepted only when it is a delegated user token (it carries
-``scp``) with the expected scope, and only for a user who already exists on
-this server, which means they have completed the regular web sign-in and so
-passed its admission policy (domain allowlist, admin list, invites). The AHP
-path never creates users.
+``scp``) with the expected scope, and its user claim passes the same checks
+as web sign-in:
+
+- The ``email`` claim needs ``email_verified``; any other claim (Entra's
+  ``preferred_username``) needs ``OMNIGENT_OIDC_SKIP_EMAIL_VERIFICATION``,
+  just as web sign-in does.
+- The user must pass the server's admission policy (domain allowlist, admin
+  list, invites) on every sign-in, so removing a domain also locks out
+  VS Code.
+- The user must already exist on this server (have signed in on the web
+  once). The AHP path never creates users.
 """
 
 from __future__ import annotations
@@ -42,6 +49,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Final
 
@@ -79,6 +87,8 @@ class EntraAhpConfig:
     :param issuers: Accepted ``iss`` values.
     :param jwks_uri: Where the signing keys are published.
     :param user_claim: Claim that holds the user's email, e.g. ``"preferred_username"``.
+    :param skip_email_verification: ``OMNIGENT_OIDC_SKIP_EMAIL_VERIFICATION``;
+        required to trust any claim other than a verified ``email``.
     """
 
     resource: str
@@ -87,6 +97,7 @@ class EntraAhpConfig:
     issuers: tuple[str, ...]
     jwks_uri: str
     user_claim: str
+    skip_email_verification: bool = False
 
     @property
     def scope_names(self) -> frozenset[str]:
@@ -122,6 +133,7 @@ class EntraAhpConfig:
             issuers=issuers,
             jwks_uri=oidc.jwks_uri,
             user_claim=user_claim,
+            skip_email_verification=oidc.skip_email_verification,
         )
 
 
@@ -130,6 +142,8 @@ class EntraAuthenticator:
 
     :param config: Validation settings.
     :param permission_store: Used to require that the user already exists.
+    :param admitted: The web sign-in admission policy, e.g.
+        ``OidcAdmissionPolicy.is_admitted``.
     :param jwks_client: Signing-key client; injectable for tests.
     """
 
@@ -137,11 +151,13 @@ class EntraAuthenticator:
         self,
         config: EntraAhpConfig,
         permission_store: PermissionStore,
+        admitted: Callable[[str], bool],
         *,
         jwks_client: jwt.PyJWKClient | None = None,
     ) -> None:
         self._config = config
         self._permission_store = permission_store
+        self._admitted = admitted
         self._jwks = jwks_client or jwt.PyJWKClient(config.jwks_uri, cache_keys=True)
 
     def protected_resources(self) -> list[dict[str, Any]]:
@@ -172,6 +188,8 @@ class EntraAuthenticator:
             raise AhpError(AhpErrorCode.AUTH_REQUIRED, "Missing token")
         claims = await asyncio.to_thread(self._decode, token)
         user_id = self._user_for(claims)
+        if not await asyncio.to_thread(self._admitted, user_id):
+            raise AhpError(AhpErrorCode.PERMISSION_DENIED, "This account may not use this server")
         exists = await asyncio.to_thread(self._permission_store.user_exists, user_id)
         if not exists:
             raise AhpError(
@@ -213,4 +231,25 @@ class EntraAuthenticator:
                 AhpErrorCode.AUTH_REQUIRED,
                 f"Token has no {self._config.user_claim!r} claim",
             )
+        if not self._config.skip_email_verification:
+            # Same rule as web sign-in: ``email_verified`` vouches only for the
+            # ``email`` claim, so any other claim needs the explicit opt-out.
+            verified = self._config.user_claim == "email" and _is_true(
+                claims.get("email_verified")
+            )
+            if not verified:
+                _logger.warning(
+                    "AHP access token rejected: %s is not a verified email "
+                    "(set OMNIGENT_OIDC_SKIP_EMAIL_VERIFICATION to trust it)",
+                    self._config.user_claim,
+                )
+                raise AhpError(
+                    AhpErrorCode.PERMISSION_DENIED,
+                    f"The token's {self._config.user_claim!r} is not a verified email",
+                )
         return raw.strip().lower()
+
+
+def _is_true(value: object) -> bool:
+    """Whether a claim asserts ``true`` (a boolean, or the string some IdPs send)."""
+    return value is True or (isinstance(value, str) and value.strip().lower() == "true")

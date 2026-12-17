@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -35,20 +36,30 @@ class _Users:
         return user_id in self.users
 
 
-def _config() -> EntraAhpConfig:
+def _config(
+    user_claim: str = "preferred_username", *, skip_email_verification: bool = True
+) -> EntraAhpConfig:
     return EntraAhpConfig(
         resource=RESOURCE,
         scopes=(f"{RESOURCE}/user_impersonation",),
         audiences=(RESOURCE, APP_ID),
         issuers=(TENANT_ISSUER,),
         jwks_uri="https://login.example.com/keys",
-        user_claim="preferred_username",
+        user_claim=user_claim,
+        skip_email_verification=skip_email_verification,
     )
 
 
-def _authenticator(*users: str) -> EntraAuthenticator:
+def _authenticator(
+    *users: str,
+    config: EntraAhpConfig | None = None,
+    admitted: Callable[[str], bool] = lambda _email: True,
+) -> EntraAuthenticator:
     return EntraAuthenticator(
-        _config(), cast(PermissionStore, _Users(*users)), jwks_client=cast(Any, _Jwks())
+        config or _config(),
+        cast(PermissionStore, _Users(*users)),
+        admitted,
+        jwks_client=cast(Any, _Jwks()),
     )
 
 
@@ -107,6 +118,46 @@ async def test_users_must_sign_in_on_the_web_first() -> None:
     assert error.value.code == AhpErrorCode.PERMISSION_DENIED
 
 
+async def test_users_the_web_would_refuse_are_refused() -> None:
+    checked: list[str] = []
+
+    def admitted(email: str) -> bool:
+        checked.append(email)
+        return False
+
+    with pytest.raises(AhpError) as error:
+        await _authenticator("dev@example.com", admitted=admitted).authenticate(RESOURCE, _token())
+
+    assert error.value.code == AhpErrorCode.PERMISSION_DENIED
+    assert checked == ["dev@example.com"]
+
+
+async def test_a_custom_claim_needs_the_email_verification_opt_out() -> None:
+    authenticator = _authenticator(
+        "dev@example.com", config=_config(skip_email_verification=False)
+    )
+
+    with pytest.raises(AhpError) as error:
+        await authenticator.authenticate(RESOURCE, _token())
+
+    assert error.value.code == AhpErrorCode.PERMISSION_DENIED
+
+
+@pytest.mark.parametrize(("verified", "accepted"), [(True, True), ("true", True), (None, False)])
+async def test_the_email_claim_must_be_verified(verified: object, accepted: bool) -> None:
+    authenticator = _authenticator(
+        "dev@example.com", config=_config("email", skip_email_verification=False)
+    )
+    token = _token(email="dev@example.com", email_verified=verified)
+
+    if accepted:
+        assert (await authenticator.authenticate(RESOURCE, token)).user_id == "dev@example.com"
+    else:
+        with pytest.raises(AhpError) as error:
+            await authenticator.authenticate(RESOURCE, token)
+        assert error.value.code == AhpErrorCode.PERMISSION_DENIED
+
+
 async def test_token_for_another_resource_is_refused() -> None:
     with pytest.raises(AhpError) as error:
         await _authenticator("dev@example.com").authenticate("api://another-app", _token())
@@ -131,6 +182,7 @@ def test_config_defaults_follow_the_oidc_sign_in(monkeypatch: pytest.MonkeyPatch
             client_id=APP_ID,
             jwks_uri="https://login.example.com/keys",
             email_claim="preferred_username",
+            skip_email_verification=True,
         ),
     )
     monkeypatch.setenv("OMNIGENT_AHP_ENTRA_RESOURCE", RESOURCE + "/")

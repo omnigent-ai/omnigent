@@ -106,7 +106,9 @@ class _AuthPlan:
 
 
 def _plan_auth(
-    auth_provider: AuthProvider | None, permission_store: PermissionStore | None
+    auth_provider: AuthProvider | None,
+    permission_store: PermissionStore | None,
+    admitted: Callable[[str], bool] | None = None,
 ) -> _AuthPlan:
     if auth_provider is None:
         return _AuthPlan()
@@ -123,8 +125,10 @@ def _plan_auth(
             return _AuthPlan(unsupported=f"OIDC without {RESOURCE_ENV}")
         if permission_store is None:
             return _AuthPlan(unsupported="OIDC without a permission store")
+        if admitted is None:
+            return _AuthPlan(unsupported="OIDC without an admission policy")
         return _AuthPlan(
-            authenticator=EntraAuthenticator(config, permission_store),
+            authenticator=EntraAuthenticator(config, permission_store, admitted),
             mint=lambda user_id: auth_provider.mint_runner_token(
                 user_id, _MINTED_TOKEN_TTL_SECONDS
             ),
@@ -162,6 +166,7 @@ def create_ahp_router(
     *,
     auth_provider: AuthProvider | None = None,
     permission_store: PermissionStore | None = None,
+    admitted: Callable[[str], bool] | None = None,
     backend_factory: Callable[
         [str, str | None, Callable[[str], str | None] | None], SessionBackend
     ]
@@ -171,12 +176,14 @@ def create_ahp_router(
 
     :param auth_provider: The server's auth provider; ``None`` when auth is off.
     :param permission_store: Lets the Entra path require existing users.
+    :param admitted: The OIDC admission policy (domain allowlist, admins,
+        invites) that web sign-in applies; the Entra path refuses without it.
     :param backend_factory: Test hook that builds a backend from the upstream
         URL, the user id and the token minter.
     :returns: The router.
     """
     router = APIRouter()
-    plan = _plan_auth(auth_provider, permission_store)
+    plan = _plan_auth(auth_provider, permission_store, admitted)
     make_backend = backend_factory or _client_backend
 
     @router.websocket("/ahp")
@@ -212,12 +219,20 @@ def create_ahp_router(
             except (WebSocketDisconnect, RuntimeError):
                 closed.set()
 
+        async def expired() -> None:
+            closed.set()
+            with contextlib.suppress(Exception):
+                await websocket.close(
+                    code=status.WS_1008_POLICY_VIOLATION, reason="Sign-in expired"
+                )
+
         connection = AhpConnection(
             send,
             backend_factory=lambda user_id: make_backend(upstream, user_id, plan.mint),
             authenticator=plan.authenticator,
             user_id=handshake_user,
             server_version=_server_version(),
+            on_auth_expired=expired,
         )
         try:
             while True:
