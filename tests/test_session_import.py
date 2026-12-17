@@ -2713,6 +2713,53 @@ def test_load_codex_session_ignores_a_history_base_with_an_invalid_cutoff(
     assert _codex_item_texts(imported) == ["child question", "child answer"]
 
 
+def test_a_malformed_base_record_does_not_shift_the_fork_cutoff(tmp_path: Path) -> None:
+    """A malformed record before the cutoff keeps its place, so a later record stays past it."""
+    base_id = "019e96aa-0be2-7343-8d3b-6f914d60936b"
+    child_id = "019f680e-3edc-7fa3-9d50-1c4be395fa27"
+    stamp = "2026-10-02T00:00:00.000Z"
+
+    def user(text: str) -> dict[str, object]:
+        message = {
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": text}],
+        }
+        return {"timestamp": stamp, "type": "response_item", "payload": message}
+
+    base_lines = [
+        {"timestamp": stamp, "type": "session_meta", "payload": {"id": base_id, "cwd": "/repo"}},
+        # No top-level type: malformed, and it occupies position 1.
+        {"timestamp": stamp, "payload": {"type": "message", "role": "user", "content": []}},
+        # Position 2 is past the cutoff of 2.
+        user("inherited past cutoff"),
+    ]
+    child_lines = [
+        {
+            "timestamp": stamp,
+            "type": "session_meta",
+            "payload": {
+                "id": child_id,
+                "cwd": "/repo",
+                "history_base": {"thread_id": base_id, "end_ordinal_exclusive": 2},
+            },
+        },
+        user("own question"),
+    ]
+    sessions = tmp_path / "sessions" / "2026" / "10" / "02"
+    sessions.mkdir(parents=True)
+    base_path = sessions / f"rollout-2026-10-02T00-00-00-{base_id}.jsonl"
+    fork_path = sessions / f"rollout-2026-10-02T10-30-00-{child_id}.jsonl"
+    base_path.write_text("".join(json.dumps(line) + "\n" for line in base_lines), encoding="utf-8")
+    fork_path.write_text(
+        "".join(json.dumps(line) + "\n" for line in child_lines), encoding="utf-8"
+    )
+
+    imported = load_codex_session(child_id, codex_home=tmp_path)
+
+    assert _codex_item_texts(imported) == ["own question"]
+
+
 def test_load_codex_session_imports_fork_alone_when_base_rollout_is_missing(
     tmp_path: Path,
 ) -> None:

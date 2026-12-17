@@ -1381,13 +1381,20 @@ def _codex_thread_archived(
     return (home / "archived_sessions").resolve() in rollout_path.resolve().parents
 
 
-def _codex_rollout_records(path: Path, read: TranscriptRead) -> Iterator[dict[str, object]]:
-    """Yield a rollout's records with a dict ``payload`` and a string type; count the others."""
-    for _, record in _transcript_records(path, read):
-        if isinstance(record.get("payload"), dict) and isinstance(record.get("type"), str):
-            yield record
-        else:
+def _codex_rollout_records(
+    path: Path, read: TranscriptRead, *, start: int = 0
+) -> Iterator[tuple[int, dict[str, object]]]:
+    """Yield ``(position, record)`` for each record of a rollout that the import reads.
+
+    ``position`` counts every JSON-object record before it, malformed ones included, so a
+    record keeps the ordinal a fork's cutoff refers to. A record whose type isn't a string
+    is malformed; one without a dict payload has nothing to import.
+    """
+    for position, (_, record) in enumerate(_transcript_records(path, read), start=start):
+        if not isinstance(record.get("type"), str):
             read.undecodable += 1
+        elif isinstance(record.get("payload"), dict):
+            yield position, record
 
 
 def _codex_record_ordinal(record: dict[str, object], position: int) -> int:
@@ -1458,7 +1465,7 @@ def _codex_inherited_records(
         first_ordinal = base[1] if base is not None else 0
         lineage.append((path, min(end, lineage[-1][1]) if lineage else end, first_ordinal))
     for path, end, first_ordinal in reversed(lineage):
-        for position, record in enumerate(_codex_rollout_records(path, read), start=first_ordinal):
+        for position, record in _codex_rollout_records(path, read, start=first_ordinal):
             # Paginated rollouts append records in ordinal order.
             if _codex_record_ordinal(record, position) >= end:
                 break
@@ -1602,7 +1609,7 @@ def load_codex_session(
     thread_id, rollout_path, home, thread_row = located
 
     read = TranscriptRead()
-    own_records = _codex_rollout_records(rollout_path, read)
+    own_records = (record for _, record in _codex_rollout_records(rollout_path, read))
     first = next(own_records, None)
     meta: dict[str, object] = (
         cast(dict[str, object], first["payload"])
