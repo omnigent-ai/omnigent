@@ -1216,6 +1216,34 @@ def test_create_app_sends_the_env_chrome_profile_setup_only_while_the_feature_is
     assert getattr(sent[0], "setup_start_url", None) == expected
 
 
+def test_create_app_reads_bounded_conversation_reads_live(db_uri: str, tmp_path: Path) -> None:
+    """The store's bounded-reads gate is off by default and follows the live flags."""
+    from omnigent.server.app import create_app
+    from omnigent.server.feature_flags import resolve_feature_flags
+    from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+    from omnigent.stores.host_store import HostStore
+
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    conversations = SqlAlchemyConversationStore(db_uri)
+    app = create_app(
+        agent_store=SqlAlchemyAgentStore(db_uri),
+        file_store=SqlAlchemyFileStore(db_uri),
+        conversation_store=conversations,
+        artifact_store=artifact_store,
+        host_store=HostStore(db_uri),
+        agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
+        feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": ""}),
+    )
+
+    assert conversations._bounded_reads() is False
+    app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "bounded_conversation_reads"}
+    )
+    assert conversations._bounded_reads() is True
+    app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
+    assert conversations._bounded_reads() is False
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("features", ["", "chrome_browser"], ids=["off", "on"])
 async def test_create_app_mounts_the_chrome_browser_routes_and_says_when_theyre_off(

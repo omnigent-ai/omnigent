@@ -102,6 +102,7 @@ class Feature(StrEnum):
     GITHUB_ETAG_READS = "github_etag_reads"
     HOST_SAVED_INPUT_SCAN = "host_saved_input_scan"
     SERVING_CAPACITY = "serving_capacity"
+    BOUNDED_CONVERSATION_READS = "bounded_conversation_reads"
     SAVED_MESSAGE_DELIVERY = "saved_message_delivery"
     TRANSIENT_ERROR_RETRIES = "transient_error_retries"
     SCHEDULED_RUN_SANDBOX_CLEANUP = "scheduled_run_sandbox_cleanup"
@@ -155,6 +156,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description=(
             "Share identical in-flight polling reads and let automations wait "
             "for a reconnecting host"
+        ),
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.BOUNDED_CONVERSATION_READS,
+        description=(
+            "Read conversation-store id lists, sidebar child roll-ups, latest-message "
+            "previews and runner-bound sessions in capped statements"
         ),
         owner="server",
         review_by_release="0.32.0",

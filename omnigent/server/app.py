@@ -2570,7 +2570,7 @@ def _ensure_default_genie_agent(
 
 def _runner_owner_from_bound_sessions(conversation_store: Any, runner_id: str) -> str | None:
     """Return the owner of the session that launched the runner, if known."""
-    for conv in conversation_store.list_conversations_by_runner_id(runner_id):
+    for conv in conversation_store.list_all_conversations_by_runner_id(runner_id):
         is_child = conv.parent_conversation_id is not None
         if is_child:
             # A co-located child is not the runner's launch session.
@@ -2887,6 +2887,8 @@ def create_app(
         raise ValueError("plane must be session, project or all")
     from omnigent.planes.guards import CONVERSATION_READS, guard_store
 
+    # Attach live gates to the unwrapped store; a read-only plane view can't take attributes.
+    unguarded_conversation_store = conversation_store
     conversation_store = guard_store(
         conversation_store, name="conversation", plane=plane, reads=CONVERSATION_READS
     )
@@ -3771,6 +3773,9 @@ def create_app(
     app.state.picker_curation = picker_curation
     app.state.feature_flags = resolved_feature_flags
     serve_feature_flags(lambda: app.state.feature_flags)
+    unguarded_conversation_store.bounded_reads_enabled = lambda: app.state.feature_flags.enabled(
+        Feature.BOUNDED_CONVERSATION_READS
+    )
     if project_access_provider is None:
         # Only consulted under the Factory gate, which also needs a project store.
         project_access_provider = (
@@ -6063,7 +6068,7 @@ def create_app(
         # session can still be runner-bound, and skipping it here would
         # leave it stuck "running" forever.
         affected = await asyncio.to_thread(
-            conversation_store.list_conversations_by_runner_id, runner_id
+            conversation_store.list_all_conversations_by_runner_id, runner_id
         )
         # The runner may reconnect while the store returns an older snapshot.
         if tunnel_registry.get(runner_id) is not None:
@@ -6096,7 +6101,7 @@ def create_app(
         if held is not None:
             # Sessions may have moved, stopped, or gone live elsewhere meanwhile.
             affected = await asyncio.to_thread(
-                conversation_store.list_conversations_by_runner_id, runner_id
+                conversation_store.list_all_conversations_by_runner_id, runner_id
             )
             if tunnel_registry.get(runner_id) is not None:
                 return
@@ -6569,7 +6574,7 @@ def create_app(
         failure_code = RUNNER_PROCESS_CRASH if runner_ran else "runner_failed_to_start"
         try:
             affected = await asyncio.to_thread(
-                conversation_store.list_conversations_by_runner_id, runner_id
+                conversation_store.list_all_conversations_by_runner_id, runner_id
             )
         except Exception:
             # Never lose the crash event to a failed session lookup.
@@ -6649,7 +6654,7 @@ def create_app(
         # The by-runner lookup is read-after-write consistent and includes archived
         # sessions, whose streams still need to be attached after a reconnect.
         convs = await asyncio.to_thread(
-            conversation_store.list_conversations_by_runner_id, runner_id
+            conversation_store.list_all_conversations_by_runner_id, runner_id
         )
         bound_ids = {conv.id for conv in convs}
 
