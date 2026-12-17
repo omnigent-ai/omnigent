@@ -2,14 +2,9 @@
 the server's 502 diagnostic, and that diagnostic must join its HTTP request.
 
 ``GET /v1/sessions/{id}/resources/environments/{env}/changes`` answers 502 when git can't
-list the workspace. Before this, nothing said which of the observed fast failures it was:
-
-* the runner's ``git_status_failed`` carried only a free-text message, which can name a
-  repository, so it couldn't be logged or counted;
-* a read served by the session's host while its runner was offline turned the host's
-  failure into a 502 and logged nothing on the server;
-* the server's "Runner resource read failed" row carried the embedding platform's request
-  id rather than the HTTP request's, so it could not be joined to its request.
+list the workspace. Each such 502 must carry a path-free reason class in the runner's or
+host's log and in the server's diagnostic row, a host-served one included, and the server's
+row must carry the HTTP request's id.
 
 Journey, through the real product: a real ``omnigent server`` subprocess, a real host
 daemon (``omnigent.host._daemon_entry``) that launches each session's real runner, and the
@@ -217,7 +212,7 @@ def changes_stack(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Stack]:
             }
         )
         yield _Stack(stack=stack, capture=capture, client=client, host_log=host_log)
-        dump = os.environ.get("T2709_ROWS_DUMP")
+        dump = os.environ.get("OMNIGENT_E2E_ROWS_DUMP")
         if dump:
             _dump_rows(capture.rows(), Path(dump))
 
@@ -231,26 +226,23 @@ _REPORTED_EVENTS = {
 
 
 def _dump_rows(rows: list[dict[str, object]], path: Path) -> None:
-    """Write one sample per (source, event, reason): event name, source and attributes only."""
-    samples: dict[tuple[str, str, str], dict[str, object]] = {}
+    """Write every reported row in arrival order: event name, source and attributes only."""
+    reported = []
     for row in rows:
         event = str(row.get("event_name"))
         if event not in _REPORTED_EVENTS:
             continue
         attributes = row.get("attributes")
-        attributes = attributes if isinstance(attributes, dict) else {}
-        key = (str(row.get("source")), event, str(attributes.get("reason")))
-        samples.setdefault(
-            key,
+        reported.append(
             {
                 "source": row.get("source"),
                 "event_name": event,
                 "level": row.get("level"),
                 "message": row.get("message"),
-                "attributes": attributes,
-            },
+                "attributes": attributes if isinstance(attributes, dict) else {},
+            }
         )
-    path.write_text(json.dumps(list(samples.values()), indent=2, sort_keys=True) + "\n")
+    path.write_text(json.dumps(reported, indent=2, sort_keys=True) + "\n")
 
 
 # ── Workspace fixtures ────────────────────────────────────────────────────────

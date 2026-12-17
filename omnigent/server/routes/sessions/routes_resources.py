@@ -340,7 +340,9 @@ def _git_status_reason(payload: object) -> str | None:
         reason = error.get("reason") if isinstance(error, dict) else None
     if reason is None:
         return None
-    return str(reason) if reason in GitStatusReason._value2member_map_ else "unrecognized"
+    if not isinstance(reason, str) or reason not in GitStatusReason._value2member_map_:
+        return "unrecognized"
+    return reason
 
 
 def _request_id_attribute() -> dict[str, str]:
@@ -403,16 +405,17 @@ def _log_host_read_failure(session_id: str, op: str, exc: HostFsError) -> None:
     :param exc: The host's failure; its message is not logged, as it can name a path.
     """
     reason = _git_status_reason(exc.reason)
+    code = _error_code(exc.code)
     _logger.warning(
         "Host workspace read failed; answering 502: %s %s",
         exc.status,
-        reason or exc.code,
+        reason or code,
         extra=debug_event(
             "host_workspace_read_failed",
             session_id=session_id,
             op=_error_code(op),
             http_status=exc.status,
-            host_error_code=_error_code(exc.code),
+            host_error_code=code,
             **({"reason": reason} if reason is not None else {}),
             **_request_id_attribute(),
         ),

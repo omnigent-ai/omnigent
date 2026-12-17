@@ -11981,14 +11981,22 @@ async def test_github_info_falls_back_to_host_when_runner_offline(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("host_reason", "logged_reason"),
-    [("runner_required", "runner_required"), ("/srv/private", "unrecognized"), (None, None)],
+    ("host_code", "host_reason", "logged_code", "logged_reason"),
+    [
+        ("git_status_failed", "runner_required", "git_status_failed", "runner_required"),
+        ("git_status_failed", "/srv/private", "git_status_failed", "unrecognized"),
+        ("git_status_failed", None, "git_status_failed", None),
+        # An older host sends no reason; a malformed code must not reach the message either.
+        ("/srv/private/code", None, "unrecognized", None),
+    ],
 )
 async def test_changes_served_by_host_logs_its_failure_reason(
     offline_env_client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
+    host_code: str,
     host_reason: str | None,
+    logged_code: str,
     logged_reason: str | None,
 ) -> None:
     """A host-served read answered with a 502 logs the host's status, code and reason class."""
@@ -11998,7 +12006,7 @@ async def test_changes_served_by_host_logs_its_failure_reason(
     message = "Repository 'private-repo': git status exited 128"
 
     async def _fake_read(**_kwargs: Any) -> dict[str, Any]:
-        raise _host_filesystem.HostFsError(500, "git_status_failed", message, host_reason)
+        raise _host_filesystem.HostFsError(500, host_code, message, host_reason)
 
     monkeypatch.setattr(_host_filesystem, "read_workspace_from_host", _fake_read)
     set_current_request_id("0123456789abcdef0123456789abcdef")
@@ -12017,7 +12025,7 @@ async def test_changes_served_by_host_logs_its_failure_reason(
     expected: dict[str, object] = {
         "op": "changes",
         "http_status": 500,
-        "host_error_code": "git_status_failed",
+        "host_error_code": logged_code,
         "request_id": "0123456789abcdef0123456789abcdef",
     }
     if logged_reason is not None:
@@ -13964,12 +13972,17 @@ async def test_routes_that_do_not_opt_in_still_report_a_runner_refusal_as_502(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("runner_reason", "logged_reason"),
-    [("repo_limit", "repo_limit"), ("Path /srv/cache", "unrecognized")],
+    [
+        ("repo_limit", "repo_limit"),
+        ("Path /srv/cache", "unrecognized"),
+        (["/srv/cache"], "unrecognized"),
+        ({"path": "/srv/cache"}, "unrecognized"),
+    ],
 )
 async def test_changes_502_logs_the_runner_reason_and_request_id(
     runner_globals_reset: None,
     caplog: pytest.LogCaptureFixture,
-    runner_reason: str,
+    runner_reason: object,
     logged_reason: str,
 ) -> None:
     """The diagnostic carries the runner's reason class and the HTTP request's id."""

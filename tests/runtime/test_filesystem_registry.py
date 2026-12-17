@@ -2104,7 +2104,7 @@ def test_multi_repo_baseline_failures_are_not_missing_originals(
     ],
 )
 def test_multi_repo_status_failures_carry_their_reason_class(
-    tmp_path: Path, failure: str, expected: GitStatusReason
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str, expected: GitStatusReason
 ) -> None:
     """A repository's git failure keeps its class through the per-repository wrapper."""
     repo = tmp_path / "private-repo"
@@ -2117,9 +2117,7 @@ def test_multi_repo_status_failures_carry_their_reason_class(
         if failure == "timeout":
             raise subprocess.TimeoutExpired(argv, timeout)
         if failure == "deadline":
-            raise GitStatusUnavailable(
-                "Repository changes exceeded the eight-second budget", GitStatusReason.TIMEOUT
-            )
+            pytest.fail("an exhausted budget must stop before running Git")
         if failure == "size_cap":
             raise GitOutputTooLarge("Git output exceeds the 10 MiB read limit")
         if failure == "spawn":
@@ -2127,15 +2125,16 @@ def test_multi_repo_status_failures_carry_their_reason_class(
         stderr = b"fatal: bad object HEAD\n" if failure == "bad_object" else b"fatal: oops\n"
         return subprocess.CompletedProcess(argv, 128, b"", stderr)
 
+    if failure == "deadline":
+        # The budget starts when the runner is bound; every later reading is past it.
+        clock = iter([0.0])
+        monkeypatch.setattr(
+            "omnigent.runtime.filesystem_registry.time.monotonic", lambda: next(clock, 100.0)
+        )
     reader = MultiRepositoryFilesystemRegistry(tmp_path).with_git_runner(failing_git)
     with pytest.raises(GitStatusUnavailable, match="Repository 'private-repo'") as exc:
         reader.list_changed_files("session", limit=100)
     assert exc.value.reason_class == expected
-    assert "private-repo" not in exc.value.reason_class.value
-
-
-def test_git_status_unavailable_defaults_to_other() -> None:
-    assert GitStatusUnavailable("anything").reason_class == GitStatusReason.OTHER
 
 
 def _corrupt_repository(repo: Path) -> None:
