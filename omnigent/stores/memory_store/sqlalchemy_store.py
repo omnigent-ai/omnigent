@@ -6,7 +6,7 @@ import builtins
 from typing import Literal, cast
 
 from sqlalchemy import CursorResult, delete, select
-from sqlalchemy.exc import DataError, IntegrityError, SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, defer
 
 from omnigent.db.db_models import SqlMemory, current_workspace_id
@@ -219,16 +219,23 @@ class SqlAlchemyMemoryStore(MemoryStore):
             .returning(SqlMemory.path)
         )
 
+        statement_error: SQLAlchemyError | None = None
+
         def write(session: Session) -> set[str]:
-            return set(session.scalars(statement))
+            nonlocal statement_error
+            try:
+                return set(session.scalars(statement))
+            except SQLAlchemyError as exc:
+                # Preserve the original exception for transaction-level retries.
+                statement_error = exc
+                raise
 
         try:
             deleted = run_write_transaction(self._write_session, "delete_memories", write)
-        except (IntegrityError, DataError):
-            # A rejected row rolled back the batch. Isolate it with individual deletes.
-            return super().delete_many(actor, paths)
-        except SQLAlchemyError:
-            # Don't replay a deletion when the commit outcome is unknown.
+        except SQLAlchemyError as exc:
+            # Only replay a rolled-back statement, never a commit or cleanup failure.
+            if exc is statement_error:
+                return super().delete_many(actor, paths)
             return [(path, "failed") for path in paths]
         for path in deleted:
             results[first_index[path]] = (path, "deleted")

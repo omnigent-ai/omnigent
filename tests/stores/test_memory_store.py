@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from typing import Any
 
 import pytest
 import sqlalchemy as sa
@@ -58,7 +59,16 @@ class TestSqlAlchemyMemoryStore(MemoryStoreConformance):
         with workspace_scope(2):
             assert store.get(ALICE, "/a") is not None
 
-    def test_delete_many_isolates_a_rejected_row(self, store: MemoryStore, db_uri: str) -> None:
+    @pytest.mark.parametrize(
+        "rejection",
+        [
+            pytest.param("RAISE(ABORT, 'blocked')", id="integrity-error"),
+            pytest.param("json('invalid')", id="operational-error"),
+        ],
+    )
+    def test_delete_many_isolates_a_rejected_row(
+        self, store: MemoryStore, db_uri: str, rejection: str
+    ) -> None:
         engine = get_or_create_engine(db_uri)
         if engine.dialect.name != "sqlite":
             pytest.skip("uses a SQLite trigger to reject one deletion")
@@ -67,7 +77,7 @@ class TestSqlAlchemyMemoryStore(MemoryStoreConformance):
         with engine.begin() as connection:
             connection.exec_driver_sql(
                 "CREATE TRIGGER reject_delete BEFORE DELETE ON memories "
-                "WHEN OLD.path = '/blocked' BEGIN SELECT RAISE(ABORT, 'blocked'); END"
+                f"WHEN OLD.path = '/blocked' BEGIN SELECT {rejection}; END"
             )
 
         assert store.delete_many(ALICE, ["/a", "/blocked", "/b"]) == [
@@ -77,8 +87,9 @@ class TestSqlAlchemyMemoryStore(MemoryStoreConformance):
         ]
         assert [entry.path for entry in store.list(ALICE).entries] == ["/blocked"]
 
+    @pytest.mark.parametrize("committed", [False, True], ids=["before-commit", "lost-ack"])
     def test_delete_many_does_not_replay_an_uncertain_commit(
-        self, store: MemoryStore, db_uri: str
+        self, store: MemoryStore, db_uri: str, monkeypatch: pytest.MonkeyPatch, committed: bool
     ) -> None:
         engine = get_or_create_engine(db_uri)
         if not engine.dialect.delete_returning:
@@ -86,19 +97,24 @@ class TestSqlAlchemyMemoryStore(MemoryStoreConformance):
         store.write(ALICE, "/a", "x")
         store.write(ALICE, "/b", "y")
 
-        def fail_commit(_connection: sa.Connection) -> None:
-            raise sa.exc.OperationalError("COMMIT", None, OSError("connection lost"))
+        real_commit = engine.dialect.do_commit
 
-        sa.event.listen(engine, "commit", fail_commit, once=True)
-        try:
+        def fail_commit(connection: Any) -> None:
+            if committed:
+                real_commit(connection)
+            raise engine.dialect.loaded_dbapi.OperationalError("connection lost")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(engine.dialect, "do_commit", fail_commit)
             with recorded_statements(db_uri) as statements:
                 assert store.delete_many(ALICE, ["/a", "/b"]) == [
                     ("/a", "failed"),
                     ("/b", "failed"),
                 ]
-        finally:
-            sa.event.remove(engine, "commit", fail_commit)
         assert sum(map(is_write_statement, statements)) == 1
+        assert [entry.path for entry in store.list(ALICE).entries] == (
+            [] if committed else ["/a", "/b"]
+        )
 
     def test_lists_in_path_order_across_pages(self, store: MemoryStore) -> None:
         for path in ("/b", "/a/z", "/a", "/c", "/a/b"):
