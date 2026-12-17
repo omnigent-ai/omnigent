@@ -24,7 +24,7 @@ from omnigent.factory.beta.slack_link import SlackLinkBody
 from omnigent.factory.beta.store import WORKSPACE_SCOPE, BetaClaimTakenError
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, AuthProvider
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
 from tests.server.test_factory_beta import ALICE, BOB
@@ -400,7 +400,10 @@ async def test_pilot_hook_refuses_new_shares_and_links_for_its_owner_but_keeps_e
 async def test_project_members_read_only_sanitized_connection_details(
     make: Any, db_uri: str, level: int
 ) -> None:
-    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    from omnigent.server.feature_flags import resolve_feature_flags
+    from tests.server.helpers import create_test_session
+
+    app, client, project, _ = await make("factory,automations_v2", opted_in=True, people=True)
     _mount_automations(app)
     linked = (await _link(client, project)).json()
     second = (await _link(client, project, "C0SECOND")).json()
@@ -409,7 +412,7 @@ async def test_project_members_read_only_sanitized_connection_details(
         "This automation watches Jira and starts one Omnigent session per matching issue.\n"
         "Private project rules"
     )
-    store.create(
+    automation = store.create(
         uuid.uuid4().hex,
         "Private intake name",
         private_prompt,
@@ -483,6 +486,115 @@ async def test_project_members_read_only_sanitized_connection_details(
         await client.get(f"/v1/projects/{project}/factory/connections", headers=stranger)
     ).status_code == 404
 
+    session_id = (await create_test_session(client))["id"]
+    app.state.factory.conversation_store.set_conversation_project(session_id, project)
+    store.create_run(uuid.uuid4().hex, automation.id, "succeeded", 1, conversation_id=session_id)
+    path = f"/v1/scheduled-tasks/{automation.id}"
+    detail = await client.get(path, headers=BOB_HEADERS)
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["viewer_role"] == "viewer"
+    assert detail.json()["prompt"] == private_prompt
+    assert (
+        await client.get(f"/v1/scheduled-tasks/{linked['manager_task_id']}", headers=BOB_HEADERS)
+    ).status_code == 404
+    history = await client.get(path + "/runs", headers=BOB_HEADERS)
+    assert history.status_code == 200, history.text
+    assert history.json()["runs"][0]["conversation_id"] == session_id
+    assert (await client.get(f"/v1/sessions/{session_id}", headers=BOB_HEADERS)).status_code == 200
+    for method, suffix, body in (
+        ("PATCH", "", {"name": "Changed"}),
+        ("PATCH", "", {"state": "paused"}),
+        ("DELETE", "", None),
+        ("POST", "/run", None),
+        ("PUT", "/permissions", {"user_id": CAROL, "level": LEVEL_READ}),
+    ):
+        assert (
+            await client.request(method, path + suffix, json=body, headers=BOB_HEADERS)
+        ).status_code == 404
+    assert (await client.get(path, headers=stranger)).status_code == 404
+    assert (await client.get(path + "/runs", headers=stranger)).status_code == 404
+    assert (await client.get(path)).json()["viewer_role"] == "owner"
+
+    deleted = store.create(
+        uuid.uuid4().hex,
+        "Deleted automation",
+        "Work",
+        "FREQ=DAILY",
+        ALICE,
+        uuid.uuid4().hex,
+        "UTC",
+        project_id=project,
+    )
+    store.delete(deleted.id)
+
+    cursor = None
+    visible = []
+    empty_page = False
+    for _ in range(10):
+        params = {"project_id": project, "limit": 1, **({"after": cursor} if cursor else {})}
+        with recorded_statements(engines=[sa.Engine]) as statements:
+            response = await client.get(
+                "/v1/scheduled-tasks/shared", params=params, headers=BOB_HEADERS
+            )
+        assert response.status_code == 200, response.text
+        page = response.json()
+        visible.extend(page["scheduled_tasks"])
+        cursor = page["next_cursor"]
+        empty_page |= not page["scheduled_tasks"] and cursor is not None
+        task_pages = [sql for sql in statements if "ORDER BY scheduled_tasks.created_at" in sql]
+        assert len(task_pages) == 1 and "LIMIT" in task_pages[0], statements
+        if cursor is None:
+            break
+    assert cursor is None and empty_page
+    assert [task["id"] for task in visible] == [automation.id]
+    assert visible[0]["viewer_role"] == "viewer"
+    for invalid in ("not-a-cursor", f"{2**63}:{automation.id}", f"-1:{automation.id}"):
+        assert (
+            await client.get(
+                "/v1/scheduled-tasks/shared",
+                params={"project_id": project, "after": invalid},
+                headers=BOB_HEADERS,
+            )
+        ).status_code == 422
+    assert (
+        await client.get(
+            "/v1/scheduled-tasks/shared", params={"project_id": project}, headers=stranger
+        )
+    ).status_code == 404
+
+    from omnigent.server.auth import SharingMode
+
+    conversations = app.state.factory.conversation_store
+    store.update(automation.id, session_id=session_id, workspace="/workspace/project")
+    conversations.set_host_id(session_id, None, workspace="/home/owner")
+    app.state.factory_sharing_mode = lambda: SharingMode.RESTRICTED_READ_ONLY
+    assert (await client.get(path, headers=BOB_HEADERS)).status_code == 404
+    restricted = await client.get(
+        "/v1/scheduled-tasks/shared", params={"project_id": project}, headers=BOB_HEADERS
+    )
+    assert restricted.status_code == 200 and restricted.json()["scheduled_tasks"] == []
+    conversations.set_host_id(session_id, None, workspace="/workspace/project")
+    assert (await client.get(path, headers=BOB_HEADERS)).status_code == 200
+    app.state.factory_sharing_mode = lambda: SharingMode.ON
+
+    if level == LEVEL_READ:
+        SqlProjectShareProvider(db_uri).revoke(entity, BOB, actor=ALICE)
+    elif level == LEVEL_EDIT:
+        app.state.factory.settings.update(project, actor_user_id=ALICE, changes={"enabled": False})
+    else:
+        app.state.feature_flags = resolve_feature_flags(
+            {"OMNIGENT_FEATURES": "-factory,automations_v2"}
+        )
+    assert (await client.get(path, headers=BOB_HEADERS)).status_code == 404
+    assert (await client.get(path + "/runs", headers=BOB_HEADERS)).status_code == 404
+    assert (await client.get(f"/v1/sessions/{session_id}", headers=BOB_HEADERS)).status_code == 404
+    with recorded_statements(engines=[sa.Engine]) as statements:
+        refused_list = await client.get(
+            "/v1/scheduled-tasks/shared", params={"project_id": project}, headers=BOB_HEADERS
+        )
+    assert refused_list.status_code == 404
+    assert not any("FROM scheduled_tasks" in sql for sql in statements)
+
 
 @pytest.mark.asyncio
 async def test_accounts_readers_see_the_owners_live_watcher_state(make: Any, db_uri: str) -> None:
@@ -515,13 +627,25 @@ async def test_accounts_readers_see_the_owners_live_watcher_state(make: Any, db_
         return {"Authorization": f"Bearer {token}"}
 
     app, client, project, _ = await make(
-        "factory",
+        "factory,automations_v2",
         opted_in=True,
         people=True,
         auth_provider=auth,
         account_store=accounts,
         headers=headers(ALICE),
     )
+    _mount_automations(app, auth_provider=auth)
+    with app.state.factory_owner_scope(ALICE):
+        automation = app.state.scheduled_task_store.create(
+            uuid.uuid4().hex,
+            "Project automation",
+            "Work",
+            "FREQ=DAILY",
+            ALICE,
+            uuid.uuid4().hex,
+            "UTC",
+            project_id=project,
+        )
     linked = await _link(client, project)
     assert linked.status_code == 200, linked.text
     binding = linked.json()
@@ -529,6 +653,8 @@ async def test_accounts_readers_see_the_owners_live_watcher_state(make: Any, db_
         f"/v1/projects/{project}/factory/shares/{BOB}", json={"level": "viewer"}
     )
     assert shared.status_code == 200, shared.text
+    task_path = f"/v1/scheduled-tasks/{automation.id}"
+    assert (await client.get(task_path, headers=headers(BOB))).status_code == 200
     for state in ("active", "paused"):
         if state == "paused":
             paused = await client.post(f"{_links(project)}/{binding['id']}/pause")
@@ -553,15 +679,21 @@ async def test_accounts_readers_see_the_owners_live_watcher_state(make: Any, db_
     )
     reader = await client.get(_links(project), headers=headers(BOB))
     assert reader.status_code == 200 and reader.json()["data"][0]["manager_state"] == "paused"
+    assert (await client.get(task_path, headers=headers(BOB))).status_code == 200
     with app.state.scheduled_task_store._engine.begin() as connection:
         connection.execute(
             sa.update(SqlScheduledTask)
-            .where(SqlScheduledTask.id == binding["manager_task_id"])
+            .where(SqlScheduledTask.id.in_([binding["manager_task_id"], automation.id]))
             .values(account_generation=previous_generation)
         )
     reader = await client.get(_links(project), headers=headers(BOB))
     assert reader.status_code == 200
     assert reader.json()["data"][0]["manager_state"] == "needs_repair"
+    assert (await client.get(task_path, headers=headers(BOB))).status_code == 404
+    listed = await client.get(
+        "/v1/scheduled-tasks/shared", params={"project_id": project}, headers=headers(BOB)
+    )
+    assert listed.status_code == 200 and listed.json()["scheduled_tasks"] == []
 
 
 @pytest.mark.asyncio
@@ -789,7 +921,7 @@ async def test_link_changes_are_audited_oldest_first(make: Any) -> None:
     assert pages[1]["next_cursor"] is None
 
 
-def _mount_automations(app: FastAPI) -> None:
+def _mount_automations(app: FastAPI, *, auth_provider: AuthProvider | None = None) -> None:
     from omnigent.server.auth import UnifiedAuthProvider
     from omnigent.server.routes.scheduled_tasks import create_scheduled_tasks_router
 
@@ -801,9 +933,8 @@ def _mount_automations(app: FastAPI) -> None:
             agent_cache=app.state.factory.agent_cache,
             conversation_store=app.state.factory.conversation_store,
             permission_store=app.state.permission_store,
-            auth_provider=(
-                UnifiedAuthProvider(source="header") if app.state.factory.authenticated else None
-            ),
+            auth_provider=auth_provider
+            or (UnifiedAuthProvider(source="header") if app.state.factory.authenticated else None),
         ),
         prefix="/v1",
     )
