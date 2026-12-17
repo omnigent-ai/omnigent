@@ -5676,12 +5676,36 @@ async def test_a_role_in_a_sandbox_project_launches_its_own_sandbox(
 
 
 @pytest.mark.parametrize(
-    "state", ["healthy", "offline", "release-fails", "agent-changed", "undo-grace", "concurrent"]
+    "state",
+    [
+        "healthy",
+        "offline",
+        "release-fails",
+        "release-raises",
+        "agent-changed",
+        "concurrent",
+        "undo-grace",
+        "undo",
+        "self-archive",
+        "live-runner",
+        "late-turn",
+        "missing-time",
+        "bad-time",
+    ],
 )
 async def test_restart_stopped_role_sandbox(
-    client_for: Any, db_uri: str, state: str, monkeypatch: pytest.MonkeyPatch
+    client_for: Any,
+    db_uri: str,
+    state: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
+    from unittest.mock import AsyncMock, Mock
+
+    from omnigent.server import managed_hosts
     from omnigent.server.managed_hosts import ManagedSandboxConfig, ManagedSandboxDeployment
+    from omnigent.server.routes import sessions
+    from omnigent.server.routes._sessions import orchestration
     from omnigent.server.routes.sessions import routes_core
     from tests.server.helpers import FakeSandboxLauncher
     from tests.server.test_managed_hosts import _registering_host
@@ -5702,15 +5726,21 @@ async def test_restart_stopped_role_sandbox(
     monkeypatch.setattr(routes_core, "_start_managed_launch_task", track)
 
     def register(invocation):
+        if state == "late-turn" and len(launcher.provisioned_names) == 2:
+            monkeypatch.setitem(orchestration._session_status_cache, old.id, "running")
         if state == "agent-changed" and len(launcher.provisioned_names) == 2:
             heartbeat = hosts.get_host(old.host_id).updated_at + 30
             hosts.heartbeat(old.host_id, observed_at=heartbeat)
         _registering_host(hosts)(invocation)
 
-    launcher = FakeSandboxLauncher(on_host_start=register)
+    launcher = FakeSandboxLauncher(on_host_start=register, can_resume=True)
     app.state.sandbox_config = ManagedSandboxDeployment.single(
         ManagedSandboxConfig(
-            "https://sandbox.example.test", lambda: launcher, 3600, provider="modal"
+            "https://sandbox.example.test",
+            lambda: launcher,
+            3600,
+            provider="modal",
+            stop_on_archive=True,
         )
     )
     project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
@@ -5732,21 +5762,47 @@ async def test_restart_stopped_role_sandbox(
             f"/v1/projects/{project_id}/identities/orchestrator/session/stop", headers=HEADERS
         )
         assert stopped.json()["stopped"]
-        if state != "undo-grace":
+        if state not in {"undo-grace", "undo"}:
             store.set_labels(stopped.json()["session_id"], {ARCHIVED_AT_LABEL_KEY: "1"})
 
     old = await start()
-    if state == "undo-grace":
-        store.set_runner_id(old.id, "old-runner")
-    await stop()
+    path = f"/v1/sessions/{old.id}"
+    runner = token_bound_runner_id("old-runner")
+    has_runner = state in {"undo-grace", "undo", "self-archive", "live-runner"}
+    if has_runner:
+        store.set_runner_id(old.id, runner)
+    if state == "live-runner":
+        store.touch_runner_liveness([runner], old.updated_at)
+    if state == "self-archive":
+        store.set_session_live_status(old.id, "running")
+        headers = {
+            **HEADERS,
+            ORCHESTRATION_SOURCE_HEADER: old.id,
+            RUNNER_TUNNEL_TOKEN_HEADER: "old-runner",
+        }
+        archived = await client.patch(path, headers=headers, json={"archived": True})
+        assert archived.status_code == 200, archived.text
+        store.set_labels(old.id, {ARCHIVED_AT_LABEL_KEY: "1"})
+    else:
+        await stop()
+    if state == "missing-time":
+        store.delete_label(old.id, ARCHIVED_AT_LABEL_KEY)
+    if state == "bad-time":
+        store.set_labels(old.id, {ARCHIVED_AT_LABEL_KEY: "unknown"})
     if state == "agent-changed":
         projects.update(
             project_id,
             config={"host_type": "managed", "agent_id": IDENTITY_AGENT_ID},
             user_id=ALICE,
         )
-    if state in {"offline", "release-fails"}:
+    if state in {"offline", "release-fails", "release-raises", "late-turn"}:
         hosts.set_offline(old.host_id)
+    if state == "release-raises":
+        monkeypatch.setattr(
+            managed_hosts, "terminate_managed_host", AsyncMock(side_effect=RuntimeError)
+        )
+    handoff = Mock(wraps=store.handoff_archived_host)
+    monkeypatch.setattr(store, "handoff_archived_host", handoff)
     released = []
 
     def terminate(sandbox_id: str) -> None:
@@ -5797,7 +5853,31 @@ async def test_restart_stopped_role_sandbox(
     else:
         assert len(launcher.provisioned_names) == 2
         assert new.host_id != old.host_id
-        assert released == [("sb-fake-1", new.id, new.host_id)]
+        if state in {"offline", "release-fails", "agent-changed"}:
+            assert released == [("sb-fake-1", new.id, new.host_id)]
+            if state == "release-fails":
+                assert "Failed to terminate managed sandbox sb-fake-1" in caplog.text
+            return
+        if state == "release-raises":
+            assert "Failed to release stopped role sandbox" in caplog.text
+            return
+        if state == "undo":
+            undone = await client.patch(path, headers=HEADERS, json={"archived": False})
+            assert undone.status_code == 200, undone.text
+        source = store.get_conversation(old.id)
+        assert (source.host_id, source.workspace) == (old.host_id, old.workspace)
+        if has_runner:
+            assert source.runner_id == runner
+        if state == "undo":
+            assert not source.archived and hosts.get_host(old.host_id)
+        if state == "undo-grace":
+            stop_runner = AsyncMock(return_value=True)
+            monkeypatch.setattr(sessions, "_stop_session_host_runner", stop_runner)
+            await orchestration._pending_archive_stops[old.id]
+            assert stop_runner.await_args.args[:3] == (old.id, old.host_id, runner)
+            assert launcher.stopped == ["sb-fake-1"]
+        assert released == []
+        assert handoff.call_count == (1 if state == "late-turn" else 0)
 
 
 async def _filed_session(client: httpx.AsyncClient, project_id: str, **fields: Any) -> str:

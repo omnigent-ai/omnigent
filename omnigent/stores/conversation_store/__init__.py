@@ -2600,10 +2600,17 @@ class ConversationStore(ABC):
         )
 
     def handoff_archived_host(
-        self, previous: Conversation, successor: Conversation, host: "Host", *, reuse: bool
+        self,
+        previous: Conversation,
+        successor: Conversation,
+        host: "Host",
+        *,
+        reuse: bool,
+        to_stored: Callable[[str], str | None] | None = None,
+        locally_busy: Callable[[Conversation], bool] | None = None,
     ) -> bool:
         """Move an exclusive host to the successor or detach it after another host bound."""
-        del previous, successor, host, reuse
+        del previous, successor, host, reuse, to_stored, locally_busy
         return False
 
     @abstractmethod

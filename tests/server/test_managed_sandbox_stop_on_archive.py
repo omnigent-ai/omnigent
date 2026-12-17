@@ -23,6 +23,7 @@ from omnigent.server.managed_hosts import (
 from omnigent.server.routes._sessions import orchestration
 from omnigent.server.scheduled.schedule import continued_sandbox_host_id
 from omnigent.stores.conversation_store import (
+    ARCHIVED_AT_LABEL_KEY,
     CREATED_BY_SESSION_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
@@ -206,6 +207,7 @@ async def test_stopped_role_sandbox_rejects_mismatch(db_uri, mismatch):
     labels = {PROJECT_IDENTITY_LABEL_KEY: "a" * 32}
     _, hosts, conversations, old = await _archived_session_on_a_sandbox(db_uri, labels=labels)
     conversations.set_conversation_project(old.id, "b" * 32)
+    conversations.set_labels(old.id, {ARCHIVED_AT_LABEL_KEY: "1"})
     successor = conversations.create_conversation(
         project_id="c" * 32 if mismatch == "project" else "b" * 32,
         labels={PROJECT_IDENTITY_LABEL_KEY: "d" * 32} if mismatch == "identity" else labels,
@@ -215,28 +217,46 @@ async def test_stopped_role_sandbox_rejects_mismatch(db_uri, mismatch):
     assert candidate is None
 
 
-@pytest.mark.parametrize("race", ["shared", "generation", "undo", "archived"])
+@pytest.mark.parametrize(
+    "race", ["shared", "generation", "undo", "archived", "inactive", "runner", "waiting", "codec"]
+)
 async def test_archived_host_handoff_requires_exclusive_unchanged_binding(db_uri, race):
     from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
-    from tests.factory.test_session_ids import _project
+    from tests.factory.test_session_ids import DECIMAL, _project
 
     project = _project(db_uri)
     labels = {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID}
     _, hosts, conversations, previous = await _archived_session_on_a_sandbox(db_uri, labels=labels)
     conversations.set_conversation_project(previous.id, project)
+    if race == "runner":
+        conversations.set_runner_id(previous.id, "runner")
     previous = conversations.get_conversation(previous.id)
     host = hosts.get_host(previous.host_id)
     successor = conversations.create_conversation(project_id=project, labels=labels)
     assert SqlAlchemyProjectIdentityStore(db_uri).set_active_session(
-        project, LEAD_IDENTITY_UUID, successor.id
+        project, LEAD_IDENTITY_UUID, previous.id if race == "inactive" else successor.id
     )
+    if race == "codec":
+        assert conversations.handoff_archived_host(
+            replace(previous, id=DECIMAL.to_public(previous.id)),
+            replace(successor, id=DECIMAL.to_public(successor.id)),
+            host,
+            reuse=True,
+            to_stored=DECIMAL.to_stored,
+        )
+        assert conversations.get_conversation(successor.id).host_id == host.host_id
+        return
     if race == "shared":
         conversations.create_conversation(host_id=previous.host_id, workspace="/other")
     elif race == "generation":
         host = replace(host, sandbox_id="previous-generation")
     elif race == "undo":
         conversations.update_conversation(previous.id, archived=False)
-    else:
+    elif race == "runner":
+        conversations.touch_runner_liveness(["runner"], previous.updated_at)
+    elif race == "waiting":
+        conversations.set_session_live_status(previous.id, "waiting")
+    elif race == "archived":
         conversations.update_conversation(successor.id, archived=True)
     assert not conversations.handoff_archived_host(previous, successor, host, reuse=True)
     assert conversations.get_conversation(previous.id).host_id == host.host_id

@@ -19,6 +19,7 @@ import time
 import uuid
 from collections import deque
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping, Sequence
+from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import httpx
@@ -560,6 +561,7 @@ from omnigent.util.trailing_batch_throttle import TrailingBatchThrottle
 if TYPE_CHECKING:
     from omnigent.entities.workflow import Workflow
     from omnigent.factory.runtime import FactoryRuntime
+    from omnigent.factory.session_ids import SessionIdCodec
     from omnigent.server.host_session_recovery import HostSessionRecoverer
     from omnigent.session_recovery import SessionRecovery
 
@@ -5840,6 +5842,7 @@ def _stopped_role_sandbox(
     hosts: HostStore,
 ) -> tuple[Conversation, Host] | None:
     from omnigent.db.account_authority import account_generation
+    from omnigent.server.routes import sessions as _facade
     from omnigent.stores.sandbox_profile_store import PROFILE_LABEL_KEYS
 
     # A project selects at most one repository. A second entry rules out reuse.
@@ -5866,6 +5869,16 @@ def _stopped_role_sandbox(
         or previous.project_id != successor.project_id
     ):
         return None
+    # Leave the binding intact for Undo and for self-archive's deferred runner stop.
+    archived_at = previous.labels.get(ARCHIVED_AT_LABEL_KEY, "")
+    if (
+        not archived_at.isdigit()
+        or now_epoch() - int(archived_at) <= _facade._ARCHIVE_STOP_UNDO_GRACE_S
+        or runner_seen_is_fresh(previous.runner_last_seen)
+        or previous.live_status in _MID_TURN_STATUSES
+        or (previous.live_status is None and previous.next_position != 0)
+    ):
+        return None
     host = hosts.get_host(previous.host_id)
     if (
         host is None
@@ -5885,16 +5898,8 @@ def _can_reuse_role_sandbox(
     provider: str | None,
     profile: dict[str, Any] | None,
 ) -> bool:
-    from omnigent.server.routes import sessions as _facade
     from omnigent.stores.sandbox_profile_store import profile_from_labels, same_profile_identity
 
-    # Archive defers runner teardown through Undo. The label truncates to whole seconds.
-    archived_at = previous.labels.get(ARCHIVED_AT_LABEL_KEY, "")
-    if (
-        not archived_at.isdigit()
-        or now_epoch() - int(archived_at) <= _facade._ARCHIVE_STOP_UNDO_GRACE_S
-    ):
-        return False
     saved = profile_from_labels(previous.labels)
     return bool(
         host_is_live(host)
@@ -5933,6 +5938,7 @@ async def _run_managed_launch(
     adopt_default_profile: bool = False,
     keyed_wake: bool | None = None,
     stopped_session_id: str | None = None,
+    role_session_ids: SessionIdCodec | None = None,
 ) -> None:
     """
     Provision a managed sandbox for a session in the background.
@@ -6005,6 +6011,7 @@ async def _run_managed_launch(
         recorded profile takes the provider's default, as a scheduled
         fire's session reset does.
     :param stopped_session_id: The stopped Factory role session whose sandbox may be reused.
+    :param role_session_ids: Deployment codec for the role's session ids.
     :param keyed_wake: On a relaunch, whether the host routes by its own id (see
         :func:`_managed_wake_is_keyed`), or ``None`` to read it from the session's labels.
     """
@@ -6120,6 +6127,14 @@ async def _run_managed_launch(
     reused = None
     stale = None
     if stopped_session_id is not None and saved_conversation is not None:
+
+        def locally_busy(source: Conversation) -> bool:
+            return _session_status_from_cache(source.id) == "running" or (
+                source.runner_id is not None
+                and tunnel_registry is not None
+                and tunnel_registry.get(source.runner_id) is not None
+            )
+
         try:
             candidate = await asyncio.to_thread(
                 _stopped_role_sandbox,
@@ -6129,8 +6144,16 @@ async def _run_managed_launch(
                 conversation_store,
                 host_store,
             )
-            if candidate is not None:
+            if candidate is not None and not locally_busy(candidate[0]):
                 previous, host = candidate
+                handoff = partial(
+                    conversation_store.handoff_archived_host,
+                    previous,
+                    saved_conversation,
+                    host,
+                    to_stored=role_session_ids.to_stored if role_session_ids else None,
+                    locally_busy=locally_busy,
+                )
                 if not _can_reuse_role_sandbox(
                     previous,
                     host,
@@ -6138,14 +6161,8 @@ async def _run_managed_launch(
                     provider or sandbox_config.default.provider,
                     profile,
                 ):
-                    stale = candidate
-                elif previous.workspace and await asyncio.to_thread(
-                    conversation_store.handoff_archived_host,
-                    previous,
-                    saved_conversation,
-                    host,
-                    reuse=True,
-                ):
+                    stale = host, handoff
+                elif previous.workspace and await asyncio.to_thread(handoff, reuse=True):
                     reused = ManagedHostLaunch(
                         host.host_id, previous.workspace, host.sandbox_id, host.sandbox_provider
                     )
@@ -6201,18 +6218,12 @@ async def _run_managed_launch(
             held_runner_id=held_runner_id,
             reused=reused is not None,
         )
-        if stale is not None and saved_conversation is not None:
+        if stale is not None:
             from omnigent.server.managed_hosts import terminate_managed_host
 
-            previous, host = stale
+            host, handoff = stale
             try:
-                if await asyncio.to_thread(
-                    conversation_store.handoff_archived_host,
-                    previous,
-                    saved_conversation,
-                    host,
-                    reuse=False,
-                ):
+                if await asyncio.to_thread(handoff, reuse=False):
                     await terminate_managed_host(
                         host, host_store, sandbox_config, keep_if_bound=True
                     )

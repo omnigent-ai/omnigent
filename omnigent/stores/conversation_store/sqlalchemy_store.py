@@ -7655,10 +7655,19 @@ class SqlAlchemyConversationStore(ConversationStore):
         return _to_conversation(ap_row, meta, labels)
 
     def handoff_archived_host(
-        self, previous: Conversation, successor: Conversation, host: Host, *, reuse: bool
+        self,
+        previous: Conversation,
+        successor: Conversation,
+        host: Host,
+        *,
+        reuse: bool,
+        to_stored: Callable[[str], str | None] | None = None,
+        locally_busy: Callable[[Conversation], bool] | None = None,
     ) -> bool:
         """Serialize a stopped session's handoff with other bindings and generation changes."""
-        if self.has_runner_dependents(previous.id):
+        storage_id = to_stored or self._conversation_storage_id
+        source_id, target_id = storage_id(previous.id), storage_id(successor.id)
+        if source_id is None or target_id is None or self.has_runner_dependents(source_id):
             return False
         workspace = current_workspace_id()
 
@@ -7674,14 +7683,14 @@ class SqlAlchemyConversationStore(ConversationStore):
                 or row.sandbox_id != host.sandbox_id
                 or row.sandbox_provider != host.sandbox_provider
                 or row.status != encode_host_status(host.status)
-                or host_has_bindings_in_session(session, row, except_conversation_id=previous.id)
+                or host_has_bindings_in_session(session, row, except_conversation_id=source_id)
             ):
                 return False
             source = session.get(
-                SqlConversationMetadata, (workspace, previous.id), with_for_update=True
+                SqlConversationMetadata, (workspace, source_id), with_for_update=True
             )
             target = session.get(
-                SqlConversationMetadata, (workspace, successor.id), with_for_update=True
+                SqlConversationMetadata, (workspace, target_id), with_for_update=True
             )
             if (
                 source is None
@@ -7690,6 +7699,13 @@ class SqlAlchemyConversationStore(ConversationStore):
                 or target.project_id != successor.project_id
                 or source.host_id != host.host_id
                 or source.workspace != previous.workspace
+                or source.runner_id != previous.runner_id
+                or runner_seen_is_fresh(source.runner_last_seen)
+                or source.live_status
+                in (
+                    encode_session_live_status("running"),
+                    encode_session_live_status("waiting"),
+                )
                 or (reuse and (target.host_id is not None or target.runner_id is not None))
                 or (not reuse and target.host_id in (None, host.host_id))
             ):
@@ -7703,28 +7719,39 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
                 .with_for_update()
             )
-            if active != target.id:
+            if active != target_id:
                 return False
             with self._profile_label_session(
                 session, operation="handoff_archived_host"
             ) as conversations:
-                archived = dict(
-                    conversations.execute(
-                        select(SqlConversation.id, SqlConversation.archived)
+                states = {
+                    row.id: row
+                    for row in conversations.execute(
+                        select(
+                            SqlConversation.id,
+                            SqlConversation.archived,
+                            SqlConversation.next_position,
+                        )
                         .where(
                             SqlConversation.workspace_id == workspace,
-                            SqlConversation.id.in_((source.id, target.id)),
+                            SqlConversation.id.in_((source_id, target_id)),
                         )
                         .with_for_update()
                     )
-                    .tuples()
-                    .all()
-                )
-                if archived.get(source.id) is not True or archived.get(target.id) is not False:
+                }
+                if (
+                    len(states) != 2
+                    or not states[source_id].archived
+                    or states[target_id].archived
+                    # Without a relay status, only an empty session is known not to have a turn.
+                    or (source.live_status is None and states[source_id].next_position != 0)
+                    or (locally_busy is not None and locally_busy(previous))
+                ):
                     return False
                 if reuse:
                     target.host_id, target.workspace = source.host_id, source.workspace
                     target.git_branch = source.git_branch
+                # Deferred archive skips the host runner stop only once no live runner remains.
                 source.host_id = source.workspace = source.git_branch = None
                 return True
 
