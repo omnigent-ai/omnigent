@@ -53,6 +53,7 @@ from omnigent.factory.identity_store import (
 from omnigent.factory.project_settings import factory_settings, validate_reviewers
 from omnigent.factory.role_agents import (
     PreparedAgent,
+    minted_role_agent_id,
     prepare_role_agent,
     role_agent_id,
 )
@@ -380,6 +381,29 @@ def create_identity(
     return _view(factory, caller, identity)
 
 
+def _own_copy_for_reset(factory: FactoryRuntime, project: Project, identity_id: str) -> str | None:
+    """The role's own copy of the project's default, for a reset to it.
+
+    The copy the role derives is reused when it still exists — a retained one,
+    or one minted at creation — and minted when it does not, by the same
+    prepare-and-insert path creation uses. ``None`` when the project names no
+    copyable default, or the mint fails: the reset then means plain
+    inheritance, as it always did.
+    """
+    key = identity_key(identity_id)
+    if (
+        key is None
+        or factory.agent_store is None
+        or factory.identities.get_identity(project.id, key) is None
+    ):
+        # No role to reset, or nowhere to keep its copy; the update answers.
+        return None
+    derived = role_agent_id(current_workspace_id(), project.id, key)
+    if factory.agent_store.get_for_factory(derived) is not None:
+        return derived
+    return minted_role_agent_id(factory, project, key)
+
+
 def update_identity(
     factory: FactoryRuntime,
     caller: FactoryCaller,
@@ -420,6 +444,15 @@ def update_identity(
         if current is None:
             raise _identity_not_found()
         require_identity_agent(factory, caller.project, agent_id, current.name)
+    if agent_id is None and _owner_in_person(caller):
+        # "Project default" returns the role to its own copy of the default —
+        # the copy creation mints, re-minted here if the role's was released —
+        # so a role that ever had one keeps having one, and the label reads
+        # the default again. A project without a copyable default keeps the
+        # plain inheritance the clear always meant.
+        own_copy = _own_copy_for_reset(factory, caller.project, identity_id)
+        if own_copy is not None:
+            agent_id = own_copy
     if (
         session_overrides is not None
         and isinstance(session_overrides.get("permission_mode"), str)

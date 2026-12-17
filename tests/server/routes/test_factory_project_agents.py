@@ -227,6 +227,20 @@ async def test_identities_run_personal_project_and_server_agents_and_inherit_oth
     assert chose_copy.status_code == 200, chose_copy.text
     assert chose_copy.json()["agent_is_role_copy"] is False
 
+    # "Project default" returns a role to its own copy: the choice clears,
+    # the copy the role derives is minted back, and it reads as the default
+    # again — a role that ever had one keeps having one.
+    reset = await client.patch(
+        f"/v1/projects/{project_id}/identities/{chose_fork.json()['id']}",
+        json={"agent_id": None},
+        headers=HEADERS,
+    )
+    assert reset.status_code == 200, reset.text
+    assert reset.json()["agent_id"] is not None
+    assert reset.json()["agent_is_role_copy"] is True
+    project_agents = await client.get(f"/v1/projects/{project_id}/agents", headers=HEADERS)
+    assert reset.json()["agent_id"] in {agent["id"] for agent in project_agents.json()["data"]}
+
 
 async def test_a_scanner_sensitive_role_name_never_reaches_the_projects_agents(
     client_for: Any,  # noqa: F811
@@ -364,6 +378,49 @@ async def test_deleting_a_project_returns_its_agents_to_their_owner(
         agent.id for agent in unowned_store.list_user_agents(RESERVED_USER_LOCAL).data
     }
     assert SqlAlchemyConversationStore(db_uri).get_conversation(unowned_session.id) is not None
+
+
+async def test_a_reset_without_a_default_stays_plain_inheritance(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    tmp_path: Path,
+) -> None:
+    """ "Project default" with nothing to copy keeps its old meaning: the role
+    inherits, holding no agent of its own."""
+    client = client_for("factory")
+    bare = await client.post(
+        "/v1/projects",
+        json={"name": "Bare", "config": {"host_type": "managed"}},
+        headers=HEADERS,
+    )
+    assert bare.status_code == 200, bare.text
+    project_id = bare.json()["id"]
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project_id, actor_user_id=ALICE, changes={"enabled": True}
+    )
+    created = await client.post(
+        f"/v1/projects/{project_id}/identities", json={"name": "Planner"}, headers=HEADERS
+    )
+    assert created.status_code == 200, created.text
+    assert created.json()["agent_id"] is None  # no default, nothing to copy
+    sdk = "harness: claude-sdk\n    permission_mode: default"
+    personal = _user_agent(db_uri, tmp_path, ALICE, "mine", sdk)
+    chooser = await client.post(
+        f"/v1/projects/{project_id}/identities",
+        json={"name": "Chooser", "agent_id": personal},
+        headers=HEADERS,
+    )
+    assert chooser.status_code == 200, chooser.text
+    assert chooser.json()["agent_id"] == personal
+
+    reset = await client.patch(
+        f"/v1/projects/{project_id}/identities/{chooser.json()['id']}",
+        json={"agent_id": None},
+        headers=HEADERS,
+    )
+    assert reset.status_code == 200, reset.text
+    assert reset.json()["agent_id"] is None
+    assert reset.json()["agent_is_role_copy"] is False
 
 
 async def test_an_edited_role_agent_stays_out_of_the_owners_own_list(

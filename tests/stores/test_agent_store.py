@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -1303,6 +1304,74 @@ def test_a_listing_returns_agents_orphaned_by_another_replica(
     returned = agent_store.get_for_factory(orphaned.id)
     assert returned is not None and returned.project_id is None
     assert orphaned.id in {agent.id for agent in agent_store.list_user_agents(_OWNER).data}
+
+
+def test_recovery_cursors_take_turns_between_threads() -> None:
+    """Concurrent listings share the cursor table, so one owner's compound
+    step — a read with its touch, a write with its touch — must never
+    interleave with another's: a full table's eviction striking between the
+    steps would raise straight out of a listing."""
+    from omnigent.stores.agent_store import sqlalchemy_store as module
+
+    table = module._RECOVERY_CURSORS
+    original = table.move_to_end
+    entered = threading.Event()
+    release = threading.Event()
+    pausing = threading.local()
+
+    def move_to_end(key, last=True):
+        if getattr(pausing, "hold", False):
+            pausing.hold = False
+            entered.set()
+            assert release.wait(timeout=5), "nothing released the paused step"
+        return original(key, last=last)
+
+    patch = pytest.MonkeyPatch()
+    patch.setattr(table, "move_to_end", move_to_end)
+    try:
+        # The paused step sits inside its compound operation, holding the
+        # table's lock; the same operation for another owner must wait its
+        # turn, whatever that thread does to the table in the meantime.
+        def take_a_turn(step, *args, **kwargs):
+            pausing.hold = True
+            return step(*args, **kwargs)
+
+        def evict_and_take_a_turn(other_done):
+            # A write that evicts: the table is capped at one entry, and this
+            # owner's step can only run once the paused one finished.
+            with pytest.MonkeyPatch.context() as cap_patch:
+                cap_patch.setattr(module, "_RECOVERY_CURSOR_CAP", 1)
+                module._remember_recovery_cursor(1, "other", "other-cursor")
+            other_done.set()
+
+        for step, paused_args in (
+            (module._recovery_cursor, (1, "paused")),
+            (module._remember_recovery_cursor, (1, "paused", "paused-cursor")),
+        ):
+            entered.clear()
+            release.clear()
+            table.clear()
+            module._remember_recovery_cursor(1, "paused", "cursor")
+
+            inside = threading.Thread(target=take_a_turn, args=(step, *paused_args))
+            inside.start()
+            assert entered.wait(timeout=5), "the paused step never reached its touch"
+
+            other_done = threading.Event()
+            other = threading.Thread(target=evict_and_take_a_turn, args=(other_done,))
+            other.start()
+            assert not other_done.wait(timeout=0.2), "the lock let a step interleave"
+            release.set()
+            inside.join(timeout=5)
+            assert other_done.wait(timeout=5), "the waiting step never ran"
+            other.join(timeout=5)
+
+            # The evicted owner reads as unwalked, without an error.
+            assert module._recovery_cursor(1, "paused") is None
+            assert module._recovery_cursor(1, "other") == "other-cursor"
+    finally:
+        patch.undo()
+        table.clear()
 
 
 def test_a_personal_listing_runs_no_recovery_for_an_owner_factory_is_off_for(

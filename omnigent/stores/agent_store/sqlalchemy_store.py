@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import builtins
 import logging
+import threading
 import weakref
 from collections import OrderedDict
 from collections.abc import Callable
@@ -54,25 +55,34 @@ _RECOVERY_WINDOW = 50
 #: a restart only rewinds that owner's walk, which the next listings redo.
 _RECOVERY_CURSORS: OrderedDict[tuple[int, str | None], str | None] = OrderedDict()
 _RECOVERY_CURSOR_CAP = 1024
+#: Guards the cursor table's compound steps — a read with its touch, a write
+#: with its touch and its evictions — never any database work, so worker
+#: threads take turns over the table and an eviction cannot strike between
+#: one thread's steps and fail its listing.
+_RECOVERY_CURSOR_LOCK = threading.Lock()
 
 
 def _recovery_cursor(workspace_id: int, owner: str | None) -> str | None:
     """The orphan walk's current position for this workspace and owner, as a
     project id in the column's hex spelling."""
     key = (workspace_id, owner)
-    cursor = _RECOVERY_CURSORS.get(key)
-    if cursor is not None:
-        _RECOVERY_CURSORS.move_to_end(key)
+    with _RECOVERY_CURSOR_LOCK:
+        cursor = _RECOVERY_CURSORS.get(key)
+        if key in _RECOVERY_CURSORS:
+            # Tolerant of a touch on an absent key, though the lock already
+            # keeps an eviction from striking between the two steps.
+            _RECOVERY_CURSORS.move_to_end(key)
     return cursor
 
 
 def _remember_recovery_cursor(workspace_id: int, owner: str | None, cursor: str | None) -> None:
     """Advance (or rewind, for ``None``) the orphan walk for one owner."""
     key = (workspace_id, owner)
-    _RECOVERY_CURSORS[key] = cursor
-    _RECOVERY_CURSORS.move_to_end(key)
-    while len(_RECOVERY_CURSORS) > _RECOVERY_CURSOR_CAP:
-        _RECOVERY_CURSORS.popitem(last=False)
+    with _RECOVERY_CURSOR_LOCK:
+        _RECOVERY_CURSORS[key] = cursor
+        _RECOVERY_CURSORS.move_to_end(key)
+        while len(_RECOVERY_CURSORS) > _RECOVERY_CURSOR_CAP:
+            _RECOVERY_CURSORS.popitem(last=False)
 
 
 # One detachment batch per statement, bounded like the identity cleanup a

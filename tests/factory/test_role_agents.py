@@ -248,7 +248,9 @@ def test_a_deleted_roles_agent_stays_for_its_sessions(board: Any) -> None:
 
 
 def test_a_released_agent_stays_with_the_project(board: Any) -> None:
-    """Replacing or clearing a role's agent leaves the minted one behind."""
+    """Replacing a role's agent leaves the minted one behind, and clearing —
+    "Project default" — returns the role to that same copy, since its id is
+    the role's own, so a role that ever had one keeps having one."""
     factory, project_id, agents, artifacts, _default = board
     owner = _caller(factory, project_id)
     role = _role(factory, owner, "PM")
@@ -262,7 +264,10 @@ def test_a_released_agent_stays_with_the_project(board: Any) -> None:
 
     cleared_role = _role(factory, owner, "QA")
     cleared = identities.update_identity(factory, owner, cleared_role["id"], agent_id=None)
-    assert cleared["agent_id"] is None
+    # The reset points the role back at the copy it derives, which is the one
+    # creation minted for it, and it reads as the project's default again.
+    assert cleared["agent_id"] == cleared_role["agent_id"]
+    assert cleared["agent_is_role_copy"] is True
     assert agents.get(cleared_role["agent_id"]) is not None
     personal = {item.id for item in agents.list_user_agents(OWNER).data}
     assert not {role["agent_id"], cleared_role["agent_id"]} & personal
@@ -344,7 +349,10 @@ def test_a_fork_of_a_role_agent_is_the_owners_own_once_promoted(board: Any) -> N
     chosen = identities.update_identity(factory, owner, other["id"], agent_id=forked.id)
     assert chosen["agent_id"] == forked.id
     cleared = identities.update_identity(factory, owner, other["id"], agent_id=None)
-    assert cleared["agent_id"] is None
+    # The release is "Project default": the role goes back to its own copy,
+    # not to sharing the fork it had chosen.
+    assert cleared["agent_id"] != forked.id
+    assert cleared["agent_is_role_copy"] is True
     identities.delete_identity(factory, owner, other["id"])
     identities.delete_identity(factory, owner, pm["id"])
     assert agents.get(forked.id) is not None
