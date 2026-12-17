@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 from dataclasses import dataclass
 from typing import cast
@@ -386,3 +387,35 @@ def test_stall_stack_is_reported_only_for_the_measured_stall(
         {"loop_stall_stack": "mod:f:1", "loop_stall_stack_age_s": age_s, "loop_lag_s": lag_s},
     )
     assert stall_stack_for_lag(attrs) == expected
+
+
+async def test_stall_capture_is_dropped_once_the_sampler_resumes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Frames read after the loop recovered must not be attributed to the stall."""
+    diagnostics = TunnelDiagnostics()
+    diagnostics._loop_due_at = 100.0
+
+    def frames_read_while_sampler_resumes(thread_id: int) -> str:
+        diagnostics._loop_due_at = 105.0  # The sampler recorded the lag meanwhile.
+        return "omnigent.host.connect:report_diagnostics:1"
+
+    monkeypatch.setattr(diagnostics_module, "_frame_summary", frames_read_while_sampler_resumes)
+    assert not diagnostics._capture_stall(threading.get_ident(), 100.0)
+    assert diagnostics.snapshot()["loop_stall_stack"] is None
+
+
+async def test_watchdog_start_failure_leaves_the_tunnel_monitored(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without a spare thread the connection keeps its sampler and cleans it up."""
+
+    def refuse_to_start(self: threading.Thread) -> None:
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(threading.Thread, "start", refuse_to_start)
+    diagnostics = TunnelDiagnostics()
+    tasks_before = asyncio.all_tasks()
+    async with diagnostics.monitoring(lambda: None, watch_stalls=True):
+        assert len(asyncio.all_tasks() - tasks_before) == 1
+    assert asyncio.all_tasks() == tasks_before

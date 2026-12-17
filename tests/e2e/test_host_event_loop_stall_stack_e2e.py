@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 
 import httpx
+import pytest
 
 from tests._helpers.compat import runner_executable
 from tests._helpers.host import isolated_host
@@ -54,6 +55,7 @@ def _delay_reports(log_path: Path) -> list[str]:
     ]
 
 
+@pytest.mark.min_runner_version("0.27.0")
 def test_host_delay_report_names_the_blocking_frame(live_server: str, tmp_path: Path) -> None:
     fault = tmp_path / "blocking_host.py"
     fault.write_text(_FAULT)

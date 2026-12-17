@@ -213,8 +213,8 @@ class TunnelDiagnostics:
         self._ping_samples_dropped = 0
         self._loop_due_at: float | None = None
         self._sampler_failed = False
-        self._stall_stack: str | None = None
-        self._stall_stack_at: float | None = None
+        # (frame summary, captured at), replaced as one value by the watchdog thread.
+        self._stall_capture: tuple[str, float] | None = None
         self._report: Callable[[], None] | None = None
         self._next_report_at = 0.0
         self._frozen: TunnelDiagnosticAttrs | None = None
@@ -241,14 +241,9 @@ class TunnelDiagnostics:
         self._loop_due_at = self._clock() + _SAMPLE_INTERVAL_S
         task = asyncio.create_task(self._monitor(connection_id), name="tunnel-diagnostics")
         stop_watching = threading.Event()
-        if watch_stalls:
-            threading.Thread(
-                target=self._watch_for_stalls,
-                args=(threading.get_ident(), stop_watching),
-                name="tunnel-stall-watchdog",
-                daemon=True,
-            ).start()
         try:
+            if watch_stalls:
+                self._start_stall_watchdog(stop_watching)
             yield
         finally:
             try:
@@ -286,6 +281,18 @@ class TunnelDiagnostics:
                     },
                 )
 
+    def _start_stall_watchdog(self, stop: threading.Event) -> None:
+        """Start the optional watchdog; the tunnel keeps working without it."""
+        try:
+            threading.Thread(
+                target=self._watch_for_stalls,
+                args=(threading.get_ident(), stop),
+                name="tunnel-stall-watchdog",
+                daemon=True,
+            ).start()
+        except Exception:
+            _logger.debug("Tunnel stall watchdog did not start", exc_info=True)
+
     def _watch_for_stalls(self, loop_thread_id: int, stop: threading.Event) -> None:
         """Capture the loop thread's stack once per stall, while it is still blocked.
 
@@ -302,8 +309,19 @@ class TunnelDiagnostics:
                 continue
             captured_for = due_at
             with contextlib.suppress(Exception):
-                self._stall_stack = _frame_summary(loop_thread_id)
-                self._stall_stack_at = self._clock()
+                self._capture_stall(loop_thread_id, due_at)
+
+    def _capture_stall(self, loop_thread_id: int, due_at: float) -> bool:
+        """Publish the loop thread's frames if the sampler is still waiting on ``due_at``.
+
+        A sampler that advanced meanwhile has resumed, so the frames may show
+        post-stall code (such as the report itself) rather than the blocker.
+        """
+        stack = _frame_summary(loop_thread_id)
+        if stack is None or self._loop_due_at != due_at:
+            return False
+        self._stall_capture = (stack, self._clock())
+        return True
 
     def _maybe_report(self, now: float) -> None:
         if self._report is not None and self._frozen is None and now >= self._next_report_at:
@@ -434,8 +452,9 @@ class TunnelDiagnostics:
             ("app_ping_rtt", self._ping_rtt),
         ):
             attrs.update(timing.attributes(name, now))
-        attrs["loop_stall_stack"] = self._stall_stack
-        attrs["loop_stall_stack_age_s"] = _age(now, self._stall_stack_at)
+        capture = self._stall_capture
+        attrs["loop_stall_stack"] = capture[0] if capture else None
+        attrs["loop_stall_stack_age_s"] = _age(now, capture[1]) if capture else None
         for name in (
             "last_received_frame",
             "last_sent_frame",
