@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from omnigent.entities import Project
     from omnigent.factory.runtime import FactoryRuntime
 
+# The hook must answer by project id even after the project has been deleted.
 OwnsProject = Callable[[str], bool]
 BackgroundScope = Callable[[int], AbstractContextManager[None]]
 _provider: BackgroundScope | None = None

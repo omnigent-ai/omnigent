@@ -2710,9 +2710,10 @@ def create_app(
         and Slack channel links, called with the owner's id on each create. ``None`` allows
         every owner. A call that raises or doesn't return ``True`` refuses. Existing shares
         and links are not checked.
-    :param factory_owns_project: Nonblocking local project ownership check for the Factory
-        outbox. With it each replica polls every minute. Without it all projects are eligible
-        and the usual scanner election and local wakes apply.
+    :param factory_owns_project: Nonblocking local ownership check for the Factory outbox
+        and deleted-project sweep. It must resolve deleted ids too. With it each replica
+        polls the outbox every minute and sweeps its projects every ten minutes. Without
+        it all projects are eligible and the usual scanner election and local wakes apply.
     :param chrome_browser_profile_setup: Which pages mean a host's Chrome profile
         needs a managed sign-in, sent to capable hosts while the ``chrome_browser``
         feature is on. ``None`` reads ``OMNIGENT_CHROME_BROWSER_PROFILE_SETUP``
@@ -3291,7 +3292,9 @@ def create_app(
             if factory_inputs is not None:
                 factory_inputs.start_factory_idle_drain(app_inst)
         app.state.factory_retention_task = (
-            app.state.factory.start_beta_retention(enabled=factory_background_open)
+            app.state.factory.start_beta_retention(
+                enabled=factory_background_open, owns_project=factory_owns_project
+            )
             if app.state.factory is not None
             else None
         )
