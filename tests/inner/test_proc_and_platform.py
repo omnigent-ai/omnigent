@@ -1093,3 +1093,31 @@ def test_process_age_ms_is_none_when_the_process_is_unreadable(
     monkeypatch.setattr("psutil.Process", _Process)
 
     assert _proc.process_age_ms() is None
+
+
+@pytest.mark.asyncio
+async def test_pi_gateway_auth_helper_runs_and_kills_tree_cross_platform() -> None:
+    """Pi's gateway auth helper runs under the platform shell and reaps its tree on timeout."""
+    from omnigent.inner import pi_executor
+
+    py = f'"{sys.executable}"'
+    assert (
+        await pi_executor._fetch_shell_command_token(f"{py} -c \"print('tok-123')\"") == "tok-123"
+    )
+
+    with pytest.raises(OSError, match="command failed") as failed:
+        await pi_executor._fetch_shell_command_token(
+            f"{py} -c \"import sys; print('secret'); sys.exit(1)\""
+        )
+    assert "secret" not in str(failed.value)
+
+    with pytest.raises(OSError, match="empty token"):
+        await pi_executor._fetch_shell_command_token(f"{py} -c \"print('   ')\"")
+
+    with pytest.raises(OSError, match="timed out"):
+        await pi_executor._fetch_shell_command_token(
+            f'{py} -c "import subprocess, sys, time; '
+            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+            'time.sleep(30)"',
+            timeout_s=0.3,
+        )
