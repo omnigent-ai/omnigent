@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import logging
+import re
 from typing import TYPE_CHECKING
 
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_plugins import (
     ANTIGRAVITY_NATIVE_CODING_AGENT,
     CLAUDE_NATIVE_CODING_AGENT,
@@ -28,6 +30,45 @@ _KIMI_NATIVE_HARNESS = KIMI_NATIVE_CODING_AGENT.harness
 _ANTIGRAVITY_NATIVE_HARNESS = ANTIGRAVITY_NATIVE_CODING_AGENT.harness
 _MAX_TERMINAL_LAUNCH_ARGS = 256
 _MAX_TERMINAL_LAUNCH_ARG_LEN = 4096
+
+
+def canonical_harness_override(value: str) -> str:
+    """Validate a concrete override and preserve the selected ACP agent."""
+    from omnigent.harness_aliases import canonicalize_harness
+    from omnigent.spec._omnigent_compat import OMNIGENT_HARNESSES
+
+    canonical = canonicalize_harness(value) or value
+    if canonical not in OMNIGENT_HARNESSES:
+        raise OmnigentError(
+            f"invalid harness_override: must be one of "
+            f"{sorted(OMNIGENT_HARNESSES)}, got {value!r}",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    # The runner owns ACP configuration; the server only validates its syntax.
+    namespaced_acp = value.startswith("acp:")
+    if namespaced_acp and not re.fullmatch(r"acp:[a-z0-9]+(?:-[a-z0-9]+)*", value):
+        raise OmnigentError(
+            f"invalid harness_override: invalid ACP agent identifier {value!r}",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    return value if namespaced_acp else canonical
+
+
+def require_harness_override_executor(
+    agent: Agent, spec: AgentSpec, *, auto: bool = False
+) -> None:
+    """Only the omnigent executor honors a harness override."""
+    from omnigent.spec._omnigent_compat import OMNIGENT_EXECUTOR_TYPE
+
+    executor_type = spec.executor.type
+    if executor_type != OMNIGENT_EXECUTOR_TYPE:
+        field = "harness_override 'auto'" if auto else "harness_override"
+        raise OmnigentError(
+            f"{field} only applies to executor.type "
+            f"{OMNIGENT_EXECUTOR_TYPE!r} agents; agent {agent.name!r} "
+            f"declares executor.type {executor_type!r}",
+            code=ErrorCode.INVALID_INPUT,
+        )
 
 
 def resolve_launch_harness(

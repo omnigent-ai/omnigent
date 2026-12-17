@@ -431,10 +431,10 @@ function OwnerSettings({
       icon: <ComposerAgentIcon agent={{ name: ownAgent, harness: null }} />,
     });
   }
+  const canRemoveMode =
+    APPROVAL_SKIPPING_MODES.has(mode) || unsupportedMode || (resolved && modes.length === 0);
   const others = OWNER_ONLY_OVERRIDE_KEYS.filter(
-    (key) =>
-      (key !== "permission_mode" || APPROVAL_SKIPPING_MODES.has(mode) || unsupportedMode) &&
-      key in overrides,
+    (key) => (key !== "permission_mode" || canRemoveMode) && key in overrides,
   );
   function chooseAgent(next: string) {
     if (!resolved || !agentSelectionSupported) return;

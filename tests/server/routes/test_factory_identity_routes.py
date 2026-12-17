@@ -196,9 +196,7 @@ def _server_agent(db_uri: str, tmp_path: Path) -> str:
     return agent_id
 
 
-async def test_a_rename_keeps_the_id_and_names_stay_unique(
-    board: Any, db_uri: str, tmp_path: Path
-) -> None:
+async def test_a_rename_keeps_the_id_and_names_stay_unique(board: Any, db_uri: str) -> None:
     client, _, project_id = board
     pm, qa = await _create(client, project_id, "PM"), await _create(client, project_id, "QA")
     renamed = await client.patch(
@@ -219,11 +217,26 @@ async def test_a_rename_keeps_the_id_and_names_stay_unique(
     )
     assert lead.status_code == 400
 
-    # The owner writes the Lead's charter and the overrides that run as the owner.
+    # The owner writes the Lead's charter.
     charter = await client.patch(
         _url(project_id, f"/{LEAD}"), json={"instructions": "Run the board."}, headers=AS_ALICE
     )
     assert charter.status_code == 200 and charter.json()["instructions"] == "Run the board."
+    oversized = await client.post(
+        _url(project_id), json={"name": "Docs", "instructions": "é" * 4_001}, headers=AS_ALICE
+    )
+    assert oversized.status_code == 400
+    assert "project-specific instructions" in oversized.json()["error"]["message"]
+
+
+async def test_owner_can_repair_incompatible_role_launch_settings(
+    board: Any, db_uri: str, tmp_path: Path
+) -> None:
+    from unittest.mock import patch
+
+    client, app, project_id = board
+    role_id = await _create(client, project_id, "Reviewer")
+    url = _url(project_id, f"/{role_id}")
     chosen_agent = _server_agent(db_uri, tmp_path)
     picked = {
         "harness": "claude-native",
@@ -231,7 +244,7 @@ async def test_a_rename_keeps_the_id_and_names_stay_unique(
     }
     with recorded_statements(db_uri) as statements:
         owned = await client.patch(
-            _url(project_id, f"/{pm}"),
+            url,
             json={"agent_id": chosen_agent, "session_overrides": picked},
             headers=AS_ALICE,
         )
@@ -241,9 +254,11 @@ async def test_a_rename_keeps_the_id_and_names_stay_unique(
 
     # The role kept its Codex mode when its agent switched to Claude.
     SqlAlchemyProjectIdentityStore(db_uri).update_identity(
-        project_id, pm, actor_user_id=ALICE, session_overrides={"permission_mode": "read-only"}
+        project_id,
+        role_id,
+        actor_user_id=ALICE,
+        session_overrides={"permission_mode": "read-only"},
     )
-    url = _url(project_id, f"/{pm}")
     stale = (await client.get(url, headers=AS_ALICE)).json()
     assert stale["saved_permission_mode"] == "read-only"
     assert stale["effective_harness"] == "claude-native"
@@ -260,15 +275,56 @@ async def test_a_rename_keeps_the_id_and_names_stay_unique(
     assert stored["saved_permission_mode"] == "acceptEdits"
 
     bypass = {"permission_mode": "bypassPermissions"}
-    refused = await client.patch(
-        _url(project_id, f"/{pm}"), json={"session_overrides": bypass}, headers=AS_ALICE
-    )
+    refused = await client.patch(url, json={"session_overrides": bypass}, headers=AS_ALICE)
     assert refused.status_code == 400
-    oversized = await client.post(
-        _url(project_id), json={"name": "Docs", "instructions": "é" * 4_001}, headers=AS_ALICE
+
+    # A legacy SDK executor cannot run a native override, even with a valid Codex mode.
+    sdk_id = uuid.uuid4().hex
+    location = f"{sdk_id}/bundle"
+    spec = (
+        b"spec_version: 1\nname: sdk-agent\nexecutor:\n  type: claude_sdk\n"
+        b"  config:\n    harness: claude-sdk\n    permission_mode: default\n"
     )
-    assert oversized.status_code == 400
-    assert "project-specific instructions" in oversized.json()["error"]["message"]
+    LocalArtifactStore(str(tmp_path / "artifacts")).put(
+        location, bundle_files({"config.yaml": spec})
+    )
+    SqlAlchemyAgentStore(db_uri).create_user_agent(sdk_id, "sdk-agent", location, owner=ALICE)
+    overrides = {"harness": "codex-native", "permission_mode": "read-only"}
+    cache = app.state.factory.agent_cache
+    with (
+        patch.object(cache, "load", wraps=cache.load) as load,
+        recorded_statements(db_uri) as reads,
+    ):
+        rejected = await client.patch(
+            url, json={"agent_id": sdk_id, "session_overrides": overrides}, headers=AS_ALICE
+        )
+    assert rejected.status_code == 400 and "claude_sdk" in rejected.text, rejected.text
+    assert load.call_count == 1
+    assert len([sql for sql in reads if "FROM agents" in sql]) == 1
+
+    # Older servers could persist this combination.
+    SqlAlchemyProjectIdentityStore(db_uri).update_identity(
+        project_id, role_id, actor_user_id=ALICE, agent_id=sdk_id, session_overrides=overrides
+    )
+    with patch.object(cache, "load", wraps=cache.load) as load:
+        unavailable = (await client.get(url, headers=AS_ALICE)).json()
+        load.assert_not_called()
+    assert unavailable["saved_permission_mode"] == "read-only"
+    assert unavailable["effective_harness"] is None
+    assert unavailable["effective_permission_mode"] is None
+    assert unavailable["available_permission_modes"] == []
+    blocked = await client.post(f"{url}/session", headers=AS_ALICE)
+    assert blocked.status_code == 400 and "claude_sdk" in blocked.text, blocked.text
+    removed = await client.patch(
+        url, json={"session_overrides": {"harness": "codex-native"}}, headers=AS_ALICE
+    )
+    assert removed.status_code == 200 and removed.json()["saved_permission_mode"] is None
+    inherited = await client.patch(url, json={"session_overrides": {}}, headers=AS_ALICE)
+    assert inherited.status_code == 200, inherited.text
+    assert inherited.json()["effective_harness"] == "claude-sdk"
+    assert inherited.json()["effective_permission_mode"] == "default"
+    started = await client.post(f"{url}/session", headers=AS_ALICE)
+    assert started.status_code == 200, started.text
 
 
 async def test_agents_edit_unprotected_roles_and_never_act_for_the_owner_in_person(

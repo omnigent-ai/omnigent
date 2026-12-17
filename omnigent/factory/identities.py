@@ -71,6 +71,8 @@ from omnigent.server.auth import LEVEL_MANAGE
 from omnigent.server.launch_resolver import (
     _derive_terminal_launch_args_from_spec,
     _spec_harness,
+    canonical_harness_override,
+    require_harness_override_executor,
     resolve_launch_harness,
 )
 from omnigent.spec import AgentSpec
@@ -234,8 +236,15 @@ class _RoleAgents:
             )
         spec = self.spec(agent, memory_only=memory_only)
         override = settings.get("harness")
-        if override is not None and not isinstance(override, str):
-            raise OmnigentError("A role's harness must be a string", code=ErrorCode.INVALID_INPUT)
+        if override is not None:
+            if not isinstance(override, str):
+                raise OmnigentError(
+                    "A role's harness must be a string", code=ErrorCode.INVALID_INPUT
+                )
+            if override != "auto":
+                override = canonical_harness_override(override)
+            if spec is not None:
+                require_harness_override_executor(agent, spec, auto=override == "auto")
         harness = resolve_launch_harness(agent, override, spec)
         if spec is not None:
             require_spec_keeps_approval(spec, name, harness_override=harness)

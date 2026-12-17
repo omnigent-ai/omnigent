@@ -880,16 +880,26 @@ describe("a role's session settings", () => {
     };
     const cold = {
       ...LEAD,
-      agent_id: "ag_custom",
+      agent_id: "ag_codex",
       session_overrides: { permission_mode: "read-only" },
       saved_permission_mode: "read-only",
       effective_harness: null,
       effective_permission_mode: null,
       available_permission_modes: ["read-only", "approve-for-me"],
     };
+    const unknown = identity({
+      id: "writer",
+      name: "Writer",
+      agent_id: "ag_custom",
+      session_overrides: { permission_mode: "plan" },
+      saved_permission_mode: "plan",
+      effective_harness: null,
+      effective_permission_mode: null,
+      available_permission_modes: ["plan", "read-only"],
+    });
     const recorded = serve({
       owned: true,
-      identities: [cold, incompatible, unreadable],
+      identities: [cold, incompatible, unreadable, unknown],
       override: (_method, path, _body, _headers, search) => {
         if (path === "/v1/agents" && !search.has("scope")) {
           return [
@@ -903,6 +913,7 @@ describe("a role's session settings", () => {
                   id: "ag_custom",
                   name: "custom-agent",
                   display_name: "Custom agent",
+                  harness: null,
                   builtin: false,
                 },
               ],
@@ -963,6 +974,15 @@ describe("a role's session settings", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
     await waitFor(() => expect(writes(recorded)).toHaveLength(4));
     expect(JSON.parse(writes(recorded)[3].body!)).toEqual({ session_overrides: {} });
+    await within(dialog).findByTestId("factory-team-saved");
+
+    pick(dialog, "Writer");
+    await enabledSelect(dialog, "Agent");
+    expect(within(dialog).getByRole("combobox", { name: "Permission mode" })).toBeDisabled();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Remove permission_mode" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(writes(recorded)).toHaveLength(5));
+    expect(JSON.parse(writes(recorded)[4].body!)).toEqual({ session_overrides: {} });
   });
 
   it("never offers a stored mode that skips approval, even one an older server kept", async () => {

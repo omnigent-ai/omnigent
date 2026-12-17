@@ -159,6 +159,8 @@ from omnigent.server.launch_resolver import (  # noqa: F401
     _spec_config_flag_explicitly_enabled,
     _spec_harness,
     _validate_terminal_launch_args,
+    canonical_harness_override,
+    require_harness_override_executor,
 )
 from omnigent.server.managed_hosts import (
     MANAGED_SANDBOX_LABEL_NAMESPACE,
@@ -2634,27 +2636,9 @@ def _validated_harness_override(value: str | None, agent: Agent) -> str | None:
     """
     if value is None:
         return None
-    from omnigent.harness_aliases import canonicalize_harness
     from omnigent.runtime import get_agent_cache
-    from omnigent.spec._omnigent_compat import (
-        OMNIGENT_EXECUTOR_TYPE,
-        OMNIGENT_HARNESSES,
-    )
 
-    canonical = canonicalize_harness(value) or value
-    if canonical not in OMNIGENT_HARNESSES:
-        raise OmnigentError(
-            f"invalid harness_override: must be one of "
-            f"{sorted(OMNIGENT_HARNESSES)}, got {value!r}",
-            code=ErrorCode.INVALID_INPUT,
-        )
-    # The runner owns ACP configuration; the server only validates its syntax.
-    namespaced_acp = value.startswith("acp:")
-    if namespaced_acp and not re.fullmatch(r"acp:[a-z0-9]+(?:-[a-z0-9]+)*", value):
-        raise OmnigentError(
-            f"invalid harness_override: invalid ACP agent identifier {value!r}",
-            code=ErrorCode.INVALID_INPUT,
-        )
+    canonical = canonical_harness_override(value)
     try:
         loaded = get_agent_cache().load(
             agent.id, agent.bundle_location, expand_env=agent.operator_authored
@@ -2665,15 +2649,8 @@ def _validated_harness_override(value: str | None, agent: Agent) -> str | None:
             f"agent {agent.name!r} failed to load: {exc}",
             code=ErrorCode.INVALID_INPUT,
         ) from exc
-    executor_type = loaded.spec.executor.type
-    if executor_type != OMNIGENT_EXECUTOR_TYPE:
-        raise OmnigentError(
-            f"harness_override only applies to executor.type "
-            f"{OMNIGENT_EXECUTOR_TYPE!r} agents; agent {agent.name!r} "
-            f"declares executor.type {executor_type!r}",
-            code=ErrorCode.INVALID_INPUT,
-        )
-    return value if namespaced_acp else canonical
+    require_harness_override_executor(agent, loaded.spec)
+    return canonical
 
 
 def _validated_harness_override_executor_type(agent: Agent) -> None:
@@ -2687,7 +2664,6 @@ def _validated_harness_override_executor_type(agent: Agent) -> None:
         omnigent executor type or the bundle cannot be loaded.
     """
     from omnigent.runtime import get_agent_cache
-    from omnigent.spec._omnigent_compat import OMNIGENT_EXECUTOR_TYPE
 
     try:
         loaded = get_agent_cache().load(
@@ -2699,14 +2675,7 @@ def _validated_harness_override_executor_type(agent: Agent) -> None:
             f"agent {agent.name!r} failed to load: {exc}",
             code=ErrorCode.INVALID_INPUT,
         ) from exc
-    executor_type = loaded.spec.executor.type
-    if executor_type != OMNIGENT_EXECUTOR_TYPE:
-        raise OmnigentError(
-            f"harness_override 'auto' only applies to executor.type "
-            f"{OMNIGENT_EXECUTOR_TYPE!r} agents; agent {agent.name!r} "
-            f"declares executor.type {executor_type!r}",
-            code=ErrorCode.INVALID_INPUT,
-        )
+    require_harness_override_executor(agent, loaded.spec, auto=True)
 
 
 #: ``executor.config`` key by which a spec hands its brain harness to Smart
