@@ -13725,6 +13725,12 @@ async def _stop_session_without_a_turn(
         subagent_work.register_subagent_work(
             parent_session_id=conv, child_session_id=child, agent="worker", title="task"
         )
+    elif setup == "unread_result_wake_in_flight":
+        subagent_work._session_inboxes_ref[conv] = asyncio.Queue()
+        subagent_work.register_subagent_work(
+            parent_session_id=conv, child_session_id=child, agent="worker", title="task"
+        )
+        app.state.mark_subagent_terminal_and_wake(child, status="completed", output="done")
     elif setup == "in_flight_response":
         pm.mark_in_flight(conv, "resp_live")
     elif setup == "buffered_message":
@@ -13751,6 +13757,7 @@ async def _stop_session_without_a_turn(
         subagent_work.unregister_subagent_work(child)
         subagent_work.unregister_subagent_work(conv)
         subagent_work._session_inboxes_ref.pop(parent, None)
+        subagent_work._session_inboxes_ref.pop(conv, None)
     events = _drain_recovery_status_events(app.state.session_event_queues, conv)
     return response, [event["status"] for event in events]
 
@@ -13783,13 +13790,18 @@ async def test_stop_without_a_turn_leaves_remaining_work_to_report(
 
 @pytest.mark.parametrize("stop_type", ["interrupt", "stop_session"])
 @pytest.mark.parametrize(
-    ("setup", "reported"), [("subagent_running", ["cancelled"]), ("no_turn_slot", [])]
+    ("setup", "reported"),
+    [
+        ("subagent_running", ["cancelled"]),
+        ("unread_result_wake_in_flight", ["cancelled"]),
+        ("no_turn_slot", []),
+    ],
 )
 @pytest.mark.asyncio
 async def test_stop_without_a_turn_cancels_a_subagent_waiting_on_its_own_subagents(
     stop_type: str, setup: str, reported: list[str]
 ) -> None:
-    """A sub-agent stopped between turns while its own sub-agents run reports ``cancelled``."""
+    """A sub-agent stopped between turns while awaiting its sub-agents reports ``cancelled``."""
     parent_inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
     response, statuses = await _stop_session_without_a_turn(
         stop_type, setup, parent_inbox=parent_inbox
