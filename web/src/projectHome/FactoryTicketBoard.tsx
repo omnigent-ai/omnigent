@@ -1,7 +1,15 @@
 // A Factory project's home: its tickets in the project's stage lanes, with a
 // ticket's detail open in a side panel. Filing needs Editor; the server decides.
 
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import {
   DndContext,
   DragOverlay,
@@ -95,10 +103,17 @@ import { FactoryMandateDialog } from "./FactoryMandateDialog";
 import { FactoryHomeSpaceDialog } from "./FactoryHomeSpaceDialog";
 import { FactoryProjectHomeSpace } from "./FactoryProjectHomeSpace";
 import { FactoryProjectRules, agentTeamsSearch } from "./FactoryProjectRules";
+import { FactoryProjectMemory } from "./FactoryProjectMemory";
 import { FactoryProjectSummary } from "./FactoryProjectSummary";
 import { useSpacesEnabled } from "@/spaces/ui/spaceQueries";
 import { FactoryNewTicketTrigger, focusNewTicketTrigger } from "./FactoryProjectActions";
 import { StageBadge, StageIcon } from "./FactoryStageAppearance";
+import {
+  FactorySetupProject,
+  FactorySetupProjectSender,
+  useLeadTranscriptEmpty,
+  useSetupPromptVisible,
+} from "./FactorySetupProject";
 import { FactoryTeamDialog, reviewerEmptyStateText, teamAccess } from "./FactoryTeamDialog";
 import { FactoryTeamPanel } from "./FactoryTeamPanel";
 import { FactoryProjectAutomations, useUnavailableProjectTools } from "./FactoryProjectAutomations";
@@ -149,7 +164,7 @@ import {
 } from "./useFactoryProject";
 import { useFinishedFold } from "./useFinishedFold";
 import { useFactoryLead } from "./useFactoryLead";
-import { isProjectSessionPanelOpen } from "./ProjectLeadButton";
+import { isProjectSessionPanelOpen, useProjectLeadRequest } from "./ProjectLeadButton";
 
 const SEARCH_DEBOUNCE_MS = 250;
 
@@ -269,6 +284,7 @@ function FactoryProjectHome({
   const ticketId = searchParams.get(PROJECT_PANEL_TICKET_PARAM);
   const requestedSessionId = searchParams.get(PROJECT_PANEL_SESSION_PARAM);
   const identities = useFactoryLead(projectId, requestedSessionId !== null);
+  useProjectLeadRequest(projectId);
   const sessionPanelIdentity =
     identities.data?.data.find(
       (identity) =>
@@ -302,7 +318,16 @@ function FactoryProjectHome({
   // Files hides behind an open ticket or the composer. Its tool stays in the URL, so it
   // returns once they close.
   // An old view=files link names the Files tool until the rewrite below replaces it.
-  const unavailableTools = useUnavailableProjectTools();
+  const unavailableAutomationTools = useUnavailableProjectTools();
+  const unavailableTools = useMemo(() => {
+    const unavailable = new Set(unavailableAutomationTools);
+    if (settings.data?.beta_available !== true) unavailable.add("memory");
+    return unavailable;
+  }, [unavailableAutomationTools, settings.data?.beta_available]);
+  const [memorySelection, setMemorySelection] = useState<{
+    projectId: string;
+    path: string;
+  } | null>(null);
   const requestedTool = availableProjectTool(
     searchParams.get(PROJECT_TOOL_PARAM) ?? (searchParams.get("view") === "files" ? "files" : null),
     unavailableTools,
@@ -684,6 +709,15 @@ function FactoryProjectHome({
     owner,
     hasReviewWorkflow(settings.data?.review_stage),
   );
+  // The setup prompt's proposals need the beta, and only the owner and Managers accept them.
+  const setupEligible =
+    settings.data?.beta_available === true &&
+    teamAccess(owner, settings.data.permission_level).canManage;
+  const setupVisible = useSetupPromptVisible(projectId, settings.data?.mandate, setupEligible);
+  // In the Lead's chat, only while its transcript is empty, so it never sits above a setup underway.
+  const leadTranscriptEmpty = useLeadTranscriptEmpty(
+    sessionPanelIdentity?.is_lead ? sessionPanelId : null,
+  );
 
   if (settings.isPending) {
     return (
@@ -733,6 +767,15 @@ function FactoryProjectHome({
             level={level}
             onClose={closeTool}
           />
+        ) : tool === "memory" ? (
+          <FactoryProjectMemory
+            key={projectId}
+            projectId={projectId}
+            selectedPath={memorySelection?.projectId === projectId ? memorySelection.path : null}
+            onSelectPath={(path) => setMemorySelection({ projectId, path })}
+            focusOnOpen={loadedTool !== "memory"}
+            onClose={closeTool}
+          />
         ) : tool === "automations" ? (
           <FactoryProjectAutomations
             projectId={projectId}
@@ -775,11 +818,18 @@ function FactoryProjectHome({
           projectId={projectId}
           enabled={settings.data.beta_available === true}
           visible={!boardHidden}
+          canEdit={canEditBoard(level)}
         >
           <TicketCardRelationsProvider>
             <FactoryTicketBoard
               projectId={projectId}
               projectName={projectName}
+              // With the Lead's chat open, the prompt moves into it, so one shows at a time.
+              setupPrompt={
+                setupVisible && !sessionPanelIdentity?.is_lead ? (
+                  <FactorySetupProject projectId={projectId} placement="board" />
+                ) : null
+              }
               viewerId={viewerId}
               ownerEligibilityReady={eligibilityViewerId === viewerId}
               ownerCandidatesAvailable={
@@ -885,6 +935,7 @@ function FactoryProjectHome({
         </CardStatusProvider>
         {composer}
       </div>
+      {setupEligible && <FactorySetupProjectSender projectId={projectId} />}
       {sessionPanelId !== null && sessionPanelIdentity !== null && (
         <aside
           id="project-session-panel"
@@ -907,6 +958,11 @@ function FactoryProjectHome({
           <ProjectSessionPanel
             sessionId={sessionPanelId}
             panelTitle={sessionPanelIdentity.name}
+            notice={
+              setupVisible && sessionPanelIdentity.is_lead && leadTranscriptEmpty ? (
+                <FactorySetupProject projectId={projectId} placement="chat" />
+              ) : undefined
+            }
             onClose={closeSessionPanel}
           />
         </aside>
@@ -1073,6 +1129,7 @@ function usableOwner(
 
 export function FactoryTicketBoard({
   betaViews,
+  setupPrompt = null,
   viewNavigation,
   homeOpen = false,
   homeView = null,
@@ -1096,6 +1153,8 @@ export function FactoryTicketBoard({
   scrollPaused,
   overlayClearance,
 }: {
+  /** A prompt above the lanes for a project that still needs setup. */
+  setupPrompt?: ReactNode;
   projectId: string;
   projectName: string;
   stages: FactoryStage[];
@@ -1577,6 +1636,8 @@ export function FactoryTicketBoard({
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       {toolbar}
+      {/* Hidden, not unmounted, under a tab, so a click's send survives a tab switch. */}
+      {setupPrompt !== null && <div hidden={tabOpen}>{setupPrompt}</div>}
       <div
         key={viewId}
         hidden={tabOpen}

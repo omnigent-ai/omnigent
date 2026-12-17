@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import logging
 import math
 import threading
 import time
@@ -19,13 +20,20 @@ from collections.abc import Callable
 
 import pytest
 
+from omnigent.db.db_models import workspace_scope
+from omnigent.debug_logging import current_user_id_scope
+from omnigent.runner.transports.ws_tunnel import registry as registry_module
 from omnigent.runner.transports.ws_tunnel.frames import (
     HelloFrame,
     ResponseBodyFrame,
     ResponseEndFrame,
     ResponseHeadFrame,
 )
-from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
+from omnigent.runner.transports.ws_tunnel.registry import (
+    FOREIGN_WORKSPACE_OWNER,
+    TunnelRegistry,
+    warn_unenforced_workspace_mismatch,
+)
 from tests.budgets import budget
 
 
@@ -573,3 +581,105 @@ async def test_send_text_cross_loop_uses_threadsafe_handoff_and_forwards_errors(
     with pytest.raises(ConnectionError, match="replaced"):
         await asyncio.to_thread(lambda: asyncio.run(reg.send_text(session, "stale")))
     assert replacement.outbound_queue.empty()
+
+
+# ── Runner ownership within the caller's workspace ──
+
+_VICTIM_OWNER = "alice@example.com"
+
+
+def _workspace_registry(workspace_id: int | None) -> TunnelRegistry:
+    registry = TunnelRegistry()
+    hello = HelloFrame(runner_version="0.1.0", frame_protocol_version=1)
+
+    async def register() -> None:
+        registry.register(
+            "runner_victim", _NoopWS(), hello, owner=_VICTIM_OWNER, workspace_id=workspace_id
+        )
+
+    asyncio.run(register())
+    return registry
+
+
+@pytest.fixture
+def workspace_scope_enforced(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE_SCOPE", "1")
+
+
+@pytest.fixture
+def workspace_scope_not_enforced(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("OMNIGENT_RUNNER_WORKSPACE_SCOPE", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _fresh_workspace_mismatch_reports() -> None:
+    registry_module._reported_workspace_mismatches.clear()
+
+
+def test_same_workspace_sees_the_owner(workspace_scope_enforced: None) -> None:
+    registry = _workspace_registry(workspace_id=7)
+    with workspace_scope(7):
+        assert registry.runner_owner("runner_victim") == _VICTIM_OWNER
+
+
+def test_other_workspace_sees_a_foreign_owner_when_enforced(
+    workspace_scope_enforced: None,
+) -> None:
+    registry = _workspace_registry(workspace_id=7)
+    with workspace_scope(8):
+        owner = registry.runner_owner("runner_victim")
+    assert owner == FOREIGN_WORKSPACE_OWNER
+    assert owner != _VICTIM_OWNER
+
+
+def test_other_workspace_is_logged_but_allowed_when_not_enforced(
+    caplog: pytest.LogCaptureFixture, workspace_scope_not_enforced: None
+) -> None:
+    registry = _workspace_registry(workspace_id=7)
+    with (
+        caplog.at_level(logging.WARNING),
+        workspace_scope(8),
+        current_user_id_scope(_VICTIM_OWNER),
+    ):
+        assert registry.runner_owner("runner_victim") == _VICTIM_OWNER
+        assert registry.runner_owner("runner_victim") == _VICTIM_OWNER
+    assert caplog.text.count("is visible to workspace 8") == 1
+
+
+def test_other_users_runner_is_not_logged_when_not_enforced(
+    caplog: pytest.LogCaptureFixture, workspace_scope_not_enforced: None
+) -> None:
+    registry = _workspace_registry(workspace_id=7)
+    session = registry.get("runner_victim")
+    assert session is not None
+    with caplog.at_level(logging.WARNING), workspace_scope(8):
+        assert registry.visible_owner(session, "bob@example.com") == _VICTIM_OWNER
+        with current_user_id_scope("bob@example.com"):
+            assert registry.runner_owner("runner_victim") == _VICTIM_OWNER
+    assert "is visible to workspace" not in caplog.text
+
+
+def test_workspace_mismatch_reports_are_deduplicated_per_message(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    replaced = "Runner %s registered in workspace %s is being replaced from workspace %s"
+    visible = "Runner %s registered in workspace %s is visible to workspace %s"
+    with caplog.at_level(logging.WARNING):
+        for _ in range(2):
+            warn_unenforced_workspace_mismatch(replaced, "runner_victim", 7, 8)
+            warn_unenforced_workspace_mismatch(visible, "runner_victim", 7, 8)
+    assert caplog.text.count("is being replaced from workspace 8") == 1
+    assert caplog.text.count("is visible to workspace 8") == 1
+
+
+def test_unscoped_caller_keeps_the_bare_owner(workspace_scope_enforced: None) -> None:
+    registry = _workspace_registry(workspace_id=7)
+    assert registry.runner_owner("runner_victim") == _VICTIM_OWNER
+
+
+def test_runner_registered_without_a_workspace_keeps_the_bare_owner(
+    workspace_scope_enforced: None,
+) -> None:
+    registry = _workspace_registry(workspace_id=None)
+    with workspace_scope(8):
+        assert registry.runner_owner("runner_victim") == _VICTIM_OWNER

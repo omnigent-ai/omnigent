@@ -2542,20 +2542,36 @@ async def test_a_watch_an_action_is_using_is_not_evicted_at_the_cap(
     chrome = _AgentChrome(targets=[_PAGE, _OTHER_PAGE])
     chrome.page_answers["locate"] = [_point()]
     # Session A's click is in its page script when session B's first action arrives.
-    chrome.slow["Runtime.callFunctionOn"] = 0.1
+    script_started = asyncio.Event()
+    release_script = asyncio.Event()
+    original_send = _Connection.send
+
+    async def hold_script(connection: _Connection, message: str) -> None:
+        if (
+            json.loads(message)["method"] == "Runtime.callFunctionOn"
+            and not script_started.is_set()
+        ):
+            script_started.set()
+            await release_script.wait()
+        await original_send(connection, message)
+
+    monkeypatch.setattr(_Connection, "send", hold_script)
 
     async def as_b() -> dict[str, Any]:
-        await poll_until_async(lambda: chrome_browser_agent_watch.has_tab_watches(), timeout_s=5)
-        output = await run_host_chrome_browser_action(
-            "browser_screenshot",
-            {},
-            session_id="session-b",
-            cdp_url=_CDP_URL,
-            state_file=state_file,
-            connect=lambda _url: _connected(chrome),
-            mode="on",
-        )
-        return json.loads(output)
+        try:
+            await asyncio.wait_for(script_started.wait(), timeout=5)
+            output = await run_host_chrome_browser_action(
+                "browser_screenshot",
+                {},
+                session_id="session-b",
+                cdp_url=_CDP_URL,
+                state_file=state_file,
+                connect=lambda _url: _connected(chrome),
+                mode="on",
+            )
+            return json.loads(output)
+        finally:
+            release_script.set()
 
     clicked, shot = await asyncio.gather(
         _run(chrome, "browser_click", {"selector": "#go"}, state_file), as_b()
