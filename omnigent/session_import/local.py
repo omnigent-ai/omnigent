@@ -11,6 +11,7 @@ import mmap
 import os
 import re
 import tempfile
+from collections import deque
 from collections.abc import (
     AsyncIterator,
     Callable,
@@ -393,13 +394,17 @@ def _marked_lines(
 
     A regex runs over a memory map of the file and keeps only offsets, so finding the
     lines copies none. They come in file order, or last first. A line longer than the read
-    budget is skipped, and the lines end before the one that would take their total past
-    the budget; the flag says whether that left any out. Without a budget there are none.
+    budget is skipped, and the lines stop where their total would pass the budget: the
+    first ones in file order, the last ones last first, so the offsets kept never outgrow
+    the budget. The flag says whether a matched line was left out. Without a budget there
+    are none.
     """
     budget = IMPORT_READ_BUDGET_BYTES
     if budget is None:
         return [], False
-    candidates: list[tuple[int, int]] = []
+    kept: deque[tuple[int, int]] = deque()
+    total = 0
+    left_out = False
     with path.open("rb") as handle:
         if os.fstat(handle.fileno()).st_size == 0:
             return [], False
@@ -411,17 +416,18 @@ def _marked_lines(
                 start = view.rfind(b"\n", 0, match.start()) + 1
                 newline = view.find(b"\n", match.end())
                 line_end = len(view) if newline < 0 else newline + 1
-                candidates.append((start, line_end - start))
-    lines: list[tuple[int, int]] = []
-    allowance = budget
-    for start, length in reversed(candidates) if last_first else candidates:
-        if length > budget:
-            continue
-        if length > allowance:
-            return lines, True
-        allowance -= length
-        lines.append((start, length))
-    return lines, False
+                length = line_end - start
+                if length > budget:
+                    left_out = True
+                    continue
+                if not last_first and total + length > budget:
+                    return list(kept), True
+                kept.append((start, length))
+                total += length
+                while total > budget:
+                    total -= kept.popleft()[1]
+                    left_out = True
+    return (list(reversed(kept)) if last_first else list(kept)), left_out
 
 
 def _line_texts(path: Path, lines: Iterable[tuple[int, int]]) -> Iterator[str]:
@@ -924,23 +930,23 @@ def _claude_native_title(transcript_path: Path, *, budgeted: bool = False) -> st
     Claude appends ``custom-title`` (user rename) and ``ai-title`` (generated)
     lines to the JSONL as they change; the last of each wins. A user's rename
     beats the AI title. A budgeted import reads only the title lines, from the last,
-    within the read budget (see :func:`_marked_lines`); when the budget runs out before
-    a rename is found there is no title, since an earlier rename would beat an AI title.
+    within the read budget (see :func:`_marked_lines`). When one is left out, there is no
+    title: the line left out could be a rename that beats the title found.
     """
     custom: str | None = None
     ai: str | None = None
     try:
         if budgeted:
-            lines, cut_short = _marked_lines(
-                transcript_path, _CLAUDE_TITLE_MARKER, last_first=True
-            )
+            lines, left_out = _marked_lines(transcript_path, _CLAUDE_TITLE_MARKER, last_first=True)
+            if left_out:
+                return None
             for line in _line_texts(transcript_path, lines):
                 title = _claude_line_title(line)
                 if title is not None and title[0]:
                     return title[1]
                 if title is not None and ai is None:
                     ai = title[1]
-            return None if cut_short else ai
+            return ai
         with transcript_path.open(encoding="utf-8", errors="replace") as handle:
             for line in handle:
                 if "-title" not in line:  # cheap prefilter; the type is custom-title / ai-title

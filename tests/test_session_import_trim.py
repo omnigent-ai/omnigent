@@ -914,6 +914,28 @@ class ClaudeBudgetTest(BudgetTestCase):
         assert session.title == "Renamed"
         assert max(reads) <= 4096 + 1
 
+    def test_a_title_record_larger_than_the_budget_leaves_no_title(self) -> None:
+        # The last rename can't be read under the budget, so the earlier one may not be the
+        # name that wins; the import takes no native title rather than a stale one.
+        records: list[dict[str, Any] | str] = [r for n in range(10) for r in _claude_turn(n)]
+        records.append(
+            json.dumps(
+                {"type": "custom-title", "customTitle": "Old name", "sessionId": _CLAUDE_ID}
+            )
+        )
+        records.append(_summary("summary"))
+        records += [r for n in range(10, 12) for r in _claude_turn(n)]
+        records.append(
+            json.dumps(
+                {"type": "custom-title", "customTitle": "N" * 20_000, "sessionId": _CLAUDE_ID}
+            )
+        )
+        path = _write_claude(self.home, _CLAUDE_ID, records)
+        reads = self.reads(path)
+        session = load_local_session("claude", _CLAUDE_ID)
+        assert session.native_title is None
+        assert max(reads) <= 4096 + 1
+
     def test_the_workspace_skips_a_record_larger_than_the_budget(self) -> None:
         # The first record naming a cwd is too large to read under the budget, so the
         # workspace comes from the next one.
