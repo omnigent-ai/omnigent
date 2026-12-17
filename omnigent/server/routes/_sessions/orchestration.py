@@ -6142,7 +6142,7 @@ async def _run_managed_launch(
             session_id=session_id,
         )
     reusable = None
-    stale = None
+    release_candidate = None
     if stopped_session_id is not None and saved_conversation is not None:
 
         def locally_busy(source: Conversation) -> bool:
@@ -6177,16 +6177,17 @@ async def _run_managed_launch(
                     to_stored=role_session_ids.to_stored if role_session_ids else None,
                     locally_busy=locally_busy,
                 )
-                if not _can_reuse_role_sandbox(
-                    previous,
-                    host,
-                    saved_conversation,
-                    provider or sandbox_config.default.provider,
-                    profile,
-                    repos,
+                if (
+                    _can_reuse_role_sandbox(
+                        previous,
+                        host,
+                        saved_conversation,
+                        provider or sandbox_config.default.provider,
+                        profile,
+                        repos,
+                    )
+                    and previous.workspace
                 ):
-                    stale = host, handoff
-                elif previous.workspace:
                     reusable = (
                         ManagedHostLaunch(
                             host.host_id,
@@ -6196,6 +6197,8 @@ async def _run_managed_launch(
                         ),
                         handoff,
                     )
+                # The locked handoff can still refuse reuse after the initial checks pass.
+                release_candidate = host, handoff
         except Exception:
             logging.getLogger(__name__).warning(
                 "Failed to reuse stopped role sandbox for %s", session_id, exc_info=True
@@ -6270,10 +6273,10 @@ async def _run_managed_launch(
             # Recovery shares compute, while the host restores each session's own cwd.
             managed.workspace = saved_conversation.workspace
         await bind_and_launch(managed=managed)
-        if stale is not None:
+        if release_candidate is not None:
             from omnigent.server.managed_hosts import terminate_managed_host
 
-            host, handoff = stale
+            host, handoff = release_candidate
 
             async def release_stopped_sandbox() -> None:
                 try:

@@ -5681,6 +5681,8 @@ async def test_a_role_in_a_sandbox_project_launches_its_own_sandbox(
         "healthy",
         "factory-off",
         "adoption-timeout",
+        "split-db",
+        "expired",
         "offline",
         "release-fails",
         "release-raises",
@@ -5695,12 +5697,14 @@ async def test_a_role_in_a_sandbox_project_launches_its_own_sandbox(
         "self-archive",
         "live-runner",
         "late-turn",
+        "withdrawn",
         "missing-time",
     ],
 )
 async def test_restart_stopped_role_sandbox(
     client_for: Any,
     db_uri: str,
+    tmp_path: Path,
     state: str,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
@@ -5712,11 +5716,16 @@ async def test_restart_stopped_role_sandbox(
     from omnigent.server.routes import sessions
     from omnigent.server.routes._sessions import helpers, orchestration
     from omnigent.server.routes.sessions import routes_core
-    from omnigent.stores.conversation_store import STARTUP_LABEL
+    from omnigent.stores.conversation_store import ROLE_LAUNCH_WITHDRAWN_LABEL_KEY, STARTUP_LABEL
     from tests.server.helpers import FakeSandboxLauncher
     from tests.server.test_managed_hosts import _registering_host
 
-    client = client_for("" if state == "factory-off" else "factory")
+    marker = managed_hosts.REQUESTED_HOST_ID_LABEL_KEY
+    if state == "split-db":
+        conversations = SqlAlchemyConversationStore(db_uri, f"sqlite:///{tmp_path}/sessions.db")
+        client = client_for("factory", conversations=conversations)
+    else:
+        client = client_for("" if state == "factory-off" else "factory")
     app = client._transport.app
     factory = app.state.factory
     store = factory.conversation_store
@@ -5724,8 +5733,10 @@ async def test_restart_stopped_role_sandbox(
     launches = []
     schedule = routes_core._start_managed_launch_task
 
-    def track(*args, **kwargs):
-        task = schedule(*args, **kwargs)
+    def track(session_id, *args, **kwargs):
+        if state == "split-db" and launches:
+            store.set_labels(session_id, {marker: "another-host"})
+        task = schedule(session_id, *args, **kwargs)
         launches.append(task)
         return task
 
@@ -5819,6 +5830,9 @@ async def test_restart_stopped_role_sandbox(
         store.set_labels(old.id, {ARCHIVED_AT_LABEL_KEY: "1"})
     else:
         await stop()
+    if state == "withdrawn":
+        # A late bind is still waiting for the withdrawn launch to roll it back.
+        store.set_labels(old.id, {ROLE_LAUNCH_WITHDRAWN_LABEL_KEY: "1"})
     if state == "missing-time":
         store.delete_label(old.id, ARCHIVED_AT_LABEL_KEY)
     if state == "agent-changed":
@@ -5836,6 +5850,16 @@ async def test_restart_stopped_role_sandbox(
         hosts.set_offline(old.host_id)
     handoff = Mock(wraps=store.handoff_archived_host)
     monkeypatch.setattr(store, "handoff_archived_host", handoff)
+    if state == "split-db":
+        store.set_labels(old.id, {marker: old.host_id})
+    if state == "expired":
+        from omnigent.stores import host_store
+
+        heartbeat = hosts.get_host(old.host_id).updated_at
+        expired = heartbeat + host_store.HOST_LIVENESS_TTL_S + 1
+        monkeypatch.setattr(
+            host_store, "now_epoch", lambda: expired if handoff.called else heartbeat
+        )
     released = []
 
     def terminate(sandbox_id: str) -> None:
@@ -6030,7 +6054,7 @@ async def test_restart_stopped_role_sandbox(
     else:
         assert len(launcher.provisioned_names) == 2
         assert new.host_id != old.host_id
-        if state in {"offline", "release-fails", "agent-changed"}:
+        if state in {"offline", "expired", "release-fails", "agent-changed"}:
             assert released == [("sb-fake-1", new.id, new.host_id)]
             if state == "release-fails":
                 assert "Failed to terminate managed sandbox sb-fake-1" in caplog.text
@@ -6061,9 +6085,13 @@ async def test_restart_stopped_role_sandbox(
             assert stop_runner.await_args.args[:3] == (old.id, old.host_id, runner)
             assert launcher.stopped == ["sb-fake-1"]
         assert released == []
+        if state == "split-db":
+            assert source.labels[marker] == old.host_id
+            assert new.labels[marker] == "another-host"
+            return
         if state == "adoption-timeout":
             assert "Timed out waiting for role starts" in caplog.text
-        assert handoff.call_count == (1 if state in {"late-turn", "adoption-timeout"} else 0)
+        assert handoff.call_count == {"late-turn": 1, "adoption-timeout": 2}.get(state, 0)
 
 
 async def _filed_session(client: httpx.AsyncClient, project_id: str, **fields: Any) -> str:

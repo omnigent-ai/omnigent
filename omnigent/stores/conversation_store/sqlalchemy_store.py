@@ -1513,6 +1513,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             if conv_uri == storage_location
             else get_or_create_conversation_engine(conv_uri, **schema_options(schema_policy))
         )
+        # Routing markers and host bindings must commit in one transaction.
+        self._can_handoff_archived_host = self._conv_engine is self._engine
         self._conv_session = make_named_managed_session_maker(
             self._conv_engine,
             query_name_prefix="omnigent.conversation_store",
@@ -7667,6 +7669,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         locally_busy: Callable[[Conversation], bool] | None = None,
     ) -> bool:
         """Serialize a stopped session's handoff with other bindings and generation changes."""
+        if not self._can_handoff_archived_host:
+            return False
         storage_id = to_stored or self._conversation_storage_id
         source_id, target_id = storage_id(previous.id), storage_id(successor.id)
         if source_id is None or target_id is None or self.has_runner_dependents(source_id):
