@@ -2608,12 +2608,7 @@ async def _permission_mode_launch_options(
     if task.permission_mode is None and not factory_active:
         return None, {}
     if task.permission_mode is None:
-        try:
-            return factory_scheduled_launch_args(harness, executor, source), {}
-        except OmnigentError as exc:
-            raise _CannotLaunchScheduledFire(
-                exc.message, error_code="permission_mode_not_allowed"
-            ) from exc
+        return factory_scheduled_launch_args(harness, executor, source), {}
     if harness is None:
         raise _CannotLaunchScheduledFire(
             "Cannot resolve the agent's harness to apply the saved permission setting. "

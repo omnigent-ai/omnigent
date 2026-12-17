@@ -5053,7 +5053,8 @@ async def test_factory_child_keeps_default_when_parent_mode_is_not_inherited(
         parent_agent_id = await _upload_native_worker(client)
         launch_args = PERMISSION_LAUNCH_ARGS["codex-native"][mode]
     elif mode == "stale-wrapper":
-        parent_agent_id = SDK_PARENT_AGENT_ID
+        # An explicit spec mode would mask a wrapper-only match on the overridden child.
+        parent_agent_id = await _upload_native_worker(client, harness="claude-sdk")
     elif mode == "same-name":
         bundle = build_agent_bundle(
             CLAUDE_NATIVE_AGENT_NAME, executor={"config": {"harness": "claude-sdk"}}
@@ -5109,7 +5110,7 @@ async def test_factory_child_keeps_default_when_parent_mode_is_not_inherited(
             body = {"agent_id": NATIVE_AGENT_ID, "parent_session_id": parent}
             if path == "named":
                 body.update(agent_id=parent_agent_id, sub_agent_name="worker")
-            elif native_parent is not None or mode == "same-name":
+            elif native_parent is not None or mode in ("same-name", "stale-wrapper"):
                 body.update(agent_id=parent_agent_id, harness_override=child_harness)
             created = await client.post("/v1/sessions", json=body)
     assert created.status_code == 201, created.text
@@ -5130,9 +5131,25 @@ async def test_factory_child_keeps_default_when_parent_mode_is_not_inherited(
         assert not any("FROM projects" in sql for sql in statements)
 
 
-@pytest.mark.parametrize("role_copy", [False, True])
+@pytest.mark.parametrize(
+    ("harness", "config", "role_copy", "expected"),
+    [
+        ("claude-native", {"permission_mode": "plan"}, False, "plan"),
+        ("claude-native", {"permission_mode": "plan"}, True, "plan"),
+        ("claude-native", {"permission_mode": "bypassPermissions"}, False, "auto"),
+        ("codex-native", {"yolo": True}, False, "approve-for-me"),
+        ("codex-native", {"permission_mode": "plan"}, False, "approve-for-me"),
+        ("codex-native", {"exec_mode": "full-access"}, False, "approve-for-me"),
+        ("codex-native", {"exec_mode": "read-only"}, False, "read-only"),
+    ],
+)
 async def test_factory_scheduled_run_keeps_agent_permission_mode(
-    client_for: Any, db_uri: str, role_copy: bool
+    client_for: Any,
+    db_uri: str,
+    harness: str,
+    config: dict[str, Any],
+    role_copy: bool,
+    expected: str,
 ) -> None:
     from omnigent.entities import NewConversationItem
     from omnigent.server.scheduled import fire
@@ -5142,7 +5159,7 @@ async def test_factory_scheduled_run_keeps_agent_permission_mode(
     client = client_for("factory")
     client.headers.update(HEADERS)
     project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
-    agent_id = await _upload_native_worker(client, harness="claude-native", permission_mode="plan")
+    agent_id = await _upload_native_worker(client, harness=harness, **config)
     state = client._transport.app.state
     factory = state.factory
     conversations = factory.conversation_store
@@ -5186,11 +5203,11 @@ async def test_factory_scheduled_run_keeps_agent_permission_mode(
     run = await fire._create_session(deps, task, labels=fire._session_labels(task), workflow=None)
     saved = conversations.get_conversation(run.id)
     assert saved is not None and saved.project_id == project_id
-    assert saved.terminal_launch_args == PERMISSION_LAUNCH_ARGS["claude-native"]["plan"]
+    assert saved.terminal_launch_args == PERMISSION_LAUNCH_ARGS[harness][expected]
 
 
 @pytest.mark.parametrize("path", ["json", "bundle"])
-@pytest.mark.parametrize("state", ["owner-off", "project-off", "active"])
+@pytest.mark.parametrize("state", ["owner-off", "project-off", "unfiled", "active"])
 async def test_factory_worker_checks_owner_before_loading_a_different_parent_agent(
     client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, path: str, state: str
 ) -> None:
@@ -5201,7 +5218,11 @@ async def test_factory_worker_checks_owner_before_loading_a_different_parent_age
 
     client = client_for("factory")
     client.headers.update(HEADERS)
-    project_id, _ = await _project_with_identity(client, db_uri, factory_on=state != "project-off")
+    project_id = None
+    if state != "unfiled":
+        project_id, _ = await _project_with_identity(
+            client, db_uri, factory_on=state != "project-off"
+        )
     parent = _agent_in(db_uri, project_id, agent_id=NATIVE_AGENT_ID)[ORCHESTRATION_SOURCE_HEADER]
     factory = client._transport.app.state.factory
     store = factory.conversation_store
@@ -5235,6 +5256,8 @@ async def test_factory_worker_checks_owner_before_loading_a_different_parent_age
     assert spec_ids.count(NATIVE_AGENT_ID) == int(active)
     assert artifact_keys.count(f"{NATIVE_AGENT_ID}/bundle") == int(active)
     assert sum("FROM project_identities" in sql for sql in statements) == int(active)
+    if state == "unfiled":
+        assert not any("FROM projects" in sql for sql in statements)
     if path == "bundle":
         assert sum("LEFT OUTER JOIN agents" in sql for sql in statements) == 1
         assert not any("FROM agents" in sql for sql in statements)

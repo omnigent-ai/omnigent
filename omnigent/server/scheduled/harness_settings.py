@@ -131,20 +131,22 @@ def permission_mode_launch_options(
 def factory_scheduled_launch_args(
     harness: str | None, executor: ExecutorSpec | None, source: Conversation | None
 ) -> list[str] | None:
-    """Use the native agent's safe mode before defaulting an unconfigured Factory run."""
+    """Keep a safe, supported spec mode or apply the Factory default for this run."""
     from omnigent.factory.role_launch import factory_default_launch_args
 
     if executor is None or harness not in ("claude-native", "codex-native"):
         return None
-    if not any(key in executor.config for key in SPEC_PERMISSION_MODE_KEYS):
-        return factory_default_launch_args(harness, source=source)
-    mode = executor.config.get("permission_mode")
-    if mode is None:
-        return None
-    try:
-        return created_session_launch_args(harness, str(mode))
-    except ValueError as exc:
-        raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
+    mode = next(
+        (executor.config[key] for key in SPEC_PERMISSION_MODE_KEYS if key in executor.config),
+        None,
+    )
+    if isinstance(mode, str):
+        try:
+            return created_session_launch_args(harness, mode)
+        except ValueError:
+            # An inherited skip mode or a mode for another harness cannot govern this run.
+            pass
+    return factory_default_launch_args(harness, source=source)
 
 
 async def role_source_launch_options(
