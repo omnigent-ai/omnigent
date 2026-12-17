@@ -17,34 +17,37 @@ Pending inputs are a tiny, short-lived subset of it, but every question about
 them ("does this session have undelivered input?", "which of these sessions
 do?", "claim this input") is answered by reading that table:
 
-- `list_pending_inputs_page` reads through `ix_conversation_items_response_id`
-  `(workspace_id, conversation_id, response_id, id)` and decodes every
-  payload, even when the caller only needs each row's status.
-- `transition_pending_input` calls `get_item` outside the lock to learn the
-  row's `created_at`, decoding the payload, then locks the conversation and
-  reads the row again by primary key.
-- The recovery workers ask these questions for every session they visit,
-  whether it has pending input or not (counts below).
+- The recovery workers find sessions with work through one batched probe per
+  page of sessions. The probe runs `conversation_id IN (...) AND response_id
+  = "pending_input" AND status IN (in_progress, incomplete)` on
+  `ix_conversation_items_response_id`.
+- `list_pending_inputs_page` decodes every payload, even when the caller
+  (`has_undelivered`, `accepts`, the scheduled outcome check) only needs each
+  row's status.
 - `created_at` is part of the item primary key so that a deployment can
   partition `conversation_items` by it. On such a deployment, secondary-index
-  lookups that don't name `created_at` (all of the pending reads above) probe
-  every partition.
+  lookups that don't name `created_at` probe every partition. That covers the
+  discovery probe and the pending page above. It also covers a
+  `transition_pending_input` call that doesn't pass `created_at`.
 
-Separate work is already reducing how often the workers ask: a host worker
-that visits only sessions with startup work, a runner worker that reads each
-conversation's pending rows once per visit, and passing `created_at` to item
-lookups that know it. This proposal is what remains after that work.
+The workers already ask far less often than they used to. The host worker
+reads only sessions with startup work, the runner worker makes one batched
+pass per connection, and claims match the item's full primary key. This
+proposal covers what remains: the discovery probe still reads the large
+table, across every partition where it is partitioned.
 
 ## Impact
 
-Today, finding out whether a session or host has pending input means
-querying `conversation_items`, the largest table. On a deployment that
-partitions it by `created_at`, the query probes every partition. The recovery
-workers ask this for every session on every scan, so an idle server's cost
-grows with the number of sessions, not with the number of pending inputs. A
-dedicated `pending_inputs` table turns the question into an index probe on a
-table that holds only pending inputs. Its cost depends only on how many inputs
-are pending, which is usually zero.
+Today, finding out which of a host's or runner's sessions have pending input
+means probing `conversation_items`, the largest table. On a deployment that
+partitions it by `created_at`, every probe touches every partition. Each host
+worker issues one probe per 500-session window on every pass, which runs every
+0.25 s while busy and backs off to every 30 s when idle. Each runner
+connection issues one probe per 32 sessions. The cost follows the number of
+sessions and partitions, not the number of pending inputs. A dedicated
+`pending_inputs` table turns the probe into an index lookup on a table that
+holds only pending inputs. Its cost depends only on how many inputs are
+pending, which is usually zero.
 
 ## Current data flow
 
@@ -87,50 +90,59 @@ Inside the append transaction (`append` → `write`, under
 
 After the append commits, `enqueue` writes the startup label in a separate
 transaction: `pending` for a first input, or `ready` if no label is present. A
-crash between the two commits leaves a pending row with no label.
+crash between the two commits leaves a pending row with no label. Today's
+discovery probes still find it, because they read the items themselves.
 
 ### Recovery workers
 
-Three loops look for pending input. Each reads the store on its own schedule:
+Three loops look for pending input:
 
 - **Host worker** (`host_changed`, gated by `host_saved_input_scan`): one task
-  per managed host connected to this replica. Each pass pages the host's
-  session ids 32 at a time (`list_host_conversation_ids`) and calls
-  `_recover_session` for each one. That runs `get_conversation` (up to three
-  SELECTs: conversation, metadata, labels), then `_housekeeping`, then
-  `list_pending_inputs`. With `saved_message_delivery` on, `_housekeeping`
-  enters `_catch_up`, which reads the conversation again and probes
-  `get_automatic_expiry`. An idle session therefore costs four store calls
-  and about eight SELECTs per pass with that flag on, or two store calls and
-  about four SELECTs with it off. The pending read decodes payloads. The
-  pass delay backs off from 0.25 s to 30 s when idle.
-- **Runner worker** (`runner_changed`, gated by `saved_message_delivery`): one
-  task per runner tunnel. Each page loads 32 conversations
-  (`list_conversations_by_runner_id`). For each one this replica drains, it
-  calls `restore_pending_inputs` (one `list_pending_inputs`),
-  `has_undelivered` (a second `list_pending_inputs`), and an expiry probe
-  (`get_automatic_expiry`, which stops there when the count is zero). An idle
-  conversation costs three SELECTs per pass, two of them pending reads, plus
-  its share of the page query.
-- **Factory idle drain** (`drain_factory_idle_once`): every 15 s, at most 200
-  idle sessions per query through `sessions_with_pending_inputs`, which
-  selects only `conversation_id`.
+  per managed host connected to this replica. Each pass pages the host with
+  `list_host_startup_work_page`, up to 500 sessions per page in three
+  queries:
+  - the window of session ids and runner ids from the metadata table
+  - one pending-items probe on `conversation_items` for the window
+  - one read of the window's startup and catch-up labels
 
-Request paths read pending rows too. `accepts` → `has_undelivered` runs when a
-message arrives at a session with a startup label, `snapshot` runs on a
-session load, the host session recovery check runs in
-`host_session_recovery.py`, and the scheduled outcome check runs in
-`scheduled/fire.py`. Each of these is one `list_pending_inputs`.
+  Only sessions with a move claim, a startup label, waiting items or an
+  unreported catch-up count get `_recover_session`, which reads the
+  conversation and its pending inputs. A pass over an idle host costs three
+  queries per 500 sessions. The delay between passes starts at 0.25 s and
+  doubles to 30 s while idle. The first pass starts as soon as the host
+  connects.
+- **Runner worker** (`runner_changed`, gated by `saved_message_delivery`):
+  one pass per runner connection, started after a random 0 to 1 s delay.
+  Each page of 32 sessions costs three queries:
+  - `list_runner_session_statuses`
+  - one batched `get_conversations` with the startup and catch-up labels
+  - one `sessions_with_pending_inputs` probe
+
+  Sessions with waiting inputs are restored and delivered. Sessions with a
+  catch-up count are caught up. The pass ends after the last page.
+- **Factory idle drain** (`drain_factory_idle_once`): every 15 s, at most 200
+  idle sessions per query through `sessions_with_pending_inputs`.
+
+Request paths read pending rows one session at a time with
+`list_pending_inputs`:
+- `accepts` → `has_undelivered` when a message arrives at a session with a
+  startup label
+- `snapshot` on a session load
+- the host session recovery check in `host_session_recovery.py`
+- the scheduled outcome check in `scheduled/fire.py`
 
 ### Delivery and claim
 
 `_recover_session` (host) or `_drain` (any other reachable session) takes the
 head: the first row that isn't `failed`. If it is `in_progress`, `_deliver`
 dispatches it. The dispatcher calls `StartupInputContext.claim`, which runs
-`transition_pending_input(expected="in_progress", status="incomplete")`. Only
-the caller that wins this compare-and-set submits, so two replicas can't
-deliver the same input. Every transition locks the conversation, which orders
-it against appends and settlement.
+`transition_pending_input(expected="in_progress", status="incomplete")`. The
+transition locks the conversation, then runs one conditional `UPDATE` (or a
+`DELETE` for `status=None`) that matches the item's status and, when the
+caller passes `created_at`, its full primary key. Only the caller whose write
+changes a row submits, so two replicas can't deliver the same input. The lock
+orders the transition against appends and settlement. Every caller passes
+`created_at` except `_expire_unconfirmed`.
 
 ### Receipts
 
@@ -247,8 +259,9 @@ change to follow it:
   first and then the item, so the two can already wait on each other. With
   index writes on, deletion first locks the subtree's conversation rows,
   sorted by id. It then deletes items, index rows, labels and conversations,
-  in that order. Every other writer locks a single conversation, so sorted
-  locking can't form a cycle with them. The transaction already deletes
+  in that order. The locking read takes sorted chunks of at most 500 ids,
+  following `docs/DATABASE_BEST_PRACTICES.md`. Every other writer locks a
+  single conversation, so sorted locking can't form a cycle with them. The transaction already deletes
   those same conversation rows today, so it touches no extra conversations.
   The added index rows are at most `MAX_PENDING_INPUTS` per conversation.
   Bounding a large subtree delete in batches is an existing concern of
@@ -260,7 +273,7 @@ change to follow it:
 | --- | --- | --- |
 | `append` with new pending items | Insert items | Insert index rows in the same `executemany` batch. The cap check keeps counting items. |
 | `append` with `replaces_pending_id` | Delete the pending item, insert its replacement | Delete the index row |
-| `transition_pending_input` | `get_item` outside the lock, then lock and update the item | Lock. Take `item_created_at` from the index row, or from a narrow item select when the row is missing. Conditional `UPDATE conversation_items SET status = :new WHERE <full pk> AND status = :expected`. On `rowcount = 1`, upsert the index row with the new status. No read outside the lock and no payload decode. `status=None` deletes both rows. |
+| `transition_pending_input` | Lock, then a conditional item `UPDATE` or `DELETE` on status and, when given, the full primary key | On a changed row, upsert the index row with the new status, or delete it for `status=None`. A caller without `created_at` reads it from the index row under the lock, so its item write also names the full primary key. |
 | `settle_pending_inputs` | Lock, read items, delete unsent items when cancelling, write the label | Unchanged item read, which decides the result. Delete the index rows of deleted items and of any orphans. |
 | `delete_conversation` | Delete the subtree's items | Delete the subtree's index rows |
 
@@ -270,88 +283,92 @@ writes it in the same transaction as the rows it reads.
 
 ### Reads after cutover
 
-The index answers only "which sessions might have work". Those reads run
-only in places where a wrong "no" would be covered:
+The index answers only "which sessions might have work":
 
 | Caller | Today | With the index |
 | --- | --- | --- |
-| Host and runner worker page filter | Per-session `list_pending_inputs` | One `ix_pending_inputs_status_conversation` probe per page, joined with the sessions whose startup label or catch-up ledger label is set |
-| `sessions_with_pending_inputs(ids)` | Response-id index on items, `status IN (2, 3)` | Same probe on the index, joined with the startup-label sessions in `ids` |
+| Host worker page (`list_host_startup_work_page`) | Pending-items probe on `conversation_items` for the window | Probe on `ix_pending_inputs_status_conversation` for the window, combined with the window's startup and catch-up labels as today |
+| `sessions_with_pending_inputs(ids)` (runner pass, factory idle drain) | Pending-items probe on `conversation_items` | Same probe on the index, combined with the startup-label sessions in `ids` |
 
-Every older server writes the startup label after it saves an input, and
-keeps it until settlement finds no rows left. Taking the union with
-label-bearing sessions therefore keeps each worker's coverage at least what it
-is today, even while older servers write items without index rows. For
-inputs saved by dual-writing servers, the index adds:
-- coverage of the crash window between item and label
-- a single-partition probe
-- the status filter
+Every probe stays bounded. Either run one query per status with at most 500
+session ids, or one query for both statuses with at most 250 ids, because the
+status and id lists multiply. A host window of 500 sessions is probed in
+chunks.
 
-These stay item reads, because a missing row there would drop an input:
+Combining the index with the startup label keeps today's coverage for every
+input whose writer also wrote its label. That covers every input from a
+server that writes the index, and every input from an older server except
+one: an older server that crashes after committing the item and before
+writing its label leaves an input with neither an index row nor a label.
+Today's probe finds it on the next pass. With the index it waits for the
+item sweep in rollout step 4, up to its interval. Claims stay item-based, so
+this delays that input but never delivers it twice. The window is two
+adjacent commits on one server, so it needs a crash between them.
 
-- `list_pending_inputs_page` (delivery, snapshot, retry, cancel), which needs
-  the payloads anyway.
-- `has_undelivered` and `accepts`. These move to a new `pending_input_states`
-  read of `id`, `status` and `created_at` from items, without payloads.
+These stay item reads, because they need the payloads or a missing row there
+would drop an input:
+
+- `list_pending_inputs_page` (delivery, snapshot, retry, cancel).
+- `has_undelivered`, `accepts` and the scheduled outcome check. These move to
+  a new `pending_input_states` read of `id`, `status` and `created_at` from
+  items, without payloads.
 - The cap check in `append`.
 
 `ConversationStore` gains `pending_input_states` with a default built on
-`list_pending_inputs`, so other stores keep working. Once older servers can
-no longer run, a later release can serve these from the index too. That is
-out of scope here.
+`list_pending_inputs`, so other stores keep working.
 
 ### Simpler recovery workers
 
-The index changes what each pass costs. It doesn't change the workers'
-structure:
+The workers keep their structure. What changes is where their discovery
+probe reads:
 
-- **Host worker.** Per page of 32 session ids, one
-  `sessions_with_pending_inputs(page)` probe on the index replaces the
-  per-session pending read. Only sessions in the result, or with startup or
-  catch-up labels, get `_recover_session`. That label filter is the separate
-  host-worker work mentioned in Motivation. The index makes it
-  crash-safe: the index row commits with the item, while today the label
-  commits after it. An idle page costs two queries instead of four to eight
-  SELECTs per session.
-- **Runner worker.** The same page probe replaces both `restore_pending_inputs`
-  and `has_undelivered` for conversations without pending input. Conversations
-  with a catch-up ledger label still get `_housekeeping`, as today. For the
-  rest, one `list_pending_inputs` feeds both.
-- **Claims and receipts.** `transition_pending_input` drops the `get_item`
-  read and payload decode that run outside the lock today.
-- **Workspace view (optional).** `SELECT conversation_id FROM pending_inputs
-  WHERE workspace_id = ? AND status IN (2, 3)` lists every session in a
-  workspace with deliverable input, in proportion to pending work rather than
-  to sessions. The factory idle drain could use it. It can't filter by host
-  in SQL (see "No `host_id`"), so the per-host workers keep paging.
+- **Host worker.** The pending-items probe in `list_host_startup_work_page`
+  reads the index instead of `conversation_items`. A pass over an idle host
+  still costs three queries per 500 sessions. The probe touches only pending
+  rows, never every partition of the item table.
+- **Runner worker and factory idle drain.** `sessions_with_pending_inputs`
+  reads the index the same way.
+- **Status checks.** `pending_input_states` stops the request-path checks
+  from decoding payloads. It is an item read and doesn't need the table (see
+  Recommendation).
+
+A workspace-wide "sessions with deliverable input" read is out of scope. Like
+any list, it would need a `LIMIT` and a keyset cursor per status.
 
 ## Bursty recovery after reconnects
 
 Each recovery worker starts when its connection arrives. `host_changed` runs
 from the host-connect callback, and `runner_changed` from the runner-connect
-callback in `omnigent/server/app.py`. The first scan runs immediately. After a
-server restart, or when many hosts and runners reconnect at once, every
-worker starts a full scan in the same moment. The database sees a burst in
-proportion to all sessions bound to that server, with none of the back-off
-the workers have when idle. The index makes each visit cheaper, but it
-doesn't spread the burst out. Two mitigations complement it, and neither
-needs a schema change:
+callback in `omnigent/server/app.py`. After a server restart, or when many
+hosts and runners reconnect at once, these workers all start together:
 
-- **Start jitter.** Delay a worker's first scan by a random 0 to a few
-  seconds. A wake from a real enqueue or receipt still runs at once. Inputs
-  saved during the jitter wait only that long, and saved inputs already
-  tolerate the seconds a sandbox launch takes.
-- **A per-server cap on concurrent recovery scans.** A semaphore shared by
-  the host and runner workers on one server bounds how many full scans run at
-  once, for example a few at a time. A worker waits for a slot before each
+- Each host worker's first pass runs at once. It then runs every 0.25 s while
+  it finds work.
+- Each runner worker waits a random 0 to 1 s, then makes its single pass.
+
+The database sees a burst that grows with every session bound to the
+reconnecting hosts and runners. The index makes each probe cheaper but doesn't
+spread the burst out. Two mitigations complement it, and neither needs a
+schema change:
+
+- **Start jitter for host workers.** Delay a host worker's first pass by a
+  random 0 to a few seconds, as the runner worker already does with its 0 to
+  1 s. A wake from a real enqueue or receipt still runs at once. Inputs saved
+  during the jitter wait only that long, and saved inputs already tolerate
+  the seconds a sandbox launch takes. Widening the runner worker's range is
+  worth measuring too.
+- **A per-server cap on concurrent recovery passes.** A semaphore shared by
+  the host and runner workers on one server bounds how many full passes run
+  at once, for example a few at a time. A worker waits for a slot before each
   full pass, and wakes for a single session skip the cap. This bounds the
   burst's database concurrency at the slot count, however many connections
-  arrive. A slow scan holds its slot longer, so the cap must stay well above
+  arrive. A slow pass holds its slot longer, so the cap must stay well above
   one, and a worker whose connection is gone must give up its slot while
   waiting.
 
-Both mitigations are in-process and add no load when nothing reconnects.
-They can ship before the table, independently of it.
+Both mitigations are in-process, add no load when nothing reconnects, and
+change existing jobs without adding new ones. They can ship before the table,
+independently of it.
 
 ## Migration, reconcile and dual-write
 
@@ -367,8 +384,9 @@ Schema and code ship separately, in this order:
    against the item, then upserts the index row from the result, which also
    covers inputs saved before writes were on. While the flag is off, the
    store adds no statements.
-3. **Reconcile.** A resumable job with two keyset-paginated passes, each
-   committing one batch at a time and saving its cursor:
+3. **Reconcile.** An operator-run, resumable command, not a server
+   background task, with two keyset-paginated passes. Each pass commits one
+   batch at a time and saves its cursor:
    - **Conversation pass.** Page `conversations` by `(workspace_id, id)`,
      for example 100 ids per page. For each page, find the ids with pending
      items (`conversation_id IN (...) AND response_id = "pending_input"`,
@@ -389,11 +407,12 @@ Schema and code ship separately, in this order:
    rollback below step 2, before reads come back.
 4. **Discovery reads** behind `pending_input_index_reads` (default off). It
    is honoured only while `pending_input_index_writes` is also on. The worker
-   page filter and `sessions_with_pending_inputs` use the index joined with
-   startup-label sessions, as described in "Reads after cutover". For two
-   releases, each worker also runs a slow item-based sweep, one per host or
-   runner every 10 minutes. It delivers anything the union missed and logs a
-   mismatch counter.
+   page filter and `sessions_with_pending_inputs` use the index combined with
+   the startup label, as described in "Reads after cutover". While it is on,
+   each host worker also runs today's item-based page every 10 minutes,
+   instead of on every pass. That sweep delivers anything the index and label
+   missed, and logs a mismatch counter. It is the existing query at a lower
+   rate, so it adds no new kind of load.
 5. **Cleanup**, in two stages. Until both are done, an older server that
    crashes between its item and its label leaves an input only the sweep
    can find:
@@ -404,6 +423,19 @@ Schema and code ship separately, in this order:
       removes the item-based sweep and `pending_input_index_reads`.
 
    Claims keep checking the item status throughout.
+
+Maintainer approval: the reconcile command and the step 4 sweep are both work
+that `docs/EVENT_LOOP_BEST_PRACTICES.md` ("Server background jobs") requires
+a maintainer to approve explicitly. The implementation PRs must include that
+justification. The sweep replaces a more frequent copy of itself, and the
+reconcile is run by an operator rather than on a timer.
+
+A simpler rollout was considered: keep item-based discovery until every
+version that can run writes the index, then switch with no label union and
+no sweep. It removes the sweep and the crash-window delay above. But it can
+only switch safely once no older writer can run, including on rollback, and
+the repository's flag rules forbid a rollout step that assumes that. This
+plan keeps a live, mixed-fleet-safe switch instead.
 
 Feature-flag checks:
 
@@ -429,10 +461,10 @@ Feature-flag checks:
   status without touching the index. That is safe at every step:
   - Claims always check the item, so a stale index can't cause a second
     delivery.
-  - Discovery is the index joined with the startup label, which older
-    servers write, so they lose no coverage compared with today.
-  - The step 4 sweep catches the crash window between an older server's item
-    and its label.
+  - Discovery is the index combined with the startup label, which older
+    servers write. The only input it misses is an older server's input that
+    crashed between its item and its label (see "Reads after cutover").
+  - The step 4 sweep finds that input within its interval.
 
   No step assumes the whole fleet is upgraded. Rolling code back below step 2
   leaves the index stale, and rolling forward again runs the reconcile before
@@ -444,7 +476,7 @@ Feature-flag checks:
 
 | Failure | Effect | Handling |
 | --- | --- | --- |
-| Missing index row: an older server, a subclass bypassing the base store, or a manual import | None while the session carries the startup label. Otherwise the input waits for the sweep. | Label union in discovery, step 4 sweep, reconcile, write-path test |
+| Missing index row: an older server, a subclass bypassing the base store, or a manual import | None while the session carries the startup label. Otherwise (a crash between an older server's item and label) the input waits up to the sweep interval. | Label union in discovery, step 4 sweep, reconcile, write-path test |
 | Orphan index row (item gone) | A worker visits a session with nothing to do | Settlement and the reconcile delete it |
 | Index status differs from the item (an older server's transition, or writes turned off) | At most a needless or delayed visit. Claims check the item, so no duplicate delivery. | Transitions upsert from the item. Reconcile before reads return. |
 | Transaction fails or retries (for example a CockroachDB `40001`) | Item and index row commit or roll back together | Values precomputed before the transaction, as `append` does for items |
@@ -480,43 +512,40 @@ Feature-flag checks:
 
 ## Recommendation
 
-Don't build this right after the worker changes land. Keep this design for
-later and measure first.
+Don't build this now. Keep this design for later and measure first.
 
-Once the host worker visits only sessions with startup work and the runner
-worker reads pending rows once per visit, idle passes already skip most
-pending reads. The index would add these benefits on top:
+The host worker now reads only sessions with startup work, and the runner
+worker makes one batched pass per connection. Idle passes no longer read
+pending rows session by session. What the table would still add:
 
-1. Pending reads on a deployment that partitions `conversation_items` touch
-   one partition instead of all of them.
-2. "Has pending input" commits with the input, closing today's crash window
-   between the item and the startup label.
-3. Status checks and claims stop decoding payloads.
+1. The discovery probe, one per 500-session host window per pass and one per
+   32-session runner page, would touch one small table. On a deployment that
+   partitions `conversation_items`, it would stop touching every partition.
+2. Status checks would stop decoding payloads.
 
-Its cost is a new table, two flags, a reconcile job, a five-step rollout, and
-changes inside `append`, the store's busiest write transaction.
+The crash window between the item and its label no longer matters for
+discovery, because today's probes read the items themselves.
 
-Three cheaper changes get most of benefits 2 and 3 without a schema change.
-Do them first:
+Its cost is a new table, two flags, a reconcile command, a recurring sweep
+during rollout, a five-step rollout, and changes inside `append`, the store's
+busiest write transaction.
 
-- Write the startup label inside the append transaction, as `delivery_claim`
-  already does for its label.
+Two cheaper changes need no schema change. Do them first:
+
 - Add `pending_input_states`, selecting only `id`, `status` and `created_at`
-  from items, and use it in `has_undelivered`, `accepts` and the workers.
-- Have `transition_pending_input` read `created_at` with a narrow column
-  query under the lock instead of calling `get_item` outside it.
+  from items. Use it in `has_undelivered`, `accepts` and the scheduled
+  outcome check, so they stop decoding payloads.
+- Pass `created_at` from `_expire_unconfirmed`, the one
+  `transition_pending_input` caller that omits it, so every claim and
+  transition names the item's full primary key.
 
-Build the table if, after those land, either of these holds:
+Build the table if, after those land, the discovery probe still examines rows
+across many partitions per call on a partitioned deployment and remains a
+significant share of database load. A partial index on `response_id =
+'pending_input'` (PostgreSQL, SQLite) would shrink each partition's index. It
+wouldn't remove the fan-out, since partitioned indexes are still per
+partition and the probe omits `created_at`. MySQL has no partial indexes.
+Only a separate table makes discovery independent of partitioning.
 
-- On a partitioned deployment, pending-input reads still examine rows across
-  many partitions per call and remain a significant share of database load.
-  A partial index on `response_id = 'pending_input'` (PostgreSQL, SQLite)
-  would shrink each partition's index. It wouldn't remove the fan-out, since
-  partitioned indexes are still per partition and the query omits
-  `created_at`. MySQL has no partial indexes. Only a separate table makes
-  discovery independent of partitioning.
-- A missed or stuck input is traced to the pending rows and the startup state
-  disagreeing.
-
-If neither holds, the extra table isn't worth its rollout and mixed-fleet
-risk.
+If that doesn't hold, the extra table isn't worth its rollout and mixed-fleet
+cost.
