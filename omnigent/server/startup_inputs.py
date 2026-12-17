@@ -52,6 +52,7 @@ from omnigent.stores.conversation_store import (
     PENDING_INPUT_RESPONSE_ID,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     STARTUP_LABEL,
+    STARTUP_WITHDRAWN,
     ConversationNotFoundError,
     ConversationStore,
     DeliveryClaim,
@@ -62,10 +63,6 @@ from omnigent.stores.host_store import host_is_live
 from omnigent.util.backoff import retry_delay
 
 _logger = logging.getLogger(__name__)
-# Terminal startup state of a launch withdrawn before it ran (a refused or
-# superseded move). Nothing queues behind it, and an input admitted just before
-# it was set settles itself when it sees it.
-STARTUP_WITHDRAWN = "withdrawn"
 # The move claim a startup was withdrawn or failed under. A move settles while
 # it still holds the session, so a message held for it can be saved after; this
 # tells that message the startup is settled, while a later move's claim, held

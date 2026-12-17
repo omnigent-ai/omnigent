@@ -74,6 +74,8 @@ class BoundedSessionOwner:
 # Pending inputs share the item store, but are not harness transcript history yet.
 PENDING_INPUT_RESPONSE_ID = "pending_input"
 STARTUP_LABEL = "omnigent.startup"
+# A withdrawn launch no longer accepts queued inputs.
+STARTUP_WITHDRAWN = "withdrawn"
 MAX_PENDING_INPUTS = 100
 # Most sub-agents of one spawn tree read in a single bounded read; a bigger
 # tree is read in pages or not at all, depending on the reader.
@@ -1731,12 +1733,15 @@ class ConversationStore(ABC):
         expected_runner: Conversation,
         expected_identity: tuple[str, str] | None = None,
         stopped_by: str | None = None,
+        withdraw_startup: bool = False,
     ) -> Conversation | None:
         """Archive only while the observed runner/host binding still matches.
 
         The comparison and archive commit share the runner-binding lock. Return
         None on a changed or missing session; callers must not schedule teardown
-        then. A matching already archived session is an idempotent success.
+        then. A matching already archived session is an idempotent success
+        except when a role restart requests withdrawal of its pending launch.
+        Withdrawal must commit with the archive and leave a prior archive alone.
         Stores supporting conditional role Stop must implement this operation,
         including the ordinary archive labels.
         """

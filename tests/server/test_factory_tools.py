@@ -1147,20 +1147,35 @@ async def test_restart_before_managed_role_binds(
 
     from omnigent.server import managed_hosts
     from omnigent.server.startup_inputs import STARTUP_LABEL, ManagedStartupInputs
+    from tests.server.test_managed_sandbox_stop_on_archive import _registering_launcher
 
     provisioning, release, replacement = asyncio.Event(), asyncio.Event(), asyncio.Event()
     launches = []
+    launch = managed_hosts.launch_managed_host
 
-    async def provision(**_kwargs):
+    async def provision(**kwargs):
         launches.append(asyncio.current_task())
-        (provisioning if len(launches) == 1 else replacement).set()
-        await release.wait()
-        raise HTTPException(503, "provider unavailable")
+        if len(launches) == 1:
+            provisioning.set()
+            await release.wait()
+            if state == "failed":
+                raise HTTPException(503, "provider unavailable")
+        else:
+            replacement.set()
+        return await launch(**kwargs)
 
     monkeypatch.setattr(managed_hosts, "launch_managed_host", provision)
     async with restart_case() as case:
-        case.app.state.sandbox_config = managed_hosts.parse_sandbox_config(
-            {"server_url": "https://managed.example.test", "providers": [{"provider": "modal"}]}
+        hosts = case.app.state.host_store
+        fake = _registering_launcher(hosts)
+        case.app.state.sandbox_config = managed_hosts.ManagedSandboxDeployment.single(
+            managed_hosts.ManagedSandboxConfig(
+                server_url="https://managed.example.test",
+                provider=fake.provider,
+                launcher_factory=lambda: fake,
+                token_ttl_s=3600,
+                stop_on_archive=False,
+            )
         )
         case.app.state.startup_inputs = ManagedStartupInputs(
             case.store, case.app.state.host_registry
@@ -1186,7 +1201,6 @@ async def test_restart_before_managed_role_binds(
             if state == "failed":
                 release.set()
                 await asyncio.wait_for(launches[0], timeout=5)
-                release.clear()
             assert case.store.get_conversation(source).labels[STARTUP_LABEL] == state
             failed, result = await asyncio.wait_for(
                 _call(
@@ -1210,9 +1224,18 @@ async def test_restart_before_managed_role_binds(
             assert identity.active_session_id == result["session_id"]
             await asyncio.wait_for(replacement.wait(), timeout=5)
             assert len(launches) == 2
+            await asyncio.wait_for(launches[1], timeout=5)
         finally:
             release.set()
             await asyncio.wait_for(asyncio.gather(*launches), timeout=5)
+        successor = case.store.get_conversation(result["session_id"])
+        assert hosts.get_host(successor.host_id).sandbox_id == "sb-fake-1"
+        assert fake.stopped == []
+        if state == "pending":
+            assert len(fake.provisioned_names) == 2
+            old = case.store.get_conversation(source)
+            assert fake.terminated == ["sb-fake-2"]
+            assert old.host_id is None
 
 
 @pytest.mark.parametrize("when", ["waiting", "stopped"])

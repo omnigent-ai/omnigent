@@ -486,6 +486,7 @@ from omnigent.server.session_mcp_selection import (
 from omnigent.server.session_provenance import with_execution_source
 from omnigent.server.startup_inputs import (
     STARTUP_LABEL,
+    STARTUP_WITHDRAWN,
     StartupInputContext,
     awaits_saved_echo,
     restore_pending_inputs,
@@ -6069,11 +6070,11 @@ async def _run_managed_launch(
         )
 
 
-class _SessionReboundDuringProvision(Exception):
-    """The session gained a host or runner while its sandbox provisioned."""
+class _ManagedLaunchSuperseded(Exception):
+    """The session was rebound or its launch withdrawn during provisioning."""
 
 
-_SESSION_REBOUND_REASON = "session was bound to another host while its sandbox was provisioning"
+_LAUNCH_SUPERSEDED_REASON = "sandbox launch was superseded during provisioning"
 
 
 async def _stop_if_archived_while_provisioning(
@@ -6220,7 +6221,7 @@ async def _bind_and_launch_managed_runner(
                     expected_runner_id=held_runner_id,
                 )
             except ValueError as exc:
-                raise _SessionReboundDuringProvision from exc
+                raise _ManagedLaunchSuperseded from exc
         elif snapshot is None:
             conv = conversation_store.set_host_id(session_id, managed.host_id, managed.workspace)
         else:
@@ -6235,10 +6236,20 @@ async def _bind_and_launch_managed_runner(
             except ValueError as exc:
                 if held_runner_id is None:
                     raise
-                raise _SessionReboundDuringProvision from exc
+                raise _ManagedLaunchSuperseded from exc
             conv = conversation_store.get_conversation(session_id)
             if conv is None:
                 raise ConversationNotFoundError(f"conversation {session_id!r} does not exist")
+        # A role restart withdraws the launch under the binding lock. Roll back
+        # its fresh host before starting a runner, even on another replica.
+        if (
+            relaunch_host is None
+            and held_runner_id is None
+            and conv.archived
+            and PROJECT_IDENTITY_LABEL_KEY in conv.labels
+            and conv.labels.get(STARTUP_LABEL) == STARTUP_WITHDRAWN
+        ):
+            raise _ManagedLaunchSuperseded
         return _drop_claude_launch_args_from_another_host(conversation_store, conv)
 
     bind = asyncio.create_task(asyncio.to_thread(persist_binding))
@@ -6273,8 +6284,8 @@ async def _bind_and_launch_managed_runner(
         except ConversationNotFoundError:
             reason = "session was deleted while its sandbox was provisioning"
             return
-        except _SessionReboundDuringProvision:
-            reason, superseded = _SESSION_REBOUND_REASON, True
+        except _ManagedLaunchSuperseded:
+            reason, superseded = _LAUNCH_SUPERSEDED_REASON, True
             return
         except Exception:  # noqa: BLE001 — settle the tracker and release the fresh sandbox
             _logger.exception("Failed to bind managed host", extra={"session_id": session_id})
@@ -6318,7 +6329,7 @@ async def _bind_and_launch_managed_runner(
                     )
                     if launch_attempt.error_code == "session_binding_changed":
                         # Taken after the move's claim was released.
-                        reason, superseded = _SESSION_REBOUND_REASON, True
+                        reason, superseded = _LAUNCH_SUPERSEDED_REASON, True
                 except OmnigentError as exc:
                     reason = str(exc)
                 except Exception as exc:  # noqa: BLE001 — admission can fail after provisioning
@@ -6374,8 +6385,8 @@ async def _bind_and_launch_managed_runner(
                     await bind
                 except ConversationNotFoundError:
                     reason = "session was deleted while its sandbox was provisioning"
-                except _SessionReboundDuringProvision:
-                    reason, superseded = _SESSION_REBOUND_REASON, True
+                except _ManagedLaunchSuperseded:
+                    reason, superseded = _LAUNCH_SUPERSEDED_REASON, True
                 except Exception:  # noqa: BLE001 — drain the transaction before compensating
                     reason = "failed to bind managed host"
                 if reason is None:
@@ -6388,7 +6399,7 @@ async def _bind_and_launch_managed_runner(
                     await rollback_fresh_host()
                 finally:
                     if superseded:
-                        # The session runs on the host that took it; nothing failed.
+                        # A superseded launch must not fail the session.
                         if (launch := tracker.get(session_id)) is not None:
                             launch.superseded = True
                         tracker.finish(session_id)

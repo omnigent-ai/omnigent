@@ -149,6 +149,7 @@ from omnigent.stores.conversation_store import (
     SIDE_CHAT_COPY_ID_PREFIX_LEN,
     SIDE_CHAT_LABEL_KEY,
     STARTUP_LABEL,
+    STARTUP_WITHDRAWN,
     STUCK_LABEL_KEY,
     STUCK_NOTIFIED_LABEL_KEY,
     BoundedSessionOwner,
@@ -6944,6 +6945,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         expected_runner: Conversation,
         expected_identity: tuple[str, str] | None = None,
         stopped_by: str | None = None,
+        withdraw_startup: bool = False,
     ) -> Conversation | None:
         """Commit archive under the runner lock, returning only Factory lifecycle labels."""
         now = now_epoch()
@@ -6976,7 +6978,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                     (current_workspace_id(), conversation_id),
                     with_for_update=True,
                 )
-                if row is None:
+                # A concurrent ordinary archive retains its undoable launch.
+                if row is None or (withdraw_startup and row.archived):
                     return None
                 identity = session.scalar(
                     select(SqlConversationLabel.value)
@@ -6993,9 +6996,10 @@ class SqlAlchemyConversationStore(ConversationStore):
                     return None
                 if not row.archived:
                     row.archived, row.updated_at = True, now
-                    _upsert_labels(
-                        session, conversation_id, {ARCHIVED_AT_LABEL_KEY: str(now)}, now
-                    )
+                    archive_labels = {ARCHIVED_AT_LABEL_KEY: str(now)}
+                    if withdraw_startup:
+                        archive_labels[STARTUP_LABEL] = STARTUP_WITHDRAWN
+                    _upsert_labels(session, conversation_id, archive_labels, now)
                     if expected_identity is not None:
                         if stopped_by is not None:
                             _upsert_labels(
