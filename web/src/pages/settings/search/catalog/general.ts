@@ -113,9 +113,11 @@ export const CHROME_BROWSER_HOST_CHROME_ENTRY = settingsEntry({
   description:
     "The host runs its own headless Chrome, with its own sign-ins, for its sessions' Chrome browser tab. It starts or stops right away and stays that way when the host restarts. Turning it off reaches every session at once; a session already running when it's turned on gets it the next time it starts. Only the host's owner can change it.",
   keywords: ["chrome", "browser", "host", "machine", "headless", "turn on", "enable", "start"],
-  parts: { machine: "Machine" },
+  parts: { machine: "Machine", retry: "Try reading this host's Chrome browser again" },
   // The host picker lists the user's online hosts by name.
   overlays: { machine: { runtimeChoices: {} } },
+  // Shown only while a read failed in a way that may pass.
+  presence: { retry: { states: ["read failed"] } },
 });
 
 export const CHROME_BROWSER_PROFILE_SETUP_ENTRY = settingsEntry({
@@ -173,6 +175,17 @@ export const PULL_REQUEST_OPEN_DESTINATION_ENTRY = settingsEntry({
   choices: ["Automatic", "Omnigent", "GitHub"],
 });
 
+export const PULL_REQUEST_REFRESH_ENTRY = settingsEntry({
+  id: "pull-request-refresh",
+  available: (availability) => availability.githubReadBudget,
+  section: "general",
+  label: "Open pull request refresh",
+  description:
+    "How often an open pull request checks GitHub for changes: every 30 seconds, or every 10 seconds with Faster, which uses more of the host's GitHub API budget. Either way, it pauses while the window isn't focused and slows down while nobody uses it.",
+  keywords: ["pull requests", "refresh", "poll", "interval", "github", "api", "rate limit"],
+  choices: ["Standard", "Faster"],
+});
+
 export const ADMIN_VIEW_ENTRY = settingsEntry({
   id: "admin-view",
   available: (availability) => availability.adminView,
@@ -191,6 +204,16 @@ export const PROJECT_KANBAN_BOARD_ENTRY = settingsEntry({
   keywords: ["kanban", "board", "projects", "agents", "view"],
 });
 
+export const PROJECT_KANBAN_NESTED_CARDS_ENTRY = settingsEntry({
+  id: "project-kanban-nested-cards",
+  section: "general",
+  available: (availability) => availability.projectKanban,
+  label: "Cards for nested sessions",
+  description:
+    "Give each nested session its own card on project boards, in the lane for its own status. Off shows one card per session family.",
+  keywords: ["kanban", "board", "projects", "nested", "family", "cards", "automations"],
+});
+
 export const BROWSER_AGENT_TOOLS_ENTRY = settingsEntry({
   id: "browser-agent-tools",
   section: "general",
@@ -199,6 +222,49 @@ export const BROWSER_AGENT_TOOLS_ENTRY = settingsEntry({
   description:
     "Let agents go back and forward, reload, manage tabs, hover, right-click, double-click, drag, scroll, press keys, and use dropdowns and checkboxes in the in-app browser. New sessions use this setting. Turning it off also stops these actions in existing sessions on this device.",
   keywords: ["browser", "agent", "tools", "tabs", "hover", "scroll", "desktop"],
+});
+
+export const MANAGED_MEMORY_ENTRY = settingsEntry({
+  id: "managed-memory",
+  section: "managed-memory",
+  available: (availability) => availability.memory === true,
+  label: "Managed memory",
+  description: "Browse and delete your saved memories.",
+  keywords: ["memory", "import", "delete", "opt out", "remember"],
+  parts: {
+    toggle: "Use managed memory",
+    retryPreference: "Retry loading memory setting",
+    pathPrefix: "Path prefix",
+    filter: "Filter",
+    search: "Search memories",
+    selectPage: "Select all on this page",
+    previous: "Previous page",
+    next: "Next page",
+    delete: "Delete selected memories",
+    confirmDelete: "Delete memories",
+    retryList: "Retry loading memories",
+    retryDetail: "Retry loading memory",
+  },
+  presence: {
+    toggle: { states: ["preference-loaded"] },
+    retryPreference: { states: ["preference-error"] },
+    pathPrefix: { states: ["path-filter"] },
+    filter: { states: ["path-filter"] },
+    search: { states: ["search"] },
+    previous: { states: ["loaded"] },
+    next: { states: ["loaded"] },
+    selectPage: { states: ["loaded"] },
+    delete: { states: ["loaded"] },
+    retryList: { states: ["error"] },
+    retryDetail: { states: ["detail-error"] },
+    confirmDelete: { overlay: "delete" },
+  },
+  overlays: { delete: { captured: true, dialogActions: ["Cancel"] } },
+  regions: {
+    entries: {
+      rowActions: { view: "View memory", select: { dataName: true } },
+    },
+  },
 });
 
 export const TRUSTED_REMOTE_HOSTS_ENTRY = settingsEntry({
@@ -323,8 +389,10 @@ export const GENERAL_SETTINGS = [
   CHROME_BROWSER_PROFILE_SETUP_ENTRY,
   OPEN_IN_DESKTOP_APP_ENTRY,
   PULL_REQUEST_OPEN_DESTINATION_ENTRY,
+  PULL_REQUEST_REFRESH_ENTRY,
   ADMIN_VIEW_ENTRY,
   PROJECT_KANBAN_BOARD_ENTRY,
+  PROJECT_KANBAN_NESTED_CARDS_ENTRY,
   BROWSER_AGENT_TOOLS_ENTRY,
   TRUSTED_REMOTE_HOSTS_ENTRY,
   PROACTIVE_AGENT_ENTRY,

@@ -32,6 +32,7 @@ from websockets.http11 import Response
 
 from omnigent import debug_logging
 from omnigent.host import HOST_FATAL_EXIT_CODE, daemon_launch
+from omnigent.host.chrome_browser_host import ChromeBrowserHost
 from omnigent.host.connect import (
     HostConnectError,
     HostProcess,
@@ -425,6 +426,142 @@ async def test_skill_bundle_fetch_survives_a_deleted_ssl_cert_file(
 
     assert response.status_code == 200
     assert response.request.url.path == "/v1/sessions/conv_abc/agent/contents"
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+async def test_skill_bundle_fetch_waits_out_a_short_rate_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, persistent: bool
+) -> None:
+    """A 429 on the bundle read is waited out, and every wait and read ends by the deadline."""
+    import httpx
+
+    from omnigent.host import connect as connect_module
+
+    clock = {"now": 0.0}
+    pauses: list[float] = []
+
+    class _VirtualTime:
+        def __getattr__(self, name: str) -> object:
+            return getattr(time, name)
+
+        def monotonic(self) -> float:
+            return clock["now"]
+
+        def sleep(self, seconds: float) -> None:
+            pauses.append(seconds)
+            clock["now"] += seconds
+
+    reads: list[tuple[float, float]] = []
+
+    def respond(_self: object, request: httpx.Request) -> httpx.Response:
+        timeout = request.extensions["timeout"]["read"]
+        reads.append((clock["now"], timeout))
+        clock["now"] += min(1.5, timeout)  # each read takes time, up to its timeout
+        if persistent or len(reads) == 1:
+            return httpx.Response(429, headers={"Retry-After": "2"}, request=request)
+        return httpx.Response(200, content=b"bundle", request=request)
+
+    monkeypatch.setattr(connect_module, "time", _VirtualTime())
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", respond)
+    frame = HostSkillsFrame(
+        request_id="r", harness="session", path=str(tmp_path), session_id="conv_abc"
+    )
+
+    response = _make_host_process()._fetch_skill_bundle(frame)
+
+    deadline = connect_module._SKILLS_ANSWER_BUDGET_S
+    shortest_read = connect_module._SKILL_BUNDLE_MIN_READ_S
+    assert pauses and pauses[0] >= 2
+    # No read may run past the deadline, beyond the shortest read a waiting request keeps.
+    for started, timeout in reads:
+        assert started + timeout <= max(deadline, started + shortest_read)
+    if persistent:
+        assert response.status_code == 429
+        assert len(reads) == len(pauses) + 1
+        assert clock["now"] <= deadline
+    else:
+        assert response.status_code == 200
+        assert len(reads) == 2
+
+
+async def test_skills_deadline_counts_the_wait_for_the_discovery_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A request queued behind another discovery reads once, then answers in time."""
+    import httpx
+
+    from omnigent.host import connect as connect_module
+
+    monkeypatch.setattr(connect_module, "_SKILLS_ANSWER_BUDGET_S", 3.0)
+    reads: list[httpx.Request] = []
+
+    def respond(_self: object, request: httpx.Request) -> httpx.Response:
+        reads.append(request)
+        return httpx.Response(429, headers={"Retry-After": "1"}, request=request)
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", respond)
+    host = _make_host_process()
+    frame = HostSkillsFrame(
+        request_id="r",
+        harness="session",
+        path=str(tmp_path),
+        session_id="session-a",
+        agent_id="agent-a",
+        agent_version="1",
+    )
+    lock_held = threading.Event()
+
+    def hold_lock() -> None:
+        with host._skill_discovery._lock:
+            lock_held.set()
+            time.sleep(1.5)
+
+    holder = threading.Thread(target=hold_lock)
+    holder.start()
+    lock_held.wait()
+    started = time.monotonic()
+    result = host._handle_skills(frame)
+    elapsed = time.monotonic() - started
+    holder.join()
+
+    assert result.error_code == "rate_limited"
+    # Waiting 1.5 s for the lock left no room to wait out the 1 s hint and read again;
+    # a deadline counted from the read would have read twice.
+    assert len(reads) == 1
+    assert elapsed < 3.0
+
+
+async def test_rate_limited_skill_discovery_says_so(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A bundle read still refused once the wait runs out is reported as a rate limit."""
+    import httpx
+
+    reads: list[httpx.Request] = []
+
+    def respond(_self: object, request: httpx.Request) -> httpx.Response:
+        reads.append(request)
+        # A hint past the retry budget ends the wait at once.
+        return httpx.Response(429, headers={"Retry-After": "30"}, request=request)
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", respond)
+    host = _make_host_process()
+    frame = HostSkillsFrame(
+        request_id="r",
+        harness="session",
+        path=str(tmp_path),
+        session_id="session-a",
+        agent_id="agent-a",
+        agent_version="1",
+    )
+
+    result = host._handle_skills(frame)
+
+    assert [read.url.path for read in reads] == ["/v1/sessions/session-a/agent/contents"]
+
+    assert result.status == "failed"
+    assert result.error_code == "rate_limited"
+    assert result.error == "the server is rate limiting this host; try again shortly"
 
 
 async def test_host_skills_does_not_block_tunnel(
@@ -1835,6 +1972,261 @@ async def test_a_failed_chrome_start_or_save_reports_what_the_host_is_doing(
         _cleanup_host(host)
 
 
+def _host_started_with_chrome(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, binary: str | None = "chrome"
+) -> tuple[HostProcess, ChromeBrowserHost]:
+    """A host built as ``omnigent host --chrome-browser`` builds it, around a fake Chrome.
+
+    :param binary: The Chrome to run; ``None`` finds an installed one, as a real host does.
+    """
+    from tests.host.test_chrome_browser_host import _new_host
+
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("OMNIGENT_CHROME_BROWSER_CDP_URL", "")
+    monkeypatch.setenv("OMNIGENT_CHROME_BROWSER_STATE_FILE", "")
+    chrome = _new_host(tmp_path / "data", binary=binary)
+    chrome.prepare()
+    host = HostProcess(
+        identity=HostIdentity(host_id="host_test_connect", name="test-laptop"),
+        server_url="http://localhost:8000",
+        chrome_browser=chrome,
+        chrome_browser_requested=True,
+    )
+    host._auth_token_factory = lambda: "host-bootstrap-bearer"
+    host._auth_token_factory_resolved = True
+    host._zygote_disabled = True
+    monkeypatch.setattr("omnigent.host.connect._RECONNECT_BASE_S", 0.0)
+    monkeypatch.setattr(host, "_start_capability_discovery", lambda: None)
+    monkeypatch.setattr(host, "_reap_orphans_once", lambda _child_pids=None: 0)
+
+    async def no_prewarm() -> bool:
+        return True
+
+    monkeypatch.setattr(host, "_prewarm_model_options", no_prewarm)
+    return host, chrome
+
+
+def _serve_once(
+    host: HostProcess, monkeypatch: pytest.MonkeyPatch, observe: Callable[[], Awaitable[None]]
+) -> list[Exception]:
+    """Make *host*'s first connection run *observe* and end the host.
+
+    run() reads any failure while serving as a lost connection and tries again, so a failing
+    check is kept for the test to raise after run() instead of retrying until a timeout.
+    """
+    failures: list[Exception] = []
+
+    async def serve_once() -> None:
+        try:
+            await observe()
+        except Exception as exc:
+            failures.append(exc)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(host, "_connect_and_serve", serve_once)
+    return failures
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="fake Chrome uses POSIX signals")
+async def test_a_host_started_with_chrome_owns_it_from_construction_to_shutdown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``--chrome-browser``: attached at construction, started by run(), stopped at exit."""
+    from omnigent.host import crash_reporting
+
+    host, chrome = _host_started_with_chrome(tmp_path, monkeypatch)
+    # Left from a time the owner turned Chrome off; starting it again must clear it.
+    marker = chrome.state_file.parent / "turned-off"
+    marker.touch()
+    # Attached with its profile setup and sign-in copy, and given to runners at launch.
+    assert host._chrome_browser is chrome
+    assert host._chrome_profile_setup is not None and host._chrome_sign_in_copier is not None
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    assert await _launched_cdp_url(host, workspace)() == chrome.cdp_url
+    seen: dict[str, object] = {}
+
+    async def observe() -> None:
+        seen["launched"] = await chrome.wait_until_launched(timeout=budget(15))
+        seen["marker"] = marker.exists()
+        seen["pid"] = chrome.pid
+        seen["signal_exit"] = crash_reporting._signal_exit_callback
+
+    failures = _serve_once(host, monkeypatch, observe)
+    try:
+        await host.run()
+    finally:
+        _cleanup_host(host)
+        crash_reporting.set_signal_exit_callback(None)
+    if failures:
+        raise failures[0]
+
+    assert seen["launched"] is True
+
+    assert seen["pid"] is not None and seen["marker"] is False
+    assert seen["signal_exit"] == chrome.stop_for_signal_exit
+    assert chrome.pid is None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="fake Chrome uses POSIX signals")
+async def test_a_host_that_cant_clear_the_off_marker_at_startup_runs_without_chrome(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.host import crash_reporting
+
+    host, chrome = _host_started_with_chrome(tmp_path, monkeypatch)
+    # Starting clears the off marker; a directory in its place can't be removed, even as root.
+    (chrome.state_file.parent / "turned-off").mkdir()
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    launched_cdp_url = _launched_cdp_url(host, workspace)
+    served: list[object] = []
+
+    async def observe() -> None:
+        served.append(host._chrome_browser)
+        served.append(await launched_cdp_url())
+
+    failures = _serve_once(host, monkeypatch, observe)
+    try:
+        await host.run()
+    finally:
+        _cleanup_host(host)
+        crash_reporting.set_signal_exit_callback(None)
+    if failures:
+        raise failures[0]
+
+    # The host still connected and launched runners, with no Chrome for them.
+    assert served == [None, None]
+    assert chrome.pid is None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="fake Chrome uses POSIX signals")
+@pytest.mark.parametrize("cause", ["chrome-missing", "port-taken"])
+async def test_a_host_whose_chrome_cant_launch_at_startup_keeps_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cause: str
+) -> None:
+    """As before this switch: the supervisor keeps retrying, and the tab shows why."""
+    import socket
+
+    from omnigent.host import crash_reporting
+    from omnigent.runner.chrome_browser_state import read_state
+
+    host, chrome = _host_started_with_chrome(
+        tmp_path, monkeypatch, binary=None if cause == "chrome-missing" else "chrome"
+    )
+    squatter = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    if cause == "chrome-missing":
+        # The configured Chrome isn't there, so the real lookup finds none.
+        monkeypatch.setenv(
+            "OMNIGENT_CHROME_BROWSER_BINARY", str(tmp_path / "no-chrome" / "chrome")
+        )
+    else:
+        squatter.bind(("127.0.0.1", chrome.port))
+        squatter.listen()
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    launched_cdp_url = _launched_cdp_url(host, workspace)
+    seen: dict[str, object] = {}
+
+    expected = "not installed" if cause == "chrome-missing" else "in use by another program"
+
+    async def observe() -> None:
+        seen["error"] = await chrome.first_launch_error(budget(15))
+        seen["pid"] = chrome.pid
+        seen["runner_cdp_url"] = await launched_cdp_url()
+        # The tab's copy of the reason is written just after the switch hears of it.
+        await poll_until_async(
+            lambda: expected in (read_state(chrome.state_file).launch_error or ""),
+            timeout_s=budget(5),
+        )
+
+    failures = _serve_once(host, monkeypatch, observe)
+    try:
+        await host.run()
+    finally:
+        squatter.close()
+        _cleanup_host(host)
+        crash_reporting.set_signal_exit_callback(None)
+    if failures:
+        raise failures[0]
+
+    assert isinstance(seen["error"], str) and expected in seen["error"]
+    # The host still served and launched runners; no Chrome ran, and the tab has the reason.
+    assert seen["pid"] is None
+    assert seen["runner_cdp_url"] == chrome.cdp_url
+
+
+def test_serve_host_until_exit_hands_the_started_host_its_chrome(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``--chrome-browser`` reaches HostProcess: Chrome prepared, flag noted, config path kept."""
+    from omnigent.host import connect as connect_mod
+
+    config_path = tmp_path / "config" / "config.yaml"
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(config_path.parent))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("OMNIGENT_CHROME_BROWSER_CDP_URL", "")
+    monkeypatch.setattr("omnigent.runtime.telemetry.init", lambda *_a, **_k: None)
+    # A home of its own, so the host's best-effort sign-in setup at start finds nothing to do.
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    started: dict[str, object] = {}
+
+    async def run(self: HostProcess) -> None:
+        chrome = self._chrome_browser
+        started["chrome"] = chrome
+        started["requested"] = self._chrome_browser_requested
+        started["config_path"] = self._config_path
+        started["port_saved"] = chrome is not None and chrome.port > 0
+        if chrome is not None:
+            await chrome.stop()
+
+    monkeypatch.setattr(HostProcess, "run", run)
+    connect_mod._serve_host_until_exit(
+        "http://localhost:8000",
+        config_path,
+        host_log_path=tmp_path / "host.log",
+        daemon_target=None,
+        lifecycle_lock=None,
+        interactive_shells=["bash"],
+        chrome_browser=True,
+    )
+
+    chrome = started["chrome"]
+    assert isinstance(chrome, ChromeBrowserHost)
+    assert chrome.state_file.is_relative_to(tmp_path / "data")
+    assert (started["requested"], started["config_path"], started["port_saved"]) == (
+        True,
+        config_path,
+        True,
+    )
+
+
+async def test_the_switch_never_answers_on_for_a_chrome_whose_supervisor_died(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.host.chrome_browser_host import ChromeBrowserHost, chrome_browser_enabled
+
+    async def broken_supervisor(_self: ChromeBrowserHost) -> None:
+        raise RuntimeError("supervisor broke")
+
+    host, config_file, launched_cdp_url = _switchable_host(tmp_path, monkeypatch)
+    monkeypatch.setattr(ChromeBrowserHost, "_supervise", broken_supervisor)
+    try:
+        answer = await asyncio.wait_for(
+            host._handle_chrome_browser_config(
+                HostChromeBrowserConfigFrame(request_id="r1", save=True, enabled=True)
+            ),
+            timeout=budget(10),
+        )
+        assert (answer.status, answer.enabled, answer.saved) == ("unavailable", False, False)
+        assert answer.error is not None and "supervisor broke" in answer.error
+        assert host._chrome_browser is None and await launched_cdp_url() is None
+        assert not chrome_browser_enabled(config_file)
+    finally:
+        await host._turn_chrome_browser_off()
+        _cleanup_host(host)
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="fake Chrome uses POSIX signals")
 async def test_a_chrome_still_starting_when_the_switch_answers_stays_on_and_says_why_later(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1869,8 +2261,11 @@ async def test_a_chrome_still_starting_when_the_switch_answers_stays_on_and_says
         error = await chrome.first_launch_error(budget(10))
         assert error is not None and "exited during startup" in error
         assert host._chrome_browser is chrome and chrome_browser_enabled(config_file)
-        state = read_state(chrome.state_file)
-        assert state.launch_error is not None and "exited during startup" in state.launch_error
+        # The tab's copy of the reason is written just after the switch hears of it.
+        await poll_until_async(
+            lambda: "exited during startup" in (read_state(chrome.state_file).launch_error or ""),
+            timeout_s=budget(5),
+        )
     finally:
         gate.touch()
         await host._turn_chrome_browser_off()
@@ -2476,7 +2871,7 @@ async def test_handle_launch_configured_harness_proceeds_to_spawn(
     )
     try:
         with patch("omnigent.host.connect.subprocess.Popen", side_effect=_fake_popen):
-            result = await asyncio.wait_for(host._handle_launch(frame), timeout=2.0)
+            result = await asyncio.wait_for(host._handle_launch(frame), timeout=budget(2.0))
 
         assert result.status == "launched", (
             f"Configured harness must launch, got {result.status!r}: {result.error}"
@@ -6475,12 +6870,15 @@ def test_build_runner_env_allowlists_host_env_and_strips_secrets(tmp_path: Path)
         "DATABRICKS_CONFIG_PROFILE": "ambient",
         "DATABRICKS_CONFIG_FILE": "/tmp/databrickscfg",
         "DATABRICKS_AUTH_STORAGE": "plaintext",
+        "GENIE_HOME": "/home/alice/.genie-work",
         "ANTHROPIC_API_KEY": "sk-harness",
         "IS_SANDBOX": "1",
         "DATABRICKS_TOKEN": "dapi-secret",
         "AWS_SECRET_ACCESS_KEY": "aws-secret",
         "SOME_RANDOM_VAR": "x",
         "OMNIGENT_CLAUDE_SDK_NO_SANDBOX": "1",
+        "OMNIGENT_CLAUDE_CONFIG_EDIT_GUARD_ENABLED": "0",
+        "OMNIGENT_GOOSE_APPROVAL_GUARD": "0",
         "OMNIGENT_CLAUDE_CODE_ENTRYPOINT": "gateway-client",
         "KUBECONFIG": "/home/alice/.kube/config",
         "SSH_AUTH_SOCK": "/private/tmp/com.apple.launchd.7Qk/Listeners",
@@ -6528,6 +6926,8 @@ def test_build_runner_env_allowlists_host_env_and_strips_secrets(tmp_path: Path)
     # falls back to the ~/.databrickscfg default and can read a different token
     # store than the host/daemon, failing to mint a token (runner tunnel 401).
     assert env["DATABRICKS_AUTH_STORAGE"] == "plaintext"
+    # Genie reads its sign-in from this home; the runner must copy the same one.
+    assert env["GENIE_HOME"] == "/home/alice/.genie-work"
     assert env["OMNIGENT_DEBUG_LOG_CLIENT_SECRET_COMMAND"] == "credential-helper --format raw"
     # Harness credentials forward — they exist FOR the runner's
     # harnesses (laptop: exported keys; managed sandbox: the
@@ -6542,6 +6942,8 @@ def test_build_runner_env_allowlists_host_env_and_strips_secrets(tmp_path: Path)
     # must reach the runner without also forcing
     # ``OMNIGENT_RUNNER_ENV_PASSTHROUGH=OMNIGENT_CLAUDE_SDK_NO_SANDBOX``.
     assert env["OMNIGENT_CLAUDE_SDK_NO_SANDBOX"] == "1"
+    assert env["OMNIGENT_CLAUDE_CONFIG_EDIT_GUARD_ENABLED"] == "0"
+    assert env["OMNIGENT_GOOSE_APPROVAL_GUARD"] == "0"
     # The claude-sdk harness sends this as the Claude CLI entrypoint.
     assert env["OMNIGENT_CLAUDE_CODE_ENTRYPOINT"] == "gateway-client"
     # The executor must read the same MCP sign-in status file the host lists.
@@ -13183,6 +13585,82 @@ async def test_dispatch_fs_write_op_routes_github_set_preference(
     )
     assert out == {"object": "session.github.info", "ok": True}
     assert seen == {"root": "/ws/omnigent", "account": "octocat", "remote": "origin"}
+
+
+@pytest.mark.parametrize(
+    ("params", "on"),
+    [
+        ({}, (True, False)),
+        ({"github_read_budget": True}, (True, False)),
+        ({"github_read_budget": False, "github_etag_reads": True}, (False, False)),
+        ({"github_read_budget": True, "github_etag_reads": True}, (True, True)),
+    ],
+    ids=["older-server", "on", "off", "etag-reads-on"],
+)
+def test_host_reads_github_under_the_servers_read_budget_stamp(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    params: dict[str, object],
+    on: tuple[bool, bool],
+) -> None:
+    from omnigent.host.frames import HostFsWriteFrame
+    from omnigent.runner import github_etag_reads, github_resource, pr_resource
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(github_resource, "_pr_token", lambda *_a: None)
+    seen: list[tuple[bool, bool]] = []
+
+    # Only the gh process is faked, so the real ``_gh`` and everything above it run.
+    def gh_process(_argv: list[str], **_kwargs: object) -> tuple[int, str, str]:
+        seen.append((pr_resource.github_read_budget_on(), github_etag_reads.enabled()))
+        return 0, "{}", ""
+
+    monkeypatch.setattr(github_resource, "_run", gh_process)
+    host = _make_host_process()
+    stamped = {
+        "pr_url": "https://github.com/example/one/pull/42",
+        "server_tracked": True,
+        **params,
+    }
+    github_etag_reads.forget_all()
+    kept = github_etag_reads.Pass(
+        ("https://github.com/example/one/pull/42", ""),
+        github_etag_reads.generation(),
+        None,
+        {},
+        None,
+    )
+    github_etag_reads.keep(kept, {"number": 42}, "a" * 40)
+    assert github_etag_reads._kept
+    try:
+        # The write first, so it can't take the stamp the read leaves behind for later work.
+        written = host._handle_fs_write(
+            HostFsWriteFrame(
+                request_id="disable-auto-merge",
+                op="github_disable_auto_merge",
+                workspace=str(tmp_path),
+                session_id="session",
+                params=stamped,
+            )
+        )
+        write_seen, seen[:] = list(seen), []
+        # The write may change the PR in ways no ETag probe sees, so nothing kept outlives it.
+        assert not github_etag_reads._kept
+        served = host._handle_fs_request(
+            HostFsRequestFrame(
+                request_id="merge-options",
+                op="github_merge_options",
+                workspace=str(tmp_path),
+                session_id="session",
+                params=stamped,
+            )
+        )
+    finally:
+        _cleanup_host(host)
+    assert served.status == "ok", served
+    assert seen and set(seen) == {on}
+    # A write's own reads, such as its account checks, follow the stamp too.
+    assert write_seen and set(write_seen) == {on}, written
 
 
 def test_host_serves_a_pr_the_server_vouches_for(

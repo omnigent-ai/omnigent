@@ -674,7 +674,15 @@ async def test_project_update_refuses_sessions_it_cannot_refile(auth_client, pee
 
 
 @_ONE_ENVIRONMENT
-async def test_project_update_refuses_a_source_shared_with_edit_access(auth_client, peers, db_uri):
+async def test_project_update_allows_a_source_shared_with_edit_access(
+    auth_client, peers, db_uri, monkeypatch
+):
+    from omnigent.server.routes.sessions import routes_core
+
+    async def launch(**_kwargs):
+        return None
+
+    monkeypatch.setattr(routes_core, "_run_managed_launch", launch)
     source, target, _ = peers
     permissions = SqlAlchemyPermissionStore(db_uri)
     permissions.ensure_user("bob")
@@ -682,11 +690,11 @@ async def test_project_update_refuses_a_source_shared_with_edit_access(auth_clie
 
     listed = await _project_tool(auth_client, source, "sys_project_list")
     assert target["id"] in {row["session_id"] for row in listed["sessions"]}
-    refused_create = await _project_tool(
+    filed = await _project_tool(
         auth_client, source, "sys_session_update", session_id=target["id"], project="Shared"
     )
-    assert "shared with edit access cannot" in refused_create["error"], refused_create
-    refused_session = await _project_tool(
+    assert filed["status"] == "updated", filed
+    created = await _project_tool(
         auth_client,
         source,
         "sys_session_create",
@@ -694,16 +702,19 @@ async def test_project_update_refuses_a_source_shared_with_edit_access(auth_clie
         placement="managed",
         project_name="Spawned",
     )
-    assert "shared with edit access cannot" in refused_session["error"], refused_session
+    assert "error" not in created, created
     projects = (await auth_client.get("/v1/projects")).json()["data"]
-    assert not {"Shared", "Spawned"} & {project["name"] for project in projects}
+    assert {"Shared", "Spawned"} <= {project["name"] for project in projects}
     existing = await auth_client.post("/v1/projects", json={"name": "Existing"})
     assert existing.status_code == 200, existing.text
-    refused = await _project_tool(
+    moved = await _project_tool(
         auth_client, source, "sys_session_update", session_id=target["id"], project="Existing"
     )
-    assert "shared with edit access cannot" in refused["error"], refused
-    assert SqlAlchemyConversationStore(db_uri).get_conversation(target["id"]).project_id is None
+    assert moved["status"] == "updated", moved
+    assert (
+        SqlAlchemyConversationStore(db_uri).get_conversation(target["id"]).project_id
+        == existing.json()["id"]
+    )
     direct = await auth_client.patch(
         f"/v1/sessions/{target['id']}",
         headers={ORCHESTRATION_SOURCE_HEADER: target["id"], RUNNER_TUNNEL_TOKEN_HEADER: "other"},
@@ -901,9 +912,7 @@ async def test_the_tool_archives_sub_agents_in_any_of_the_owners_trees(
 
 
 @_ONE_ENVIRONMENT
-async def test_organizing_tools_refuse_a_source_shared_with_edit_access(
-    auth_client, peers, db_uri
-):
+async def test_organizing_tools_allow_a_source_shared_with_edit_access(auth_client, peers, db_uri):
     source, target, _ = peers
     project_id = await _project(auth_client, "Shared folder")
     permissions = SqlAlchemyPermissionStore(db_uri)
@@ -914,26 +923,24 @@ async def test_organizing_tools_refuse_a_source_shared_with_edit_access(
         ("sys_session_update", {"session_id": target["id"], "title": "Hijacked"}),
         ("sys_session_update", {"session_id": target["id"], "pinned": True}),
         ("sys_session_update", {"session_id": target["id"], "archived": True}),
-        ("sys_project_update", {"project": "Shared folder", "name": "Hijacked"}),
+        ("sys_project_update", {"project": "Shared folder", "name": "Renamed"}),
     ):
-        refused = await _project_tool(auth_client, source, name, **arguments)
-        assert "shared with edit access cannot" in refused["error"], (name, refused)
-    # The routes themselves refuse the shared source, not only the tools.
+        organized = await _project_tool(auth_client, source, name, **arguments)
+        assert "error" not in organized, (name, organized)
+    # The routes accept the shared source as they accept the owner's own calls.
     source_headers = {ORCHESTRATION_SOURCE_HEADER: source["id"]}
-    direct = [
-        await auth_client.patch(
-            f"/v1/projects/{project_id}",
-            headers=source_headers,
-            json={"config": {"icon": "🔥"}},
-        ),
-        await auth_client.delete(f"/v1/projects/{project_id}", headers=source_headers),
-    ]
-    assert [response.status_code for response in direct] == [403, 403], [r.text for r in direct]
+    patched = await auth_client.patch(
+        f"/v1/projects/{project_id}",
+        headers=source_headers,
+        json={"config": {"icon": "🔥"}},
+    )
+    assert patched.status_code == 200, patched.text
     saved = SqlAlchemyConversationStore(db_uri).get_conversation(target["id"])
-    assert saved.title != "Hijacked" and saved.archived is not True
-    assert not any(key.startswith("omnigent.pinned") for key in saved.labels)
+    assert saved.title == "Hijacked" and saved.archived is True
     (project,) = (await auth_client.get("/v1/projects")).json()["data"]
-    assert project == {**project, "id": project_id, "name": "Shared folder", "config": {}}
+    assert project == {**project, "id": project_id, "name": "Renamed", "config": {"icon": "🔥"}}
+    deleted = await auth_client.delete(f"/v1/projects/{project_id}", headers=source_headers)
+    assert deleted.status_code == 200, deleted.text
 
 
 @_ONE_ENVIRONMENT

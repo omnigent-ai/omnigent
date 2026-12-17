@@ -48,6 +48,18 @@ def _published_location(workdir: Path) -> str | None:
         return None
 
 
+def _ignore_already_removed(function: object, path: str, error: BaseException) -> None:
+    """
+    ``shutil.rmtree`` error hook that skips entries already removed elsewhere.
+
+    :param function: The function that failed, e.g. ``os.unlink``.
+    :param path: The path it failed on.
+    :param error: The raised exception; anything but a missing entry is re-raised.
+    """
+    if not isinstance(error, FileNotFoundError):
+        raise error
+
+
 class AgentCache:
     """
     Two-tier cache for loaded agents.
@@ -346,7 +358,9 @@ class AgentCache:
         workdir = self._cache_path(agent_id)
         self._specs.pop(agent_id, None)
         if workdir.is_dir():
-            shutil.rmtree(workdir)
+            # Evictions run in worker threads, so another eviction of the same
+            # agent can remove entries first; only those are skipped.
+            shutil.rmtree(workdir, onexc=_ignore_already_removed)
 
     def _staging_root(self) -> Path:
         """Return the reserved staging namespace on the cache filesystem."""

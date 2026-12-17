@@ -223,8 +223,10 @@ it("ends a batch that breaks off, so nothing stays busy and another removal can 
     deletes[0]!.answer();
     await expect(run).rejects.toThrow("Lost the cache");
   });
-  expect(result.current.progress).toBeNull();
-  expect(result.current.pending).toBe(false);
+  await waitFor(() => {
+    expect(result.current.progress).toBeNull();
+    expect(result.current.pending).toBe(false);
+  });
   expect(runningBulkRuns()).toEqual([]);
   expect(announced).toEqual([
     "Removing 1 pull request…",

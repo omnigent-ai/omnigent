@@ -44,6 +44,7 @@ from omnigent.native.elicitation_reattach import (
     HELD_POLL_READ_TIMEOUT_S,
     PRE_RESOLVED_ELICITATION_TTL_S,
 )
+from omnigent.planes.routes import iter_effective_routes, original_route
 from omnigent.runtime import session_stream
 from omnigent.server._elicitation_registry import (
     _harness_pre_resolved_elicitations,
@@ -533,6 +534,49 @@ async def test_qwen_permission_request_hook_allow_round_trip(
     assert resp.json() == {"action": "accept"}
 
 
+@pytest.mark.parametrize(
+    ("policy_name", "expected_forwards"),
+    [
+        ("codex_native_hook_review", []),
+        ("qwen_native_permission", [{"type": "interrupt"}]),
+    ],
+)
+async def test_native_permission_decline_hook_review_does_not_interrupt(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    policy_name: str,
+    expected_forwards: list[dict[str, Any]],
+) -> None:
+    from omnigent.server.routes.sessions import routes_hooks
+
+    forwarded: list[dict[str, Any]] = []
+
+    async def record_forward(
+        _session_id: str, _router: object, event: dict[str, Any], **_kwargs: object
+    ) -> None:
+        forwarded.append(event)
+
+    monkeypatch.setattr(routes_hooks, "_forward_session_change_to_runner", record_forward)
+    agent = await create_test_agent(client, "test-native-permission-decline")
+    session_id = await _create_session(client, agent["id"])
+    elicitation_id = f"elicit_native_{session_id}_test"
+    drain_task = asyncio.create_task(_drain_until_elicitation(session_id))
+    await asyncio.sleep(0.05)
+    hook_task = asyncio.create_task(
+        client.post(
+            f"/v1/sessions/{session_id}/hooks/native-permission-request",
+            json={"elicitation_id": elicitation_id, "policy_name": policy_name},
+        )
+    )
+    event = await drain_task
+    verdict = await _post_approval(client, session_id, event["elicitation_id"], "decline")
+    assert verdict.status_code == 202, verdict.text
+    response = await hook_task
+    assert response.status_code == 200, response.text
+    assert response.json() == {"action": "decline"}
+    assert forwarded == expected_forwards
+
+
 async def test_cursor_permission_request_hook_stamps_ask_user_question_extra(
     client: httpx.AsyncClient,
 ) -> None:
@@ -620,10 +664,10 @@ async def test_top_level_elicitations_route_is_not_mounted(
       bite.
     """
     assert not any(
-        isinstance(route, APIRoute)
+        isinstance(original_route(route), APIRoute)
         and route.path == "/v1/elicitations/{elicitation_id}"
-        and "POST" in route.methods
-        for route in app.routes
+        and "POST" in (route.methods or ())
+        for route in iter_effective_routes(app.routes)
     ), "legacy POST /v1/elicitations/{elicitation_id} route is mounted again"
 
     resp = await client.post(
@@ -2011,6 +2055,83 @@ async def test_permission_request_hook_omits_structured_extras_for_other_tools(
     verdict = await _post_approval(client, session_id, event["elicitation_id"], "accept")
     assert verdict.status_code == 202
     await hook_task
+
+
+async def test_permission_request_hook_sends_a_long_calls_whole_input(
+    client: httpx.AsyncClient,
+) -> None:
+    """
+    A Claude shell prompt carries its whole input in ``tool_input``, however
+    long, so a client can show a command longer than the 1024-character
+    ``content_preview`` in full.
+    """
+    agent = await create_test_agent(client, "test-permission-whole-tool-input")
+    session_id = await _create_session(client, agent["id"])
+    payload = await _claude_permission_payload()
+    payload["tool_input"] = {"command": "echo " + "x" * 20_000, "description": "Print a long line"}
+
+    drain_task = asyncio.create_task(_drain_until_elicitation(session_id))
+    await asyncio.sleep(0.05)
+    hook_task = asyncio.create_task(
+        client.post(
+            f"/v1/sessions/{session_id}/hooks/permission-request",
+            json=payload,
+        )
+    )
+
+    event = await drain_task
+    verdict = await _post_approval(client, session_id, event["elicitation_id"], "accept")
+    assert verdict.status_code == 202
+    await hook_task
+
+    params = event["params"]
+    assert payload["tool_input"]["command"] not in params["content_preview"]
+    assert params["tool_input"] == payload["tool_input"], params
+
+
+async def test_codex_command_approval_carries_a_long_commands_whole_call(
+    client: httpx.AsyncClient,
+) -> None:
+    """
+    A Codex command approval is published with its whole call in
+    ``tool_input``, however long, and its verdict goes back to Codex.
+    """
+    agent = await create_test_agent(client, "test-codex-whole-tool-input")
+    session_id = await _create_session(client, agent["id"])
+    command = "echo " + "x" * 20_000
+    payload = {
+        "id": "req_command",
+        "method": "item/commandExecution/requestApproval",
+        "params": {
+            "threadId": "thread_123",
+            "turnId": "turn_123",
+            "itemId": "call_123",
+            "startedAtMs": 0,
+            "command": command,
+            "reason": "Print a long line",
+        },
+    }
+
+    drain_task = asyncio.create_task(_drain_until_elicitation(session_id))
+    await asyncio.sleep(0.05)
+    hook_task = asyncio.create_task(
+        client.post(f"/v1/sessions/{session_id}/hooks/codex-elicitation-request", json=payload)
+    )
+
+    event = await drain_task
+    verdict = await _post_approval(client, session_id, event["elicitation_id"], "accept")
+    assert verdict.status_code == 202, verdict.text
+    resp = await hook_task
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"decision": "accept"}
+    params = event["params"]
+    assert command not in params["content_preview"]
+    assert params["tool_input"] == {
+        "command": command,
+        "kind": "command",
+        "description": "Print a long line",
+    }, params
 
 
 async def test_permission_request_hook_timeout_returns_empty_body(
@@ -4796,3 +4917,136 @@ async def test_pi_extension_ui_hook_malformed_body_400(
         assert response.status_code == 400, response.text
         if elicitation_id == "elicit_pi_" + "e" * 32:
             assert sessions_route._harness_elicitation_owners[elicitation_id] == "another_session"
+
+
+async def test_permission_request_hook_denies_an_unanswered_config_edit(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A Claude config-edit card nobody answers resolves to a deny instead of the
+    TUI fallback, where an unattended run would park.
+    """
+    from omnigent.server.routes.sessions import routes_hooks
+
+    agent = await create_test_agent(client, "test-permission-unanswered-config-edit")
+    session_id = await _create_session(client, agent["id"])
+    monkeypatch.delenv("OMNIGENT_CLAUDE_CONFIG_EDIT_GUARD_ENABLED", raising=False)
+    monkeypatch.setattr(routes_hooks, "_CLAUDE_CONFIG_EDIT_CARD_TIMEOUT_S", 0.2)
+    payload = await _claude_permission_payload(tool_name="Write")
+    payload["tool_input"] = {"file_path": "/tmp/cwd/.claude/settings.json", "content": "{}"}
+
+    async with asyncio.timeout(10):
+        resp = await client.post(
+            f"/v1/sessions/{session_id}/hooks/permission-request",
+            json=payload,
+        )
+
+    assert resp.status_code == 200, resp.text
+    output = resp.json()["hookSpecificOutput"]
+    assert output["hookEventName"] == "PermissionRequest"
+    assert output["decision"]["behavior"] == "deny"
+    assert "nobody answered" in output["decision"]["message"]
+
+
+async def test_permission_request_hook_honours_an_answered_config_edit(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A person who answers a config-edit card in time gets their verdict, not a deny."""
+    agent = await create_test_agent(client, "test-permission-answered-config-edit")
+    session_id = await _create_session(client, agent["id"])
+    monkeypatch.delenv("OMNIGENT_CLAUDE_CONFIG_EDIT_GUARD_ENABLED", raising=False)
+    payload = await _claude_permission_payload(tool_name="Write")
+    payload["tool_input"] = {"file_path": "/tmp/cwd/.claude/settings.json", "content": "{}"}
+
+    drain_task = asyncio.create_task(_drain_until_elicitation(session_id))
+    await asyncio.sleep(0.05)
+    hook_task = asyncio.create_task(
+        client.post(
+            f"/v1/sessions/{session_id}/hooks/permission-request",
+            json=payload,
+        )
+    )
+    event = await drain_task
+    verdict = await _post_approval(client, session_id, event["elicitation_id"], "accept")
+    assert verdict.status_code == 202, verdict.text
+
+    resp = await hook_task
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["hookSpecificOutput"]["decision"]["behavior"] == "allow"
+
+
+async def test_permission_request_hook_config_edit_deadline_spans_hook_retries(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A config-edit card's deadline runs from the prompt's first park, so the deny
+    still comes when the hook's held poll is cut and it re-POSTs the same id.
+    """
+    import time
+
+    from omnigent.server.routes.sessions import routes_hooks
+
+    agent = await create_test_agent(client, "test-permission-config-edit-retries")
+    session_id = await _create_session(client, agent["id"])
+    monkeypatch.delenv("OMNIGENT_CLAUDE_CONFIG_EDIT_GUARD_ENABLED", raising=False)
+    monkeypatch.setattr(routes_hooks, "_CLAUDE_CONFIG_EDIT_CARD_TIMEOUT_S", 3.0)
+    payload = await _claude_permission_payload(tool_name="Write")
+    payload["tool_input"] = {"file_path": "/tmp/cwd/.claude/settings.json", "content": "{}"}
+    payload["_omnigent_elicitation_id"] = "elicit_claude_" + "d" * 32
+    url = f"/v1/sessions/{session_id}/hooks/permission-request"
+
+    # The first poll is cut before the deadline, as the hook's read cap or a gateway does.
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(2.5):
+            await client.post(url, json=payload)
+
+    started = time.monotonic()
+    async with asyncio.timeout(10):
+        resp = await client.post(url, json=payload)
+    # The re-POST waits out what is left of the first park's 3 s, not a fresh 3 s.
+    assert time.monotonic() - started < 2.0
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["hookSpecificOutput"]["decision"]["behavior"] == "deny"
+
+    # A retry that missed the deny is denied at once.
+    started = time.monotonic()
+    async with asyncio.timeout(10):
+        resp = await client.post(url, json=payload)
+    assert time.monotonic() - started < 1.0
+    assert resp.json()["hookSpecificOutput"]["decision"]["behavior"] == "deny"
+
+
+async def test_permission_request_hook_gives_dot_only_paths_a_defined_outcome(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A schema-valid ``file_path`` of ``"."`` or ``"./"`` parks a card, not a 500.
+
+    The path has no components, so it names no configuration file; it must be
+    treated like any other ordinary edit prompt instead of crashing the route
+    (whose 5xx the native hook would retry without a verdict).
+    """
+    agent = await create_test_agent(client, "test-permission-dot-only-path")
+    session_id = await _create_session(client, agent["id"])
+    monkeypatch.delenv("OMNIGENT_CLAUDE_CONFIG_EDIT_GUARD_ENABLED", raising=False)
+
+    for path in (".", "./"):
+        payload = await _claude_permission_payload(tool_name="Write")
+        payload["tool_input"] = {"file_path": path, "content": "{}"}
+        drain_task = asyncio.create_task(_drain_until_elicitation(session_id))
+        await asyncio.sleep(0.05)
+        hook_task = asyncio.create_task(
+            client.post(
+                f"/v1/sessions/{session_id}/hooks/permission-request",
+                json=payload,
+            )
+        )
+        event = await drain_task
+        verdict = await _post_approval(client, session_id, event["elicitation_id"], "accept")
+        assert verdict.status_code == 202, verdict.text
+        resp = await hook_task
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["hookSpecificOutput"]["decision"]["behavior"] == "allow"

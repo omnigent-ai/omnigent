@@ -148,6 +148,7 @@ function startRadar({
   const requests: { action: string; params: unknown }[] = [];
   const automations: unknown[] = [];
   const openedSessions: string[] = [];
+  const openDisplays: unknown[] = [];
   // Whether the viewer's space session is being created, as the host tells the SDK.
   let sessionStarting = false;
   const startingListeners = new Set<(starting: boolean) => void>();
@@ -192,8 +193,9 @@ function startRadar({
         : {}),
     },
     navigation: {
-      openSession: (sessionId: string) => {
+      openSession: (sessionId: string, options?: { display?: unknown }) => {
         openedSessions.push(sessionId);
+        openDisplays.push(options?.display);
         return Promise.resolve({ opened: true });
       },
       newAutomation: (params: unknown) => {
@@ -236,6 +238,7 @@ function startRadar({
     requests,
     automations,
     openedSessions,
+    openDisplays,
     setPendingInput,
     failPendingInput: (error: unknown) => {
       for (const onError of pendingErrorListeners) onError(error);
@@ -1678,13 +1681,15 @@ describe("where was I timeline", () => {
   });
 
   it("opens a change's first session on a click, and keeps a sessionless chip inert while allowing Alt+click", async () => {
-    const { emit, openedSessions, ready } = startRadar({ html: WHERE_WAS_I_HTML });
+    const { emit, openedSessions, openDisplays, ready } = startRadar({ html: WHERE_WAS_I_HTML });
     await waitFor(() => expect(ready()).toBe(true));
     emit("radar", [{ id: "current", version: "v1", value: TIMELINE }]);
 
     await waitFor(() => expect(chipOf("Ramp flag")).toBeDefined());
     chipOf("Ramp flag")?.click();
     expect(openedSessions).toEqual(["s-ramp-1"]);
+    // The session opens as its own page, without this space in its side panel.
+    expect(openDisplays).toEqual(["page"]);
 
     const sessionless = chipOf("Open PR")!;
     expect(sessionless.disabled).toBe(false);

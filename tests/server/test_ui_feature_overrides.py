@@ -93,10 +93,10 @@ def test_each_listed_feature_is_visible_to_the_frontend(name: str) -> None:
 
 
 def test_follows_extraction_reads_entries_and_rejects_dynamic_ones() -> None:
-    source = 'const UI_FEATURE_FOLLOWS = { floating_panes: "workspace_sidebar_v2" };'
-    assert _follows_from_source(source) == {"floating_panes": "workspace_sidebar_v2"}
+    source = 'const UI_FEATURE_FOLLOWS = { sidebar_saved_views: "workspace_sidebar_v2" };'
+    assert _follows_from_source(source) == {"sidebar_saved_views": "workspace_sidebar_v2"}
     with pytest.raises(AssertionError, match="static features"):
-        _follows_from_source("const UI_FEATURE_FOLLOWS = { floating_panes: leader };")
+        _follows_from_source("const UI_FEATURE_FOLLOWS = { sidebar_saved_views: leader };")
 
 
 @pytest.mark.parametrize("name", _overridable_features())

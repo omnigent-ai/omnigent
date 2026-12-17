@@ -32,7 +32,7 @@ const harnesses = [];
 // Build a fresh extension instance with its own temp inbox directory. Each call
 // produces independent closure state (activeResponseId, pendingInterruptUntil,
 // latestContext, ...).
-function makeHarness({ captureEvents = false, existingTools = [] } = {}) {
+function makeHarness({ captureEvents = false, existingTools = [], appendInstructions = null } = {}) {
   const fixtureRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-native-inbox-"));
   const inboxDir = path.join(fixtureRoot, "inbox");
   fs.mkdirSync(inboxDir);
@@ -45,6 +45,13 @@ function makeHarness({ captureEvents = false, existingTools = [] } = {}) {
     : { inboxDir, bridgeDir: inboxDir };
   fs.writeFileSync(configPath, JSON.stringify(config));
   process.env.OMNIGENT_PI_NATIVE_CONFIG = configPath;
+  const instructionsPath = path.join(fixtureRoot, "instructions.md");
+  if (appendInstructions !== null) {
+    fs.writeFileSync(instructionsPath, appendInstructions);
+    process.env.OMNIGENT_PI_NATIVE_APPEND_INSTRUCTIONS = instructionsPath;
+  } else {
+    delete process.env.OMNIGENT_PI_NATIVE_APPEND_INSTRUCTIONS;
+  }
 
   // Capture posted event bodies (status edges etc.) instead of hitting network.
   const postedEvents = [];
@@ -736,6 +743,16 @@ async function testQueuedPromptDuringStartupStaysRunningUntilAgentEnd() {
 
 (async () => {
   try {
+    const promptHarness = makeHarness({ appendInstructions: "Authored instructions" });
+    for (const vendorPrompt of ["Base\n\nTrusted project", "Base\n\nGlobal fallback"]) {
+      const result = promptHarness.handlers.before_agent_start({ systemPrompt: vendorPrompt });
+      assert(
+        "authored instructions follow the trust-resolved vendor prompt",
+        result.systemPrompt === `${vendorPrompt}\n\nAuthored instructions`,
+      );
+    }
+    const noAppendHarness = makeHarness();
+    assert("no append hook without instructions", !noAppendHarness.handlers.before_agent_start);
     await testSessionStartupDoesNotCompleteATurn();
     await testSessionStartMarksInputReady();
     await testQueuedPromptDuringStartupStaysRunningUntilAgentEnd();
