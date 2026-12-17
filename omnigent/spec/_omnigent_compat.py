@@ -50,6 +50,7 @@ from omnigent.harness_plugins import (
 from omnigent.harness_plugins import (
     harness_aliases as registry_harness_aliases,
 )
+from omnigent.util import yaml_load
 
 if TYPE_CHECKING:
     from omnigent.spec.types import AgentSpec
@@ -253,7 +254,7 @@ def is_omnigent_yaml(path: Path) -> bool:
     if path.suffix.lower() not in {".yaml", ".yml"}:
         return False
     try:
-        raw = yaml.safe_load(path.read_text())
+        raw = yaml_load.load(path.read_text())
     except yaml.YAMLError:
         return False
     if not isinstance(raw, dict):
@@ -332,6 +333,7 @@ def diagnose_yaml_rejection(path: Path) -> str:
 def load_omnigent_yaml(
     path: Path,
     *,
+    expand_env: bool = True,
     enforce_handler_allowlist: bool = False,
     prune_invalid_sub_agents: bool = False,
 ) -> AgentSpec:
@@ -347,6 +349,8 @@ def load_omnigent_yaml(
 
     :param path: Path to an omnigent YAML file. Caller has
         already verified via :func:`is_omnigent_yaml`.
+    :param expand_env: Whether to expand executor auth environment
+        references. Must be ``False`` for tenant-supplied bundles.
     :param enforce_handler_allowlist: Forwarded to
         :func:`omnigent.inner.loader.load_agent_def` — when ``True``,
         unregistered ``type: function`` policy handlers are rejected
@@ -383,13 +387,15 @@ def load_omnigent_yaml(
             code=ErrorCode.INVALID_INPUT,
         ) from exc
 
-    import yaml as _yaml
-
     from omnigent.inner.loader import _OmnigentYamlLoader
     from omnigent.spec.omnigent import agent_def_to_agent_spec
     from omnigent.spec.validator import validate
 
-    agent_def = load_agent_def(path, enforce_handler_allowlist=enforce_handler_allowlist)
+    agent_def = load_agent_def(
+        path,
+        expand_env=expand_env,
+        enforce_handler_allowlist=enforce_handler_allowlist,
+    )
     # Read the raw YAML alongside so the translator can preserve
     # policy-level YAML fields that the omnigent loader drops
     # (label policies in particular compile to synthetic
@@ -401,7 +407,7 @@ def load_omnigent_yaml(
     # read resolves booleans the same way load_agent_def's YAML
     # parsing did — both loaders keep on/off as plain strings
     # instead of the YAML 1.1 bool aliases.
-    raw = _yaml.load(path.read_text(), Loader=_OmnigentYamlLoader) or {}
+    raw = yaml_load.load(path.read_text(), _OmnigentYamlLoader) or {}
     if not isinstance(raw, dict):
         raw = {}
     spec = agent_def_to_agent_spec(agent_def, raw_yaml=raw)

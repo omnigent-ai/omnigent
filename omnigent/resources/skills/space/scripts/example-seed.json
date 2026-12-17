@@ -1,0 +1,16 @@
+{
+  "_note": "Synthetic sample data for the example page. Replace the records with made-up values; never use real data here.",
+  "app": {"id": "preview-ideas", "name": "Ideas"},
+  "viewer": {"id": "viewer-preview", "displayName": "Preview Viewer"},
+  "capabilities": ["data.read", "data.write"],
+  "permissions": {"writeData": true, "writeOwnData": true, "publish": true},
+  "collections": {
+    "ideas": [
+      {"id": "idea-1", "value": {"title": "Sample idea one"}},
+      {"id": "idea-2", "value": {"title": "Sample idea two"}}
+    ]
+  },
+  "actions": {
+    "summarize": {"outcome": "done", "summary": "Two sample ideas.", "delayMs": 800}
+  }
+}
