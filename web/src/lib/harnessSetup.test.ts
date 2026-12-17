@@ -9,6 +9,7 @@ import {
   harnessUnavailableReasonOnHost,
   harnessUnconfiguredOnHost,
   harnessWarningBadgeText,
+  isCopilotHarness,
   isNativeOpenCodeHarness,
   missingHarnessCredentialCopy,
   resolveSetupSteps,
@@ -39,12 +40,20 @@ describe("missingHarnessCredentialCopy", () => {
   it.each([
     ["codex-native", "Codex", "No ChatGPT account or API key on laptop"],
     ["native-claude", "Claude Code", "No Claude subscription or API key on laptop"],
+    ["copilot", "Copilot", "No GitHub Copilot token or provider credential on laptop"],
+    ["github-copilot", "Copilot", "No GitHub Copilot token or provider credential on laptop"],
     ["pi-native", "Pi", "No API key or gateway credential on laptop"],
     ["cursor-native", "Cursor", "No credentials on laptop"],
   ])("uses the credential wording for %s", (harness, harnessName, expectedStart) => {
     expect(missingHarnessCredentialCopy(harness, harnessName, "laptop")).toBe(
       `${expectedStart}, so new sessions can’t use ${harnessName}.`,
     );
+  });
+
+  it("recognizes Copilot harness spellings", () => {
+    expect(isCopilotHarness("copilot")).toBe(true);
+    expect(isCopilotHarness("github-copilot")).toBe(true);
+    expect(isCopilotHarness("codex")).toBe(false);
   });
 });
 

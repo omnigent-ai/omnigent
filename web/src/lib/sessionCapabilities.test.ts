@@ -2,7 +2,10 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  capabilityLabelsForHarness,
+  COPILOT_CAPABILITIES,
   effortLevelsForFamily,
+  HARNESS_CAPABILITY_LABELS,
   SANDBOX_SWITCH_HOST_UNSUPPORTED,
   sessionActionRestrictions,
   supportsEffortControl,
@@ -56,6 +59,29 @@ describe("session action restrictions", () => {
   });
 });
 
+describe("capabilityLabelsForHarness and COPILOT_CAPABILITIES", () => {
+  it("exposes Copilot effort ladder and capability labels", () => {
+    expect(COPILOT_CAPABILITIES.effort).toBe("copilot");
+    expect(COPILOT_CAPABILITIES.effortLevels).toEqual(["low", "medium", "high", "xhigh"]);
+    expect(COPILOT_CAPABILITIES.flags.subagents).toBe(true);
+    expect(capabilityLabelsForHarness(COPILOT_CAPABILITIES.flags)).toEqual([
+      HARNESS_CAPABILITY_LABELS.streaming,
+      HARNESS_CAPABILITY_LABELS.interrupt,
+      HARNESS_CAPABILITY_LABELS.images,
+      HARNESS_CAPABILITY_LABELS.steering,
+      HARNESS_CAPABILITY_LABELS.live_queue,
+      HARNESS_CAPABILITY_LABELS.compaction,
+      HARNESS_CAPABILITY_LABELS.subagents,
+      HARNESS_CAPABILITY_LABELS.workspace_file_mentions,
+    ]);
+  });
+
+  it("returns an empty list for missing capabilities", () => {
+    expect(capabilityLabelsForHarness(null)).toEqual([]);
+    expect(capabilityLabelsForHarness(undefined)).toEqual([]);
+  });
+});
+
 describe("effortLevelsForFamily", () => {
   it("mirrors the server ladders for each declared family", () => {
     expect(effortLevelsForFamily("anthropic")).toEqual(["low", "medium", "high", "xhigh", "max"]);
@@ -94,6 +120,7 @@ describe("supportsEffortControl with a declared effort family", () => {
     // executor through the session's reasoning_effort, so the family is the gate.
     expect(supportsEffortControl({ labels: {}, harness: "claude-sdk" }, "anthropic")).toBe(true);
     expect(supportsEffortControl({ labels: {}, harness: "codex" }, "openai")).toBe(true);
+    expect(supportsEffortControl({ labels: {}, harness: "copilot" }, "copilot")).toBe(true);
   });
 
   it("still fails closed without a family, or with one that has no ladder", () => {

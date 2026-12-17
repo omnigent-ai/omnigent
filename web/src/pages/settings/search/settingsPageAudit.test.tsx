@@ -53,8 +53,8 @@ import {
   isInventoryPageHarness,
   isSkillPageHarness,
   MCP_SERVER_LIST_ENTRIES,
-  NATIVE_HARNESS_IDS,
-  type NativeHarnessId,
+  SETTINGS_HARNESS_IDS,
+  type SettingsHarnessId,
 } from "./catalog/harnesses";
 
 const SERVER_INFO: ServerInfo = {
@@ -254,7 +254,7 @@ const ROUTES: readonly SettingsRoute[] = [
     },
   },
   { url: "/v1/hosts/host_1/plugins", body: { plugins: [] } },
-  ...NATIVE_HARNESS_IDS.flatMap((harness) =>
+  ...SETTINGS_HARNESS_IDS.flatMap((harness) =>
     harnessDetailRoutes(harness, harness.replace(/-native$/, "")),
   ),
   {
@@ -362,9 +362,9 @@ const HARNESS_PAGE_HIDES = Object.fromEntries(
   ].map((id) => [id, ON_DETAIL_PAGE]),
 );
 const READY_CARD = ["opens its page", "has settings"];
-const cardStates = (harnesses: readonly NativeHarnessId[], states: readonly string[]) =>
+const cardStates = (harnesses: readonly SettingsHarnessId[], states: readonly string[]) =>
   Object.fromEntries(harnesses.map((harness) => [HARNESS_CARD_ENTRIES.entry(harness).id, states]));
-const configured = (harnesses: readonly NativeHarnessId[], value: boolean | string) =>
+const configured = (harnesses: readonly SettingsHarnessId[], value: boolean | string) =>
   Object.fromEntries(harnesses.map((harness) => [harness, value]));
 const harnessHost = (overrides: Record<string, unknown> = {}) => ({
   host_id: "host_1",
@@ -503,12 +503,12 @@ function integrationScenario({
 }
 
 /** A harness's plugin and skill pages' rows, where it has those pages. */
-const nestedPageIds = (harness: NativeHarnessId) => [
+const nestedPageIds = (harness: SettingsHarnessId) => [
   ...(isInventoryPageHarness(harness) ? [HARNESS_PLUGIN_ENTRIES.entry(harness).id] : []),
   ...(isSkillPageHarness(harness) ? [HARNESS_SKILL_ENTRIES.entry(harness).id] : []),
 ];
 /** A harness page's rows: its own, its credential card's, its MCP list's and its nested pages'. */
-const pageRowIds = (harness: NativeHarnessId) => [
+const pageRowIds = (harness: SettingsHarnessId) => [
   HARNESS_DETAIL_ENTRIES.entry(harness).id,
   HARNESS_CREDENTIAL_ENTRIES.entry(harness).id,
   ...(isInventoryPageHarness(harness) ? [MCP_SERVER_LIST_ENTRIES.entry(harness).id] : []),
@@ -518,7 +518,7 @@ const ON_OTHER_PAGE = "It's on another harness's page.";
 const NESTED_PAGE_CLOSED = "Its page opens only from its row, and none is open.";
 const ON_GRID = "It's on the Harnesses grid.";
 /** On `harness`'s own page: the grid and the other harnesses' pages are elsewhere. */
-const onHarnessPage = (harness: NativeHarnessId): Record<string, string> => ({
+const onHarnessPage = (harness: SettingsHarnessId): Record<string, string> => ({
   ...Object.fromEntries(
     [HARNESSES_GRID_ENTRY, ...HARNESS_CARD_ENTRIES.entries].map((entry) => [entry.id, ON_GRID]),
   ),
@@ -531,7 +531,7 @@ const onHarnessPage = (harness: NativeHarnessId): Record<string, string> => ({
 });
 
 /** A harness's own page, on a host that has it configured and ready. */
-function harnessPageScenario(harness: NativeHarnessId): SettingsAuditScenario {
+function harnessPageScenario(harness: SettingsHarnessId): SettingsAuditScenario {
   return {
     section: "harnesses",
     scenario: `web › ${HARNESS_CARD_ENTRIES.entry(harness).label} page`,
@@ -651,7 +651,7 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     ready: ["Connect an online host"],
     hides: HARNESS_PAGE_HIDES,
   },
-  ...NATIVE_HARNESS_IDS.filter((harness) => !isInventoryPageHarness(harness)).map(
+  ...SETTINGS_HARNESS_IDS.filter((harness) => !isInventoryPageHarness(harness)).map(
     harnessPageScenario,
   ),
   { section: "custom-agents", scenario: "web", ready: ["my-reviewer"] },
@@ -1626,7 +1626,7 @@ const LEFT_OUT_ENTRIES: Readonly<Record<string, string>> = {
   // A page with tabs keeps its tab list above its rows, and its MCP list and Credential card in
   // tabs, so none of its rows is audited yet.
   ...Object.fromEntries(
-    NATIVE_HARNESS_IDS.filter(isInventoryPageHarness)
+    SETTINGS_HARNESS_IDS.filter(isInventoryPageHarness)
       .flatMap(pageRowIds)
       .map((id) => [id, "Its tab list sits above its rows, so its page isn't audited yet."]),
   ),

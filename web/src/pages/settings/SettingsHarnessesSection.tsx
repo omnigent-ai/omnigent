@@ -63,8 +63,9 @@ import {
   type HarnessCredentialActionName,
   type HarnessFixActionName,
   harnessInventoryPage,
+  harnessName,
   HARNESSES_GRID_ENTRY,
-  type NativeHarnessId,
+  type SettingsHarnessId,
   type FixOpener,
 } from "./search/catalog/harnesses";
 import { SettingsItem } from "./search/SettingsItem";
@@ -77,24 +78,31 @@ import {
 import { type SettingsControlProps, settingsControlProps } from "./search/settingsControl";
 
 interface HarnessEntry {
-  /** Native harness slug (e.g. "claude-native") — the readiness/install key. */
-  harness: NativeHarnessId;
+  /** Harness slug (e.g. "claude-native", "copilot") — the readiness/install key. */
+  harness: SettingsHarnessId;
   name: string;
   description: string;
   agentName: string;
 }
 
-// The harness catalog, derived from the shared native-agent registry so this
-// list stays in step with the rest of the app; descriptions come from the Settings
-// catalog. Sorted by the registry's own picker order.
-const HARNESS_ENTRIES: HarnessEntry[] = [...NATIVE_CODING_AGENTS]
-  .sort((a, b) => a.sortRank - b.sortRank)
-  .map((spec) => ({
-    harness: spec.harness,
-    name: spec.displayName,
-    agentName: spec.agentName,
-    description: HARNESS_DESCRIPTIONS[spec.harness] ?? "",
-  }));
+// The harness catalog, derived from the shared native-agent registry plus
+// first-class SDK harnesses; descriptions come from the Settings catalog.
+const HARNESS_ENTRIES: HarnessEntry[] = [
+  ...[...NATIVE_CODING_AGENTS]
+    .sort((a, b) => a.sortRank - b.sortRank)
+    .map((spec) => ({
+      harness: spec.harness,
+      name: spec.displayName,
+      agentName: spec.agentName,
+      description: HARNESS_DESCRIPTIONS[spec.harness] ?? "",
+    })),
+  {
+    harness: "copilot",
+    name: harnessName("copilot"),
+    agentName: "copilot",
+    description: HARNESS_DESCRIPTIONS.copilot,
+  },
+];
 
 function hostHarnessKey(hostId: string, harness: string): string {
   return `${hostId}:${harness}`;

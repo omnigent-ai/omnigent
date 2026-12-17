@@ -548,6 +548,12 @@ describe("getConversationIconKind", () => {
       }),
     ).toBe("nessie");
     expect(
+      getConversationIconKind({
+        ...conversation("conv_copilot", null, new Date(2026, 4, 14, 9)),
+        harness: "copilot",
+      }),
+    ).toBe("copilot");
+    expect(
       getConversationIconKind(conversation("conv_other", null, new Date(2026, 4, 14, 9))),
     ).toBeNull();
   });
