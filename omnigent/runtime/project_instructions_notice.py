@@ -223,13 +223,14 @@ def instructions_update_block(update: str, nonce: str, token: str) -> str:
 def with_instructions_update(content: Any, block: str) -> Any:
     """Lead a text-only turn with the update; return *content* itself to defer it.
 
-    A command would stop being one, and executors paste attachment markers ahead of
-    the text, which would hide the block from the server's echo stripping.
+    Blank text would leave an instruction-only prompt, a command would stop being one,
+    and executors paste attachment markers ahead of the text, which would hide the block
+    from the server's echo stripping.
     """
     if _is_command_turn(content):
         return content
     if isinstance(content, str):
-        return f"{block}\n\n{content}"
+        return f"{block}\n\n{content}" if content.strip() else content
     if not isinstance(content, list) or not content:
         return content
     for index in range(len(content) - 1, -1, -1):
@@ -241,11 +242,14 @@ def with_instructions_update(content: Any, block: str) -> Any:
             if updated is message.get("content"):
                 return content
             return [*content[:index], {**message, "content": updated}, *content[index + 1 :]]
-    if not all(
-        isinstance(part, dict)
-        and part.get("type") == "input_text"
-        and isinstance(part.get("text"), str)
-        for part in content
+    if (
+        not all(
+            isinstance(part, dict)
+            and part.get("type") == "input_text"
+            and isinstance(part.get("text"), str)
+            for part in content
+        )
+        or not "".join(part["text"] for part in content).strip()
     ):
         return content
     first = content[0]

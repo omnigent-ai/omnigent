@@ -11,6 +11,7 @@ NONCE = "a" * 32
 
 
 CANONICAL = "omnigent-project-instructions"
+BLANK_BLOCKS = [{"type": "input_text", "text": ""}]
 
 
 @pytest.mark.parametrize(
@@ -52,6 +53,11 @@ def test_person_cannot_open_a_notice(tag: str, shape: str) -> None:
         ("/compact", False),
         ("!git status", False),
         ("exit", False),
+        # Blank text would leave an instruction-only prompt whose echo matches nothing.
+        ("", False),
+        (" \n ", False),
+        ([{"type": "message", "role": "user", "content": "  "}], False),
+        ([{"type": "message", "role": "user", "content": BLANK_BLOCKS}], False),
         ([{"type": "input_text", "text": " /help"}], False),
         (
             [

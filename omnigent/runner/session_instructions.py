@@ -43,7 +43,6 @@ _prompt_channel: set[str] = set()
 # Sessions whose server said at init that it strips and matches notice echoes;
 # keyed by session, and the latest init for a session wins.
 _notice_servers: set[str] = set()
-# The session whose id named a transferred Claude process's launch nonce.
 # Each prompt-channel launch's nonce, in memory only: a relaunch names a new one, so blocks
 # kept in a resumed history stop matching, and after a runner restart no block is sent.
 _launch_nonce: dict[str, str] = {}

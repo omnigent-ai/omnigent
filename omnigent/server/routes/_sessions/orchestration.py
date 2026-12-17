@@ -4063,9 +4063,16 @@ async def _persist_external_conversation_item_unlocked(
                 )
                 drained = matched.matched
                 match_method = matched.match_method
+                if drained is None:
+                    # The token names the input its block was dispatched with, so a drifted
+                    # echo still settles it; only text-only turns carry a block.
+                    drained = pending_inputs.resolve_notice_token(session_id, token, hold=True)
+                    matched = pending_inputs.MatchedDrain(matched=drained, skipped=[])
+                    match_method = "notice_token"
             if token is not None and (
                 drained is None
-                or match_method not in {"normalized_text", "attachment_normalized_text"}
+                or match_method
+                not in {"normalized_text", "attachment_normalized_text", "notice_token"}
             ):
                 # A dead token's input is settled or gone: its text or the queue head could
                 # only name another input, so even a raw-kept block settles nothing.
@@ -4290,7 +4297,7 @@ async def _persist_external_conversation_item_unlocked(
         if (
             on_input_receipt is not None
             and drained.stable_id is not None
-            and match_method in {"normalized_text", "attachment_normalized_text"}
+            and match_method in {"normalized_text", "attachment_normalized_text", "notice_token"}
         ):
             try:
                 await on_input_receipt(drained.stable_id)

@@ -230,12 +230,12 @@ DEFUSED = notice.normalize_person_text(PERSON)
         pytest.param(None, None, BLOCK, "Ship it.", True, id="capability-lost"),
         # Its unenveloped, defused echo still matches only its own input.
         pytest.param(None, None, DEFUSED, DEFUSED, True, id="capability-lost-unkeyed"),
-        # A harness-changed echo stays unsettled, but its nonce never reaches the transcript.
-        pytest.param(True, None, "{block}\n\nShip it!", "Ship it!", False, id="drifted"),
+        # A harness-changed echo settles by its token and keeps its text, without the nonce.
+        pytest.param(True, None, "{block}\n\nShip it!", "Ship it!", True, id="drifted"),
         pytest.param(True, "queued", BLOCK, "Ship it.", True, id="queued-twin"),
         pytest.param(True, "older", BLOCK, "Ship it.", True, id="older-twin"),
         # Only one well-formed block, leading the first text block, is the runner's.
-        pytest.param(True, None, "{block}\n\n" + BLOCK, BLOCK, False, id="second-block"),
+        pytest.param(True, None, "{block}\n\n" + BLOCK, BLOCK, True, id="second-block"),
     ],
 )
 async def test_echo_strips_only_its_inputs_block(
@@ -281,6 +281,22 @@ async def test_echo_strips_only_its_inputs_block(
     remaining = pending_inputs.pending_ids(session_id)
     assert (target not in remaining) == settled
     assert receipts == (["c" * 32] if settled else [])
+    if stored == "Ship it!":
+        # The token settled the drifted input, so a later source-identified echo that
+        # jumps the queue can't record it as undelivered.
+        pending_inputs.record(session_id, [{"type": "input_text", "text": "Next."}])
+        later = echo("Next.")
+        later.data["source_id"] = "next-turn"
+        await _persist_external_conversation_item(
+            session_id, conversation, later, store, enabled=False
+        )
+        texts = [
+            part.get("text")
+            for listed in store.list_items(session_id).data
+            for part in getattr(listed.data, "content", None) or []
+            if isinstance(part, dict)
+        ]
+        assert "Ship it." not in texts and "Ship it!" in texts
     assert older in remaining
     if twin is not None:
         assert twin in remaining

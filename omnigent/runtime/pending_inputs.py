@@ -612,6 +612,31 @@ def has_notice_token(conversation_id: str, token: str) -> bool:
         )
 
 
+def resolve_notice_token(
+    conversation_id: str, token: str, *, hold: bool = False
+) -> DrainedInput | None:
+    """Drain the unheld input whose echo token is *token*, whatever text its echo carries.
+
+    :param hold: Keep it in place, marked held, for :func:`release` or :func:`restore`.
+    :returns: The drained input, or ``None`` when no unheld live input has the token.
+    """
+    with _lock:
+        now = _now()
+        _evict_stale_locked(conversation_id, now)
+        entries = _pending.get(conversation_id, {})
+        for pending_id, entry in _active_entries(entries, now):
+            if entry.notice_token != token or entry.held:
+                continue
+            if hold:
+                entry.held = True
+            else:
+                entries.pop(pending_id)
+                if not entries:
+                    _forget_queue_locked(conversation_id)
+            return _drained_input(entry)
+        return None
+
+
 def delivery_attributes_for(conversation_id: str, pending_id: str) -> dict[str, object]:
     """Read one pending input's diagnostics without draining or changing its TTL."""
     with _lock:
