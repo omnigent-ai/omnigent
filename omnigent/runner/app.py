@@ -1778,6 +1778,16 @@ def create_runner_app(
     # with the harness the spec declared, which a routed session is not on.
     _session_harness_overrides: dict[str, str] = {}
     _session_spec_start_harness: dict[str, tuple[_SpecEntry, str]] = {}
+    # session_id → (cached entry, the sub_agent_name it was selected for). A
+    # parent cached before the child's name was known must not pass as the child.
+    _session_spec_sub_agent: dict[str, tuple[_SpecEntry, str | None]] = {}
+
+    def _cached_entry_selected_for(
+        session_id: str, entry: object, sub_agent_name: str | None
+    ) -> bool:
+        """Whether *entry* is the session's cached spec, selected for *sub_agent_name*."""
+        selected = _session_spec_sub_agent.get(session_id)
+        return selected is not None and selected[0] is entry and selected[1] == sub_agent_name
 
     def _gated_session_spec_entry(
         session_id: str, harness: str | None = None
@@ -3920,6 +3930,7 @@ def create_runner_app(
             if _session_cache_generation_is_current(session_id, spec_cache_generation):
                 _session_spec_cache[session_id] = spec_entry
                 _session_spec_start_harness[session_id] = (spec_entry, harness_name)
+                _session_spec_sub_agent[session_id] = (spec_entry, _sa_name_assign or None)
                 # The server read this revision before the runner fetched the spec,
                 # so the cached spec is at least as new as the revision recorded.
                 if adopts_init_revision and init_revision:
@@ -4937,6 +4948,7 @@ def create_runner_app(
 
         _session_spec_cache.pop(session_id, None)
         _session_spec_start_harness.pop(session_id, None)
+        _session_spec_sub_agent.pop(session_id, None)
         _session_root_spec_cache.pop(session_id, None)
         _session_sub_agent_refusals.pop(session_id, None)
         if spec_workdir_cleanup is not None:
@@ -5052,6 +5064,7 @@ def create_runner_app(
             return False
         _session_spec_cache.pop(conv_id, None)
         _session_spec_start_harness.pop(conv_id, None)
+        _session_spec_sub_agent.pop(conv_id, None)
         _session_cache_generations[conv_id] = _session_cache_generation(conv_id) + 1
         _session_harness_overrides[conv_id] = harness_override
         return True
@@ -7173,9 +7186,12 @@ def create_runner_app(
         if _sa_name and cached_spec is not None:
             sub_entry = _native_runtime._resolve_sub_agent_spec_entry(cached_spec_entry, _sa_name)
             if sub_entry is None:
-                # The session cache only ever holds the selected child (or a
-                # mirror's owner); a fresh parent tree must declare the child.
-                if needs_start_gate:
+                # A miss is expected only on the entry already selected for this
+                # child (the child itself, or a mirror's owner); a fresh parent
+                # tree, or one cached before the name was known, is decided now.
+                if needs_start_gate or not _cached_entry_selected_for(
+                    conv, cached_spec_entry, _sa_name
+                ):
                     await _reject_unresolved_sub_agent(
                         conv, _sa_name, cached_spec_entry, generation=spec_cache_generation
                     )
@@ -7211,6 +7227,7 @@ def create_runner_app(
             if _session_cache_generation_is_current(conv, spec_cache_generation):
                 _session_spec_cache[conv] = cached_spec_entry
                 _session_spec_start_harness[conv] = (cached_spec_entry, harness_name)
+                _session_spec_sub_agent[conv] = (cached_spec_entry, _sa_name or None)
 
         if conv not in _session_histories:
             _session_histories[conv] = (
@@ -7699,6 +7716,10 @@ def create_runner_app(
                 ):
                     _session_spec_cache[conv_id] = selected_spec_entry
                     _session_spec_start_harness[conv_id] = (selected_spec_entry, harness_name)
+                    _session_spec_sub_agent[conv_id] = (
+                        selected_spec_entry,
+                        _sub_agent_name or None,
+                    )
             except AgentStartPolicyError as exc:
                 return _agent_start_policy_failure(exc)
             except SessionAgentMissingError:
@@ -10061,6 +10082,7 @@ def create_runner_app(
         if spec_resolver is None:
             _session_spec_cache[session_id] = None
             _session_spec_start_harness.pop(session_id, None)
+            _session_spec_sub_agent.pop(session_id, None)
             return None
         lock = _session_spec_locks.setdefault(session_id, asyncio.Lock())
         generation = _session_cache_generation(session_id)
@@ -10119,6 +10141,7 @@ def create_runner_app(
                 spec_entry = _rewrap_like(spec_entry, spec, _resolved_spec_workdir(spec_entry))
             if _session_cache_generation_is_current(session_id, generation):
                 _session_spec_cache[session_id] = spec_entry
+                _session_spec_sub_agent[session_id] = (spec_entry, sub_agent_name or None)
                 if harness is not None:
                     _session_spec_start_harness[session_id] = (spec_entry, harness)
             return spec_entry
@@ -10636,6 +10659,7 @@ def create_runner_app(
         _session_spec_cache.pop(session_id, None)
         _session_sub_agent_refusals.pop(session_id, None)
         _session_spec_start_harness.pop(session_id, None)
+        _session_spec_sub_agent.pop(session_id, None)
         _session_root_spec_cache.pop(session_id, None)
         _session_agent_ids.pop(session_id, None)
         _session_agent_revisions.pop(session_id, None)

@@ -478,3 +478,76 @@ async def test_sub_agent_sharing_the_parent_name_still_swaps_to_the_child(
         "the name-shadowing tree resolves its sub-agent fine, yet the turn "
         f"logged: {[r.getMessage() for r in spurious]!r}"
     )
+
+
+class _RecoveringSnapshotServer(_SubAgentSnapshotServer):
+    """Session metadata that is unreadable until ``recovered`` is set."""
+
+    def __init__(self) -> None:
+        super().__init__(UNRESOLVABLE_SUB_AGENT_NAME)
+        self.recovered = False
+
+    async def get(self, url: str, **kwargs: Any) -> Any:
+        if url.rstrip("/").endswith(CHILD_SESSION_ID) and not self.recovered:
+            return _OutageResp()
+        return await super().get(url, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_parent_cached_before_the_child_name_is_known_is_refused() -> None:
+    """A parent cached while the child's name was unknown never runs as that child.
+
+    A metadata outage hides ``sub_agent_name``, so the first turn resolves and
+    caches the parent. Once metadata recovers, with the agent, revision and
+    harness unchanged, the next turn knows the undeclared name: it must fail
+    as ``sub_agent_unresolved`` without sending anything to a harness.
+    """
+    pm = _FakeProcessManager(
+        _ScriptedHarnessClient(
+            [
+                _sse({"type": "response.created", "response": {"id": "r1"}}),
+                _sse({"type": "response.completed", "response": {"id": "r1"}}),
+            ]
+        )
+    )
+    server = _RecoveringSnapshotServer()
+    app = create_runner_app(
+        process_manager=pm,  # type: ignore[arg-type]
+        spec_resolver=_parent_spec_resolver,
+        server_client=server,  # type: ignore[arg-type]
+    )
+    turn_body = {
+        "type": "message",
+        "role": "user",
+        "agent_id": PARENT_AGENT_ID,
+        "agent_revision": "rev-1",
+        "content": [{"type": "input_text", "text": "hi"}],
+    }
+
+    async def settled_status() -> dict[str, Any]:
+        for _ in range(300):
+            queue = app.state.session_event_queues.get(CHILD_SESSION_ID)
+            while queue is not None and not queue.empty():
+                event = queue.get_nowait()
+                if event.get("type") == "session.status" and event.get("status") in (
+                    "idle",
+                    "failed",
+                ):
+                    return event
+            await asyncio.sleep(0.01)
+        raise AssertionError("the turn never settled")
+
+    async with _runner_client(app) as client:
+        first = await client.post(f"/v1/sessions/{CHILD_SESSION_ID}/events", json=turn_body)
+        assert first.status_code == 202, first.text
+        assert (await settled_status())["status"] == "idle"
+        spawned = len(pm.get_client_calls)
+
+        server.recovered = True
+        second = await client.post(f"/v1/sessions/{CHILD_SESSION_ID}/events", json=turn_body)
+        assert second.status_code == 202, second.text
+        failed = await settled_status()
+
+    assert failed["status"] == "failed"
+    assert failed["error"]["code"] == "sub_agent_unresolved"
+    assert len(pm.get_client_calls) == spawned, "the second turn ran the cached parent"
