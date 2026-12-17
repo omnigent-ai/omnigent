@@ -12,6 +12,8 @@ const VIDEO_TYPES = new Set([
   "video/quicktime",
   "video/ogg",
   "video/x-m4v",
+  "video/x-matroska",
+  "video/matroska",
 ]);
 // A Map, so names like "constructor" don't resolve to Object.prototype members.
 const VIDEO_TYPE_BY_EXTENSION: ReadonlyMap<string, string> = new Map([
@@ -20,6 +22,7 @@ const VIDEO_TYPE_BY_EXTENSION: ReadonlyMap<string, string> = new Map([
   ["webm", "video/webm"],
   ["mov", "video/quicktime"],
   ["ogv", "video/ogg"],
+  ["mkv", "video/x-matroska"],
 ]);
 
 /** The video is over the payload limit, by its declared length or by the bytes it sent. */
