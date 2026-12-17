@@ -2745,6 +2745,93 @@ def test_a_malformed_base_record_does_not_shift_the_fork_cutoff(tmp_path: Path) 
     assert _codex_item_texts(imported) == ["own question"]
 
 
+_FORK_STAMP = "2026-10-02T00:00:00.000Z"
+_FORK_DAMAGE = {
+    "payload-only": json.dumps(
+        {"timestamp": _FORK_STAMP, "payload": {"type": "message", "role": "user", "content": []}}
+    ).encode()
+    + b"\n",
+    "not-json": b"not-json\n",
+}
+# An unfinished last line, as a writer leaves it when it is cut off mid-record.
+_FORK_TORN_TAIL = (
+    b'{"timestamp": "2026-10-02T00:00:00.000Z", "type": "response_item", '
+    b'"payload": {"type": "message", "role": "user", "content": [{"text": "hel'
+)
+
+
+_FORK_TURN = (
+    json.dumps(
+        {
+            "timestamp": _FORK_STAMP,
+            "type": "turn_context",
+            "payload": {"turn_id": "t0", "cwd": "/repo"},
+        }
+    ).encode()
+    + b"\n"
+)
+
+
+def _write_fork_pair(tmp_path: Path, base_after_meta: list[bytes], cutoff: int) -> str:
+    """A base whose first record is its metadata, then ``base_after_meta`` (each element with
+    its own newline), and a metadata-only child inheriting it up to ``cutoff``."""
+    base_id = "019e96aa-0be2-7343-8d3b-6f914d60936b"
+    child_id = "019f680e-3edc-7fa3-9d50-1c4be395fa27"
+    meta = json.dumps(
+        {"timestamp": _FORK_STAMP, "type": "session_meta", "payload": {"id": base_id}}
+    ).encode()
+    child = json.dumps(
+        {
+            "timestamp": _FORK_STAMP,
+            "type": "session_meta",
+            "payload": {
+                "id": child_id,
+                "cwd": "/repo",
+                "history_base": {"thread_id": base_id, "end_ordinal_exclusive": cutoff},
+            },
+        }
+    ).encode()
+    sessions = tmp_path / "sessions" / "2026" / "10" / "02"
+    sessions.mkdir(parents=True, exist_ok=True)
+    # Each element carries its own newline, so a torn tail really is unterminated.
+    base_lines = [meta + b"\n", *base_after_meta]
+    (sessions / f"rollout-2026-10-02T00-00-00-{base_id}.jsonl").write_bytes(b"".join(base_lines))
+    (sessions / f"rollout-2026-10-02T10-30-00-{child_id}.jsonl").write_bytes(child + b"\n")
+    return child_id
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        pytest.param([_FORK_TURN, _FORK_DAMAGE["payload-only"]], id="payload-only-record"),
+        pytest.param([_FORK_TURN, _FORK_DAMAGE["not-json"]], id="not-json-line"),
+        pytest.param([_FORK_TURN, _FORK_TORN_TAIL], id="torn-tail"),
+    ],
+)
+def test_damage_at_or_past_a_fork_cutoff_leaves_a_metadata_only_child_empty(
+    tmp_path: Path, tail: list[bytes]
+) -> None:
+    """Damage at position 2 is past a cutoff of 2, so the child never reads it."""
+    child_id = _write_fork_pair(tmp_path, tail, cutoff=2)
+    with pytest.raises(SessionImportEmptyError):
+        load_codex_session(child_id, codex_home=tmp_path)
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        pytest.param(_FORK_DAMAGE["payload-only"], id="payload-only-record"),
+        pytest.param(_FORK_DAMAGE["not-json"], id="not-json-line"),
+    ],
+)
+def test_damage_before_a_fork_cutoff_still_counts(tmp_path: Path, damage: bytes) -> None:
+    """Damage the child inherits is malformed history, so it isn't reported as empty."""
+    # Position 2 is the cutoff; the damage sits at position 1, inside it.
+    child_id = _write_fork_pair(tmp_path, [damage], cutoff=2)
+    with pytest.raises(json.JSONDecodeError):
+        load_codex_session(child_id, codex_home=tmp_path)
+
+
 def test_load_codex_session_imports_fork_alone_when_base_rollout_is_missing(
     tmp_path: Path,
 ) -> None:

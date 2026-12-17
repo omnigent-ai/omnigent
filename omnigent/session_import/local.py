@@ -202,15 +202,24 @@ def raise_without_history(source: str, session_id: str, read: TranscriptRead) ->
     raise SessionImportEmptyError(f"{label} session {session_id!r} has no importable history")
 
 
-def _transcript_records(
-    path: Path, read: TranscriptRead
-) -> Iterator[tuple[str, dict[str, object]]]:
-    """Yield ``(line, record)`` for each JSON-object line of a JSONL transcript, counting the rest.
+class _TranscriptLine(NamedTuple):
+    """One non-blank line of a JSONL transcript, as the reader found it."""
 
-    Opened in binary so invalid UTF-8 can be counted: text mode with replacement
-    hides it. Only the last line can lack a newline, and a live harness may still be
-    writing it. If that torn line parses it is a record like any other. If it doesn't,
-    the read stopped short of the file's end, so the transcript can't be called empty.
+    text: str
+    # The line as a JSON object, or None when it isn't one.
+    record: dict[str, object] | None
+    # Whether the line decodes as UTF-8 without replacement.
+    decodes: bool
+    # Whether the line ends with a newline. Only a file's last line can lack one.
+    complete: bool
+
+
+def _transcript_lines(path: Path) -> Iterator[_TranscriptLine]:
+    """Yield each non-blank line of a JSONL transcript, counting nothing.
+
+    Opened in binary so invalid UTF-8 is visible: text mode with replacement hides it.
+    A caller counts the lines it uses, so a line past a fork's cutoff can stay out of
+    the diagnostics.
     """
     with path.open("rb") as handle:
         for raw in handle:
@@ -218,24 +227,51 @@ def _transcript_records(
                 continue
             complete = raw.endswith(b"\n")
             try:
-                line = raw.decode("utf-8")
+                text = raw.decode("utf-8")
                 decodes = True
             except UnicodeDecodeError:
-                line = raw.decode("utf-8", errors="replace")
+                text = raw.decode("utf-8", errors="replace")
                 decodes = False
             try:
-                record = json.loads(line)
+                record = json.loads(text)
             except ValueError:
                 record = None
-            if not complete and not isinstance(record, dict):
-                read.complete = False
-                continue
-            if not decodes:
+            yield _TranscriptLine(
+                text, record if isinstance(record, dict) else None, decodes, complete
+            )
+
+
+def _count_line(line: _TranscriptLine, read: TranscriptRead) -> dict[str, object] | None:
+    """The line's JSON object when it has one, counting what the reader can't use of it.
+
+    Only the last line can lack a newline. A live harness may still be writing it, so if
+    it doesn't parse, the read stopped short of the file's end: the transcript can't be
+    called empty. If it parses it is a record like any other.
+    """
+    if line.record is None:
+        if line.complete:
+            if not line.decodes:
                 read.replaced += 1
-            if isinstance(record, dict):
-                yield line, record
-            else:
-                read.undecodable += 1
+            read.undecodable += 1
+        else:
+            read.complete = False
+        return None
+    if not line.decodes:
+        read.replaced += 1
+    return line.record
+
+
+def _transcript_records(
+    path: Path, read: TranscriptRead
+) -> Iterator[tuple[str, dict[str, object]]]:
+    """Yield ``(line, record)`` for each JSON-object line of a JSONL transcript.
+
+    Counts what the reader can't use of the other lines.
+    """
+    for line in _transcript_lines(path):
+        record = _count_line(line, read)
+        if record is not None:
+            yield line.text, record
 
 
 def _bounded_response_id(response_id: str) -> str:
@@ -1349,15 +1385,24 @@ def _codex_thread_archived(
 
 
 def _codex_rollout_records(
-    path: Path, read: TranscriptRead, *, start: int = 0
+    path: Path, read: TranscriptRead, *, start: int = 0, end: int | None = None
 ) -> Iterator[tuple[int, dict[str, object]]]:
     """Yield ``(position, record)`` for each record of a rollout that the import reads.
 
-    ``position`` counts every JSON-object record before it, malformed ones included, so a
-    record keeps the ordinal a fork's cutoff refers to. A record whose type isn't a string
-    is malformed; one without a dict payload has nothing to import.
+    ``position`` counts every non-blank line before it, malformed ones included, so a record
+    keeps the ordinal a fork's cutoff refers to. With ``end``, the rollout is read only up to
+    that ordinal, and only the lines read are counted: damage past a fork's cutoff isn't part
+    of the history the child inherits. A record whose type isn't a string is malformed; one
+    without a dict payload has nothing to import.
     """
-    for position, (_, record) in enumerate(_transcript_records(path, read), start=start):
+    for position, line in enumerate(_transcript_lines(path), start=start):
+        # Paginated rollouts append records in ordinal order.
+        ordinal = position if line.record is None else _codex_record_ordinal(line.record, position)
+        if end is not None and ordinal >= end:
+            break
+        record = _count_line(line, read)
+        if record is None:
+            continue
         if not isinstance(record.get("type"), str):
             read.undecodable += 1
         elif isinstance(record.get("payload"), dict):
@@ -1432,10 +1477,7 @@ def _codex_inherited_records(
         first_ordinal = base[1] if base is not None else 0
         lineage.append((path, min(end, lineage[-1][1]) if lineage else end, first_ordinal))
     for path, end, first_ordinal in reversed(lineage):
-        for position, record in _codex_rollout_records(path, read, start=first_ordinal):
-            # Paginated rollouts append records in ordinal order.
-            if _codex_record_ordinal(record, position) >= end:
-                break
+        for _, record in _codex_rollout_records(path, read, start=first_ordinal, end=end):
             yield record
 
 
