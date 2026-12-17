@@ -340,6 +340,7 @@ class EgressProxy:
         self._allowed_cidrs_by_target: dict[
             tuple[str, int], tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]
         ] = {}
+        self._public_only_targets: set[tuple[str, int]] = set()
         self._register_mtls_identities(mtls_identities)
         # Precompute the expected header bytes ONCE so the per-request
         # comparison is a constant-time memcmp instead of repeating
@@ -385,6 +386,10 @@ class EgressProxy:
                 self._allowed_cidrs_by_target[target_key] = tuple(
                     ipaddress.ip_network(cidr) for cidr in validated_cidrs
                 )
+            elif mtls_rule.enforce_destination_policy:
+                # Host identity declared no private CIDRs: keep it public-only even
+                # when a bundle enables egress_allow_private_destinations globally.
+                self._public_only_targets.add(target_key)
 
     @property
     def port(self) -> int:
@@ -1308,8 +1313,10 @@ class EgressProxy:
             host fails to resolve, resolves to no usable address, or
             resolves to a non-public / multicast / cloud-trap address.
         """
-        allowed_networks = self._allowed_cidrs_by_target.get((host.lower(), port))
-        if not self._block_private_destinations and not allowed_networks:
+        target_key = (host.lower(), port)
+        allowed_networks = self._allowed_cidrs_by_target.get(target_key)
+        public_only = target_key in self._public_only_targets
+        if not self._block_private_destinations and not allowed_networks and not public_only:
             return None
         try:
             infos = await asyncio.get_event_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)

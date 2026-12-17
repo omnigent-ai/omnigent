@@ -324,10 +324,62 @@ class _Http1FallbackStream:
     prefetched_upstream: tuple[asyncio.StreamReader, asyncio.StreamWriter] | None = None
 
 
-async def _read_http1_response(
-    reader: asyncio.StreamReader, *, method: str
-) -> tuple[bytes, list[tuple[bytes, bytes]], bytes]:
-    """Read one HTTP/1.1 response (handling Content-Length, chunked, and EOF)."""
+_H2_FRAME_HEADER_LEN = 9
+_H2_FRAME_TYPE_GOAWAY = 0x07
+
+
+def _extract_complete_h2_frames(buf: bytearray) -> list[bytes]:
+    """Pop all complete 9-byte-framed HTTP/2 frames from *buf*."""
+    frames: list[bytes] = []
+    offset = 0
+    total = len(buf)
+    while total - offset >= _H2_FRAME_HEADER_LEN:
+        payload_len = (buf[offset] << 16) | (buf[offset + 1] << 8) | buf[offset + 2]
+        end = offset + _H2_FRAME_HEADER_LEN + payload_len
+        if end > total:
+            break
+        frames.append(bytes(buf[offset:end]))
+        offset = end
+    if offset:
+        del buf[:offset]
+    return frames
+
+
+@dataclass(eq=False)
+class _UpstreamH2Conn:
+    """State for one upstream HTTP/2 connection (active or gracefully draining)."""
+
+    h2_conn: h2.connection.H2Connection
+    reader: asyncio.StreamReader
+    writer: asyncio.StreamWriter
+    write_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    client_to_up: dict[int, int] = field(default_factory=dict)
+    up_to_client: dict[int, int] = field(default_factory=dict)
+    c2u_states: dict[int, _OutboundStreamState] = field(default_factory=dict)
+    draining: bool = False
+    task: asyncio.Task[None] | None = None
+
+    async def flush(self) -> None:
+        async with self.write_lock:
+            pending = self.h2_conn.data_to_send()
+            if pending:
+                self.writer.write(pending)
+                await self.writer.drain()
+
+
+@dataclass
+class _Http1Head:
+    """Parsed HTTP/1.1 response status line and headers."""
+
+    status_bytes: bytes
+    status_code: int
+    headers: list[tuple[bytes, bytes]]
+    content_length: int | None
+    chunked: bool
+
+
+async def _read_http1_head(reader: asyncio.StreamReader) -> _Http1Head:
+    """Read one HTTP/1.1 response status line and header block."""
     status_line = await asyncio.wait_for(reader.readline(), timeout=30)
     if not status_line:
         raise OSError("upstream closed without HTTP/1.1 status line")
@@ -357,44 +409,15 @@ async def _read_http1_response(
             continue
         raw_headers.append((name, value))
 
-    if method == "HEAD" or status_code in (204, 304) or 100 <= status_code < 200:
-        body = b""
-    elif chunked:
-        chunks = bytearray()
-        while True:
-            size_line = await asyncio.wait_for(reader.readline(), timeout=60)
-            if not size_line:
-                break
-            size_hex = size_line.split(b";", 1)[0].strip()
-            chunk_size = int(size_hex, 16)
-            if chunk_size == 0:
-                while True:
-                    trailer_line = await asyncio.wait_for(reader.readline(), timeout=30)
-                    if not trailer_line or trailer_line in (b"\r\n", b"\n"):
-                        break
-                break
-            chunks.extend(await asyncio.wait_for(reader.readexactly(chunk_size), timeout=60))
-            await asyncio.wait_for(reader.readline(), timeout=30)
-        body = bytes(chunks)
-    elif content_length is not None:
-        body = (
-            await asyncio.wait_for(reader.readexactly(content_length), timeout=60)
-            if content_length > 0
-            else b""
-        )
-    else:
-        buf = bytearray()
-        while True:
-            chunk = await asyncio.wait_for(reader.read(_BUF_SIZE), timeout=60)
-            if not chunk:
-                break
-            buf.extend(chunk)
-        body = bytes(buf)
-
     if chunked:
         raw_headers = [(k, v) for k, v in raw_headers if k != b"content-length"]
-        raw_headers.append((b"content-length", str(len(body)).encode("ascii")))
-    return status_bytes, raw_headers, body
+    return _Http1Head(
+        status_bytes=status_bytes,
+        status_code=status_code,
+        headers=raw_headers,
+        content_length=None if chunked else content_length,
+        chunked=chunked,
+    )
 
 
 def _filter_h2_headers(
@@ -438,20 +461,16 @@ async def forward_http2_tunnel(
     client_h2.initiate_connection()
 
     client_write_lock = asyncio.Lock()
-    upstream_write_lock = asyncio.Lock()
     upstream_connect_lock = asyncio.Lock()
 
-    upstream_h2: h2.connection.H2Connection | None = None
-    upstream_reader: asyncio.StreamReader | None = None
-    upstream_writer: asyncio.StreamWriter | None = None
-    upstream_task: asyncio.Task[None] | None = None
+    active_upstream: _UpstreamH2Conn | None = None
+    draining_upstreams: set[_UpstreamH2Conn] = set()
     upstream_is_http1 = False
 
-    client_to_upstream: dict[int, int] = {}
-    upstream_to_client: dict[int, int] = {}
+    client_stream_conn: dict[int, _UpstreamH2Conn] = {}
     denied_client_streams: set[int] = set()
-    c2u_states: dict[int, _OutboundStreamState] = {}
     u2c_states: dict[int, _OutboundStreamState] = {}
+    h1_window_events: dict[int, asyncio.Event] = {}
     h1_fallback_streams: dict[int, _Http1FallbackStream] = {}
     h1_tasks: set[asyncio.Task[None]] = set()
 
@@ -462,14 +481,12 @@ async def forward_http2_tunnel(
                 client_writer.write(pending)
                 await client_writer.drain()
 
-    async def flush_upstream() -> None:
-        if upstream_h2 is None or upstream_writer is None:
-            return
-        async with upstream_write_lock:
-            pending = upstream_h2.data_to_send()
-            if pending:
-                upstream_writer.write(pending)
-                await upstream_writer.drain()
+    async def flush_all_upstreams() -> None:
+        conns: list[_UpstreamH2Conn] = list(draining_upstreams)
+        if active_upstream is not None:
+            conns.append(active_upstream)
+        for conn in conns:
+            await conn.flush()
 
     def _safe_reset(conn: h2.connection.H2Connection, stream_id: int, error_code: int) -> None:
         with contextlib.suppress(h2.exceptions.H2Error):
@@ -481,17 +498,21 @@ async def forward_http2_tunnel(
         with contextlib.suppress(h2.exceptions.H2Error, ValueError):
             conn.acknowledge_received_data(size, stream_id)
 
-    def _cleanup_stream_pair(client_stream_id: int, up_stream_id: int) -> None:
-        client_to_upstream.pop(client_stream_id, None)
-        upstream_to_client.pop(up_stream_id, None)
-        c2u_states.pop(up_stream_id, None)
+    def _cleanup_stream_pair(
+        conn: _UpstreamH2Conn, client_stream_id: int, up_stream_id: int
+    ) -> None:
+        conn.client_to_up.pop(client_stream_id, None)
+        conn.up_to_client.pop(up_stream_id, None)
+        conn.c2u_states.pop(up_stream_id, None)
+        if client_stream_conn.get(client_stream_id) is conn:
+            client_stream_conn.pop(client_stream_id, None)
         u2c_states.pop(client_stream_id, None)
 
-    def _maybe_cleanup(client_stream_id: int, up_stream_id: int) -> None:
-        c2u = c2u_states.get(up_stream_id)
+    def _maybe_cleanup(conn: _UpstreamH2Conn, client_stream_id: int, up_stream_id: int) -> None:
+        c2u = conn.c2u_states.get(up_stream_id)
         u2c = u2c_states.get(client_stream_id)
         if c2u is not None and c2u.ended and u2c is not None and u2c.ended:
-            _cleanup_stream_pair(client_stream_id, up_stream_id)
+            _cleanup_stream_pair(conn, client_stream_id, up_stream_id)
 
     def _flush_outbound_stream(
         target_h2: h2.connection.H2Connection,
@@ -572,81 +593,102 @@ async def forward_http2_tunnel(
                 client_h2.send_data(stream_id, body, end_stream=True)
         await flush_client()
 
-    async def _upstream_read_loop(
-        reader: asyncio.StreamReader,
-        up_h2: h2.connection.H2Connection,
-    ) -> None:
+    async def _upstream_read_loop(conn: _UpstreamH2Conn) -> None:
+        nonlocal active_upstream
+        up_h2 = conn.h2_conn
+        frame_buf = bytearray()
+
+        def _retire_upstream(last_sid: int | None, error_code: int | None) -> bool:
+            nonlocal active_upstream
+            conn.draining = True
+            if active_upstream is conn:
+                active_upstream = None
+                draining_upstreams.add(conn)
+            for up_sid, client_sid in list(conn.up_to_client.items()):
+                if last_sid is None or up_sid > last_sid:
+                    _safe_reset(client_h2, client_sid, h2.errors.ErrorCodes.REFUSED_STREAM)
+                    _cleanup_stream_pair(conn, client_sid, up_sid)
+            return error_code != h2.errors.ErrorCodes.NO_ERROR or not conn.up_to_client
+
         try:
             while True:
-                data = await reader.read(_BUF_SIZE)
+                data = await conn.reader.read(_BUF_SIZE)
                 if not data:
                     break
-                try:
-                    events = up_h2.receive_data(data)
-                except h2.exceptions.ProtocolError as exc:
-                    logger.warning(
-                        "Upstream HTTP/2 protocol error for %s:%d - %s", host, port, exc
-                    )
-                    break
+                frame_buf.extend(data)
+                frames = _extract_complete_h2_frames(frame_buf)
+                if not frames:
+                    continue
 
-                terminated = False
-                for event in events:
-                    if isinstance(event, h2.events.InformationalResponseReceived):
-                        client_sid = upstream_to_client.get(event.stream_id)
-                        if client_sid is not None:
-                            with contextlib.suppress(h2.exceptions.H2Error):
-                                client_h2.send_headers(
-                                    client_sid, _filter_h2_headers(event.headers), end_stream=False
-                                )
-                    elif isinstance(event, h2.events.ResponseReceived):
-                        client_sid = upstream_to_client.get(event.stream_id)
-                        if client_sid is not None:
-                            u2c = u2c_states.get(client_sid)
-                            end_stream = event.stream_ended is not None
-                            with contextlib.suppress(h2.exceptions.H2Error):
-                                client_h2.send_headers(
+                hard_terminate = False
+                for frame in frames:
+                    # Intercept graceful GOAWAY(NO_ERROR) before feeding h2: python-hyper/h2
+                    # transitions to CLOSED immediately on GOAWAY and rejects subsequent
+                    # response frames for already-accepted streams (<= last_stream_id).
+                    if (
+                        frame[3] == _H2_FRAME_TYPE_GOAWAY
+                        and len(frame) >= _H2_FRAME_HEADER_LEN + 8
+                    ):
+                        last_sid = int.from_bytes(frame[9:13], "big") & 0x7FFFFFFF
+                        error_code = int.from_bytes(frame[13:17], "big")
+                        if error_code == h2.errors.ErrorCodes.NO_ERROR:
+                            if _retire_upstream(last_sid, error_code):
+                                hard_terminate = True
+                            continue
+                    try:
+                        events = up_h2.receive_data(frame)
+                    except h2.exceptions.ProtocolError as exc:
+                        logger.warning(
+                            "Upstream HTTP/2 protocol error for %s:%d - %s", host, port, exc
+                        )
+                        hard_terminate = True
+                        break
+
+                    for event in events:
+                        if isinstance(event, h2.events.InformationalResponseReceived):
+                            client_sid = conn.up_to_client.get(event.stream_id)
+                            if client_sid is not None:
+                                with contextlib.suppress(h2.exceptions.H2Error):
+                                    client_h2.send_headers(
+                                        client_sid,
+                                        _filter_h2_headers(event.headers),
+                                        end_stream=False,
+                                    )
+                        elif isinstance(event, h2.events.ResponseReceived):
+                            client_sid = conn.up_to_client.get(event.stream_id)
+                            if client_sid is not None:
+                                u2c = u2c_states.get(client_sid)
+                                end_stream = event.stream_ended is not None
+                                with contextlib.suppress(h2.exceptions.H2Error):
+                                    client_h2.send_headers(
+                                        client_sid,
+                                        _filter_h2_headers(event.headers),
+                                        end_stream=end_stream,
+                                    )
+                                if end_stream and u2c is not None:
+                                    u2c.ended = True
+                                    _maybe_cleanup(conn, client_sid, event.stream_id)
+                        elif isinstance(event, h2.events.DataReceived):
+                            client_sid = conn.up_to_client.get(event.stream_id)
+                            if client_sid is None:
+                                _safe_ack(up_h2, event.flow_controlled_length, event.stream_id)
+                            else:
+                                u2c = u2c_states[client_sid]
+                                if event.data:
+                                    u2c.pending_data.extend(event.data)
+                                u2c.pending_ack += event.flow_controlled_length
+                                _flush_outbound_stream(
+                                    client_h2,
                                     client_sid,
-                                    _filter_h2_headers(event.headers),
-                                    end_stream=end_stream,
+                                    u2c,
+                                    ack_h2=up_h2,
+                                    ack_stream_id=event.stream_id,
                                 )
-                            if end_stream and u2c is not None:
-                                u2c.ended = True
-                                _maybe_cleanup(client_sid, event.stream_id)
-                    elif isinstance(event, h2.events.DataReceived):
-                        client_sid = upstream_to_client.get(event.stream_id)
-                        if client_sid is None:
-                            _safe_ack(up_h2, event.flow_controlled_length, event.stream_id)
-                        else:
-                            u2c = u2c_states[client_sid]
-                            if event.data:
-                                u2c.pending_data.extend(event.data)
-                            u2c.pending_ack += event.flow_controlled_length
-                            _flush_outbound_stream(
-                                client_h2,
-                                client_sid,
-                                u2c,
-                                ack_h2=up_h2,
-                                ack_stream_id=event.stream_id,
-                            )
-                    elif isinstance(event, h2.events.TrailersReceived):
-                        client_sid = upstream_to_client.get(event.stream_id)
-                        if client_sid is not None:
-                            u2c = u2c_states[client_sid]
-                            u2c.pending_trailers = _filter_h2_headers(event.headers)
-                            u2c.end_stream_pending = True
-                            _flush_outbound_stream(
-                                client_h2,
-                                client_sid,
-                                u2c,
-                                ack_h2=up_h2,
-                                ack_stream_id=event.stream_id,
-                            )
-                            _maybe_cleanup(client_sid, event.stream_id)
-                    elif isinstance(event, h2.events.StreamEnded):
-                        client_sid = upstream_to_client.get(event.stream_id)
-                        if client_sid is not None:
-                            u2c = u2c_states.get(client_sid)
-                            if u2c is not None and not u2c.ended:
+                        elif isinstance(event, h2.events.TrailersReceived):
+                            client_sid = conn.up_to_client.get(event.stream_id)
+                            if client_sid is not None:
+                                u2c = u2c_states[client_sid]
+                                u2c.pending_trailers = _filter_h2_headers(event.headers)
                                 u2c.end_stream_pending = True
                                 _flush_outbound_stream(
                                     client_h2,
@@ -655,77 +697,102 @@ async def forward_http2_tunnel(
                                     ack_h2=up_h2,
                                     ack_stream_id=event.stream_id,
                                 )
-                            _maybe_cleanup(client_sid, event.stream_id)
-                    elif isinstance(event, h2.events.WindowUpdated):
-                        if event.stream_id == 0:
-                            for up_sid, state in list(c2u_states.items()):
-                                client_sid = upstream_to_client.get(up_sid)
-                                if client_sid is not None:
+                                _maybe_cleanup(conn, client_sid, event.stream_id)
+                        elif isinstance(event, h2.events.StreamEnded):
+                            client_sid = conn.up_to_client.get(event.stream_id)
+                            if client_sid is not None:
+                                u2c = u2c_states.get(client_sid)
+                                if u2c is not None and not u2c.ended:
+                                    u2c.end_stream_pending = True
+                                    _flush_outbound_stream(
+                                        client_h2,
+                                        client_sid,
+                                        u2c,
+                                        ack_h2=up_h2,
+                                        ack_stream_id=event.stream_id,
+                                    )
+                                _maybe_cleanup(conn, client_sid, event.stream_id)
+                        elif isinstance(event, h2.events.WindowUpdated):
+                            if event.stream_id == 0:
+                                for up_sid, state in list(conn.c2u_states.items()):
+                                    client_sid = conn.up_to_client.get(up_sid)
+                                    if client_sid is not None:
+                                        _flush_outbound_stream(
+                                            up_h2,
+                                            up_sid,
+                                            state,
+                                            ack_h2=client_h2,
+                                            ack_stream_id=client_sid,
+                                        )
+                                        _maybe_cleanup(conn, client_sid, up_sid)
+                            else:
+                                state = conn.c2u_states.get(event.stream_id)
+                                client_sid = conn.up_to_client.get(event.stream_id)
+                                if state is not None and client_sid is not None:
                                     _flush_outbound_stream(
                                         up_h2,
-                                        up_sid,
+                                        event.stream_id,
                                         state,
                                         ack_h2=client_h2,
                                         ack_stream_id=client_sid,
                                     )
-                                    _maybe_cleanup(client_sid, up_sid)
-                        else:
-                            state = c2u_states.get(event.stream_id)
-                            client_sid = upstream_to_client.get(event.stream_id)
-                            if state is not None and client_sid is not None:
-                                _flush_outbound_stream(
-                                    up_h2,
-                                    event.stream_id,
-                                    state,
-                                    ack_h2=client_h2,
-                                    ack_stream_id=client_sid,
-                                )
-                                _maybe_cleanup(client_sid, event.stream_id)
-                    elif isinstance(event, h2.events.RemoteSettingsChanged):
-                        if h2.settings.SettingCodes.INITIAL_WINDOW_SIZE in event.changed_settings:
-                            for up_sid, state in list(c2u_states.items()):
-                                client_sid = upstream_to_client.get(up_sid)
-                                if client_sid is not None:
-                                    _flush_outbound_stream(
-                                        up_h2,
-                                        up_sid,
-                                        state,
-                                        ack_h2=client_h2,
-                                        ack_stream_id=client_sid,
-                                    )
-                                    _maybe_cleanup(client_sid, up_sid)
-                    elif isinstance(event, h2.events.StreamReset):
-                        client_sid = upstream_to_client.get(event.stream_id)
-                        if client_sid is not None:
-                            _safe_reset(client_h2, client_sid, event.error_code)
-                            _cleanup_stream_pair(client_sid, event.stream_id)
-                    elif isinstance(event, h2.events.ConnectionTerminated):
-                        terminated = True
-                        break
+                                    _maybe_cleanup(conn, client_sid, event.stream_id)
+                        elif isinstance(event, h2.events.RemoteSettingsChanged):
+                            if (
+                                h2.settings.SettingCodes.INITIAL_WINDOW_SIZE
+                                in event.changed_settings
+                            ):
+                                for up_sid, state in list(conn.c2u_states.items()):
+                                    client_sid = conn.up_to_client.get(up_sid)
+                                    if client_sid is not None:
+                                        _flush_outbound_stream(
+                                            up_h2,
+                                            up_sid,
+                                            state,
+                                            ack_h2=client_h2,
+                                            ack_stream_id=client_sid,
+                                        )
+                                        _maybe_cleanup(conn, client_sid, up_sid)
+                        elif isinstance(event, h2.events.StreamReset):
+                            client_sid = conn.up_to_client.get(event.stream_id)
+                            if client_sid is not None:
+                                _safe_reset(client_h2, client_sid, event.error_code)
+                                _cleanup_stream_pair(conn, client_sid, event.stream_id)
+                        elif isinstance(event, h2.events.ConnectionTerminated):
+                            if _retire_upstream(event.last_stream_id, event.error_code):
+                                hard_terminate = True
 
                 await flush_client()
-                await flush_upstream()
-                if terminated:
+                await conn.flush()
+                if hard_terminate or (conn.draining and not conn.up_to_client):
                     break
         except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError):
             pass
         except Exception:
             logger.exception("Unexpected error reading HTTP/2 upstream %s:%d", host, port)
         finally:
-            # Reset any in-flight client streams whose upstream died unexpectedly.
-            for up_sid, client_sid in list(upstream_to_client.items()):
+            if active_upstream is conn:
+                active_upstream = None
+            draining_upstreams.discard(conn)
+            for up_sid, client_sid in list(conn.up_to_client.items()):
                 _safe_reset(client_h2, client_sid, h2.errors.ErrorCodes.INTERNAL_ERROR)
-                _cleanup_stream_pair(client_sid, up_sid)
+                _cleanup_stream_pair(conn, client_sid, up_sid)
             with contextlib.suppress(Exception):
                 await flush_client()
+            conn.writer.close()
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(conn.writer.wait_closed(), timeout=2)
 
     async def _forward_h2_stream_over_http1(
         stream_id: int, pending_stream: _Http1FallbackStream
     ) -> None:
-        """Translate one HTTP/2 stream onto an HTTP/1.1-only TLS upstream."""
+        """Stream one HTTP/2 request/response onto an HTTP/1.1-only TLS upstream."""
         conn = pending_stream.prefetched_upstream
         reader: asyncio.StreamReader | None = None
         writer: asyncio.StreamWriter | None = None
+        headers_sent = False
+        window_event = asyncio.Event()
+        h1_window_events[stream_id] = window_event
         try:
             if conn is not None:
                 reader, writer = conn
@@ -749,33 +816,114 @@ async def forward_http2_tunnel(
                 writer.write(body)
             await writer.drain()
 
-            status_bytes, resp_headers, resp_body = await _read_http1_response(
-                reader, method=req.method
+            # Consume/forward any 1xx informational responses before the final response.
+            head = await _read_http1_head(reader)
+            while 100 <= head.status_code < 200:
+                if head.status_code != 101:
+                    with contextlib.suppress(h2.exceptions.H2Error):
+                        client_h2.send_headers(
+                            stream_id,
+                            [(b":status", head.status_bytes), *head.headers],
+                            end_stream=False,
+                        )
+                    await flush_client()
+                head = await _read_http1_head(reader)
+
+            no_body = (
+                req.method == "HEAD" or head.status_code in (204, 304) or head.content_length == 0
             )
-            h2_resp_headers = [(b":status", status_bytes), *resp_headers]
             with contextlib.suppress(h2.exceptions.H2Error):
-                client_h2.send_headers(stream_id, h2_resp_headers, end_stream=not resp_body)
-            if resp_body:
-                state = _OutboundStreamState(
-                    pending_data=bytearray(resp_body),
-                    end_stream_pending=True,
+                client_h2.send_headers(
+                    stream_id,
+                    [(b":status", head.status_bytes), *head.headers],
+                    end_stream=no_body,
                 )
-                u2c_states[stream_id] = state
+            headers_sent = True
+            await flush_client()
+            if no_body:
+                return
+
+            state = _OutboundStreamState()
+            u2c_states[stream_id] = state
+
+            async def _push_chunk(piece: bytes) -> None:
+                if not piece:
+                    return
+                while len(state.pending_data) >= _BUF_SIZE and stream_id in u2c_states:
+                    window_event.clear()
+                    await asyncio.wait_for(window_event.wait(), timeout=60)
+                if stream_id not in u2c_states:
+                    raise asyncio.CancelledError
+                state.pending_data.extend(piece)
+                _flush_outbound_stream(client_h2, stream_id, state, ack_h2=None, ack_stream_id=0)
+                await flush_client()
+
+            if head.chunked:
+                while True:
+                    size_line = await asyncio.wait_for(reader.readline(), timeout=60)
+                    if not size_line:
+                        break
+                    chunk_remaining = int(size_line.split(b";", 1)[0].strip(), 16)
+                    if chunk_remaining == 0:
+                        while True:
+                            trailer_line = await asyncio.wait_for(reader.readline(), timeout=30)
+                            if not trailer_line or trailer_line in (b"\r\n", b"\n"):
+                                break
+                        break
+                    while chunk_remaining > 0:
+                        piece = await asyncio.wait_for(
+                            reader.read(min(chunk_remaining, _BUF_SIZE)), timeout=60
+                        )
+                        if not piece:
+                            raise OSError("truncated chunked upstream response")
+                        chunk_remaining -= len(piece)
+                        await _push_chunk(piece)
+                    await asyncio.wait_for(reader.readline(), timeout=30)
+            elif head.content_length is not None:
+                remaining = head.content_length
+                while remaining > 0:
+                    piece = await asyncio.wait_for(
+                        reader.read(min(remaining, _BUF_SIZE)), timeout=60
+                    )
+                    if not piece:
+                        raise OSError("truncated Content-Length upstream response")
+                    remaining -= len(piece)
+                    await _push_chunk(piece)
+            else:
+                while True:
+                    piece = await asyncio.wait_for(reader.read(_BUF_SIZE), timeout=60)
+                    if not piece:
+                        break
+                    await _push_chunk(piece)
+
+            if stream_id in u2c_states:
+                state.end_stream_pending = True
                 _flush_outbound_stream(client_h2, stream_id, state, ack_h2=None, ack_stream_id=0)
                 if state.ended:
                     u2c_states.pop(stream_id, None)
-            await flush_client()
+                await flush_client()
+        except asyncio.CancelledError:
+            pass
         except PermissionError as exc:
             logger.warning("BLOCKED-DEST h2->h1://%s:%d - %s", host, port, exc)
-            await _send_client_error(
-                stream_id, 403, str(exc), is_grpc=pending_stream.request.is_grpc
-            )
-        except Exception as exc:  # noqa: BLE001 — upstream failure maps to 502
+            if not headers_sent:
+                await _send_client_error(
+                    stream_id, 403, str(exc), is_grpc=pending_stream.request.is_grpc
+                )
+            else:
+                _safe_reset(client_h2, stream_id, h2.errors.ErrorCodes.INTERNAL_ERROR)
+                await flush_client()
+        except Exception as exc:  # noqa: BLE001 — upstream failure maps to 502 or RST_STREAM
             logger.warning("HTTP/2-to-HTTP/1.1 upstream error %s:%d - %s", host, port, exc)
-            await _send_client_error(
-                stream_id, 502, str(exc), is_grpc=pending_stream.request.is_grpc
-            )
+            if not headers_sent:
+                await _send_client_error(
+                    stream_id, 502, str(exc), is_grpc=pending_stream.request.is_grpc
+                )
+            else:
+                _safe_reset(client_h2, stream_id, h2.errors.ErrorCodes.INTERNAL_ERROR)
+                await flush_client()
         finally:
+            h1_window_events.pop(stream_id, None)
             if writer is not None:
                 writer.close()
                 with contextlib.suppress(Exception):
@@ -787,39 +935,35 @@ async def forward_http2_tunnel(
         task.add_done_callback(h1_tasks.discard)
 
     async def _ensure_upstream() -> tuple[
-        h2.connection.H2Connection | None,
+        _UpstreamH2Conn | None,
         tuple[asyncio.StreamReader, asyncio.StreamWriter] | None,
     ]:
-        nonlocal upstream_h2, upstream_reader, upstream_writer, upstream_task, upstream_is_http1
+        nonlocal active_upstream, upstream_is_http1
         async with upstream_connect_lock:
             if upstream_is_http1:
                 return None, None
-            if upstream_h2 is not None and upstream_task is not None and not upstream_task.done():
-                return upstream_h2, None
-            if upstream_writer is not None:
-                upstream_writer.close()
-                with contextlib.suppress(Exception):
-                    await asyncio.wait_for(upstream_writer.wait_closed(), timeout=2)
-                upstream_writer = None
-                upstream_reader = None
-                upstream_h2 = None
+            if (
+                active_upstream is not None
+                and not active_upstream.draining
+                and active_upstream.task is not None
+                and not active_upstream.task.done()
+            ):
+                return active_upstream, None
             reader, writer = await open_upstream()
             ssl_obj = writer.get_extra_info("ssl_object")
             selected_alpn = ssl_obj.selected_alpn_protocol() if ssl_obj is not None else None
             if selected_alpn != "h2":
-                # Upstream only speaks HTTP/1.1; translate HTTP/2 streams onto HTTP/1.1.
                 upstream_is_http1 = True
                 return None, (reader, writer)
             up_h2 = h2.connection.H2Connection(
                 config=h2.config.H2Configuration(client_side=True, header_encoding=None)
             )
             up_h2.initiate_connection()
-            upstream_reader = reader
-            upstream_writer = writer
-            upstream_h2 = up_h2
-            await flush_upstream()
-            upstream_task = asyncio.create_task(_upstream_read_loop(reader, up_h2))
-            return up_h2, None
+            conn = _UpstreamH2Conn(h2_conn=up_h2, reader=reader, writer=writer)
+            await conn.flush()
+            conn.task = asyncio.create_task(_upstream_read_loop(conn))
+            active_upstream = conn
+            return conn, None
 
     async def _process_client_bytes(chunk: bytes) -> bool:
         try:
@@ -879,7 +1023,7 @@ async def forward_http2_tunnel(
 
                 logger.info("ALLOW-H2 %s https://%s:%d%s", req.method, host, port, req.path)
                 try:
-                    up_h2, h1_conn = await _ensure_upstream()
+                    up_conn, h1_conn = await _ensure_upstream()
                 except PermissionError as exc:
                     logger.warning("BLOCKED-DEST h2://%s:%d - %s", host, port, exc)
                     _mark_denied()
@@ -891,7 +1035,7 @@ async def forward_http2_tunnel(
                     await _send_client_error(stream_id, 502, str(exc), is_grpc=req.is_grpc)
                     continue
 
-                if up_h2 is None:
+                if up_conn is None:
                     # Upstream negotiated HTTP/1.1 instead of HTTP/2.
                     if req.is_grpc:
                         if h1_conn is not None:
@@ -916,11 +1060,11 @@ async def forward_http2_tunnel(
                     continue
 
                 try:
-                    up_stream_id = up_h2.get_next_available_stream_id()
+                    up_stream_id = up_conn.h2_conn.get_next_available_stream_id()
                     outbound_headers = build_upstream_h2_headers(
                         req, regular_headers=rewritten_headers
                     )
-                    up_h2.send_headers(
+                    up_conn.h2_conn.send_headers(
                         up_stream_id,
                         outbound_headers,
                         end_stream=event.stream_ended is not None,
@@ -937,10 +1081,12 @@ async def forward_http2_tunnel(
                         is_grpc=req.is_grpc,
                     )
                     continue
-                client_to_upstream[stream_id] = up_stream_id
-                upstream_to_client[up_stream_id] = stream_id
-                c2u_state = _OutboundStreamState(ended=event.stream_ended is not None)
-                c2u_states[up_stream_id] = c2u_state
+                client_stream_conn[stream_id] = up_conn
+                up_conn.client_to_up[stream_id] = up_stream_id
+                up_conn.up_to_client[up_stream_id] = stream_id
+                up_conn.c2u_states[up_stream_id] = _OutboundStreamState(
+                    ended=event.stream_ended is not None
+                )
                 u2c_states[stream_id] = _OutboundStreamState()
             elif isinstance(event, h2.events.DataReceived):
                 stream_id = event.stream_id
@@ -950,35 +1096,37 @@ async def forward_http2_tunnel(
                         pending_h1.body.extend(event.data)
                     _safe_ack(client_h2, event.flow_controlled_length, stream_id)
                     continue
-                up_sid = client_to_upstream.get(stream_id)
-                if up_sid is None or upstream_h2 is None:
+                up_conn = client_stream_conn.get(stream_id)
+                up_sid = up_conn.client_to_up.get(stream_id) if up_conn is not None else None
+                if up_conn is None or up_sid is None:
                     _safe_ack(client_h2, event.flow_controlled_length, stream_id)
                 else:
-                    c2u = c2u_states[up_sid]
+                    c2u = up_conn.c2u_states[up_sid]
                     if event.data:
                         c2u.pending_data.extend(event.data)
                     c2u.pending_ack += event.flow_controlled_length
                     _flush_outbound_stream(
-                        upstream_h2,
+                        up_conn.h2_conn,
                         up_sid,
                         c2u,
                         ack_h2=client_h2,
                         ack_stream_id=stream_id,
                     )
             elif isinstance(event, h2.events.TrailersReceived):
-                up_sid = client_to_upstream.get(event.stream_id)
-                if up_sid is not None and upstream_h2 is not None:
-                    c2u = c2u_states[up_sid]
+                up_conn = client_stream_conn.get(event.stream_id)
+                up_sid = up_conn.client_to_up.get(event.stream_id) if up_conn is not None else None
+                if up_conn is not None and up_sid is not None:
+                    c2u = up_conn.c2u_states[up_sid]
                     c2u.pending_trailers = _filter_h2_headers(event.headers)
                     c2u.end_stream_pending = True
                     _flush_outbound_stream(
-                        upstream_h2,
+                        up_conn.h2_conn,
                         up_sid,
                         c2u,
                         ack_h2=client_h2,
                         ack_stream_id=event.stream_id,
                     )
-                    _maybe_cleanup(event.stream_id, up_sid)
+                    _maybe_cleanup(up_conn, event.stream_id, up_sid)
             elif isinstance(event, h2.events.StreamEnded):
                 stream_id = event.stream_id
                 pending_h1 = h1_fallback_streams.pop(stream_id, None)
@@ -988,34 +1136,41 @@ async def forward_http2_tunnel(
                 if stream_id in denied_client_streams:
                     denied_client_streams.discard(stream_id)
                     continue
-                up_sid = client_to_upstream.get(stream_id)
-                if up_sid is not None and upstream_h2 is not None:
-                    c2u = c2u_states.get(up_sid)
+                up_conn = client_stream_conn.get(stream_id)
+                up_sid = up_conn.client_to_up.get(stream_id) if up_conn is not None else None
+                if up_conn is not None and up_sid is not None:
+                    c2u = up_conn.c2u_states.get(up_sid)
                     if c2u is not None and not c2u.ended:
                         c2u.end_stream_pending = True
                         _flush_outbound_stream(
-                            upstream_h2,
+                            up_conn.h2_conn,
                             up_sid,
                             c2u,
                             ack_h2=client_h2,
                             ack_stream_id=stream_id,
                         )
-                    _maybe_cleanup(stream_id, up_sid)
+                    _maybe_cleanup(up_conn, stream_id, up_sid)
             elif isinstance(event, h2.events.WindowUpdated):
 
                 def _flush_u2c_target(client_sid: int, state: _OutboundStreamState) -> None:
-                    up_sid = client_to_upstream.get(client_sid)
+                    up_conn = client_stream_conn.get(client_sid)
+                    up_sid = up_conn.client_to_up.get(client_sid) if up_conn is not None else None
                     _flush_outbound_stream(
                         client_h2,
                         client_sid,
                         state,
-                        ack_h2=upstream_h2 if up_sid is not None else None,
+                        ack_h2=up_conn.h2_conn
+                        if up_conn is not None and up_sid is not None
+                        else None,
                         ack_stream_id=up_sid or 0,
                     )
-                    if up_sid is not None:
-                        _maybe_cleanup(client_sid, up_sid)
-                    elif state.ended:
-                        u2c_states.pop(client_sid, None)
+                    if up_conn is not None and up_sid is not None:
+                        _maybe_cleanup(up_conn, client_sid, up_sid)
+                    else:
+                        if state.ended:
+                            u2c_states.pop(client_sid, None)
+                        if (win_ev := h1_window_events.get(client_sid)) is not None:
+                            win_ev.set()
 
                 if event.stream_id == 0:
                     for client_sid, state in list(u2c_states.items()):
@@ -1027,18 +1182,28 @@ async def forward_http2_tunnel(
             elif isinstance(event, h2.events.RemoteSettingsChanged):
                 if h2.settings.SettingCodes.INITIAL_WINDOW_SIZE in event.changed_settings:
                     for client_sid, state in list(u2c_states.items()):
-                        up_sid = client_to_upstream.get(client_sid)
+                        up_conn = client_stream_conn.get(client_sid)
+                        up_sid = (
+                            up_conn.client_to_up.get(client_sid) if up_conn is not None else None
+                        )
                         _flush_outbound_stream(
                             client_h2,
                             client_sid,
                             state,
-                            ack_h2=upstream_h2 if up_sid is not None else None,
+                            ack_h2=(
+                                up_conn.h2_conn
+                                if up_conn is not None and up_sid is not None
+                                else None
+                            ),
                             ack_stream_id=up_sid or 0,
                         )
-                        if up_sid is not None:
-                            _maybe_cleanup(client_sid, up_sid)
-                        elif state.ended:
-                            u2c_states.pop(client_sid, None)
+                        if up_conn is not None and up_sid is not None:
+                            _maybe_cleanup(up_conn, client_sid, up_sid)
+                        else:
+                            if state.ended:
+                                u2c_states.pop(client_sid, None)
+                            if (win_ev := h1_window_events.get(client_sid)) is not None:
+                                win_ev.set()
             elif isinstance(event, h2.events.StreamReset):
                 stream_id = event.stream_id
                 denied_client_streams.discard(stream_id)
@@ -1046,15 +1211,18 @@ async def forward_http2_tunnel(
                 if pending_h1 is not None and pending_h1.prefetched_upstream is not None:
                     pending_h1.prefetched_upstream[1].close()
                 u2c_states.pop(stream_id, None)
-                up_sid = client_to_upstream.get(stream_id)
-                if up_sid is not None and upstream_h2 is not None:
-                    _safe_reset(upstream_h2, up_sid, event.error_code)
-                    _cleanup_stream_pair(stream_id, up_sid)
+                if (win_ev := h1_window_events.get(stream_id)) is not None:
+                    win_ev.set()
+                up_conn = client_stream_conn.get(stream_id)
+                up_sid = up_conn.client_to_up.get(stream_id) if up_conn is not None else None
+                if up_conn is not None and up_sid is not None:
+                    _safe_reset(up_conn.h2_conn, up_sid, event.error_code)
+                    _cleanup_stream_pair(up_conn, stream_id, up_sid)
             elif isinstance(event, h2.events.ConnectionTerminated):
                 return False
 
         await flush_client()
-        await flush_upstream()
+        await flush_all_upstreams()
         return True
 
     try:
@@ -1074,15 +1242,19 @@ async def forward_http2_tunnel(
             if pending_h1.prefetched_upstream is not None:
                 pending_h1.prefetched_upstream[1].close()
         h1_fallback_streams.clear()
+        for win_ev in h1_window_events.values():
+            win_ev.set()
         for task in list(h1_tasks):
             task.cancel()
         if h1_tasks:
             await asyncio.gather(*h1_tasks, return_exceptions=True)
-        if upstream_task is not None:
-            upstream_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await upstream_task
-        if upstream_writer is not None:
-            upstream_writer.close()
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(upstream_writer.wait_closed(), timeout=2)
+        all_conns = list(draining_upstreams)
+        if active_upstream is not None:
+            all_conns.append(active_upstream)
+        for conn in all_conns:
+            if conn.task is not None:
+                conn.task.cancel()
+        for conn in all_conns:
+            if conn.task is not None:
+                with contextlib.suppress(asyncio.CancelledError):
+                    await conn.task

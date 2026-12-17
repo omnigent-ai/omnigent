@@ -1119,13 +1119,13 @@ def resolve_sandbox(spec: OSEnvSpec, cwd: Path) -> SandboxPolicy:
                 protect_credential_source(entry.source, policy, cwd=cwd)
         for mtls_entry in policy.credential_proxy.mtls:
             if mtls_entry.cert_file is not None:
-                protect_credential_source(
+                protect_rotating_credential_source(
                     CredentialSourceSpec(kind="file", path=mtls_entry.cert_file),
                     policy,
                     cwd=cwd,
                 )
             if mtls_entry.key_file is not None:
-                protect_credential_source(
+                protect_rotating_credential_source(
                     CredentialSourceSpec(kind="file", path=mtls_entry.key_file),
                     policy,
                     cwd=cwd,
@@ -1198,6 +1198,90 @@ def protect_credential_source(
     if canonical not in sandbox.credential_source_paths:
         sandbox.credential_source_paths.append(canonical)
     return canonical
+
+
+_BROAD_SYSTEM_ROOTS = frozenset(
+    {
+        Path("/"),
+        Path("/etc"),
+        Path("/opt"),
+        Path("/tmp"),
+        Path("/private"),
+        Path("/private/etc"),
+        Path("/private/tmp"),
+        Path("/private/var"),
+        Path("/private/var/folders"),
+        Path("/usr"),
+        Path("/var"),
+        Path("/Users"),
+        Path("/home"),
+    }
+)
+_OS_PLATFORM_SYMLINKS = frozenset({Path("/var"), Path("/tmp"), Path("/etc")})
+
+
+def _find_symlink_rotation_root(path: Path) -> Path | None:
+    """Return the stable non-symlink ancestor covering a symlinked credential path, or None."""
+    parts = path.parts
+    if not parts:
+        return None
+    current = Path(parts[0])
+    symlink_parent: Path | None = None
+    for part in parts[1:]:
+        current = current / part
+        if current.is_symlink() and current not in _OS_PLATFORM_SYMLINKS:
+            symlink_parent = current.parent.resolve()
+            break
+    if symlink_parent is None:
+        return None
+    canonical_target = path.resolve()
+    return Path(os.path.commonpath([str(symlink_parent), str(canonical_target)]))
+
+
+def protect_rotating_credential_source(
+    source: CredentialSourceSpec, sandbox: SandboxPolicy | None, *, cwd: Path | None = None
+) -> tuple[Path, Path]:
+    """Protect a credential file that may rotate on disk while the sandbox is running.
+
+    For symlink-rotated paths (e.g. ``/opt/certs/current -> /opt/certs/v1``),
+    adds the dedicated non-symlink rotation directory (``/opt/certs``) to
+    :attr:`SandboxPolicy.credential_source_paths` so kernel profiles installed
+    at launch (Seatbelt) also deny future replacement files (``/opt/certs/v2``).
+    Returns ``(canonical_file, protected_boundary)``.
+    """
+    canonical = protect_credential_source(source, sandbox, cwd=cwd)
+    assert sandbox is not None and source.path is not None
+    raw_path = Path(source.path).expanduser()
+    rotation_root = _find_symlink_rotation_root(raw_path)
+    if rotation_root is None:
+        return canonical, canonical
+    broad_roots = {
+        *_BROAD_SYSTEM_ROOTS,
+        Path.home().resolve(),
+        Path(tempfile.gettempdir()).resolve(),
+    }
+    if rotation_root in broad_roots:
+        raise ValueError(
+            "rotating credential symlink must live inside a dedicated directory "
+            f"outside broad system roots; got {str(rotation_root)!r}"
+        )
+    all_grants = (
+        *(root.resolve() for root in sandbox.write_roots),
+        *(allowed.resolve() for allowed in sandbox.write_files),
+        *(root.resolve() for root in (sandbox.read_roots or [])),
+        (cwd or Path.cwd()).resolve(),
+    )
+    for grant in all_grants:
+        if rotation_root.is_relative_to(grant) or grant.is_relative_to(rotation_root):
+            raise ValueError(
+                "rotating credential directory must stay outside sandbox grants: "
+                f"directory {str(rotation_root)!r} conflicts with grant {str(grant)!r}"
+            )
+    if sandbox.credential_source_paths is None:
+        sandbox.credential_source_paths = []
+    if rotation_root not in sandbox.credential_source_paths:
+        sandbox.credential_source_paths.append(rotation_root)
+    return canonical, rotation_root
 
 
 def protect_trust_anchor_source(ca_path: str, sandbox: SandboxPolicy | None) -> Path:

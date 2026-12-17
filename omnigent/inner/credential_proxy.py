@@ -50,6 +50,7 @@ from omnigent.inner.datamodel import (
 from omnigent.inner.sandbox import (
     SandboxPolicy,
     protect_credential_source,
+    protect_rotating_credential_source,
     protect_trust_anchor_source,
 )
 
@@ -195,6 +196,7 @@ class MtlsIdentityRule:
     port: int
     context_provider: MtlsContextProvider
     allowed_cidrs: tuple[str, ...] = ()
+    enforce_destination_policy: bool = False
 
     def get_ssl_context(
         self,
@@ -236,25 +238,33 @@ class MtlsContextProvider:
         self._fingerprint: tuple[object, ...] | None = None
         self._http1_ctx: ssl.SSLContext | None = None
         self._h2_ctx: ssl.SSLContext | None = None
+        self._cert_boundary: Path | None = None
+        self._key_boundary: Path | None = None
         # Validate and load eagerly so bad paths or mismatched PEMs fail at startup.
         self._reload_locked(fallback_ca_cadata=None, startup=True)
 
     def _resolve_protected_paths(self) -> tuple[Path, Path | None, Path | None]:
         if self._sandbox is not None and self._sandbox.active:
-            cert_path = protect_credential_source(
+            cert_path, cert_boundary = protect_rotating_credential_source(
                 CredentialSourceSpec(kind="file", path=self._cert_raw),
                 self._sandbox,
                 cwd=self._cwd,
             )
-            key_path = (
-                protect_credential_source(
+            if self._cert_boundary is None:
+                self._cert_boundary = cert_boundary
+            elif not cert_path.is_relative_to(self._cert_boundary):
+                raise ValueError("mTLS cert_file rotated outside its protected boundary")
+            key_path: Path | None = None
+            if self._key_raw is not None:
+                key_path, key_boundary = protect_rotating_credential_source(
                     CredentialSourceSpec(kind="file", path=self._key_raw),
                     self._sandbox,
                     cwd=self._cwd,
                 )
-                if self._key_raw is not None
-                else None
-            )
+                if self._key_boundary is None:
+                    self._key_boundary = key_boundary
+                elif not key_path.is_relative_to(self._key_boundary):
+                    raise ValueError("mTLS key_file rotated outside its protected boundary")
             ca_path = (
                 protect_trust_anchor_source(self._ca_raw, self._sandbox)
                 if self._ca_raw is not None
@@ -496,6 +506,7 @@ def prepare_credential_proxy_runtime(
                 port=mtls_entry.port,
                 context_provider=mtls_provider,
                 allowed_cidrs=mtls_entry.allowed_cidrs,
+                enforce_destination_policy=mtls_entry.enforce_destination_policy,
             )
         )
     return runtime

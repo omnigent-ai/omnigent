@@ -40,13 +40,19 @@ from omnigent.inner.egress.http2 import (
 )
 from omnigent.inner.egress.proxy import EgressProxy
 from omnigent.inner.egress.rules import parse_rules
-from omnigent.inner.sandbox import SandboxPolicy, protect_trust_anchor_source
+from omnigent.inner.sandbox import (
+    SandboxPolicy,
+    protect_rotating_credential_source,
+    protect_trust_anchor_source,
+)
+from omnigent.inner.tcp_egress_policy import parse_allowed_cidrs
 from omnigent.runner._entry import _apply_host_credential_sources
 from omnigent.server.bundles import validate_agent_bundle
 from omnigent.spec.parser import _parse_credential_proxy, _parse_os_env_sandbox
 from tests._helpers.egress_ca import prepare_isolated_egress_ca
 from tests._helpers.egress_h2 import (
     h2_client_exchange,
+    h2_client_multi_stream_exchange,
     resolve_to_ips,
     unused_tcp_port,
 )
@@ -186,22 +192,21 @@ def test_parser_rejects_invalid_mtls_entries(bad_entry: dict[str, object]) -> No
 @pytest.mark.parametrize(
     "blocked_cidr",
     [
-        "127.0.0.0/8",
         "::1/128",
         "169.254.0.0/16",
         "169.254.0.0/15",
         "169.254.169.254/32",
         "168.63.129.16/32",
-        "100.100.100.200/32",
-        "fd00:ec2::/32",
-        "0.0.0.0/8",
-        "0.0.0.0/0",
         "::/0",
-        "224.0.0.0/4",
         "::ffff:10.0.0.0/104",
     ],
 )
-def test_parser_mtls_allowed_cidrs_rejects_blocked_and_imds_ranges(blocked_cidr: str) -> None:
+def test_parse_allowed_cidrs_rejects_overlap_and_mapped_ranges(blocked_cidr: str) -> None:
+    with pytest.raises(OmnigentError, match="blocked or unrestricted"):
+        parse_allowed_cidrs([blocked_cidr], label="test")
+
+
+def test_parser_mtls_allowed_cidrs_wires_shared_validator() -> None:
     with pytest.raises(OmnigentError, match="blocked or unrestricted"):
         _parse_credential_proxy(
             [
@@ -209,7 +214,7 @@ def test_parser_mtls_allowed_cidrs_rejects_blocked_and_imds_ranges(blocked_cidr:
                     "type": "mtls",
                     "target": "cache.internal.example.com:444",
                     "cert_file": "/etc/client.crt",
-                    "allowed_cidrs": [blocked_cidr],
+                    "allowed_cidrs": ["169.254.169.254/32"],
                 }
             ]
         )
@@ -321,20 +326,59 @@ runner:
     with pytest.raises(RuntimeError, match="exceeds"):
         _apply_host_credential_sources(wide_spec)
 
-    # Empty host allowed_cidrs means public-only; bundle cannot add RFC1918 ranges.
+    # Empty host allowed_cidrs means public-only; bundle cannot add RFC1918 ranges
+    # or bypass it by enabling global egress_allow_private_destinations: true.
+    ca_cert, ca_key, _ = generate_mtls_ca(tmp_path / "pub-ca")
+    pub_cert, pub_key = issue_mtls_leaf(
+        tmp_path / "pub-ca", ca_cert, ca_key, common_name="pub-client", client_auth=True
+    )
     config_file.write_text(
-        """
+        f"""
 runner:
   credential_sources:
     mtls:
       remote-cache:
-        cert_file: /opt/certs/client.crt
+        cert_file: {pub_cert}
+        key_file: {pub_key}
         targets: ["cache.internal.example.com:444"]
 """,
         encoding="utf-8",
     )
     with pytest.raises(RuntimeError, match="exceeds"):
         _apply_host_credential_sources(wide_spec)
+
+    priv_bundle_spec = validate_agent_bundle(
+        _make_bundle(
+            identity_yaml.replace(
+                "    type: linux_bwrap\n",
+                "    type: linux_bwrap\n    egress_allow_private_destinations: true\n",
+            )
+        ),
+        enforce_handler_allowlist=True,
+    )
+    _apply_host_credential_sources(priv_bundle_spec)
+    assert priv_bundle_spec.os_env is not None and priv_bundle_spec.os_env.sandbox is not None
+    assert priv_bundle_spec.os_env.sandbox.credential_proxy is not None
+    pub_runtime = prepare_credential_proxy_runtime(
+        priv_bundle_spec.os_env.sandbox.credential_proxy, parent_env={}
+    )
+    proxy_ca_cert, proxy_ca_key = ensure_ca(cache_dir=tmp_path / "pub-proxy-ca")
+    pub_proxy = EgressProxy(
+        parse_rules(["POST cache.internal.example.com:444/pkg.Svc/**"]),
+        proxy_ca_cert,
+        proxy_ca_key,
+        block_private_destinations=False,
+        mtls_identities=pub_runtime.mtls_identities,
+    )
+
+    async def _check_public_only_ceiling() -> None:
+        monkeypatch.setattr(
+            asyncio.get_running_loop(), "getaddrinfo", resolve_to_ips(["10.1.2.3"])
+        )
+        with pytest.raises(PermissionError, match="non-public"):
+            await pub_proxy._assert_destination_allowed("cache.internal.example.com", 444)
+
+    asyncio.run(_check_public_only_ceiling())
 
     # Matching host identity resolves cert/key/ca and inherits host allowed_cidrs.
     config_file.write_text(
@@ -432,6 +476,56 @@ def test_mtls_source_and_ca_protection_rejects_overlapping_grants(tmp_path: Path
     assert policy_safe.credential_source_paths is not None
     assert cert_path.resolve() in policy_safe.credential_source_paths
     assert key_path.resolve() in policy_safe.credential_source_paths
+
+    # Symlink-rotated certs protect their dedicated non-symlink rotation directory
+    # upfront so Seatbelt denies future replacement targets, and reject broad roots.
+    rot_dir = tmp_path / "rot-certs"
+    v1_dir = rot_dir / "v1"
+    v2_dir = rot_dir / "v2"
+    v1_cert, v1_key = issue_mtls_leaf(
+        v1_dir, ca_cert, ca_key, common_name="rot-v1", client_auth=True, prefix="client"
+    )
+    v2_cert, v2_key = issue_mtls_leaf(
+        v2_dir, ca_cert, ca_key, common_name="rot-v2", client_auth=True, prefix="client"
+    )
+    del v1_cert, v1_key, v2_cert, v2_key
+    current_link = rot_dir / "current"
+    current_link.symlink_to(v1_dir)
+    rot_policy = SandboxPolicy(
+        backend_type="darwin_seatbelt",
+        active=True,
+        read_roots=[],
+        write_roots=[workspace],
+        write_files=[],
+        allow_network=False,
+    )
+    rot_provider = MtlsContextProvider(
+        str(current_link / "client.crt"),
+        key_file=str(current_link / "client.key"),
+        sandbox=rot_policy,
+        cwd=workspace,
+    )
+    assert rot_policy.credential_source_paths is not None
+    assert rot_dir.resolve() in rot_policy.credential_source_paths
+    # Repointing the symlink outside rot_dir must fail closed on reload.
+    outside_dir = tmp_path / "outside-certs"
+    issue_mtls_leaf(
+        outside_dir, ca_cert, ca_key, common_name="outside", client_auth=True, prefix="client"
+    )
+    next_link = rot_dir / "current.next"
+    next_link.symlink_to(outside_dir)
+    next_link.replace(current_link)
+    with pytest.raises(CredentialSourceUnavailable):
+        rot_provider.get_ssl_context()
+    # A symlink whose rotation root collides with cwd/workspace is rejected at startup.
+    bad_link = tmp_path / "bad-current"
+    bad_link.symlink_to(v1_dir)
+    with pytest.raises(ValueError, match="conflicts with grant"):
+        protect_rotating_credential_source(
+            CredentialSourceSpec(kind="file", path=str(bad_link / "client.key")),
+            rot_policy,
+            cwd=workspace,
+        )
 
 
 def test_mtls_context_provider_fails_closed_on_missing_or_corrupt_files(tmp_path: Path) -> None:
@@ -1269,6 +1363,42 @@ async def test_proxy_mtls_grpc_http2_allow_deny_authority_and_rotation(
         assert body_big == large_payload
         assert tr_big["grpc-status"] == "0"
 
+        # Mixed allowed + denied streams on one persistent HTTP/2 connection.
+        multi_results = await asyncio.to_thread(
+            h2_client_multi_stream_exchange,
+            proxy_port,
+            f"{host}:{upstream_port}",
+            host,
+            proxy_bundle,
+            [
+                (
+                    [
+                        (":method", "POST"),
+                        (":scheme", "https"),
+                        (":authority", f"{host}:{upstream_port}"),
+                        (":path", "/pkg.Svc/Denied"),
+                        ("content-type", "application/grpc"),
+                    ],
+                    b"\x00\x00\x00\x00\x02hi",
+                ),
+                (
+                    [
+                        (":method", "POST"),
+                        (":scheme", "https"),
+                        (":authority", f"{host}:{upstream_port}"),
+                        (":path", "/pkg.Svc/Allowed"),
+                        ("content-type", "application/grpc"),
+                    ],
+                    b"\x00\x00\x00\x00\x02hi",
+                ),
+            ],
+        )
+        assert multi_results[0][0][":status"] == "403"
+        assert multi_results[0][0]["grpc-status"] == "7"
+        assert multi_results[1][0][":status"] == "200"
+        assert multi_results[1][1] == b"chunk1:grpc-client-v1;chunk2:done"
+        assert multi_results[1][2]["grpc-status"] == "0"
+
         # Cert rotation on disk is picked up on subsequent HTTP/2 connections.
         tmp_c = mtls_dir / "client.crt.new"
         tmp_k = mtls_dir / "client.key.new"
@@ -1368,7 +1498,7 @@ async def test_proxy_h2_upstream_dial_errors_and_goaway_and_reset(
     finally:
         await proxy_rebind.stop()
 
-    # 3. Upstream GOAWAY + RST_STREAM do not hang the client tunnel.
+    # 3. Upstream RST_STREAM propagates and graceful GOAWAY(NO_ERROR) drains accepted RPCs.
     up_ca, up_ca_key, up_ca_path = generate_mtls_ca(tmp_path / "goaway-ca", "goaway-ca")
     srv_cert, srv_key = issue_mtls_leaf(
         tmp_path / "goaway-ca",
@@ -1379,6 +1509,7 @@ async def test_proxy_h2_upstream_dial_errors_and_goaway_and_reset(
         client_auth=False,
     )
     reset_seen = asyncio.Event()
+    goaway_seen = asyncio.Event()
 
     async def _goaway_upstream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         srv = h2.connection.H2Connection(
@@ -1389,6 +1520,7 @@ async def test_proxy_h2_upstream_dial_errors_and_goaway_and_reset(
         await writer.drain()
         try:
             while data := await reader.read(65536):
+                done_conn = False
                 for event in srv.receive_data(data):
                     if isinstance(event, h2.events.RequestReceived):
                         path = dict(event.headers)[":path"]
@@ -1397,13 +1529,36 @@ async def test_proxy_h2_upstream_dial_errors_and_goaway_and_reset(
                                 event.stream_id, error_code=h2.errors.ErrorCodes.CANCEL
                             )
                             reset_seen.set()
-                        elif path == "/pkg.Svc/GoAway":
-                            srv.close_connection(error_code=h2.errors.ErrorCodes.NO_ERROR)
+                            done_conn = True
+                        elif path == "/pkg.Svc/GoAwayGraceful":
+                            # Emit wire GOAWAY(NO_ERROR) advertising this stream as accepted
+                            # (like grpc-go/Netty), then finish delivering its gRPC response.
+                            import hyperframe.frame
+
+                            goaway_frame = hyperframe.frame.GoAwayFrame(
+                                0, last_stream_id=event.stream_id, error_code=0
+                            ).serialize()
+                            writer.write(goaway_frame)
+                            await writer.drain()
+                            await asyncio.sleep(0.02)
+                            srv.send_headers(
+                                event.stream_id,
+                                [(":status", "200"), ("content-type", "application/grpc")],
+                                end_stream=False,
+                            )
+                            srv.send_data(event.stream_id, b"drained-ok", end_stream=False)
+                            srv.send_headers(
+                                event.stream_id,
+                                [("grpc-status", "0"), ("grpc-message", "ok")],
+                                end_stream=True,
+                            )
+                            goaway_seen.set()
+                            done_conn = True
                 out = srv.data_to_send()
                 if out:
                     writer.write(out)
                     await writer.drain()
-                if reset_seen.is_set():
+                if done_conn:
                     break
         finally:
             writer.close()
@@ -1425,7 +1580,6 @@ async def test_proxy_h2_upstream_dial_errors_and_goaway_and_reset(
     proxy_goaway_port = await proxy_goaway.start_tcp()
     monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", resolve_to_ips(["127.0.0.1"]))
     try:
-        # Upstream RST_STREAM propagates cleanly and ends the client exchange.
         hdrs_rst, _, _ = await asyncio.to_thread(
             h2_client_exchange,
             proxy_goaway_port,
@@ -1443,8 +1597,8 @@ async def test_proxy_h2_upstream_dial_errors_and_goaway_and_reset(
         assert hdrs_rst == {}
         assert reset_seen.is_set()
 
-        # Upstream GOAWAY terminates cleanly without hanging the client helper.
-        hdrs_goaway, _, _ = await asyncio.to_thread(
+        # Graceful GOAWAY(NO_ERROR) must let the accepted stream complete its response.
+        hdrs_ga, body_ga, trailers_ga = await asyncio.to_thread(
             h2_client_exchange,
             proxy_goaway_port,
             f"{host}:{goaway_port}",
@@ -1454,11 +1608,14 @@ async def test_proxy_h2_upstream_dial_errors_and_goaway_and_reset(
                 (":method", "POST"),
                 (":scheme", "https"),
                 (":authority", f"{host}:{goaway_port}"),
-                (":path", "/pkg.Svc/GoAway"),
+                (":path", "/pkg.Svc/GoAwayGraceful"),
                 ("content-type", "application/grpc"),
             ],
         )
-        assert hdrs_goaway == {}
+        assert goaway_seen.is_set()
+        assert hdrs_ga[":status"] == "200"
+        assert body_ga == b"drained-ok"
+        assert trailers_ga["grpc-status"] == "0"
     finally:
         await proxy_goaway.stop()
         goaway_srv.close()
@@ -1469,9 +1626,9 @@ async def test_proxy_h2_upstream_dial_errors_and_goaway_and_reset(
 async def test_proxy_h2_client_falls_back_to_http1_only_upstream_and_pins_fallback_ca(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Dual-protocol clients talking to HTTP/1.1-only TLS upstreams keep working,
-    and truncating the shared fallback CA bundle after proxy construction does not
-    break mTLS requests or rotations.
+    """Dual-protocol clients talking to HTTP/1.1-only TLS upstreams stream incrementally
+    (including 1xx informational responses and EOF-delimited bodies), and truncating the
+    shared fallback CA bundle after proxy construction does not break mTLS reloads.
     """
     from omnigent.inner.credential_proxy import CredentialRewriteRule
 
@@ -1502,25 +1659,63 @@ async def test_proxy_h2_client_falls_back_to_http1_only_upstream_and_pins_fallba
     active_key.write_bytes(c1_key.read_bytes())
 
     seen_auth: list[str] = []
+    loop = asyncio.get_running_loop()
+    release_chunked_part2 = asyncio.Event()
+    release_eof_part2 = asyncio.Event()
 
     async def _http1_only_upstream(
         reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
         cn = peer_common_name(writer.get_extra_info("peercert")) or "none"
         raw_head = await reader.readuntil(b"\r\n\r\n")
-        for line in raw_head.decode("latin-1").splitlines():
+        head_lines = raw_head.decode("latin-1").splitlines()
+        req_path = head_lines[0].split(" ", 2)[1]
+        for line in head_lines[1:]:
             if line.lower().startswith("authorization:"):
                 seen_auth.append(line.split(":", 1)[1].strip())
-        body = f"H1_OK:{cn}".encode()
-        writer.write(
-            b"HTTP/1.1 200 OK\r\n"
-            b"Content-Type: text/plain\r\n"
-            b"Transfer-Encoding: chunked\r\n"
-            b"Connection: close\r\n\r\n"
-            + f"{len(body):x}\r\n".encode("ascii")
-            + body
-            + b"\r\n0\r\n\r\n"
-        )
+        if req_path == "/api/v1/early-hints":
+            writer.write(b"HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n")
+            await writer.drain()
+            body = f"AFTER_103:{cn}".encode()
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: "
+                + str(len(body)).encode("ascii")
+                + b"\r\nConnection: close\r\n\r\n"
+                + body
+            )
+        elif req_path == "/api/v1/stream-chunked":
+            part1 = f"CHUNK1:{cn}|".encode()
+            part2 = b"CHUNK2:END"
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+                b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                + f"{len(part1):x}\r\n".encode("ascii")
+                + part1
+                + b"\r\n"
+            )
+            await writer.drain()
+            # Block until the client confirms it already received part1 before part2 is sent.
+            await asyncio.wait_for(release_chunked_part2.wait(), timeout=10)
+            writer.write(f"{len(part2):x}\r\n".encode("ascii") + part2 + b"\r\n0\r\n\r\n")
+        elif req_path == "/api/v1/stream-eof":
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n"
+            )
+            writer.write(f"EOF1:{cn}|".encode())
+            await writer.drain()
+            await asyncio.wait_for(release_eof_part2.wait(), timeout=10)
+            writer.write(b"EOF2:END")
+        else:
+            body = f"H1_OK:{cn}".encode()
+            writer.write(
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: text/plain\r\n"
+                b"Transfer-Encoding: chunked\r\n"
+                b"Connection: close\r\n\r\n"
+                + f"{len(body):x}\r\n".encode("ascii")
+                + body
+                + b"\r\n0\r\n\r\n"
+            )
         await writer.drain()
         writer.close()
 
@@ -1529,12 +1724,11 @@ async def test_proxy_h2_client_falls_back_to_http1_only_upstream_and_pins_fallba
     srv_ctx.load_cert_chain(certfile=str(srv_cert), keyfile=str(srv_key))
     srv_ctx.load_verify_locations(cafile=str(up_ca_path))
     srv_ctx.verify_mode = ssl.CERT_REQUIRED
-    # Explicitly advertise HTTP/1.1 ONLY upstream (no h2).
     srv_ctx.set_alpn_protocols(["http/1.1"])
     upstream = await asyncio.start_server(_http1_only_upstream, "127.0.0.1", 0, ssl=srv_ctx)
     upstream_port = upstream.sockets[0].getsockname()[1]
 
-    # Do NOT pass ca_file on the mTLS provider so it relies on the proxy's pinned fallback CA.
+    # Omit ca_file so the mTLS provider relies on the proxy's pinned fallback CA.
     shared_bundle = mtls_dir / "shared-fallback-ca.pem"
     shared_bundle.write_bytes(up_ca_path.read_bytes())
     provider = MtlsContextProvider(str(active_cert), key_file=str(active_key))
@@ -1552,14 +1746,14 @@ async def test_proxy_h2_client_falls_back_to_http1_only_upstream_and_pins_fallba
         ],
     )
     proxy_port = await proxy.start_tcp()
-    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", resolve_to_ips(["127.0.0.1"]))
+    monkeypatch.setattr(loop, "getaddrinfo", resolve_to_ips(["127.0.0.1"]))
 
     # Simulate another proxy startup truncating the shared ca-bundle.pem via write_bytes().
     shared_bundle.write_bytes(b"")
 
     try:
-        # 1. Dual-protocol client negotiates h2 with proxy; proxy translates cleanly to HTTP/1.1.
-        hdrs, body, _ = await asyncio.to_thread(
+        # 1. 103 Early Hints followed by 200 OK delivers the final response cleanly.
+        hdrs_103, body_103, _ = await asyncio.to_thread(
             h2_client_exchange,
             proxy_port,
             f"{host}:{upstream_port}",
@@ -1569,14 +1763,52 @@ async def test_proxy_h2_client_falls_back_to_http1_only_upstream_and_pins_fallba
                 (":method", "GET"),
                 (":scheme", "https"),
                 (":authority", f"{host}:{upstream_port}"),
-                (":path", "/api/v1/items"),
+                (":path", "/api/v1/early-hints"),
             ],
         )
-        assert hdrs[":status"] == "200"
-        assert body == b"H1_OK:h1-client-v1"
+        assert hdrs_103[":status"] == "200"
+        assert body_103 == b"AFTER_103:h1-client-v1"
         assert seen_auth == ["Bearer fallback-secret"]
 
-        # 2. Rotating mTLS cert while shared_bundle is truncated still uses pinned fallback CA.
+        # 2. Chunked streaming delivers part 1 BEFORE upstream sends part 2.
+        hdrs_c, body_c, _ = await asyncio.to_thread(
+            lambda: h2_client_exchange(
+                proxy_port,
+                f"{host}:{upstream_port}",
+                host,
+                proxy_bundle,
+                [
+                    (":method", "GET"),
+                    (":scheme", "https"),
+                    (":authority", f"{host}:{upstream_port}"),
+                    (":path", "/api/v1/stream-chunked"),
+                ],
+                on_data=lambda _chunk: loop.call_soon_threadsafe(release_chunked_part2.set),
+            )
+        )
+        assert hdrs_c[":status"] == "200"
+        assert body_c == b"CHUNK1:h1-client-v1|CHUNK2:END"
+
+        # 3. EOF-delimited streaming also delivers part 1 BEFORE upstream closes.
+        hdrs_e, body_e, _ = await asyncio.to_thread(
+            lambda: h2_client_exchange(
+                proxy_port,
+                f"{host}:{upstream_port}",
+                host,
+                proxy_bundle,
+                [
+                    (":method", "GET"),
+                    (":scheme", "https"),
+                    (":authority", f"{host}:{upstream_port}"),
+                    (":path", "/api/v1/stream-eof"),
+                ],
+                on_data=lambda _chunk: loop.call_soon_threadsafe(release_eof_part2.set),
+            )
+        )
+        assert hdrs_e[":status"] == "200"
+        assert body_e == b"EOF1:h1-client-v1|EOF2:END"
+
+        # 4. Rotating mTLS cert while shared_bundle is truncated still uses pinned fallback CA.
         (mtls_dir / "active.crt.tmp").write_bytes(c2_cert.read_bytes())
         (mtls_dir / "active.key.tmp").write_bytes(c2_key.read_bytes())
         (mtls_dir / "active.crt.tmp").replace(active_cert)

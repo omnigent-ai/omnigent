@@ -573,6 +573,9 @@ class MtlsCredentialEntry:
     ca_file: str | None = None
     allowed_cidrs: tuple[str, ...] = ()
     identity: str | None = None
+    # When True (host-resolved identities), destination reachability (allowed_cidrs
+    # or public-only when empty) is enforced even if egress_allow_private_destinations=True.
+    enforce_destination_policy: bool = False
 
 
 @dataclass

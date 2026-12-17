@@ -1319,22 +1319,38 @@ class _LocalMtlsHttpServer:
             peer_common_name,
         )
 
-        ca_cert, ca_key, self.ca_path = generate_mtls_ca(cert_dir, "e2e-mtls-ca")
+        self.ca_cert, self.ca_key, self.ca_path = generate_mtls_ca(cert_dir, "e2e-mtls-ca")
         srv_cert, srv_key = issue_mtls_leaf(
             cert_dir,
-            ca_cert,
-            ca_key,
+            self.ca_cert,
+            self.ca_key,
             common_name="server",
             dns_names=("localhost",),
             client_auth=False,
         )
-        self.client_cert, self.client_key = issue_mtls_leaf(
-            cert_dir,
-            ca_cert,
-            ca_key,
+        self.rotation_dir = cert_dir / "rotating"
+        v1_dir = self.rotation_dir / "v1"
+        issue_mtls_leaf(
+            v1_dir,
+            self.ca_cert,
+            self.ca_key,
             common_name="sandbox-mtls-client",
             client_auth=True,
+            prefix="client",
         )
+        self.v2_dir = self.rotation_dir / "v2"
+        self.v2_cert, self.v2_key = issue_mtls_leaf(
+            self.v2_dir,
+            self.ca_cert,
+            self.ca_key,
+            common_name="sandbox-mtls-client-v2",
+            client_auth=True,
+            prefix="client",
+        )
+        self.current_link = self.rotation_dir / "current"
+        self.current_link.symlink_to(v1_dir)
+        self.client_cert = self.current_link / "client.crt"
+        self.client_key = self.current_link / "client.key"
 
         class _Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:
@@ -1437,6 +1453,35 @@ def test_credential_proxy_mtls_sandboxed_shell_hides_keys_and_enforces_rules(
     )
     try:
         result = run_async(os_env.shell(_python_probe_argv(probe)))
+        # Rotate the directory symlink while the SAME sandbox helper stays running,
+        # then assert the proxy presents v2 AND the running sandbox cannot read v2's key.
+        next_link = server.rotation_dir / "current.next"
+        next_link.symlink_to(server.v2_dir)
+        next_link.replace(server.current_link)
+        rotated_probe = "\n".join(
+            [
+                "import base64, http.client, os, ssl",
+                "from urllib.parse import urlparse",
+                "p = urlparse(os.environ['HTTPS_PROXY'])",
+                "proxy_headers = {}",
+                "if p.username and p.password:",
+                "    tok = base64.b64encode(f'{p.username}:{p.password}'.encode()).decode()",
+                "    proxy_headers['Proxy-Authorization'] = 'Basic ' + tok",
+                "ctx = ssl.create_default_context(cafile=os.environ['SSL_CERT_FILE'])",
+                "conn = http.client.HTTPSConnection(p.hostname, p.port, context=ctx, timeout=15)",
+                f"conn.set_tunnel('localhost', {server.port}, headers=proxy_headers)",
+                "conn.request('GET', '/allowed/rotated', headers={'Connection': 'close'})",
+                "resp = conn.getresponse()",
+                "print('ROTATED', resp.status, resp.read().decode().strip())",
+                "conn.close()",
+                "try:",
+                f"    open({str(server.v2_key)!r}, 'rb').read()",
+                "    print('V2_LEAKED')",
+                "except OSError as exc:",
+                "    print('V2_PROTECTED', type(exc).__name__)",
+            ]
+        )
+        rotated_result = run_async(os_env.shell(_python_probe_argv(rotated_probe)))
     finally:
         os_env.close()
         server.close()
@@ -1452,6 +1497,13 @@ def test_credential_proxy_mtls_sandboxed_shell_hides_keys_and_enforces_rules(
     assert "DIRECT_BLOCKED" in stdout, stdout
     assert "LEAKED" not in stdout, stdout
     assert stdout.count("PROTECTED") == 2, stdout
+
+    assert "error" not in rotated_result, rotated_result
+    assert rotated_result["exit_code"] == 0, rotated_result
+    rot_out = rotated_result["stdout"]
+    assert "ROTATED 200 MTLS_OK:sandbox-mtls-client-v2:/allowed/rotated" in rot_out, rot_out
+    assert "V2_LEAKED" not in rot_out, rot_out
+    assert "V2_PROTECTED" in rot_out, rot_out
 
 
 # Module guard so the helpers don't trigger lint warnings about

@@ -232,6 +232,7 @@ def _apply_host_credential_sources(spec: AgentSpec) -> None:
                     ca_file=source.ca_file,
                     allowed_cidrs=effective_cidrs,
                     identity=entry.identity,
+                    enforce_destination_policy=True,
                 )
             )
         sandbox.credential_proxy.mtls = resolved_entries
