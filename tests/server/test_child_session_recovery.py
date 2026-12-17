@@ -200,9 +200,10 @@ async def test_interrupted_child_refused_at_recovery_fails_to_its_parent(
 ) -> None:
     """An interrupted child whose sub-agent was removed ends failed, not left waiting.
 
-    The runner refuses to resume it, so recovery records the refusal as the
-    child's terminal result and tells the parent's runner, which would
-    otherwise restore the parent's work as still waiting on the child.
+    The runner refuses to resume it, so recovery tells the parent's runner,
+    whose work entry for the child would otherwise stay open, and only then
+    records the child's terminal failure. A lost first notification keeps the
+    child interrupted, so the next recovery delivers it again.
     """
     from omnigent.server.routes._sessions.common import _session_status_cache
     from omnigent.server.routes._sessions.helpers import _last_task_error_from_labels
@@ -211,11 +212,12 @@ async def test_interrupted_child_refused_at_recovery_fails_to_its_parent(
     interrupted = child()
     events = []
     inits = []
+    runner_accepts_edges = False
 
     def respond(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/events"):
             events.append((request.url.path, json.loads(request.content)))
-            return httpx.Response(200, json={"status": "accepted"})
+            return httpx.Response(200 if runner_accepts_edges else 503)
         inits.append(json.loads(request.content)["session_id"])
         return httpx.Response(
             410, json={"error": "sub_agent_unresolved", "detail": _UNRESOLVED_DETAIL}
@@ -225,16 +227,23 @@ async def test_interrupted_child_refused_at_recovery_fails_to_its_parent(
         transport=httpx.MockTransport(respond), base_url="http://runner"
     ) as client:
         await restore_active_children(parent, client, store, initializer)
-        # A later reconnect finds the child already failed: no init, no second delivery.
+        # The runner never took the edge: nothing is recorded as delivered.
+        assert len(events) == 1
+        assert _session_status_cache.get(interrupted.id) != "failed"
+        assert _last_task_error_from_labels(store.get_conversation(interrupted.id).labels) is None
+
+        runner_accepts_edges = True
+        await restore_active_children(parent, client, store, initializer)
+        # Delivered: a later reconnect neither re-initializes the child nor tells it again.
         await restore_active_children(parent, client, store, initializer)
 
-    assert inits == [interrupted.id]
-
-    [(path, edge)] = events
-    assert path == f"/v1/sessions/{interrupted.id}/events"
-    assert edge["type"] == "external_session_status"
-    assert edge["data"]["status"] == "failed"
-    assert edge["data"]["output"] == _UNRESOLVED_DETAIL
+    assert inits == [interrupted.id, interrupted.id]
+    assert len(events) == 2
+    for path, edge in events:
+        assert path == f"/v1/sessions/{interrupted.id}/events"
+        assert edge["type"] == "external_session_status"
+        assert edge["data"]["status"] == "failed"
+        assert edge["data"]["output"] == _UNRESOLVED_DETAIL
     assert _session_status_cache.get(interrupted.id) == "failed"
     row = store.get_conversation(interrupted.id)
     error = _last_task_error_from_labels(row.labels)

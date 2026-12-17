@@ -103,8 +103,10 @@ async def _fail_unresolved_child(
     End an interrupted child's outstanding turn as ``sub_agent_unresolved``.
 
     The runner refuses to resume a child whose sub-agent is no longer
-    declared. Without a terminal result its parent would restore the work
-    as still waiting, with nothing left to finish it.
+    declared. Without a terminal result its parent's work for the child
+    would stay open. The runner is told first; the failure is recorded only
+    once it acknowledges, so a lost notification leaves the child
+    interrupted and the next recovery delivers it again.
 
     :param child: The interrupted child the runner refused to initialize.
     :param client: The runner the child was just bound to; it holds the
@@ -124,13 +126,9 @@ async def _fail_unresolved_child(
     from omnigent.server.schemas import ErrorDetail
     from omnigent.server.subagent_activity import record_subagent_activity
 
-    detail = ErrorDetail(code=error.code, message=error.message)
-    turn_id = _session_active_response_cache.get(child.id)
-    _publish_status(child.id, "failed", detail, failure_origin="sub_agent_unresolved")
-    await record_subagent_activity(child.id, "returned", store, turn_id=turn_id, status="failed")
-    await _persist_session_status_error_labels(child.id, detail, store, owner_runner_id=runner_id)
     # The same edge a failed child boot sends: the runner marks the parent's
-    # work terminal with this message and wakes the parent.
+    # work terminal with this message and wakes the parent. A delivered
+    # terminal status is final there, so a repeat after a lost reply is harmless.
     try:
         response = await client.post(
             f"/v1/sessions/{child.id}/events",
@@ -142,13 +140,18 @@ async def _fail_unresolved_child(
         )
         response.raise_for_status()
     except (httpx.HTTPError, ConnectionError):
-        # The persisted failure still reaches the parent on its next recovery scan.
         _logger.warning(
-            "Refused child %s failed, and its parent's runner wasn't told",
+            "Refused child %s stays interrupted: its parent's runner wasn't told",
             child.id,
             exc_info=True,
             extra={"session_id": child.id},
         )
+        return
+    detail = ErrorDetail(code=error.code, message=error.message)
+    turn_id = _session_active_response_cache.get(child.id)
+    _publish_status(child.id, "failed", detail, failure_origin="sub_agent_unresolved")
+    await record_subagent_activity(child.id, "returned", store, turn_id=turn_id, status="failed")
+    await _persist_session_status_error_labels(child.id, detail, store, owner_runner_id=runner_id)
 
 
 def _interrupted(conv: Conversation) -> bool:
