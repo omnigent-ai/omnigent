@@ -99,6 +99,16 @@ _PI_FALLBACK_FAMILIES = (ANTHROPIC_FAMILY, OPENAI_FAMILY)
 # default, skipping the non-pi kinds (see :func:`default_provider_for_harness`).
 PI_SURFACE = "pi"
 
+# The omp harness's *default scope*. omp (oh-my-pi) speaks pi's RPC protocol,
+# so it consumes the same anthropic/openai families pi does — but it gets its
+# OWN scope name so a deployment can default omp independently of pi, and so
+# omp never silently inherits pi's resolution. An explicit omp default wins;
+# otherwise omp falls back to the anthropic then openai family default with the
+# same non-pi-kind skips as pi (see :func:`default_provider_for_harness`). A
+# ``subscription`` (a CLI login, unusable outside its own CLI) and ``bedrock``
+# can never drive omp, mirroring pi.
+OMP_SURFACE = "omp"
+
 # Accepted ``wire_api`` values. ``responses`` is the OpenAI Responses API;
 # ``chat`` is Chat Completions. Only meaningful for the ``openai`` family
 # (the ``anthropic`` family always speaks the Messages API).
@@ -910,7 +920,10 @@ def _parse_default_families(
     # "pi"]`` at parse time (parity with how a subscription's pi scope is
     # rejected), rather than failing loudly only at pi launch.
     pi_ok = pi_capable and (bool(served & frozenset(_PI_FALLBACK_FAMILIES)) or not served)
-    allowed = served | {PI_SURFACE} if pi_ok else served
+    # The omp scope is claimable on any pi-capable provider (omp rides the same
+    # family fallback for credentials but defaults through its own scope), while
+    # a gemini-only provider stays rejected for both pi and omp.
+    allowed = served | {PI_SURFACE, OMP_SURFACE} if pi_ok else served
     invalid = requested - allowed
     if invalid:
         raise OmnigentError(
@@ -937,10 +950,14 @@ def _default_raw_value(default_families: frozenset[str], served: set[str]) -> ob
     if not default_families:
         return None
     # ``True`` round-trips as "all model families served" and never claims
-    # the pi scope (see _parse_default_families), so a default set that
-    # includes pi must stay explicit — rendering it as ``True`` would drop
-    # the pi scope on the next parse.
-    if PI_SURFACE not in default_families and default_families == frozenset(served) - {PI_SURFACE}:
+    # the pi or omp scope (see _parse_default_families), so a default set
+    # that includes pi or omp must stay explicit — rendering it as ``True``
+    # would drop the pi/omp scope on the next parse.
+    if (
+        PI_SURFACE not in default_families
+        and OMP_SURFACE not in default_families
+        and default_families == frozenset(served) - {PI_SURFACE, OMP_SURFACE}
+    ):
         return True
     if len(default_families) == 1:
         return next(iter(default_families))
@@ -1317,7 +1334,10 @@ def provider_families(entry: ProviderEntry) -> frozenset[str]:
         # Granting pi here would let the add flow auto-default pi to a gemini key
         # and let set_default_provider accept a pi scope for it, both of which
         # break pi launch. A multi-family key keeps pi via its anthropic/openai
-        # family.
+        # family. omp is NOT added here: omp rides the same family fallback for
+        # credentials (it speaks pi's protocol) but defaults through its own
+        # explicit omp scope (see :func:`default_provider_for_harness`), so a
+        # provider never auto-claims the omp scope the way it claims pi's.
         if served & frozenset(_PI_FALLBACK_FAMILIES):
             return served | {PI_SURFACE}
         return served
@@ -1436,6 +1456,13 @@ def default_provider_for_harness(config: dict[str, object], harness: str) -> Pro
     family = _HARNESS_FAMILY.get(harness)
     if family is not None:
         return get_default_provider(config, family)
+    # The omp harness has its own scope: an explicit omp default is
+    # authoritative, so a deployment can default omp independently of pi
+    # (omp speaks pi's RPC protocol but is a distinct harness).
+    if harness in ("omp", "omp-native", "native-omp"):
+        explicit_omp = get_default_provider(config, OMP_SURFACE)
+        if explicit_omp is not None:
+            return explicit_omp
     # Unmapped (e.g. pi): an explicit pi-scope default is authoritative.
     explicit = get_default_provider(config, PI_SURFACE)
     if explicit is not None:
