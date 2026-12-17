@@ -821,20 +821,33 @@ function FileViewerBody({
   const selectionRef = useRef(activeSelection);
   selectionRef.current = activeSelection;
   const pendingCommentEdits = useRef(new Set<string>());
+  // Only a successful final page can rule out an edit's comment. Keep its draft either way.
+  const completeComments =
+    commentsQuery.isSuccess &&
+    commentsQuery.fetchStatus === "idle" &&
+    projectPaging?.hasMore === false
+      ? commentsQuery.data
+      : undefined;
   useLayoutEffect(() => {
     const reader = project?.pendingComment;
     if (!reader) return;
     const fileId = project?.file.id;
-    reader.current = (targetFileId) =>
-      Boolean(
+    reader.current = (targetFileId) => {
+      if (
         pendingCommentEdits.current.size ||
-        Object.values(savedDraftRef.current?.edits ?? {}).some((body) => body.trim()) ||
-        (targetFileId !== fileId && pendingBodyRef.current.trim()),
-      );
+        (targetFileId !== fileId && pendingBodyRef.current.trim())
+      )
+        return true;
+      const edits = savedDraftRef.current?.edits;
+      if (!edits) return false;
+      return completeComments
+        ? completeComments.some(({ id }) => edits[id]?.trim())
+        : Object.values(edits).some((body) => body.trim());
+    };
     return () => {
       reader.current = null;
     };
-  }, [project?.pendingComment, project?.file.id]);
+  }, [project?.pendingComment, project?.file.id, completeComments]);
   const [projectEdit, setProjectEdit] = useState<ProjectDocumentSource | null>(null);
   const [isEditorDirty, setIsEditorDirty] = useState(false);
   // Acceptance clears this synchronously before entering another navigation guard.

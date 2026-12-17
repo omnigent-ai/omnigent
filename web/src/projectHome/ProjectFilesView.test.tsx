@@ -1328,6 +1328,9 @@ describe("Factory files", () => {
         if (request.method !== "GET" || !request.url.pathname.endsWith("/files/file/comments"))
           return undefined;
         const cursor = request.url.searchParams.get("after");
+        if (state.commentStatus !== 200) return undefined;
+        if (cursor === "empty" && !state.comments.some((item) => item.id === "linked"))
+          return json(page(state.comments.slice(2)));
         if (cursor === "empty" && failContinuation) {
           failContinuation = false;
           return json({ error: { code: "unavailable", message: "Comments offline" } }, 500);
@@ -1482,11 +1485,14 @@ describe("Factory files", () => {
       // Separate opens land in the viewer, not the raw content download.
       const viewerLink = (id: string, query = "") =>
         `${window.location.origin}${deploymentBase}${prefix}/projects/project?projectId=project&artifact=${id}${query}`;
+      const expectGuardedLink = async () => {
+        fireEvent.click(await preview().findByRole("link", { name: "Related notes" }));
+        await waitFor(() => expect(opened.at(-1)).toBe(viewerLink("other")));
+        opened.pop();
+        expect(screen.getByTestId("url")).toHaveTextContent("artifact=file");
+      };
       // A different-file link must not unmount an unsent body and its original anchor.
-      fireEvent.click(await preview().findByRole("link", { name: "Related notes" }));
-      await waitFor(() => expect(opened.at(-1)).toBe(viewerLink("other")));
-      opened.pop();
-      expect(screen.getByTestId("url")).toHaveTextContent("artifact=file");
+      await expectGuardedLink();
       expect(comments().getByLabelText("File comment")).toHaveValue(
         "Keep the original link excerpt",
       );
@@ -1511,10 +1517,7 @@ describe("Factory files", () => {
         mount(viewerTree, client, ["/?artifact=file"]);
         await waitFor(() => comments().getByLabelText("File comment"));
       }
-      fireEvent.click(await preview().findByRole("link", { name: "Related notes" }));
-      await waitFor(() => expect(opened.at(-1)).toBe(viewerLink("other")));
-      opened.pop();
-      expect(screen.getByTestId("url")).toHaveTextContent("artifact=file");
+      await expectGuardedLink();
       if (canonical) fireEvent.click(comments().getByRole("button", { name: /^Resolved/ }));
       expect(comments().getByLabelText("Edit file comment")).toHaveValue(
         "Keep this unsaved review edit",
@@ -1555,13 +1558,50 @@ describe("Factory files", () => {
           );
           expect(screen.getAllByRole("dialog")).toHaveLength(1);
           expect(opened).toHaveLength(before);
+        };
+        const returnToRelated = async () => {
+          const before = opened.length;
           fireEvent.click(await preview().findByRole("link", { name: "Related notes" }));
+          expect(opened).toHaveLength(before);
           expect(
             await waitFor(() => preview().getByRole("heading", { name: "Related document" })),
           ).toBeInTheDocument();
+          expect(screen.getByTestId("url")).toHaveTextContent("artifact=other");
         };
         await followCopied("Copied review");
+        await returnToRelated();
         await followCopied("Origin-relative review");
+        if (canonical) {
+          const card = comments().getByText("Linked review").closest(".rounded-lg")!;
+          fireEvent.click(
+            within(card as HTMLElement).getByRole("button", { name: "Edit comment" }),
+          );
+          fill("Edit file comment", "Keep after remote deletion");
+          cleanup();
+          const originalComments = state.comments;
+          state.comments = originalComments.filter((item) => item.id !== "linked");
+          state.commentStatus = 500;
+          mount(viewerTree, undefined, ["/?artifact=file"]);
+          const retry = await screen.findByRole("button", { name: "Retry comments" });
+          await expectGuardedLink();
+          state.commentStatus = 200;
+          fireEvent.click(retry);
+          const more = await screen.findByRole("button", { name: "Load more comments" });
+          await expectGuardedLink();
+          fireEvent.click(more);
+          await waitFor(() => expect(more).not.toBeInTheDocument());
+          await returnToRelated();
+
+          // The next complete response restores the comment. Check the guard with its card unmounted.
+          state.comments = originalComments;
+          state.onRequest = undefined;
+          fireEvent.click(await preview().findByRole("link", { name: "Copied review" }));
+          expect(await screen.findByLabelText("Edit file comment")).toHaveValue(
+            "Keep after remote deletion",
+          );
+          fireEvent.click(comments().getByRole("button", { name: /^Open/ }));
+          await expectGuardedLink();
+        } else await returnToRelated();
       }
       expect(paths).toEqual([]);
     },
