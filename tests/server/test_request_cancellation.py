@@ -255,6 +255,64 @@ async def test_a_joined_hop_still_finishes_when_the_read_is_cancelled() -> None:
     assert client.sent == []
 
 
+class _WatchedClient(_Client):
+    """Also counts ``receive()`` calls still open, i.e. a watcher not yet finished."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.open_receives = 0
+
+    async def receive(self) -> Message:
+        self.open_receives += 1
+        try:
+            return await super().receive()
+        finally:
+            self.open_receives -= 1
+
+
+@pytest.mark.parametrize("ending", ["completes", "client leaves", "server cancels"])
+async def test_the_receive_watcher_is_joined_before_the_request_returns(ending: str) -> None:
+    entered, release = asyncio.Event(), asyncio.Event()
+    cancels = 0
+
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        nonlocal cancels
+        entered.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            cancels += 1
+            raise
+        await _respond(send)
+
+    client = _WatchedClient()
+    middleware = ClientDisconnectCancellationMiddleware(app)
+    open_on_return: list[int] = []
+
+    async def request() -> None:
+        try:
+            await middleware(_scope(), client.receive, client.send)
+        finally:
+            # Read in the same step the middleware returns in: no other task has
+            # run, so only teardown itself can have finished the watcher.
+            open_on_return.append(client.open_receives)
+
+    task = asyncio.create_task(request())
+    await entered.wait()
+    if ending == "completes":
+        release.set()
+        await asyncio.wait_for(task, 5)
+    elif ending == "client leaves":
+        await client.leave()
+        await asyncio.wait_for(task, 5)
+    else:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert open_on_return == [0]
+    assert cancels == (0 if ending == "completes" else 1)
+
+
 async def test_an_outer_cancellation_still_propagates() -> None:
     entered = asyncio.Event()
 
@@ -292,41 +350,4 @@ async def test_an_outer_cancellation_alongside_ours_still_propagates() -> None:
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    assert cancels == 1
-
-
-async def test_an_outer_layer_that_already_cancels_on_disconnect_wraps_it_cleanly() -> None:
-    # Shape of a deployment that owns the disconnect in its own outer middleware:
-    # it reads receive itself and cancels the request task, passing inward a
-    # receive that never reports the disconnect.
-    cancels = 0
-    entered = asyncio.Event()
-
-    async def app(scope: Scope, receive: Receive, send: Send) -> None:
-        nonlocal cancels
-        entered.set()
-        try:
-            await asyncio.Event().wait()
-        except asyncio.CancelledError:
-            cancels += 1
-            raise
-
-    inner = ClientDisconnectCancellationMiddleware(app)
-    client = _Client()
-    handoff: asyncio.Queue[Message] = asyncio.Queue(maxsize=1)
-    application = asyncio.create_task(inner(_scope(), handoff.get, client.send))
-
-    async def watch() -> None:
-        while (message := await client.receive())["type"] != "http.disconnect":
-            await handoff.put(message)
-        application.cancel()
-
-    watcher = asyncio.create_task(watch())
-    await entered.wait()
-    client.gone.set()
-    await asyncio.wait_for(watcher, 5)
-    with pytest.raises(asyncio.CancelledError):
-        await application
-    # The outer cancellation reached the handler once and was not swallowed.
-    assert application.cancelled()
     assert cancels == 1

@@ -40,7 +40,10 @@ from omnigent.server.feature_flags import DeploymentGate, deployment_gate_enable
 
 _GATE_NAME = "cancel_abandoned_reads"
 # GET routes whose handlers are safe to stop at any await. They read and probe; a
-# credential refresh they can reach owns its lifetime (await_joined).
+# credential refresh they can reach owns its lifetime (await_joined), and the
+# best-effort repairs they make may be skipped and recur on the next read. The
+# one-session pattern also matches the literal ``/v1/sessions/projects``, a listing
+# that only reads.
 CANCELLABLE_READ_ROUTES: tuple[re.Pattern[str], ...] = tuple(
     re.compile(pattern)
     for pattern in (
@@ -55,6 +58,19 @@ _DISCONNECT: Message = {"type": "http.disconnect"}
 def _retrieve(task: asyncio.Task[None]) -> None:
     if not task.cancelled():
         task.exception()
+
+
+async def _join(watcher: asyncio.Task[None]) -> None:
+    """Stop the receive watcher and wait for it, keeping a cancellation of the caller."""
+    watcher.cancel()
+    cancelled = False
+    while not watcher.done():
+        try:
+            await asyncio.wait((watcher,))
+        except asyncio.CancelledError:
+            cancelled = True
+    if cancelled:
+        raise asyncio.CancelledError
 
 
 class ClientDisconnectCancellationMiddleware:
@@ -147,4 +163,4 @@ class ClientDisconnectCancellationMiddleware:
                 request_task.uncancel()
         finally:
             finished = True
-            watcher.cancel()
+            await _join(watcher)
