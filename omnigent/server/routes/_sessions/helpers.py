@@ -11086,11 +11086,6 @@ def _build_actor(user_id: str | None) -> dict[str, str] | None:
 # Tool calls whose forwarded session cwd reaches the policies, for worktree_guard.
 CWD_PLACED_TOOLS = frozenset({"apply_patch", "write_text_file"})
 
-# Tool-argument strings at or under this many characters are decoded on the request
-# path; larger ones ride through as ``{"input": ...}`` text so one C parse can't
-# hold the event loop. Free-form patch text fails decoding immediately regardless.
-_TOOL_ARGUMENT_DECODE_MAX_CHARS = 64 * 1024
-
 
 def _build_evaluation_context(
     phase: Phase,
@@ -11145,14 +11140,14 @@ def _build_evaluation_context(
         # String arguments are kept, so a freeform tool's input (Codex's apply_patch
         # text) still reaches the policies, with the forwarded session cwd.
         args = raw_args if isinstance(raw_args, dict) else {}
-        if isinstance(raw_args, str) and len(raw_args) <= _TOOL_ARGUMENT_DECODE_MAX_CHARS:
+        # The argument is part of a body this route already parsed, so decoding it
+        # costs no more than that parse did.
+        if isinstance(raw_args, str):
             try:
                 decoded = json.loads(raw_args)
             except (ValueError, RecursionError):
                 decoded = None
             args = decoded if isinstance(decoded, dict) else {"input": raw_args}
-        elif isinstance(raw_args, str):
-            args = {"input": raw_args}
         tool_call_content: dict[str, Any] = {"name": tool_name, "arguments": args}
         raw_cwd = structured_data.get("cwd")
         # Only the write tools whose absolute paths worktree_guard places get it, so

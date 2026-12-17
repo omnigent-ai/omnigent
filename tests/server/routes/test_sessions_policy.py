@@ -1078,7 +1078,7 @@ def test_build_evaluation_context_tool_result_drops_other_flags(flag: object) ->
     assert ctx.content == {"result": "ok"}
 
 
-# Valid JSON under the decode size limit, nested deeper than the decoder's recursion limit.
+# Valid JSON nested deeper than the decoder's recursion limit.
 _DEEPLY_NESTED_ARGUMENTS = '{"path": ' + "[" * 10_000 + "]" * 10_000 + "}"
 
 
@@ -1105,14 +1105,10 @@ def test_build_evaluation_context_decodes_small_string_arguments(
     assert ctx.content["arguments"] == expected
 
 
-def test_build_evaluation_context_leaves_an_oversized_argument_string_undecoded() -> None:
-    """A giant argument string is never parsed on the request path.
-
-    Decoding it would spend an unbounded C parse on the event loop; the
-    policies still see the whole text as ``{"input": ...}``.
-    """
-    oversized = '{"command": "' + "x" * 256 * 1024 + '"}'
+def test_build_evaluation_context_decodes_a_large_argument_string() -> None:
+    large_command = "x" * 256 * 1024
+    encoded = '{"command": "' + large_command + '"}'
     ctx = _build_evaluation_context(
-        Phase.TOOL_CALL, {"name": "sys_os_shell", "arguments": oversized}, {}
+        Phase.TOOL_CALL, {"name": "sys_os_shell", "arguments": encoded}, {}
     )
-    assert ctx.content["arguments"] == {"input": oversized}
+    assert ctx.content["arguments"] == {"command": large_command}
