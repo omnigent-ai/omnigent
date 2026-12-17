@@ -7,7 +7,9 @@ routes on a FastAPI app with OIDC auth enabled. Only the external IdP
 
 from __future__ import annotations
 
+import asyncio
 import tempfile
+import threading
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import parse_qs, urlencode, urlparse
@@ -18,6 +20,7 @@ import pytest
 
 from omnigent.server.admin_list import AdminList
 from omnigent.server.auth import UnifiedAuthProvider
+from omnigent.server.device_grant_store import DeviceGrantStore, hash_secret
 from omnigent.server.oidc import OIDCConfig, derive_code_challenge
 from omnigent.server.routes import auth as auth_routes
 from omnigent.server.routes.auth import create_auth_router
@@ -27,6 +30,8 @@ pytestmark = pytest.mark.asyncio
 _TEST_SECRET = b"n" * 32
 _REDIRECT = "http://127.0.0.1:53682/callback"
 _IOS_REDIRECT = "ai.omnigent.ios:/oauth/callback"
+_ANDROID_REDIRECT = "ai.omnigent.android:/oauth/callback"
+_APP_REDIRECTS = [_IOS_REDIRECT, _ANDROID_REDIRECT]
 _VERIFIER = "v" * 64
 _NATIVE_STATE = "desktop-state-123"
 
@@ -131,11 +136,11 @@ def _loopback_query(resp: httpx.Response) -> dict[str, str]:
     return {k: v[0] for k, v in parse_qs(location.query).items()}
 
 
-def _ios_query(resp: httpx.Response) -> dict[str, str]:
-    """Assert ``resp`` redirects to the iOS app scheme and return its query."""
+def _app_query(resp: httpx.Response, redirect: str) -> dict[str, str]:
+    """Assert ``resp`` redirects to the app ``redirect`` and return its query."""
     assert resp.status_code == 302
     base, _, query = resp.headers["location"].partition("?")
-    assert base == _IOS_REDIRECT
+    assert base == redirect
     return {k: v[0] for k, v in parse_qs(query).items()}
 
 
@@ -147,20 +152,35 @@ def _client(transport: httpx.ASGITransport) -> httpx.AsyncClient:
     return httpx.AsyncClient(transport=transport, base_url="http://test", follow_redirects=False)
 
 
-async def test_native_sign_in_delivers_code_and_exchanges_for_session() -> None:
-    """The full loopback flow ends with a session token, and the browser gets none."""
-    grant_store = MagicMock()
-    with patch.object(auth_routes, "issue_login_grant", return_value="refresh-abc") as issue:
-        async with _client(_transport(device_grant_store=grant_store)) as client:
-            idp_state, state_cookie = await _start(client)
-            callback = await _callback(client, idp_state, state_cookie)
-            query = _loopback_query(callback)
-            assert query["state"] == _NATIVE_STATE
-            assert "ap_session" not in callback.cookies
+async def test_native_sign_in_delivers_code_and_exchanges_for_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The full loopback flow ends with a session token, and issues the grant off-loop."""
+    grant_store = DeviceGrantStore(f"sqlite:///{tmp_path}/grants.db")
+    loop_thread = threading.get_ident()
+    grant_calls: list[tuple[int, bool]] = []
+    original_create = grant_store.create_redeemed_grant
 
-            resp = await _exchange(
-                client, code=query["code"], code_verifier=_VERIFIER, redirect_uri=_REDIRECT
-            )
+    def _recording_create(*args: object, **kwargs: object) -> object:
+        try:
+            asyncio.get_running_loop()
+            on_loop = True
+        except RuntimeError:
+            on_loop = False
+        grant_calls.append((threading.get_ident(), on_loop))
+        return original_create(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(grant_store, "create_redeemed_grant", _recording_create)
+    async with _client(_transport(device_grant_store=grant_store)) as client:
+        idp_state, state_cookie = await _start(client)
+        callback = await _callback(client, idp_state, state_cookie)
+        query = _loopback_query(callback)
+        assert query["state"] == _NATIVE_STATE
+        assert "ap_session" not in callback.cookies
+
+        resp = await _exchange(
+            client, code=query["code"], code_verifier=_VERIFIER, redirect_uri=_REDIRECT
+        )
 
     assert resp.status_code == 200
     assert resp.headers["cache-control"] == "no-store"
@@ -170,9 +190,13 @@ async def test_native_sign_in_delivers_code_and_exchanges_for_session() -> None:
     )
     assert body["user_id"] == "alice@example.com"
     assert body["expires_in"] == 8 * 3600
-    assert body["refresh_token"] == "refresh-abc"
-    issue.assert_called_once()
-    assert issue.call_args.kwargs["user_id"] == "alice@example.com"
+    assert body["refresh_token"]
+    persisted = grant_store.get_by_refresh_hash(hash_secret(body["refresh_token"], _TEST_SECRET))
+    assert persisted is not None
+    assert persisted.user_id == "alice@example.com"
+    assert len(grant_calls) == 1
+    assert grant_calls[0][0] != loop_thread
+    assert grant_calls[0][1] is False
 
 
 async def test_native_token_omits_refresh_without_grant_store() -> None:
@@ -382,20 +406,21 @@ async def test_redirect_query_round_trips() -> None:
     assert resp.headers["location"] == f"{_REDIRECT}?{urlencode({'code': 'a b&c', 'state': 's'})}"
 
 
-async def test_ios_sign_in_delivers_code_to_app_scheme_and_exchanges() -> None:
-    """The iOS app's private-use-scheme redirect runs the same flow as loopback."""
+@pytest.mark.parametrize("redirect", _APP_REDIRECTS)
+async def test_app_sign_in_delivers_code_to_app_scheme_and_exchanges(redirect: str) -> None:
+    """A mobile app's private-use-scheme redirect runs the same flow as loopback."""
     async with _client(_transport()) as client:
-        idp_state, state_cookie = await _start(client, _IOS_REDIRECT)
+        idp_state, state_cookie = await _start(client, redirect)
         state = jwt.decode(state_cookie, _TEST_SECRET, algorithms=["HS256"])
         callback = await _callback(client, idp_state, state_cookie)
-        query = _ios_query(callback)
+        query = _app_query(callback, redirect)
         resp = await _exchange(
-            client, code=query["code"], code_verifier=_VERIFIER, redirect_uri=_IOS_REDIRECT
+            client, code=query["code"], code_verifier=_VERIFIER, redirect_uri=redirect
         )
 
-    assert state["native"]["redirect_uri"] == _IOS_REDIRECT
+    assert state["native"]["redirect_uri"] == redirect
     assert callback.headers["location"] == (
-        f"{_IOS_REDIRECT}?{urlencode({'code': query['code'], 'state': _NATIVE_STATE})}"
+        f"{redirect}?{urlencode({'code': query['code'], 'state': _NATIVE_STATE})}"
     )
     assert "ap_session" not in callback.cookies
     assert resp.status_code == 200
@@ -415,6 +440,12 @@ async def test_ios_sign_in_delivers_code_to_app_scheme_and_exchanges() -> None:
         "AI.OMNIGENT.IOS:/oauth/callback",
         "ai.omnigent.ios:/OAuth/Callback",
         "ai.omnigent.ios.evil:/oauth/callback",
+        "ai.omnigent.android://oauth/callback",
+        "ai.omnigent.android:/oauth/callback/",
+        "ai.omnigent.android:/oauth/callback?x=1",
+        "AI.OMNIGENT.ANDROID:/oauth/callback",
+        "ai.omnigent.android.evil:/oauth/callback",
+        "ai.omnigent.android://mobile-redirect",
         "com.example.evil:/oauth/callback",
         "omnigent://oauth/callback",
         "omnigent:/oauth/callback",
@@ -429,10 +460,11 @@ async def test_login_rejects_near_miss_app_redirects(redirect: str) -> None:
     assert resp.json() == {"error": "Invalid native sign-in parameters"}
 
 
-async def test_ios_callback_reports_admission_denial_to_app_scheme() -> None:
+@pytest.mark.parametrize("redirect", _APP_REDIRECTS)
+async def test_app_callback_reports_admission_denial_to_app_scheme(redirect: str) -> None:
     async with _client(_transport(allowed_domains=frozenset({"corp.example"}))) as client:
-        idp_state, state_cookie = await _start(client, _IOS_REDIRECT)
-        query = _ios_query(await _callback(client, idp_state, state_cookie))
+        idp_state, state_cookie = await _start(client, redirect)
+        query = _app_query(await _callback(client, idp_state, state_cookie), redirect)
 
     assert query["error"] == "access_denied"
     assert (
@@ -448,6 +480,9 @@ async def test_ios_callback_reports_admission_denial_to_app_scheme() -> None:
         (_IOS_REDIRECT, _REDIRECT),
         (_IOS_REDIRECT, "ai.omnigent.ios://oauth/callback"),
         (_REDIRECT, _IOS_REDIRECT),
+        (_ANDROID_REDIRECT, _IOS_REDIRECT),
+        (_IOS_REDIRECT, _ANDROID_REDIRECT),
+        (_ANDROID_REDIRECT, _REDIRECT),
     ],
 )
 async def test_native_exchange_requires_the_exact_redirect_uri(
@@ -456,7 +491,11 @@ async def test_native_exchange_requires_the_exact_redirect_uri(
     async with _client(_transport()) as client:
         idp_state, state_cookie = await _start(client, issued_to)
         callback = await _callback(client, idp_state, state_cookie)
-        query = _ios_query(callback) if issued_to == _IOS_REDIRECT else _loopback_query(callback)
+        query = (
+            _loopback_query(callback)
+            if issued_to == _REDIRECT
+            else _app_query(callback, issued_to)
+        )
         resp = await _exchange(
             client, code=query["code"], code_verifier=_VERIFIER, redirect_uri=exchanged_with
         )

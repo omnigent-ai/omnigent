@@ -4,6 +4,11 @@
 !.github/
 !.github/**
 .github/**/.*/
+# Agent-neutral skills, read by Codex and other agents. Entries in
+# .claude/skills/ may be symlinks to skills here.
+!.agents/
+!.agents/**
+.agents/**/.*/
 
 .venv/
 build/
@@ -45,6 +50,9 @@ omnigent/_build_info.py
 !.claude/
 .claude/*
 !.claude/skills/
+
+# Exception: track .oss-scanner/ (OSS Scanner config) despite the .*/ rule above.
+!.oss-scanner/
 
 # Local helper scripts
 run-ap-chat.sh

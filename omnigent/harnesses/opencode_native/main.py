@@ -9,8 +9,9 @@ the web UI renders the session terminal-first.
 This module also hosts the interactive local ``omnigent opencode`` CLI wrapper
 (:func:`run_opencode_native`, the analog of ``omnigent codex`` / ``omnigent pi``):
 it ensures a local daemon + runner, creates-or-resumes the ``opencode-native-ui``
-session (whose runner auto-creates the ``opencode serve`` + ``opencode attach``
-terminal), and attaches this TTY directly to that runner-owned tmux pane — the
+session (whose runner auto-creates the ``opencode serve`` process and the
+``opencode --server <url> --session <id>`` TUI terminal), and attaches this TTY
+directly to that runner-owned tmux pane — the
 same web-UI takeover path, driven from the CLI. The provider/gateway comes from
 the runner's ambient env / ``omnigent setup`` config (a profile-bound spec routes
 through the Databricks gateway; otherwise OpenAI-/Anthropic-compatible env vars).
@@ -170,8 +171,8 @@ def run_opencode_native(  # pragma: no cover
 
     Mirrors ``omnigent codex`` / ``omnigent pi``: ensure a local daemon + runner,
     create-or-resume the ``opencode-native-ui`` session (the runner auto-creates
-    the ``opencode serve`` + ``opencode attach`` terminal), then attach this TTY
-    to that runner-owned tmux pane.
+    ``opencode serve`` and the ``opencode --server`` TUI terminal), then attach
+    this TTY to that runner-owned tmux pane.
 
     :param server: Resolved Omnigent server URL. ``None`` is an error (the CLI
         must resolve a backend first).
@@ -647,14 +648,11 @@ def _resolve_session_id_for_resume(
         return None
     # Interactive SDK resume picker — exercised manually / via the live host
     # e2e, not unit tests (it opens an OmnigentClient and an arrow-key picker).
-    from omnigent_client import OmnigentClient  # pragma: no cover
-
+    from omnigent.cli_auth import open_sdk_client
     from omnigent.repl._resume_picker import pick_conversation_by_wrapper_label_from_sdk
 
     async def _drive() -> str | None:  # pragma: no cover
-        async with OmnigentClient(
-            base_url=base_url, headers=headers if headers else None
-        ) as client:
+        async with open_sdk_client(base_url, headers=headers if headers else None) as client:
             return await pick_conversation_by_wrapper_label_from_sdk(
                 client, wrapper_value=_WRAPPER_LABEL_VALUE, agent_name=_AGENT_NAME
             )

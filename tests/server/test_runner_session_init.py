@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, Mock
@@ -16,21 +18,32 @@ from omnigent.entities import Conversation, MessageData, NewConversationItem
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.inner.native_attachments import CAP_FILESYSTEM_ATTACHMENTS
 from omnigent.runner.session_init_protocol import (
+    LaunchWindowState,
     build_runner_session_init_payload,
     parse_runner_session_init_envelope,
 )
 from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
 from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
 from omnigent.runner.transports.ws_tunnel.transport import WSTunnelTransport
+from omnigent.runtime import _globals
+from omnigent.runtime.caps import RuntimeCaps
+from omnigent.server.routing_backend import RoutingBackends
 from omnigent.server.runner_session_init import RunnerSessionInitializer
+from omnigent.server.session_instructions import (
+    register_session_instructions_provider,
+    session_init_launch,
+)
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store import (
+    AUTO_COMPACT_WINDOW_LABEL_KEY,
     FORK_CARRY_HISTORY_LABEL_KEY,
     FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
     FORK_SOURCE_LABEL_KEY,
+    PROJECT_IDENTITY_LABEL_KEY,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+from tests.budgets import budget
 
 
 class _Registry:
@@ -53,7 +66,9 @@ class _Client:
         self.calls.append(kwargs["json"])
         self.entered.set()
         await self.release.wait()
-        return httpx.Response(self.status_code, json=self.response_json)
+        return httpx.Response(
+            self.status_code, json=self.response_json, request=httpx.Request("POST", _path)
+        )
 
 
 def _conversation() -> Conversation:
@@ -70,7 +85,17 @@ def _conversation() -> Conversation:
 
 
 @pytest.mark.asyncio
-async def test_initializer_shares_result_for_one_tunnel_generation() -> None:
+async def test_initializer_shares_result_for_one_tunnel_generation(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(
+        "omnigent.server.runner_session_init._read_build_info", lambda: (123.0, "a" * 40)
+    )
+    caplog.set_level(logging.INFO, logger="omnigent.server.runner_session_init")
+    # A routing server, so the envelope's routing answer is the one under test.
+    monkeypatch.setattr(
+        _globals, "_caps", RuntimeCaps(routing_backends=RoutingBackends(local=Mock()))
+    )
     registry = _Registry()
     client = _Client()
     initializer = RunnerSessionInitializer(  # type: ignore[arg-type]
@@ -79,28 +104,81 @@ async def test_initializer_shares_result_for_one_tunnel_generation() -> None:
     )
     conversation = _conversation()
 
-    first = asyncio.create_task(initializer.initialize(conversation, client, timeout=10))  # type: ignore[arg-type]
+    assert not initializer.is_initialized(conversation, client)  # type: ignore[arg-type]
+    first = asyncio.create_task(
+        initializer.initialize(conversation, client, timeout=10, trigger="web_message")  # type: ignore[arg-type]
+    )
     await client.entered.wait()
-    second = asyncio.create_task(initializer.initialize(conversation, client, timeout=10))  # type: ignore[arg-type]
+    assert not initializer.is_initialized(conversation, client)  # type: ignore[arg-type]
+    second = asyncio.create_task(
+        initializer.initialize(conversation, client, timeout=10, trigger="runner_connect")  # type: ignore[arg-type]
+    )
     await asyncio.sleep(0)
     client.release.set()
     first_response, second_response = await asyncio.gather(first, second)
 
     assert first_response is second_response
+    assert initializer.is_initialized(conversation, client)  # type: ignore[arg-type]
     assert len(client.calls) == 1
     assert client.calls[0]["session_init"]["snapshot"]["workspace"] == "/tmp/workspace"
+    assert client.calls[0]["session_init"]["smart_routing_available"] is True
 
     cached = await initializer.initialize(conversation, client, timeout=10)  # type: ignore[arg-type]
     assert cached is first_response
     assert len(client.calls) == 1
+    decisions = [
+        record
+        for record in caplog.records
+        if getattr(record, "event_name", None) == "runner_session_init_decision"
+    ]
+    assert [record.attributes["decision"] for record in decisions] == [
+        "start",
+        "join_in_flight",
+        "reuse_completed",
+    ]
+    assert len({record.attributes["init_attempt_id"] for record in decisions}) == 1
+    assert [record.attributes["init_trigger"] for record in decisions] == [
+        "web_message",
+        "runner_connect",
+        "unspecified",
+    ]
+    for record in decisions:
+        assert record.session_id == conversation.id
+        assert record.attributes["runner_id"] == conversation.runner_id
+        assert record.attributes["runner_generation"] == 1
+        assert record.attributes["server_commit_sha"] == "a" * 40
+    completion = next(
+        record
+        for record in caplog.records
+        if getattr(record, "event_name", None) == "runner_session_initialized"
+    )
+    assert completion.attributes["init_attempt_id"] == decisions[0].attributes["init_attempt_id"]
+    assert completion.attributes["duration_ms"] >= 0
+    assert completion.attributes["init_trigger"] == "web_message"
+    conversation.inference_snapshot = {"runtime_config": {"providers": {}}}
+    assert not initializer.is_initialized(conversation, client)  # type: ignore[arg-type]
+    conversation.inference_snapshot = None
 
     initializer.invalidate_runner("runner_init")
+    assert not initializer.is_initialized(conversation, client)  # type: ignore[arg-type]
     await initializer.initialize(conversation, client, timeout=10)  # type: ignore[arg-type]
     assert len(client.calls) == 2
+    registry.connection = SimpleNamespace(generation=2)
+    assert not initializer.is_initialized(conversation, client)  # type: ignore[arg-type]
+    await initializer.initialize(conversation, client, timeout=10)  # type: ignore[arg-type]
+    assert initializer.is_initialized(conversation, client)  # type: ignore[arg-type]
+    conversation.agent_id = "different_agent"
+    assert not initializer.is_initialized(conversation, client)  # type: ignore[arg-type]
+    conversation.agent_id = "agent_init"
+    conversation.sub_agent_name = "different_child"
+    assert not initializer.is_initialized(conversation, client)  # type: ignore[arg-type]
 
 
 @pytest.mark.asyncio
-async def test_initializer_evicts_rejected_result_for_retry() -> None:
+async def test_initializer_evicts_rejected_result_for_retry(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO, logger="omnigent.server.runner_session_init")
     registry = _Registry()
     client = _Client()
     client.release.set()
@@ -115,7 +193,16 @@ async def test_initializer_evicts_rejected_result_for_retry() -> None:
     second = await initializer.initialize(conversation, client, timeout=10)  # type: ignore[arg-type]
 
     assert first.status_code == second.status_code == 503
+    assert not initializer.is_initialized(conversation, client)  # type: ignore[arg-type]
     assert len(client.calls) == 2
+    failures = [
+        record.attributes
+        for record in caplog.records
+        if getattr(record, "event_name", None) == "runner_session_init_failed"
+    ]
+    assert len(failures) == 2
+    assert len({attrs["init_attempt_id"] for attrs in failures}) == 2
+    assert all(attrs["status_code"] == 503 and attrs["duration_ms"] >= 0 for attrs in failures)
 
 
 @pytest.mark.asyncio
@@ -227,26 +314,107 @@ def test_reconnect_init_envelope_carries_fork_history_directives(db_uri: str) ->
     assert metadata.fork_source_external_id == "src-claude-sid"
 
 
+def test_init_envelope_carries_the_sessions_own_cost(db_uri: str) -> None:
+    """The runner restores a cold-resumed Claude's running cost from the envelope.
+
+    Drives the real store so the value is the one ``session_usage`` persists.
+    """
+    agent_store = SqlAlchemyAgentStore(db_uri)
+    conversation_store = SqlAlchemyConversationStore(db_uri)
+    agent = agent_store.create(generate_agent_id(), "claude-native-ui", "bundle/loc")
+    session = conversation_store.create_conversation(agent_id=agent.id, workspace="/tmp/ws")
+    conversation_store.set_session_usage(session.id, {"total_cost_usd": 1.25})
+    stored = conversation_store.get_conversation(session.id)
+    assert stored is not None
+
+    envelope = parse_runner_session_init_envelope(
+        build_runner_session_init_payload(stored, server_version="0.6.0.dev0")
+    )
+
+    assert envelope is not None
+    assert envelope.snapshot.own_cost_usd == 1.25
+    from omnigent.runner.app import _claude_launch_metadata_from_envelope
+
+    assert _claude_launch_metadata_from_envelope(envelope).resume_cost_usd == 1.25
+
+
+@pytest.mark.parametrize(
+    "session_usage",
+    [{}, {"total_cost_usd": 0}, {"total_cost_usd": 10**400}],
+    ids=["absent", "zero", "overflow"],
+)
+def test_init_envelope_omits_a_cost_it_cannot_restore(session_usage: dict[str, Any]) -> None:
+    """Only a positive cost that fits a float is restored into Claude."""
+    envelope = parse_runner_session_init_envelope(
+        build_runner_session_init_payload(
+            replace(_conversation(), session_usage=session_usage), server_version="0.6.0.dev0"
+        )
+    )
+
+    assert envelope is not None
+    assert envelope.snapshot.own_cost_usd is None
+
+
 @pytest.mark.asyncio
-async def test_recovery_has_own_readiness_and_stable_identity_across_failed_posts() -> None:
+@pytest.mark.parametrize("trigger", ["child_recovery", "host_recovery"])
+async def test_recovery_has_own_readiness_and_stable_identity_across_failed_posts(
+    trigger: str,
+) -> None:
     registry, client = _Registry(), _Client()
     client.release.set()
     initializer = RunnerSessionInitializer(registry, server_version="test")  # type: ignore[arg-type]
     conv = _conversation()
+    prompt = "[System: session resumed]\nCheck the task checkpoint before continuing."
     await initializer.initialize(conv, client, timeout=10)  # type: ignore[arg-type]
     client.status_code = 500
-    await initializer.initialize(conv, client, timeout=10, resume_interrupted_turn=True)  # type: ignore[arg-type]
+    await initializer.initialize(  # type: ignore[arg-type]
+        conv,
+        client,
+        timeout=10,
+        resume_interrupted_turn=True,
+        recovery_prompt=prompt,
+        trigger=trigger,
+    )
     first_id = client.calls[-1]["session_init"]["recovery_id"]
     client.status_code = 201
-    await initializer.initialize(conv, client, timeout=10, resume_interrupted_turn=True)  # type: ignore[arg-type]
+    await initializer.initialize(  # type: ignore[arg-type]
+        conv,
+        client,
+        timeout=10,
+        resume_interrupted_turn=True,
+        recovery_prompt=prompt,
+        trigger=trigger,
+    )
     assert len(client.calls) == 3
     assert first_id and client.calls[-1]["session_init"]["recovery_id"] == first_id
-    await initializer.initialize(conv, client, timeout=10, resume_interrupted_turn=True)  # type: ignore[arg-type]
+    assert all(call["session_init"]["recovery_prompt"] == prompt for call in client.calls[1:])
+    envelope = parse_runner_session_init_envelope(client.calls[-1])
+    assert envelope is not None and envelope.recovery_prompt == prompt
+    assert envelope.require_recovery_admission is (trigger == "host_recovery")
+    assert not client.calls[0]["session_init"]["require_recovery_admission"]
+    await initializer.initialize(  # type: ignore[arg-type]
+        conv,
+        client,
+        timeout=10,
+        resume_interrupted_turn=True,
+        recovery_prompt=prompt,
+        trigger=trigger,
+    )
     assert len(client.calls) == 3
     # A later binding back to this live runner starts a distinct recovery.
     initializer.invalidate_session(conv.id)
-    await initializer.initialize(conv, client, timeout=10, resume_interrupted_turn=True)  # type: ignore[arg-type]
+    assert not initializer.is_initialized(conv, client)  # type: ignore[arg-type]
+    await initializer.initialize(  # type: ignore[arg-type]
+        conv,
+        client,
+        timeout=10,
+        resume_interrupted_turn=True,
+        recovery_prompt=prompt,
+        trigger=trigger,
+    )
     assert client.calls[-1]["session_init"]["recovery_id"] != first_id
+    assert client.calls[-1]["session_init"]["recovery_prompt"] == prompt
+    assert initializer.is_initialized(conv, client)  # type: ignore[arg-type]
 
 
 class _AdvertisedRunner:
@@ -385,7 +553,17 @@ async def test_init_logs_rejection_retry_and_cached_success_once() -> None:
         client.response_json = {"status": "initialized"}
         await initializer.initialize(conversation, client, timeout=1)  # type: ignore[arg-type]
         await initializer.initialize(conversation, client, timeout=1)  # type: ignore[arg-type]
-    events = [row for row in rows if row["event_name"]]
+    decisions = [row for row in rows if row["event_name"] == "runner_session_init_decision"]
+    assert [row["attributes"]["decision"] for row in decisions] == [
+        "start",
+        "start",
+        "reuse_completed",
+    ]
+    events = [
+        row
+        for row in rows
+        if row["event_name"] and row["event_name"] != "runner_session_init_decision"
+    ]
     assert [row["event_name"] for row in events] == [
         "runner_session_init_started",
         "runner_session_init_failed",
@@ -503,7 +681,7 @@ class _Agents:
         self.ids = set(ids)
 
     def get(self, agent_id: str) -> object | None:
-        return object() if agent_id in self.ids else None
+        return SimpleNamespace(bundle_location="bundle/loc") if agent_id in self.ids else None
 
 
 @pytest.mark.asyncio
@@ -527,6 +705,9 @@ async def test_initializer_skips_a_session_whose_agent_was_removed(
     assert client.calls == []
     records = [r for r in caplog.records if r.name == "omnigent.server.runner_session_init"]
     assert [(r.levelname, r.exc_info) for r in records] == [("INFO", None)]
+    assert records[0].event_name == "runner_session_init_decision"
+    assert records[0].attributes["reason"] == "agent_removed"
+    assert records[0].attributes["agent_id"] == conversation.agent_id
 
     present = RunnerSessionInitializer(  # type: ignore[arg-type]
         _Registry(), server_version="test", agent_store=_Agents(conversation.agent_id)
@@ -535,6 +716,36 @@ async def test_initializer_skips_a_session_whose_agent_was_removed(
     assert response.status_code == 201
     assert not is_session_agent_removed(response)
     assert len(client.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_init_carries_the_revision_the_sessions_turns_are_stamped_with() -> None:
+    """The runner compares the first turn's revision with this one, so they must match;
+    without an agent store the field is left out, as an older server leaves it out."""
+    from omnigent.mcp_selection import MCP_SELECTION_PREFIX, mcp_selection_revision
+    from omnigent.runner.session_init_protocol import (
+        SESSION_INIT_PAYLOAD_KEY,
+        parse_runner_session_init_envelope,
+    )
+
+    client = _Client()
+    client.release.set()
+    conversation = replace(_conversation(), labels={MCP_SELECTION_PREFIX + "tracker": "1"})
+    stamped = RunnerSessionInitializer(  # type: ignore[arg-type]
+        _Registry(), server_version="test", agent_store=_Agents(conversation.agent_id)
+    )
+    await stamped.initialize(conversation, client, timeout=1)  # type: ignore[arg-type]
+    unstamped = RunnerSessionInitializer(_Registry(), server_version="test")  # type: ignore[arg-type]
+    await unstamped.initialize(conversation, client, timeout=1)  # type: ignore[arg-type]
+
+    with_revision, without_revision = client.calls
+    assert with_revision[SESSION_INIT_PAYLOAD_KEY]["agent_revision"] == mcp_selection_revision(
+        "bundle/loc", conversation.labels
+    )
+    assert "agent_revision" not in without_revision[SESSION_INIT_PAYLOAD_KEY]
+    # A runner that predates the field ignores it like any other unknown key.
+    with_revision[SESSION_INIT_PAYLOAD_KEY]["field_from_a_newer_server"] = "ignored"
+    assert parse_runner_session_init_envelope(with_revision) is not None
 
 
 @pytest.mark.asyncio
@@ -555,15 +766,60 @@ async def test_callers_arriving_during_the_agent_check_share_one_init() -> None:
 
 
 @pytest.mark.asyncio
+async def test_callers_arriving_during_the_window_lookup_share_one_init() -> None:
+    """A suspended launch-window read must not let a second caller send its own init."""
+    client = _Client()
+    client.release.set()
+    conversation = _conversation()
+    entered = threading.Event()
+    release = threading.Event()
+
+    class SuspendedWindow:
+        def current_instructions(self, _: Conversation) -> str | None:
+            entered.set()
+            release.wait(5)
+            launch = session_init_launch()
+            if launch is not None:
+                launch.state = LaunchWindowState.RESOLVED
+                launch.auto_compact_window = 250_000
+            return None
+
+    unregister = register_session_instructions_provider(SuspendedWindow())
+    try:
+        initializer = RunnerSessionInitializer(  # type: ignore[arg-type]
+            _Registry(), server_version="test", agent_store=_Agents(conversation.agent_id)
+        )
+        first = asyncio.create_task(initializer.initialize(conversation, client, timeout=1))  # type: ignore[arg-type]
+        await asyncio.to_thread(entered.wait, 5)
+        second = asyncio.create_task(initializer.initialize(conversation, client, timeout=1))  # type: ignore[arg-type]
+        await asyncio.sleep(0)
+        release.set()
+        responses = await asyncio.gather(first, second)
+    finally:
+        unregister()
+    assert [response.status_code for response in responses] == [201, 201]
+    assert len(client.calls) == 1
+    labels = client.calls[0]["session_init"]["snapshot"]["labels"]
+    assert labels[AUTO_COMPACT_WINDOW_LABEL_KEY] == "250000"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("invalidate", ["runner", "session"])
 @pytest.mark.parametrize("cancel_caller", [False, True])
+@pytest.mark.parametrize("attempt", ["initialized", "recorded"])
 async def test_retired_initialization_preserves_each_callers_cancellation(
-    invalidate: str, cancel_caller: bool
+    invalidate: str, cancel_caller: bool, attempt: str
 ) -> None:
     registry, client = _Registry(), _Client()
     initializer = RunnerSessionInitializer(registry, server_version="test")  # type: ignore[arg-type]
     conv = _conversation()
-    first = asyncio.create_task(initializer.initialize(conv, client, timeout=10))  # type: ignore[arg-type]
+    if attempt == "initialized":
+        first_attempt = initializer.initialize(conv, client, timeout=10)  # type: ignore[arg-type]
+    else:
+        # A create's own notify, recorded as the tunnel's attempt.
+        send = client.post("/v1/sessions", json={"session_id": conv.id})
+        first_attempt = initializer.record(conv, client, send)  # type: ignore[arg-type]
+    first = asyncio.create_task(first_attempt)
     await client.entered.wait()
     second = asyncio.create_task(initializer.initialize(conv, client, timeout=10))  # type: ignore[arg-type]
     await asyncio.sleep(0)
@@ -674,12 +930,12 @@ async def test_delayed_initialization_cannot_follow_a_replacement_tunnel() -> No
             )
         )
         try:
-            await asyncio.wait_for(entered.wait(), timeout=1)
+            await asyncio.wait_for(entered.wait(), timeout=budget(1))
             new = reg.register("runner_init", AsyncMock(), hello)
             assert new.generation > old.generation
             release.set()
             with pytest.raises(ConnectionError, match="before request was sent"):
-                await asyncio.wait_for(init, timeout=1)
+                await asyncio.wait_for(init, timeout=budget(1))
         finally:
             release.set()
             init.cancel()
@@ -747,3 +1003,26 @@ async def test_init_rejection_level_by_status(status: int, level: str) -> None:
     assert rejected["level"] == level
     assert rejected["attributes"]["response_body"] == "nope"
     assert "finished" not in rejected["message"]
+
+
+def test_a_stale_window_label_never_reaches_the_runner(db_uri: str) -> None:
+    """A fork of a role session, or any stored window label on a plain session, launches
+    with no window: only an identity session's window reaches the runner's snapshot.
+    """
+    agent_store = SqlAlchemyAgentStore(db_uri)
+    conversation_store = SqlAlchemyConversationStore(db_uri)
+    agent = agent_store.create(generate_agent_id(), "claude-native-ui", "bundle/loc")
+    role = conversation_store.create_conversation(agent_id=agent.id, workspace="/tmp/ws")
+    conversation_store.set_labels(
+        role.id, {PROJECT_IDENTITY_LABEL_KEY: "role-id", AUTO_COMPACT_WINDOW_LABEL_KEY: "90000"}
+    )
+    plain = conversation_store.create_conversation(agent_id=agent.id, workspace="/tmp/ws")
+    conversation_store.set_labels(plain.id, {AUTO_COMPACT_WINDOW_LABEL_KEY: "90000"})
+    fork = conversation_store.fork_conversation(role.id)
+
+    for conversation_id in (fork.id, plain.id):
+        conversation = conversation_store.get_conversation(conversation_id)
+        payload = build_runner_session_init_payload(conversation, server_version="0.6.0.dev0")
+        envelope = parse_runner_session_init_envelope(payload)
+        assert envelope is not None
+        assert AUTO_COMPACT_WINDOW_LABEL_KEY not in envelope.snapshot.labels, conversation_id

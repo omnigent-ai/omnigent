@@ -115,6 +115,7 @@ def antigravity_model(
     home = tmp_path / "model-home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(home / ".omnigent"))
     monkeypatch.setattr(
         "omnigent.harnesses.antigravity_native.bridge._BRIDGE_ROOT",
         home / ".omnigent" / "antigravity-native",
@@ -220,6 +221,10 @@ def _create_session(base_url: str, directory: Path) -> str:
                         UI_MODE_LABEL_KEY: UI_MODE_TERMINAL_VALUE,
                     },
                     "workspace": str(directory),
+                    "terminal_launch_args": [
+                        "--settings",
+                        json.dumps({"trustedWorkspaces": [str(directory.resolve())]}),
+                    ],
                 }
             )
         },

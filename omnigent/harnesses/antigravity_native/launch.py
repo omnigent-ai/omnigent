@@ -2,14 +2,12 @@
 
 This module assembles the ``agy`` command-line arguments and environment
 overrides needed to start or resume a native agy session.  It contains only
-pure functions and a frozen dataclass — no live agy calls are made here.
+argument builders and setup credential resolution.
 
 Key design points:
 
-* **Auth inheritance** — agy shares ``~/.gemini`` with the user's interactive
-  login; no credential seeding is required.  :func:`resolve_native_antigravity_launch`
-  verifies (informational only) that a credential exists but always returns
-  ``subscription`` mode regardless.
+* **Authentication** — an Omnigent Gemini provider selects the API key and
+  endpoint together. Otherwise agy inherits the user's existing login.
 
 * **Per-session identity is discovered, not assigned** — agy mints its own UUID
   conversation and ignores the ``ANTIGRAVITY_CONVERSATION_ID`` env var
@@ -38,11 +36,14 @@ Key design points:
 from __future__ import annotations
 
 import logging
+import os
 import secrets
 import shutil
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.onboarding.gemini_auth import gemini_auth_has_credential
 
 _logger = logging.getLogger(__name__)
@@ -66,6 +67,185 @@ _AGY_INSTALL_HINT = (
     "  curl -fsSL https://antigravity.google/cli/install.sh | bash\n"
     "Then restart your shell so ~/.local/bin is on PATH."
 )
+
+
+# agy takes its local RPC token only as ``--csrf_token`` on its command line, which
+# another local account can read from /proc unless /proc is mounted with hidepid.
+# Set this to 1 to refuse to launch agy on such a host, or on one whose /proc state
+# can't be verified; unset, a known exposure proceeds and is logged.
+REQUIRE_HIDEPID_ENV_VAR = "OMNIGENT_ANTIGRAVITY_REQUIRE_HIDEPID"
+# hidepid values that hide other users' /proc/<pid>/cmdline (proc(5)).
+_HIDEPID_PROTECTED_VALUES = frozenset({"1", "2", "4", "noaccess", "invisible", "ptraceable"})
+_PROC_MOUNTINFO = Path("/proc/self/mountinfo")
+_PROC_ROOT = Path("/proc")
+
+
+def _proc_mount_options(mountinfo: Path | None = None) -> dict[str, str] | None:
+    """
+    Mount options of the /proc mount in ``mountinfo``, the least protective if stacked.
+
+    :param mountinfo: The mountinfo file to read; ``None`` reads this process's.
+    :returns: The options, e.g. ``{"hidepid": "invisible", "gid": "0"}``, or ``None``
+        when the file can't be read or lists no /proc mount.
+    """
+    try:
+        # Mount paths are not guaranteed to be UTF-8, and a decode error here would
+        # break every launch, so undecodable bytes are carried through unchanged.
+        text = (mountinfo or _PROC_MOUNTINFO).read_text(errors="surrogateescape")
+    except OSError:
+        return None
+    records: list[dict[str, str]] = []
+    for line in text.splitlines():
+        mount_fields, separator, fs_fields = line.partition(" - ")
+        mount_parts = mount_fields.split()
+        fs_parts = fs_fields.split()
+        if not separator or len(mount_parts) < 5 or len(fs_parts) < 3:
+            continue
+        if mount_parts[4] != "/proc" or fs_parts[0] != "proc":
+            continue
+        options: dict[str, str] = {}
+        for option in fs_parts[2].split(","):
+            if option:
+                key, _, value = option.partition("=")
+                options[key] = value
+        records.append(options)
+    # Stacked /proc mounts don't say which one path lookup sees, so the least
+    # protective of them is reported.
+    for options in records:
+        if not _options_hide_other_users_cmdlines(options):
+            return options
+    return records[0] if records else None
+
+
+def _options_hide_other_users_cmdlines(options: dict[str, str]) -> bool:
+    """Whether one /proc mount's options hide other users' command lines."""
+    # Members of a non-root gid= group read other users' cmdlines as though hidepid
+    # were off, so hidepid alone does not hide the token from them.
+    if options.get("gid", "0") != "0":
+        return False
+    return options.get("hidepid", "0") in _HIDEPID_PROTECTED_VALUES
+
+
+def proc_hides_other_users_cmdlines(mountinfo: Path | None = None) -> bool | None:
+    """
+    Whether /proc hides other users' process command lines on this Linux host.
+
+    :param mountinfo: The mountinfo file to read, e.g. ``Path("/proc/self/mountinfo")``;
+        ``None`` reads this process's.
+    :returns: ``True`` when the /proc mount sets a protecting ``hidepid`` and no
+        non-root ``gid`` group, ``False`` when it does not, ``None`` when it can't be
+        told (no /proc mount listed or the file can't be read).
+    """
+    options = _proc_mount_options(mountinfo)
+    if options is None:
+        return None
+    return _options_hide_other_users_cmdlines(options)
+
+
+def _current_uid() -> int:
+    return os.getuid()
+
+
+def _other_users_cmdline_readable() -> bool:
+    """
+    Whether this user can read the command line of a process owned by another account.
+
+    Used when the /proc mount can't be checked: if another account's cmdline is readable
+    here, hidepid is not hiding it from us, so it is not hiding agy's token from them
+    either. Unreadable cmdlines (hidden, or the process is gone) count as protected.
+    """
+    uid = _current_uid()
+    try:
+        pids = [entry for entry in os.listdir(_PROC_ROOT) if entry.isdigit()]
+    except OSError:
+        return False
+    for pid in pids:
+        cmdline = _PROC_ROOT / pid / "cmdline"
+        try:
+            if cmdline.stat().st_uid == uid:
+                continue
+            cmdline.read_bytes()
+        except OSError:
+            continue
+        return True
+    return False
+
+
+# Why other local accounts can read agy's token, keyed by the refusal message's cause.
+_EXPOSED_GID = "gid"
+_EXPOSED_NO_HIDEPID = "no_hidepid"
+_EXPOSED_PROBE = "probe"
+_EXPOSURE_MESSAGES = {
+    _EXPOSED_GID: (
+        "Remove gid= from the /proc mount, which lets that group read other accounts' command "
+        f"lines. Or unset {REQUIRE_HIDEPID_ENV_VAR}; it takes effect after a host-daemon restart."
+    ),
+    _EXPOSED_NO_HIDEPID: (
+        "Mount /proc with hidepid=invisible: it is mounted without hidepid, so other accounts "
+        f"can read agy's token. Or unset {REQUIRE_HIDEPID_ENV_VAR}; it takes effect after a "
+        "host-daemon restart."
+    ),
+    _EXPOSED_PROBE: (
+        "Mount /proc with hidepid=invisible: other accounts' command lines are readable here. "
+        f"Or unset {REQUIRE_HIDEPID_ENV_VAR}; it takes effect after a host-daemon restart."
+    ),
+}
+
+
+def _token_exposure() -> str | None:
+    """
+    The reason other local accounts can read agy's token, or ``None`` when /proc hides it.
+
+    :returns: A key of :data:`_EXPOSURE_MESSAGES`, or ``None``.
+    """
+    options = _proc_mount_options()
+    if options is None:
+        return _EXPOSED_PROBE if _other_users_cmdline_readable() else None
+    if options.get("gid", "0") != "0":
+        return _EXPOSED_GID
+    if options.get("hidepid", "0") not in _HIDEPID_PROTECTED_VALUES:
+        return _EXPOSED_NO_HIDEPID
+    return None
+
+
+# Title of the failure the runner reports for this refusal. The CLI matches it, together
+# with the bound runner's id, to stop waiting for the runner instead of launching locally.
+ARGV_TOKEN_REFUSAL_TITLE = "Antigravity can't start on this host"
+
+
+class ArgvTokenExposureRefused(OmnigentError):
+    """The refusal :func:`check_argv_token_exposure` raises when the switch is on."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code=ErrorCode.HARNESS_NOT_CONFIGURED)
+
+
+def check_argv_token_exposure() -> None:
+    """
+    Refuse, or log, an agy launch whose RPC token other local accounts can read.
+
+    agy accepts its RPC token only on its command line, so on a Linux host whose /proc
+    lets other accounts read command lines, any of them can read it and drive the
+    session. With :data:`REQUIRE_HIDEPID_ENV_VAR` set the launch is refused on such a
+    host; otherwise it proceeds with a warning. A host whose /proc can't be checked is
+    refused only when another account's command line is readable there. Other platforms
+    are not checked.
+
+    :raises ArgvTokenExposureRefused: When the token may be exposed and the refusal is on.
+    """
+    if not sys.platform.startswith("linux"):
+        return
+    cause = _token_exposure()
+    if cause is None:
+        return
+    if os.environ.get(REQUIRE_HIDEPID_ENV_VAR, "").strip().lower() in ("1", "true", "yes"):
+        raise ArgvTokenExposureRefused(_EXPOSURE_MESSAGES[cause])
+    _logger.warning(
+        "Starting agy with its session token on the command line, where other local accounts "
+        "on this host can read it (%s). Set %s=1 to refuse.",
+        cause,
+        REQUIRE_HIDEPID_ENV_VAR,
+    )
 
 
 def agy_binary_path() -> str:
@@ -94,13 +274,8 @@ def agy_binary_path() -> str:
 class NativeAntigravityLaunch:
     """How a native Antigravity (agy) session should be launched.
 
-    Resolved by :func:`resolve_native_antigravity_launch`. ``auth_mode`` remains
-    ``"subscription"`` as an internal native-harness marker; agy itself chooses
-    OAuth or the ambient Gemini API key.
-
-    :param auth_mode: Authentication mode.  Always ``"subscription"`` for the
-        native harness; agy resolves either the ambient API key or the user's
-        existing login and no credential seeding is performed here.
+    :param auth_mode: "api-key" for a resolved Gemini credential, otherwise
+        "subscription" to let agy use its existing login.
     :param model: Optional model label to pass to agy via ``--model``, e.g.
         ``"gemini-2.5-pro"``.  ``None`` lets agy use its own default.
     :param extra_env: Additional environment variables to inject into the
@@ -110,29 +285,35 @@ class NativeAntigravityLaunch:
 
     auth_mode: str
     model: str | None
-    extra_env: dict[str, str] = field(default_factory=dict)
+    extra_env: dict[str, str] = field(default_factory=dict, repr=False)
 
 
 def resolve_native_antigravity_launch(
     *,
     model: str | None = None,
 ) -> NativeAntigravityLaunch:
-    """Resolve the native agy launch config for Phase 1 (subscription only).
+    """Resolve setup credentials and a model override for native agy.
 
-    Phase 1 always uses ``"subscription"`` auth mode: agy inherits the
-    user's Google login from ``~/.gemini`` automatically — no seeding is
-    needed.  :func:`gemini_auth_has_credential` is called only for an
-    informational check; the result never changes the returned mode.
-
-    If no credential is detected a warning is logged (agy will drive its
-    own OAuth flow on first run), but ``"subscription"`` mode is still
-    returned unconditionally.
-
-    :param model: Optional model label override, e.g. ``"gemini-2.5-pro"``.
-        ``None`` lets agy use its own default.
-    :returns: A :class:`NativeAntigravityLaunch` with
-        ``auth_mode="subscription"``.
+    Configured Gemini providers take precedence over legacy keys and ambient
+    credentials. With no API key, agy retains its existing OAuth/ADC behavior.
     """
+    from omnigent.harnesses.antigravity_native.credentials import resolve_antigravity_credentials
+
+    try:
+        credentials = resolve_antigravity_credentials()
+    except OmnigentError as exc:
+        if exc.code != ErrorCode.INVALID_INPUT:
+            raise
+        raise OmnigentError(
+            exc.message + " Run omni setup on the host to repair the Gemini configuration.",
+            code=ErrorCode.HARNESS_NOT_CONFIGURED,
+        ) from None
+    if credentials is not None:
+        return NativeAntigravityLaunch(
+            auth_mode="api-key",
+            model=model if model is not None else credentials.model,
+            extra_env=credentials.environment(),
+        )
     if not gemini_auth_has_credential():
         _logger.warning(
             "No agy credential found (checked GEMINI_API_KEY, ~/.gemini/oauth_creds.json "
@@ -201,6 +382,7 @@ def build_agy_launch(
     headless: bool = False,
     extra_args: tuple[str, ...] = (),
     log_dir: Path | None = None,
+    check_exposure: bool = True,
 ) -> tuple[list[str], dict[str, str]]:
     """Build the argv and environment overrides for an agy launch.
 
@@ -231,11 +413,8 @@ def build_agy_launch(
     gate for this harness is post-hoc/audit-only). The flag is not duplicated
     when *extra_args* already carries it.
 
-    In both modes auth is inherited from the ambient environment / agy state,
-    and the workspace is the agy process cwd (set by the terminal spec), so no
-    ``--add-dir`` is emitted. No env overrides are produced: agy ignores
-    ``ANTIGRAVITY_SIDECAR_WEB_PORT`` / ``ANTIGRAVITY_CONVERSATION_ID`` /
-    ``ANTIGRAVITY_EXECUTABLE_DATA_DIR`` for the host process.
+    Both launch paths resolve setup credentials here and pass the resulting
+    environment to the child. The terminal spec supplies the workspace cwd.
 
     :param conversation_id: agy's real conversation id to resume, e.g.
         ``"68caaeac-..."``. Required (non-``None``) when ``resume=True``;
@@ -254,13 +433,23 @@ def build_agy_launch(
     :param extra_args: Additional raw CLI args appended after all generated
         flags, e.g. ``("--print-timeout", "30")``.
     :param log_dir: Private directory for this launch's RPC discovery log.
+    :param check_exposure: ``False`` when the caller already ran
+        :func:`check_argv_token_exposure` before tearing down existing launch state,
+        so the launch isn't checked twice.
     :returns: A ``(argv, env_overrides)`` tuple where *argv* is the full
         command list starting with the agy binary path and *env_overrides*
         is a dict of env variables to layer on top of the process
-        environment (always empty for the agy host process).
+        environment.
     :raises ValueError: When ``resume=True`` but *conversation_id* is ``None``
         or empty (agy needs a real id to resume).
+    :raises OmnigentError: When saved credentials need repair through setup, or when
+        :func:`check_argv_token_exposure` refuses the launch.
+    :raises RuntimeError: When the agy executable cannot be found.
     """
+    if check_exposure:
+        check_argv_token_exposure()
+    launch = resolve_native_antigravity_launch(model=model)
+    model = launch.model
     argv: list[str] = [agy_binary_path()]
     if not any(arg == "--csrf_token" or arg.startswith("--csrf_token=") for arg in extra_args):
         argv.append(f"--csrf_token={secrets.token_urlsafe(32)}")
@@ -281,7 +470,4 @@ def build_agy_launch(
         argv.append(_SKIP_PERMISSIONS_FLAG)
     argv.extend(extra_args)
 
-    # agy ignores every env knob we tried (sidecar port, conversation id, data
-    # dir) for the host process, so there is nothing to inject.
-    env_overrides: dict[str, str] = {}
-    return argv, env_overrides
+    return argv, launch.extra_env

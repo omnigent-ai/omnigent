@@ -9,6 +9,7 @@ from collections.abc import Iterator, Mapping
 from contextvars import ContextVar
 
 _IDENTIFIERS = {
+    "persisted_item_id": re.compile(r"[0-9a-f]{32}"),
     "input_stable_id": re.compile(r"[0-9a-f]{32}"),
     "pending_id": re.compile(r"pending_[0-9a-f]{32}"),
     "delivery_attempt_id": re.compile(r"[0-9a-f]{32}"),
@@ -28,6 +29,7 @@ _DETAIL_IDS = frozenset(
         "native_rpc_attempt_id",
         "initial_thread_id",
         "initial_native_turn_id",
+        "lifecycle_response_id",
     }
 )
 _DETAIL_LABELS = frozenset(
@@ -40,6 +42,8 @@ _DETAIL_LABELS = frozenset(
         "cancellation_reason",
         "match_method",
         "harness",
+        "cause_class",
+        "reason_code",
     }
 )
 _DETAIL_ID_PATTERN = re.compile(r"[A-Za-z0-9_.:-]{1,256}")

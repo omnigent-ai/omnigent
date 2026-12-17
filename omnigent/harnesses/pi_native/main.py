@@ -64,6 +64,42 @@ _SESSION_LABELS = {
 }
 
 
+class PiNativeCliOutdatedError(RuntimeError):
+    """The installed Pi CLI is below Omnigent's supported floor.
+
+    The message names the installed version, the floor, and the upgrade
+    command, so the native-terminal-start error path can show it verbatim.
+    """
+
+
+def check_pi_cli_version_floor(version: tuple[int, int, int]) -> None:
+    """Fail the launch when the installed Pi CLI is below Omnigent's floor.
+
+    A Pi older than the installer's ``min_version`` rejects ``--provider
+    omnigent`` and exits 1, which otherwise surfaces as a generic
+    terminal-start failure the person retries unchanged.
+
+    :param version: Probed Pi CLI version, e.g. ``(0, 84, 2)``.
+    :raises PiNativeCliOutdatedError: When *version* is below the floor.
+    """
+    from omnigent.onboarding.harness_install import (
+        PI_KEY,
+        harness_install_display,
+        harness_install_spec,
+    )
+
+    spec = harness_install_spec(PI_KEY)
+    floor = spec.min_version if spec is not None else None
+    if floor is None or version >= tuple(int(part) for part in floor.split(".")):
+        return
+    installed = ".".join(str(part) for part in version)
+    raise PiNativeCliOutdatedError(
+        f"The installed Pi CLI ({installed}) is older than the minimum Omnigent "
+        f"supports ({floor}). Upgrade with: {harness_install_display(PI_KEY)}, "
+        "then start the session again."
+    )
+
+
 @dataclass(frozen=True)
 class NativePiLaunch:
     """Resolved native Pi process launch."""
@@ -143,7 +179,12 @@ PI_APPROVE_MIN_VERSION = (0, 79, 0)
 PI_AGENT_SETTLED_MIN_VERSION = (0, 80, 4)
 
 
-def pi_version(executable: str) -> tuple[int, int, int] | None:
+def pi_version(
+    executable: str,
+    *,
+    env: Mapping[str, str] | None = None,
+    cwd: str | Path | None = None,
+) -> tuple[int, int, int] | None:
     """Return the Pi CLI version as ``(major, minor, patch)``, or ``None``.
 
     Runs ``pi --version`` synchronously with a short timeout. Returns
@@ -152,25 +193,39 @@ def pi_version(executable: str) -> tuple[int, int, int] | None:
     passing flags the installed Pi may not recognise.
 
     :param executable: Resolved path to the Pi CLI.
+    :param env: Explicit subprocess environment; defaults to inheritance.
+    :param cwd: Working directory for the version probe.
     :returns: Parsed version tuple, e.g. ``(0, 79, 10)``, or ``None``.
     """
     import re
-    import subprocess
+
+    from omnigent.inner._proc import run_isolated
 
     try:
-        result = subprocess.run(
-            [executable, "--version"],
-            capture_output=True,
-            text=True,
-            timeout=5.0,
-        )
+        # The parent owns scratch cleanup even if the sandbox launcher is killed.
+        with TemporaryDirectory(prefix="omnigent-pi-probe-") as probe_tmpdir:
+            probe_env = {**(os.environ if env is None else env), "TMPDIR": probe_tmpdir}
+            result = run_isolated(
+                [executable, "--version"],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                env=probe_env,
+                cwd=cwd,
+            )
     except Exception:  # noqa: BLE001
         return None
     # Older Pi (mariozechner package) prints the version to stderr via
     # console.error; newer Pi (earendil-works) prints to stdout via
     # console.log. Check both so the probe works across all versions.
-    combined = result.stdout + result.stderr
-    match = re.search(r"(\d+)\.(\d+)\.(\d+)", combined)
+    # Only accept version lines; launcher diagnostics can contain versioned paths.
+    combined = result.stdout + "\n" + result.stderr
+    match = re.search(
+        r"^\s*(?:(?:pi|@[\w.-]+/pi-coding-agent)\s+(?:version\s+)?)?"
+        r"v?(\d+)\.(\d+)\.(\d+)(?:[-+]\S+)?\s*$",
+        combined,
+        re.MULTILINE | re.IGNORECASE,
+    )
     if match is None:
         return None
     return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
@@ -650,8 +705,7 @@ def _resolve_session_id_for_resume(
         return session_id
     if not resume_picker:
         return None
-    from omnigent_client import OmnigentClient
-
+    from omnigent.cli_auth import open_sdk_client
     from omnigent.host.identity import load_host_identity_if_present
     from omnigent.repl._resume_picker import pick_conversation_by_wrapper_label_from_sdk
 
@@ -666,10 +720,7 @@ def _resolve_session_id_for_resume(
     invoking_host_id = identity.host_id if identity is not None else None
 
     async def _drive() -> str | None:
-        async with OmnigentClient(
-            base_url=base_url,
-            headers=headers if headers else None,
-        ) as client:
+        async with open_sdk_client(base_url, headers=headers if headers else None) as client:
             return await pick_conversation_by_wrapper_label_from_sdk(
                 client,
                 wrapper_value=_WRAPPER_LABEL_VALUE,

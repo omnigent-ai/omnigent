@@ -12,13 +12,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import httpx
-from mcp.types import ElicitRequestParams, ElicitResult
+from mcp.types import INTERNAL_ERROR, ElicitRequestParams, ElicitResult, ErrorData
 from mcp.types import Tool as McpToolDef
 
 from omnigent.debug_logging import runner_primary_session_id
+from omnigent.runner.mcp_metrics import record_connection_outcome
 from omnigent.spec.types import AgentSpec, MCPServerConfig, RetryPolicy
 from omnigent.tools.base import is_valid_tool_name
 from omnigent.tools.mcp import McpServerConnection
+from omnigent.util.http_retry import wait_out_rate_limits
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 _logger = logging.getLogger(__name__)
@@ -238,6 +240,19 @@ def _mcp_tool_schema(
     }
 
 
+def _unreachable(reason: str) -> ErrorData:
+    """An error for an MCP question that never reached the user.
+
+    A decline would tell the MCP server the user refused, which nobody did.
+
+    :param reason: Why it didn't reach them, e.g. ``"rate limited"``.
+    """
+    return ErrorData(
+        code=INTERNAL_ERROR,
+        message=f"Couldn't reach the user: {reason}. The question was not asked; try again later.",
+    )
+
+
 class RunnerMcpManager:
     """Per-runner MCP pool. Async methods run on the runner's loop.
 
@@ -273,7 +288,7 @@ class RunnerMcpManager:
 
     def _build_elicitation_callback(
         self,
-    ) -> Callable[[str, ElicitRequestParams], Awaitable[ElicitResult]]:
+    ) -> Callable[[str, ElicitRequestParams], Awaitable[ElicitResult | ErrorData]]:
         """
         Build an inline elicitation callback for MCP connections.
 
@@ -291,7 +306,7 @@ class RunnerMcpManager:
         async def _elicit(
             session_id: str,
             params: ElicitRequestParams,
-        ) -> ElicitResult:
+        ) -> ElicitResult | ErrorData:
             """
             Handle an inline ``elicitation/create`` from the MCP
             server.
@@ -303,7 +318,8 @@ class RunnerMcpManager:
 
             :param session_id: Omnigent session id, e.g. ``"conv_abc123"``.
             :param params: MCP elicitation params from the gateway.
-            :returns: User verdict as an :class:`ElicitResult`.
+            :returns: User verdict as an :class:`ElicitResult`, or ``ErrorData``
+                when the question couldn't reach the user, so nobody was asked.
             """
             if server_client is None:
                 _logger.warning(
@@ -324,31 +340,42 @@ class RunnerMcpManager:
             if requested_schema is not None:
                 event_data["requestedSchema"] = requested_schema
 
+            client = server_client
             while True:
                 try:
-                    resp = await server_client.post(
-                        f"/v1/sessions/{session_id}/events",
-                        json=body,
-                        timeout=30.0,
+                    # A rate limiter refuses before the server takes the question,
+                    # so it is safe to wait the limit out and send it again.
+                    resp = await wait_out_rate_limits(
+                        lambda: client.post(
+                            f"/v1/sessions/{session_id}/events", json=body, timeout=30.0
+                        )
                     )
+                    if resp.status_code == 429:
+                        _logger.warning(
+                            "MCP elicitation callback: still rate limited after waiting — "
+                            "the question did not reach the user",
+                            extra={"session_id": session_id},
+                        )
+                        return _unreachable("rate limited")
                     resp.raise_for_status()
                     data: object = resp.json()
                 except Exception as exc:  # noqa: BLE001
                     _logger.warning(
-                        "MCP elicitation callback: Omnigent server POST failed (%s) — declining",
+                        "MCP elicitation callback: Omnigent server POST failed (%s) — "
+                        "the question did not reach the user",
                         exc,
                         extra={"session_id": session_id},
                     )
-                    return ElicitResult(action="decline")
+                    return _unreachable(f"the server failed the request ({type(exc).__name__})")
 
                 elicitation_id = data.get("elicitation_id") if isinstance(data, dict) else None
                 if not isinstance(elicitation_id, str) or not elicitation_id:
                     _logger.warning(
                         "MCP elicitation callback: Omnigent server returned no "
-                        "elicitation_id — declining",
+                        "elicitation_id — the question did not reach the user",
                         extra={"session_id": session_id},
                     )
-                    return ElicitResult(action="decline")
+                    return _unreachable("the server's answer had no elicitation_id")
 
                 # The runner-owned MCP execution is suspended in this callback.
                 # A reconnect re-publishes the same question under a fresh id;
@@ -406,7 +433,7 @@ class RunnerMcpManager:
         This keeps runner startup cheap when a spec lists many MCPs; the
         first schema lookup or tool call still pays the server cold-start.
         """
-        configs = list(spec.mcp_servers or [])
+        configs = [c for c in (spec.mcp_servers or []) if c.transport != "registry"]
         if not configs:
             return
         spec_hash = compute_spec_hash(configs, self._stdio_cwd)
@@ -416,7 +443,7 @@ class RunnerMcpManager:
 
     async def schemas_for(self, spec: AgentSpec) -> McpSchemasResult:
         """Resolve MCP schemas for *spec*; awaits any in-flight connect."""
-        configs = list(spec.mcp_servers or [])
+        configs = [c for c in (spec.mcp_servers or []) if c.transport != "registry"]
         if not configs:
             return McpSchemasResult(schemas=[], tool_names=set(), failures={})
         spec_hash = compute_spec_hash(configs, self._stdio_cwd)
@@ -487,7 +514,7 @@ class RunnerMcpManager:
             an ``InputRequiredResult`` requiring user input before
             the tool can execute.
         """
-        configs = list(spec.mcp_servers or [])
+        configs = [c for c in (spec.mcp_servers or []) if c.transport != "registry"]
         if not configs:
             raise RuntimeError(
                 f"runner has no MCPs registered for this spec; cannot dispatch {tool_name!r}"
@@ -557,7 +584,7 @@ class RunnerMcpManager:
         Namespaced names must match their server prefix exactly. Bare names
         are accepted only for internal/test callers.
         """
-        configs = list(spec.mcp_servers or [])
+        configs = [c for c in (spec.mcp_servers or []) if c.transport != "registry"]
         if not configs:
             return None
         spec_hash = compute_spec_hash(configs, self._stdio_cwd)
@@ -815,9 +842,11 @@ class RunnerMcpManager:
                 try:
                     tools = await conn.connect()
                 except asyncio.CancelledError:
+                    record_connection_outcome(server.config.transport, "cancelled")
                     await self._safe_close(conn, spec_hash, server.config.name)
                     raise
                 except Exception as exc:  # noqa: BLE001
+                    record_connection_outcome(server.config.transport, "error")
                     async with self._lock:
                         server.error = f"{type(exc).__name__}: {exc}"
                         server.connection = None
@@ -832,6 +861,7 @@ class RunnerMcpManager:
                     )
                     return
 
+                record_connection_outcome(server.config.transport, "success")
                 async with self._lock:
                     server.connection = conn
                     server.tools = tools

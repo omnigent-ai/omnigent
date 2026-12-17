@@ -16,7 +16,14 @@ class MockModel:
 
     def __init__(self, base_url: str) -> None:
         self.base_url = base_url
-        self._client = httpx.Client(base_url=base_url, timeout=10.0, trust_env=False)
+        # No keep-alive: the server closes an idle connection after 5 s, which races
+        # a request reusing it after a turn of about that length.
+        self._client = httpx.Client(
+            base_url=base_url,
+            timeout=10.0,
+            trust_env=False,
+            limits=httpx.Limits(max_keepalive_connections=0),
+        )
 
     def close(self) -> None:
         """Close the HTTP client."""

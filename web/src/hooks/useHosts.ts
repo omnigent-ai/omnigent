@@ -5,16 +5,35 @@ import {
   useQueryClient,
   type QueryClient,
 } from "@tanstack/react-query";
-import { useEffect, useLayoutEffect, useRef } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef } from "react";
+import { useSessionUpdatesConnected } from "@/hooks/useSessionUpdatesConnected";
+import { reducedUiPollingEnabled } from "@/lib/capabilities";
 import { authenticatedFetch } from "@/lib/identity";
-import { ApiError } from "@/lib/sessionsApi";
+import { getOmnigentPollIntervals, getOmnigentServerIdentity } from "@/lib/host";
+import { harnessAccountKey } from "@/lib/nativeHarnessModes";
+import { ApiError, apiErrorFromResponse } from "@/lib/sessionsApi";
 import type { NativeModelOption } from "@/lib/types";
+
+export interface HostDiskStatus {
+  level: "normal" | "low" | "critical";
+  checked_at: number;
+  volumes: {
+    path: string;
+    free_bytes: number;
+    total_bytes: number;
+    level: "normal" | "low" | "critical";
+  }[];
+}
 
 export interface Host {
   host_id: string;
   name: string;
   owner: string;
   status: "online" | "offline";
+  /** Absent on older servers; null until a connected host reports disk usage. */
+  disk_status?: HostDiskStatus | null;
+  /** Browser receipt time for disk reports; client cache metadata, not an API field. */
+  diskStatusReceivedAt?: number;
   /**
    * Sandbox provider backing a server-managed host (e.g. "modal");
    * null for user-connected hosts. Optional because older servers
@@ -28,6 +47,18 @@ export interface Host {
    * "nothing configured".
    */
   configured_harnesses?: Record<string, boolean | string> | null;
+  workspace_file_mentions?: Record<string, boolean> | null;
+  /** Non-secret account metadata reported by newer hosts. */
+  harness_accounts?: Record<string, HarnessAccount> | null;
+  /** Whether this connected host supports on-demand account probes. */
+  harness_accounts_supported?: boolean;
+  /** Whether this connected host supports the interactive login/logout routes. */
+  harness_login_supported?: boolean;
+  /**
+   * Whether this host's runners accept session messages over 8,000 characters.
+   * False when the server can't confirm it; absent from older servers.
+   */
+  long_session_messages_supported?: boolean;
   /**
    * Whether each harness family's launch on this host resolves an
    * AI-Gateway-backed inference config, e.g. `{"claude-native": true,
@@ -38,27 +69,102 @@ export interface Host {
   gateway_inference?: Record<string, boolean> | null;
 }
 
+export interface HarnessAccountProvider {
+  id: string;
+  label: string;
+  auth_type: string;
+}
+
+export interface HarnessAccount {
+  kind: "none" | "chatgpt" | "api_key" | "subscription" | "providers" | "unknown";
+  email?: string;
+  org?: string;
+  plan?: string;
+  providers?: HarnessAccountProvider[];
+  expired?: boolean;
+}
+
 interface HostsResponse {
   hosts: Host[];
 }
 
-export async function fetchHosts(includeSandbox: boolean): Promise<Host[]> {
-  const res = await authenticatedFetch("/v1/hosts");
+export async function fetchHosts(
+  includeSandbox: boolean,
+  sourceHostId?: string | null,
+  signal?: AbortSignal,
+): Promise<Host[]> {
+  const res = await authenticatedFetch("/v1/hosts", signal ? { signal } : undefined);
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
   const body = (await res.json()) as HostsResponse;
-  // Hide server-managed sandbox hosts from every host picker: they
-  // are launch targets the server creates on demand (and relaunches
-  // at will), not user-connectable machines, so offering them as
-  // manual targets is misleading. Hosts from older servers lack the
-  // field and are kept. `includeSandbox` opts a caller (the chat-header
-  // HostBadge) back into seeing them so it can label sandbox sessions.
-  if (includeSandbox) return body.hosts;
-  return body.hosts.filter((h) => !h.sandbox_provider);
+  const receivedAt = Date.now();
+  const hosts = body.hosts.map((host) =>
+    host.disk_status ? { ...host, diskStatusReceivedAt: receivedAt } : host,
+  );
+  return includeSandbox ? hosts : withoutSandboxHosts(hosts, sourceHostId);
+}
+
+// Hide server-managed sandbox hosts from every host picker: they
+// are launch targets the server creates on demand (and relaunches
+// at will), not user-connectable machines, so offering them as
+// manual targets is misleading. Hosts from older servers lack the
+// field and are kept. `includeSandbox` opts a caller (the chat-header
+// HostBadge) back into seeing them so it can label sandbox sessions.
+export function withoutSandboxHosts(hosts: Host[], sourceHostId?: string | null): Host[] {
+  return hosts.filter((h) => !h.sandbox_provider || h.host_id === sourceHostId);
+}
+
+/** The one cache entry every `useHosts` consumer reads: the unfiltered host list. */
+const HOSTS_QUERY_KEY = ["hosts", { includeSandbox: true }] as const;
+const CONNECTED_HOSTS_REFETCH_INTERVAL_MS = 5 * 60_000;
+
+export async function fetchHostDetail(hostId: string, signal: AbortSignal): Promise<Host> {
+  const response = await authenticatedFetch(`/v1/hosts/${encodeURIComponent(hostId)}`, { signal });
+  if (!response.ok) throw await apiErrorFromResponse(response);
+  return response.json();
+}
+
+export function useHostFileMentions(hostId: string | null) {
+  const query = useQuery({
+    queryKey: ["host-file-mentions", hostId, getOmnigentServerIdentity()],
+    queryFn: async ({ signal }) => {
+      const deadline = AbortSignal.timeout(5_000);
+      const host = await fetchHostDetail(
+        hostId!,
+        AbortSignal.any?.([signal, deadline]) ?? deadline,
+      );
+      return host.host_id === hostId && host.status === "online"
+        ? (host.workspace_file_mentions ?? null)
+        : null;
+    },
+    enabled: !!hostId,
+    staleTime: 60_000,
+    refetchInterval: ({ state }) =>
+      state.status === "success" && Object.values(state.data ?? {}).includes(true) ? 60_000 : false,
+    retry: false,
+    retryOnMount: false,
+    refetchOnWindowFocus: true,
+    refetchOnReconnect: true,
+  });
+  return hostId && query.isSuccess ? query.data : null;
+}
+
+/**
+ * Fetch the host list now and store it where every `useHosts` consumer reads it,
+ * so a host the caller just found shows in the pickers without another poll.
+ * Unfiltered; pass it through `withoutSandboxHosts` for picker semantics.
+ */
+export function fetchHostsNow(queryClient: QueryClient): Promise<Host[]> {
+  return queryClient.fetchQuery({
+    queryKey: HOSTS_QUERY_KEY,
+    queryFn: () => fetchHosts(true),
+    staleTime: 0,
+  });
 }
 
 interface UseHostsOptions {
   enabled?: boolean;
   includeSandbox?: boolean;
+  sourceHostId?: string | null;
   /** Refetch on every window refocus (paired with `staleTime: 0`) so returning
    *  to the tab is a guaranteed readiness recovery. Only the setup flow needs
    *  this; other consumers keep the 30 s stale window to avoid an app-wide bump
@@ -67,15 +173,27 @@ interface UseHostsOptions {
 }
 
 export function useHosts(options: UseHostsOptions = {}) {
+  const streamConnected = useSessionUpdatesConnected();
   const enabled = options.enabled ?? true;
   const includeSandbox = options.includeSandbox ?? false;
   const refetchOnFocus = options.refetchOnFocus ?? false;
+  const sourceHostId = options.sourceHostId;
+  const select = useCallback(
+    (hosts: Host[]) => withoutSandboxHosts(hosts, sourceHostId),
+    [sourceHostId],
+  );
+  // Fallback poll cadence behind the WS hosts_changed push: an embedding host
+  // can tune it via OmnigentHostConfig; otherwise healthy push uses a longer
+  // safety refresh and disconnected clients keep the built-in default (60s).
+  const hostsPollSeconds = getOmnigentPollIntervals()?.hosts;
+  const hostsPollOverride = hostsPollSeconds !== undefined && hostsPollSeconds > 0;
+  const pollMs = hostsPollOverride ? hostsPollSeconds * 1000 : 60_000;
   return useQuery({
-    // Distinct cache key per filtering mode so the picker's filtered
-    // list and the header's unfiltered list don't overwrite each other.
-    // A bare ["hosts"] invalidation still prefix-matches both.
-    queryKey: ["hosts", { includeSandbox }],
-    queryFn: () => fetchHosts(includeSandbox),
+    // Every consumer shares the one unfiltered list, so a page mixing pickers
+    // and badges polls /v1/hosts once; pickers filter it in `select`.
+    queryKey: HOSTS_QUERY_KEY,
+    queryFn: () => fetchHosts(true),
+    select: includeSandbox ? undefined : select,
     enabled,
     // Readiness is pushed live via WS (hosts_changed → invalidate in
     // SessionUpdatesProvider), so the badge normally clears within seconds of
@@ -89,7 +207,17 @@ export function useHosts(options: UseHostsOptions = {}) {
     // interval remains the in-tab fallback.
     staleTime: refetchOnFocus ? 0 : 30_000,
     refetchOnWindowFocus: refetchOnFocus,
-    refetchInterval: enabled ? 60_000 : false,
+    refetchInterval: ({ state }) => {
+      if (!enabled) return false;
+      return !refetchOnFocus &&
+        !hostsPollOverride &&
+        reducedUiPollingEnabled() &&
+        streamConnected &&
+        state.status === "success" &&
+        state.fetchFailureCount === 0
+        ? CONNECTED_HOSTS_REFETCH_INTERVAL_MS
+        : pollMs;
+    },
   });
 }
 
@@ -129,7 +257,8 @@ export function useHostModelOptions(
 ) {
   const queryClient = useQueryClient();
   const canRefresh = enabled && hostId !== null && poll;
-  const pollerKey = JSON.stringify([hostId, harness]);
+  const server = getOmnigentServerIdentity();
+  const pollerKey = JSON.stringify([hostId, harness, server]);
   // Only committed selections participate; suspended renders leave retries alone.
   useLayoutEffect(() => {
     if (!canRefresh) return;
@@ -147,7 +276,7 @@ export function useHostModelOptions(
     };
   }, [queryClient, pollerKey, canRefresh]);
   const query = useQuery({
-    queryKey: ["host-model-options", hostId, harness],
+    queryKey: ["host-model-options", hostId, harness, server],
     queryFn: () => fetchHostModelOptions(hostId as string, harness),
     enabled: enabled && hostId !== null,
     // Poll the active picker for provider changes; inactive harnesses can
@@ -172,10 +301,94 @@ export function useHostModelOptions(
   return query;
 }
 
-interface InstallHarnessResult {
+export interface InstallHarnessResult {
   object: "harness_install";
   harness: string;
   configured_harnesses: Record<string, boolean | string>;
+  version: string | null;
+  gateway_inference: Record<string, boolean> | null;
+  harness_accounts?: Record<string, HarnessAccount> | null;
+}
+
+async function responseDetail(res: Response): Promise<string> {
+  let detail = `${res.status} ${res.statusText}`;
+  try {
+    const body = (await res.json()) as { detail?: unknown };
+    if (typeof body.detail === "string" && body.detail) detail = body.detail;
+  } catch {
+    // Non-JSON error body — keep the status-line detail.
+  }
+  return detail;
+}
+
+export interface RefreshHarnessesResult {
+  configured_harnesses: Record<string, boolean | string>;
+  gateway_inference: Record<string, boolean> | null;
+  harness_accounts?: Record<string, HarnessAccount> | null;
+}
+
+export interface RefreshHarnessAccountsResult {
+  harness_accounts: Record<string, HarnessAccount> | null;
+}
+
+/** Request one throttled account probe; old servers silently opt out. */
+export async function refreshHarnessAccountsOnHost(
+  hostId: string,
+): Promise<RefreshHarnessAccountsResult | null> {
+  const res = await authenticatedFetch(
+    `/v1/hosts/${encodeURIComponent(hostId)}/harnesses/accounts/refresh`,
+    { method: "POST" },
+  );
+  if (res.status === 404 || res.status === 405) return null;
+  if (!res.ok) throw await apiErrorFromResponse(res);
+  return (await res.json()) as RefreshHarnessAccountsResult;
+}
+
+/** Probe accounts once when Settings selects a capable host; never poll. */
+export function useRefreshHarnessAccounts(hostId: string | null, enabled: boolean) {
+  const queryClient = useQueryClient();
+  const query = useQuery({
+    queryKey: ["harness-accounts-refresh", hostId],
+    queryFn: () => refreshHarnessAccountsOnHost(hostId as string),
+    enabled: enabled && hostId !== null,
+    staleTime: 0,
+    refetchOnWindowFocus: false,
+    refetchInterval: false,
+    retry: false,
+  });
+  useEffect(() => {
+    if (hostId === null || query.data === undefined || query.data === null) return;
+    queryClient.setQueriesData<Host[]>({ queryKey: ["hosts"] }, (hosts) =>
+      hosts?.map((host) =>
+        host.host_id === hostId
+          ? { ...host, harness_accounts: query.data?.harness_accounts ?? null }
+          : host,
+      ),
+    );
+  }, [hostId, query.data, queryClient]);
+  return query;
+}
+
+/** Force the selected host to refresh harness readiness. */
+export async function refreshHarnessesOnHost(hostId: string): Promise<RefreshHarnessesResult> {
+  const res = await authenticatedFetch(
+    `/v1/hosts/${encodeURIComponent(hostId)}/harnesses/refresh`,
+    { method: "POST" },
+  );
+  if (!res.ok) throw await apiErrorFromResponse(res);
+  return (await res.json()) as RefreshHarnessesResult;
+}
+
+export async function installHarnessOnHost(
+  hostId: string,
+  harness: string,
+): Promise<InstallHarnessResult> {
+  const res = await authenticatedFetch(
+    `/v1/hosts/${encodeURIComponent(hostId)}/harnesses/${encodeURIComponent(harness)}/install`,
+    { method: "POST" },
+  );
+  if (!res.ok) throw await apiErrorFromResponse(res);
+  return (await res.json()) as InstallHarnessResult;
 }
 
 /**
@@ -206,23 +419,7 @@ export function useInstallHarness(hostId: string) {
   const queryClient = useQueryClient();
   return useMutation({
     mutationKey: installHarnessMutationKey(hostId),
-    mutationFn: async (harness: string): Promise<InstallHarnessResult> => {
-      const res = await authenticatedFetch(
-        `/v1/hosts/${encodeURIComponent(hostId)}/harnesses/${encodeURIComponent(harness)}/install`,
-        { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" },
-      );
-      if (!res.ok) {
-        let detail = `${res.status} ${res.statusText}`;
-        try {
-          const err = (await res.json()) as { detail?: string };
-          if (typeof err.detail === "string" && err.detail) detail = err.detail;
-        } catch {
-          // Non-JSON error body — keep the status-line detail.
-        }
-        throw new Error(detail);
-      }
-      return (await res.json()) as InstallHarnessResult;
-    },
+    mutationFn: (harness: string) => installHarnessOnHost(hostId, harness),
     onSuccess: (result) => {
       // Patch the refreshed readiness into every ["hosts", …] cache entry
       // (filtered + unfiltered) so the badge updates immediately. This lives at
@@ -232,7 +429,16 @@ export function useInstallHarness(hostId: string) {
       // observer's per-call callbacks, which the later mutate() overwrites.
       queryClient.setQueriesData<Host[]>({ queryKey: ["hosts"] }, (hosts) =>
         hosts?.map((h) =>
-          h.host_id === hostId ? { ...h, configured_harnesses: result.configured_harnesses } : h,
+          h.host_id === hostId
+            ? {
+                ...h,
+                configured_harnesses: result.configured_harnesses,
+                gateway_inference: result.gateway_inference,
+                ...(result.harness_accounts !== undefined
+                  ? { harness_accounts: result.harness_accounts }
+                  : {}),
+              }
+            : h,
         ),
       );
     },
@@ -277,10 +483,11 @@ export interface StoreCredentialInput {
   env_var?: string;
 }
 
-interface StoreCredentialResult {
+export interface StoreCredentialResult {
   object: "harness_credential";
   harness: string;
   configured_harnesses: Record<string, boolean | string>;
+  harness_accounts?: Record<string, HarnessAccount> | null;
 }
 
 /**
@@ -305,16 +512,7 @@ export function useStoreCredential(hostId: string) {
           body: JSON.stringify(body),
         },
       );
-      if (!res.ok) {
-        let detail = `${res.status} ${res.statusText}`;
-        try {
-          const err = (await res.json()) as { detail?: string };
-          if (typeof err.detail === "string" && err.detail) detail = err.detail;
-        } catch {
-          // Non-JSON error body — keep the status-line detail.
-        }
-        throw new Error(detail);
-      }
+      if (!res.ok) throw new Error(await responseDetail(res));
       return (await res.json()) as StoreCredentialResult;
     },
     // This mutation-level onSuccess patches the ["hosts"] cache (badge flip) and
@@ -325,13 +523,136 @@ export function useStoreCredential(hostId: string) {
     onSuccess: (result) => {
       queryClient.setQueriesData<Host[]>({ queryKey: ["hosts"] }, (hosts) =>
         hosts?.map((h) =>
-          h.host_id === hostId ? { ...h, configured_harnesses: result.configured_harnesses } : h,
+          h.host_id === hostId
+            ? {
+                ...h,
+                configured_harnesses: result.configured_harnesses,
+                ...(result.harness_accounts !== undefined
+                  ? { harness_accounts: result.harness_accounts }
+                  : {}),
+              }
+            : h,
         ),
       );
       // A written/adopted credential changes what's adoptable — refetch it.
       void queryClient.invalidateQueries({ queryKey: ["detected-credentials", hostId] });
     },
   });
+}
+
+export interface HarnessLoginStart {
+  login_id: string;
+  verification_url: string;
+  user_code: string;
+  /** Unix epoch seconds. */
+  expires_at: number;
+}
+
+export type HarnessLoginStartResult =
+  ({ kind: "started" } & HarnessLoginStart) | { kind: "busy"; login_id: string };
+
+export interface HarnessLoginStatus {
+  status: "pending" | "succeeded" | "failed" | "cancelled" | "expired";
+  error?: string | null;
+  expired: boolean;
+  configured_harnesses?: Record<string, boolean | string>;
+  harness_accounts?: Record<string, HarnessAccount> | null;
+}
+
+export interface HarnessLogoutResult {
+  configured_harnesses: Record<string, boolean | string> | null;
+  harness_accounts: Record<string, HarnessAccount> | null;
+}
+
+function harnessAccountUrl(
+  hostId: string,
+  harness: string,
+  operation: "login" | "logout",
+  loginId?: string,
+): string {
+  const accountKey = harnessAccountKey(harness);
+  const base = `/v1/hosts/${encodeURIComponent(hostId)}/harnesses/${encodeURIComponent(accountKey)}/${operation}`;
+  return loginId === undefined ? base : `${base}/${encodeURIComponent(loginId)}`;
+}
+
+interface HarnessLoginErrorBody {
+  code?: string;
+  login_id?: string;
+  message?: string;
+  detail?: string;
+  error?: { code?: string; login_id?: string; message?: string };
+}
+
+export async function startHarnessLogin(
+  hostId: string,
+  harness: string,
+): Promise<HarnessLoginStartResult> {
+  const res = await authenticatedFetch(harnessAccountUrl(hostId, harness, "login"), {
+    method: "POST",
+  });
+  if (!res.ok) {
+    const errorResponse = res.clone();
+    let body: HarnessLoginErrorBody = {};
+    try {
+      body = (await res.json()) as HarnessLoginErrorBody;
+    } catch {
+      // Keep the status-line fallback for empty/non-JSON responses.
+    }
+    const code = body.error?.code ?? body.code ?? null;
+    const loginId = body.error?.login_id ?? body.login_id;
+    if (res.status === 409 && code === "login_busy" && loginId) {
+      return { kind: "busy", login_id: loginId };
+    }
+    throw await apiErrorFromResponse(errorResponse);
+  }
+  const login = (await res.json()) as HarnessLoginStart;
+  if (!isSecureVerificationUrl(login.verification_url)) {
+    throw new Error("The host returned an invalid sign-in link.");
+  }
+  return { kind: "started", ...login };
+}
+
+export function isSecureVerificationUrl(value: string): boolean {
+  try {
+    return new URL(value).protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+export async function fetchHarnessLogin(
+  hostId: string,
+  harness: string,
+  loginId: string,
+  signal?: AbortSignal,
+): Promise<HarnessLoginStatus> {
+  const res = await authenticatedFetch(harnessAccountUrl(hostId, harness, "login", loginId), {
+    signal,
+  });
+  if (!res.ok) throw await apiErrorFromResponse(res);
+  return (await res.json()) as HarnessLoginStatus;
+}
+
+export async function cancelHarnessLogin(
+  hostId: string,
+  harness: string,
+  loginId: string,
+): Promise<void> {
+  const res = await authenticatedFetch(harnessAccountUrl(hostId, harness, "login", loginId), {
+    method: "DELETE",
+  });
+  if (!res.ok) throw await apiErrorFromResponse(res);
+}
+
+export async function logoutHarnessOnHost(
+  hostId: string,
+  harness: string,
+): Promise<HarnessLogoutResult> {
+  const res = await authenticatedFetch(harnessAccountUrl(hostId, harness, "logout"), {
+    method: "POST",
+  });
+  if (!res.ok) throw await apiErrorFromResponse(res);
+  return (await res.json()) as HarnessLogoutResult;
 }
 
 /** A credential already on the host, offered for one-click adopt (non-secret). */

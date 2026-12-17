@@ -6,6 +6,7 @@ import AzureMono from "@lobehub/icons/es/Azure/components/Mono";
 import GithubMono from "@lobehub/icons/es/Github/components/Mono";
 import { GitPullRequestIcon } from "lucide-react";
 import { GitLabIcon } from "@/components/icons/GitLabIcon";
+import { pullRequestIntegrations } from "@/lib/pullRequestIntegrations";
 
 export interface GitProviderDisplay {
   id: string;
@@ -39,6 +40,8 @@ export interface GitProviderCopy {
   signInWithoutCli?: boolean;
   /** Hint when the upstream repo can't be reached; `authHint` when absent. */
   repoUnresolvedHint?: string;
+  /** Shown in the Checks area when the signed-in token cannot read check runs. */
+  checksUnavailableHint?: string;
 }
 
 const GITHUB: GitProviderCopy = {
@@ -53,6 +56,8 @@ const GITHUB: GitProviderCopy = {
   cliLabel: "GitHub CLI",
   repoUnresolvedHint:
     "Pick the account to use, or run `gh auth status` on the host to confirm the GitHub CLI is signed in.",
+  checksUnavailableHint:
+    "Checks can’t be read with this GitHub token. Fine-grained personal access tokens can’t read check runs; use a classic token or a GitHub App.",
 };
 
 /** Shown while no provider is known: no payload yet, or none serves the workspace. */
@@ -67,6 +72,22 @@ const NEUTRAL: GitProviderCopy = {
   authHint: "Sign in to your git provider on the host.",
   cliLabel: "Git provider CLI",
 };
+
+/** The registered named code host with provider id `id`, keyed as the registry keys it. */
+function namedHost(id: string) {
+  return pullRequestIntegrations().namedCodeHosts.find((host) => host.provider === id);
+}
+
+/**
+ * Whether GitHub hosts a provider's pull requests, so a change this Mac can't make has
+ * GitHub's own page to hand off to. No id is a host that predates the field.
+ */
+export function hostedOnGitHub(id: string | null | undefined): boolean {
+  // The same ids gitProviderCopy reads as GitHub: none, an empty one, and "github" itself.
+  if (id === null) return false;
+  if (!id || id === "github") return true;
+  return namedHost(id)?.hostedOnGitHub === true;
+}
 
 /** Copy for each known provider id. */
 export const GIT_PROVIDERS: Readonly<Record<string, GitProviderCopy>> = {
@@ -86,6 +107,8 @@ export function gitProviderCopy(
   if (id === null) return NEUTRAL;
   if (!id) return GITHUB;
   if (Object.hasOwn(GIT_PROVIDERS, id)) return GIT_PROVIDERS[id];
+  const named = namedHost(id)?.copy;
+  if (named) return named;
   const metadata = display?.id === id ? display : undefined;
   const label = metadata?.display_name || id;
   const requestName = metadata?.request_name || "pull request";
