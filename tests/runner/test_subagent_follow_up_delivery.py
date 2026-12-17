@@ -471,7 +471,9 @@ async def test_stalled_older_stamp_cannot_hide_a_later_follow_up_from_recovery()
                 CHILD_ID, "do D", server_client=server, conversation_id=PARENT_ID
             )
         )
-        await asyncio.sleep(0.05)
+        await poll_until_async(
+            lambda: CHILD_ID in subagent_work._dispatches_being_recorded, timeout_s=5
+        )
         assert not send.done()
         # A person's message meanwhile belongs to D, not to a new follow-up.
         assert not subagent_work.subagent_follow_up_can_start(CHILD_ID)
@@ -559,8 +561,17 @@ def _peer_session_message(text: str) -> dict[str, Any]:
     return {"type": event.type, "agent_id": "ag_worker", **event.data}
 
 
+def _legacy_peer_session_message(text: str) -> dict[str, Any]:
+    """The same forward from an older server, which sends no ``origin``."""
+    body = _peer_session_message(text)
+    body.pop("origin", None)
+    return body
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("source", ["sub_agent_wake", "peer_session_message"])
+@pytest.mark.parametrize(
+    "source", ["sub_agent_wake", "peer_session_message", "legacy_peer_session_message"]
+)
 async def test_framework_turn_in_child_does_not_report_to_parent(source: str) -> None:
     """A child woken by its own sub-agent or messaged by another agent does not wake its parent."""
     if source == "sub_agent_wake":
@@ -575,7 +586,10 @@ async def test_framework_turn_in_child_does_not_report_to_parent(source: str) ->
         sent = "finished (completed)"
     else:
         sent = "Please re-run the migration check."
-        body = _peer_session_message(sent)
+        if source == "peer_session_message":
+            body = _peer_session_message(sent)
+        else:
+            body = _legacy_peer_session_message(sent)
     server = _FollowUpServerClient()
     app, harness = _build_app(server, "claude-sdk", _child_turn_frames("handled"))
     inbox = _seed_returned_dispatch(drained=True)
@@ -685,6 +699,46 @@ async def test_lost_outstanding_dispatch_is_resumed_not_reported_as_follow_up() 
     assert "sub-agent researcher/migration finished (completed)" in wake_text
 
 
+@pytest.mark.parametrize("recovery", ["none", "delivered", "drained"])
+def test_queued_resumed_dispatch_rechecks_ownership_after_recovery(recovery: str) -> None:
+    """A dispatch recovery delivers between intake and consumption is not reused."""
+    inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    subagent_work._session_inboxes_ref[PARENT_ID] = inbox
+    # Intake resolved the lost dispatch D while the message waited behind a turn.
+    target = subagent_work.SubagentFollowUpTarget(
+        parent_session_id=PARENT_ID,
+        child_session_id=CHILD_ID,
+        agent="a",
+        title="t",
+        resumed_dispatch_id="subagent_D",
+    )
+    if recovery != "none":
+        recovered = subagent_work.register_subagent_work(
+            parent_session_id=PARENT_ID,
+            child_session_id=CHILD_ID,
+            agent="a",
+            title="t",
+            work_id="subagent_D",
+        )
+        subagent_work.mark_subagent_work_terminal(CHILD_ID, status="completed", output="D")
+        assert recovered.delivered
+        if recovery == "drained":
+            subagent_work.unregister_subagent_work(
+                CHILD_ID, work_id="subagent_D", remember_drained_delivery=True
+            )
+
+    entry = subagent_work.start_subagent_follow_up(target)
+
+    assert entry is not None and entry.status == "running"
+    if recovery == "none":
+        assert entry.work_id == "subagent_D" and not entry.follow_up
+        return
+    assert entry.work_id != "subagent_D" and entry.follow_up
+    # Draining D's receipt no longer matches, so the person's turn stays tracked.
+    subagent_work.unregister_subagent_work(CHILD_ID, work_id="subagent_D")
+    assert subagent_work.get_subagent_work(CHILD_ID) is entry
+
+
 @pytest.mark.asyncio
 async def test_parent_steer_into_running_follow_up() -> None:
     """The parent's own send adopts a running follow-up, which now answers that send."""
@@ -756,6 +810,8 @@ async def test_parent_steer_into_running_follow_up() -> None:
         # Another session's message and a /loop run carry an origin; no person sent them.
         (_peer_session_message("Use Postgres."), True),
         ({"origin": "loop", "content": [{"type": "input_text", "text": "check CI"}]}, True),
+        # An older server sends another session's message without an origin.
+        (_legacy_peer_session_message("Use Postgres."), True),
         (
             {"content": '[System: the user answered your question on task "plan"]\nQ: db?'},
             False,

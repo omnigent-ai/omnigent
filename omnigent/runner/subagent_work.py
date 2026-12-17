@@ -594,7 +594,7 @@ class SubagentFollowUpTarget:
     :param created_by: Person who sent the message, if known.
     :param resumed_dispatch_id: An outstanding dispatch id this turn continues
         (the runner lost it, e.g. across a restart), or ``None`` for a new
-        follow-up.
+        follow-up. Ignored once the runner has delivered a result for the child.
     :param native: Whether the child runs a native harness.
     """
 
@@ -653,6 +653,12 @@ def start_subagent_follow_up(target: SubagentFollowUpTarget) -> _SubagentWorkEnt
         return None
     if not subagent_follow_up_can_start(child_id, native=target.native):
         return None
+    resumed_dispatch_id = target.resumed_dispatch_id
+    # Recovery may have delivered that dispatch since intake; this turn is then new.
+    if resumed_dispatch_id is not None and (
+        child_id in _subagent_work_by_child or child_id in _drained_delivered_subagent_children
+    ):
+        resumed_dispatch_id = None
     entry = register_subagent_work(
         parent_session_id=target.parent_session_id,
         child_session_id=child_id,
@@ -660,11 +666,11 @@ def start_subagent_follow_up(target: SubagentFollowUpTarget) -> _SubagentWorkEnt
         title=target.title,
         wrapper_label=target.wrapper_label,
         created_by=target.created_by,
-        work_id=target.resumed_dispatch_id,
+        work_id=resumed_dispatch_id,
     )
     # The turn starts with this message, so the launch reaper has nothing to bound.
     entry.status = "running"
-    entry.follow_up = target.resumed_dispatch_id is None
+    entry.follow_up = resumed_dispatch_id is None
     apply_child_start_evidence(entry)
     meta = _child_session_parents.get(child_id)
     if meta is None or meta.parent_id != target.parent_session_id:
@@ -684,8 +690,9 @@ def is_framework_message(body: Mapping[str, object]) -> bool:
 
     Wake notices, timer firings and other framework notices are marked meta or
     open with ``[System:``. A generated prompt, such as another session's
-    message or a ``/loop`` run, carries an ``origin``. A relayed answer from a
-    person to the child's question is not one.
+    message or a ``/loop`` run, carries an ``origin``; an older server sends a
+    session's message without one, in its ``[Message from session`` envelope.
+    A relayed answer from a person to the child's question is not one.
 
     :param body: Runner message body, e.g. ``{"content": [...], "is_meta": True}``.
     :returns: ``True`` for a message no person sent.
@@ -702,13 +709,18 @@ def is_framework_message(body: Mapping[str, object]) -> bool:
             ),
             None,
         )
+    if not isinstance(content, str):
+        return False
+    if content.startswith(_PEER_MESSAGE_ENVELOPE_PREFIX):
+        return True
     # A person's late answer to the child's own question is relayed as a notice.
-    return (
-        isinstance(content, str)
-        and content.startswith("[System:")
-        and not content.startswith(_PERSON_ANSWER_NOTICE_PREFIXES)
+    return content.startswith("[System:") and not content.startswith(
+        _PERSON_ANSWER_NOTICE_PREFIXES
     )
 
+
+# Matches omnigent.server.session_orchestration.orchestration_message's envelope.
+_PEER_MESSAGE_ENVELOPE_PREFIX = "[Message from session "
 
 _PERSON_ANSWER_NOTICE_PREFIXES = (
     "[System: the user answered your question",

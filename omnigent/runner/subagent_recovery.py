@@ -193,10 +193,6 @@ def build_subagent_recovery(
         outstanding = (
             undelivered_subagent_dispatch_id(labels) if isinstance(labels, Mapping) else None
         )
-        # A dispatch the runner lost (e.g. a restart) is resumed, not reported anew.
-        resumes = get_subagent_work(conv_id) is None and (
-            conv_id not in _drained_delivered_subagent_children
-        )
         caller = body.get("caller_user_id")
         return SubagentFollowUpTarget(
             parent_session_id=parent_id,
@@ -205,7 +201,8 @@ def build_subagent_recovery(
             title=title,
             wrapper_label=snapshot.wrapper_label,
             created_by=caller if isinstance(caller, str) and caller else None,
-            resumed_dispatch_id=outstanding if resumes else None,
+            # A dispatch the runner lost (e.g. a restart) is resumed, not reported anew.
+            resumed_dispatch_id=outstanding,
             native=native,
         )
 
