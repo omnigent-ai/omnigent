@@ -67,6 +67,13 @@ interface MonacoDiffViewerProps {
   onSetActiveSelection: (sel: ActiveSelection | null) => void;
   /** In-progress comment body; clicking away won't clear an active draft. */
   pendingBodyRef?: React.RefObject<string>;
+  /** Whether the session's agent opens an attached workspace path. */
+  attachToAgent?: boolean;
+  /**
+   * Whether the after side is the working copy, which comments and attachments refer to.
+   * Defaults to true; a committed snapshot shows no comments and offers neither.
+   */
+  commentable?: boolean;
   /**
    * Toolbar / Cmd+F "Find in file" toggle. The diff mirrors Monaco's native
    * find widget (on the modified side) to it: true opens find, false closes it.
@@ -86,6 +93,14 @@ interface MonacoDiffViewerProps {
    */
   onSearchHandled?: () => void;
 }
+
+/** Warm the shared themes and grammar without mounting an editor or starting a diff. */
+export function prepareDiffEditor(lang: ReturnType<typeof detectLang>) {
+  return Promise.all([ensureMonacoReady(), ensureLanguage(lang)]);
+}
+
+/** A committed snapshot's diff shows none of the working copy's comments. */
+const NO_COMMENTS: Comment[] = [];
 
 /**
  * Render a file's before/after diff in Monaco, with the comment layer on the
@@ -108,6 +123,8 @@ export function MonacoDiffViewer({
   activeSelection,
   onSetActiveSelection,
   pendingBodyRef,
+  attachToAgent,
+  commentable = true,
   searchOpen,
   searchFocusNonce,
   onSearchHandled,
@@ -127,7 +144,7 @@ export function MonacoDiffViewer({
     // not-yet-registered grammar/theme — independent of any remount key.
     setReady(false);
     setLoadError(false);
-    void Promise.all([ensureMonacoReady(), ensureLanguage(lang)]).then(
+    void prepareDiffEditor(lang).then(
       () => {
         if (!cancelled) setReady(true);
       },
@@ -276,12 +293,13 @@ export function MonacoDiffViewer({
   const commentButton = useMonacoCommentLayer({
     editorRef: modifiedEditorRef,
     mounted,
-    comments,
-    activeSelection,
+    comments: commentable ? comments : NO_COMMENTS,
+    activeSelection: commentable ? activeSelection : null,
     onSetActiveSelection,
-    canComment: canEdit,
+    canComment: canEdit && commentable,
     pendingBodyRef,
     path,
+    attachToAgent: commentable && attachToAgent,
   });
 
   const options = useMemo<DiffEditorProps["options"]>(() => {

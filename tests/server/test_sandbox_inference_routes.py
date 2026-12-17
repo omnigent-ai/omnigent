@@ -21,7 +21,12 @@ from omnigent.db.utils import generate_agent_id
 from omnigent.models import model_catalog
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
-from omnigent.server.managed_hosts import ManagedSandboxConfig, ManagedSandboxDeployment
+from omnigent.server.feature_flags import resolve_feature_flags
+from omnigent.server.managed_hosts import (
+    ManagedSandboxConfig,
+    ManagedSandboxDeployment,
+    NoReachableModels,
+)
 from omnigent.server.routes import sandbox_inference as sandbox_inference_routes
 from omnigent.server.routes import sessions as sessions_module
 from omnigent.server.routes.sessions import routes_core, routes_events
@@ -31,7 +36,9 @@ from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStor
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import HostStore
+from tests.budgets import budget
 from tests.server.helpers import build_agent_bundle, create_test_agent
+from tests.server.test_single_flight import _Poll
 
 pytestmark = pytest.mark.asyncio
 
@@ -280,6 +287,92 @@ async def test_gateway_preview_needs_no_host_or_inference_binding(env: _Env, row
     assert response.headers["cache-control"] == "private, no-store"
     target.default_model_options.assert_awaited_once_with("codex-native", None)
     assert env.persisted() == before
+    env.launch.assert_not_called()
+
+
+async def test_gateway_preview_bursts_share_only_inflight_provider_discovery(env: _Env):
+    from omnigent.server.inference_catalog import SandboxInferenceService
+
+    target = env.app.state.sandbox_config.default
+    target.host_config = None
+    env.app.state.inference_catalog = SandboxInferenceService(env.app.state)
+    entered, release = asyncio.Event(), asyncio.Event()
+    calls = 0
+
+    # Only the external provider lookup is held; the route and inference service stay real.
+    async def discover(harness: str, user_id: str | None) -> list[dict[str, Any]]:
+        nonlocal calls
+        calls += 1
+        number = calls
+        entered.set()
+        await release.wait()
+        return [{"id": f"gateway/model-{number}"}]
+
+    target.default_model_options = discover
+    path = "/v1/sandbox-providers/agent_sandbox/harnesses/codex-native/model-options"
+    for features, expected_reads in (
+        ("serving_capacity", 1),
+        ("-serving_capacity", 20),
+        ("serving_capacity", 1),
+    ):
+        env.app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": features})
+        entered, release = asyncio.Event(), asyncio.Event()
+        before = calls
+        polls = [_Poll(env.app, path) for _ in range(20)]
+        tasks = [asyncio.create_task(poll.run()) for poll in polls]
+        try:
+            await asyncio.gather(*(poll.started.wait() for poll in polls))
+            await asyncio.wait_for(entered.wait(), budget(5))
+            release.set()
+            await asyncio.wait_for(asyncio.gather(*tasks), budget(10))
+            bodies = [poll.body() for poll in polls]
+            assert all(body["status"] == "ready" for body in bodies)
+            assert len({body["models"][0]["id"] for body in bodies}) == expected_reads
+            assert calls - before == expected_reads
+
+            later = _Poll(env.app, path)
+            await later.run()
+            assert later.body()["models"] == [{"id": f"gateway/model-{calls}", "isDefault": False}]
+            assert calls - before == expected_reads + 1
+        finally:
+            release.set()
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.parametrize(
+    ("reason", "expected_error"),
+    [
+        (("No models are available for Codex.",), {"error": "No models are available for Codex."}),
+        ((), {}),
+        (("first", "second"), {}),
+        (("x" * 400,), {"error": "x" * 300}),
+    ],
+    ids=["with-reason", "without-reason", "non-message-args", "long-reason"],
+)
+async def test_provider_certain_no_model_is_reachable_reports_unsupported(
+    env: _Env, reason, expected_error
+):
+    from omnigent.server.inference_catalog import SandboxInferenceService
+
+    target = env.app.state.sandbox_config.default
+    target.host_config = None
+    target.default_model_options = AsyncMock(side_effect=NoReachableModels(*reason))
+    env.app.state.inference_catalog = SandboxInferenceService(env.app.state)
+    response = await env.client.get(
+        "/v1/sandbox-providers/agent_sandbox/harnesses/codex-native/model-options"
+    )
+    assert response.status_code == 200, response.text
+    assert response.json() == {
+        "configured": False,
+        "models": [],
+        "configuration_revision": None,
+        "provider_label": "AI Gateway",
+        "default_model": None,
+        "status": "unsupported",
+        **expected_error,
+    }
     env.launch.assert_not_called()
 
 
@@ -753,13 +846,14 @@ async def test_rejected_native_switch_restores_saved_model(
     )
 
     assert response.status_code == 503, response.text
-    assert "previous selection has been restored" in response.text
+    assert "Please check the current selection and try again" in response.text
     runner_post.assert_awaited_once()
     assert runner_post.call_args.args == (f"/v1/sessions/{session_id}/events",)
     assert runner_post.call_args.kwargs["json"] == {
         "type": "model_change",
         "model": forwarded_model,
         "rollback_on_refusal": True,
+        "cold_start_settings": True,
     }
     saved = env.store.get_conversation(session_id)
     assert saved is not None

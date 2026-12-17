@@ -1,10 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
+  appendReplyDraft,
+  authoredReplyText,
   readComposerDraft,
   removeReplyQuote,
   restoreReplyDraft,
   serializeReplyDraft,
   snapshotReplyDraft,
+  withReplyText,
   type ReplyDraft,
 } from "./replyDraft";
 
@@ -128,5 +131,34 @@ describe("reply drafts", () => {
       text: "",
     };
     expect(removeReplyQuote(draft, "real")).toEqual({ quotes: [], text: "  \n" });
+  });
+
+  it("appends a draft as a new paragraph, keeping both drafts' cards and authored text", () => {
+    const first: ReplyDraft = {
+      quotes: [{ id: "a", before: "", text: "Earlier" }],
+      text: "check this ",
+    };
+    const second: ReplyDraft = {
+      quotes: [{ id: "b", before: "Also", text: "Later" }],
+      text: "and this",
+    };
+    const appended = appendReplyDraft(first, second);
+    expect(appended.quotes.map((quote) => quote.id)).toEqual(["a", "b"]);
+    expect(serializeReplyDraft(appended)).toBe(
+      "> Earlier\n\ncheck this \n\nAlso\n\n> Later\n\nand this",
+    );
+    expect(
+      appendReplyDraft({ quotes: [], text: "draft\n" }, { quotes: [], text: "queued" }),
+    ).toEqual({ quotes: [], text: "draft\n\nqueued" });
+  });
+
+  it("edits one text segment and reads the authored text without the quotes", () => {
+    const edited = withReplyText(interleaved, "second", "Revised answer");
+    expect(edited.quotes.map((quote) => quote.before)).toEqual(["Introduction", "Revised answer"]);
+    expect(withReplyText(interleaved, null, "Closing").text).toBe("Closing");
+    expect(authoredReplyText(edited)).toBe("Introduction\nRevised answer\nSecond answer");
+    expect(authoredReplyText({ quotes: [{ id: "q", before: "", text: "Quoted" }], text: "" })).toBe(
+      "\n",
+    );
   });
 });

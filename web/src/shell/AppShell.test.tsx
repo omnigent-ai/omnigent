@@ -1,18 +1,66 @@
+vi.mock("@/lib/fetchSessionHostId", () => ({
+  fetchSessionHostId: vi.fn().mockResolvedValue("local-host"),
+}));
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+
+// Counts renders of ⌘K's Mark all as read and Resume sandbox, which render nothing themselves.
+const paletteCommandMounts = vi.hoisted(() => ({ markAllRead: 0, resumeSandbox: 0 }));
+vi.mock("@/shell/markAllReadPaletteCommand", async (importOriginal) => {
+  const original = await importOriginal<typeof MarkAllReadPaletteCommandModule>();
+  return {
+    ...original,
+    MarkAllReadPaletteCommand: () => {
+      paletteCommandMounts.markAllRead += 1;
+      return original.MarkAllReadPaletteCommand();
+    },
+  };
+});
+vi.mock("@/shell/resumeSandboxCommand", async (importOriginal) => {
+  const original = await importOriginal<typeof ResumeSandboxCommandModule>();
+  return {
+    ...original,
+    ResumeSandboxPaletteCommand: () => {
+      paletteCommandMounts.resumeSandbox += 1;
+      return original.ResumeSandboxPaletteCommand();
+    },
+  };
+});
 
 vi.mock("@/hooks/useScopeCache", () => import("@/test/mockScopeCache"));
 vi.mock("@/pages/CanvasPage", () => ({ CanvasPage: () => <div>canvas board</div> }));
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
+import type * as MarkAllReadPaletteCommandModule from "@/shell/markAllReadPaletteCommand";
+import type * as ResumeSandboxCommandModule from "@/shell/resumeSandboxCommand";
+import type * as ClaudeTerminalDraftModule from "@/lib/claudeTerminalDraft";
 import type * as UseTerminalsModule from "@/hooks/useTerminals";
+import type { TerminalInfo } from "@/lib/terminals";
+import type * as UsePullRequestsModule from "@/hooks/usePullRequests";
 import type * as UseChildSessionsModule from "@/hooks/useChildSessions";
 import type * as UseSessionModule from "@/hooks/useSession";
 import type * as UseHostsModule from "@/hooks/useHosts";
+import type * as IdentityModule from "@/lib/identity";
 import type * as UseConversationsModule from "@/hooks/useConversations";
+import type * as UseWorkspaceModule from "@/hooks/useWorkspaceChangedFiles";
 import type * as RunnerHealthModule from "@/hooks/RunnerHealthProvider";
 import type * as SessionsApiModule from "@/lib/sessionsApi";
+import type * as SpaceApiModule from "@/spaces/api/spaceApi";
+import { sessionSpacesKey } from "@/spaces/ui/spaceQueries";
+import { getSpaceShelf, getSessionSpaces, listSpaces } from "@/spaces/api/spaceApi";
+import {
+  SPACE_FULL_SCREEN_PARAM,
+  rememberSpaceFullScreenInSession,
+  spaceCoversConversation,
+  resetSpaceRailRequests,
+  useSpaceRailRequest,
+} from "@/lib/spaceRailTabs";
+import { MOBILE_BREAKPOINT_PX } from "@/hooks/useIsMobileViewport";
+import { FactorySessionIdentity } from "@/projectHome/FactorySessionIdentity";
+import { spaceFixture } from "@/spaces/ui/testUtils";
+import { IN_APP_SPACE_OPEN } from "@/spaces/ui/spaceNavigation";
+import { resetSpaceTabOrders } from "@/spaces/ui/SpaceRailTabs";
 
-import { useCallback, useState } from "react";
+import { lazy, useCallback, useContext, useLayoutEffect, useState } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import {
@@ -22,17 +70,27 @@ import {
   Routes,
   useLocation,
   useNavigate,
+  useParams,
   useSearchParams,
 } from "react-router-dom";
+import { setEmbedRoot } from "@/lib/host";
+import { EmbeddedProvider } from "@/lib/embedded";
 import { RoutingProvider, reactRouterRouting, type RoutingApi } from "@/lib/routing";
-import { useFileViewer } from "./FileViewerContext";
+import { FileViewerContext, useFileViewer } from "./FileViewerContext";
+import { ShellCommandContext, ShellCommandDraftContext } from "./ShellCommandContext";
+import { resetDesktopCommandsForTests } from "@/lib/desktopCommands";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type { ServerInfo } from "@/lib/capabilities";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
-import { AGENT_BROWSER_TAB_ID } from "@/hooks/useBrowserTabs";
+import { AGENT_BROWSER_TAB_ID, browserViewId } from "@/hooks/useBrowserTabs";
 import { clearOptimisticTitles, recordOptimisticTitle } from "@/lib/optimisticTitles";
+import { writeOpenLinksInApp } from "@/lib/linkOpenPreferences";
+import { maybeOpenLinkInApp } from "@/lib/openLinkInApp";
 import { readSessionWorkspaceState, writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
+import { useSandboxAutoWake } from "@/hooks/useSandboxAutoWake";
+import { useSessionReconnect } from "@/hooks/useSessionReconnect";
 import { writeWorkspacePanelDefault } from "@/lib/workspacePanelPreferences";
+import { writePinnedWorkspaceTabs } from "@/lib/workspaceTabPreferences";
 
 const runnerHealthState = vi.hoisted(() => ({
   runnerOnline: undefined as boolean | undefined,
@@ -67,10 +125,17 @@ vi.mock("@/hooks/useTerminals", async (importOriginal) => ({
   // network-backed hooks are replaced.
   ...(await importOriginal<typeof UseTerminalsModule>()),
   useTerminals: vi.fn(() => ({ terminals: [], isLoading: false, error: null })),
-  useDeleteTerminal: vi.fn(() => ({ mutate: vi.fn(), isPending: false, isError: false })),
+  useDeleteTerminal: vi.fn(() => ({
+    mutate: vi.fn(),
+    mutateAsync: vi.fn(() => Promise.resolve()),
+    isPending: false,
+    isError: false,
+  })),
+  useCreateTerminal: vi.fn(() => ({ mutate: vi.fn(), launch: vi.fn(), isPending: false })),
 }));
 
-vi.mock("@/hooks/useWorkspaceChangedFiles", () => ({
+vi.mock("@/hooks/useWorkspaceChangedFiles", async (importOriginal) => ({
+  ...(await importOriginal<typeof UseWorkspaceModule>()),
   useWorkspaceEnvironment: vi.fn(() => ({ data: undefined, isLoading: true })),
   useWorkspaceChangedFiles: vi.fn(() => ({ data: undefined, isLoading: true })),
 }));
@@ -79,7 +144,9 @@ vi.mock("@/hooks/useWorkspaceChangedFiles", () => ({
 // loading here (tab visible, matching the Files gate's no-flash default) so
 // no network-backed query fires. Tab visibility itself is covered in
 // AppShell.pullRequestTabVisibility.test.tsx.
-vi.mock("@/hooks/usePullRequests", () => ({
+vi.mock("@/hooks/usePullRequests", async (importOriginal) => ({
+  // The tabs sidebar reads the rest of this module, so only the one hook is replaced.
+  ...(await importOriginal<typeof UsePullRequestsModule>()),
   usePullRequestInfo: vi.fn(() => ({ data: undefined, isLoading: true })),
 }));
 
@@ -113,6 +180,8 @@ vi.mock("@/lib/sessionsApi", async (importOriginal) => {
     ...actual,
     forkSession: vi.fn(),
     getSessionSlim: vi.fn(actual.getSessionSlim),
+    // The approval POST; the store's own submission logic runs for real.
+    approve: vi.fn(),
   };
 });
 
@@ -126,8 +195,19 @@ vi.mock("@/hooks/useAgents", () => ({
   useDeleteMcpServer: () => ({ mutate: vi.fn(), isPending: false, error: null }),
 }));
 
+// Spaces render only in the space full screen contract below, where the feature is on. The
+// space itself (frame, SDK) has its own tests; here it names itself.
+vi.mock("@/spaces/api/spaceApi", async (importOriginal) => ({
+  ...(await importOriginal<typeof SpaceApiModule>()),
+  getSessionSpaces: vi.fn(),
+  getSpaceShelf: vi.fn(),
+  listSpaces: vi.fn(),
+}));
+vi.mock("@/spaces/ui/SpaceView", () => ({
+  SpaceView: ({ space }: { space: { name: string } }) => <p>shows {space.name}</p>,
+}));
 vi.mock("./Sidebar", () => ({
-  isMobileViewport: () => !window.matchMedia("(min-width: 768px)").matches,
+  isMobileViewport: () => !window.matchMedia("(min-width: 1181px)").matches,
   // Reflect the open/peek props so tests can assert sidebar collapse/expand and
   // whether it is peeking (a floating hover card rather than a docked panel).
   // Rendered as aside.conversations-sidebar like the real one, so the
@@ -181,21 +261,23 @@ vi.mock("./FilesPanel", () => ({
   ),
 }));
 vi.mock("./FileViewer", () => ({
-  // frameless=true → the inline desktop viewer (always open when rendered).
-  // frameless=false/absent → the mobile push-panel (open prop controls visibility).
-  // Use different testids so tests can target the one they care about.
+  // One frameless viewer moves between desktop and mobile layouts.
   FileViewer: ({
     open,
     path,
     position,
     onClose,
     frameless,
+    onShare,
+    shareDisabledReason,
   }: {
     open: boolean;
     path: string;
-    position?: { line: number; column?: number };
+    position?: { line: number; column?: number; endLine?: number };
     onClose: () => void;
     frameless?: boolean;
+    onShare?: () => void;
+    shareDisabledReason?: string;
   }) => (
     <div
       data-testid={frameless ? "file-viewer-inline" : "file-viewer"}
@@ -203,10 +285,22 @@ vi.mock("./FileViewer", () => ({
       data-path={path}
       data-line={position?.line}
       data-column={position?.column}
+      data-end-line={position?.endLine}
     >
       <button type="button" aria-label="file-viewer: close" onClick={onClose}>
         close
       </button>
+      {onShare && (
+        <button
+          type="button"
+          aria-label="file-viewer: share"
+          disabled={!!shareDisabledReason}
+          title={shareDisabledReason}
+          onClick={onShare}
+        >
+          share
+        </button>
+      )}
     </div>
   ),
 }));
@@ -229,11 +323,24 @@ vi.mock("./SubagentsPanel", () => ({
     <div data-testid="subagents-panel" data-conversation-id={conversationId} />
   ),
 }));
+vi.mock("./PullRequestPanel", () => ({
+  PullRequestPanel: ({ conversationId }: { conversationId: string }) => (
+    <div data-testid="pull-request-panel" data-conversation-id={conversationId} />
+  ),
+}));
 // The real WorkspacePanel mounts a rail xterm for an open shell tab; stub the
 // low-level view to a marker echoing the attached terminal id.
 vi.mock("@/components/blocks/TerminalView", () => ({
-  TerminalView: ({ terminalId }: { terminalId: string }) => (
-    <div data-testid="terminal-view-stub">{terminalId}</div>
+  TerminalView: ({
+    terminalId,
+    focusOnConnect,
+  }: {
+    terminalId: string;
+    focusOnConnect?: boolean;
+  }) => (
+    <div data-testid="terminal-view-stub" data-focus-on-connect={String(focusOnConnect)}>
+      {terminalId}
+    </div>
   ),
 }));
 vi.mock("./FilesPanelDrawer", () => ({
@@ -245,6 +352,39 @@ vi.mock("./FilesPanelDrawer", () => ({
     />
   ),
 }));
+// What the runner says about a shell being closed; none answers 404, as an older server does.
+// `held` keeps every answer back until it settles.
+const shellRunner = vi.hoisted(() => ({
+  reading: null as Record<string, unknown> | null,
+  asked: [] as string[],
+  held: null as Promise<void> | null,
+}));
+// Answers the requests for a session's spaces list while set; the real fetch serves the rest.
+const sessionSpacesFetch = vi.hoisted(() => ({
+  answer: null as null | ((url: string) => Promise<Response>),
+}));
+vi.mock("@/lib/identity", async (importOriginal) => {
+  const actual = await importOriginal<typeof IdentityModule>();
+  return {
+    ...actual,
+    authenticatedFetch: async (url: string, init?: RequestInit) => {
+      if (sessionSpacesFetch.answer !== null && url.includes("/spaces/sessions/")) {
+        return sessionSpacesFetch.answer(url);
+      }
+      const shell = /\/resources\/terminals\/([^/]+)\/shell$/.exec(url);
+      if (!shell) return actual.authenticatedFetch(url, init);
+      shellRunner.asked.push(decodeURIComponent(shell[1]));
+      await shellRunner.held;
+      const reading = shellRunner.reading;
+      return new Response(JSON.stringify(reading ?? {}), { status: reading ? 200 : 404 });
+    },
+  };
+});
+vi.mock("@/lib/claudeTerminalDraft", async (importOriginal) => ({
+  ...(await importOriginal<typeof ClaudeTerminalDraftModule>()),
+  handOffClaudeDraft: vi.fn(),
+}));
+
 vi.mock("./TerminalsPanel", () => ({
   TerminalsPanel: ({
     open,
@@ -264,8 +404,15 @@ vi.mock("./TerminalsPanel", () => ({
   ),
 }));
 
-import { useConversations } from "@/hooks/useConversations";
-import { useTerminals, useDeleteTerminal } from "@/hooks/useTerminals";
+import { PROJECT_LABEL_KEY, useConversations, useProjects } from "@/hooks/useConversations";
+import { factoryKeys } from "@/lib/factoryApi";
+import { getProject, projectByIdKey } from "@/lib/projectsApi";
+import {
+  useCreateTerminal,
+  useTerminals,
+  useDeleteTerminal,
+  type TerminalLaunchCallbacks,
+} from "@/hooks/useTerminals";
 
 const useConvMock = vi.mocked(useConversations);
 const useTerminalsMock = vi.mocked(useTerminals);
@@ -293,18 +440,29 @@ const useHostsMock = vi.mocked(useHosts);
 
 import { useSessionAgent } from "@/hooks/useAgents";
 import type { Agent } from "@/hooks/useAgents";
-import { forkSession, getSessionSlim } from "@/lib/sessionsApi";
-import type { Session } from "@/lib/types";
+import { approve, forkSession, getSessionSlim } from "@/lib/sessionsApi";
+import type { AnyBlock } from "@/lib/blocks";
+import type { Session, SessionStatus } from "@/lib/types";
+import type { Conversation } from "@/hooks/useConversations";
 import { toast } from "sonner";
 
 const useSessionAgentMock = vi.mocked(useSessionAgent);
 const forkSessionMock = vi.mocked(forkSession);
 const getSessionSlimMock = vi.mocked(getSessionSlim);
 
+import { handOffClaudeDraft } from "@/lib/claudeTerminalDraft";
+
+const handOffClaudeDraftMock = vi.mocked(handOffClaudeDraft);
+
 import { AppShell } from "./AppShell";
 import { useTerminalFirst } from "./TerminalFirstContext";
 import { useForkDialog } from "./ForkDialogContext";
-import { useChatStore } from "@/store/chatStore";
+import { bindConversationForTest, useChatStore } from "@/store/chatStore";
+import {
+  openTasksTab,
+  showTasksTabBesideChat,
+  useSessionTasksActions,
+} from "@/store/sessionTasksActions";
 import { ConversationScopeContext } from "@/components/chat/conversationScope";
 import { ErrorBanner } from "@/components/blocks/StatusBlocks";
 
@@ -406,6 +564,26 @@ function LocationDisplay() {
  * what AppShell keys the /settings sidebar pin off, so the tests need a real
  * router transition rather than a re-render.
  */
+/** A file viewer holding unsaved edits: file navigation waits until "allow leaving". */
+function DirtyFileViewerProbe() {
+  const registerNavigationGuard = useContext(FileViewerContext)?.registerNavigationGuard;
+  const [allowLeaving, setAllowLeaving] = useState<(() => void) | null>(null);
+  useLayoutEffect(
+    () => registerNavigationGuard?.((_path, _options, navigate) => setAllowLeaving(() => navigate)),
+    [registerNavigationGuard],
+  );
+  return allowLeaving ? (
+    <>
+      <button type="button" onClick={allowLeaving}>
+        allow leaving
+      </button>
+      <button type="button" onClick={() => setAllowLeaving(null)}>
+        Keep editing
+      </button>
+    </>
+  ) : null;
+}
+
 function NavProbe() {
   const navigate = useNavigate();
   return (
@@ -435,6 +613,35 @@ function PathDisplay() {
  * test can exercise the conversation-switch effect (AppShell stays mounted,
  * only the :conversationId route param changes) without a full remount.
  */
+const railOpenState = () =>
+  document.querySelector('aside[aria-label="Workspace"]')?.getAttribute("data-state") ?? "none";
+
+/** Records `snapshot` (the rail's open state by default) in each session's first commit. */
+function RailFirstFrameProbe({
+  frames,
+  to,
+  snapshot = railOpenState,
+}: {
+  frames: string[];
+  to: string;
+  snapshot?: () => string;
+}) {
+  const { conversationId } = useParams();
+  useLayoutEffect(() => {
+    frames.push(`${conversationId}:${snapshot()}`);
+  }, [conversationId, frames]); // eslint-disable-line react-hooks/exhaustive-deps
+  return <SessionNavButton to={to} />;
+}
+
+function SwitchTo({ to }: { to: string }) {
+  const navigate = useNavigate();
+  return (
+    <button type="button" onClick={() => navigate(to)}>
+      switch to {to}
+    </button>
+  );
+}
+
 function SessionNavButton({ to }: { to: string }) {
   const navigate = useNavigate();
   return (
@@ -520,14 +727,35 @@ function sessionShellTree(
   return shellTree(client, path, <Route path="c/:conversationId" element={content} />);
 }
 
+function SandboxAutoWakeProbe({ canWake }: { canWake: boolean | null }) {
+  const { conversationId } = useParams<{ conversationId: string }>();
+  const { reconnect } = useSessionReconnect({
+    sessionId: conversationId ?? null,
+    hostId: "sandbox-1",
+    hostResumable: true,
+    hostOnline: false,
+    isOwner: true,
+  });
+  useSandboxAutoWake(conversationId, canWake, () => void reconnect());
+  return null;
+}
+
 function renderShell(
   path: string,
   info?: ServerInfo,
-  options: { rerenderable?: boolean; sessionNavTo?: string } = {},
+  options: {
+    rerenderable?: boolean;
+    sessionNavTo?: string;
+    dirtyFileViewer?: boolean;
+    sandboxAutoWake?: boolean | null;
+    sessionContent?: ReactNode;
+    seedQueryClient?: (client: QueryClient) => void;
+  } = {},
 ) {
   const qc = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
+  options.seedQueryClient?.(qc);
   const tree = shellTree(
     qc,
     path,
@@ -548,7 +776,12 @@ function renderShell(
             <TerminalFirstViewProbe />
             <ForkDialogProbe />
             <NavProbe />
+            {options.sessionContent}
             {options.sessionNavTo && <SessionNavButton to={options.sessionNavTo} />}
+            {options.dirtyFileViewer && <DirtyFileViewerProbe />}
+            {options.sandboxAutoWake !== undefined && (
+              <SandboxAutoWakeProbe canWake={options.sandboxAutoWake} />
+            )}
             <LocationDisplay />
           </>
         }
@@ -560,7 +793,7 @@ function renderShell(
               Settings button and the sidebar's Back row, both of which live in
               components mocked out here. */}
       <Route
-        path="settings"
+        path="settings/*"
         element={
           <>
             <div>settings</div>
@@ -569,6 +802,7 @@ function renderShell(
           </>
         }
       />
+      <Route path="inbox" element={<PathDisplay />} />
       <Route path="extensions/:extensionId/*" element={<div>extension page</div>} />
     </>,
     <AppShellWithRerenderProbe enabled={options.rerenderable === true} />,
@@ -586,6 +820,7 @@ function mockConversations(
     id: string;
     permission_level: number | null;
     labels?: Record<string, string>;
+    project_id?: string | null;
     host_id?: string | null;
     runner_id?: string | null;
     workspace?: string | null;
@@ -604,6 +839,7 @@ function mockConversations(
             created_at: c.created_at ?? 0,
             updated_at: 0,
             labels: c.labels ?? {},
+            project_id: c.project_id,
             permission_level: c.permission_level,
             host_id: c.host_id ?? null,
             runner_id: c.runner_id ?? null,
@@ -676,10 +912,10 @@ beforeEach(() => {
     isLoading: false,
     error: null,
   });
-  deleteTerminalMutate = vi.fn();
+  deleteTerminalMutate = vi.fn(() => Promise.resolve());
   useDeleteTerminalMock.mockReset();
   useDeleteTerminalMock.mockReturnValue({
-    mutate: deleteTerminalMutate,
+    mutateAsync: deleteTerminalMutate,
     isPending: false,
     isError: false,
   } as unknown as ReturnType<typeof useDeleteTerminal>);
@@ -722,13 +958,19 @@ beforeEach(() => {
   // Reset terminal-first startup signals so one test's terminalPending /
   // failed status can't leak into another's terminalStartingUp.
   useChatStore.setState({
+    conversationId: null,
+    loadingConversation: false,
     terminalPending: false,
     sessionStatus: "idle",
     status: "idle",
+    sandboxStatus: null,
   });
 });
 
 afterEach(() => {
+  shellRunner.reading = null;
+  shellRunner.asked = [];
+  shellRunner.held = null;
   toast.dismiss();
   cleanup();
   vi.useRealTimers();
@@ -739,6 +981,20 @@ describe("AppShell header", () => {
     mockConversations([]);
     renderShell("/");
     expect(screen.getByRole("button", { name: /sidebar/i })).toBeInTheDocument();
+  });
+
+  it("keeps the sidebar while a lazy page's chunk loads", () => {
+    mockConversations([]);
+    const PendingChunkPage = lazy(() => new Promise<never>(() => {}));
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(shellTree(qc, "/inbox", <Route path="inbox" element={<PendingChunkPage />} />));
+
+    fireEvent.click(screen.getByRole("button", { name: "Open sidebar" }));
+
+    expect(screen.getByTestId("sidebar")).toHaveAttribute("data-open", "true");
+    expect(
+      within(screen.getByRole("main")).getByRole("status", { name: "Loading" }),
+    ).toBeInTheDocument();
   });
 
   it("does not fetch child sessions for a temp id in debug mode", () => {
@@ -785,12 +1041,355 @@ describe("AppShell header", () => {
     expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
   });
 
+  it("leaves an agent-created session's creator out of the header", async () => {
+    mockConversations([]);
+    getSessionSlimMock.mockResolvedValue({ id: "conv_manager", title: "Manager" } as Session);
+    useSessionMock.mockReturnValue({
+      session: {
+        id: "conv_worker",
+        agentId: "ag_owner",
+        agentName: "developer",
+        runnerId: null,
+        status: "idle",
+        createdAt: 1_700_000_000,
+        title: "Docs worker",
+        labels: { "omnigent.created_by_session_id": "conv_manager" },
+        items: [],
+        pendingElicitations: [],
+        permissionLevel: 4,
+        parentSessionId: null,
+        subAgentName: null,
+        kind: "default",
+      },
+      isLoading: false,
+      error: null,
+    });
+
+    renderShell("/c/conv_worker");
+    // Let any creator lookup settle so a late label would have rendered.
+    await act(async () => {});
+
+    expect(screen.getByText("Docs worker")).toBeInTheDocument();
+    expect(screen.queryByText(/Created by/)).toBeNull();
+    expect(getSessionSlimMock).not.toHaveBeenCalledWith("conv_manager");
+  });
+
+  it("does not read an off-window ordinary session's shared project", async () => {
+    const projectId = "a".repeat(32);
+    const project = {
+      id: projectId,
+      name: "Shared launch plan",
+      shared: true,
+      owner_id: "casey.morgan@example.test",
+    };
+    const originalFetch = globalThis.fetch;
+    const projectReads: string[] = [];
+    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(input instanceof Request ? input.url : String(input), location.origin)
+        .pathname;
+      if (path !== `/v1/projects/${projectId}`) return originalFetch(input, init);
+      projectReads.push(path);
+      return Promise.resolve(Response.json(project));
+    });
+    onTestFinished(() => {
+      vi.stubGlobal("fetch", originalFetch);
+    });
+    mockConversations([]);
+    useSessionMock.mockReturnValue({
+      session: {
+        id: "shared_session",
+        title: "Shared review",
+        projectId,
+        permissionLevel: 1,
+        labels: {},
+        parentSessionId: null,
+        items: [],
+        pendingElicitations: [],
+      } as unknown as Session,
+      isLoading: false,
+      error: null,
+    });
+    const shell = renderShell("/c/shared_session", serverInfo({ factory_available: true }));
+    await act(async () => {});
+    expect(shell.queryClient.getQueryData(projectByIdKey(projectId))).toBeUndefined();
+    expect(projectReads).toEqual([]);
+    expect(screen.queryByText(project.name)).not.toBeInTheDocument();
+  });
+
   it.each([
-    { title: "Off-window owner session", archived: false },
-    { title: null, archived: true },
+    { permissionLevel: 1, role: "Lead" },
+    { permissionLevel: 3, role: "Lead" },
+    { permissionLevel: 4, role: "Lead" },
+    { permissionLevel: 4, role: "Designer" },
+    { permissionLevel: 1, role: "Designer" },
+    { permissionLevel: 1, role: "Designer", projectCached: false },
+    { permissionLevel: 1, role: "Designer", projectCached: false, factoryCached: false },
+  ])(
+    "renders authorized Factory data and cache updates for an off-window $role (access=$permissionLevel)",
+    async ({ permissionLevel, role, projectCached = true, factoryCached = true }) => {
+      const projectId = "0123456789abcdef0123456789abcdef";
+      let projectName = "Example Factory";
+      const projectReads: string[] = [];
+      const factoryReads: string[] = [];
+      {
+        const originalFetch = globalThis.fetch;
+        vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
+          const path = new URL(
+            input instanceof Request ? input.url : String(input),
+            location.origin,
+          ).pathname;
+          if (path.startsWith(`/v1/projects/${projectId}/factory`)) factoryReads.push(path);
+          if (path !== `/v1/projects/${projectId}`) return originalFetch(input, init);
+          projectReads.push(path);
+          return Promise.resolve(Response.json({ id: projectId, name: projectName, config: {} }));
+        });
+        onTestFinished(() => {
+          vi.stubGlobal("fetch", originalFetch);
+        });
+      }
+      const projectsMock = vi.mocked(useProjects);
+      projectsMock.mockImplementation(
+        () =>
+          ({
+            data:
+              permissionLevel === 4
+                ? [
+                    { id: "other-project", name: projectName, icon: "🌳" },
+                    { id: projectId, name: projectName, icon: "🚀" },
+                  ]
+                : [],
+          }) as ReturnType<typeof useProjects>,
+      );
+      onTestFinished(() => {
+        projectsMock.mockReturnValue({ data: [] } as unknown as ReturnType<typeof useProjects>);
+      });
+      mockConversations([]);
+      useSessionMock.mockReturnValue({
+        session: {
+          id: "role-session",
+          title: role,
+          agentName: "codex-native-ui",
+          harness: "codex-native",
+          projectId,
+          permissionLevel,
+          labels: {
+            [PROJECT_LABEL_KEY]: "Old Factory",
+            "omnigent.project_identity_id":
+              role === "Lead" ? "00000000000000000000000000000001" : "designer",
+          },
+          parentSessionId: null,
+          items: [],
+          pendingElicitations: [],
+        } as unknown as Session,
+        isLoading: false,
+        error: null,
+      });
+      const shell = renderShell("/c/role-session", serverInfo({ factory_available: true }), {
+        rerenderable: true,
+        sessionContent: role === "Lead" && <FactorySessionIdentity sessionId="role-session" />,
+        seedQueryClient: (client) => {
+          if (!factoryCached) return;
+          client.setQueryData(factoryKeys.settings(projectId), { enabled: true });
+          client.setQueryData(factoryKeys.identities(projectId), {
+            data: [
+              {
+                id: role === "Lead" ? "orchestrator" : "designer",
+                name: role,
+                is_lead: role === "Lead",
+              },
+            ],
+          });
+          if (permissionLevel === 1 && projectCached)
+            client.setQueryData(projectByIdKey(projectId), {
+              id: projectId,
+              name: projectName,
+              config: {},
+            });
+        },
+      });
+      const breadcrumb = screen.getByRole("navigation", { name: "Conversation" });
+      if (!projectCached) {
+        await act(async () => {});
+        expect(within(breadcrumb).queryByRole("link", { name: /^Project:/ })).toBeNull();
+        expect(breadcrumb).toHaveTextContent(role);
+        expect(projectReads).toHaveLength(0);
+        expect(factoryReads).toHaveLength(0);
+        return;
+      }
+      await waitFor(() =>
+        expect(within(breadcrumb).getByText("Example Factory")).toBeInTheDocument(),
+      );
+      expect(projectReads).toHaveLength(permissionLevel === 3 ? 1 : 0);
+      if (role === "Lead") {
+        const header = breadcrumb.closest("header")!;
+        const headerPortrait = within(header).getByRole("img", { name: "Lead agent" });
+        expect(headerPortrait.parentElement).toHaveClass("max-md:hidden");
+        const portraits = screen.getAllByRole("img", { name: "Lead agent" });
+        expect(portraits).toHaveLength(2);
+        const transcriptPortrait = portraits.find((portrait) => !header.contains(portrait))!;
+        expect(transcriptPortrait.parentElement).toHaveClass("md:hidden");
+        expect(transcriptPortrait.parentElement).not.toHaveClass("hidden");
+        expect(transcriptPortrait.parentElement).not.toHaveClass("max-md:hidden");
+        for (const portrait of portraits)
+          expect(portrait.querySelector('[data-harness-icon="codex"]')).not.toBeNull();
+      } else expect(screen.queryByRole("img", { name: "Designer agent" })).toBeNull();
+      if (permissionLevel === 4)
+        expect(within(breadcrumb).getByTestId("project-icon")).toHaveTextContent("🚀");
+      expect(breadcrumb).toHaveTextContent(`Example Factory/${role}`);
+      expect(screen.queryByTestId("header-project-tag")).not.toBeInTheDocument();
+      expect(
+        within(breadcrumb).getByRole("link", { name: `Project: ${projectName}` }),
+      ).toHaveAttribute("href", `/projects/Example%20Factory?projectId=${projectId}`);
+
+      projectName = "Renamed Factory";
+      if (permissionLevel !== 4)
+        await act(() =>
+          shell.queryClient.setQueryData(projectByIdKey(projectId), {
+            id: projectId,
+            name: projectName,
+            config: {},
+          }),
+        );
+      fireEvent.click(screen.getByTestId("rerender-shell"));
+      expect(
+        within(breadcrumb).getByRole("link", { name: `Project: ${projectName}` }),
+      ).toHaveAttribute("href", `/projects/Renamed%20Factory?projectId=${projectId}`);
+      expect(within(breadcrumb).queryByText("Old Factory")).not.toBeInTheDocument();
+      if (permissionLevel !== 4) {
+        const originalFetch = globalThis.fetch;
+        vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) =>
+          String(input).endsWith(`/v1/projects/${projectId}`)
+            ? Promise.resolve(Response.json({}, { status: 403 }))
+            : originalFetch(input, init),
+        );
+        onTestFinished(() => {
+          vi.stubGlobal("fetch", originalFetch);
+        });
+        await act(() =>
+          shell.queryClient
+            .fetchQuery({
+              queryKey: projectByIdKey(projectId),
+              queryFn: () => getProject(projectId),
+              staleTime: 0,
+            })
+            .catch(() => undefined),
+        );
+        await waitFor(() =>
+          expect(within(breadcrumb).queryByText(projectName)).not.toBeInTheDocument(),
+        );
+      }
+      await act(() =>
+        shell.queryClient.setQueryData(factoryKeys.settings(projectId), { enabled: false }),
+      );
+      await waitFor(() =>
+        expect(within(breadcrumb).queryByText(projectName)).not.toBeInTheDocument(),
+      );
+    },
+  );
+
+  it.each([
+    ["project-denied", "project", 403],
+    ["project-missing", "project", 404],
+    ["session-only-share", "factory", 403],
+    ["project-access-revoked", "factory", 404],
+    ["role-denied", "identities", 403],
+    ["role-missing", "identities", 404],
+    ["factory-off", "off", 200],
+    ["ordinary-session", "ordinary", 200],
+    ["unfiled-row-stale-snapshot", "unfiled", 200],
+    ["moved-row-stale-snapshot", "moved", 200],
+    ["different-session-snapshot", "mismatched", 200],
+  ])("does not reveal a Factory for %s", async (scenario, deniedResource, status) => {
+    const projectId = `project-${scenario}`;
+    mockConversations(
+      deniedResource === "unfiled" || deniedResource === "moved"
+        ? [
+            {
+              id: "shared-session",
+              permission_level: 1,
+              project_id: deniedResource === "unfiled" ? null : "different-project",
+            },
+          ]
+        : [
+            {
+              id: "shared-session",
+              permission_level: 1,
+              project_id: projectId,
+              labels:
+                deniedResource === "ordinary" ? {} : { [PROJECT_LABEL_KEY]: "Private Factory" },
+            },
+          ],
+    );
+    useSessionMock.mockReturnValue({
+      session: {
+        id: deniedResource === "mismatched" ? "previous-session" : "shared-session",
+        title: "Lead",
+        projectId,
+        permissionLevel: 1,
+        labels:
+          deniedResource === "ordinary"
+            ? {}
+            : { "omnigent.project_identity_id": "00000000000000000000000000000001" },
+        parentSessionId: null,
+        items: [],
+        pendingElicitations: [],
+      } as unknown as Session,
+      isLoading: false,
+      error: null,
+    });
+    const originalFetch = globalThis.fetch;
+    const requests: string[] = [];
+    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(input instanceof Request ? input.url : String(input), location.origin)
+        .pathname;
+      if (!path.startsWith(`/v1/projects/${projectId}`)) return originalFetch(input, init);
+      requests.push(path);
+      let resource = "project";
+      if (path.endsWith("/factory")) resource = "factory";
+      if (path.endsWith("/identities")) resource = "identities";
+      if (resource === deniedResource)
+        return Promise.resolve(
+          Response.json({ error: { message: "Private Factory" } }, { status }),
+        );
+      if (resource === "factory") return Promise.resolve(Response.json({ enabled: true }));
+      if (resource === "identities")
+        return Promise.resolve(
+          Response.json({
+            data: [{ id: "orchestrator", name: "Lead", is_lead: true }],
+            next_cursor: null,
+          }),
+        );
+      return Promise.resolve(Response.json({ id: projectId, name: "Private Factory", config: {} }));
+    });
+    onTestFinished(() => {
+      vi.stubGlobal("fetch", originalFetch);
+    });
+    const shell = renderShell(
+      "/c/shared-session",
+      serverInfo({ factory_available: deniedResource !== "off" }),
+    );
+    if (!["off", "ordinary", "unfiled", "moved", "mismatched"].includes(deniedResource)) {
+      const resourceKeys = {
+        factory: factoryKeys.settings(projectId),
+        identities: factoryKeys.identities(projectId),
+        project: projectByIdKey(projectId),
+      };
+      const key = resourceKeys[deniedResource as keyof typeof resourceKeys];
+      await waitFor(() => expect(shell.queryClient.getQueryState(key)?.status).toBe("error"));
+    } else expect(requests).toHaveLength(0);
+    expect(screen.getByRole("navigation", { name: "Conversation" })).toHaveTextContent("Lead");
+    expect(screen.queryByText("Private Factory")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/^Project:/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("img", { name: "Lead agent" })).not.toBeInTheDocument();
+  });
+
+  it.each([
+    { title: "Off-window owner session", archived: false, sibling: false },
+    { title: null, archived: true, sibling: false },
+    { title: "Archived sibling", archived: true, sibling: true },
   ])(
     "shows owner actions for an off-window session ($title, archived=$archived)",
-    ({ title, archived }) => {
+    ({ title, archived, sibling }) => {
       mockConversations([]);
       useSessionMock.mockReturnValue({
         session: {
@@ -802,6 +1401,7 @@ describe("AppShell header", () => {
           createdAt: 1_700_000_000,
           title,
           archived,
+          family: sibling ? { id: "family", representative_id: "other", pinned: false } : undefined,
           labels: {},
           items: [],
           pendingElicitations: [],
@@ -822,6 +1422,135 @@ describe("AppShell header", () => {
       expect(
         screen.getByRole("menuitem", { name: archived ? "Unarchive" : "Archive" }),
       ).toBeInTheDocument();
+      if (sibling) expect(screen.queryByTestId("header-move-to-project")).toBeNull();
+      else expect(screen.getByTestId("header-move-to-project")).toBeInTheDocument();
+    },
+  );
+
+  it.each<{
+    source: string;
+    snapshot: SessionStatus;
+    backgroundTasks?: number;
+    bound: SessionStatus | null;
+    row: Partial<Conversation> | null;
+    asks: boolean;
+  }>([
+    { source: "the bound live store", snapshot: "idle", bound: "running", row: null, asks: true },
+    {
+      source: "the snapshot before binding",
+      snapshot: "waiting",
+      bound: null,
+      row: null,
+      asks: true,
+    },
+    {
+      source: "the snapshot while the bind loads",
+      snapshot: "running",
+      bound: "idle",
+      row: null,
+      asks: true,
+    },
+    {
+      source: "the streamed row's goal-driven background work",
+      snapshot: "idle",
+      bound: "idle",
+      row: { status: "idle", background_work_running: true },
+      asks: true,
+    },
+    {
+      source: "the streamed row's pending approval",
+      snapshot: "idle",
+      bound: "idle",
+      row: { status: "idle", pending_elicitations_count: 1 },
+      asks: true,
+    },
+    {
+      source: "the streamed row over a stale snapshot",
+      snapshot: "running",
+      bound: "idle",
+      row: { status: "idle", pending_elicitations_count: 0, background_work_running: false },
+      asks: false,
+    },
+    {
+      // A row fetched by id has no background flag until the stream settles it.
+      source: "the snapshot's background tasks under a fetched row",
+      snapshot: "idle",
+      backgroundTasks: 1,
+      bound: null,
+      row: { status: "idle", pending_elicitations_count: 0 },
+      asks: true,
+    },
+  ])(
+    "archive confirmation for an off-window session follows $source",
+    async ({ snapshot, backgroundTasks = 0, bound, row, asks }) => {
+      const fetchMock = vi.fn(async (_url: RequestInfo | URL, _init?: RequestInit) =>
+        Response.json({ id: "conv_off_window", archived: true }),
+      );
+      vi.stubGlobal("fetch", fetchMock);
+      onTestFinished(() => {
+        vi.unstubAllGlobals();
+      });
+      const archiveRequests = () =>
+        fetchMock.mock.calls.filter(([, init]) => init?.method === "PATCH");
+      mockConversations([]);
+      useChatStore.setState({
+        conversationId: bound === null ? "conv_other" : "conv_off_window",
+        sessionStatus: bound ?? "idle",
+        // A bound store without a streamed row may still be hydrating.
+        loadingConversation: bound !== null && row === null,
+      });
+      useSessionMock.mockReturnValue({
+        session: sessionSnapshot({
+          id: "conv_off_window",
+          agentId: "ag_owner",
+          agentName: "developer",
+          status: snapshot,
+          createdAt: 1_700_000_000,
+          title: "Off-window owner session",
+          archived: false,
+          backgroundTaskCount: backgroundTasks,
+          // A stale snapshot still lists an approval the streamed row reports resolved.
+          pendingElicitations: snapshot === "running" && row ? [{ id: "elicit_resolved" }] : [],
+        }),
+        isLoading: false,
+        error: null,
+      });
+
+      renderShell("/c/conv_off_window", undefined, {
+        // The open-session row the session-updates stream keeps current.
+        seedQueryClient: (client) => {
+          if (!row) return;
+          client.setQueryData(["conversation-backfill", "conv_off_window"], {
+            id: "conv_off_window",
+            object: "conversation",
+            created_at: 1_700_000_000,
+            updated_at: 1_700_000_000,
+            labels: {},
+            permission_level: 4,
+            ...row,
+          });
+        },
+      });
+      fireEvent.pointerDown(screen.getByRole("button", { name: "Conversation actions" }), {
+        button: 0,
+        ctrlKey: false,
+      });
+      fireEvent.click(screen.getByRole("menuitem", { name: "Archive" }));
+
+      if (!asks) {
+        expect(await screen.findByText("home")).toBeInTheDocument();
+        expect(screen.queryByTestId("archive-running-dialog")).toBeNull();
+        await waitFor(() => expect(archiveRequests()).toHaveLength(1));
+        const [url, init] = archiveRequests()[0];
+        expect(String(url)).toContain("/v1/sessions/conv_off_window");
+        expect(JSON.parse(String(init?.body))).toEqual({ archived: true });
+        return;
+      }
+      const dialog = await screen.findByRole("dialog", { name: "Archive running session?" });
+      fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+      await waitFor(() => expect(screen.queryByTestId("archive-running-dialog")).toBeNull());
+      expect(screen.queryByText("home")).toBeNull();
+      expect(archiveRequests()).toHaveLength(0);
     },
   );
 
@@ -854,6 +1583,46 @@ describe("AppShell header", () => {
     expect(screen.getByRole("menuitem", { name: "Fork" })).toBeInTheDocument();
     expect(screen.queryByRole("menuitem", { name: "Rename" })).toBeNull();
     expect(screen.queryByRole("menuitem", { name: "Delete" })).toBeNull();
+  });
+
+  describe("the Chat/Terminal switch of a terminal-first session", () => {
+    /** A window `width` px wide, as every min- and max-width query reads it (rem is 16px). */
+    function windowWidth(width: number) {
+      const baseMatchMedia = window.matchMedia;
+      const answer = (query: string) => {
+        const bound = /^\((min|max)-width: ([\d.]+)(px|rem)\)$/.exec(query);
+        if (!bound) return baseMatchMedia(query).matches;
+        const limit = Number(bound[2]) * (bound[3] === "rem" ? 16 : 1);
+        return bound[1] === "min" ? width >= limit : width <= limit;
+      };
+      const matchMedia = vi.spyOn(window, "matchMedia").mockImplementation((query: string) => ({
+        ...baseMatchMedia(query),
+        matches: answer(query),
+      }));
+      onTestFinished(() => matchMedia.mockRestore());
+    }
+
+    function terminalFirstSession(labels: Record<string, string> = { "omnigent.ui": "terminal" }) {
+      mockConversations([{ id: "conv_terminal", permission_level: null, labels }]);
+      useTerminalsMock.mockReturnValue({
+        terminals: [{ id: "terminal_claude_main", name: "claude", session: "main", running: true }],
+        isLoading: false,
+        error: null,
+      });
+    }
+
+    const viewSwitch = () =>
+      screen.getByRole("group", { name: "Switch between chat and terminal" });
+
+    it("stays in the header in the desktop layout, with no row of the chat's own", () => {
+      windowWidth(1440);
+      terminalFirstSession();
+      renderShell("/c/conv_terminal");
+
+      expect(screen.queryByRole("group", { name: "Chat pane" })).toBeNull();
+      expect(document.querySelector("header")).toContainElement(viewSwitch());
+      expect(viewSwitch()).toHaveAttribute("data-variant", "header");
+    });
   });
 
   it("defaults to chat view on a native Claude session", () => {
@@ -1186,6 +1955,44 @@ describe("AppShell header", () => {
     fireEvent.click(screen.getByTestId("nav-session"));
 
     expect(screen.getByTestId("view-probe")).toHaveAttribute("data-terminal-starting-up", "true");
+  });
+
+  it("holds startup while the session's managed sandbox is still launching", () => {
+    // Provisioning outlasts the cold-boot grace, and the server reports a
+    // session with no runner yet as reachable, so only the launch status
+    // keeps the terminal from offering Resume.
+    runnerHealthState.runnerOnline = true;
+    mockConversations([
+      {
+        id: "conv_sandbox",
+        permission_level: null,
+        labels: { "omnigent.ui": "terminal" },
+        created_at: Math.floor(Date.now() / 1000) - 600,
+      },
+    ]);
+    useChatStore.setState({ sandboxStatus: { stage: "provisioning" } });
+
+    renderShell("/c/conv_sandbox");
+
+    expect(screen.getByTestId("view-probe")).toHaveAttribute("data-terminal-starting-up", "true");
+  });
+
+  it("releases startup once the managed sandbox launch fails", () => {
+    // A failed launch never brings a terminal; its failure band owns the view.
+    runnerHealthState.runnerOnline = true;
+    mockConversations([
+      {
+        id: "conv_sandbox_failed",
+        permission_level: null,
+        labels: { "omnigent.ui": "terminal" },
+        created_at: Math.floor(Date.now() / 1000) - 600,
+      },
+    ]);
+    useChatStore.setState({ sandboxStatus: { stage: "failed", error: "quota exceeded" } });
+
+    renderShell("/c/conv_sandbox_failed");
+
+    expect(screen.getByTestId("view-probe")).toHaveAttribute("data-terminal-starting-up", "false");
   });
 
   it("does not hold startup for a fresh chat-first session with an online runner", () => {
@@ -1729,7 +2536,7 @@ describe("Chat-mode terminal panel layout", () => {
     expect(chatGroup().className.split(" ")).not.toContain("md:hidden");
   });
 
-  it("confirms before closing a shell tab, then kills the terminal", () => {
+  it("confirms before closing a shell tab, then kills the terminal", async () => {
     // Closing a tab kills the underlying terminal (destructive), so the "x"
     // opens a confirm modal first; confirming issues the delete (which the SSE
     // `resource.deleted` + cache prune turn into the tab disappearing). Closing
@@ -1756,7 +2563,7 @@ describe("Chat-mode terminal panel layout", () => {
 
     // Clicking the tab's "x" does NOT kill immediately — it asks first.
     fireEvent.click(screen.getByRole("button", { name: "Close main · u-1" }));
-    expect(screen.getByRole("dialog")).toHaveTextContent("Close shell?");
+    expect(await screen.findByRole("dialog")).toHaveTextContent("Close shell?");
     expect(deleteTerminalMutate).not.toHaveBeenCalled();
 
     // Confirming kills the terminal by its resource id.
@@ -1764,7 +2571,75 @@ describe("Chat-mode terminal panel layout", () => {
     expect(deleteTerminalMutate).toHaveBeenCalledWith("terminal_main");
   });
 
-  it("does not kill the terminal when the close confirmation is cancelled", () => {
+  /** An owner's session with one shell tab, selected, as the close cases below need. */
+  const renderOneShellTab = () => {
+    writeSessionWorkspaceState("conv_abc", {
+      open: true,
+      selectedTerminalKey: "terminal:terminal_main",
+    });
+    useEnvironmentMock.mockReturnValue({
+      data: { available: true, root: null },
+      isLoading: false,
+    } as unknown as ReturnType<typeof useWorkspaceEnvironment>);
+    mockConversations([{ id: "conv_abc", permission_level: 4 }]);
+    useTerminalsMock.mockReturnValue({
+      terminals: [{ id: "terminal_main", name: "main", session: "u-1", running: true }],
+      isLoading: false,
+      error: null,
+    });
+    renderShell("/c/conv_abc");
+  };
+
+  it("closes a shell tab the runner reads idle without asking", async () => {
+    shellRunner.reading = { state: "idle" };
+    renderOneShellTab();
+    fireEvent.click(screen.getByRole("button", { name: "Close main · u-1" }));
+    await waitFor(() => expect(deleteTerminalMutate).toHaveBeenCalledWith("terminal_main"));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(shellRunner.asked).toEqual(["terminal_main"]);
+  });
+
+  it("asks before closing a busy shell tab, naming its job", async () => {
+    shellRunner.reading = { state: "busy", foreground: "vim", background_jobs: 0 };
+    renderOneShellTab();
+    fireEvent.click(screen.getByRole("button", { name: "Close main · u-1" }));
+    expect(await screen.findByRole("dialog")).toHaveTextContent("vim is running in main · u-1");
+    expect(deleteTerminalMutate).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Close shell" }));
+    expect(deleteTerminalMutate).toHaveBeenCalledWith("terminal_main");
+  });
+
+  it("closes both shell tabs when the second is closed while the first is still checking", async () => {
+    let answer = () => {};
+    shellRunner.held = new Promise((resolve) => {
+      answer = resolve;
+    });
+    shellRunner.reading = { state: "idle" };
+    writeSessionWorkspaceState("conv_abc", { open: true, selectedTerminalKey: "terminal:t_one" });
+    useEnvironmentMock.mockReturnValue({
+      data: { available: true, root: null },
+      isLoading: false,
+    } as unknown as ReturnType<typeof useWorkspaceEnvironment>);
+    mockConversations([{ id: "conv_abc", permission_level: 4 }]);
+    useTerminalsMock.mockReturnValue({
+      terminals: [
+        { id: "t_one", name: "one", session: "u-1", running: true },
+        { id: "t_two", name: "two", session: "u-2", running: true },
+      ],
+      isLoading: false,
+      error: null,
+    });
+    renderShell("/c/conv_abc");
+    fireEvent.click(screen.getByRole("button", { name: "Close one · u-1" }));
+    fireEvent.click(screen.getByRole("button", { name: "Close two · u-2" }));
+    act(() => answer());
+    await waitFor(() => expect(deleteTerminalMutate).toHaveBeenCalledTimes(2));
+    expect(deleteTerminalMutate).toHaveBeenCalledWith("t_one");
+    expect(deleteTerminalMutate).toHaveBeenCalledWith("t_two");
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("does not kill the terminal when the close confirmation is cancelled", async () => {
     writeSessionWorkspaceState("conv_abc", {
       open: true,
       selectedTerminalKey: "terminal:terminal_main",
@@ -1783,11 +2658,67 @@ describe("Chat-mode terminal panel layout", () => {
     renderShell("/c/conv_abc");
 
     fireEvent.click(screen.getByRole("button", { name: "Close main · u-1" }));
-    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
 
     // No delete, and the shell's xterm is still mounted.
     expect(deleteTerminalMutate).not.toHaveBeenCalled();
     expect(screen.getByTestId("terminal-view-stub")).toHaveTextContent("terminal_main");
+  });
+
+  it("confirms a bulk shell close once and moves the selection to the kept shell", async () => {
+    writeSessionWorkspaceState("conv_abc", {
+      open: true,
+      selectedTerminalKey: "terminal:terminal_a",
+    });
+    useEnvironmentMock.mockReturnValue({
+      data: { available: true, root: null },
+      isLoading: false,
+    } as unknown as ReturnType<typeof useWorkspaceEnvironment>);
+    mockConversations([{ id: "conv_abc", permission_level: 4 }]);
+    useTerminalsMock.mockReturnValue({
+      terminals: [
+        { id: "terminal_a", name: "a", session: "u-1", running: true },
+        { id: "terminal_b", name: "b", session: "u-1", running: true },
+        { id: "terminal_c", name: "c", session: "u-1", running: true },
+      ],
+      isLoading: false,
+      error: null,
+    });
+
+    renderShell("/c/conv_abc");
+
+    const closeOthersOf = async (label: string) => {
+      fireEvent.contextMenu(screen.getByTitle(label));
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Close other tabs" }));
+    };
+    // Cancelling the single confirmation kills nothing.
+    await closeOthersOf("c · u-1");
+    expect(await screen.findByRole("dialog")).toHaveTextContent("Close 2 shells?");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(deleteTerminalMutate).not.toHaveBeenCalled();
+
+    // One kill fails; the other shell's kill still goes ahead, and its shell leaves the list.
+    deleteTerminalMutate.mockImplementation((id: string) => {
+      if (id === "terminal_a") return Promise.reject(new Error("runner offline"));
+      useTerminalsMock.mockReturnValue({
+        terminals: [
+          { id: "terminal_a", name: "a", session: "u-1", running: true },
+          { id: "terminal_c", name: "c", session: "u-1", running: true },
+        ],
+        isLoading: false,
+        error: null,
+      });
+      return Promise.resolve();
+    });
+    await closeOthersOf("c · u-1");
+    fireEvent.click(await screen.findByRole("button", { name: "Close shells" }));
+    expect(deleteTerminalMutate.mock.calls).toEqual([["terminal_a"], ["terminal_b"]]);
+    await waitFor(() =>
+      expect(screen.getByTestId("terminal-view-stub")).toHaveTextContent("terminal_c"),
+    );
+    // The killed shell's tab goes; the failed shell's tab stays.
+    expect(screen.queryByTitle("b · u-1")).toBeNull();
+    expect(screen.getByTitle("a · u-1")).toBeInTheDocument();
   });
 
   it("hides the shell close affordance from a read-only viewer", () => {
@@ -1841,6 +2772,49 @@ describe("Chat-mode terminal panel layout", () => {
     expect(screen.getByTestId("terminal-view-stub")).toHaveTextContent("terminal_b");
   });
 
+  it("greys every shell a bulk close is killing", async () => {
+    writeSessionWorkspaceState("conv_abc", {
+      open: true,
+      selectedTerminalKey: "terminal:terminal_c",
+    });
+    useEnvironmentMock.mockReturnValue({
+      data: { available: true, root: null },
+      isLoading: false,
+    } as unknown as ReturnType<typeof useWorkspaceEnvironment>);
+    mockConversations([{ id: "conv_abc", permission_level: 4 }]);
+    useTerminalsMock.mockReturnValue({
+      terminals: [
+        { id: "terminal_a", name: "a", session: "u-1", running: true },
+        { id: "terminal_b", name: "b", session: "u-1", running: true },
+        { id: "terminal_c", name: "c", session: "u-1", running: true },
+      ],
+      isLoading: false,
+      error: null,
+    });
+    const kills: Record<string, () => void> = {};
+    deleteTerminalMutate.mockImplementation(
+      (id: string) =>
+        new Promise<void>((resolve) => {
+          kills[id] = resolve;
+        }),
+    );
+    renderShell("/c/conv_abc");
+
+    fireEvent.contextMenu(screen.getByTitle("c · u-1"));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Close other tabs" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Close shells" }));
+
+    // Both kills are in flight, so both tabs read as closing and take no second close.
+    for (const label of ["a · u-1", "b · u-1"]) {
+      expect(screen.getByTitle(label)).toHaveAttribute("aria-busy", "true");
+      expect(screen.getByTitle(label)).toHaveClass("opacity-50", "pointer-events-none");
+    }
+    expect(screen.getByTitle("c · u-1")).toHaveAttribute("aria-busy", "false");
+    await act(async () => kills.terminal_a());
+    expect(screen.getByTitle("a · u-1")).toHaveAttribute("aria-busy", "false");
+    expect(screen.getByTitle("b · u-1")).toHaveAttribute("aria-busy", "true");
+  });
+
   it("greys out and freezes a shell tab while its close (kill) is in flight", () => {
     // Between confirming a close and the tab disappearing there's a DELETE
     // round-trip; the tab being killed is dimmed + non-interactive so the wait
@@ -1875,12 +2849,17 @@ describe("Chat-mode terminal panel layout", () => {
 });
 
 describe("Workspace rail maximize", () => {
-  it("toggles the rail between docked and full-screen, collapsing the sidebar on maximize", () => {
+  it("toggles the rail between docked and full-screen, collapsing the sidebar on maximize", async () => {
     useEnvironmentMock.mockReturnValue({
       data: { available: true, root: null },
       isLoading: false,
     } as unknown as ReturnType<typeof useWorkspaceEnvironment>);
     mockConversations([{ id: "conv_abc", permission_level: null }]);
+    useTerminalsMock.mockReturnValue({
+      terminals: [{ id: "terminal_main", name: "main", session: "s1", running: true }],
+      isLoading: false,
+      error: null,
+    });
 
     renderShell("/c/conv_abc");
 
@@ -1891,6 +2870,9 @@ describe("Workspace rail maximize", () => {
     expect(screen.getByTestId("sidebar")).toHaveAttribute("data-open", "true");
     expect(rail().className).toContain("md:shrink-0");
     expect(rail().className).not.toContain("md:absolute");
+    expect(screen.getByRole("main")).toHaveAttribute("data-flyout-boundary");
+    expect(screen.getByRole("main")).not.toContainElement(rail());
+    fireEvent.click(screen.getByRole("button", { name: "files: select README.md" }));
 
     // Maximize → the rail breaks out to cover the content region, and the left
     // sidebar collapses so the maximized rail owns the full content width.
@@ -1901,6 +2883,21 @@ describe("Workspace rail maximize", () => {
     expect(rail().className).toContain("md:border-l");
     expect(screen.getByTestId("sidebar")).toHaveAttribute("data-open", "false");
 
+    fireEvent.click(screen.getByTitle("main · s1"));
+    expect(await screen.findByTestId("terminal-view-stub")).toHaveTextContent("terminal_main");
+    expect(rail()).toHaveClass("md:absolute");
+    expect(screen.getByTestId("sidebar")).toHaveAttribute("data-open", "false");
+    expect(screen.getByTestId("url-params")).toHaveTextContent(/^$/);
+
+    fireEvent.mouseDown(screen.getByRole("tab", { name: "Files" }));
+    expect(screen.getByTestId("files-panel")).toBeInTheDocument();
+    expect(rail()).toHaveClass("md:absolute");
+    fireEvent.click(screen.getByRole("button", { name: "files: select README.md" }));
+    fireEvent.mouseDown(screen.getByRole("tab", { name: /Changes/i }));
+    expect(screen.getByTestId("files-panel")).toHaveAttribute("data-flat-view", "true");
+    expect(rail()).toHaveClass("md:absolute");
+    expect(screen.getByTestId("sidebar")).toHaveAttribute("data-open", "false");
+
     // Minimize → back to the docked flex child, and the sidebar is restored to
     // its pre-maximize state (it was open, so it reopens).
     fireEvent.click(screen.getByRole("button", { name: "Exit full screen" }));
@@ -1909,7 +2906,7 @@ describe("Workspace rail maximize", () => {
     expect(screen.getByTestId("sidebar")).toHaveAttribute("data-open", "true");
   });
 
-  it("reflects the docked sidebar's open state on the app shell for CSS to key off", () => {
+  it("reflects the docked sidebar state and width on the app shell", () => {
     // The maximized rail's traffic-light clearance (index.css) must drop when
     // the sidebar is reopened over it — the sidebar then covers the window
     // corner, so there are no lights to clear. That CSS keys off
@@ -1924,22 +2921,33 @@ describe("Workspace rail maximize", () => {
     // `:not([data-sidebar-open])` matches and the clearance still applies.
     expect(screen.getByTestId("sidebar")).toHaveAttribute("data-open", "false");
     expect(shell?.hasAttribute("data-sidebar-open")).toBe(false);
+    expect((shell as HTMLElement).style.getPropertyValue("--app-sidebar-width")).toBe("0px");
 
-    // Reopen the sidebar: the attribute appears, dropping the clearance.
+    // Reopen the sidebar: the attribute appears, dropping the clearance, and
+    // the background reservation expands to the live sidebar width.
     fireEvent.click(screen.getByRole("button", { name: /open sidebar/i }));
     expect(screen.getByTestId("sidebar")).toHaveAttribute("data-open", "true");
     expect(shell).toHaveAttribute("data-sidebar-open", "true");
+    expect((shell as HTMLElement).style.getPropertyValue("--app-sidebar-width")).toBe("320px");
   });
 
-  it("pins the sidebar open on /settings so the Back row is reachable", () => {
-    // The settings nav replaces the session list INSIDE the sidebar, and its
-    // Back row is the only way off the page. Collapsed, that row is clipped and
-    // inert — the user is stranded with no visible exit. Entering /settings must
-    // therefore force the sidebar open.
+  it.each([
+    ["desktop", "/settings", true],
+    ["desktop", "/settings/import", true],
+    ["mobile", "/settings", true],
+    ["mobile", "/settings/import", false],
+    ["mobile", "/settings/harnesses/codex", false],
+  ] as const)("opens the appropriate settings surface on %s at %s", (viewport, path, open) => {
+    const baseMatchMedia = window.matchMedia;
+    const matchMedia = vi.spyOn(window, "matchMedia").mockImplementation((query: string) => ({
+      ...baseMatchMedia(query),
+      matches: query === "(min-width: 1181px)" ? viewport === "desktop" : false,
+    }));
+    onTestFinished(() => matchMedia.mockRestore());
     mockConversations([]);
-    renderShell("/settings");
+    renderShell(path);
 
-    expect(screen.getByTestId("sidebar")).toHaveAttribute("data-open", "true");
+    expect(screen.getByTestId("sidebar")).toHaveAttribute("data-open", String(open));
   });
 
   it("refuses to collapse the sidebar while on /settings", () => {
@@ -2105,6 +3113,455 @@ describe("Workspace rail maximize", () => {
     expect(screen.getByRole("complementary", { name: "Workspace" }).className).not.toContain(
       "md:absolute",
     );
+  });
+});
+
+/** Pins intended behavior: opening a space or going full screen never changes the sidebar. */
+describe("space full screen contract", () => {
+  const BOARD = spaceFixture({ id: "board", name: "Board" });
+  const SPACES_ON = serverInfo({ features: { spaces: true } });
+  // The tabs sidebar's own toolbar, whose Full screen button calls the shell's toggle directly.
+  const TABS_SIDEBAR_SPACES_ON = serverInfo({
+    features: { spaces: true, workspace_sidebar_v2: true },
+  });
+
+  beforeEach(() => {
+    mockConversations([{ id: "conv_abc", permission_level: null }]);
+    vi.mocked(getSessionSpaces).mockResolvedValue([BOARD]);
+    vi.mocked(getSpaceShelf).mockResolvedValue({ pinned: [], hasOwned: true });
+    vi.mocked(listSpaces).mockResolvedValue([BOARD]);
+  });
+  afterEach(() => {
+    resetSpaceRailRequests();
+    resetSpaceTabOrders();
+    vi.mocked(getSessionSpaces).mockReset();
+  });
+
+  /** Opens the space from inside the app, as the space link page does for an in-app open. */
+  function OpenSpace({ state }: { state?: unknown }) {
+    const navigate = useNavigate();
+    return (
+      <button type="button" onClick={() => navigate("/c/conv_abc?space=board", { state })}>
+        open space
+      </button>
+    );
+  }
+
+  function renderSession(entry: string, content: ReactNode = null, info: ServerInfo = SPACES_ON) {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <CapabilitiesProvider info={info}>
+        {shellTree(
+          qc,
+          entry,
+          <Route
+            path="c/:conversationId"
+            element={
+              <>
+                {content}
+                <LocationDisplay />
+              </>
+            }
+          />,
+        )}
+      </CapabilitiesProvider>,
+    );
+  }
+
+  const rail = () => screen.getByRole("complementary", { name: "Workspace" });
+  const sidebar = () => screen.getByTestId("sidebar");
+  async function expectSpaceFullScreen() {
+    await waitFor(() => expect(rail()).toHaveClass("md:absolute"));
+    expect(within(rail()).getByText("shows Board")).toBeInTheDocument();
+  }
+
+  it.each([
+    { panel: "the classic side panel", info: SPACES_ON, open: true },
+    { panel: "the classic side panel", info: SPACES_ON, open: false },
+    { panel: "the tabs sidebar", info: TABS_SIDEBAR_SPACES_ON, open: true },
+    { panel: "the tabs sidebar", info: TABS_SIDEBAR_SPACES_ON, open: false },
+  ])(
+    "leaves the sidebar as it was for a space opened from inside Omnigent in $panel, with the sidebar open: $open",
+    async ({ info, open }) => {
+      renderSession("/c/conv_abc", <OpenSpace state={IN_APP_SPACE_OPEN} />, info);
+      if (open) fireEvent.click(screen.getByRole("button", { name: /open sidebar/i }));
+      expect(sidebar()).toHaveAttribute("data-open", String(open));
+
+      fireEvent.click(screen.getByRole("button", { name: "open space" }));
+      // The tabs sidebar renders no Workspace region until its lazy host loads.
+      await act(() => vi.dynamicImportSettled());
+
+      await expectSpaceFullScreen();
+      expect(sidebar()).toHaveAttribute("data-open", String(open));
+      // Open session leaves full screen for the session, and the sidebar stays as it is.
+      fireEvent.click(within(rail()).getByRole("button", { name: "Open session" }));
+      await waitFor(() => expect(rail()).not.toHaveClass("md:absolute"));
+      expect(sidebar()).toHaveAttribute("data-open", String(open));
+      // The panel's Full screen button enters full screen again, keeping the sidebar as it is.
+      fireEvent.click(within(rail()).getByRole("button", { name: "Full screen" }));
+      await expectSpaceFullScreen();
+      expect(sidebar()).toHaveAttribute("data-open", String(open));
+      // And leaves it again, with the sidebar still as it was.
+      fireEvent.click(within(rail()).getByRole("button", { name: "Open session" }));
+      await waitFor(() => expect(rail()).not.toHaveClass("md:absolute"));
+      expect(sidebar()).toHaveAttribute("data-open", String(open));
+    },
+  );
+
+  it("leaves the sidebar as it was for an in-app navigation that carries no state", async () => {
+    // A host's router may drop link state; an in-app entry still has its own key.
+    renderSession("/c/conv_abc", <OpenSpace />);
+    fireEvent.click(screen.getByRole("button", { name: /open sidebar/i }));
+
+    fireEvent.click(screen.getByRole("button", { name: "open space" }));
+
+    await expectSpaceFullScreen();
+    expect(sidebar()).toHaveAttribute("data-open", "true");
+  });
+
+  /** What the session page asks: whether a space covers conv_abc, so it leaves it unread. */
+  function CoverProbe() {
+    const { search } = useLocation();
+    const urlSpace = new URLSearchParams(search).get(SPACE_FULL_SCREEN_PARAM);
+    const covers = useSpaceRailRequest((state) =>
+      spaceCoversConversation(state, "conv_abc", urlSpace),
+    );
+    return <span data-testid="covers-chat">{String(covers)}</span>;
+  }
+  const covers = () => screen.getByTestId("covers-chat").textContent;
+
+  it("keeps the session unread from the start of a space link until Open session", async () => {
+    // The session's spaces are still loading when the page first shows.
+    let listed: (spaces: (typeof BOARD)[]) => void = () => {};
+    vi.mocked(getSessionSpaces).mockReturnValue(
+      new Promise((resolve) => {
+        listed = resolve;
+      }),
+    );
+    renderSession("/c/conv_abc?space=board", <CoverProbe />);
+    expect(covers()).toBe("true");
+
+    await act(async () => listed([BOARD]));
+    await expectSpaceFullScreen();
+    expect(covers()).toBe("true");
+
+    fireEvent.click(within(rail()).getByRole("button", { name: "Open session" }));
+    await waitFor(() => expect(covers()).toBe("false"));
+  });
+
+  it("reads the session when the space its link names isn't linked there", async () => {
+    let listed: (spaces: (typeof BOARD)[]) => void = () => {};
+    vi.mocked(getSessionSpaces).mockReturnValue(
+      new Promise((resolve) => {
+        listed = resolve;
+      }),
+    );
+    renderSession("/c/conv_abc?space=elsewhere", <CoverProbe />);
+    expect(covers()).toBe("true");
+
+    await act(async () => listed([BOARD]));
+    await waitFor(() => expect(covers()).toBe("false"));
+    // Nothing was asked of the rail for it, so no later visit can open it for nothing.
+    expect(useSpaceRailRequest.getState().requested).toBeNull();
+  });
+
+  it("opens a session whose panel shows the space in that session's own remembered mode", async () => {
+    mockConversations([
+      { id: "conv_abc", permission_level: null },
+      { id: "conv_xyz", permission_level: null },
+    ]);
+    // conv_xyz's panel was left on the space, docked; conv_abc's space was left full screen.
+    writeSessionWorkspaceState("conv_xyz", {
+      rightRailTab: "space",
+      selectedSpaceKey: "space:board",
+    });
+    writeSessionWorkspaceState("conv_abc", {
+      rightRailTab: "space",
+      selectedSpaceKey: "space:board",
+    });
+    function Switch({ to }: { to: string }) {
+      const navigate = useNavigate();
+      return (
+        <button type="button" onClick={() => navigate(to)}>
+          switch to {to}
+        </button>
+      );
+    }
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <CapabilitiesProvider info={SPACES_ON}>
+        {shellTree(
+          qc,
+          "/c/conv_abc",
+          <Route
+            path="c/:conversationId"
+            element={
+              <>
+                <Switch to="/c/conv_xyz" />
+                <Switch to="/c/conv_abc" />
+              </>
+            }
+          />,
+        )}
+      </CapabilitiesProvider>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /open sidebar/i }));
+    // conv_abc's space opens docked; the viewer makes it full screen, then docked, then full again.
+    expect(rail()).not.toHaveClass("md:absolute");
+    fireEvent.click(within(rail()).getByRole("button", { name: "Full screen" }));
+    await expectSpaceFullScreen();
+    fireEvent.click(within(rail()).getByRole("button", { name: "Open session" }));
+    await waitFor(() => expect(rail()).not.toHaveClass("md:absolute"));
+    fireEvent.click(within(rail()).getByRole("button", { name: "Full screen" }));
+    await expectSpaceFullScreen();
+
+    fireEvent.click(screen.getByRole("button", { name: "switch to /c/conv_xyz" }));
+    await waitFor(() => expect(rail()).not.toHaveClass("md:absolute"));
+    expect(sidebar()).toHaveAttribute("data-open", "true");
+
+    fireEvent.click(screen.getByRole("button", { name: "switch to /c/conv_abc" }));
+    await expectSpaceFullScreen();
+    expect(sidebar()).toHaveAttribute("data-open", "true");
+  });
+
+  it("keeps a session's saved space tab through a failed load of its spaces, then applies its remembered full screen", async () => {
+    mockConversations([
+      { id: "conv_abc", permission_level: null },
+      { id: "conv_xyz", permission_level: null },
+    ]);
+    writeSessionWorkspaceState("conv_xyz", {
+      rightRailTab: "space",
+      selectedSpaceKey: "space:board",
+      open: true,
+    });
+    rememberSpaceFullScreenInSession("conv_xyz", "board", true);
+    // The real list request runs. conv_xyz's first answer fails; after that the server is back.
+    const actual = await vi.importActual<typeof SpaceApiModule>("@/spaces/api/spaceApi");
+    vi.mocked(getSessionSpaces).mockImplementation(actual.getSessionSpaces);
+    let serverBack = false;
+    let failedLoads = 0;
+    sessionSpacesFetch.answer = async (url: string) => {
+      const answer = (body: unknown, status: number) =>
+        new Response(JSON.stringify(body), {
+          status,
+          headers: { "Content-Type": "application/json" },
+        });
+      if (!url.includes("/spaces/sessions/conv_xyz")) return answer({ items: [BOARD] }, 200);
+      if (serverBack) return answer({ items: [BOARD] }, 200);
+      failedLoads += 1;
+      return answer({ message: "Spaces are unavailable." }, 500);
+    };
+    onTestFinished(() => {
+      sessionSpacesFetch.answer = null;
+    });
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <CapabilitiesProvider info={SPACES_ON}>
+        {shellTree(
+          qc,
+          "/c/conv_abc",
+          <Route path="c/:conversationId" element={<SwitchTo to="/c/conv_xyz" />} />,
+        )}
+      </CapabilitiesProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "switch to /c/conv_xyz" }));
+    await waitFor(() =>
+      expect(qc.getQueryState(sessionSpacesKey("conv_xyz"))?.status).toBe("error"),
+    );
+    expect(failedLoads).toBeGreaterThan(0);
+    // The failed load is no evidence the space is gone: the panel keeps the saved tab.
+    expect(readSessionWorkspaceState("conv_xyz").rightRailTab).toBe("space");
+    expect(rail()).not.toHaveClass("md:absolute");
+
+    serverBack = true;
+    await act(async () => {
+      await qc.invalidateQueries({ queryKey: sessionSpacesKey("conv_xyz") });
+    });
+    await expectSpaceFullScreen();
+    expect(readSessionWorkspaceState("conv_xyz").rightRailTab).toBe("space");
+  });
+
+  describe("opened from a fresh link", () => {
+    beforeEach(() => {
+      // A desktop window, where the sidebar starts open.
+      const baseMatchMedia = window.matchMedia;
+      const matchMedia = vi.spyOn(window, "matchMedia").mockImplementation((query: string) => ({
+        ...baseMatchMedia(query),
+        matches: query === `(min-width: ${MOBILE_BREAKPOINT_PX}px)`,
+      }));
+      onTestFinished(() => matchMedia.mockRestore());
+    });
+
+    it("fills the screen for a page load of the space's URL and leaves the sidebar open", async () => {
+      renderSession("/c/conv_abc?space=board");
+
+      await expectSpaceFullScreen();
+      expect(sidebar()).toHaveAttribute("data-open", "true");
+
+      // Exiting full screen leaves the sidebar as it is.
+      fireEvent.click(within(rail()).getByRole("button", { name: "Open session" }));
+      await waitFor(() => expect(rail()).not.toHaveClass("md:absolute"));
+      expect(sidebar()).toHaveAttribute("data-open", "true");
+    });
+  });
+});
+
+describe("Sidebar across the md breakpoint", () => {
+  // Resizable viewport: matchMedia answers the md queries from `width` and
+  // fires change listeners for the queries a resize flips.
+  function mockViewportWidth(initialWidth: number) {
+    let width = initialWidth;
+    const listeners = new Map<string, Set<EventListenerOrEventListenerObject>>();
+    const matches = (query: string) => {
+      if (query === "(min-width: 1181px)") return width >= 1181;
+      if (query === "(max-width: 1180.98px)") return width < 1181;
+      return false;
+    };
+    const baseMatchMedia = window.matchMedia;
+    const matchMedia = vi.spyOn(window, "matchMedia").mockImplementation((query: string) => ({
+      ...baseMatchMedia(query),
+      matches: matches(query),
+      addEventListener: (_type: string, listener: EventListenerOrEventListenerObject) => {
+        if (!listeners.has(query)) listeners.set(query, new Set());
+        listeners.get(query)?.add(listener);
+      },
+      removeEventListener: (_type: string, listener: EventListenerOrEventListenerObject) => {
+        listeners.get(query)?.delete(listener);
+      },
+    }));
+    onTestFinished(() => matchMedia.mockRestore());
+    return (nextWidth: number) =>
+      act(() => {
+        const before = new Map([...listeners.keys()].map((query) => [query, matches(query)]));
+        width = nextWidth;
+        for (const [query, queryListeners] of listeners) {
+          const event = { matches: matches(query), media: query } as MediaQueryListEvent;
+          if (before.get(query) === event.matches) continue;
+          for (const listener of queryListeners) {
+            if (typeof listener === "function") listener(event);
+            else listener.handleEvent(event);
+          }
+        }
+      });
+  }
+
+  it("leaves the session without closing a selected file in a responsive-hidden rail", () => {
+    const resize = mockViewportWidth(1280);
+    let sendCommand: (event: {
+      command: string;
+      browserViewId: string | null;
+      closingQuits: boolean;
+    }) => void = () => {};
+    vi.stubGlobal("omnigentDesktop", {
+      kind: "electron",
+      onDesktopCommand: (callback: typeof sendCommand) => {
+        sendCommand = callback;
+        return () => {};
+      },
+      setDesktopCommandState: () => {},
+    });
+    onTestFinished(() => {
+      vi.unstubAllGlobals();
+      resetDesktopCommandsForTests();
+    });
+    mockConversations([{ id: "conv_abc", permission_level: null }]);
+    renderShell("/c/conv_abc?file=README.md");
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "README.md");
+
+    resize(740);
+    act(() => sendCommand({ command: "close", browserViewId: null, closingQuits: false }));
+    expect(screen.getByText("home", { exact: true })).toBeInTheDocument();
+    expect(readSessionWorkspaceState("conv_abc").openFiles).toContain("README.md");
+  });
+
+  it("closes an open sidebar when the window narrows and reopens it on widening", () => {
+    const resize = mockViewportWidth(1280);
+    mockConversations([{ id: "conv_abc", permission_level: null }]);
+    renderShell("/c/conv_abc");
+    expect(screen.getByTestId("sidebar")).toHaveAttribute("data-open", "true");
+
+    resize(740);
+    expect(screen.getByTestId("sidebar")).toHaveAttribute("data-open", "false");
+
+    resize(1280);
+    expect(screen.getByTestId("sidebar")).toHaveAttribute("data-open", "true");
+  });
+
+  it("keeps a sidebar the user closed closed across the breakpoint", () => {
+    const resize = mockViewportWidth(1280);
+    mockConversations([{ id: "conv_abc", permission_level: null }]);
+    renderShell("/c/conv_abc");
+    fireEvent.keyDown(document, { code: "BracketLeft", ctrlKey: true, altKey: true });
+    expect(screen.getByTestId("sidebar")).toHaveAttribute("data-open", "false");
+
+    resize(740);
+    resize(1280);
+    expect(screen.getByTestId("sidebar")).toHaveAttribute("data-open", "false");
+  });
+
+  it("keeps a drawer the user closed while narrow closed on widening", () => {
+    const resize = mockViewportWidth(1280);
+    mockConversations([{ id: "conv_abc", permission_level: null }]);
+    renderShell("/c/conv_abc");
+
+    resize(740);
+    fireEvent.keyDown(document, { code: "BracketLeft", ctrlKey: true, altKey: true });
+    expect(screen.getByTestId("sidebar")).toHaveAttribute("data-open", "true");
+    fireEvent.keyDown(document, { code: "BracketLeft", ctrlKey: true, altKey: true });
+    expect(screen.getByTestId("sidebar")).toHaveAttribute("data-open", "false");
+
+    resize(1280);
+    expect(screen.getByTestId("sidebar")).toHaveAttribute("data-open", "false");
+  });
+
+  it("restores the open sidebar after leaving settings entered while narrow", () => {
+    const resize = mockViewportWidth(1280);
+    mockConversations([{ id: "conv_abc", permission_level: null }]);
+    renderShell("/c/conv_abc");
+
+    resize(740);
+    fireEvent.click(screen.getByTestId("nav-settings"));
+    resize(1280);
+    fireEvent.click(screen.getByTestId("nav-home"));
+    expect(screen.getByTestId("sidebar")).toHaveAttribute("data-open", "true");
+  });
+
+  it("does not open a drawer when leaving settings while narrow", () => {
+    const resize = mockViewportWidth(1280);
+    mockConversations([{ id: "conv_abc", permission_level: null }]);
+    renderShell("/c/conv_abc");
+    fireEvent.click(screen.getByTestId("nav-settings"));
+
+    resize(740);
+    fireEvent.click(screen.getByTestId("nav-home"));
+    expect(screen.getByTestId("sidebar")).toHaveAttribute("data-open", "false");
+
+    resize(1280);
+    expect(screen.getByTestId("sidebar")).toHaveAttribute("data-open", "true");
+  });
+
+  it("closes the phone drawer when the command palette leaves Settings for Inbox", async () => {
+    mockViewportWidth(390);
+    mockConversations([{ id: "conv_abc", permission_level: null }]);
+    renderShell("/c/conv_abc");
+    fireEvent.keyDown(document, { code: "BracketLeft", ctrlKey: true, altKey: true });
+    expect(screen.getByTestId("sidebar")).toHaveAttribute("data-open", "true");
+    fireEvent.click(screen.getByTestId("nav-settings"));
+
+    fireEvent.keyDown(document, { key: "k", code: "KeyK", ctrlKey: true });
+    fireEvent.click(await screen.findByRole("option", { name: "Go to Inbox" }));
+    expect(screen.getByTestId("url-pathname")).toHaveTextContent("/inbox");
+    expect(screen.getByTestId("sidebar")).toHaveAttribute("data-open", "false");
+  });
+
+  it("keeps the settings menu open when the window narrows on /settings", () => {
+    const resize = mockViewportWidth(1280);
+    mockConversations([]);
+    renderShell("/settings");
+
+    resize(740);
+    expect(screen.getByTestId("sidebar")).toHaveAttribute("data-open", "true");
   });
 });
 
@@ -2665,8 +4122,370 @@ describe("Extension pages own the header", () => {
   });
 });
 
+describe("Session overview", () => {
+  // Answers the docking breakpoint; other queries keep the jsdom default.
+  function setWideViewport(wide: boolean) {
+    const baseMatchMedia = window.matchMedia;
+    const matchMedia = vi.spyOn(window, "matchMedia").mockImplementation((query: string) => ({
+      ...baseMatchMedia(query),
+      matches: query === "(min-width: 1280px)" ? wide : baseMatchMedia(query).matches,
+    }));
+    onTestFinished(() => matchMedia.mockRestore());
+  }
+
+  async function renderOverviewShell(enabled: boolean, workspace: "open" | "collapsed") {
+    writeWorkspacePanelDefault(workspace);
+    mockConversations([{ id: "conv_overview", permission_level: null }]);
+    renderShell("/c/conv_overview", serverInfo({ features: { session_overview: enabled } }));
+    await waitFor(() => expect(document.querySelector("header.chat-header")).not.toBeNull());
+    if (workspace === "open") await waitFor(() => expect(railOpenState()).toBe("open"));
+  }
+
+  const docked = () => screen.queryByRole("complementary", { name: "Session overview" });
+  const popover = () => screen.queryByRole("dialog", { name: "Session overview" });
+
+  it("adds nothing with the flag off", async () => {
+    setWideViewport(true);
+    await renderOverviewShell(false, "collapsed");
+
+    expect(screen.queryByTestId("header-session-cost")).toBeNull();
+    expect(docked()).toBeNull();
+  });
+
+  it("docks beside the right-panel toggle and keeps each placement's choice", async () => {
+    setWideViewport(true);
+    await renderOverviewShell(true, "collapsed");
+    const chip = () => screen.getByTestId("header-session-cost");
+    const header = document.querySelector<HTMLElement>("header.chat-header")!;
+
+    const headerButtons = within(header).getAllByRole("button");
+    expect(headerButtons.at(-2)).toBe(chip());
+    expect(headerButtons.at(-1)).toHaveAccessibleName("Expand right panel");
+    expect(chip()).toHaveAttribute("aria-expanded", "true");
+    expect(docked()).toBeInTheDocument();
+    expect(screen.getByRole("main")).not.toContainElement(docked());
+    fireEvent.click(chip());
+    expect(chip()).toHaveAttribute("aria-expanded", "false");
+    expect(docked()).toBeNull();
+
+    // The open workspace switches to the popover, which starts hidden.
+    fireEvent.click(screen.getByRole("button", { name: "Expand right panel" }));
+    await waitFor(() => expect(railOpenState()).toBe("open"));
+    expect(popover()).toBeNull();
+    fireEvent.click(chip());
+    expect(popover()).toBeInTheDocument();
+    expect(docked()).toBeNull();
+
+    // Collapsing it docks again, keeping the docked card hidden.
+    fireEvent.click(screen.getByRole("button", { name: "Collapse right panel" }));
+    await waitFor(() => expect(railOpenState()).toBe("closed"));
+    expect(chip()).toHaveAttribute("aria-expanded", "false");
+    expect(docked()).toBeNull();
+    expect(popover()).toBeNull();
+
+    // A reload keeps the hand-closed card closed, and reopening it is remembered too.
+    cleanup();
+    await renderOverviewShell(true, "collapsed");
+    expect(docked()).toBeNull();
+    fireEvent.click(chip());
+    expect(docked()).toBeInTheDocument();
+    cleanup();
+    await renderOverviewShell(true, "collapsed");
+    expect(docked()).toBeInTheDocument();
+  });
+
+  it("toggles the docked card when its choice can't be stored", async () => {
+    setWideViewport(true);
+    const key = "omnigent:session-overview-docked";
+    localStorage.setItem(key, "closed");
+    // Fail only this key's writes and removals; the shell stores other preferences too.
+    for (const method of ["setItem", "removeItem"] as const) {
+      const original = Storage.prototype[method];
+      const failing = vi.spyOn(Storage.prototype, method).mockImplementation(function (
+        this: Storage,
+        ...args: [string, string]
+      ) {
+        if (args[0] === key) throw new DOMException("Storage is full", "QuotaExceededError");
+        return original.apply(this, args);
+      });
+      onTestFinished(() => failing.mockRestore());
+    }
+    await renderOverviewShell(true, "collapsed");
+    const chip = () => screen.getByTestId("header-session-cost");
+
+    expect(docked()).toBeNull();
+    fireEvent.click(chip());
+    expect(docked()).toBeInTheDocument();
+    fireEvent.click(within(docked()!).getByRole("button", { name: "Hide session overview" }));
+    expect(docked()).toBeNull();
+    expect(localStorage.getItem(key)).toBe("closed");
+  });
+
+  it.each([
+    ["a narrow window", false, "collapsed"],
+    ["an open workspace", true, "open"],
+  ] as const)("starts hidden with %s and opens as a popover", async (_, wide, workspace) => {
+    setWideViewport(wide);
+    await renderOverviewShell(true, workspace);
+
+    const chip = screen.getByTestId("header-session-cost");
+    expect(chip).toHaveAttribute("aria-expanded", "false");
+    expect(popover()).toBeNull();
+    fireEvent.click(chip);
+    expect(chip).toHaveAttribute("aria-expanded", "true");
+    expect(popover()).toBeInTheDocument();
+    expect(docked()).toBeNull();
+    fireEvent.click(within(popover()!).getByRole("button", { name: "Hide session overview" }));
+    expect(popover()).toBeNull();
+    expect(chip).toHaveAttribute("aria-expanded", "false");
+  });
+});
+
 describe("Right workspace card visibility", () => {
+  it.each([true, false, undefined])(
+    "preserves a pinned Tasks tab with native to-dos on workflows=%s",
+    (workflows) => {
+      mockConversations([{ id: "conv_tasks", permission_level: null }]);
+      useChatStore.setState({
+        todos: [{ content: "Only item", status: "pending", activeForm: "" }],
+      });
+      onTestFinished(() => useChatStore.setState({ todos: [] }));
+      writePinnedWorkspaceTabs(["files", "tasks"]);
+      writeSessionWorkspaceState("conv_tasks", { open: true, rightRailTab: "tasks" });
+
+      renderShell(
+        "/c/conv_tasks",
+        serverInfo({
+          session_journal: false,
+          features: workflows === undefined ? {} : { workflows },
+        }),
+      );
+
+      expect(screen.getByRole("tab", { name: "Tasks" })).toHaveAttribute("aria-selected", "true");
+    },
+  );
+
+  function bindSessionWithTasks({ phone = false } = {}) {
+    const viewport: Record<string, boolean> = {
+      "(min-width: 1181px)": !phone,
+      "(max-width: 1180.98px)": phone,
+    };
+    const baseMatchMedia = window.matchMedia;
+    const matchMedia = vi.spyOn(window, "matchMedia").mockImplementation((query: string) => ({
+      ...baseMatchMedia(query),
+      matches: viewport[query] ?? baseMatchMedia(query).matches,
+    }));
+    onTestFinished(() => matchMedia.mockRestore());
+    mockConversations([
+      { id: "conv_tasks", permission_level: null },
+      { id: "conv_other", permission_level: null },
+    ]);
+    bindConversationForTest("conv_tasks", {
+      todos: [{ content: "Only item", status: "pending", activeForm: "" }],
+    });
+    onTestFinished(() => {
+      bindConversationForTest(null);
+    });
+  }
+  const workspaceRail = () => screen.queryByRole("complementary", { name: "Workspace" });
+  // Lets the session's tasks load, which once selected the Tasks tab, before checking the rail.
+  const tasksSettled = () =>
+    act(
+      () =>
+        new Promise<void>((resolve) => {
+          setTimeout(resolve, 50);
+        }),
+    );
+
+  it.each([
+    ["follows the collapsed default", "collapsed", undefined, false],
+    ["keeps the rail the user left open", "collapsed", true, true],
+    ["keeps the rail the user collapsed", "open", false, false],
+  ] as const)(
+    "opening a session with tasks %s, on the tab it last showed",
+    async (_, panelDefault, savedOpen, expectOpen) => {
+      writeWorkspacePanelDefault(panelDefault);
+      writeSessionWorkspaceState("conv_tasks", {
+        ...(savedOpen === undefined ? {} : { open: savedOpen }),
+        rightRailTab: "changes",
+      });
+      bindSessionWithTasks();
+      renderShell("/c/conv_tasks", serverInfo());
+
+      await tasksSettled();
+      if (expectOpen) {
+        expect(workspaceRail()).toBeInTheDocument();
+      } else {
+        expect(workspaceRail()).toBeNull();
+        fireEvent.click(screen.getByRole("button", { name: "Expand right panel" }));
+      }
+      expect(screen.getByRole("tab", { name: "Changes" })).toHaveAttribute("aria-selected", "true");
+      expect(screen.getByRole("tab", { name: "Tasks" })).toHaveAttribute("aria-selected", "false");
+      expect(readSessionWorkspaceState("conv_tasks").rightRailTab).toBe("changes");
+    },
+  );
+
+  it("keeps a session with tasks collapsed after the user collapses it and comes back", async () => {
+    writeWorkspacePanelDefault("open");
+    bindSessionWithTasks();
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <CapabilitiesProvider info={serverInfo()}>
+        {sessionShellTree(
+          client,
+          "/c/conv_tasks",
+          <>
+            <Link to="/c/conv_other">Other chat</Link>
+            <Link to="/c/conv_tasks">Chat with tasks</Link>
+          </>,
+        )}
+      </CapabilitiesProvider>,
+    );
+    await waitFor(() => expect(workspaceRail()).toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole("button", { name: "Collapse right panel" }));
+    fireEvent.click(screen.getByRole("link", { name: "Other chat" }));
+    fireEvent.click(screen.getByRole("link", { name: "Chat with tasks" }));
+
+    await tasksSettled();
+    expect(useSessionTasksActions.getState().tasksTabToOpen).toBeNull();
+    expect(workspaceRail()).toBeNull();
+  });
+
+  it.each([
+    ["the agent's first plan", () => showTasksTabBesideChat("conv_tasks")],
+    ["a click", () => openTasksTab("conv_tasks")],
+  ])("opens a collapsed rail on the Tasks tab for %s", async (_, requestTasksTab) => {
+    writeWorkspacePanelDefault("collapsed");
+    bindSessionWithTasks();
+    renderShell("/c/conv_tasks", serverInfo());
+    await tasksSettled();
+    expect(workspaceRail()).toBeNull();
+
+    act(requestTasksTab);
+
+    expect(workspaceRail()).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "Tasks" })).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("opens a collapsed rail on the Tasks tab for a click that navigates to its session", async () => {
+    writeWorkspacePanelDefault("collapsed");
+    bindSessionWithTasks();
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <CapabilitiesProvider info={serverInfo()}>
+        {sessionShellTree(client, "/c/conv_other", <Link to="/c/conv_tasks">Chat with tasks</Link>)}
+      </CapabilitiesProvider>,
+    );
+    const link = await screen.findByRole("link", { name: "Chat with tasks" });
+
+    act(() => openTasksTab("conv_tasks"));
+    fireEvent.click(link);
+
+    await waitFor(() => expect(workspaceRail()).toBeInTheDocument());
+    expect(screen.getByRole("tab", { name: "Tasks" })).toHaveAttribute("aria-selected", "true");
+  });
+
+  it.each([
+    ["the agent's first plan", "closed", () => showTasksTabBesideChat("conv_tasks")],
+    ["a click", "open", () => openTasksTab("conv_tasks")],
+  ] as const)("on a phone, %s leaves the Tasks drawer %s", async (_, state, requestTasksTab) => {
+    bindSessionWithTasks({ phone: true });
+    renderShell("/c/conv_tasks", serverInfo());
+    await screen.findByTestId("tasks-panel-drawer");
+
+    act(requestTasksTab);
+
+    expect(useSessionTasksActions.getState().tasksTabToOpen).toBeNull();
+    expect(screen.getByTestId("tasks-panel-drawer")).toHaveAttribute("data-state", state);
+  });
+
+  it.each([true, false])(
+    "waits for capabilities before validating restored search (enabled=%s)",
+    async (enabled) => {
+      mockConversations([{ id: "conv_restore_search", permission_level: null }]);
+      writeSessionWorkspaceState("conv_restore_search", {
+        open: true,
+        rightRailTab: "content-search",
+      });
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const tree = (info: ServerInfo | "loading") => (
+        <CapabilitiesProvider info={info}>
+          {sessionShellTree(client, "/c/conv_restore_search")}
+        </CapabilitiesProvider>
+      );
+      const { rerender } = render(tree("loading"));
+      expect(readSessionWorkspaceState("conv_restore_search").rightRailTab).toBe("content-search");
+      rerender(tree(serverInfo({ features: { workspace_content_search: enabled } })));
+      await waitFor(() =>
+        expect(
+          screen.getByRole("tab", { name: enabled ? "Content search" : "Files" }),
+        ).toHaveAttribute("aria-selected", "true"),
+      );
+      expect(readSessionWorkspaceState("conv_restore_search").rightRailTab).toBe(
+        enabled ? "content-search" : "files",
+      );
+    },
+  );
+
+  it.each(["MacIntel", "Win32"])(
+    "opens content search, focuses its input and preserves the query on %s",
+    async (platform) => {
+      vi.spyOn(navigator, "platform", "get").mockReturnValue(platform);
+      writeWorkspacePanelDefault("collapsed");
+      mockConversations([{ id: "conv_search_hotkey", permission_level: null }]);
+      renderShell(
+        "/c/conv_search_hotkey",
+        serverInfo({ features: { workspace_content_search: true } }),
+      );
+      expect(screen.queryByRole("complementary", { name: "Workspace" })).toBeNull();
+      const chord = {
+        code: "KeyF",
+        shiftKey: true,
+        metaKey: platform === "MacIntel",
+        ctrlKey: platform !== "MacIntel",
+      };
+      fireEvent.keyDown(document, chord);
+      const input = await screen.findByRole("searchbox", { name: "Search file contents" });
+      await waitFor(() => expect(input).toHaveFocus());
+      expect(screen.getByRole("tab", { name: "Content search" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
+      fireEvent.change(input, { target: { value: "keep my query" } });
+      screen.getByRole("button", { name: "Search" }).focus();
+      fireEvent.keyDown(document.activeElement!, chord);
+      await waitFor(() => expect(input).toHaveFocus());
+      expect(input).toHaveValue("keep my query");
+
+      fireEvent.mouseDown(screen.getByRole("tab", { name: "Files" }), { button: 0 });
+      fireEvent.click(screen.getByRole("button", { name: "files: select README.md" }));
+      expect(screen.getByTestId("file-viewer-inline")).toBeInTheDocument();
+      fireEvent.keyDown(document, chord);
+      await waitFor(() => expect(input).toHaveFocus());
+      expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
+      expect(screen.getByTestId("url-params")).not.toHaveTextContent("file=");
+      expect(input).toHaveValue("keep my query");
+    },
+  );
+
   it("restores each Canvas card's saved Workspace choice", async () => {
+    const browserSetActive = vi.fn().mockResolvedValue({ ok: true });
+    vi.stubGlobal("omnigentDesktop", {
+      kind: "electron",
+      browserSetActive,
+      browserOpenOrNavigate: vi.fn(),
+      browserHasView: vi.fn().mockResolvedValue({ exists: true }),
+    });
+    onTestFinished(() => {
+      vi.unstubAllGlobals();
+    });
+    writeSessionWorkspaceState("conv_first", {
+      open: false,
+      rightRailTab: "browser",
+      openBrowsers: ["docs"],
+      selectedBrowserId: "docs",
+    });
     useEnvironmentMock.mockReturnValue({
       data: { available: true, root: null, home: null },
       isLoading: false,
@@ -2697,10 +4516,17 @@ describe("Right workspace card visibility", () => {
     expect(screen.queryByRole("complementary", { name: "Workspace" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Expand right panel" }));
     expect(screen.getByRole("complementary", { name: "Workspace" })).toBeInTheDocument();
+    await waitFor(() =>
+      expect(browserSetActive).toHaveBeenCalledWith(browserViewId("conv_first", "docs")),
+    );
+    browserSetActive.mockClear();
     fireEvent.click(screen.getByRole("link", { name: "Second card" }));
     expect(screen.queryByRole("complementary", { name: "Workspace" })).toBeNull();
     fireEvent.click(screen.getByRole("link", { name: "First card" }));
     expect(screen.getByRole("complementary", { name: "Workspace" })).toBeInTheDocument();
+    await waitFor(() =>
+      expect(browserSetActive).toHaveBeenLastCalledWith(browserViewId("conv_first", "docs")),
+    );
     expect(screen.getByText("canvas board")).toBe(board);
 
     fireEvent.click(screen.getByRole("button", { name: "Collapse right panel" }));
@@ -2709,7 +4535,7 @@ describe("Right workspace card visibility", () => {
     expect(screen.queryByRole("complementary", { name: "Workspace" })).toBeNull();
   });
 
-  it("focuses the tab strip without replacing its selected soft tab", async () => {
+  it("toggles the rail in one press and picks its fixed tabs by number from anywhere", async () => {
     writeWorkspacePanelDefault("collapsed");
     useEnvironmentMock.mockReturnValue({
       data: { available: true, root: null, home: null },
@@ -2720,37 +4546,116 @@ describe("Right workspace card visibility", () => {
     renderShell("/c/conv_hotkey");
     expect(screen.queryByRole("complementary", { name: "Workspace" })).toBeNull();
 
+    const focus = vi.spyOn(HTMLElement.prototype, "focus");
     fireEvent.keyDown(document, { code: "BracketRight", ctrlKey: true, altKey: true });
 
     const filesTab = await screen.findByRole("tab", { name: "Files" });
     await waitFor(() => expect(filesTab).toHaveFocus());
-    fireEvent.keyDown(filesTab, { key: "2" });
+    // The rail is still sliding in from past the window edge, so focus must not scroll.
+    expect(focus.mock.contexts.at(-1)).toBe(filesTab);
+    expect(focus).toHaveBeenLastCalledWith({ preventScroll: true });
+    focus.mockRestore();
+    // Alt+2 here (⌃2 on macOS) shows the second fixed tab, wherever focus is.
+    screen.getByRole("button", { name: "Collapse right panel" }).focus();
+    fireEvent.keyDown(document.activeElement!, { code: "Digit2", key: "2", altKey: true });
     expect(screen.getByTestId("files-panel")).toHaveAttribute("data-flat-view", "true");
 
     fireEvent.click(screen.getByRole("button", { name: "files: select README.md" }));
-    const fileTab = screen.getByTitle("README.md");
     expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "README.md");
-    expect(screen.getByTestId("url-params")).toHaveTextContent("file=README.md");
 
+    // With focus outside the rail, the hotkey still closes the rail on screen.
     screen.getByRole("button", { name: "Collapse right panel" }).focus();
     fireEvent.keyDown(document, { code: "BracketRight", ctrlKey: true, altKey: true });
+    expect(screen.queryByRole("complementary", { name: "Workspace" })).toBeNull();
 
+    // Reopening keeps the selected file tab.
+    fireEvent.keyDown(document, { code: "BracketRight", ctrlKey: true, altKey: true });
     expect(screen.getByRole("complementary", { name: "Workspace" })).toBeInTheDocument();
-    await waitFor(() => expect(fileTab).toHaveFocus());
     expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "README.md");
     expect(screen.getByTestId("url-params")).toHaveTextContent("file=README.md");
-    expect(filesTab).toHaveAttribute("aria-selected", "false");
-
-    fireEvent.keyDown(document, { code: "BracketRight", ctrlKey: true, altKey: true });
-    expect(screen.queryByRole("complementary", { name: "Workspace" })).toBeNull();
   });
 
-  it("reveals a collapsed workspace when the Browser hotkey opens a tab", async () => {
+  it.each([false, true])(
+    "resets desktop growth on session switches with the next rail open=%s",
+    async (nextOpen) => {
+      const rightSidebarWindow = {
+        getWidensWindow: vi.fn().mockResolvedValue(true),
+        setWidensWindow: vi.fn().mockResolvedValue(true),
+        opened: vi.fn(),
+        closed: vi.fn(),
+        reset: vi.fn(),
+      };
+      vi.stubGlobal("omnigentDesktop", { kind: "electron", rightSidebarWindow });
+      writeWorkspacePanelDefault("collapsed");
+      writeSessionWorkspaceState("conv_widen", { widthPx: 450 });
+      writeSessionWorkspaceState("conv_widen_other", { open: nextOpen, widthPx: 520 });
+      useEnvironmentMock.mockReturnValue({
+        data: { available: true, root: null, home: null },
+        isLoading: false,
+      } as unknown as ReturnType<typeof useWorkspaceEnvironment>);
+      mockConversations([
+        { id: "conv_widen", permission_level: null },
+        { id: "conv_widen_other", permission_level: null },
+      ]);
+
+      try {
+        renderShell("/c/conv_widen", undefined, { sessionNavTo: "/c/conv_widen_other" });
+        expect(screen.queryByRole("complementary", { name: "Workspace" })).toBeNull();
+        expect(rightSidebarWindow.reset).toHaveBeenCalledOnce();
+
+        fireEvent.click(screen.getByRole("button", { name: "Expand right panel" }));
+        // The shell gets the remembered width, not the width clamped to this narrow window.
+        expect(rightSidebarWindow.opened).toHaveBeenCalledExactlyOnceWith(450);
+        fireEvent.click(screen.getByRole("button", { name: "Collapse right panel" }));
+        expect(rightSidebarWindow.closed).toHaveBeenCalledOnce();
+        fireEvent.click(screen.getByRole("button", { name: "Expand right panel" }));
+        expect(rightSidebarWindow.opened).toHaveBeenCalledTimes(2);
+        expect(rightSidebarWindow.reset).toHaveBeenCalledOnce();
+
+        // Leave while the first rail is open: restoring the next session only drops its growth.
+        fireEvent.click(screen.getByTestId("nav-session"));
+        await waitFor(() => expect(rightSidebarWindow.reset).toHaveBeenCalledTimes(2));
+        expect(Boolean(screen.queryByRole("complementary", { name: "Workspace" }))).toBe(nextOpen);
+        expect(rightSidebarWindow.opened).toHaveBeenCalledTimes(2);
+        expect(rightSidebarWindow.closed).toHaveBeenCalledOnce();
+
+        if (!nextOpen) {
+          fireEvent.click(screen.getByRole("button", { name: "Expand right panel" }));
+          expect(rightSidebarWindow.opened).toHaveBeenCalledTimes(3);
+          expect(rightSidebarWindow.opened).toHaveBeenLastCalledWith(520);
+        }
+        fireEvent.click(screen.getByRole("button", { name: "Collapse right panel" }));
+        expect(rightSidebarWindow.closed).toHaveBeenCalledTimes(2);
+      } finally {
+        cleanup();
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
+  it("reveals a collapsed workspace when New Browser Tab opens a tab", async () => {
     writeWorkspacePanelDefault("collapsed");
+    const rightSidebarWindow = {
+      getWidensWindow: vi.fn().mockResolvedValue(true),
+      setWidensWindow: vi.fn().mockResolvedValue(true),
+      opened: vi.fn(),
+      closed: vi.fn(),
+    };
+    let sendCommand: (event: {
+      command: string;
+      browserViewId: string | null;
+      closingQuits: boolean;
+    }) => void = () => {};
     vi.stubGlobal("omnigentDesktop", {
       kind: "electron",
       browserOpenOrNavigate: vi.fn(),
       setBadgeCount: vi.fn(),
+      onDesktopCommand: (callback: typeof sendCommand) => {
+        sendCommand = callback;
+        return () => {};
+      },
+      setDesktopCommandState: () => {},
+      rightSidebarWindow,
     });
     useEnvironmentMock.mockReturnValue({
       data: { available: true, root: null, home: null },
@@ -2762,24 +4667,39 @@ describe("Right workspace card visibility", () => {
       renderShell("/c/conv_browser_hotkey");
       expect(screen.queryByRole("complementary", { name: "Workspace" })).toBeNull();
 
-      fireEvent.keyDown(window, { code: "KeyB", ctrlKey: true, altKey: true });
+      act(() =>
+        sendCommand({ command: "new-browser-tab", browserViewId: null, closingQuits: false }),
+      );
 
       expect(await screen.findByRole("tab", { name: "Browser 1" })).toHaveAttribute(
         "aria-selected",
         "true",
       );
       expect(screen.getByRole("complementary", { name: "Workspace" })).toBeInTheDocument();
+      // A reveal opens the sidebar too, so the desktop shell can widen the window for it.
+      expect(rightSidebarWindow.opened).toHaveBeenCalledOnce();
     } finally {
       cleanup();
       vi.unstubAllGlobals();
+      resetDesktopCommandsForTests();
     }
   });
 
   it("reveals a Browser tab over an open Terminal panel", async () => {
+    let sendCommand: (event: {
+      command: string;
+      browserViewId: string | null;
+      closingQuits: boolean;
+    }) => void = () => {};
     vi.stubGlobal("omnigentDesktop", {
       kind: "electron",
       browserOpenOrNavigate: vi.fn(),
       setBadgeCount: vi.fn(),
+      onDesktopCommand: (callback: typeof sendCommand) => {
+        sendCommand = callback;
+        return () => {};
+      },
+      setDesktopCommandState: () => {},
     });
     sessionStorage.setItem(
       "omnigent.web.panel-key:conv_browser_terminal",
@@ -2796,7 +4716,9 @@ describe("Right workspace card visibility", () => {
       expect(screen.getByTestId("terminals-panel")).toHaveAttribute("data-state", "open");
       expect(screen.queryByRole("complementary", { name: "Workspace" })).toBeNull();
 
-      fireEvent.keyDown(window, { code: "KeyB", ctrlKey: true, altKey: true });
+      act(() =>
+        sendCommand({ command: "new-browser-tab", browserViewId: null, closingQuits: false }),
+      );
 
       expect(screen.getByTestId("terminals-panel")).toHaveAttribute("data-state", "closed");
       expect(await screen.findByRole("tab", { name: "Browser 1" })).toHaveAttribute(
@@ -2804,6 +4726,58 @@ describe("Right workspace card visibility", () => {
         "true",
       );
       expect(screen.getByRole("complementary", { name: "Workspace" })).toBeInTheDocument();
+    } finally {
+      cleanup();
+      vi.unstubAllGlobals();
+      resetDesktopCommandsForTests();
+    }
+  });
+
+  it("persists a link's new browser tab when its session changes before navigation accepts", async () => {
+    const accepted = deferredRequest<{ ok: boolean }>();
+    const browserOpenOrNavigate = vi.fn().mockReturnValue(accepted.promise);
+    vi.stubGlobal("omnigentDesktop", {
+      kind: "electron",
+      browserOpenOrNavigate,
+      setBadgeCount: vi.fn(),
+    });
+    writeOpenLinksInApp(true);
+    writeSessionWorkspaceState("conv_from", {
+      rightRailTab: "browser",
+      openBrowsers: [AGENT_BROWSER_TAB_ID],
+      selectedBrowserId: AGENT_BROWSER_TAB_ID,
+    });
+    mockConversations([
+      { id: "conv_from", permission_level: null },
+      { id: "conv_to", permission_level: null },
+    ]);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    try {
+      render(sessionShellTree(queryClient, "/c/conv_from", <SessionNavButton to="/c/conv_to" />));
+      expect(maybeOpenLinkInApp("conv_from", "https://example.com/page")).toBe(true);
+      fireEvent.click(screen.getByTestId("nav-session"));
+      await act(async () => accepted.resolve({ ok: true }));
+
+      const saved = readSessionWorkspaceState("conv_from");
+      expect(saved.selectedBrowserId).toEqual(expect.any(String));
+      expect(saved.selectedBrowserId).not.toBe(AGENT_BROWSER_TAB_ID);
+      expect(saved.openBrowsers).toEqual([AGENT_BROWSER_TAB_ID, saved.selectedBrowserId]);
+      expect(browserOpenOrNavigate).toHaveBeenCalledWith(
+        browserViewId("conv_from", saved.selectedBrowserId!),
+        "https://example.com/page",
+        undefined,
+        { agent: true, sourceHostId: "local-host", sessionHostProtocol: 1 },
+      );
+      expect(screen.queryByRole("tab", { name: /Browser/i })).toBeNull();
+      expect(readSessionWorkspaceState("conv_to").openBrowsers ?? []).toEqual([]);
+
+      cleanup();
+      renderShell("/c/conv_from");
+      expect(screen.getByRole("tab", { name: "Browser 2" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
     } finally {
       cleanup();
       vi.unstubAllGlobals();
@@ -2840,7 +4814,7 @@ describe("Right workspace card visibility", () => {
     await waitFor(() => expect(screen.getByTitle("README.md")).toHaveFocus());
   });
 
-  it("focuses the workspace toolbar when its selected fixed tab is hidden", async () => {
+  it("focuses the workspace toolbar on reopen when its selected fixed tab is hidden", async () => {
     writeSessionWorkspaceState("conv_compact_workspace", {
       open: true,
       rightRailTab: "changes",
@@ -2855,6 +4829,9 @@ describe("Right workspace card visibility", () => {
     const selected = screen.getByRole("tab", { name: /changes/i });
     Object.defineProperty(selected, "checkVisibility", { value: () => false });
 
+    // The rail on screen closes; reopening focuses its toolbar, since the selected tab is hidden.
+    fireEvent.keyDown(document, { code: "BracketRight", ctrlKey: true, altKey: true });
+    expect(screen.queryByRole("complementary", { name: "Workspace" })).toBeNull();
     fireEvent.keyDown(document, { code: "BracketRight", ctrlKey: true, altKey: true });
 
     await waitFor(() =>
@@ -3083,6 +5060,188 @@ describe("Right workspace card visibility", () => {
     expect(screen.getByRole("tab", { name: /Files/i })).toHaveAttribute("aria-selected", "false");
   });
 
+  it("disables Close other tabs while no tab is shown", async () => {
+    writePinnedWorkspaceTabs([]);
+    writeSessionWorkspaceState("conv_no_keeper", {
+      open: true,
+      rightRailTab: "changes",
+      openPanels: ["changes"],
+    });
+    useEnvironmentMock.mockReturnValue({
+      data: { available: true, root: null },
+      isLoading: false,
+    } as unknown as ReturnType<typeof useWorkspaceEnvironment>);
+    mockConversations([{ id: "conv_no_keeper", permission_level: 4 }]);
+    useTerminalsMock.mockReturnValue({
+      terminals: [{ id: "terminal_main", name: "main", session: "u-1", running: true }],
+      isLoading: false,
+      error: null,
+    });
+    renderShell("/c/conv_no_keeper");
+
+    // Closing the shown page leaves the shell open but shows no tab.
+    fireEvent.click(screen.getByRole("button", { name: "Close Changes" }));
+    // The tab, not the panel picker's entry for the same shell.
+    const shellTab = () => screen.getByRole("button", { name: "main · u-1", hidden: true });
+    expect(shellTab()).toHaveAttribute("aria-current", "false");
+
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Select panel" }), { button: 0 });
+    const closeOthers = await screen.findByRole("menuitem", { name: "Close other tabs" });
+    expect(closeOthers).toHaveAttribute("data-disabled");
+    fireEvent.click(closeOthers);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(deleteTerminalMutate).not.toHaveBeenCalled();
+    expect(shellTab()).toBeInTheDocument();
+  });
+
+  it("opens and closes unpinned pages through + when every page is unpinned", () => {
+    writePinnedWorkspaceTabs([]);
+    mockConversations([{ id: "conv_unpinned", permission_level: null }]);
+    renderShell("/c/conv_unpinned");
+
+    expect(screen.getByText("Open a Workspace tab from the + menu.")).toBeInTheDocument();
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Open new" }), { button: 0 });
+    fireEvent.click(screen.getByRole("menuitem", { name: "Changes" }));
+    expect(screen.getByRole("tab", { name: "Changes" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByTestId("files-panel")).toHaveAttribute("data-flat-view", "true");
+    expect(readSessionWorkspaceState("conv_unpinned").openPanels).toEqual(["changes"]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Close Changes" }));
+    expect(screen.queryByRole("tab", { name: "Changes" })).toBeNull();
+    expect(screen.getByText("Open a Workspace tab from the + menu.")).toBeInTheDocument();
+    expect(readSessionWorkspaceState("conv_unpinned").rightRailTab).toBeNull();
+  });
+
+  it("closes several open page tabs in one bulk close", async () => {
+    writePinnedWorkspaceTabs(["files"]);
+    writeSessionWorkspaceState("conv_bulk_pages", {
+      rightRailTab: "changes",
+      openPanels: ["changes", "subagents"],
+    });
+    useEnvironmentMock.mockReturnValue({
+      data: { available: true },
+      isLoading: false,
+    } as ReturnType<typeof useWorkspaceEnvironment>);
+    mockConversations([{ id: "conv_bulk_pages", permission_level: null }]);
+    renderShell("/c/conv_bulk_pages");
+    expect(screen.getByRole("tab", { name: "Changes" })).toHaveAttribute("aria-selected", "true");
+
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Select panel" }), { button: 0 });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Close all tabs" }));
+    // Both pages close; neither survives the other's close.
+    expect(screen.queryByRole("tab", { name: "Changes" })).toBeNull();
+    expect(screen.queryByRole("tab", { name: "Agents" })).toBeNull();
+    expect(readSessionWorkspaceState("conv_bulk_pages").openPanels ?? []).toEqual([]);
+  });
+
+  it("selects a pinned page when its workspace becomes available", () => {
+    writePinnedWorkspaceTabs(["files"]);
+    useEnvironmentMock.mockReturnValue({
+      data: { available: false },
+      isLoading: false,
+    } as ReturnType<typeof useWorkspaceEnvironment>);
+    mockConversations([{ id: "conv_waiting_workspace", permission_level: null }]);
+    renderShell("/c/conv_waiting_workspace", undefined, { rerenderable: true });
+    expect(screen.getByText("Open a Workspace tab from the + menu.")).toBeInTheDocument();
+
+    useEnvironmentMock.mockReturnValue({
+      data: { available: true },
+      isLoading: false,
+    } as ReturnType<typeof useWorkspaceEnvironment>);
+    fireEvent.click(screen.getByTestId("rerender-shell"));
+    expect(screen.getByRole("tab", { name: "Files" })).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("selects an available open page when the active workspace page becomes unavailable", () => {
+    writePinnedWorkspaceTabs(["files"]);
+    writeSessionWorkspaceState("conv_workspace_unavailable", {
+      rightRailTab: "changes",
+      openPanels: ["changes", "subagents"],
+    });
+    useEnvironmentMock.mockReturnValue({
+      data: { available: true },
+      isLoading: false,
+    } as ReturnType<typeof useWorkspaceEnvironment>);
+    mockConversations([{ id: "conv_workspace_unavailable", permission_level: null }]);
+    renderShell("/c/conv_workspace_unavailable", undefined, { rerenderable: true });
+    expect(screen.getByRole("tab", { name: "Changes" })).toHaveAttribute("aria-selected", "true");
+
+    useEnvironmentMock.mockReturnValue({
+      data: { available: false },
+      isLoading: false,
+    } as ReturnType<typeof useWorkspaceEnvironment>);
+    fireEvent.click(screen.getByTestId("rerender-shell"));
+
+    expect(screen.getByRole("tab", { name: "Agents" })).toHaveAttribute("aria-selected", "true");
+    expect(readSessionWorkspaceState("conv_workspace_unavailable").rightRailTab).toBe("subagents");
+  });
+
+  it("restores unpinned page tabs across session switches and reloads", () => {
+    writePinnedWorkspaceTabs(["files"]);
+    writeSessionWorkspaceState("conv_to", {
+      rightRailTab: "changes",
+      openPanels: ["changes", "subagents"],
+    });
+    mockConversations([
+      { id: "conv_from", permission_level: null },
+      { id: "conv_to", permission_level: null },
+    ]);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const first = render(
+      sessionShellTree(queryClient, "/c/conv_from", <SessionNavButton to="/c/conv_to" />),
+    );
+    fireEvent.click(screen.getByTestId("nav-session"));
+    expect(screen.getByRole("tab", { name: "Changes" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("button", { name: "Close Agents" })).toBeInTheDocument();
+    expect(readSessionWorkspaceState("conv_from").openPanels ?? []).toEqual([]);
+    expect(readSessionWorkspaceState("conv_to").rightRailTab).toBe("changes");
+
+    first.unmount();
+    renderShell("/c/conv_to");
+    expect(screen.getByRole("tab", { name: "Changes" })).toHaveAttribute("aria-selected", "true");
+    fireEvent.click(screen.getByRole("button", { name: "Close Changes" }));
+    expect(screen.getByRole("tab", { name: "Agents" })).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("opens an unpinned Agents page from an explicit panel link", () => {
+    writePinnedWorkspaceTabs([]);
+    mockConversations([{ id: "conv_agents_link", permission_level: null }]);
+    renderShell("/c/conv_agents_link?panel=agents");
+
+    expect(screen.getByRole("tab", { name: "Agents" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("button", { name: "Close Agents" })).toBeInTheDocument();
+  });
+
+  it.each([false, true])(
+    "closes a linked file with all pages unpinned (existing page: %s)",
+    (hasOpenPage) => {
+      writePinnedWorkspaceTabs([]);
+      if (hasOpenPage)
+        writeSessionWorkspaceState("conv_file_link", {
+          rightRailTab: "subagents",
+          openPanels: ["subagents"],
+        });
+      mockConversations([{ id: "conv_file_link", permission_level: null }]);
+      renderShell("/c/conv_file_link?file=README.md");
+
+      expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "README.md");
+      expect(screen.queryByRole("tab", { name: "Files" })).toBeNull();
+      fireEvent.click(
+        within(screen.getByTestId("file-viewer-inline")).getByRole("button", {
+          name: /file-viewer: close/i,
+        }),
+      );
+      if (hasOpenPage) {
+        expect(screen.getByRole("tab", { name: "Agents" })).toHaveAttribute(
+          "aria-selected",
+          "true",
+        );
+      } else {
+        expect(screen.getByText("Open a Workspace tab from the + menu.")).toBeInTheDocument();
+      }
+    },
+  );
+
   it("preserves a remembered Browser soft tab when the outgoing Files tab becomes unavailable", () => {
     vi.stubGlobal("omnigentDesktop", {
       kind: "electron",
@@ -3122,6 +5281,138 @@ describe("Right workspace card visibility", () => {
       cleanup();
       vi.unstubAllGlobals();
     }
+  });
+
+  it.each([
+    ["open", "closed"],
+    ["closed", "open"],
+  ] as const)(
+    "shows the incoming session's rail state in its first frame (%s to %s)",
+    (from, to) => {
+      writeSessionWorkspaceState("conv_from", { open: from === "open" });
+      writeSessionWorkspaceState("conv_to", { open: to === "open" });
+      mockConversations([
+        { id: "conv_from", permission_level: null },
+        { id: "conv_to", permission_level: null },
+      ]);
+      const frames: string[] = [];
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      render(
+        sessionShellTree(
+          qc,
+          "/c/conv_from",
+          <RailFirstFrameProbe frames={frames} to="/c/conv_to" />,
+        ),
+      );
+      fireEvent.click(screen.getByTestId("nav-session"));
+      expect(frames).toEqual([`conv_from:${from}`, `conv_to:${to}`]);
+    },
+  );
+
+  it("shows the incoming session's rail tab and file in its first frame", () => {
+    writeSessionWorkspaceState("conv_from", {
+      open: true,
+      rightRailTab: "files",
+      openFiles: ["a.ts"],
+      selectedFilePath: "a.ts",
+    });
+    writeSessionWorkspaceState("conv_to", { open: true, rightRailTab: "changes" });
+    useEnvironmentMock.mockReturnValue({
+      data: { available: true, root: null, home: null },
+      isLoading: false,
+    } as unknown as ReturnType<typeof useWorkspaceEnvironment>);
+    mockConversations([
+      { id: "conv_from", permission_level: null },
+      { id: "conv_to", permission_level: null },
+    ]);
+    const frames: string[] = [];
+    const railSelection = () => {
+      const tab = document.querySelector('[role="tab"][aria-selected="true"]')?.textContent;
+      const file = document.querySelector('[aria-current="true"][title]')?.getAttribute("title");
+      return `${tab ?? "none"},${file ?? "none"}`;
+    };
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      sessionShellTree(
+        qc,
+        "/c/conv_from",
+        <RailFirstFrameProbe frames={frames} to="/c/conv_to" snapshot={railSelection} />,
+      ),
+    );
+    fireEvent.click(screen.getByTestId("nav-session"));
+    expect(frames).toEqual(["conv_from:none,a.ts", "conv_to:Changes,none"]);
+  });
+
+  it("shows the incoming session's Chat/TUI view in its first frame", () => {
+    mockConversations([
+      { id: "conv_from", permission_level: null, labels: { "omnigent.ui": "terminal" } },
+      { id: "conv_to", permission_level: null, labels: { "omnigent.ui": "terminal" } },
+    ]);
+    useTerminalsMock.mockReturnValue({
+      terminals: [{ id: "terminal_claude_main", name: "claude", session: "main", running: true }],
+      isLoading: false,
+      error: null,
+    });
+    sessionStorage.setItem("omnigent.web.panel-key:conv_from", "terminal:terminal_claude_main");
+    sessionStorage.setItem("omnigent.web.panel-key:conv_to", "__chat__");
+    const frames: string[] = [];
+    const view = () => screen.getByTestId("view-probe").getAttribute("data-view") ?? "none";
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      sessionShellTree(
+        qc,
+        "/c/conv_from",
+        <>
+          <TerminalFirstViewProbe />
+          <RailFirstFrameProbe frames={frames} to="/c/conv_to" snapshot={view} />
+        </>,
+      ),
+    );
+    fireEvent.click(screen.getByTestId("nav-session"));
+    expect(frames).toEqual(["conv_from:terminal", "conv_to:chat"]);
+  });
+
+  it("does not carry the outgoing session's shell focus intent to a restored shell", async () => {
+    writeSessionWorkspaceState("conv_from", { open: true, openFiles: ["a.ts"] });
+    writeSessionWorkspaceState("conv_to", {
+      open: true,
+      selectedTerminalKey: "terminal:terminal_main",
+    });
+    useEnvironmentMock.mockReturnValue({
+      data: { available: true, root: null, home: null },
+      isLoading: false,
+    } as unknown as ReturnType<typeof useWorkspaceEnvironment>);
+    mockConversations([
+      { id: "conv_from", permission_level: 4 },
+      { id: "conv_to", permission_level: 4 },
+    ]);
+    useTerminalsMock.mockReturnValue({
+      terminals: [{ id: "terminal_main", name: "main", session: "u-1", running: true }],
+      isLoading: false,
+      error: null,
+    });
+    const frames: string[] = [];
+    const shellFocus = () =>
+      document
+        .querySelector('[data-testid="terminal-view-stub"]')
+        ?.getAttribute("data-focus-on-connect") ?? "none";
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      sessionShellTree(
+        qc,
+        "/c/conv_from",
+        <RailFirstFrameProbe frames={frames} to="/c/conv_to" snapshot={shellFocus} />,
+      ),
+    );
+    // Focus the shell in the outgoing session, then move its slot to a file.
+    fireEvent.click(screen.getByTitle("main · u-1"));
+    expect(await screen.findByTestId("terminal-view-stub")).toHaveAttribute(
+      "data-focus-on-connect",
+      "true",
+    );
+    fireEvent.click(screen.getByTitle("a.ts"));
+    fireEvent.click(screen.getByTestId("nav-session"));
+    expect(frames).toEqual(["conv_from:none", "conv_to:false"]);
   });
 
   it("uses the default when navigating from Agents to a child in another tree", () => {
@@ -3190,7 +5481,7 @@ describe("Right workspace card visibility", () => {
     }
   });
 
-  it("keeps an active file and its URL when the last background browser closes", async () => {
+  it("restores Browser after closing a file and retains the file when its background browser closes", async () => {
     vi.stubGlobal("omnigentDesktop", {
       kind: "electron",
       browserOpenOrNavigate: vi.fn(),
@@ -3226,6 +5517,18 @@ describe("Right workspace card visibility", () => {
       fireEvent.click(screen.getByRole("button", { name: "Open cited file" }));
       expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "README.md");
       expect(screen.getByTestId("url-params")).toHaveTextContent("file=README.md");
+
+      fireEvent.click(
+        within(screen.getByTestId("file-viewer-inline")).getByRole("button", {
+          name: "file-viewer: close",
+        }),
+      );
+      expect(screen.getByRole("tab", { name: "Browser 1" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
+      expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "Open cited file" }));
 
       fireEvent.click(screen.getByRole("button", { name: "Close Browser 1" }));
 
@@ -3457,17 +5760,22 @@ describe("AppShell URL sync — file param", () => {
   it("restores the file viewer from the ?file= URL param on load", () => {
     // A shared link like /c/conv_abc?file=README.md should open the viewer
     // immediately, without the user having to click the file in the panel.
+    writeSessionWorkspaceState("conv_abc", { openFiles: ["a.ts"] });
     mockConversations([{ id: "conv_abc", permission_level: null }]);
 
     renderShell("/c/conv_abc?file=README.md");
 
-    // Viewer must be open and pointing at the file from the URL.
-    // file-viewer = mobile push-panel (md:hidden); file-viewer-inline = desktop inline.
-    // Failure: the conversationId effect did not read searchParams.get("file")
-    // and call setSelectedFilePath with it.
-    const pushPanel = screen.getByTestId("file-viewer");
+    const pushPanel = screen.getByTestId("file-viewer-inline");
+    expect(screen.queryByTestId("file-viewer")).toBeNull();
     expect(pushPanel).toHaveAttribute("data-state", "open");
     expect(pushPanel).toHaveAttribute("data-path", "README.md");
+    expect(screen.getByRole("complementary", { name: "Workspace" })).not.toHaveClass("md:absolute");
+    expect(screen.getByRole("button", { name: "Full screen" })).toBeInTheDocument();
+    // The linked file is merged into the remembered tabs and saved on mount.
+    expect(readSessionWorkspaceState("conv_abc")).toMatchObject({
+      openFiles: ["a.ts", "README.md"],
+      selectedFilePath: "README.md",
+    });
   });
 
   it("restores the file viewer into the desktop rail on a ?file= reload", () => {
@@ -3552,8 +5860,7 @@ describe("AppShell URL sync — file param", () => {
 
     renderShell("/c/conv_abc?file=README.md&diff=1&comment=c1");
 
-    // Scope to mobile push-panel to avoid ambiguity with the inline frameless viewer.
-    const pushPanel = screen.getByTestId("file-viewer");
+    const pushPanel = screen.getByTestId("file-viewer-inline");
     expect(pushPanel).toHaveAttribute("data-state", "open");
 
     fireEvent.click(within(pushPanel).getByRole("button", { name: /file-viewer: close/i }));
@@ -3602,7 +5909,301 @@ describe("AppShell URL sync — file param", () => {
     expect(afterReopen).toContain("file=README.md");
     expect(afterReopen).not.toContain("diff=");
     expect(afterReopen).not.toContain("comment=");
+    expect(screen.getByRole("complementary", { name: "Workspace" })).toHaveAttribute(
+      "data-animate-visibility",
+      "true",
+    );
   });
+});
+
+describe("AppShell fullscreen file links", () => {
+  beforeEach(() => {
+    useEnvironmentMock.mockReturnValue({
+      data: { available: true, root: "/repo" },
+      isLoading: false,
+    } as unknown as ReturnType<typeof useWorkspaceEnvironment>);
+    mockConversations([
+      { id: "conv_abc", permission_level: 1 },
+      { id: "conv_other", permission_level: 1 },
+    ]);
+  });
+
+  it("opens a linked file fullscreen even when the recipient last collapsed the workspace", () => {
+    writeSessionWorkspaceState("conv_abc", { open: false });
+    const path = "artifacts/report #1.html";
+    renderShell(`/c/conv_abc?${new URLSearchParams({ file: path, fullscreen: "1" })}`);
+
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", path);
+    expect(screen.getByRole("complementary", { name: "Workspace" })).toHaveClass("md:absolute");
+    expect(screen.getByTestId("sidebar")).toHaveAttribute("data-open", "false");
+    expect(screen.getByRole("button", { name: "Exit full screen" })).toBeInTheDocument();
+  });
+
+  it("maximizes a remembered file from a bare session URL and keeps it selected on exit", () => {
+    writeSessionWorkspaceState("conv_abc", {
+      open: true,
+      selectedFilePath: "artifacts/report.html",
+      openFiles: ["artifacts/report.html"],
+    });
+    renderShell("/c/conv_abc");
+
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute(
+      "data-path",
+      "artifacts/report.html",
+    );
+    expect(screen.getByTestId("url-params")).toHaveTextContent(/^$/);
+    fireEvent.click(screen.getByRole("button", { name: "Full screen" }));
+
+    expect(screen.getByRole("complementary", { name: "Workspace" })).toHaveClass("md:absolute");
+    expect(screen.getByRole("button", { name: "Exit full screen" })).toBeInTheDocument();
+    const params = new URLSearchParams(screen.getByTestId("url-params").textContent ?? "");
+    expect(params.get("file")).toBe("artifacts/report.html");
+    expect(params.get("fullscreen")).toBe("1");
+
+    fireEvent.click(screen.getByRole("button", { name: "Exit full screen" }));
+
+    expect(screen.getByRole("complementary", { name: "Workspace" })).not.toHaveClass("md:absolute");
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute(
+      "data-path",
+      "artifacts/report.html",
+    );
+    const afterExit = new URLSearchParams(screen.getByTestId("url-params").textContent ?? "");
+    expect(afterExit.get("file")).toBe("artifacts/report.html");
+    expect(afterExit.has("fullscreen")).toBe(false);
+  });
+
+  it("follows a fullscreen link within the current session and restores the sidebar on exit", () => {
+    renderShell("/c/conv_abc?file=README.md", undefined, {
+      sessionNavTo: "/c/conv_abc?file=AGENTS.md&fullscreen=1",
+      dirtyFileViewer: true,
+    });
+    expect(screen.queryByRole("button", { name: "allow leaving" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /open sidebar/i }));
+    fireEvent.click(screen.getByTestId("nav-session"));
+
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "README.md");
+    expect(screen.getByRole("complementary", { name: "Workspace" })).not.toHaveClass("md:absolute");
+    expect(screen.getByTestId("sidebar")).toHaveAttribute("data-open", "true");
+    expect(screen.getByTestId("url-params")).toHaveTextContent(/^file=README.md$/);
+    fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "README.md");
+    expect(screen.getByTestId("url-params")).toHaveTextContent(/^file=README.md$/);
+
+    fireEvent.click(screen.getByTestId("nav-session"));
+    fireEvent.keyDown(document, { code: "BracketLeft", ctrlKey: true, altKey: true });
+    expect(screen.getByTestId("sidebar")).toHaveAttribute("data-open", "false");
+    fireEvent.click(screen.getByRole("button", { name: "allow leaving" }));
+
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "AGENTS.md");
+    expect(screen.getByRole("complementary", { name: "Workspace" })).toHaveClass("md:absolute");
+    expect(screen.getByTestId("sidebar")).toHaveAttribute("data-open", "false");
+
+    fireEvent.click(screen.getByRole("button", { name: "Exit full screen" }));
+
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "AGENTS.md");
+    expect(screen.getByRole("complementary", { name: "Workspace" })).not.toHaveClass("md:absolute");
+    expect(screen.getByTestId("sidebar")).toHaveAttribute("data-open", "false");
+    expect(screen.getByTestId("url-params")).toHaveTextContent("file=AGENTS.md");
+    expect(screen.getByTestId("url-params").textContent).not.toContain("fullscreen");
+  });
+
+  it("ignores a pending file link's acceptance after navigation to another session", () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      sessionShellTree(
+        client,
+        "/c/conv_abc?file=README.md",
+        <>
+          <DirtyFileViewerProbe />
+          <Link to="/c/conv_abc?file=AGENTS.md&fullscreen=1">Open shared file</Link>
+          <Link to="/c/conv_other">Open other session</Link>
+          <LocationDisplay />
+        </>,
+      ),
+    );
+    fireEvent.click(screen.getByRole("link", { name: "Open shared file" }));
+    expect(screen.getByRole("button", { name: "allow leaving" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("link", { name: "Open other session" }));
+    fireEvent.click(screen.getByRole("button", { name: "allow leaving" }));
+
+    expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
+    expect(screen.getByTestId("url-params")).toHaveTextContent(/^$/);
+    expect(screen.getByRole("complementary", { name: "Workspace" })).not.toHaveClass("md:absolute");
+  });
+
+  it("clears fullscreen and viewer parameters when the linked file is closed", () => {
+    renderShell("/c/conv_abc", undefined, {
+      sessionNavTo: "/c/conv_abc?file=AGENTS.md&fullscreen=1&diff=1&comment=c1&view=chat",
+    });
+    fireEvent.click(screen.getByRole("button", { name: /open sidebar/i }));
+    fireEvent.click(screen.getByTestId("nav-session"));
+    fireEvent.click(
+      within(screen.getByTestId("file-viewer-inline")).getByRole("button", {
+        name: "file-viewer: close",
+      }),
+    );
+
+    expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
+    expect(screen.getByTestId("url-params")).toHaveTextContent(/^view=chat$/);
+    expect(screen.getByRole("complementary", { name: "Workspace" })).not.toHaveClass("md:absolute");
+    expect(screen.getByTestId("sidebar")).toHaveAttribute("data-open", "true");
+  });
+
+  it("restores the sidebar and docked layout when switching away from a fullscreen file", () => {
+    renderShell("/c/conv_abc?file=README.md", undefined, { sessionNavTo: "/c/conv_other" });
+    fireEvent.click(screen.getByRole("button", { name: /open sidebar/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Full screen" }));
+    expect(screen.getByTestId("url-params")).toHaveTextContent("fullscreen=1");
+
+    fireEvent.click(screen.getByTestId("nav-session"));
+
+    expect(screen.getByRole("complementary", { name: "Workspace" })).not.toHaveClass("md:absolute");
+    expect(screen.getByTestId("sidebar")).toHaveAttribute("data-open", "true");
+    expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
+    expect(screen.getByTestId("url-params")).toHaveTextContent(/^$/);
+  });
+
+  it("captures the current sidebar state for later links after leaving a maximized session", () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      sessionShellTree(
+        client,
+        "/c/conv_abc?file=README.md",
+        <>
+          <Link to="/c/conv_other">Open other session</Link>
+          <Link to="/c/conv_other?file=AGENTS.md&fullscreen=1">Open shared file</Link>
+          <LocationDisplay />
+        </>,
+      ),
+    );
+    fireEvent.click(screen.getByRole("button", { name: /open sidebar/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Full screen" }));
+    fireEvent.click(screen.getByRole("link", { name: "Open other session" }));
+    expect(screen.getByTestId("sidebar")).toHaveAttribute("data-open", "true");
+
+    fireEvent.keyDown(document, { code: "BracketLeft", ctrlKey: true, altKey: true });
+    expect(screen.getByTestId("sidebar")).toHaveAttribute("data-open", "false");
+    fireEvent.click(screen.getByRole("link", { name: "Open shared file" }));
+    fireEvent.click(screen.getByRole("button", { name: "Exit full screen" }));
+
+    expect(screen.getByTestId("sidebar")).toHaveAttribute("data-open", "false");
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "AGENTS.md");
+  });
+
+  it("keeps a shared file fullscreen when the link leaves Canvas for the same session", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <CapabilitiesProvider info={serverInfo({ features: { canvas: true } })}>
+        {shellTree(
+          client,
+          "/canvas/c/conv_abc?file=README.md&fullscreen=1",
+          <>
+            <Route
+              path="canvas/c/:conversationId"
+              element={<Link to="/c/conv_abc?file=README.md&fullscreen=1">Open session link</Link>}
+            />
+            <Route path="c/:conversationId" element={<LocationDisplay />} />
+          </>,
+        )}
+      </CapabilitiesProvider>,
+    );
+    expect(await screen.findByRole("button", { name: "Exit full screen" })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("link", { name: "Open session link" }));
+
+    expect(screen.getByRole("button", { name: "Exit full screen" })).toBeInTheDocument();
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "README.md");
+    expect(screen.getByRole("complementary", { name: "Workspace" })).toHaveClass("md:absolute");
+  });
+
+  it("ignores fullscreen without a file target", () => {
+    mockConversations([{ id: "conv_abc", permission_level: null }]);
+    renderShell("/c/conv_abc?fullscreen=1");
+
+    expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
+    expect(screen.getByRole("complementary", { name: "Workspace" })).not.toHaveClass("md:absolute");
+    fireEvent.click(screen.getByRole("button", { name: "files: select README.md" }));
+    expect(screen.getByTestId("url-params")).toHaveTextContent(/^file=README.md$/);
+    expect(screen.getByRole("complementary", { name: "Workspace" })).not.toHaveClass("md:absolute");
+  });
+});
+
+describe("AppShell file sharing", () => {
+  beforeEach(() => {
+    useEnvironmentMock.mockReturnValue({
+      data: { available: true, root: "/repo" },
+      isLoading: false,
+    } as unknown as ReturnType<typeof useWorkspaceEnvironment>);
+    mockConversations([{ id: "conv_abc", permission_level: 4 }]);
+  });
+
+  it("shares an in-workspace absolute path as a relative file link and resets the target for session sharing", () => {
+    useSessionMock.mockReturnValue({
+      session: sessionSnapshot({ id: "conv_abc", workspace: "/repo" }),
+      isLoading: false,
+      error: null,
+    });
+    withWindowOrigin("https://app.example.com", () => {
+      renderShell("/c/conv_abc?file=%2Frepo%2Fartifacts%2Freport.html");
+      fireEvent.click(
+        within(screen.getByTestId("file-viewer-inline")).getByRole("button", {
+          name: "file-viewer: share",
+        }),
+      );
+
+      const dialog = screen.getByRole("dialog", { name: "Share this file" });
+      expect(within(dialog).getByText("artifacts/report.html")).toBeInTheDocument();
+      fireEvent.click(within(dialog).getByRole("button", { name: "Done" }));
+      fireEvent.click(screen.getByRole("button", { name: "Share session" }));
+      expect(screen.getByRole("heading", { name: "Share this session" })).toBeInTheDocument();
+      expect(screen.queryByText("artifacts/report.html")).toBeNull();
+    });
+  });
+
+  it.each([
+    "/outside/report.html",
+    "/repo-other/report.html",
+    "../report.html",
+    "~/report.html",
+    "C:\\report.html",
+  ])("hides file sharing for paths that recipients cannot read: %s", (path) => {
+    withWindowOrigin("https://app.example.com", () => {
+      renderShell(`/c/conv_abc?${new URLSearchParams({ file: path })}`);
+      expect(screen.queryByRole("button", { name: "file-viewer: share" })).toBeNull();
+    });
+  });
+
+  it.each([1, 2, 3])("hides file sharing from a non-owner at level %i", (permissionLevel) => {
+    mockConversations([{ id: "conv_abc", permission_level: permissionLevel }]);
+    withWindowOrigin("https://app.example.com", () => {
+      renderShell("/c/conv_abc?file=README.md");
+      expect(screen.queryByRole("button", { name: "file-viewer: share" })).toBeNull();
+    });
+  });
+
+  it("hides file sharing in single-user mode", () => {
+    withWindowOrigin("https://app.example.com", () => {
+      renderShell("/c/conv_abc?file=README.md", serverInfo({ single_user: true }));
+      expect(screen.queryByRole("button", { name: "file-viewer: share" })).toBeNull();
+    });
+  });
+
+  it.each([
+    ["http://localhost:6767", "on", "Sharing is unavailable from a local server."],
+    ["https://app.example.com", "off", "Sharing has been disabled for this Omnigent server."],
+  ] as const)(
+    "disables file sharing for %s with sharing mode %s",
+    (origin, sharingMode, reason) => {
+      withWindowOrigin(origin, () => {
+        renderShell("/c/conv_abc?file=README.md", serverInfo({ sharing_mode: sharingMode }));
+        const button = within(screen.getByTestId("file-viewer-inline")).getByRole("button", {
+          name: "file-viewer: share",
+        });
+        expect(button).toBeDisabled();
+        expect(button).toHaveAttribute("title", reason);
+      });
+    },
+  );
 });
 
 describe("Files/Changes tabs drive the panel scope", () => {
@@ -3788,6 +6389,34 @@ describe("Mobile session menu", () => {
     return trigger;
   }
 
+  /** Capture outgoing POST /v1/sessions/:id/events retry_session requests at fetch. */
+  function captureWakeRequests() {
+    const wakes: { url: string; body: unknown }[] = [];
+    const originalFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (init?.method === "POST" && /\/v1\/sessions\/[^/]+\/events(?:\?|$)/.test(url)) {
+        const body = typeof init.body === "string" ? JSON.parse(init.body) : null;
+        if (body?.type === "retry_session") {
+          wakes.push({ url, body });
+          return new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+      }
+      return new Response(JSON.stringify({}), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+    onTestFinished(() => {
+      vi.stubGlobal("fetch", originalFetch);
+    });
+    return wakes;
+  }
+
   it("lists the native session's menu entries (Terminals folds into the pill)", () => {
     useEnvironmentMock.mockReturnValue({
       data: { available: true, root: null },
@@ -3933,7 +6562,8 @@ describe("Mobile session menu", () => {
       error: null,
     });
 
-    renderShell("/c/conv_abc");
+    const wakes = captureWakeRequests();
+    renderShell("/c/conv_abc", undefined, { sandboxAutoWake: true });
 
     // Drawer starts closed and its content unmounted. Scope to the drawer:
     // the desktop rail renders its own default panel (Files), and jsdom
@@ -3955,16 +6585,20 @@ describe("Mobile session menu", () => {
       "conv_abc",
     );
     expect(openDrawer).toHaveClass("mobile-panel-drawer");
+    // Agents does not require the host, so it must not wake an asleep sandbox.
+    expect(wakes).toHaveLength(0);
   });
 
-  it("opens the files drawer in the tree view from the Files entry", () => {
+  it("opens the files drawer in the tree view from the Files entry and wakes an asleep sandbox", async () => {
     useEnvironmentMock.mockReturnValue({
       data: { available: true, root: null },
       isLoading: false,
     } as unknown as ReturnType<typeof useWorkspaceEnvironment>);
     mockConversations([{ id: "conv_abc", permission_level: null }]);
+    const wakes = captureWakeRequests();
 
-    renderShell("/c/conv_abc");
+    renderShell("/c/conv_abc", undefined, { sandboxAutoWake: true });
+    expect(wakes).toHaveLength(0);
 
     openSessionMenu();
     fireEvent.click(screen.getByRole("menuitem", { name: /^Files$/i }));
@@ -3974,16 +6608,26 @@ describe("Mobile session menu", () => {
     const drawer = screen.getByTestId("files-panel-drawer");
     expect(drawer).toHaveAttribute("data-state", "open");
     expect(drawer).toHaveAttribute("data-flat-view", "false");
+    await waitFor(() =>
+      expect(wakes).toEqual([
+        {
+          url: expect.stringMatching(/\/v1\/sessions\/conv_abc\/events$/),
+          body: { type: "retry_session", data: {} },
+        },
+      ]),
+    );
   });
 
-  it("opens the files drawer in the changed-only list from the Changes entry", () => {
+  it("opens the files drawer in the changed-only list from the Changes entry and wakes an asleep sandbox", async () => {
     useEnvironmentMock.mockReturnValue({
       data: { available: true, root: null },
       isLoading: false,
     } as unknown as ReturnType<typeof useWorkspaceEnvironment>);
     mockConversations([{ id: "conv_abc", permission_level: null }]);
+    const wakes = captureWakeRequests();
 
-    renderShell("/c/conv_abc");
+    renderShell("/c/conv_abc", undefined, { sandboxAutoWake: true });
+    expect(wakes).toHaveLength(0);
 
     openSessionMenu();
     fireEvent.click(screen.getByRole("menuitem", { name: /^Changes$/i }));
@@ -3993,6 +6637,61 @@ describe("Mobile session menu", () => {
     const drawer = screen.getByTestId("files-panel-drawer");
     expect(drawer).toHaveAttribute("data-state", "open");
     expect(drawer).toHaveAttribute("data-flat-view", "true");
+    await waitFor(() =>
+      expect(wakes).toEqual([
+        {
+          url: expect.stringMatching(/\/v1\/sessions\/conv_abc\/events$/),
+          body: { type: "retry_session", data: {} },
+        },
+      ]),
+    );
+  });
+
+  it("opens the Pull Requests drawer from the mobile menu and wakes an asleep sandbox", async () => {
+    useEnvironmentMock.mockReturnValue({
+      data: { available: true, root: null },
+      isLoading: false,
+    } as unknown as ReturnType<typeof useWorkspaceEnvironment>);
+    mockConversations([{ id: "conv_abc", permission_level: null }]);
+    const wakes = captureWakeRequests();
+
+    renderShell("/c/conv_abc", undefined, { sandboxAutoWake: true });
+    expect(wakes).toHaveLength(0);
+
+    openSessionMenu();
+    fireEvent.click(screen.getByRole("menuitem", { name: /^Pull Requests$/i }));
+
+    const drawer = screen.getByTestId("github-panel-drawer");
+    expect(drawer).toHaveAttribute("data-state", "open");
+    expect(within(drawer).getByTestId("pull-request-panel")).toHaveAttribute(
+      "data-conversation-id",
+      "conv_abc",
+    );
+    await waitFor(() =>
+      expect(wakes).toEqual([
+        {
+          url: expect.stringMatching(/\/v1\/sessions\/conv_abc\/events$/),
+          body: { type: "retry_session", data: {} },
+        },
+      ]),
+    );
+  });
+
+  it("does not wake the sandbox from mobile Files when wake eligibility is false", () => {
+    useEnvironmentMock.mockReturnValue({
+      data: { available: true, root: null },
+      isLoading: false,
+    } as unknown as ReturnType<typeof useWorkspaceEnvironment>);
+    mockConversations([{ id: "conv_abc", permission_level: null }]);
+    const wakes = captureWakeRequests();
+
+    renderShell("/c/conv_abc", undefined, { sandboxAutoWake: false });
+
+    openSessionMenu();
+    fireEvent.click(screen.getByRole("menuitem", { name: /^Files$/i }));
+
+    expect(screen.getByTestId("files-panel-drawer")).toHaveAttribute("data-state", "open");
+    expect(wakes).toHaveLength(0);
   });
 
   it("keeps the kebab with only the Agents entry for a minimal agent", () => {
@@ -4022,8 +6721,8 @@ describe("Mobile session menu", () => {
 
 describe("AppShell clone/fork action", () => {
   it.each([false, true])(
-    "resolves a scoped recovery source's own restrictions under a blocked parent (child blocked=%s)",
-    (childBlocked) => {
+    "opens a scoped recovery under a managed parent (child managed=%s)",
+    (childManaged) => {
       const parent = sessionSnapshot({
         id: "conv_parent",
         labels: { "omnigent.host_type": "managed" },
@@ -4032,7 +6731,7 @@ describe("AppShell clone/fork action", () => {
         id: "conv_side_child",
         workspace: "/missing/child",
         hostId: "host_a",
-        labels: childBlocked ? { "omnigent.host_type": "managed" } : {},
+        labels: childManaged ? { "omnigent.host_type": "managed" } : {},
       });
       mockConversations([{ id: "conv_parent", permission_level: 4 }]);
       useSessionMock.mockImplementation((sessionId) => ({
@@ -4057,17 +6756,9 @@ describe("AppShell clone/fork action", () => {
       fireEvent.click(screen.getByRole("button", { name: "Continue in another directory…" }));
 
       expect(screen.getByRole("heading", { name: "Continue in another directory" })).toBeVisible();
-      if (childBlocked) {
-        expect(screen.getByTestId("fork-session-unavailable")).toHaveTextContent(
-          "Forking this sandbox session is not supported yet.",
-        );
-        expect(screen.queryByTestId("workspace-path-input")).not.toBeInTheDocument();
-        expect(screen.getByTestId("fork-session-submit")).toBeDisabled();
-      } else {
-        expect(screen.queryByTestId("fork-session-unavailable")).not.toBeInTheDocument();
-        expect(screen.getByTestId("workspace-path-input")).toHaveValue("");
-        expect(screen.getByTestId("fork-session-host-select")).toHaveTextContent("Host A");
-      }
+      expect(screen.queryByTestId("fork-session-unavailable")).not.toBeInTheDocument();
+      expect(screen.getByTestId("workspace-path-input")).toHaveValue("");
+      expect(screen.getByTestId("fork-session-host-select")).toHaveTextContent("Host A");
       expect(forkSessionMock).not.toHaveBeenCalled();
     },
   );
@@ -4104,7 +6795,7 @@ describe("AppShell clone/fork action", () => {
     );
   });
 
-  it("blocks direct current-session fork openers for an unsupported managed session", () => {
+  it("opens direct current-session fork openers for a managed session", () => {
     mockConversations([{ id: "conv_managed", permission_level: 4 }]);
     useSessionMock.mockReturnValue({
       session: sessionSnapshot({
@@ -4116,7 +6807,63 @@ describe("AppShell clone/fork action", () => {
     });
     renderShell("/c/conv_managed");
     fireEvent.click(screen.getByTestId("fork-probe-open"));
-    expect(screen.queryByTestId("fork-session-dialog")).not.toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: /Fork from this response/ })).toBeVisible();
+    expect(screen.queryByTestId("fork-session-unavailable")).not.toBeInTheDocument();
+  });
+
+  it("offers directory recovery for an Arclet session onto a connected host", () => {
+    mockConversations([{ id: "conv_arclet", permission_level: 4 }]);
+    useSessionMock.mockReturnValue({
+      session: sessionSnapshot({
+        id: "conv_arclet",
+        workspace: "/missing/repo",
+        hostId: "host_arclet",
+        labels: { "omnigent.host_type": "managed" },
+      }),
+      isLoading: false,
+      error: null,
+    });
+    const hosts = [
+      {
+        host_id: "host_arclet",
+        name: "Arclet",
+        owner: "owner",
+        status: "online",
+        sandbox_provider: "arclet",
+      },
+      { host_id: "host_laptop", name: "Laptop", owner: "owner", status: "online" },
+    ];
+    // Pickers never see server-managed sandbox hosts, as in fetchHosts.
+    useHostsMock.mockImplementation(
+      (options) =>
+        ({
+          data: options?.includeSandbox ? hosts : hosts.filter((h) => !h.sandbox_provider),
+        }) as ReturnType<typeof useHosts>,
+    );
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      sessionShellTree(
+        client,
+        "/c/conv_arclet",
+        <ConversationScopeContext.Provider value="conv_arclet">
+          <ErrorBanner message="Missing directory" source="execution" code="workspace_missing" />
+        </ConversationScopeContext.Provider>,
+      ),
+    );
+
+    const recover = screen.getByRole("button", { name: "Continue in another directory…" });
+    expect(recover).toBeEnabled();
+    fireEvent.click(recover);
+    expect(screen.getByRole("heading", { name: "Continue in another directory" })).toBeVisible();
+    expect(screen.queryByTestId("fork-session-unavailable")).not.toBeInTheDocument();
+    const hostSelect = screen.getByTestId("fork-session-host-select");
+    fireEvent.pointerDown(hostSelect, new MouseEvent("pointerdown", { bubbles: true, button: 0 }));
+    fireEvent.click(hostSelect);
+    // Recovery continues in an existing directory, so it offers connected hosts only.
+    expect(screen.getByTestId("fork-session-host-option-host_laptop")).toBeInTheDocument();
+    expect(screen.queryByTestId("fork-session-host-option-host_arclet")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("fork-session-sandbox-option")).not.toBeInTheDocument();
+    expect(forkSessionMock).not.toHaveBeenCalled();
   });
 
   it("exposes canFork to a read-only collaborator on a top-level session", () => {
@@ -4593,7 +7340,7 @@ describe("AppShell clone/fork action", () => {
     const baseMatchMedia = window.matchMedia;
     const matchMedia = vi.spyOn(window, "matchMedia").mockImplementation((query: string) => ({
       ...baseMatchMedia(query),
-      matches: query === "(min-width: 768px)",
+      matches: query === "(min-width: 1181px)",
     }));
     onTestFinished(() => matchMedia.mockRestore());
     const parent = sessionSnapshot({ id: "conv_parent", title: "Parent title" });
@@ -4678,8 +7425,12 @@ describe("AppShell share action", () => {
       expect(
         screen.getByText(/This session's working directory \(a home or root directory\)/),
       ).toBeInTheDocument();
-      expect(screen.getByText(/Please be careful when sharing/)).toBeInTheDocument();
-      expect(screen.getByRole("button", { name: /^grant$/i })).toBeInTheDocument();
+      expect(
+        screen.getByText(
+          "This server allows read-only sharing, so people can only be added as Viewers.",
+        ),
+      ).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /^invite$/i })).toBeInTheDocument();
     });
   });
 
@@ -5010,6 +7761,65 @@ describe("Terminal-first shells — opening a shell from the mobile drawer", () 
     expect(probe).toHaveAttribute("data-terminal-view-key", "terminal:terminal_main");
   });
 
+  it("hands a Claude Code draft over only between Chat and the agent's terminal", () => {
+    handOffClaudeDraftMock.mockClear();
+    useEnvironmentMock.mockReturnValue({
+      data: { available: true, root: null },
+      isLoading: false,
+    } as unknown as ReturnType<typeof useWorkspaceEnvironment>);
+    mockConversations([
+      {
+        id: "conv_native",
+        permission_level: null,
+        labels: { "omnigent.ui": "terminal", "omnigent.wrapper": "claude-code-native-ui" },
+      },
+    ]);
+    useTerminalsMock.mockReturnValue({
+      terminals: [
+        { id: "terminal_claude_main", name: "claude", session: "main", running: true },
+        { id: "terminal_main", name: "zsh", session: "main", running: true },
+      ],
+      isLoading: false,
+      error: null,
+    });
+    useSessionAgentMock.mockReturnValue({
+      data: { id: "ag_x", name: "polly", terminals: ["zsh"] },
+    } as ReturnType<typeof useSessionAgent>);
+    renderShell("/c/conv_native");
+    const clickProbe = (name: "Chat" | "Terminal") =>
+      fireEvent.click(within(screen.getByTestId("view-probe")).getByRole("button", { name }));
+
+    clickProbe("Terminal");
+    clickProbe("Terminal");
+    clickProbe("Chat");
+    expect(handOffClaudeDraftMock.mock.calls).toEqual([
+      ["conv_native", "terminal"],
+      ["conv_native", "chat"],
+    ]);
+
+    const openUserShell = () => {
+      openSessionMenu();
+      fireEvent.click(screen.getByRole("menuitem", { name: /^Shells/i }));
+      const drawer = screen.getByTestId("shells-panel-drawer");
+      fireEvent.click(within(drawer).getByRole("button", { name: /rail: open terminal/i }));
+      expect(screen.getByTestId("view-probe")).toHaveAttribute(
+        "data-terminal-view-key",
+        "terminal:terminal_main",
+      );
+    };
+    openUserShell();
+    clickProbe("Chat");
+    expect(handOffClaudeDraftMock).toHaveBeenCalledTimes(2);
+
+    openUserShell();
+    clickProbe("Terminal");
+    expect(screen.getByTestId("view-probe")).toHaveAttribute(
+      "data-terminal-view-key",
+      "terminal:terminal_claude_main",
+    );
+    expect(handOffClaudeDraftMock.mock.calls.slice(2)).toEqual([["conv_native", "terminal"]]);
+  });
+
   it("still opens the agent pane for a bare ?view=terminal deep link", () => {
     // No stored target: the param alone must land on the agent's terminal.
     useEnvironmentMock.mockReturnValue({
@@ -5049,6 +7859,15 @@ describe("file navigation request precedence", () => {
         </button>
         <button type="button" onClick={() => openFile?.("AGENTS.md", { line: 200, column: 3 })}>
           Cite AGENTS
+        </button>
+        <button
+          type="button"
+          onClick={() => openFile?.("AGENTS.md", { line: 10, column: 2, endLine: 14 })}
+        >
+          Cite AGENTS range
+        </button>
+        <button type="button" onClick={() => openFile?.("AGENTS.md", { line: 10, endLine: 10 })}>
+          Cite AGENTS empty range
         </button>
       </>
     );
@@ -5135,15 +7954,59 @@ describe("file navigation request precedence", () => {
     expect(screen.getByTestId("file-viewer-inline")).not.toHaveAttribute("data-line");
   });
 
+  it("carries a cited line range through the URL and drops it for a single-line citation", () => {
+    renderNavigationShell();
+    fireEvent.click(screen.getByRole("button", { name: "Cite AGENTS range" }));
+    const viewer = screen.getByTestId("file-viewer-inline");
+    expect(viewer).toHaveAttribute("data-line", "10");
+    expect(viewer).toHaveAttribute("data-end-line", "14");
+    expect(screen.getByTestId("url-params")).toHaveTextContent("endLine=14");
+
+    fireEvent.click(screen.getByRole("button", { name: "Cite AGENTS" }));
+    expect(screen.getByTestId("file-viewer-inline")).not.toHaveAttribute("data-end-line");
+    expect(screen.getByTestId("url-params")).not.toHaveTextContent("endLine=");
+  });
+
+  it("drops an end line that does not follow the cited line", () => {
+    renderNavigationShell();
+    fireEvent.click(screen.getByRole("button", { name: "Cite AGENTS empty range" }));
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-line", "10");
+    expect(screen.getByTestId("file-viewer-inline")).not.toHaveAttribute("data-end-line");
+    expect(screen.getByTestId("url-params")).not.toHaveTextContent("endLine=");
+  });
+
+  it("opens an initial URL range citation and ignores an end before its start or without a start line", () => {
+    const { unmount } = renderNavigationShell(
+      reactRouterRouting,
+      "?file=README.md&line=100&endLine=104",
+    );
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-end-line", "104");
+    unmount();
+
+    const { unmount: unmountBackwards } = renderNavigationShell(
+      reactRouterRouting,
+      "?file=README.md&line=100&endLine=90",
+    );
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-line", "100");
+    expect(screen.getByTestId("file-viewer-inline")).not.toHaveAttribute("data-end-line");
+    unmountBackwards();
+
+    renderNavigationShell(reactRouterRouting, "?file=README.md&endLine=104");
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "README.md");
+    expect(screen.getByTestId("file-viewer-inline")).not.toHaveAttribute("data-line");
+    expect(screen.getByTestId("file-viewer-inline")).not.toHaveAttribute("data-end-line");
+  });
+
   it("closing the active file clears both coordinates before selecting its neighbor", () => {
     renderNavigationShell();
     fireEvent.click(screen.getByRole("button", { name: "Cite README" }));
-    fireEvent.click(screen.getByRole("button", { name: "Cite AGENTS" }));
+    fireEvent.click(screen.getByRole("button", { name: "Cite AGENTS range" }));
     fireEvent.click(screen.getByRole("button", { name: "Close AGENTS.md" }));
     expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "README.md");
     expect(screen.getByTestId("file-viewer-inline")).not.toHaveAttribute("data-line");
     expect(screen.getByTestId("url-params")).not.toHaveTextContent("line=");
     expect(screen.getByTestId("url-params")).not.toHaveTextContent("column=");
+    expect(screen.getByTestId("url-params")).not.toHaveTextContent("endLine=");
   });
 });
 
@@ -5226,7 +8089,7 @@ describe("AppShell design-mode submission", () => {
   }
 
   it.each([
-    { preference: null, busy: true, backlog: false, queued: true },
+    { preference: null, busy: true, backlog: false, queued: false },
     { preference: "false", busy: true, backlog: false, queued: true },
     { preference: "true", busy: true, backlog: false, queued: false },
     { preference: "true", busy: true, backlog: true, queued: true },
@@ -5261,6 +8124,28 @@ describe("AppShell design-mode submission", () => {
     );
   });
 
+  it("queues behind a first message still held for startup, even with always-steer", () => {
+    // The status can read idle during startup while the first message waits locally.
+    localStorage.setItem("omnigent:always-steer", "true");
+    Object.assign(chat, {
+      status: "idle",
+      sessionStatus: "idle",
+      pendingUserMessages: [
+        {
+          tempId: "pend_held",
+          content: [{ type: "input_text", text: "first" }],
+          initialDraft: { text: "first", files: [] },
+          createdAtS: 0,
+        },
+      ],
+    });
+    renderShell("/c/conv_design");
+    submitInstruction();
+
+    expect(enqueueMessage).toHaveBeenCalledTimes(1);
+    expect(send).not.toHaveBeenCalled();
+  });
+
   it("reads a changed always-steer preference at submission without remounting", () => {
     localStorage.setItem("omnigent:always-steer", "true");
     renderShell("/c/conv_design");
@@ -5275,6 +8160,7 @@ describe("AppShell design-mode submission", () => {
   });
 
   it("preserves queued instructions when always-steer is enabled mid-session", () => {
+    localStorage.setItem("omnigent:always-steer", "false");
     renderShell("/c/conv_design");
     submitInstruction("First change");
     localStorage.setItem("omnigent:always-steer", "true");
@@ -5289,6 +8175,7 @@ describe("AppShell design-mode submission", () => {
 
   // User-opened tabs submit with their `browser-tab:` view ID, not the session ID.
   it("sends a submission from a user-opened tab in the current session", () => {
+    localStorage.setItem("omnigent:always-steer", "false");
     renderShell("/c/conv_design");
     submitInstruction("Use a week picker.", "browser-tab:conv_design:tab-two");
     expect(send).not.toHaveBeenCalled();
@@ -5329,6 +8216,7 @@ describe("AppShell design-mode submission", () => {
   });
 
   it("rejects a late pointer submission after switching to another session", () => {
+    localStorage.setItem("omnigent:always-steer", "false");
     renderShell("/c/conv_design");
     chat.conversationId = "conv_other";
     submitInstruction();
@@ -5352,5 +8240,456 @@ describe("AppShell design-mode submission", () => {
       expect.stringContaining("A later instruction without a new screenshot"),
       undefined,
     );
+  });
+});
+
+describe("shell command drafts", () => {
+  const command = "printf 'hello\\n'\npwd";
+
+  function CommandProbe() {
+    const action = useContext(ShellCommandContext);
+    const drafts = useContext(ShellCommandDraftContext);
+    return (
+      <>
+        {action && (
+          <button
+            type="button"
+            disabled={action.disabled}
+            onClick={() => action.open(command, "bash")}
+          >
+            Open command
+          </button>
+        )}
+        <output data-testid="command-drafts">{JSON.stringify(drafts?.drafts)}</output>
+      </>
+    );
+  }
+
+  it.each([
+    { mobile: false, permission: 4, terminal: "bash" },
+    { mobile: true, permission: 4, terminal: "bash" },
+    { mobile: false, permission: 2, terminal: "bash" },
+    { mobile: false, permission: 4, terminal: "shell" },
+  ])(
+    "opens fresh shells for owners (mobile=$mobile, permission=$permission, terminal=$terminal)",
+    async ({ mobile, permission, terminal }) => {
+      const matchMedia = window.matchMedia;
+      const viewport = vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
+        ...matchMedia(query),
+        matches: query === "(min-width: 1181px)" ? !mobile : matchMedia(query).matches,
+      }));
+      onTestFinished(() => viewport.mockRestore());
+      const terminals: TerminalInfo[] = [];
+      const createShell = vi.fn(async () => {
+        const session = `u-${terminals.length}`;
+        const info = {
+          id: `terminal_${terminal}_${session}`,
+          name: terminal,
+          session,
+          running: true,
+        };
+        terminals.push(info);
+        useTerminalsMock.mockReturnValue({
+          terminals: [...terminals],
+          isLoading: false,
+          error: null,
+        });
+        return info;
+      });
+      vi.mocked(useCreateTerminal).mockReturnValue({
+        mutateAsync: createShell,
+        isPending: false,
+      } as unknown as ReturnType<typeof useCreateTerminal>);
+      useTerminalsMock.mockReturnValue({ terminals, isLoading: false, error: null });
+      useSessionAgentMock.mockReturnValue({
+        data: { id: "agent", name: "test", terminals: [terminal] },
+      } as ReturnType<typeof useSessionAgent>);
+      mockConversations([{ id: "conv_command", permission_level: permission }]);
+      render(sessionShellTree(new QueryClient(), "/c/conv_command", <CommandProbe />));
+      const button = screen.queryByRole("button", { name: "Open command" });
+      if (permission < 4) {
+        expect(button).toBeNull();
+        expect(createShell).not.toHaveBeenCalled();
+        return;
+      }
+      fireEvent.click(button!);
+      await waitFor(() =>
+        expect(screen.getByTestId("command-drafts")).toHaveTextContent(`terminal_${terminal}_u-0`),
+      );
+      expect(createShell).toHaveBeenCalledWith(terminal);
+      expect(JSON.parse(screen.getByTestId("command-drafts").textContent!)).toEqual({
+        [`conv_command:terminal_${terminal}_u-0`]: command,
+      });
+      if (mobile)
+        expect(screen.getByTestId("terminals-panel")).toHaveAttribute("data-state", "open");
+      else
+        await waitFor(() =>
+          expect(screen.getByTestId("terminal-view-stub")).toHaveTextContent(
+            `terminal_${terminal}_u-0`,
+          ),
+        );
+      fireEvent.click(button!);
+      await waitFor(() =>
+        expect(screen.getByTestId("command-drafts")).toHaveTextContent(`terminal_${terminal}_u-1`),
+      );
+      expect(createShell).toHaveBeenCalledTimes(2);
+    },
+  );
+});
+
+describe("new-session browser shortcut", () => {
+  it.each([false, true])("works from the composer with embedded=%s", (embedded) => {
+    mockConversations([{ id: "conv_abc", permission_level: null }]);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const app = embedded ? (
+      <EmbeddedProvider>
+        <AppShell />
+      </EmbeddedProvider>
+    ) : (
+      <AppShell />
+    );
+    const view = render(
+      shellTree(
+        client,
+        "/c/conv_abc",
+        <>
+          <Route index element={<p>New session route</p>} />
+          <Route path="c/:conversationId" element={<textarea aria-label="Message" />} />
+        </>,
+        app,
+      ),
+    );
+    if (embedded) setEmbedRoot(view.container);
+    const composer = screen.getByRole("textbox", { name: "Message" });
+    composer.focus();
+    fireEvent.keyDown(composer, { code: "KeyN", ctrlKey: true, altKey: true });
+    expect(screen.queryByText("New session route")).toBeNull();
+    fireEvent.keyDown(composer, { key: "O", code: "KeyO", ctrlKey: true, shiftKey: true });
+    expect(screen.getByText("New session route")).toBeInTheDocument();
+    setEmbedRoot(null);
+  });
+});
+
+describe("AppShell desktop Close", () => {
+  type CommandListener = (event: {
+    command: string;
+    browserViewId: string | null;
+    closingQuits: boolean;
+  }) => void;
+  let sendCommand: CommandListener = () => {};
+
+  beforeEach(() => {
+    vi.stubGlobal("omnigentDesktop", {
+      kind: "electron",
+      onDesktopCommand: (callback: CommandListener) => {
+        sendCommand = callback;
+        return () => {};
+      },
+      setDesktopCommandState: () => {},
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+    resetDesktopCommandsForTests();
+  });
+
+  it("starts a popped-out session window with the sidebar collapsed but reopenable", () => {
+    document.documentElement.dataset.sessionWindow = "true";
+    try {
+      mockConversations([{ id: "conv_popped", permission_level: null }]);
+      renderShell("/c/conv_popped");
+      expect(screen.getByTestId("sidebar")).toHaveAttribute("data-open", "false");
+      fireEvent.click(screen.getByRole("button", { name: /open sidebar/i }));
+      expect(screen.getByTestId("sidebar")).toHaveAttribute("data-open", "true");
+    } finally {
+      delete document.documentElement.dataset.sessionWindow;
+    }
+  });
+
+  it("opens New Terminal over an open file only once its viewer allows it", () => {
+    const createShell = vi.fn();
+    vi.mocked(useCreateTerminal).mockReturnValue({
+      launch: createShell,
+      isPending: false,
+    } as unknown as ReturnType<typeof useCreateTerminal>);
+    useSessionAgentMock.mockReturnValue({
+      data: { id: "ag_x", name: "polly", terminals: ["zsh"] },
+    } as ReturnType<typeof useSessionAgent>);
+    mockConversations([{ id: "conv_shell", permission_level: null }]);
+    renderShell("/c/conv_shell", undefined, { dirtyFileViewer: true });
+    act(() => sendCommand({ command: "new-terminal", browserViewId: null, closingQuits: false }));
+    expect(createShell).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "allow leaving" }));
+    expect(createShell).toHaveBeenCalledWith("zsh", expect.anything());
+  });
+
+  it.each(["docked", "fullscreen", "collapsed"])(
+    "restores the file and %s rail when a shell opened early fails to create",
+    (layout) => {
+      const shell = { id: "terminal_zsh_u-fail1", name: "zsh", session: "u-fail1", running: true };
+      let callbacks: TerminalLaunchCallbacks = {};
+      vi.mocked(useCreateTerminal).mockReturnValue({
+        launch: (_name: string, next: TerminalLaunchCallbacks) => {
+          callbacks = next;
+        },
+        isPending: false,
+      } as unknown as ReturnType<typeof useCreateTerminal>);
+      useSessionAgentMock.mockReturnValue({
+        data: { id: "ag_x", name: "polly", terminals: ["zsh"] },
+      } as ReturnType<typeof useSessionAgent>);
+      useEnvironmentMock.mockReturnValue({
+        data: { available: true, root: null, home: null },
+        isLoading: false,
+      } as unknown as ReturnType<typeof useWorkspaceEnvironment>);
+      writeSessionWorkspaceState("conv_shell_fail", {
+        open: true,
+        openFiles: ["a.ts", "b.ts"],
+        selectedFilePath: "b.ts",
+      });
+      mockConversations([{ id: "conv_shell_fail", permission_level: null }]);
+      renderShell("/c/conv_shell_fail");
+      expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "b.ts");
+      if (layout === "fullscreen") {
+        // The desktop app starts with the sidebar docked open at any window width.
+        expect(screen.getByTestId("sidebar")).toHaveAttribute("data-open", "true");
+        fireEvent.click(screen.getByRole("button", { name: "Full screen" }));
+      } else if (layout === "collapsed") {
+        fireEvent.click(screen.getByRole("button", { name: "Collapse right panel" }));
+      }
+
+      act(() => sendCommand({ command: "new-terminal", browserViewId: null, closingQuits: false }));
+      act(() => callbacks.onOpen?.(shell));
+      expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
+
+      act(() => callbacks.onError?.(new Error("launch failed"), shell));
+      expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "b.ts");
+      if (layout === "collapsed") {
+        expect(screen.queryByRole("complementary", { name: "Workspace" })).toBeNull();
+      } else {
+        expect(screen.getByRole("complementary", { name: "Workspace" })).toBeInTheDocument();
+      }
+      if (layout === "fullscreen") {
+        expect(screen.getByRole("complementary", { name: "Workspace" })).toHaveClass("md:absolute");
+        expect(screen.getByTestId("sidebar")).toHaveAttribute("data-open", "false");
+        expect(screen.getByTestId("url-params")).toHaveTextContent("fullscreen=1");
+        fireEvent.click(screen.getByRole("button", { name: "Exit full screen" }));
+        expect(screen.getByTestId("sidebar")).toHaveAttribute("data-open", "true");
+      } else {
+        expect(screen.getByTestId("url-params").textContent).not.toContain("fullscreen");
+      }
+    },
+  );
+
+  it("keeps a newer selection when a shell opened early fails to create", () => {
+    const shell = { id: "terminal_zsh_u-fail2", name: "zsh", session: "u-fail2", running: true };
+    let callbacks: TerminalLaunchCallbacks = {};
+    vi.mocked(useCreateTerminal).mockReturnValue({
+      launch: (_name: string, next: TerminalLaunchCallbacks) => {
+        callbacks = next;
+      },
+      isPending: false,
+    } as unknown as ReturnType<typeof useCreateTerminal>);
+    useSessionAgentMock.mockReturnValue({
+      data: { id: "ag_x", name: "polly", terminals: ["zsh"] },
+    } as ReturnType<typeof useSessionAgent>);
+    useEnvironmentMock.mockReturnValue({
+      data: { available: true, root: null, home: null },
+      isLoading: false,
+    } as unknown as ReturnType<typeof useWorkspaceEnvironment>);
+    writeSessionWorkspaceState("conv_shell_moved", {
+      open: true,
+      openFiles: ["a.ts", "b.ts"],
+      selectedFilePath: "b.ts",
+    });
+    mockConversations([{ id: "conv_shell_moved", permission_level: null }]);
+    renderShell("/c/conv_shell_moved");
+
+    act(() => sendCommand({ command: "new-terminal", browserViewId: null, closingQuits: false }));
+    act(() => callbacks.onOpen?.(shell));
+    // The user moves on to another file before the create fails.
+    fireEvent.click(screen.getByTitle("a.ts"));
+    act(() => callbacks.onError?.(new Error("launch failed"), shell));
+
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "a.ts");
+  });
+
+  it("leaves the session once an open file's viewer allows dropping its unsaved edits", () => {
+    mockConversations([{ id: "conv_close", permission_level: null }]);
+    renderShell("/c/conv_close", undefined, { dirtyFileViewer: true });
+    act(() => sendCommand({ command: "close", browserViewId: null, closingQuits: false }));
+    expect(screen.queryByText("home")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "allow leaving" }));
+    expect(screen.getByText("home")).toBeInTheDocument();
+  });
+});
+
+describe("Mark all as read and Resume sandbox in ⌘K", () => {
+  it.each([false, true])("mount only with quick_pick_palette on (%s)", async (quickPick) => {
+    paletteCommandMounts.markAllRead = 0;
+    paletteCommandMounts.resumeSandbox = 0;
+    mockConversations([{ id: "conv_mark_all", permission_level: null }]);
+    renderShell("/c/conv_mark_all", serverInfo({ features: { quick_pick_palette: quickPick } }));
+    await waitFor(() => expect(document.querySelector("header.chat-header")).not.toBeNull());
+    expect(paletteCommandMounts.markAllRead > 0).toBe(quickPick);
+    expect(paletteCommandMounts.resumeSandbox > 0).toBe(quickPick);
+  });
+});
+
+describe("desktop recent-session switcher", () => {
+  beforeEach(() => {
+    vi.stubGlobal("omnigentDesktop", {
+      kind: "electron",
+      onDesktopCommand: () => () => {},
+      setDesktopCommandState: () => {},
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+    resetDesktopCommandsForTests();
+  });
+
+  it("lists the sidebar's loaded sessions, most recent first", () => {
+    const listed = (id: string, title: string, updatedAt: number) => ({
+      id,
+      object: "conversation" as const,
+      title,
+      created_at: updatedAt,
+      updated_at: updatedAt,
+      labels: {},
+      permission_level: null,
+      host_id: null,
+      runner_id: null,
+      workspace: null,
+    });
+    useConvMock.mockReturnValue({
+      data: {
+        pages: [
+          {
+            data: [
+              listed("conv_recent_open", "Open session", 3),
+              listed("conv_recent_older", "Older session", 1),
+              listed("conv_recent_newer", "Newer session", 2),
+            ],
+            first_id: null,
+            last_id: null,
+            has_more: false,
+          },
+        ],
+        pageParams: [undefined],
+      },
+    } as ReturnType<typeof useConversations>);
+    renderShell("/c/conv_recent_open");
+
+    fireEvent.keyDown(window, { key: "Tab", code: "Tab", ctrlKey: true });
+
+    expect(screen.getAllByRole("option").map((option) => option.textContent)).toEqual([
+      expect.stringContaining("Open session"),
+      expect.stringContaining("Newer session"),
+      expect.stringContaining("Older session"),
+    ]);
+  });
+});
+
+describe("AppShell approve hotkey", () => {
+  const sessions: Record<string, Session> = {
+    conv_hotkey: sessionSnapshot({ id: "conv_hotkey" }),
+    conv_claude_child: sessionSnapshot({
+      id: "conv_claude_child",
+      labels: { "omnigent.wrapper": "claude-code-native-ui-subagent" },
+    }),
+    conv_closed_child: sessionSnapshot({
+      id: "conv_closed_child",
+      labels: { "omnigent.closed": "true" },
+    }),
+    conv_read_grant: sessionSnapshot({ id: "conv_read_grant", permissionLevel: 1 }),
+  };
+
+  /** The chat store as a chat page leaves it: bound to the session, with its prompt pending. */
+  function openChatWithPendingPrompt(sessionId: string) {
+    vi.mocked(approve).mockClear();
+    onTestFinished(() => {
+      useChatStore.setState({ conversationId: null, blocks: [] });
+    });
+    mockConversations([]);
+    useSessionMock.mockImplementation((id) => ({
+      session: (id && sessions[id]) || null,
+      isLoading: false,
+      error: null,
+    }));
+    act(() => {
+      useChatStore.setState({
+        conversationId: sessionId,
+        blocks: [
+          {
+            type: "elicitation",
+            elicitationId: "elic_hotkey",
+            status: "pending",
+            requestedSchema: {},
+          },
+        ] as unknown as AnyBlock[],
+      });
+    });
+  }
+
+  it.each([
+    ["an editor's session", true, "conv_hotkey"],
+    ["a Claude Code sub-agent", false, "conv_claude_child"],
+    ["a closed sub-agent", false, "conv_closed_child"],
+    ["a read-only grant", false, "conv_read_grant"],
+  ])("Ctrl+Enter in %s answers the pending approval: %s", (_case, answers, sessionId) => {
+    // WHY: the shell decides whether the hotkey may answer the open session's prompt.
+    openChatWithPendingPrompt(sessionId);
+    renderShell(`/c/${sessionId}`);
+
+    fireEvent.keyDown(document.body, { key: "Enter", ctrlKey: true });
+
+    if (answers)
+      expect(approve).toHaveBeenCalledWith(sessionId, "elic_hotkey", { action: "accept" });
+    else expect(approve).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["takes input", "conv_hotkey", true],
+    ["is a Claude Code sub-agent", "conv_claude_child", false],
+  ])(
+    "Ctrl+Enter waits for a session without a sidebar row to load, then answers if it %s",
+    (_case, sessionId, answersOnceLoaded) => {
+      // WHY: a sub-agent has no sidebar row, so until its snapshot loads nothing says it takes input.
+      openChatWithPendingPrompt(sessionId);
+      useSessionMock.mockImplementation(() => ({ session: null, isLoading: true, error: null }));
+      renderShell(`/c/${sessionId}`, undefined, { rerenderable: true });
+
+      fireEvent.keyDown(document.body, { key: "Enter", ctrlKey: true });
+      expect(approve).not.toHaveBeenCalled();
+
+      useSessionMock.mockImplementation((id) => ({
+        session: (id && sessions[id]) || null,
+        isLoading: false,
+        error: null,
+      }));
+      fireEvent.click(screen.getByTestId("rerender-shell"));
+      fireEvent.keyDown(document.body, { key: "Enter", ctrlKey: true });
+
+      if (answersOnceLoaded)
+        expect(approve).toHaveBeenCalledWith(sessionId, "elic_hotkey", { action: "accept" });
+      else expect(approve).not.toHaveBeenCalled();
+    },
+  );
+
+  it("answers nothing on Inbox after leaving a read-only chat with a pending prompt", () => {
+    // WHY: the store keeps the left chat's prompt, and Inbox has no session to check it against.
+    openChatWithPendingPrompt("conv_claude_child");
+    renderShell("/c/conv_claude_child", undefined, { sessionNavTo: "/inbox" });
+    fireEvent.click(screen.getByTestId("nav-session"));
+    expect(screen.getByTestId("url-pathname")).toHaveTextContent("/inbox");
+
+    fireEvent.keyDown(document.body, { key: "Enter", ctrlKey: true });
+
+    expect(approve).not.toHaveBeenCalled();
+    expect(useChatStore.getState().blocks).toMatchObject([{ status: "pending" }]);
   });
 });

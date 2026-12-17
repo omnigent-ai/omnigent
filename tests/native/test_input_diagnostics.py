@@ -17,6 +17,7 @@ def test_input_attributes_reject_content_and_malformed_identifiers() -> None:
     assert input_attributes(
         {
             "input_stable_id": "a" * 32,
+            "persisted_item_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "pending_id": "pending_" + "b" * 32,
             "delivery_attempt_id": "private prompt",
             "input_enqueued_at_ms": True,
@@ -24,7 +25,11 @@ def test_input_attributes_reject_content_and_malformed_identifiers() -> None:
             "created_by": "person@example.com",
             "response_id": "untrusted response",
         }
-    ) == {"input_stable_id": "a" * 32, "pending_id": "pending_" + "b" * 32}
+    ) == {
+        "input_stable_id": "a" * 32,
+        "pending_id": "pending_" + "b" * 32,
+        "persisted_item_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    }
     assert input_attributes({"input_stable_id": {"text": "private prompt"}}) == {}
 
 
@@ -80,6 +85,9 @@ def test_diagnostic_emit_filters_extra_content_and_malformed_fields(
         message="private prompt",
         item_id="private prompt",
         native_turn_id="x" * 257,
+        lifecycle_response_id="resp_native",
+        cause_class="accepted_missing_native_record",
+        reason_code="completed_without_native_record",
         exception_type="x" * 65,
         pending_age_ms=True,
         rpc_error_code=-32600,
@@ -88,6 +96,9 @@ def test_diagnostic_emit_filters_extra_content_and_malformed_fields(
     assert record.attributes == {
         "input_stable_id": "a" * 32,
         "response_id": "resp_saved",
+        "lifecycle_response_id": "resp_native",
         "outcome": "rpc_accepted",
+        "cause_class": "accepted_missing_native_record",
+        "reason_code": "completed_without_native_record",
         "rpc_error_code": -32600,
     }

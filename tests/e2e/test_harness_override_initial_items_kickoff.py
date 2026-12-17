@@ -30,7 +30,6 @@ from __future__ import annotations
 
 import os
 import secrets
-import socket
 import subprocess
 import sys
 import time
@@ -43,19 +42,13 @@ import pytest
 import yaml
 
 from omnigent.runner.identity import token_bound_runner_id
+from tests._helpers.live_server import find_free_port
+from tests._helpers.mock_llm import mock_llm_answers, mock_llm_url
 
 REPO = Path(__file__).resolve().parents[2]
 
 CLAUDE_MODEL = "claude-sonnet-4-20250514"
 CLAUDE_MARKER = "KICKOFF-ANSWERED-BY-SPEC-CLAUDE-SDK-BRAIN"
-
-
-def _free_port() -> int:
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
-    return port
 
 
 @pytest.fixture
@@ -70,8 +63,7 @@ def rig(tmp_path: Path) -> Iterator[dict[str, Any]]:
     for var in ("NO_PROXY", "no_proxy"):
         os.environ[var] = "127.0.0.1,localhost," + os.environ.get(var, "")
 
-    mock_port, server_port = _free_port(), _free_port()
-    mock_url = f"http://127.0.0.1:{mock_port}"
+    server_port = find_free_port()
     base_url = f"http://127.0.0.1:{server_port}"
     binding_token = secrets.token_urlsafe(32)
     runner_id = token_bound_runner_id(binding_token)
@@ -87,7 +79,7 @@ def rig(tmp_path: Path) -> Iterator[dict[str, Any]]:
                 [
                     sys.executable,
                     str(REPO / "tests/server/integration/mock_llm_server.py"),
-                    str(mock_port),
+                    "0",
                 ],
                 env={**os.environ, "PYTHONPATH": str(REPO)},
                 stdout=mock_log,
@@ -96,11 +88,9 @@ def rig(tmp_path: Path) -> Iterator[dict[str, Any]]:
         )
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
-            try:
-                if httpx.get(f"{mock_url}/stats", timeout=1).status_code == 200:
-                    break
-            except Exception:
-                time.sleep(0.2)
+            if (mock_url := mock_llm_url(logs / "mock.log")) and mock_llm_answers(mock_url):
+                break
+            time.sleep(0.2)
         else:
             pytest.fail("mock LLM did not boot")
 

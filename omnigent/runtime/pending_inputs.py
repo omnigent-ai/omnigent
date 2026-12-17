@@ -2,14 +2,12 @@
 
 Backs the optimistic "queued message" bubble for native-terminal
 sessions (claude-native / codex-native) so it survives a client
-re-bind. On those sessions the Omnigent server does NOT persist a web-typed
-user message at POST time — the message is forwarded into the vendor
-TUI and the transcript forwarder later mirrors it back as the single
-durable writer (see ``_dispatch_session_event_to_runner``). Until that
-round-trip completes the message lives nowhere on the server, so a
-client that navigates away and back (or whose SSE pump rebinds
-mid-flight via ``ensureBoundSession``) loses the optimistic bubble it
-rendered locally — it reappears only once the transcript persists it.
+re-bind. Ordinary native sends are forwarded into the vendor TUI before
+the transcript forwarder mirrors them as history (see
+``_dispatch_session_event_to_runner``). This index retains their pending
+bubbles until that round-trip completes. Managed-startup inputs are also
+saved in the conversation store; after restart, the server restores their
+receipt matching here without submitting them again.
 
 This index closes that window with the same shape the codebase already
 uses for transient recovery state (:mod:`pending_elicitations`,
@@ -77,8 +75,8 @@ Limitations (identical to :mod:`pending_elicitations`):
   slice. Session events are already process-affine (``session_stream``
   is in-process with no replay, and a session's runner relay + SSE
   subscribers live on one process), so this rides the same affinity.
-* Entries do not survive an AP-server restart — acceptable, the loss
-  is one in-flight message, same as every other AP-side transient.
+* Ordinary native entries do not survive a server restart. Durable startup
+  entries are restored from conversation items when a transcript arrives.
 * At most :data:`_MAX_ENTRIES_PER_CONVERSATION` unheld entries per
   conversation; :func:`record` evicts the oldest unheld entries beyond that
   and never the entry it just recorded. Entries a persist in progress has
@@ -101,6 +99,10 @@ persist site records it as undelivered; :data:`_TTL_S` bounds a ghost no
 later message follows: stale entries are evicted lazily on the next
 :func:`record` / :func:`snapshot_for` / :func:`resolve_oldest` for the
 same conversation.
+
+Forwarded shell commands can wait behind a native turn longer than the TTL.
+Their identities remain matchable under the queue cap, but their active pending
+lease still expires. Failure, rejection, or cancellation retires its shell input.
 """
 
 from __future__ import annotations
@@ -112,17 +114,16 @@ import threading
 import time
 import uuid
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
 from omnigent.db.workspace_cache import WorkspaceScopedCache
+from omnigent.entities.conversation import message_label
 from omnigent.inner.native_attachments import ATTACHMENT_MARKER_STRIP_PATTERN
 from omnigent.native.input_diagnostics import input_attributes, log_input_event
 
-# A pending entry is evicted this many seconds after it was recorded
-# if it was never drained by a matching persisted message. Covers the
-# vendor-TUI-never-accepted-the-message ghost; long enough that a slow
-# transcript round-trip on a busy session still drains normally.
+# Active pending work expires after ten minutes. Forwarded shell correlation
+# survives that lease under the per-conversation cap for delayed mirrors.
 _TTL_S: float = 600.0
 
 # Hard cap on unheld queued entries per conversation, enforced by
@@ -140,6 +141,59 @@ _MAX_ENTRIES_PER_CONVERSATION = 64
 # the person typed is never mistaken for a generated one.
 _ONE_LEADING_ATTACHMENT_MARKER_RE = re.compile(rf"^\s*(?:{ATTACHMENT_MARKER_STRIP_PATTERN})\s*")
 _ATTACHMENT_BLOCK_TYPES = frozenset({"input_image", "input_file"})
+
+# Words Claude Code's composer treats as /exit when sent on their own.
+_CLAUDE_EXIT_WORDS = frozenset({"exit", "quit", ":q", ":q!", ":wq", ":wq!"})
+
+NativeInputCauseClass = Literal[
+    "rejected_before_handoff",
+    "rejected_by_native",
+    "accepted_missing_native_record",
+    "reconciliation_ambiguity",
+    "interrupted_or_lifecycle",
+    "unknown",
+]
+NativeInputDeliveryStage = Literal[
+    "server_queued",
+    "forward_requested",
+    "forward_accepted",
+    "native_turn_started",
+    "native_turn_accepted",
+    "native_turn_completed",
+    "native_turn_failed",
+    "native_turn_cancelled",
+    "native_turn_incomplete",
+    "rejected_before_handoff",
+    "unknown",
+]
+
+_CAUSE_CLASSES = frozenset(
+    {
+        "rejected_before_handoff",
+        "rejected_by_native",
+        "accepted_missing_native_record",
+        "reconciliation_ambiguity",
+        "interrupted_or_lifecycle",
+        "unknown",
+    }
+)
+_DELIVERY_STAGES = frozenset(
+    {
+        "server_queued",
+        "forward_requested",
+        "forward_accepted",
+        "native_turn_started",
+        "native_turn_accepted",
+        "native_turn_completed",
+        "native_turn_failed",
+        "native_turn_cancelled",
+        "native_turn_incomplete",
+        "rejected_before_handoff",
+        "unknown",
+    }
+)
+_DISPOSITION_CODE_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
+_DISPOSITION_ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,256}")
 
 
 def _now() -> float:
@@ -177,14 +231,19 @@ class DrainedInput:
         so ``session.input.consumed`` carries the correct author on
         all clients (including collaborators who never saw the
         optimistic bubble).
+    :param origin: What sent the message when no human typed it, e.g. ``"loop"``
+        for a ``/loop`` run; ``None`` for typed input.
     :param interrupted: Whether the person interrupted the turn while this
         entry was queued. Preserved when the entry is restored so it remains
         hidden and settles quietly as an uncertain entry.
+    :param uncertain: Whether a positional drain may already have mirrored
+        this entry. Restore must preserve that evidence even after eviction.
     """
 
     pending_id: str
     content: list[dict[str, Any]]
     created_by: str | None = None
+    origin: str | None = None
     stable_id: str | None = None
     background_titles_enabled: bool = True
     interrupted: bool = False
@@ -192,6 +251,15 @@ class DrainedInput:
     input_enqueued_at_ms: int | None = None
     delivery_attempt_id: str | None = None
     last_delivery_stage: str = "unknown"
+    cause_class: NativeInputCauseClass | None = None
+    reason_code: str | None = None
+    native_turn_id: str | None = None
+    lifecycle_response_id: str | None = None
+    uncertain: bool = False
+    created_at: float | None = None
+    recorded_at: float | None = None
+    delivery_held_at: float | None = None
+    retired: bool = False
 
 
 @dataclass
@@ -235,8 +303,16 @@ class _Entry:
         e.g. ``"alice@example.com"``. ``None`` when unknown. Persisted
         through to the committed item so ``session.input.consumed``
         carries the correct author on all clients.
-    :param created_at: ``time.monotonic()`` timestamp at record time,
-        used only for TTL eviction.
+    :param origin: What sent the message when no human typed it, e.g. ``"loop"``
+        for a ``/loop`` run. Restored onto the committed item like ``created_by``.
+    :param created_at: ``time.monotonic()`` start of the retention lease, used
+        for TTL eviction and snapshot visibility. Runner hold reports and
+        heartbeats renew it.
+    :param recorded_at: ``time.monotonic()`` timestamp of the original record,
+        never renewed. The request-phase policy dedup counts from it or a later hold.
+    :param delivery_held_at: ``time.monotonic()`` timestamp of the runner's
+        latest report that it still holds this input before handing it to the
+        agent, e.g. while Codex is starting. ``None`` when it never reported one.
     :param held: ``True`` while a persist in progress has drained this entry
         with ``hold=True``: it keeps its slot and order, other drains skip
         it, and cap eviction leaves it alone until :func:`restore` (the
@@ -254,17 +330,25 @@ class _Entry:
     pending_id: str
     content: list[dict[str, Any]]
     created_by: str | None = None
+    origin: str | None = None
     stable_id: str | None = None
     background_titles_enabled: bool = True
     # Lambda (not ``_now`` directly) so a monkeypatched ``_now`` is
     # resolved at construction time rather than bound at class def.
     created_at: float = field(default_factory=lambda: _now())
+    recorded_at: float = field(default_factory=lambda: _now())
     held: bool = False
     uncertain: bool = False
     interrupted: bool = False
     input_enqueued_at_ms: int | None = field(default_factory=lambda: int(time.time() * 1000))
     delivery_attempt_id: str | None = field(default_factory=lambda: uuid.uuid4().hex)
     last_delivery_stage: str = "server_queued"
+    cause_class: NativeInputCauseClass | None = None
+    reason_code: str | None = None
+    native_turn_id: str | None = None
+    lifecycle_response_id: str | None = None
+    retired: bool = False
+    delivery_held_at: float | None = None
 
 
 # Per-conversation mapping conversation_id → {pending_id: entry}. The
@@ -272,12 +356,41 @@ class _Entry:
 # relies on to drain the oldest matching message first. Empty inner
 # dicts are popped eagerly so the index doesn't accrete stale keys.
 _pending: WorkspaceScopedCache[str, dict[str, _Entry]] = WorkspaceScopedCache()
+# Per conversation, entries the cap has dropped while its queue is non-empty.
+# Cleared with the queue by :func:`_evict_stale_locked`.
+_cap_drops: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()
 _lock = threading.Lock()
+
+
+def _awaits_shell_mirror(entry: _Entry) -> bool:
+    """Expiry cannot recall a shell already queued behind a native turn."""
+    return (
+        not entry.interrupted
+        and bool(_shell_command_text(entry.content))
+        and entry.last_delivery_stage
+        in {
+            "forward_accepted",
+            "native_turn_started",
+            "native_turn_accepted",
+            "native_turn_completed",
+            "native_turn_failed",
+        }
+        and entry.cause_class not in {"rejected_before_handoff", "rejected_by_native"}
+    )
+
+
+def _active_entries(entries: dict[str, _Entry], now: float) -> Iterable[tuple[str, _Entry]]:
+    """Exclude correlation-only records from every active-pending reader."""
+    return (
+        (pending_id, entry)
+        for pending_id, entry in entries.items()
+        if not entry.retired and now - entry.created_at <= _TTL_S
+    )
 
 
 def _evict_stale_locked(conversation_id: str, now: float) -> None:
     """
-    Drop entries older than :data:`_TTL_S` for one conversation.
+    Drop expired entries, except forwarded shells still awaiting their mirror.
 
     Caller must hold :data:`_lock`. Pops the conversation key entirely
     once its last entry is evicted so :func:`snapshot_for` returns an
@@ -290,11 +403,38 @@ def _evict_stale_locked(conversation_id: str, now: float) -> None:
     entries = _pending.get(conversation_id)
     if entries is None:
         return
-    stale = [pid for pid, entry in entries.items() if now - entry.created_at > _TTL_S]
+    stale = [
+        pid
+        for pid, entry in entries.items()
+        if now - entry.created_at > _TTL_S and not _awaits_shell_mirror(entry)
+    ]
     for pid in stale:
         entries.pop(pid, None)
     if not entries:
-        _pending.pop(conversation_id, None)
+        _forget_queue_locked(conversation_id)
+
+
+def _forget_queue_locked(conversation_id: str) -> None:
+    """
+    Remove a session's queue key and its drop count together.
+
+    Caller must hold :data:`_lock`. Every path that empties a session's queue
+    calls this, so the count never outlives the queue it describes.
+
+    :param conversation_id: Conversation/session id whose queue is empty.
+    """
+    _pending.pop(conversation_id, None)
+    _cap_drops.pop(conversation_id, None)
+
+
+def make_pending_id(conversation_id: str, stable_id: str | None = None) -> str:
+    """Give durable and transient copies of one input the same session-scoped id."""
+    identifier = (
+        uuid.uuid5(uuid.NAMESPACE_URL, f"omnigent:pending-input:{conversation_id}:{stable_id}")
+        if stable_id is not None
+        else uuid.uuid4()
+    )
+    return f"pending_{identifier.hex}"
 
 
 def record(
@@ -304,6 +444,7 @@ def record(
     stable_id: str | None = None,
     *,
     background_titles_enabled: bool = True,
+    origin: str | None = None,
 ) -> str:
     """
     Record an un-consumed web-composer user message.
@@ -327,6 +468,9 @@ def record(
         directly as the persisted item's id so the store-level append is
         idempotent across client retries. ``None`` for clients that do not
         send one.
+    :param origin: What sent the message when no human typed it, e.g. ``"loop"``
+        for a ``/loop`` run, kept so the committed item carries it. A malformed
+        one is dropped, as on a stored message.
     :returns: The index-assigned pending id, e.g. ``"pending_a1b2c3"``.
 
     Beyond :data:`_MAX_ENTRIES_PER_CONVERSATION` unheld entries the oldest
@@ -343,21 +487,23 @@ def record(
             for existing in _pending.get(conversation_id, {}).values():
                 if existing.stable_id == stable_id:
                     return existing.pending_id
-        pending_id = f"pending_{uuid.uuid4().hex}"
+        pending_id = make_pending_id(conversation_id, stable_id)
         entry = _Entry(
             pending_id=pending_id,
-            content=content,
+            content=copy.deepcopy(content),
             created_by=created_by,
+            # The mirror copies this onto the stored message past its validator.
+            origin=message_label(origin),
             stable_id=stable_id,
             background_titles_enabled=background_titles_enabled,
         )
         entries = _pending.setdefault(conversation_id, {})
         entries[pending_id] = entry
-        _evict_beyond_cap(entries)
+        _evict_beyond_cap(entries, conversation_id)
     return pending_id
 
 
-def _evict_beyond_cap(entries: dict[str, _Entry]) -> None:
+def _evict_beyond_cap(entries: dict[str, _Entry], conversation_id: str) -> None:
     """
     Drop the oldest unheld entries until at most the cap remain unheld.
 
@@ -366,9 +512,11 @@ def _evict_beyond_cap(entries: dict[str, _Entry]) -> None:
     victim, even when every other entry is held. Held entries belong to a
     persist in progress and keep their slot: discarding one would break the
     rollback that puts it back. They are a transient overlay of at most one
-    persist's drain, so the queue never exceeds twice the cap.
+    persist's drain, so the queue never exceeds twice the cap. Each drop is
+    counted for the session.
 
     :param entries: One conversation's ``{pending_id: entry}`` map.
+    :param conversation_id: The conversation the entries belong to.
     """
     unheld = [pid for pid, entry in entries.items() if not entry.held]
     excess = len(unheld) - _MAX_ENTRIES_PER_CONVERSATION
@@ -376,11 +524,26 @@ def _evict_beyond_cap(entries: dict[str, _Entry]) -> None:
         return
     for pending_id in unheld[:excess]:
         entries.pop(pending_id, None)
+    _cap_drops[conversation_id] = _cap_drops.get(conversation_id, 0) + excess
+
+
+def dropped_count(conversation_id: str) -> int:
+    """
+    Return how many of the session's waiting messages the cap has dropped.
+
+    Counts from this process only. The count is cleared once the session's
+    queue empties, so it describes the messages still waiting alongside it.
+
+    :param conversation_id: Conversation/session id, e.g. ``"conv_abc123"``.
+    """
+    with _lock:
+        _evict_stale_locked(conversation_id, _now())
+        return _cap_drops.get(conversation_id, 0)
 
 
 def pending_id_for_stable_id(conversation_id: str, stable_id: str) -> str | None:
     """
-    Return the live pending id recorded for a web client's stable message id.
+    Return a recorded pending id, including retained shell correlation.
 
     Called by the native message route before it records a send. A stable id
     that is already queued is a client retry of a message the runner already
@@ -413,6 +576,10 @@ def delivery_attributes(entry: DrainedInput | _Entry) -> dict[str, object]:
         )
     )
     attrs["last_delivery_stage"] = entry.last_delivery_stage
+    for key in ("cause_class", "reason_code", "native_turn_id", "lifecycle_response_id"):
+        value = getattr(entry, key)
+        if value is not None:
+            attrs[key] = value
     if entry.input_enqueued_at_ms is not None:
         attrs["pending_age_ms"] = max(0, int(time.time() * 1000) - entry.input_enqueued_at_ms)
     return attrs
@@ -442,11 +609,169 @@ def mark_delivery_stage(
         return
     with _lock:
         entry = _pending.get(conversation_id, {}).get(pending_id)
-        if entry is not None:
+        if entry is not None and entry.last_delivery_stage in {
+            "server_queued",
+            "forward_requested",
+            "forward_accepted",
+        }:
             entry.last_delivery_stage = stage
 
 
-def resolve(conversation_id: str, pending_id: str) -> DrainedInput | None:
+def mark_lifecycle(
+    conversation_id: str,
+    stable_id: str | None = None,
+    *,
+    pending_id: str | None = None,
+    delivery_attempt_id: str | None = None,
+    stage: NativeInputDeliveryStage,
+    cause_class: NativeInputCauseClass | None = None,
+    reason_code: str | None = None,
+    native_turn_id: str | None = None,
+    lifecycle_response_id: str | None = None,
+) -> str | None:
+    """Attach one identity-linked runner lifecycle edge to a queued input."""
+    if stage not in _DELIVERY_STAGES:
+        return None
+    if cause_class is not None and cause_class not in _CAUSE_CLASSES:
+        cause_class = None
+    if reason_code is not None and not _DISPOSITION_CODE_RE.fullmatch(reason_code):
+        reason_code = None
+    if native_turn_id is not None and not _DISPOSITION_ID_RE.fullmatch(native_turn_id):
+        native_turn_id = None
+    if lifecycle_response_id is not None and not _DISPOSITION_ID_RE.fullmatch(
+        lifecycle_response_id
+    ):
+        lifecycle_response_id = None
+    with _lock:
+        entry = _identified_entry_locked(
+            conversation_id, stable_id, pending_id, delivery_attempt_id
+        )
+        if entry is None:
+            return None
+        entry.last_delivery_stage = stage
+        if _shell_command_text(entry.content) and stage in {
+            "native_turn_failed",
+            "native_turn_cancelled",
+            "native_turn_incomplete",
+            "rejected_before_handoff",
+        }:
+            entry.retired = True
+        if cause_class is not None:
+            entry.cause_class = cause_class
+        if reason_code is not None:
+            entry.reason_code = reason_code
+        if native_turn_id is not None:
+            entry.native_turn_id = native_turn_id
+        if lifecycle_response_id is not None:
+            entry.lifecycle_response_id = lifecycle_response_id
+        return entry.pending_id
+
+
+def mark_delivery_held(
+    conversation_id: str,
+    stable_id: str | None = None,
+    *,
+    pending_id: str | None = None,
+    delivery_attempt_id: str | None = None,
+) -> str | None:
+    """Renew a queued input's lease while its runner holds it before handing it to the agent."""
+    with _lock:
+        entry = _identified_entry_locked(
+            conversation_id, stable_id, pending_id, delivery_attempt_id
+        )
+        if entry is None:
+            return None
+        entry.created_at = entry.delivery_held_at = _now()
+        return entry.pending_id
+
+
+def renew_queued(conversation_id: str) -> None:
+    """Renew every live queued input's lease while its session's running turn heartbeats.
+
+    Metadata only: expired entries are skipped here and left to the existing eviction paths.
+    """
+    with _lock:
+        now = _now()
+        for _pending_id, entry in _active_entries(_pending.get(conversation_id, {}), now):
+            if not entry.interrupted:
+                entry.created_at = now
+
+
+def seconds_since_delivery_held(conversation_id: str, pending_id: str) -> float | None:
+    """How long ago the runner last reported holding this input, or ``None`` if it never did."""
+    with _lock:
+        entry = _pending.get(conversation_id, {}).get(pending_id)
+        held_at = entry.delivery_held_at if entry is not None else None
+    return None if held_at is None else _now() - held_at
+
+
+def _identified_entry_locked(
+    conversation_id: str,
+    stable_id: str | None,
+    pending_id: str | None,
+    delivery_attempt_id: str | None,
+) -> _Entry | None:
+    """Find the queued input an identity-linked runner event names. Caller holds :data:`_lock`."""
+    identity = {
+        key: value
+        for key, value in {
+            "input_stable_id": stable_id,
+            "pending_id": pending_id,
+            "delivery_attempt_id": delivery_attempt_id,
+        }.items()
+        if value is not None
+    }
+    if input_attributes(identity) != identity:
+        return None
+    if stable_id is None and (pending_id is None or delivery_attempt_id is None):
+        return None
+    _evict_stale_locked(conversation_id, _now())
+    for entry in _pending.get(conversation_id, {}).values():
+        if stable_id is not None and entry.stable_id != stable_id:
+            continue
+        if pending_id is not None and entry.pending_id != pending_id:
+            continue
+        if delivery_attempt_id is not None and entry.delivery_attempt_id != delivery_attempt_id:
+            continue
+        return entry
+    return None
+
+
+def classify_missing_native_record(entry: DrainedInput) -> DrainedInput:
+    """Classify a skipped input from its strongest identity-linked evidence."""
+    if entry.cause_class is not None:
+        return entry
+    if entry.interrupted or entry.last_delivery_stage in {
+        "native_turn_cancelled",
+        "native_turn_incomplete",
+    }:
+        return replace(
+            entry,
+            cause_class="interrupted_or_lifecycle",
+            reason_code=entry.reason_code or "turn_interrupted",
+        )
+    if entry.last_delivery_stage in {"native_turn_accepted", "native_turn_completed"}:
+        return replace(
+            entry,
+            cause_class="accepted_missing_native_record",
+            reason_code="completed_without_native_record",
+        )
+    if entry.reason_code is not None:
+        reason_code = entry.reason_code
+    elif entry.last_delivery_stage == "native_turn_started":
+        reason_code = "native_turn_started_without_outcome"
+    elif entry.last_delivery_stage == "native_turn_failed":
+        reason_code = "native_turn_failed_without_record"
+    elif entry.last_delivery_stage in {"forward_requested", "forward_accepted"}:
+        reason_code = "no_identity_linked_lifecycle"
+    else:
+        reason_code = "missing_delivery_evidence"
+    return replace(entry, cause_class="unknown", reason_code=reason_code)
+
+
+def resolve(
+    conversation_id: str, pending_id: str, *, delivery_attempt_id: str | None = None
+) -> DrainedInput | None:
     """
     Drop a pending entry by id and return it.
 
@@ -459,15 +784,21 @@ def resolve(conversation_id: str, pending_id: str) -> DrainedInput | None:
         ``"conv_abc123"``.
     :param pending_id: The id returned by :func:`record`, e.g.
         ``"pending_a1b2c3"``.
+    :param delivery_attempt_id: When supplied, remove only this delivery attempt.
     :returns: The dropped entry, or ``None`` when no entry had that id.
     """
     with _lock:
         entries = _pending.get(conversation_id)
         if entries is None:
             return None
-        entry = entries.pop(pending_id, None)
+        entry = entries.get(pending_id)
+        if delivery_attempt_id is not None and (
+            entry is None or entry.delivery_attempt_id != delivery_attempt_id
+        ):
+            return None
+        entries.pop(pending_id, None)
         if not entries:
-            _pending.pop(conversation_id, None)
+            _forget_queue_locked(conversation_id)
         return _drained_input(entry) if entry is not None else None
 
 
@@ -503,13 +834,18 @@ def resolve_oldest(conversation_id: str, *, hold: bool = False) -> DrainedInput 
         entry was pending, or only held or interrupted ones remain.
     """
     with _lock:
-        _evict_stale_locked(conversation_id, _now())
+        now = _now()
+        _evict_stale_locked(conversation_id, now)
         entries = _pending.get(conversation_id)
         if entries is None:
             return None
         # Insertion order = FIFO; the first live, unheld key is the oldest entry.
         oldest_id = next(
-            (pid for pid, entry in entries.items() if not entry.held and not entry.interrupted),
+            (
+                pid
+                for pid, entry in _active_entries(entries, now)
+                if not entry.held and not entry.interrupted
+            ),
             None,
         )
         if oldest_id is None:
@@ -520,7 +856,7 @@ def resolve_oldest(conversation_id: str, *, hold: bool = False) -> DrainedInput 
         else:
             entries.pop(oldest_id)
             if not entries:
-                _pending.pop(conversation_id, None)
+                _forget_queue_locked(conversation_id)
         return _drained_input(entry)
 
 
@@ -554,10 +890,11 @@ def pending_ids(conversation_id: str) -> list[str]:
         is queued.
     """
     with _lock:
-        _evict_stale_locked(conversation_id, _now())
+        now = _now()
+        _evict_stale_locked(conversation_id, now)
         return [
             pending_id
-            for pending_id, entry in _pending.get(conversation_id, {}).items()
+            for pending_id, entry in _active_entries(_pending.get(conversation_id, {}), now)
             if not entry.held
         ]
 
@@ -597,6 +934,8 @@ def restore(conversation_id: str, drained: DrainedInput) -> None:
     the FRONT, since it was the oldest when drained. Compensation never
     evicts: a queue that refilled meanwhile may exceed the cap by the
     restored entries until the next :func:`record` trims unheld ones.
+    A reconstructed entry keeps its uncertainty so a later mirror cannot
+    declare a possibly recorded message undelivered.
 
     :param conversation_id: Conversation/session id, e.g.
         ``"conv_abc123"``.
@@ -607,12 +946,26 @@ def restore(conversation_id: str, drained: DrainedInput) -> None:
         pending_id=drained.pending_id,
         content=copy.deepcopy(drained.content),
         created_by=drained.created_by,
+        origin=drained.origin,
         stable_id=drained.stable_id,
         background_titles_enabled=drained.background_titles_enabled,
         interrupted=drained.interrupted,
+        uncertain=drained.uncertain,
         input_enqueued_at_ms=drained.input_enqueued_at_ms,
         delivery_attempt_id=drained.delivery_attempt_id,
         last_delivery_stage=drained.last_delivery_stage,
+        cause_class=drained.cause_class,
+        reason_code=drained.reason_code,
+        native_turn_id=drained.native_turn_id,
+        lifecycle_response_id=drained.lifecycle_response_id,
+        created_at=(
+            drained.created_at
+            if _shell_command_text(drained.content) and drained.created_at is not None
+            else _now()
+        ),
+        recorded_at=drained.recorded_at if drained.recorded_at is not None else _now(),
+        delivery_held_at=drained.delivery_held_at,
+        retired=drained.retired,
     )
     with _lock:
         entries = _pending.get(conversation_id, {})
@@ -640,11 +993,17 @@ def release(conversation_id: str, drained: DrainedInput) -> None:
             return
         entries.pop(drained.pending_id, None)
         if not entries:
-            _pending.pop(conversation_id, None)
+            _forget_queue_locked(conversation_id)
 
 
 def resolve_matching_text(
-    conversation_id: str, text: str, *, hold: bool = False, shell_command: bool = False
+    conversation_id: str,
+    text: str,
+    *,
+    hold: bool = False,
+    shell_command: bool = False,
+    claude_commands: bool = False,
+    report_ambiguity: bool = False,
 ) -> MatchedDrain:
     """
     Drain through the first pending entry whose text matches ``text``.
@@ -661,11 +1020,18 @@ def resolve_matching_text(
     cancelled by interrupting yields to a later live one with the same text
     when no other live input intervenes. Otherwise, a delayed pre-Stop echo
     could incorrectly declare the intervening message lost.
+    Shells prefer non-retired matches, including ones held for persistence;
+    retired correlation is a fallback only when no such match exists.
 
     :param conversation_id: Conversation/session id, e.g. ``"conv_abc123"``.
     :param text: User-message text mirrored from the native transcript.
     :param shell_command: Match a command without its ``!`` prefix and leave
         all older inputs queued; shell mirrors cannot establish prompt loss.
+    :param claude_commands: The session runs Claude Code, so its own commands
+        (``!`` shell commands and bare exit words) are not known lost either
+        when a later match jumps over them; see :func:`_is_command_entry`.
+    :param report_ambiguity: Mark duplicate normalized matches in ``match_method``
+        without changing normal queue consumption. This is checked under the queue lock.
     :param hold: Keep the matched and skipped entries in place, marked held,
         instead of removing them; the caller settles each with
         :func:`release` or :func:`restore`. Entries already held are skipped.
@@ -682,11 +1048,19 @@ def resolve_matching_text(
     if not exact_needle:
         return MatchedDrain(matched=None, skipped=[])
     with _lock:
-        _evict_stale_locked(conversation_id, _now())
+        now = _now()
+        _evict_stale_locked(conversation_id, now)
         entries = _pending.get(conversation_id)
         if entries is None:
             return MatchedDrain(matched=None, skipped=[])
-        ordered = [(pid, entry) for pid, entry in entries.items() if not entry.held]
+        candidates = list(entries.items() if shell_command else _active_entries(entries, now))
+        if shell_command and any(
+            not entry.retired and _shell_command_text(entry.content) == exact_needle
+            for _pid, entry in candidates
+        ):
+            # Held matches still own their mirrors while persistence is in progress.
+            candidates = [(pid, entry) for pid, entry in candidates if not entry.retired]
+        ordered = [(pid, entry) for pid, entry in candidates if not entry.held]
         texts = [
             _shell_command_text(entry.content)
             if shell_command
@@ -717,6 +1091,19 @@ def resolve_matching_text(
             match_index = _prefer_live(marker_matches, interrupted)
         if match_index is None:
             return MatchedDrain(matched=None, skipped=[])
+        if report_ambiguity:
+            matches = 0
+            for _pid, entry in candidates:
+                plain = _collapse_whitespace(_content_text(entry.content))
+                attachments = _attachment_count(entry.content)
+                if plain == exact_needle or (
+                    attachments
+                    and plain
+                    and _collapse_whitespace(_strip_generated_markers(text, attachments)) == plain
+                ):
+                    matches += 1
+            if matches > 1:
+                match_method = f"ambiguous_{match_method}"
         # Bound one drain's work: report at most a cap's worth of skipped
         # entries (oldest first) and leave the rest queued for later drains, so
         # a queue that overflowed after a rolled-back append never yields an
@@ -731,13 +1118,17 @@ def resolve_matching_text(
             else:
                 entries.pop(pending_id, None)
         if not entries:
-            _pending.pop(conversation_id, None)
+            _forget_queue_locked(conversation_id)
         # An entry a positional drain may have settled, or that the person
         # cancelled with Stop, is drained without an undelivered record.
         lost: list[DrainedInput] = []
         uncertain: list[DrainedInput] = []
         for _pending_id, entry in skipped_entries:
-            if entry.uncertain or entry.interrupted:
+            if (
+                entry.uncertain
+                or entry.interrupted
+                or _is_command_entry(entry, claude_commands=claude_commands)
+            ):
                 uncertain.append(_drained_input(entry))
             else:
                 lost.append(_drained_input(entry))
@@ -761,8 +1152,42 @@ def has_pending(conversation_id: str) -> bool:
         person has not cancelled by interrupting (see :func:`mark_interrupted`).
     """
     with _lock:
-        _evict_stale_locked(conversation_id, _now())
-        return any(not entry.interrupted for entry in _pending.get(conversation_id, {}).values())
+        now = _now()
+        _evict_stale_locked(conversation_id, now)
+        return any(
+            not entry.interrupted
+            for _pending_id, entry in _active_entries(_pending.get(conversation_id, {}), now)
+        )
+
+
+def has_recent_web_input(conversation_id: str) -> bool:
+    """
+    Report whether a web prompt recorded within the TTL is still awaiting its mirror.
+
+    The request-phase policy hook reads this to skip re-gating a prompt the web
+    composer already gated. It counts from the record time, or from the latest
+    runner hold report if later, so a runner still holding the input keeps it
+    exempt. Heartbeat renewal does not move this clock.
+
+    :param conversation_id: Conversation/session id, e.g. ``"conv_abc123"``.
+    :returns: ``True`` iff an entry whose record or hold time is within
+        :data:`_TTL_S` is live and not cancelled by interrupting (see
+        :func:`mark_interrupted`).
+    """
+    with _lock:
+        now = _now()
+        _evict_stale_locked(conversation_id, now)
+        return any(
+            not entry.interrupted and now - _policy_clock(entry) <= _TTL_S
+            for _pending_id, entry in _active_entries(_pending.get(conversation_id, {}), now)
+        )
+
+
+def _policy_clock(entry: _Entry) -> float:
+    """Latest of the record time and the runner's most recent hold report."""
+    if entry.delivery_held_at is None:
+        return entry.recorded_at
+    return max(entry.recorded_at, entry.delivery_held_at)
 
 
 def snapshot_for(conversation_id: str) -> list[dict[str, Any]]:
@@ -778,9 +1203,8 @@ def snapshot_for(conversation_id: str) -> list[dict[str, Any]]:
     Returns deep copies of the stored content so a caller mutating the
     replayed entry cannot poison the index. Entries the person cancelled by
     interrupting (see :func:`mark_interrupted`) are left out, so a reload does
-    not redraw a bubble the web client already cleared. The native request-phase
-    policy hook (``routes_hooks``) also reads this as "a web prompt is in
-    flight", so a cancelled entry does not exempt a later prompt from its gate.
+    not redraw a bubble the web client already cleared. The request-phase policy
+    dedup reads :func:`has_recent_web_input` instead, not this snapshot.
 
     :param conversation_id: Conversation/session id to query, e.g.
         ``"conv_abc123"``.
@@ -794,20 +1218,34 @@ def snapshot_for(conversation_id: str) -> list[dict[str, Any]]:
         backward-compatible with older clients.  Empty list when the
         session has no un-consumed messages.
     """
+    return snapshot_and_dropped(conversation_id)[0]
+
+
+def snapshot_and_dropped(conversation_id: str) -> tuple[list[dict[str, Any]], int]:
+    """
+    Return :func:`snapshot_for` and :func:`dropped_count` from one lock and expiry pass.
+
+    The session read uses this so the waiting list and the drop count describe
+    the same instant.
+
+    :param conversation_id: Conversation/session id, e.g. ``"conv_abc123"``.
+    :returns: ``(snapshot, dropped)``.
+    """
     with _lock:
-        _evict_stale_locked(conversation_id, _now())
-        entries = _pending.get(conversation_id)
-        if entries is None:
-            return []
-        return [
+        now = _now()
+        _evict_stale_locked(conversation_id, now)
+        entries = _pending.get(conversation_id) or {}
+        snapshot = [
             {
                 "pending_id": entry.pending_id,
                 "content": copy.deepcopy(entry.content),
                 **({"created_by": entry.created_by} if entry.created_by is not None else {}),
+                **({"origin": entry.origin} if entry.origin is not None else {}),
             }
-            for entry in entries.values()
+            for _pending_id, entry in _active_entries(entries, now)
             if not entry.interrupted
         ]
+        return snapshot, _cap_drops.get(conversation_id, 0)
 
 
 def _drained_input(entry: _Entry) -> DrainedInput:
@@ -816,12 +1254,22 @@ def _drained_input(entry: _Entry) -> DrainedInput:
         pending_id=entry.pending_id,
         content=copy.deepcopy(entry.content),
         created_by=entry.created_by,
+        origin=entry.origin,
         stable_id=entry.stable_id,
         background_titles_enabled=entry.background_titles_enabled,
         interrupted=entry.interrupted,
+        uncertain=entry.uncertain,
         input_enqueued_at_ms=entry.input_enqueued_at_ms,
         delivery_attempt_id=entry.delivery_attempt_id,
         last_delivery_stage=entry.last_delivery_stage,
+        cause_class=entry.cause_class,
+        reason_code=entry.reason_code,
+        native_turn_id=entry.native_turn_id,
+        lifecycle_response_id=entry.lifecycle_response_id,
+        created_at=entry.created_at,
+        recorded_at=entry.recorded_at,
+        delivery_held_at=entry.delivery_held_at,
+        retired=entry.retired,
     )
 
 
@@ -887,6 +1335,27 @@ def _collapse_whitespace(text: str) -> str:
     return " ".join(text.split())
 
 
+def _is_command_entry(entry: _Entry, *, claude_commands: bool) -> bool:
+    """
+    Whether a queued entry is a command the agent runs itself, not a prompt.
+
+    Claude folds a plain prompt queued behind a turn in at the next tool call,
+    but holds a ``/`` command or a ``!`` shell command until the turn ends, so
+    the older command is recorded after the later prompt. A bare exit word
+    quits Claude without recording a prompt at all. Either way, a later match
+    jumping over the entry does not show it was lost.
+
+    :param entry: Queued web entry, e.g. one holding ``"!git status"``.
+    :param claude_commands: Also count Claude Code's ``!`` shell commands and
+        exit words; ``/``-led text counts for every harness.
+    :returns: Whether the entry is such a command.
+    """
+    text = _collapse_whitespace(_content_text(entry.content))
+    if text.startswith("/"):
+        return True
+    return claude_commands and (text.startswith("!") or text.lower() in _CLAUDE_EXIT_WORDS)
+
+
 def _attachment_count(content: list[dict[str, Any]]) -> int:
     """Number of file blocks in queued content — one generated marker line each."""
     return sum(
@@ -949,3 +1418,4 @@ def reset_for_tests() -> None:
     """
     with _lock:
         _pending.clear()
+        _cap_drops.clear()

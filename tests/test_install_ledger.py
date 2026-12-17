@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 
 from omnigent import install_ledger
+from omnigent.update_check import format_version
 
 
 def test_install_ledger_round_trip_and_mode(tmp_path: Path, monkeypatch) -> None:
@@ -74,6 +76,7 @@ def test_write_install_ledger_from_env_records_profile_and_dep_provenance(
     monkeypatch.setenv("OMNIGENT_DATA_DIR", str(state))
     monkeypatch.setenv("OMNIGENT_LEDGER_PROFILE", str(profile))
     monkeypatch.setenv("OMNIGENT_LEDGER_DEP_UV", "omnigent")
+    monkeypatch.setenv("OMNIGENT_LEDGER_DEP_DATABRICKS", "omnigent")
 
     ledger = install_ledger.write_install_ledger_from_env()
 
@@ -83,6 +86,8 @@ def test_write_install_ledger_from_env_records_profile_and_dep_provenance(
     assert data["entries"]["profiles"][0]["path"] == str(profile)
     assert ledger.entries.deps["uv"].installed_by == "omnigent"
     assert ledger.entries.deps["uv"].confidence == "certain"
+    assert ledger.entries.deps["databricks"].installed_by == "omnigent"
+    assert ledger.entries.deps["databricks"].confidence == "certain"
 
 
 def test_installer_ledger_supersedes_backfill_and_preserves_dep_ownership(
@@ -133,6 +138,27 @@ def test_backfill_skips_write_when_content_is_unchanged(tmp_path: Path, monkeypa
 
     assert resolved is not None
     assert resolved.to_dict() == existing.to_dict()
+
+
+def test_fast_backfill_spawns_no_subprocess_and_records_running_version(
+    tmp_path: Path, monkeypatch
+) -> None:
+    home = tmp_path / "home"
+    state = home / ".omnigent"
+    state.mkdir(parents=True)
+    (state / "installation_id").write_text("install-123\n")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(state))
+
+    def fail_spawn(*args, **kwargs) -> None:
+        raise AssertionError(f"fast backfill must not spawn a subprocess: {args}")
+
+    monkeypatch.setattr(subprocess, "Popen", fail_spawn)
+
+    ledger = install_ledger.backfill_install_ledger(deep=False, apply=True)
+
+    assert ledger is not None
+    assert ledger.generator["version"] == format_version()
 
 
 def test_install_ledger_merges_existing_and_observed_external_configs(

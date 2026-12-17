@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
 from alembic import command
-from sqlalchemy import create_engine, event, text
+from sqlalchemy import Engine, create_engine, event, insert, text
 
+from omnigent.db.db_models import SqlUser
 from omnigent.db.utils import (
     _LAKEBASE_POOL_RECYCLE_SECONDS,
     _SERVER_POOL_RECYCLE_SECONDS,
@@ -34,6 +38,7 @@ from omnigent.db.utils import (
     is_postgresql_family,
     make_managed_session_maker,
     normalize_database_url,
+    rollback_shared_reads,
     run_migrations_with_retry,
     run_write_transaction,
     set_lakebase_token_provider,
@@ -46,6 +51,7 @@ from omnigent.entities.conversation import (
     ResourceEventData,
     SlashCommandData,
 )
+from tests.budgets import budget
 
 
 @pytest.fixture(autouse=True)
@@ -634,6 +640,92 @@ def test_alembic_env_override_preserves_percent_encoded_database_url(
 # ── _initialize_or_verify_schema ────────────────────────
 
 
+@pytest.fixture
+def migration_directory(tmp_path: Path) -> Callable[[str], Path]:
+    """Write a minimal migration directory for independent head lookups."""
+
+    def write(revision: str) -> Path:
+        location = tmp_path / revision
+        versions = location / "versions"
+        versions.mkdir(parents=True)
+        (versions / "head.py").write_text(f"revision = {revision!r}\ndown_revision = None\n")
+        return location
+
+    return write
+
+
+def test_migration_head_is_shared_across_database_uris(
+    migration_directory: Callable[[str], Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Different databases using the same installed scripts load the head once."""
+    from alembic.script import ScriptDirectory
+
+    location = migration_directory("shared_head")
+    config = _build_alembic_config("sqlite://")
+    config.set_main_option("script_location", str(location))
+    monkeypatch.setattr("omnigent.db.utils._build_alembic_config", lambda _uri: config)
+    load = ScriptDirectory.get_current_head
+    loads = []
+
+    def count_load(script: ScriptDirectory) -> str | None:
+        loads.append(script.dir)
+        return load(script)
+
+    monkeypatch.setattr(ScriptDirectory, "get_current_head", count_load)
+
+    callers_ready = Barrier(8, timeout=budget(10.0))
+
+    def read_head(index: int) -> str:
+        callers_ready.wait()
+        return _get_head_db_revision(f"sqlite:///concurrent-{index}.db")
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        assert list(pool.map(read_head, range(8))) == ["shared_head"] * 8
+
+    assert _get_head_db_revision("sqlite:///first.db") == "shared_head"
+    config.set_main_option("script_location", str(location / ".." / location.name))
+    assert _get_head_db_revision("sqlite:///second.db") == "shared_head"
+    assert len(loads) == 1
+
+
+@pytest.mark.parametrize("separate_versions", [False, True])
+def test_migration_head_cache_separates_script_and_version_locations(
+    migration_directory: Callable[[str], Path],
+    monkeypatch: pytest.MonkeyPatch,
+    separate_versions: bool,
+) -> None:
+    """A different script directory or version location has its own head."""
+    first = migration_directory("first_head")
+    second = migration_directory("second_head")
+    config = _build_alembic_config("sqlite://")
+    config.set_main_option("script_location", str(first))
+    monkeypatch.setattr("omnigent.db.utils._build_alembic_config", lambda _uri: config)
+
+    assert _get_head_db_revision("sqlite:///first.db") == "first_head"
+    if separate_versions:
+        config.set_main_option("version_locations", str(second / "versions"))
+    else:
+        config.set_main_option("script_location", str(second))
+    assert _get_head_db_revision("sqlite:///second.db") == "second_head"
+
+
+def test_migration_head_cache_separates_recursive_version_discovery(
+    migration_directory: Callable[[str], Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Recursive discovery can find a newer head in the same directory."""
+    location = migration_directory("parent_head")
+    nested = location / "versions" / "nested"
+    nested.mkdir()
+    (nested / "child.py").write_text("revision = 'child_head'\ndown_revision = 'parent_head'\n")
+    config = _build_alembic_config("sqlite://")
+    config.set_main_option("script_location", str(location))
+    monkeypatch.setattr("omnigent.db.utils._build_alembic_config", lambda _uri: config)
+
+    assert _get_head_db_revision("sqlite:///first.db") == "parent_head"
+    config.set_main_option("recursive_version_locations", "true")
+    assert _get_head_db_revision("sqlite:///second.db") == "child_head"
+
+
 def _make_db_at_revision(db_path: Path, revision: str) -> str:
     """
     Build a SQLite database whose Alembic version is *revision*.
@@ -831,9 +923,11 @@ def test_initialize_or_verify_schema_reports_database_from_newer_build(
     assert "db-upgrade" not in msg
 
 
+@pytest.mark.parametrize("with_known_branch", [False, True])
 def test_initialize_or_verify_schema_does_not_migrate_database_from_newer_build(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    with_known_branch: bool,
 ) -> None:
     """Startup must leave a database from a newer build untouched."""
     uri = _make_db_at_unknown_revision(tmp_path / "newer.db", "deadbeef1234")
@@ -842,24 +936,42 @@ def test_initialize_or_verify_schema_does_not_migrate_database_from_newer_build(
 
     engine = create_engine(uri)
     try:
+        if with_known_branch:
+            with engine.begin() as connection:
+                connection.execute(
+                    text("INSERT INTO alembic_version (version_num) VALUES (:revision)"),
+                    {"revision": _get_head_db_revision(uri)},
+                )
+        before = _get_current_db_revision(engine)
         with pytest.raises(RuntimeError, match="newer"):
             _initialize_or_verify_schema(engine, uri)
+        assert _get_current_db_revision(engine) == before
     finally:
         engine.dispose()
 
     run_migrations.assert_not_called()
 
 
-def test_run_migrations_reports_database_from_newer_build(tmp_path: Path) -> None:
+@pytest.mark.parametrize("with_known_branch", [False, True])
+def test_run_migrations_reports_database_from_newer_build(
+    tmp_path: Path, with_known_branch: bool
+) -> None:
     """The manual db-upgrade path must replace Alembic's CommandError."""
     future_revision = "deadbeef1234"
     uri = _make_db_at_unknown_revision(tmp_path / "newer.db", future_revision)
 
     engine = create_engine(uri)
     try:
+        if with_known_branch:
+            with engine.begin() as connection:
+                connection.execute(
+                    text("INSERT INTO alembic_version (version_num) VALUES (:revision)"),
+                    {"revision": _get_head_db_revision(uri)},
+                )
+        before = _get_current_db_revision(engine)
         with pytest.raises(RuntimeError, match="newer") as exc_info:
             _run_migrations(engine, uri)
-        assert _get_current_db_revision(engine) == future_revision
+        assert _get_current_db_revision(engine) == before
     finally:
         engine.dispose()
 
@@ -1129,17 +1241,22 @@ def test_shared_read_scope_reuses_one_session_per_engine(db_uri: str) -> None:
         assert a is not b, "without a scope each call opens its own session"
 
 
-def test_shared_read_scope_collapses_checkouts(db_uri: str) -> None:
-    """N back-to-back reads cost one pool checkout in a scope, N without."""
+def test_shared_read_scope_collapses_checkouts(
+    db_uri: str, record_terminators: Callable[[Engine], list[str]]
+) -> None:
+    """N back-to-back reads cost one pool checkout in a scope, N without, and
+    the scope ends its read transaction with a single ROLLBACK."""
     engine = get_or_create_engine(db_uri)
     maker = make_managed_session_maker(engine)
     count, detach = _count_checkouts(engine)
+    terminators = record_terminators(engine)
     try:
         with shared_read_scope():
             for _ in range(3):
                 with maker() as session:
                     session.execute(text("SELECT 1"))
         assert len(count) == 1, f"a scope must share one checkout, got {len(count)}"
+        assert terminators == ["ROLLBACK"]
 
         count.clear()
         for _ in range(3):
@@ -1157,21 +1274,24 @@ def test_shared_read_scope_is_noop_outside(db_uri: str) -> None:
     maker = make_managed_session_maker(engine)
     with maker() as session:
         session.execute(text("SELECT 1"))
+    rollback_shared_reads()
     assert _shared_read_sessions.get() is None
 
 
-def test_shared_read_scope_write_maker_bypasses_reuse(db_uri: str) -> None:
-    """A write maker (``immediate=True``) keeps its own session even in a scope,
-    so it never loses its ``BEGIN IMMEDIATE`` write isolation."""
+@pytest.mark.parametrize("maker_options", [{"immediate": True}, {"reuse_shared_reads": False}])
+def test_shared_read_scope_independent_maker_bypasses_reuse(
+    db_uri: str, maker_options: dict[str, bool]
+) -> None:
+    """Write isolation and bounded read batches keep their own sessions."""
     engine = get_or_create_engine(db_uri)
     read_maker = make_managed_session_maker(engine)
-    write_maker = make_managed_session_maker(engine, immediate=True)
+    independent_maker = make_managed_session_maker(engine, **maker_options)
 
     with shared_read_scope():
         with read_maker() as r1:
             pass
-        with write_maker() as w1:
-            assert w1 is not r1, "write makers must not join the read scope"
+        with independent_maker() as independent:
+            assert independent is not r1, "independent makers must not join the read scope"
         with read_maker() as r2:
             assert r2 is r1, "read makers still reuse the scope's session"
 
@@ -1192,10 +1312,14 @@ def test_shared_read_scope_distinct_engines_get_distinct_sessions(
             assert sa2 is sa, "same engine reuses within the scope"
 
 
-def test_shared_read_scope_cleans_up_on_error(db_uri: str) -> None:
-    """An exception rolls the scope back and always resets the context var."""
+def test_shared_read_scope_cleans_up_on_error(
+    db_uri: str, record_terminators: Callable[[Engine], list[str]]
+) -> None:
+    """An exception rolls the scope back once, discards its writes and always
+    resets the context var."""
     engine = get_or_create_engine(db_uri)
     maker = make_managed_session_maker(engine)
+    terminators = record_terminators(engine)
 
     # An explicit try/except (rather than pytest.raises) keeps the post-scope
     # assertions on a control-flow path static analysers can see as reachable.
@@ -1203,13 +1327,45 @@ def test_shared_read_scope_cleans_up_on_error(db_uri: str) -> None:
     try:
         with shared_read_scope():
             with maker() as session:
-                session.execute(text("SELECT 1"))
+                session.execute(insert(SqlUser).values(id="scope_failure", is_admin=False))
             raise RuntimeError("boom")
     except RuntimeError:
         raised = True
 
     assert raised, "the scope must propagate the exception"
     assert _shared_read_sessions.get() is None, "the scope must reset its context var"
+    assert terminators == ["ROLLBACK"]
+    with maker() as session:
+        assert session.get(SqlUser, (0, "scope_failure")) is None
+
+
+def test_shared_read_scope_closes_every_session_when_one_close_fails(
+    db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failing close must not leak the other engines' connections or the
+    scope's context var."""
+    from sqlalchemy.exc import OperationalError
+
+    engine_a = get_or_create_engine(db_uri)
+    engine_b = get_or_create_engine(f"sqlite:///{tmp_path / 'other.db'}")
+    maker_a = make_managed_session_maker(engine_a)
+    maker_b = make_managed_session_maker(engine_b)
+    failing_error = engine_a.dialect.loaded_dbapi.OperationalError
+
+    def _fail_rollback(_dbapi_connection: Any) -> None:
+        raise failing_error("simulated rollback failure")
+
+    with pytest.raises(OperationalError, match="simulated rollback failure"):
+        with shared_read_scope():
+            with maker_a() as session:
+                session.execute(text("SELECT 1"))
+            with maker_b() as session:
+                session.execute(text("SELECT 1"))
+            monkeypatch.setattr(engine_a.dialect, "do_rollback", _fail_rollback)
+
+    assert _shared_read_sessions.get() is None
+    assert engine_a.pool.checkedout() == 0
+    assert engine_b.pool.checkedout() == 0
 
 
 def test_shared_read_scope_nesting_reuses_outer(db_uri: str) -> None:
@@ -1273,6 +1429,31 @@ def test_shared_read_scope_closes_session_when_init_fails(
     assert counts["out"] == counts["in"], (
         f"a session that failed mid-init leaked its checkout: {counts}"
     )
+
+
+def test_rollback_shared_reads_recovers_the_scope_after_a_failed_read(
+    db_uri: str, record_terminators: Callable[[Engine], list[str]]
+) -> None:
+    """A caught statement failure must not poison the reads that follow it in the scope."""
+    from sqlalchemy.exc import SQLAlchemyError
+
+    engine = get_or_create_engine(db_uri)
+    maker = make_managed_session_maker(engine)
+    terminators = record_terminators(engine)
+    with shared_read_scope():
+        with maker() as session:
+            session.execute(text("SELECT 1"))
+        with pytest.raises(SQLAlchemyError):
+            with maker() as session:
+                session.execute(text("SELECT * FROM table_that_does_not_exist"))
+        before_recovery = len(terminators)
+        rollback_shared_reads()
+        # SQLite keeps the transaction usable after a failed statement, so the read
+        # below passes there either way; the terminator makes the recovery visible.
+        assert terminators[before_recovery:] == ["ROLLBACK"]
+        with maker() as session:
+            assert session.execute(text("SELECT 1")).scalar() == 1
+    assert _shared_read_sessions.get() is None
 
 
 # ── run_migrations_with_retry (cold-start resilience) ──────────────

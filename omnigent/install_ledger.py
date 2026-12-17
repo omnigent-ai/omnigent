@@ -517,6 +517,9 @@ def observed_launch_agents(*, deep: bool) -> list[LaunchAgentEntry]:
 
 
 def new_ledger(*, source: str, strategy: str, deep: bool) -> InstallLedger:
+    # The generator is this process, so read its version in-process: no subprocess.
+    from omnigent.update_check import format_version
+
     now = utc_now()
     profiles: list[ProfileEntry] = []
     for path in profile_candidates():
@@ -536,7 +539,10 @@ def new_ledger(*, source: str, strategy: str, deep: bool) -> InstallLedger:
     entries = LedgerEntries(
         profiles=profiles,
         injected_external_config=observed_external_configs(deep=deep),
-        deps={name: _dep(name, deep=deep) for name in ("uv", "node", "npm", "tmux", "bwrap")},
+        deps={
+            name: _dep(name, deep=deep)
+            for name in ("uv", "node", "npm", "tmux", "bwrap", "databricks")
+        },
         wheel=_wheel_entry(
             deep=deep, source="observed" if source == "backfill" else "recorded", confidence="high"
         ),
@@ -552,7 +558,7 @@ def new_ledger(*, source: str, strategy: str, deep: bool) -> InstallLedger:
         ledger_source=source,
         generator={
             "name": "omnigent",
-            "version": _version_for(shutil.which("omnigent")) or "unknown",
+            "version": format_version(),
             "strategy": strategy,
             "os": platform_name(),
             "wrote_at": now,

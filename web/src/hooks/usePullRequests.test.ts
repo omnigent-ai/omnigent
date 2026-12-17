@@ -1,13 +1,16 @@
-// Tests for the pure helpers in usePullRequests — the 404 → reason classifier that
-// steers an outdated host to the "update your host" panel state, the payload
-// normalizer (and that the info fetch applies it), and the panel's
-// poll-interval decision.
+// Tests for usePullRequests' pure helpers: the 404 → "update your host" classifier, the
+// payload normalizer (and that the info fetch applies it), the poll interval, and label edits.
 
+import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  applyPullRequestLabelChange,
+  applyPullRequestReviewerChange,
+  computeLinkedPullRequestPollInterval,
   computePullRequestPollInterval,
   fetchPullRequestInfo,
   normalizePullRequestInfo,
+  pollAcceptsCachedAnswer,
   pullRequestNotFoundReason,
   type PullRequestAccount,
   type PullRequestAuth,
@@ -22,6 +25,56 @@ const FORGE_DISPLAY = {
   request_name: "pull request",
   number_prefix: "!",
 };
+
+describe("applyPullRequestReviewerChange", () => {
+  it("withdraws, re-requests, and appends reviewers as GitHub will, ignoring case", () => {
+    const reviewers = [
+      { login: "Alice", kind: "user" as const, state: "PENDING" as const },
+      { login: "bob", kind: "user" as const, state: "APPROVED" as const },
+      { login: "core", kind: "team" as const, state: "PENDING" as const },
+    ];
+
+    expect(
+      applyPullRequestReviewerChange(reviewers, {
+        add: [
+          { login: "Bob", kind: "user" },
+          { login: "core", kind: "user" },
+        ],
+        remove: [{ login: "alice", kind: "user" }],
+      }),
+    ).toEqual([
+      { login: "bob", kind: "user", state: "PENDING" },
+      { login: "core", kind: "team", state: "PENDING" },
+      { login: "core", kind: "user", state: "PENDING" },
+    ]);
+    expect(reviewers[1].state).toBe("APPROVED");
+  });
+});
+
+describe("applyPullRequestLabelChange", () => {
+  const label = (name: string, color: string | null = null) => ({
+    name,
+    color,
+    description: null,
+  });
+
+  it("removes labels case-insensitively and appends added ones", () => {
+    const labels = [label("Bug"), label("docs"), label("size/XS")];
+
+    expect(
+      applyPullRequestLabelChange(labels, { add: [label("ready")], remove: [label("bug")] }),
+    ).toEqual([label("docs"), label("size/XS"), label("ready")]);
+    expect(labels).toHaveLength(3);
+  });
+
+  it("replaces a label it re-adds, so a repeated edit changes nothing more", () => {
+    const change = { add: [label("Ready", "0e8a16")], remove: [] };
+    const once = applyPullRequestLabelChange([label("ready"), label("docs")], change);
+
+    expect(once).toEqual([label("docs"), label("Ready", "0e8a16")]);
+    expect(applyPullRequestLabelChange(once, change)).toEqual(once);
+  });
+});
 
 describe("pullRequestNotFoundReason", () => {
   it("flags an outdated host from its 'resource not found' message", () => {
@@ -213,6 +266,75 @@ describe("fetchPullRequestInfo", () => {
   });
 });
 
+describe("fetchPullRequestInfo's allow_cached", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("is sent only when the caller polls", async () => {
+    const fetchMock = vi.fn<typeof fetch>(
+      async () => new Response(JSON.stringify({ object: "session.github.info" }), { status: 200 }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const prUrl = "https://github.com/org/repo/pull/1";
+    await fetchPullRequestInfo("conv", prUrl);
+    await fetchPullRequestInfo("conv", prUrl, undefined, true);
+    await fetchPullRequestInfo("conv", undefined, undefined, true);
+    const urls = fetchMock.mock.calls.map(([url]) => String(url));
+    expect(urls[0]).toMatch(/\?pr_url=[^&]+$/);
+    expect(urls[1]).toMatch(/\?pr_url=[^&]+&allow_cached=true$/);
+    expect(urls[2]).toMatch(/\/resources\/github\?allow_cached=true$/);
+  });
+});
+
+describe("pollAcceptsCachedAnswer", () => {
+  const key = ["github-info", "conv"];
+  const info = { object: "session.github.info", available: true } as PullRequestInfo;
+
+  const prInfoStaleTime = 30_000;
+
+  function polledQuery(refetchInterval: number | false, staleTime = prInfoStaleTime) {
+    const client = new QueryClient();
+    client.setQueryData(key, info);
+    const observer = new QueryObserver(client, {
+      queryKey: key,
+      queryFn: () => info,
+      staleTime,
+      refetchInterval,
+    });
+    const unsubscribe = observer.subscribe(() => undefined);
+    const query = client.getQueryCache().find<PullRequestInfo>({ queryKey: key, exact: true })!;
+    return { query, unsubscribe };
+  }
+
+  it("accepts a poll of data that is still fresh", () => {
+    const { query, unsubscribe } = polledQuery(10_000);
+    expect(pollAcceptsCachedAnswer(query, query.state.dataUpdatedAt + 10_000)).toBe(true);
+    unsubscribe();
+  });
+
+  it("reads the forge now after an invalidation, for stale data, or without a poller", () => {
+    const polled = polledQuery(10_000);
+    // Mount, focus and reopen refetches run only once data is stale.
+    expect(pollAcceptsCachedAnswer(polled.query, polled.query.state.dataUpdatedAt + 30_000)).toBe(
+      false,
+    );
+    // Refresh, the turn-end refetch and edits invalidate before they refetch.
+    polled.query.invalidate();
+    expect(pollAcceptsCachedAnswer(polled.query, polled.query.state.dataUpdatedAt)).toBe(false);
+    polled.unsubscribe();
+
+    // A 30 s list row polls once its data is stale, so each of its polls reads fresh.
+    const row = polledQuery(30_000);
+    expect(pollAcceptsCachedAnswer(row.query, row.query.state.dataUpdatedAt + 30_000)).toBe(false);
+    expect(pollAcceptsCachedAnswer(row.query, row.query.state.dataUpdatedAt + 32_000)).toBe(false);
+    row.unsubscribe();
+
+    const resting = polledQuery(false);
+    expect(pollAcceptsCachedAnswer(resting.query, resting.query.state.dataUpdatedAt)).toBe(false);
+    resting.unsubscribe();
+    expect(pollAcceptsCachedAnswer(undefined)).toBe(false);
+  });
+});
+
 describe("computePullRequestPollInterval", () => {
   const checks = (over: Partial<PullRequestChecks> = {}): PullRequestChecks => ({
     passing: 0,
@@ -244,6 +366,49 @@ describe("computePullRequestPollInterval", () => {
     },
     ...over,
   });
+
+  it("refreshes list rows slowly and rests closed or merged rows", () => {
+    expect(computePullRequestPollInterval(undefined, true)).toBe(30_000);
+    expect(computePullRequestPollInterval(ready(), true)).toBe(30_000);
+    for (const state of ["CLOSED", "MERGED"]) {
+      expect(computePullRequestPollInterval(ready({ pr: { ...ready().pr!, state } }), true)).toBe(
+        false,
+      );
+    }
+  });
+
+  it("does not poll for linked PRs before receiving metadata", () => {
+    expect(computeLinkedPullRequestPollInterval(undefined)).toBe(false);
+  });
+
+  it.each([
+    { states: [], selected: null, interval: false },
+    { states: ["MERGED", "closed"], selected: null, interval: false },
+    { states: [], selected: "MERGED", interval: false },
+    { states: ["OPEN"], selected: "CLOSED", interval: false },
+    { states: ["MERGED", "OPEN"], selected: null, interval: 30_000 },
+    { states: ["CLOSED", "UNKNOWN"], selected: null, interval: 30_000 },
+    { states: [null], selected: null, interval: 30_000 },
+    { states: [undefined], selected: null, interval: 30_000 },
+    { states: ["CLOSED"], selected: "UNKNOWN", interval: 30_000 },
+    { states: ["CLOSED", "OPEN"], selected: "MERGED", interval: 30_000 },
+  ])(
+    "linked polling for $states with selection $selected is $interval",
+    ({ states, selected, interval }) => {
+      const info = ready({
+        pr: selected ? { ...ready().pr!, url: "pr-0", state: selected } : null,
+        prs: states.map((state, index) => ({
+          url: `pr-${index}`,
+          host: "github.com",
+          repository: "org/repo",
+          number: index + 1,
+          relationship: "attached",
+          state,
+        })),
+      });
+      expect(computeLinkedPullRequestPollInterval(info)).toBe(interval);
+    },
+  );
 
   it("polls setup/availability states the user fixes outside the app", () => {
     // No info yet (initial error / transient failure with no cache).
@@ -330,5 +495,12 @@ describe("computePullRequestPollInterval", () => {
     expect(computePullRequestPollInterval(ready({ pr: { ...ready().pr!, state: "CLOSED" } }))).toBe(
       false,
     );
+    for (const state of ["OPEN", "MERGED", "CLOSED"]) {
+      expect(
+        computePullRequestPollInterval(
+          ready({ pr: { ...ready().pr!, state, timeline_partial: true } }),
+        ),
+      ).toBe(false);
+    }
   });
 });

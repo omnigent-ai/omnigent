@@ -13,12 +13,16 @@ The orchestration here handles composition.
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from typing import Any
 
 from omnigent.llms.context_window import ModelPricing, compute_llm_cost
 from omnigent.policies.base import Policy
-from omnigent.policies.types import EvaluationContext, PolicyResult
+from omnigent.policies.function import FunctionPolicy
+from omnigent.policies.schema import AUTOMATIC_RUNTIME_STATE_KEYS, is_reserved_state_key
+from omnigent.policies.types import INITIAL_USAGE, EvaluationContext, PolicyResult
+from omnigent.session_level_cap import reject_level_cap_labels
 from omnigent.spec.types import (
     DEFAULT_ASK_TIMEOUT,
     LabelDef,
@@ -28,6 +32,10 @@ from omnigent.spec.types import (
     StateUpdateAction,
 )
 from omnigent.stores.conversation_store import ConversationStore, DailyCostState
+
+#: Runs an evaluation's store writes, passed as one synchronous callable, e.g. on a
+#: worker thread under a per-session lock.
+WriteRunner = Callable[[Callable[[], None]], Awaitable[None]]
 
 # Number of recent conversation items the engine fetches from
 # the conversation store and threads onto :class:`EvaluationContext`
@@ -64,6 +72,8 @@ class PolicyEngine:
         :meth:`spec_for`.
     :param conversation_id: The conversation this engine owns
         label state for.
+    :param conversation_title: The conversation's human-readable
+        title. ``None`` when untitled.
     :param initial_labels: Labels already persisted for the
         conversation at workflow-start (the hot cache seed).
     :param initial_session_state: Seed state for the hot cache.
@@ -108,6 +118,7 @@ class PolicyEngine:
         label_defs: dict[str, LabelDef],
         ask_timeout: int,
         conversation_id: str,
+        conversation_title: str | None = None,
         initial_labels: dict[str, str],
         initial_session_state: dict[str, Any] | None = None,
         initial_usage: dict[str, float] | None = None,
@@ -125,6 +136,7 @@ class PolicyEngine:
         self.label_defs = label_defs
         self.ask_timeout = ask_timeout
         self._conversation_id = conversation_id
+        self._conversation_title = conversation_title
         # Root of this conversation's spawn tree. The per-session cost-budget
         # approval is routed here (not the per-conversation session_state) so
         # approving once covers the whole tree — a sub-agent runs as its own
@@ -132,17 +144,7 @@ class PolicyEngine:
         self._root_conversation_id = root_conversation_id or conversation_id
         self._labels = dict(initial_labels)
         self._session_state: dict[str, Any] = dict(initial_session_state or {})
-        self._usage: dict[str, float] = dict(
-            initial_usage
-            or {
-                "input_tokens": 0,
-                "output_tokens": 0,
-                "total_tokens": 0,
-                "cache_read_input_tokens": 0,
-                "cache_creation_input_tokens": 0,
-                "total_cost_usd": 0.0,
-            }
-        )
+        self._usage: dict[str, float] = dict(initial_usage or INITIAL_USAGE)
         # Ensure cache-token keys exist even when seeded from old
         # persisted usage that predates cache-token tracking.
         self._usage.setdefault("cache_read_input_tokens", 0)
@@ -229,11 +231,17 @@ class PolicyEngine:
         """:returns: The conversation this engine owns."""
         return self._conversation_id
 
+    @property
+    def conversation_title(self) -> str | None:
+        """:returns: The conversation's readable title, ``None`` when untitled."""
+        return self._conversation_title
+
     async def evaluate(
         self,
         ctx: EvaluationContext,
         *,
         read_only: bool = False,
+        run_writes: WriteRunner | None = None,
     ) -> PolicyResult:
         """
         Evaluate the composed policy decision, recording a span.
@@ -250,6 +258,9 @@ class PolicyEngine:
             (phase + content + resolved tool_name).
         :param read_only: When ``True``, skip persistent side effects;
             see :meth:`_evaluate_composed`.
+        :param run_writes: Runs the evaluation's label and session-state
+            writes, e.g. on a worker thread so the caller's event loop does
+            not wait on the store. ``None`` runs them inline.
         :returns: The composed :class:`PolicyResult`.
         """
         from omnigent.runtime import telemetry
@@ -271,7 +282,7 @@ class PolicyEngine:
                 span=evaluate_span,
                 key="policy.content",
             )
-            result = await self._evaluate_composed(ctx, read_only=read_only)
+            result = await self._evaluate_composed(ctx, read_only=read_only, run_writes=run_writes)
             evaluate_span.set_attribute(
                 "policy.decision",
                 getattr(result.action, "name", str(result.action)),
@@ -293,6 +304,7 @@ class PolicyEngine:
         ctx: EvaluationContext,
         *,
         read_only: bool = False,
+        run_writes: WriteRunner | None = None,
     ) -> PolicyResult:
         """
         Evaluate the composed policy decision for one phase.
@@ -332,6 +344,8 @@ class PolicyEngine:
             ``POST /sessions/{id}/policies/evaluate`` route for
             callers with read-only access, e.g. ``LEVEL_READ``
             collaborators.
+        :param run_writes: Runs the persistent writes; ``None`` runs
+            them inline. See :meth:`evaluate`.
         :returns: The composed :class:`PolicyResult`. Single-
             policy results are always wrapped into a composed
             result here — callers receive ALLOW / ASK / DENY
@@ -359,6 +373,7 @@ class PolicyEngine:
         ctx = self._inject_labels(ctx)
         ctx = self._inject_llm_client(ctx)
         ctx = self._inject_conversation_id(ctx)
+        ctx = self._inject_conversation_title(ctx)
 
         for policy in self.policies:
             if not self._should_fire(policy.spec, ctx):
@@ -373,13 +388,14 @@ class PolicyEngine:
             if result.state_updates:
                 accumulated_state.extend(result.state_updates)
             if result.action == PolicyAction.DENY:
-                return self._compose_deny(
+                return await self._compose_deny(
                     policy.spec.name,
                     result.reason,
                     accumulated,
                     accumulated_state,
                     deciding_policy_workspace_id=getattr(policy.spec, "workspace_id", None),
                     read_only=read_only,
+                    run_writes=run_writes,
                 )
             if result.data is not None:
                 composed_data = result.data
@@ -409,9 +425,13 @@ class PolicyEngine:
                 deciding_policy_workspace_id=first_ask_workspace_id,
                 data=composed_data,
             )
-        if not read_only:
-            self.apply_label_writes(accumulated)
-            self.apply_state_updates(accumulated_state)
+        if not read_only and (accumulated or accumulated_state):
+
+            def write() -> None:
+                self.apply_label_writes(accumulated)
+                self.apply_state_updates(accumulated_state)
+
+            await _run_write(write, run_writes)
         return PolicyResult(
             action=PolicyAction.ALLOW,
             reason=None,
@@ -420,7 +440,7 @@ class PolicyEngine:
             data=composed_data,
         )
 
-    def _compose_deny(
+    async def _compose_deny(
         self,
         deciding_policy: str,
         reason: str | None,
@@ -429,6 +449,7 @@ class PolicyEngine:
         *,
         deciding_policy_workspace_id: int | None = None,
         read_only: bool = False,
+        run_writes: WriteRunner | None = None,
     ) -> PolicyResult:
         """
         Build the DENY short-circuit result.
@@ -454,11 +475,22 @@ class PolicyEngine:
             effects (label writes and state updates). The
             returned result still carries ``set_labels`` so the
             caller can see what *would* have been written.
+        :param run_writes: Runs the persistent writes; ``None`` runs
+            them inline. See :meth:`evaluate`.
         :returns: Composed DENY :class:`PolicyResult`.
         """
-        if not read_only:
-            self.apply_state_updates(accumulated_state)
-            self.apply_label_writes(accumulated)
+        accumulated_state = [
+            op
+            for op in accumulated_state
+            if not is_reserved_state_key(op.key) or op.key in AUTOMATIC_RUNTIME_STATE_KEYS
+        ]
+        if not read_only and (accumulated or accumulated_state):
+
+            def write() -> None:
+                self.apply_state_updates(accumulated_state)
+                self.apply_label_writes(accumulated)
+
+            await _run_write(write, run_writes)
         return PolicyResult(
             action=PolicyAction.DENY,
             reason=reason,
@@ -510,7 +542,8 @@ class PolicyEngine:
         - The key has a declared ``LabelDef.values`` list and
           the new value is not in it.
 
-        Keys with no ``LabelDef`` are set freely (omnigent
+        The server-owned session cap is always refused. Other
+        keys with no ``LabelDef`` are set freely (omnigent
         parity — "unschema'd labels set freely"). The engine
         applies the filtered dict in a single UPSERT through
         the store so either every surviving write lands or
@@ -521,6 +554,7 @@ class PolicyEngine:
             cache on this engine and the persistent row in
             ``conversation_labels`` in one UPSERT transaction.
         """
+        reject_level_cap_labels(set_labels)
         if not set_labels:
             return
         filtered = self._filter_schema_valid(set_labels)
@@ -529,7 +563,7 @@ class PolicyEngine:
         self._store.set_labels(self._conversation_id, filtered)
         self._labels.update(filtered)
 
-    def apply_state_updates(self, updates: list[StateUpdate]) -> None:
+    def apply_state_updates(self, updates: list[StateUpdate], *, approved: bool = False) -> None:
         """
         Apply structured :class:`StateUpdate` operations to the
         hot session-state cache and persist the result.
@@ -546,11 +580,22 @@ class PolicyEngine:
         persisted to the conversation store so session state
         survives across turns.
 
+        :param approved: True only after an ASK has received human approval.
         :param updates: Ordered list of :class:`StateUpdate`
             operations, e.g.
             ``[StateUpdate(key="call_count", action=StateUpdateAction.INCREMENT, value=1)]``.
             Empty list returns immediately.
         """
+        # Validate the entire batch before writing any state or approval store.
+        for op in updates:
+            if not isinstance(op.key, str):
+                raise TypeError("Policy state keys must be strings")
+            if (
+                is_reserved_state_key(op.key)
+                and op.key not in AUTOMATIC_RUNTIME_STATE_KEYS
+                and not approved
+            ):
+                raise ValueError("Reserved policy state requires an approved ASK")
         if not updates:
             return
         from omnigent.policies.schema import (
@@ -907,6 +952,24 @@ class PolicyEngine:
         """
         return replace(ctx, conversation_id=self._conversation_id)
 
+    def _inject_conversation_title(self, ctx: EvaluationContext) -> EvaluationContext:
+        """
+        Return a copy of *ctx* with ``conversation_title`` populated.
+
+        Injects the engine's own conversation title so function policy
+        callables can build human-readable, session-scoped identifiers
+        via ``event["context"]["conversation_title"]`` without the caller
+        having to thread it through every :class:``EvaluationContext`
+        it builds.
+
+        :param ctx: Original :class:``EvaluationContext`` from the
+            caller.
+        :returns: A new :class:``EvaluationContext`` with
+            ``conversation_title`` set to this engine's conversation
+            title.
+        """
+        return replace(ctx, conversation_title=self._conversation_title)
+
     def _filter_schema_valid(
         self,
         set_labels: dict[str, str],
@@ -1028,6 +1091,19 @@ def _apply_one(state: dict[str, Any], op: StateUpdate) -> None:
             existing.append(op.value)
 
 
+async def _run_write(write: Callable[[], None], run_writes: WriteRunner | None) -> None:
+    """
+    Run an evaluation's persistent writes inline, or through the caller's runner.
+
+    :param write: The evaluation's label and session-state writes, in order.
+    :param run_writes: The caller's runner, or ``None`` to run ``write`` inline.
+    """
+    if run_writes is None:
+        write()
+    else:
+        await run_writes(write)
+
+
 async def _dispatch_policy(
     policy: Policy,
     ctx: EvaluationContext,
@@ -1051,6 +1127,17 @@ async def _dispatch_policy(
     """
     try:
         result = await policy.evaluate(ctx, context)
+        for op in result.state_updates or []:
+            if not isinstance(op.key, str):
+                raise TypeError("Policy state keys must be strings")
+            if op.key in AUTOMATIC_RUNTIME_STATE_KEYS:
+                if (
+                    not isinstance(policy, FunctionPolicy)
+                    or op.key not in policy.runtime_state_keys
+                ):
+                    raise ValueError("Runtime counters require their builtin policy")
+            elif is_reserved_state_key(op.key) and result.action != PolicyAction.ASK:
+                raise ValueError("Reserved policy state requires an ASK")
     except Exception as exc:
         return PolicyResult(
             action=PolicyAction.DENY,
