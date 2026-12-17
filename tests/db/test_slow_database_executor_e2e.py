@@ -7,8 +7,10 @@ pool, so when statements slow down a burst of requests fills every thread and
 every other request's store call waits in the executor's queue, once per store
 call, while the event loop and the pool sit idle.
 
-The server is real and runs on MySQL or PostgreSQL (the dialect CI lanes). The
-test points it at a TCP proxy that holds every packet bound for the database
+The server is real and runs on MySQL or PostgreSQL (the dialect CI lanes), with
+``serving_capacity`` on, which turns on ``database_sized_executor``, and the poll
+single-flight off so every flood request reaches the database. The test points
+it at a TCP proxy that holds every packet bound for the database
 for 100 ms, as a slow or distant database would. It measures ``GET /v1/hosts``
 (one store call) alone, then while 96 clients loop on ``GET /v1/sessions``. The
 hosts list must stay within 2x its unloaded latency: on a 32-thread executor it
@@ -173,6 +175,10 @@ def test_slow_database_does_not_queue_unrelated_requests_for_a_thread(
                 tmp_path / "stack",
                 database_uri=proxied_uri,
                 server_cwd=_REPO,
+                server_env={
+                    "OMNIGENT_FEATURES": "serving_capacity",
+                    "OMNIGENT_POLL_SINGLE_FLIGHT": "0",
+                },
                 server_args=["--no-open"],
             ) as stack,
             rest_probe(stack.base_url, "/v1/hosts") as list_hosts,

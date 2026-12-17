@@ -99,6 +99,7 @@ class Feature(StrEnum):
     GITHUB_ETAG_READS = "github_etag_reads"
     HOST_SAVED_INPUT_SCAN = "host_saved_input_scan"
     SERVING_CAPACITY = "serving_capacity"
+    DATABASE_SIZED_EXECUTOR = "database_sized_executor"
     SAVED_MESSAGE_DELIVERY = "saved_message_delivery"
     TRANSIENT_ERROR_RETRIES = "transient_error_retries"
     SCHEDULED_RUN_SANDBOX_CLEANUP = "scheduled_run_sandbox_cleanup"
@@ -214,6 +215,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="server",
         review_by_release="0.32.0",
+        frontend_visible=False,
+        follows=Feature.SERVING_CAPACITY,
+    ),
+    FeatureDefinition(
+        feature=Feature.DATABASE_SIZED_EXECUTOR,
+        description=(
+            "Run store calls on a default executor sized to the database pool, so a slow "
+            "database can't hold every one of Python's 32 threads"
+        ),
+        owner="server",
+        review_by_release="0.33.0",
         frontend_visible=False,
         follows=Feature.SERVING_CAPACITY,
     ),
@@ -872,6 +884,30 @@ def github_etag_reads_stamp() -> bool | None:
     except Exception:  # off is the safe side: it adds no calls
         _logger.warning("Couldn't read github_etag_reads; stamping off", exc_info=True)
         return False
+
+
+def database_sized_executor_enabled() -> bool:
+    """
+    Whether ``database_sized_executor`` is on right now, read on every default-executor job.
+    Off outside a server; a failing provider is off, the flag's default.
+    """
+    current = _serving_feature_flags
+    if current is None:
+        return False
+    try:
+        return current().enabled(Feature.DATABASE_SIZED_EXECUTOR)
+    except Exception:  # off keeps Python's default executor
+        # Read on every job, so log only the first failure.
+        global _database_sized_executor_failure_logged
+        if not _database_sized_executor_failure_logged:
+            _database_sized_executor_failure_logged = True
+            _logger.warning(
+                "Couldn't read database_sized_executor; using the default", exc_info=True
+            )
+        return False
+
+
+_database_sized_executor_failure_logged = False
 
 
 def deployment_gate_enabled(gate: DeploymentGate, name: str) -> bool:
