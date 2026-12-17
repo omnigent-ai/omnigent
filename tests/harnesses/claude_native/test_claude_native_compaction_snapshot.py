@@ -24,6 +24,7 @@ from omnigent.harnesses.claude_native.bridge import (
 from omnigent.harnesses.claude_native.compaction_snapshot import (
     compaction_summary_boundary,
     read_transcript_records,
+    with_invoked_skills,
 )
 from omnigent.harnesses.claude_native.forwarder import (
     _CompactionSnapshotError,
@@ -340,6 +341,40 @@ def test_skills_reattached_after_compaction_survive_save_and_resume(
     assert resumed[0]["compactMetadata"]["preTokens"] == 0
     assert [record["uuid"] for record in resumed].index(attachment["uuid"]) == len(kept) + 2
     assert all(record["parentUuid"] == parent["uuid"] for parent, record in pairwise(resumed))
+
+
+def test_skills_attachment_without_rendered_text_replays_the_skill_body() -> None:
+    record = _invoked_skills("skills", "summary", "role skill body")
+    del record["rendered"]
+    summary = ("summary", {"type": "message", "role": "user", "content": "summary"})
+
+    snapshot = with_invoked_skills(
+        {"skills": record}, [summary], summary_uuid="summary", retained=set()
+    )
+
+    assert snapshot == [
+        summary,
+        (
+            "skills",
+            {
+                "type": "message",
+                "role": "user",
+                "content": "role skill body",
+                "claude_attachment": record["attachment"],
+            },
+        ),
+    ]
+
+
+def test_skills_of_a_later_compaction_are_not_carried_into_an_earlier_one() -> None:
+    by_uuid = {entry["uuid"]: entry for entry in _transcript() + _second_compaction()}
+    by_uuid["boundary-2"]["parentUuid"] = "recent"
+    by_uuid["skills-2"] = _invoked_skills("skills-2", "summary-2", "later skill body")
+    snapshot = [("summary", {"type": "message", "role": "user", "content": "summary"})]
+
+    assert (
+        with_invoked_skills(by_uuid, snapshot, summary_uuid="summary", retained=set()) == snapshot
+    )
 
 
 def test_skills_of_an_earlier_compaction_are_not_carried_into_a_later_one(

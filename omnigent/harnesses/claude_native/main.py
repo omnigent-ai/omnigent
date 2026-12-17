@@ -6698,10 +6698,8 @@ def _claude_transcript_records_from_session_items(
                         "timestamp": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.000Z"),
                         "uuid": boundary_uuid,
                         "level": "info",
-                        # Claude scans every compact_boundary and destructures
-                        # compactMetadata; a missing object crashes /compact
-                        # (and auto-compact) on resume. token_count is the
-                        # post-compaction summary size; the earlier size is unknown.
+                        # Claude destructures compactMetadata on every boundary; a missing one
+                        # crashes /compact on resume. postTokens is the summary size.
                         "compactMetadata": {
                             "trigger": "auto",
                             "preTokens": 0,

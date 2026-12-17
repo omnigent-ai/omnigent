@@ -4,7 +4,8 @@ A compaction writes a ``compact_boundary`` system record and an ``isCompactSumma
 user record. The boundary's ``compactMetadata`` can also name recent records Claude
 kept outside the summary, and an ``invoked_skills`` attachment after the summary
 carries the skills invoked before it. The live forwarder and the session importer
-both build the post-compaction context from these records.
+both build the post-compaction context from these records; only the forwarder adds
+the skills.
 """
 
 from __future__ import annotations
@@ -257,8 +258,10 @@ def with_invoked_skills(
             ancestors.add(parent_uuid)
             if parent_uuid in compaction:
                 break
-            parent = records.get(parent_uuid)
-            parent_uuid = parent.get("parentUuid") if parent else None
+            parent = records.get(parent_uuid) or {}
+            if parent.get("isCompactSummary") or parent.get("subtype") == "compact_boundary":
+                break
+            parent_uuid = parent.get("parentUuid")
         if not ancestors & compaction:
             continue
         position = 1 + max(
