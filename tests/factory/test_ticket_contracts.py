@@ -86,9 +86,17 @@ def test_approval_edit_locks_accounts_first_and_rolls_back_state_with_content(
     assert len(store.list_events_of_kind(project, ticket.id, "approval_state").items) == 1
 
 
-def test_legacy_approval_predicate_skips_state_read(store: Any, project: str, ticket: Any) -> None:
+@pytest.mark.parametrize("read_ask", [True, False])
+def test_legacy_approval_predicate_skips_state_read(
+    store: Any, project: str, ticket: Any, read_ask: bool
+) -> None:
+    raised = store.append_event(
+        project, ticket.id, kind="ask", payload={"question": "Review?"}, actor=ACTOR
+    )
+
     def edit(session: Any, locked: Any, current: Any, state: Any, ask: Any) -> Any:
         assert locked.id == project and state is None
+        assert (ask.id if ask is not None else None) == (raised.id if read_ask else None)
         return ticket_store.TicketChange(title="Legacy edit")
 
     with queries(store) as statements:
@@ -98,12 +106,13 @@ def test_legacy_approval_predicate_skips_state_read(store: Any, project: str, ti
             actor=ACTOR,
             lock_project=True,
             approval_enabled=lambda _project: False,
+            read_ask=read_ask,
             edit_approval=edit,
         )
     kind_reads = [
         statement for statement in statements if "project_ticket_events.kind" in str(statement)
     ]
-    assert len(kind_reads) == 1  # Latest ask only; no approval-state read.
+    assert len(kind_reads) == int(read_ask)  # Optional ask only; no approval-state read.
     assert store.get_ticket(project, ticket.id).title == "Legacy edit"
 
 
