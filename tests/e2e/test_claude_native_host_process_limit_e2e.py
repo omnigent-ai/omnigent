@@ -47,6 +47,7 @@ from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec, TerminalEnvSpe
 from omnigent.runner import create_runner_app
 from omnigent.runner.resource_registry import SessionResourceRegistry
 from omnigent.terminals import TerminalRegistry
+from tests._helpers.polling import poll_until_async
 
 # The stdlib resource module is POSIX-only; skip the whole module where it is absent.
 resource = pytest.importorskip("resource", reason="requires POSIX process limits")
@@ -136,9 +137,9 @@ async def _claude_session(
             )
             terminal = terminals.get(session_id, "claude", "main")
             assert terminal is not None
-            async with asyncio.timeout(_TIMEOUT_S):
-                while "ready" not in (terminal.last_pane_text() or ""):
-                    await asyncio.sleep(0.05)
+            await poll_until_async(
+                lambda: "ready" in (terminal.last_pane_text() or ""), timeout_s=_TIMEOUT_S
+            )
             yield events, terminal, go
         finally:
             await resources.cleanup_session(session_id)

@@ -190,7 +190,6 @@ _PROCESS_LIMIT_MARKERS = (
     "can't start new thread",
     "cannot fork",
     "fork: retry",
-    "pthread_create",
 )
 
 HOST_PROCESS_LIMIT = FailureDiagnosis(

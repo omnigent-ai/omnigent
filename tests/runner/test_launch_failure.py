@@ -275,7 +275,7 @@ _PROCESS_LIMIT_OUTPUT = (
     [
         _PROCESS_LIMIT_OUTPUT,
         "RuntimeError: can't start new thread",
-        "bash: fork: retry: Resource temporarily unavailable",
+        "bash: fork: retry: try again",
         "sh: 1: Cannot fork",
     ],
 )
@@ -291,6 +291,18 @@ def test_host_process_limit_output_matches_any_crash_status(exit_status: int | N
         command="claude", exit_status=exit_status, output=_PROCESS_LIMIT_OUTPUT
     )
     assert diagnosis == HOST_PROCESS_LIMIT
+
+
+def test_thread_creation_denied_by_permissions_is_not_a_process_limit() -> None:
+    diagnosis = classify_terminal_failure(
+        command="claude",
+        exit_status=None,
+        output="pthread_create: Operation not permitted",
+        exit_signal="SIGABRT",
+    )
+    assert diagnosis is not None
+    assert diagnosis.title == "The agent CLI crashed"
+    assert diagnosis.category is ErrorCategory.RUNNER
 
 
 def test_classifies_host_process_limit_from_the_runners_own_refusal() -> None:
