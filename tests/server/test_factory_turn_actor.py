@@ -424,10 +424,8 @@ async def test_factory_turn_actor_uses_only_the_active_opening_input(
             "X-Omnigent-Session-Id": session_id,
             "X-Omnigent-Turn-Id": turn_id,
             "X-Omnigent-Turn-Item-Id": item_id,
-            "X-Omnigent-Turn-Actor": BOB,
+            "X-Omnigent-Turn-Actor": "carol@example.com",
         }
-        if case == "foreign-session":
-            headers["X-Omnigent-Turn-Session-Id"] = foreign.id
         if case in {"missing-turn-header", "no-headers"}:
             headers.pop("X-Omnigent-Turn-Id")
         if case in {"missing-item-header", "no-headers"}:
@@ -484,7 +482,9 @@ async def test_factory_turn_actor_uses_only_the_active_opening_input(
             ticket = json.loads(result["content"][0]["text"])
             failed, events = await _call(client, agent, "ticket_events", ticket_id=ticket["id"])
             assert not failed, events
-            assert events["data"][0]["user_id"] == (
+            credited_actor = events["data"][0]["user_id"]
+            assert credited_actor != headers["X-Omnigent-Turn-Actor"]
+            assert credited_actor == (
                 opener_author
                 if case
                 in {

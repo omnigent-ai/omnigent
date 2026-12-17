@@ -1649,11 +1649,16 @@ async def _reset_state(client: httpx.AsyncClient, session_id: str) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("transport", ["registry", "http"])
-@pytest.mark.parametrize("fail_once", [False, True])
+@pytest.mark.parametrize(
+    ("fail_once", "opening_id"),
+    [(False, "a" * 32), (True, "a" * 32), (False, None)],
+    ids=["available", "retry-discovery", "no-headers"],
+)
 async def test_native_relay_discovers_session_mcp_tools_through_gateway(
     tmp_path: Path,
     transport: Literal["registry", "http"],
     fail_once: bool,
+    opening_id: str | None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Native relays recover discovery on turns and withdraw tools on agent changes."""
@@ -1759,15 +1764,15 @@ async def test_native_relay_discovers_session_mcp_tools_through_gateway(
                         "type": "message",
                         "role": "user",
                         "agent_id": "with-mcp",
-                        "persisted_item_id": "a" * 32,
+                        "persisted_item_id": opening_id,
                         "content": [{"type": "input_text", "text": "Try again"}],
                     },
                 )
                 assert response.status_code == 202, response.text
                 await asyncio.wait_for(turn_finished.wait(), timeout=5.0)
                 [headers] = tool_headers
-                assert headers["X-Omnigent-Turn-Id"] == "resp_1"
-                assert headers["X-Omnigent-Turn-Item-Id"] == "a" * 32
+                assert headers.get("X-Omnigent-Turn-Id") == ("resp_1" if opening_id else None)
+                assert headers.get("X-Omnigent-Turn-Item-Id") == opening_id
                 assert headers.get("X-Omnigent-Session-Id") == (
                     session_id if transport == "registry" else None
                 )
