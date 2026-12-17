@@ -479,7 +479,11 @@ describe("Factory files", () => {
         );
       }
       const client = mount(<Surface />, undefined, origin ? ["/"] : ["/?artifact=file"]);
-      if (origin) fireEvent.click(await screen.findByRole("button", { name: /Design notes/ }));
+      if (origin) {
+        const open = await screen.findByRole("button", { name: /Design notes/ });
+        expect(screen.queryByRole("button", { name: /^Delete / })).toBeNull();
+        fireEvent.click(open);
+      }
       await screen.findByRole("heading", { name: "Design notes" });
       if (source === "video")
         await waitFor(() => expect(document.querySelector("video")).not.toBeNull());
@@ -884,6 +888,51 @@ describe("Factory files", () => {
       await waitFor(() => expect(screen.getByTestId("url")).toHaveTextContent("artifact=other"));
     },
   );
+
+  it("confirms a file row deletion and keeps the row after a refusal", async () => {
+    const state = await serve();
+    const filename = `résumé-${"a".repeat(160)}-設計.md`;
+    Object.assign(state.file, { filename, title: "" });
+    state.onRequest = ({ method }) =>
+      method === "DELETE"
+        ? json({ error: { code: "forbidden", message: "File is protected" } }, 403)
+        : undefined;
+    mount(<ProjectFilesView projectId="project" projectName="Example" canEdit level={2} />);
+    const remove = await screen.findByRole("button", { name: `Delete ${filename}` });
+    screen.getByTitle(filename).focus();
+    await userEvent.tab();
+    expect(remove).toHaveFocus();
+    await userEvent.keyboard("{Enter}");
+    expect(screen.getByRole("dialog")).toHaveAccessibleDescription(
+      `${filename} will be permanently deleted. This cannot be undone.`,
+    );
+    expect(writes(state)).toEqual([]);
+    click("Delete permanently");
+    expect(await screen.findByRole("alert")).toHaveTextContent("File is protected");
+    click("Cancel");
+    await waitFor(() => expect(remove).toHaveFocus());
+    state.onRequest = undefined;
+    fireEvent.click(remove);
+    click("Delete permanently");
+    await screen.findByText("No files loaded in this folder.");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(remove).not.toBeInTheDocument();
+  });
+
+  it("closes a hosted file opened while its row deletion was pending", async () => {
+    const state = await serve();
+    const finish = holdRequest(state, "DELETE");
+    const client = mount(
+      <ProjectFilesView projectId="project" projectName="Example" canEdit level={2} />,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Delete notes.md" }));
+    click("Delete permanently");
+    cleanup();
+    mount(<ProjectFileViewerHost projectId="project" level={2} />, client, ["/?artifact=file"]);
+    await screen.findByRole("heading", { name: "Design notes" });
+    await act(async () => finish());
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
 
   it("holds pending deletion through Escape and removes the hosted artifact URL only after closing", async () => {
     const state = await serve();
