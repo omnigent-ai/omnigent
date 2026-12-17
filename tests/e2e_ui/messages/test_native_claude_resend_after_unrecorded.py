@@ -119,7 +119,6 @@ def _write_probe_hook(workspace: Path) -> None:
     )
 
 
-@pytest.mark.nightly
 @pytest.mark.timeout(600)
 def test_resend_of_unrecorded_message_is_not_reported_lost(
     request: pytest.FixtureRequest,
