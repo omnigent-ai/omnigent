@@ -317,10 +317,12 @@ class TunnelDiagnostics:
         A sampler that advanced meanwhile has resumed, so the frames may show
         post-stall code (such as the report itself) rather than the blocker.
         """
+        observed_at = self._clock()
         stack = _frame_summary(loop_thread_id)
         if stack is None or self._loop_due_at != due_at:
             return False
-        self._stall_capture = (stack, self._clock())
+        # Age from the observation, so a late publish can't look like a newer stall's.
+        self._stall_capture = (stack, observed_at)
         return True
 
     def _maybe_report(self, now: float) -> None:

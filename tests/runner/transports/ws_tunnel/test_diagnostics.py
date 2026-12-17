@@ -419,3 +419,19 @@ async def test_watchdog_start_failure_leaves_the_tunnel_monitored(
     async with diagnostics.monitoring(lambda: None, watch_stalls=True):
         assert len(asyncio.all_tasks() - tasks_before) == 1
     assert asyncio.all_tasks() == tasks_before
+
+
+def test_late_published_capture_is_not_attributed_to_a_later_stall() -> None:
+    """A capture is aged from when its frames were read, not when it was stored."""
+    readings = iter([103.0])
+    diagnostics = TunnelDiagnostics(clock=lambda: next(readings, 112.0))
+    diagnostics._loop_due_at = 100.0
+    # Frames read at 103 during the stall; any later clock read is at 112.
+    assert diagnostics._capture_stall(threading.get_ident(), 100.0)
+    # The sampler resumed at 104 and its next sample, due at 109, is 3 s late.
+    diagnostics._loop_lag.observe(4.0, 104.0)
+    diagnostics._loop_due_at = 109.0
+    snapshot = diagnostics.snapshot()
+    assert snapshot["loop_stall_stack"] is not None
+    assert snapshot["loop_stall_stack_age_s"] == 9.0
+    assert stall_stack_for_lag(snapshot) is None
