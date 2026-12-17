@@ -378,6 +378,13 @@ const APP_BINDINGS = {
     rowLabel: (context) =>
       context.alwaysSteer ? "Queue message until the agent finishes" : undefined,
   },
+  "composer.interruptAndSend": {
+    handler: COMPOSER_KEYS,
+    group: "chats",
+    label: "Interrupt the agent and send now",
+    chords: () => [{ mod: true, alt: true, key: "Enter" }],
+    shownWhen: (context) => !context.preventsKeyboardSubmit,
+  },
   "composer.newLine": {
     handler: COMPOSER_KEYS,
     group: "chats",
@@ -481,6 +488,13 @@ const APP_BINDINGS = {
     group: "chats",
     label: "Stop response",
     chords: () => [{ key: "Escape" }],
+  },
+  // Literal Control on macOS too, as Claude Code's terminal reads it.
+  "response.runInBackground": {
+    handler: elsewhere("The composer's Ctrl+B while a Claude Code native task runs."),
+    group: "chats",
+    label: "Run task in background",
+    chords: () => [{ ctrl: true, key: "b" }],
   },
   "message.previous": {
     handler: app("hooks/useMessageNavHotkeys.ts"),

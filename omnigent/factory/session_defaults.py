@@ -63,9 +63,10 @@ def _validate_model(
     model: str | None,
     *,
     harness_override: str | None = None,
-) -> None:
+) -> str | None:
+    """Validate *model* for the agent and return the agent's harness, or None."""
     if agent is None or factory.agent_cache is None:
-        return
+        return None
     try:
         spec = factory.agent_cache.load_spec(
             agent.id, agent.bundle_location, expand_env=agent.operator_authored
@@ -80,6 +81,7 @@ def _validate_model(
     )
     if harness == "acp":
         validate_acp_spec_models(spec, model, harness_override)
+    return harness
 
 
 def _view(request: Request, factory: FactoryRuntime, caller: FactoryCaller) -> dict[str, Any]:
@@ -99,6 +101,9 @@ def _view(request: Request, factory: FactoryRuntime, caller: FactoryCaller) -> d
                 unavailable["host"] = "The owner's host is offline. Ask the owner to change it."
     agent = _agent(factory, project)
     agent_name = None
+    # Names the agent's harness, so a Manager who can't list the owner's agent still
+    # sees its model and effort choices.
+    harness = None
     if result["agent_id"]:
         agent_name = "The owner's agent"
         if agent is None or not usable_by_identities(agent, project):
@@ -107,7 +112,7 @@ def _view(request: Request, factory: FactoryRuntime, caller: FactoryCaller) -> d
             if agent.operator_authored or agent.created_by == caller.user_id:
                 agent_name = agent.name
             try:
-                _validate_model(factory, agent, result["model"])
+                harness = _validate_model(factory, agent, result["model"])
             except (OmnigentError, ValueError, OSError):
                 unavailable["model"] = (
                     "The saved model cannot be verified for the owner's agent. "
@@ -117,6 +122,7 @@ def _view(request: Request, factory: FactoryRuntime, caller: FactoryCaller) -> d
         **result,
         "host_name": host_name,
         "agent_name": agent_name,
+        "harness": harness,
         "unavailable": unavailable,
         "can_edit": ["model", "effort"] if caller.source_session_id is None else [],
     }

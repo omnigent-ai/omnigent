@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import gzip
 import io
+import random
 import tarfile
+import zlib
 from pathlib import Path
 
 import pytest
@@ -36,6 +39,65 @@ def test_extract_valid_tarball(tmp_path: Path, dest: Path) -> None:
     assert result == dest
     assert (dest / "config.yaml").exists()
     assert yaml.safe_load((dest / "config.yaml").read_text())["name"] == "test"
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "truncated-gzip-open",
+        "truncated-gzip-body",
+        "corrupt-member-header",
+        "bad-gzip-trailer-crc",
+        "corrupt-deflate-stream",
+    ],
+)
+def test_extract_wraps_archive_read_errors(tmp_path: Path, dest: Path, damage: str) -> None:
+    tar_path = _create_tar(
+        tmp_path,
+        {"config.yaml": b"spec_version: 1", "payload.bin": random.Random(0).randbytes(200_000)},
+    )
+    compressed = tar_path.read_bytes()
+    if damage == "truncated-gzip-open":
+        damaged = compressed[:5]
+        expected_cause = EOFError
+    elif damage == "truncated-gzip-body":
+        damaged = compressed[: len(compressed) // 2]
+        expected_cause = EOFError
+    elif damage == "bad-gzip-trailer-crc":
+        # End after the payload so iteration reads through the gzip trailer.
+        damaged_gzip = bytearray(gzip.compress(gzip.decompress(compressed)[: 1536 + 200_000]))
+        damaged_gzip[-8] ^= 0xFF
+        damaged = bytes(damaged_gzip)
+        expected_cause = gzip.BadGzipFile
+    elif damage == "corrupt-deflate-stream":
+        # Follow a non-final stored deflate block with a reserved block type.
+        damaged_gzip = bytearray(
+            gzip.compress(gzip.decompress(compressed)[:32768], compresslevel=0)
+        )
+        damaged_gzip[10] &= 0xFE
+        damaged = bytes(damaged_gzip[:-8]) + b"\x07"
+        expected_cause = zlib.error
+    else:
+        raw = bytearray(gzip.decompress(compressed))
+        # A bad header after GNU metadata raises during member iteration.
+        extended_header = tarfile.TarInfo("././@LongLink")
+        extended_header.type = tarfile.GNUTYPE_LONGNAME
+        raw[1024] ^= 0xFF
+        damaged = bytes(raw[:1024]) + extended_header.tobuf() + bytes(raw[1024:])
+        expected_cause = tarfile.ReadError
+    tar_path.write_bytes(damaged)
+    if damage == "truncated-gzip-open":
+        with pytest.raises(EOFError), tarfile.open(tar_path, "r:*"):
+            pass
+    else:
+        # Opening succeeds; the failure happens during iteration or extraction.
+        with tarfile.open(tar_path, "r:*") as archive:
+            assert archive.next().name == "config.yaml"
+
+    with pytest.raises(ExtractionError, match=r"bundle\.tar\.gz") as caught:
+        extract_safe(tar_path, dest)
+    assert isinstance(caught.value.__cause__, expected_cause)
+    assert "spec_version" not in str(caught.value)
 
 
 def test_extract_nested_files(tmp_path: Path, dest: Path) -> None:

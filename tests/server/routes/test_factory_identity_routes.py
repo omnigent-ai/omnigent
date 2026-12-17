@@ -30,10 +30,11 @@ from omnigent.factory.identity_store import (
     SqlAlchemyProjectIdentityStore,
 )
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.ticket_store import (
-    NOTIFICATION_DIGEST_PENDING,
     NOTIFICATION_PENDING,
     NOTIFICATION_QUEUED,
+    NOTIFICATION_SKIPPED,
 )
 from omnigent.host.frames import (
     HOST_CAPABILITIES,
@@ -41,6 +42,7 @@ from omnigent.host.frames import (
     HostHelloFrame,
     HostLaunchRunnerFrame,
     HostRemoveWorktreeFrame,
+    HostRunnerStatusFrame,
     HostStatFrame,
     HostStopRunnerFrame,
     decode_host_frame,
@@ -110,6 +112,7 @@ MANAGER_OVERRIDES: dict[str, Any] = {
     "effort": "low",
     "cost_control": {"max_usd": 5},
     "subagent_routing": {"default": "m1"},
+    "auto_compact_window": 180_000,
 }
 
 
@@ -244,7 +247,7 @@ async def test_a_rename_keeps_the_id_and_names_stay_unique(
     assert "project-specific instructions" in oversized.json()["error"]["message"]
 
 
-async def test_agents_edit_only_what_an_agent_made_and_never_act_for_the_owner_in_person(
+async def test_agents_edit_unprotected_roles_and_never_act_for_the_owner_in_person(
     board: Any, db_uri: str
 ) -> None:
     client, _, project_id = board
@@ -258,13 +261,17 @@ async def test_agents_edit_only_what_an_agent_made_and_never_act_for_the_owner_i
         _url(project_id, f"/{helper['id']}"), json={"instructions": "Help."}, headers=agent
     )
     assert edited.status_code == 200, edited.text
+    # A role a person created is the agent's to edit too, unless it's protected.
+    edited = await client.patch(
+        _url(project_id, f"/{owners}"), json={"instructions": "Review."}, headers=agent
+    )
+    assert edited.status_code == 200 and edited.json()["instructions"] == "Review.", edited.text
     # The charter and owner-only overrides refuse a verified agent and an unnamed one.
     token_only = _token_only(ALICE)
     picked = {"name": "Picked", "session_overrides": {"harness": "codex"}}
     spoofed = {**AS_ALICE, ORCHESTRATION_SOURCE_HEADER: uuid.uuid4().hex}
     for headers in (agent, token_only):
         for suffix, payload in (
-            (f"/{owners}", {"instructions": "x"}),
             (f"/{LEAD}", {"instructions": "x"}),
             (f"/{helper['id']}", {"session_overrides": {"permission_mode": "plan"}}),
         ):
@@ -357,8 +364,8 @@ async def test_managers_in_person_edit_the_lead_router_and_reviewer(
             )
             assert owned.status_code == 200, (identity_id, edit, owned.text)
 
-    # Any other identity keeps the usual levels: a Manager edits every field, an agent
-    # the identities agents made, and owner-only overrides stay the owner's.
+    # Any other identity keeps the usual levels: a Manager and an agent edit its name and
+    # instructions, and owner-only overrides stay the owner's.
     for headers, name in ((AS_BOB, "Plain by Bob"), (agent, "Plain by an agent")):
         for edit in _edits(name):
             edited = await client.patch(_url(project_id, f"/{plain}"), json=edit, headers=headers)
@@ -445,16 +452,16 @@ async def test_retired_identities_start_no_sessions_and_the_router_has_a_default
     assert pages.json()["next_cursor"] and pages.json()["router_identity_id"] == LEAD
 
 
-async def test_only_the_owner_in_person_chooses_the_reviewer(board: Any, db_uri: str) -> None:
+async def test_an_owner_or_manager_in_person_chooses_the_reviewer(board: Any, db_uri: str) -> None:
     client, _app, project_id = board
     url = f"/v1/projects/{project_id}/factory/reviewer"
     checker = await _create(client, project_id, "Checker")
     other = await _create(client, project_id, "Other")
     _share(db_uri, project_id, LEVEL_MANAGE)
-    for headers in (AS_BOB, _from_agent(db_uri, ALICE), _token_only(ALICE)):
+    for headers in (_from_agent(db_uri, ALICE), _token_only(ALICE)):
         refused = await client.put(url, json={"identity_id": checker}, headers=headers)
         assert refused.status_code == 403, refused.text
-    chosen = await client.put(url, json={"identity_id": checker}, headers=AS_ALICE)
+    chosen = await client.put(url, json={"identity_id": checker}, headers=AS_BOB)
     assert chosen.status_code == 200
     assert chosen.json() == {
         "object": "project.reviewer",
@@ -545,7 +552,7 @@ async def test_reviewer_repair_restores_review_relay_and_approval_authority(
     await worker.run_pass()
     move_event = app.state.factory.tickets.latest_event(project_id, ticket_id, "updated")
     assert move_event is not None
-    assert move_event.notification_state == NOTIFICATION_DIGEST_PENDING
+    assert move_event.notification_state == NOTIFICATION_SKIPPED
     assert delivered == []
 
     verdict = await client.post(
@@ -555,7 +562,7 @@ async def test_reviewer_repair_restores_review_relay_and_approval_authority(
     await worker.run_pass()
     verdict_event = app.state.factory.tickets.latest_event(project_id, ticket_id, "comment")
     assert verdict_event is not None
-    assert verdict_event.notification_state == NOTIFICATION_DIGEST_PENDING
+    assert verdict_event.notification_state == NOTIFICATION_SKIPPED
     refused = await client.patch(
         ticket_url,
         json={"add_labels": [{"key": "approved", "value": "a" * 40}]},
@@ -629,7 +636,7 @@ def _stored_reviewers(db_uri: str, project_id: str) -> object:
     return project_settings.factory_settings(project.config).get(REVIEWER_SETTING)
 
 
-async def test_the_owner_lists_up_to_five_current_identities_as_reviewers(
+async def test_an_owner_or_manager_lists_up_to_five_current_identities_as_reviewers(
     board: Any, db_uri: str
 ) -> None:
     client, _app, project_id = board
@@ -639,13 +646,17 @@ async def test_the_owner_lists_up_to_five_current_identities_as_reviewers(
         for n in range(REVIEWER_IDENTITY_MAX + 1)
     ]
     first, second = ids[:2]
-    _share(db_uri, project_id, LEVEL_MANAGE)
     both = {"identity_ids": [first, second]}
-    for headers in (AS_BOB, _from_agent(db_uri, ALICE), _token_only(ALICE)):
+    for level in (LEVEL_READ, LEVEL_EDIT):
+        _share(db_uri, project_id, level)
+        refused = await client.put(url, json=both, headers=AS_BOB)
+        assert refused.status_code == 403, refused.text
+    for headers in (_from_agent(db_uri, ALICE), _token_only(ALICE)):
         refused = await client.put(url, json=both, headers=headers)
         assert refused.status_code == 403, refused.text
     assert _stored_reviewers(db_uri, project_id) is None
-    chosen = await client.put(url, json=both, headers=AS_ALICE)
+    _share(db_uri, project_id, LEVEL_MANAGE)
+    chosen = await client.put(url, json=both, headers=AS_BOB)
     assert chosen.status_code == 200, chosen.text
     assert chosen.json() == {
         "object": "project.reviewer",
@@ -658,6 +669,14 @@ async def test_the_owner_lists_up_to_five_current_identities_as_reviewers(
     assert {entry["id"] for entry in listing["data"] if entry["reviewer"]} == {first, second}
     shown = await client.get(_url(project_id, f"/{second}"), headers=AS_BOB)
     assert shown.json()["reviewer"] is True
+    project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
+    assert project is not None
+    SqlProjectShareProvider(db_uri).revoke(project, BOB, actor=ALICE)
+    revoked = await client.put(url, json={"identity_ids": [first]}, headers=AS_BOB)
+    assert revoked.status_code == 404, revoked.text
+    assert (await client.get(_url(project_id), headers=AS_ALICE)).json()[
+        "reviewer_identity_ids"
+    ] == [first, second]
     # Each list is checked as a whole, and a refused one leaves the stored list alone.
     retired = await _create(client, project_id, "Retired")
     retire = {"reason": "Done"}
@@ -684,19 +703,18 @@ async def test_the_owner_lists_up_to_five_current_identities_as_reviewers(
     # A listed reviewer can't be retired until it's off the list.
     busy = await client.post(_url(project_id, f"/{second}/retire"), json=retire, headers=AS_ALICE)
     assert busy.status_code == 409, busy.text
-    # The settings store keeps both settings the owner's, whoever calls it.
-    for changes in (
-        {REVIEWER_SETTING: second},
-        {EXTRA_REVIEWERS_SETTING: {"first": first, "ids": [ids[2]]}},
-    ):
-        with pytest.raises(OmnigentError) as forbidden:
-            SqlAlchemyFactorySettingsStore(db_uri).update(
-                project_id,
-                actor_user_id=BOB,
-                actor_level=LEVEL_MANAGE,
-                changes=changes,
-            )
-        assert forbidden.value.code == ErrorCode.FORBIDDEN
+    # The locked settings write applies the same narrow Manager rule as the route.
+    _share(db_uri, project_id, LEVEL_MANAGE)
+    managed = SqlAlchemyFactorySettingsStore(db_uri).update(
+        project_id,
+        actor_user_id=BOB,
+        actor_level=LEVEL_MANAGE,
+        changes={
+            REVIEWER_SETTING: first,
+            EXTRA_REVIEWERS_SETTING: {"first": first, "ids": [ids[2]]},
+        },
+    )
+    assert managed is not None
     # An empty list leaves approving to the owner alone.
     cleared = await client.put(url, json={"identity_ids": []}, headers=AS_ALICE)
     assert cleared.json() == {
@@ -705,6 +723,52 @@ async def test_the_owner_lists_up_to_five_current_identities_as_reviewers(
         "identity_ids": [],
     }
     assert _stored_reviewers(db_uri, project_id) is None
+
+
+async def test_a_manager_keeps_reviewer_creation_eligibility_and_live_access(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, app, project_id = board
+    url = _reviewer_url(project_id)
+    person_created = await _create(client, project_id, "Person-created reviewer")
+    agent_headers = _from_agent(db_uri, ALICE)
+    created = await client.post(
+        _url(project_id), json={"name": "Agent-created reviewer"}, headers=agent_headers
+    )
+    assert created.status_code == 200, created.text
+    await _remove_creation_session(client, created.json())
+    agent_created = created.json()["id"]
+    _share(db_uri, project_id, LEVEL_MANAGE)
+
+    refused = await client.put(
+        url,
+        json={"identity_ids": [person_created, agent_created]},
+        headers=AS_BOB,
+    )
+    assert refused.status_code == 400, refused.text
+    assert "Extra reviewers must be identities created by a person" in refused.text
+    assert _stored_reviewers(db_uri, project_id) is None
+
+    chosen = await client.put(
+        url,
+        json={"identity_ids": [agent_created, person_created]},
+        headers=AS_BOB,
+    )
+    assert chosen.status_code == 200, chosen.text
+    assert chosen.json()["identity_ids"] == [agent_created, person_created]
+
+    project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
+    assert project is not None
+    original_update = app.state.factory.settings.update
+
+    def revoke_then_update(*args: Any, **kwargs: Any) -> Any:
+        SqlProjectShareProvider(db_uri).revoke(project, BOB, actor=ALICE)
+        return original_update(*args, **kwargs)
+
+    monkeypatch.setattr(app.state.factory.settings, "update", revoke_then_update)
+    revoked = await client.put(url, json={"identity_ids": [person_created]}, headers=AS_BOB)
+    assert revoked.status_code == 404, revoked.text
+    assert _stored_reviewers(db_uri, project_id) == agent_created
 
 
 async def test_a_single_stored_reviewer_reads_as_a_list_of_one(
@@ -864,6 +928,20 @@ async def test_the_service_rechecks_levels_for_callers_that_skip_the_routes(
         (FactoryCaller(None, project, LEVEL_MANAGE), identities.restore_identity),
         (agent_of_owner, identities.restore_identity),
         (agent_of_owner, identities.set_router),
+        (
+            FactoryCaller(
+                ALICE,
+                project,
+                LEVEL_MANAGE,
+                uuid.uuid4().hex,
+                level_cap=LEVEL_MANAGE,
+            ),
+            identities.set_reviewer,
+        ),
+        (
+            FactoryCaller(ALICE, project, LEVEL_MANAGE, level_cap=LEVEL_MANAGE),
+            identities.set_reviewer,
+        ),
     ):
         argument = {"name": "X"} if call is identities.create_identity else {}
         positional = () if argument else (LEAD,)
@@ -940,7 +1018,7 @@ async def test_a_manager_is_refused_each_launch_override_the_owner_sets(
 
 
 async def test_only_the_owner_and_the_owners_agents_see_owner_only_settings(
-    board: Any, db_uri: str, tmp_path: Path
+    board: Any, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Anyone but the owner and the owner's agents gets no owner-only overrides and no
     agent reference, whatever their level, from the routes and the tools alike, and no
@@ -972,13 +1050,10 @@ async def test_only_the_owner_and_the_owners_agents_see_owner_only_settings(
         _as(db_uri, session, turn_user)
         failed, page = await _call(client, session, "identity_list")
         assert not failed, page
+        assert next(item for item in page["data"] if item["id"] == owner_view["id"]) == owner_view
         return [
             single.json(),
-            *(
-                item
-                for item in (*listing.json()["data"], *page["data"])
-                if item["id"] == owner_view["id"]
-            ),
+            *(item for item in listing.json()["data"] if item["id"] == owner_view["id"]),
         ]
 
     for shown in await views(AS_ALICE, ALICE) + await views(_from_agent(db_uri, ALICE), ALICE):
@@ -1005,6 +1080,37 @@ async def test_only_the_owner_and_the_owners_agents_see_owner_only_settings(
     owned = (await client.get(url, headers=AS_ALICE)).json()
     assert owned["agent_id"] == agent_id
     assert owned["session_overrides"] == {**overrides, "model": "m2"}
+
+    local_headers = _from_agent(db_uri, ALICE)
+    local_headers.pop("X-Forwarded-Email")
+    monkeypatch.setenv("OMNIGENT_LOCAL_SINGLE_USER", "1")
+    local_app, _provider = _app(db_uri, tmp_path, "factory")
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=local_app), base_url="http://test"
+        ) as local_client:
+            local_project = await local_client.post("/v1/projects", json={"name": "Local"})
+            assert local_project.status_code == 200, local_project.text
+            local_project_id = local_project.json()["id"]
+            local_app.state.factory.settings.update(
+                local_project_id, actor_user_id="local", changes={"enabled": True}
+            )
+            project = SqlAlchemyProjectStore(db_uri).get(local_project_id, user_id="local")
+            assert project is not None
+            SqlProjectShareProvider(db_uri).grant(project, ALICE, LEVEL_READ, actor="local")
+            local_role = await local_client.post(
+                _url(local_project_id),
+                json={"name": "Helper", "session_overrides": {"workspace": "/work/local"}},
+            )
+            assert local_role.status_code == 200, local_role.text
+            assert local_role.json()["session_overrides"] == {"workspace": "/work/local"}
+            local_view = await local_client.get(
+                _url(local_project_id, f"/{local_role.json()['id']}"), headers=local_headers
+            )
+            assert local_view.status_code == 200, local_view.text
+            assert local_view.json()["session_overrides"] == {}
+    finally:
+        local_app.state.factory.close()
 
 
 async def test_a_manager_still_sets_model_effort_cost_control_and_subagent_routing(
@@ -1191,6 +1297,7 @@ async def _alice_host(
     removed_worktrees: list[Any] | None = None,
     cleanup_sessions: tuple[set[str], list[set[str]]] | None = None,
     received_frames: list[Any] | None = None,
+    unconfirmed_runner_status: str | None = None,
 ) -> AsyncIterator[tuple[str, list[Any]]]:
     """A connected host of Alice's that answers stats, worktree changes and launches.
 
@@ -1237,7 +1344,19 @@ async def _alice_host(
                     removed_worktrees.append(frame)
                 pending, reply = conn.pending_remove_worktrees, {"status": "ok", "error": None}
             elif isinstance(frame, HostStopRunnerFrame):
-                pending, reply = conn.pending_stops, {"status": "stopped", "error": None}
+                pending, reply = (
+                    conn.pending_stops,
+                    {
+                        "status": "stopped" if unconfirmed_runner_status is None else "failed",
+                        "error": None
+                        if unconfirmed_runner_status is None
+                        else "Runner not tracked",
+                    },
+                )
+            elif (
+                isinstance(frame, HostRunnerStatusFrame) and unconfirmed_runner_status is not None
+            ):
+                pending, reply = conn.pending_runner_status, {"status": unconfirmed_runner_status}
             elif isinstance(frame, HostLaunchRunnerFrame):
                 pending, reply = conn.pending_launches, {"status": "launched", "error": None}
             else:

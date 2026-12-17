@@ -8,6 +8,7 @@ the owner, so text that spells a wrapper tag in any form can't open a second blo
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import hashlib
 import uuid
 from collections.abc import Iterator
@@ -39,6 +40,7 @@ from omnigent.runner.session_init_protocol import (
     build_runner_session_init_payload,
 )
 from omnigent.server import session_instructions
+from omnigent.server.auth import LEVEL_EDIT
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
@@ -349,3 +351,150 @@ async def test_with_factory_off_an_init_carries_no_text_without_a_thread_or_a_re
     sent = await session_instructions.with_session_instructions(sent, session)
     envelope = sent[SESSION_INIT_PAYLOAD_KEY]
     assert isinstance(envelope, dict) and envelope["session_instructions"] == ""
+
+
+async def test_only_the_lead_is_offered_setup_project_and_only_while_beta_is_open(
+    db_uri: str,
+    runtime: FactoryRuntime,
+    flag: dict[str, bool],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project_id, plain_project_id = _project(db_uri), _project(db_uri, opted_in=False)
+    reviewer = SqlAlchemyProjectIdentityStore(db_uri).create_identity(
+        project_id, actor_user_id=None, name="Reviewer", instructions="Review every PR."
+    )
+    provider = FactoryInstructionsProvider(runtime)
+    monkeypatch.setattr(session_instructions, "_providers", [provider])
+
+    async def offered(session: Conversation) -> object:
+        session = dataclasses.replace(session, agent_id="agent_instr")
+        payload = build_runner_session_init_payload(session, server_version="1.0")
+        sent = await session_instructions.with_session_instructions(payload, session)
+        return sent[SESSION_INIT_PAYLOAD_KEY]["session_skills"]  # type: ignore[index]
+
+    lead = _session(project_id, LEAD_IDENTITY_UUID)
+    assert await offered(lead) == ["setup-project"]
+    assert await offered(_session(project_id, reviewer.id)) == []
+    assert await offered(_session(project_id)) == []
+    # The Lead's label on a project without Factory, or on a session in no project.
+    assert await offered(_session(plain_project_id, LEAD_IDENTITY_UUID)) == []
+    assert await offered(dataclasses.replace(lead, project_id=None)) == []
+
+    # Mandate proposals need beta storage, and the flag turns Factory off at once.
+    monkeypatch.setattr(runtime, "_beta_ready", lambda: False)
+    assert await offered(lead) == []
+    monkeypatch.setattr(runtime, "_beta_ready", None)
+    flag["on"] = False
+    assert await offered(lead) == []
+
+
+def test_a_cold_offer_check_reads_the_project_and_its_lead_once(
+    db_uri: str, runtime: FactoryRuntime
+) -> None:
+    """The skill menu asks with no cached gate, so its one check reads each row once."""
+    lead = _session(_project(db_uri), LEAD_IDENTITY_UUID)
+
+    with recorded_statements(db_uri) as statements:
+        offered = FactoryInstructionsProvider(runtime).current_skills(lead)
+
+    assert offered == {"setup-project"}
+    reads = [statement for statement in statements if not statement.startswith("PRAGMA")]
+    assert sum("FROM projects" in statement for statement in reads) == 1
+    assert sum("FROM project_identities" in statement for statement in reads) == 1
+
+
+HOME_SPACE_HEADING = "## Home space"
+
+
+def _home_space_provider(
+    runtime: FactoryRuntime, *, spaces_on: bool
+) -> FactoryInstructionsProvider:
+    return FactoryInstructionsProvider(runtime, spaces_on=lambda: spaces_on)
+
+
+def test_the_lead_is_offered_a_home_space_on_an_unshared_project_with_spaces_on(
+    db_uri: str, runtime: FactoryRuntime
+) -> None:
+    owner_id = "owner@example.test"
+    project_id = _project(db_uri, owner_id=owner_id)
+    lead = _session(project_id, LEAD_IDENTITY_UUID)
+    off = _home_space_provider(runtime, spaces_on=False).current_instructions(lead)
+    assert off is not None and HOME_SPACE_HEADING not in off
+
+    on = _home_space_provider(runtime, spaces_on=True).current_instructions(lead)
+    assert on is not None and on.count(HOME_SPACE_HEADING) == 1
+    assert 'overview", so you can tell it' in on and "ask the owner to link it" in on
+
+    runtime.settings.update(
+        project_id, actor_user_id=owner_id, changes={"home_space_id": "project-overview"}
+    )
+    linked = _home_space_provider(runtime, spaces_on=True).current_instructions(lead)
+    assert linked is not None and "`project-overview`" in linked
+    assert "Keep it current" in linked and 'overview", so you can tell it' not in linked
+
+
+def test_a_shared_project_gets_no_home_space_text_from_the_lead(
+    db_uri: str, runtime: FactoryRuntime
+) -> None:
+    owner_id = "owner@example.test"
+    project_id = _project(db_uri, owner_id=owner_id)
+    project = runtime.project(project_id)
+    assert project is not None
+    lead = _session(project_id, LEAD_IDENTITY_UUID)
+    provider = _home_space_provider(runtime, spaces_on=True)
+    assert HOME_SPACE_HEADING in (provider.current_instructions(lead) or "")
+
+    SqlProjectShareProvider(db_uri).grant(
+        project, "teammate@example.test", LEVEL_EDIT, actor=owner_id
+    )
+    shared = provider.current_instructions(lead) or ""
+    assert HOME_SPACE_HEADING not in shared and 'overview", so you can tell it' not in shared
+    assert LEAD_SKILL in shared
+
+
+def test_a_failed_sharing_read_leaves_out_only_the_home_space_section(
+    db_uri: str, runtime: FactoryRuntime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_id = _project(db_uri, owner_id="owner@example.test")
+    lead = _session(project_id, LEAD_IDENTITY_UUID)
+
+    def unavailable(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("grant store unavailable")
+
+    monkeypatch.setattr(runtime._access_provider, "grants", unavailable)
+    text = _home_space_provider(runtime, spaces_on=True).current_instructions(lead) or ""
+
+    # The mandate and the Lead's guidance still arrive; only the Home space offer is gone.
+    assert LEAD_SKILL in text and "Ship weekly." in text
+    assert HOME_SPACE_HEADING not in text
+
+
+def test_the_sharing_check_runs_only_for_the_lead_with_spaces_on(
+    db_uri: str, runtime: FactoryRuntime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owner_id = "owner@example.test"
+    project_id = _project(db_uri, owner_id=owner_id)
+    reviewer = SqlAlchemyProjectIdentityStore(db_uri).create_identity(
+        project_id, actor_user_id=owner_id, name="Reviewer", instructions="Review every PR."
+    )
+    calls: list[str] = []
+    real = runtime.project_has_other_editors
+
+    def counted(project: Any) -> bool:
+        calls.append(project.id)
+        return real(project)
+
+    monkeypatch.setattr(runtime, "project_has_other_editors", counted)
+    sessions = {
+        "lead": _session(project_id, LEAD_IDENTITY_UUID),
+        "reviewer": _session(project_id, reviewer.id),
+        "no role": _session(project_id),
+    }
+    provider = _home_space_provider(runtime, spaces_on=True)
+    for session in sessions.values():
+        provider.current_instructions(session)
+    assert calls == [project_id]
+
+    calls.clear()
+    _home_space_provider(runtime, spaces_on=False).current_instructions(sessions["lead"])
+    assert calls == []

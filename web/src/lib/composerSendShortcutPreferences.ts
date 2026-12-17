@@ -79,3 +79,13 @@ export function isComposerSteerAllKey(
   if (!hasMod) return false;
   return submitWithModEnter ? event.shiftKey === true : event.shiftKey !== true;
 }
+
+/** Mod+Alt+Enter, in both send modes: stop the running turn and send the draft first. */
+export function isComposerInterruptSendKey(
+  event: ComposerSendKeyEvent,
+  isMobile: boolean,
+): boolean {
+  if (isMobile || event.key !== "Enter" || event.isComposing || event.shiftKey) return false;
+  const hasMod = event.metaKey === true || event.ctrlKey === true;
+  return hasMod && event.altKey === true;
+}

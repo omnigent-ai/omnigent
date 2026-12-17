@@ -63,10 +63,10 @@ def authorize_person(
     target: Project,
     actor: dict[str, str] | None,
 ) -> str | None:
-    """The turn's person needs Editor on both projects through the access provider."""
+    """Use the source project's owner-scoped Editor grants, keeping requester attribution."""
     filed_for = filed_for_person(factory, source, actor)
     for project in (own, target):
-        project_access(factory, project.id, filed_for, min_level=LEVEL_EDIT)
+        project_access(factory, project.id, own.user_id, min_level=LEVEL_EDIT)
     return filed_for
 
 
@@ -165,7 +165,8 @@ def file_ticket(
 
     payload["source"]["request_id"] = reserve_admission(factory, own, target, source, filed_for)
     with tickets._store_errors():
-        ticket = factory.tickets.create_ticket(
+        # Keep the created event, so the intake route can push it.
+        ticket, recorded = factory.tickets.create_ticket_recording(
             target.id,
             title=title,
             description=description,
@@ -175,7 +176,7 @@ def file_ticket(
             payload=payload,
         )
     # Use the normal created-event path, with its saved author and delivery rules.
-    factory.ticket_events_written(ticket)
+    factory.ticket_events_written(ticket, recorded)
     redaction.log_stored_redactions(target.id, found)
     return {"object": "project.intake_ticket", "project_id": target.id, "id": ticket.id}
 

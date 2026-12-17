@@ -8,7 +8,6 @@ import { SERVER_INFO_OFFLINE_FALLBACK } from "@/lib/bootCapabilities";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { resetUiFeatureOverridesForTests, writeUiFeatureOverride } from "@/lib/uiFeatureOverrides";
 import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
-import { usePaneCorners } from "@/shell/useFloatingPanes";
 import { useTabsSidebar } from "@/shell/useTabsSidebar";
 
 vi.mock("@/hooks/useTouchClient", () => ({ useTouchClient: () => false }));
@@ -27,14 +26,13 @@ function readers(features: Record<string, boolean>) {
   return renderHook(
     () => ({
       tabsSidebar: useTabsSidebar(),
-      paneCorners: usePaneCorners(),
       pullRequestsV2: usePullRequestsV2(),
     }),
     { wrapper },
   ).result.current;
 }
 
-const ALL_OFF = { workspace_sidebar_v2: false, floating_panes: false, pull_requests_v2: false };
+const ALL_OFF = { workspace_sidebar_v2: false, pull_requests_v2: false };
 
 beforeEach(() => {
   localStorage.clear();
@@ -46,34 +44,16 @@ afterEach(() => {
 });
 
 describe("UI flag overrides where the flags are read", () => {
-  it("turns on the tabs sidebar with its floating panes on a server with both off", () => {
-    expect(readers(ALL_OFF)).toMatchObject({
-      tabsSidebar: false,
-      paneCorners: { available: false, floating: false },
-    });
+  it("turns on the tabs sidebar on a server with it off", () => {
+    expect(readers(ALL_OFF).tabsSidebar).toBe(false);
     writeUiFeatureOverride("workspace_sidebar_v2", true);
-    expect(readers(ALL_OFF)).toMatchObject({
-      tabsSidebar: true,
-      // Pane corners' Automatic now gives Floating panes, and a device choice can still opt out.
-      paneCorners: { available: true, policyFloating: true, floating: true },
-    });
+    expect(readers(ALL_OFF).tabsSidebar).toBe(true);
   });
 
-  it("keeps sharp corners where the server set floating panes off with the sidebar on", () => {
-    writeUiFeatureOverride("workspace_sidebar_v2", true);
-    expect(
-      readers({ ...ALL_OFF, workspace_sidebar_v2: true, floating_panes: false }),
-    ).toMatchObject({ tabsSidebar: true, paneCorners: { policyFloating: false, floating: false } });
-  });
-
-  it("turns the sidebar and its panes off on a server with them on", () => {
+  it("turns the sidebar off on a server with it on", () => {
     writeUiFeatureOverride("workspace_sidebar_v2", false);
-    const served = { workspace_sidebar_v2: true, floating_panes: true, pull_requests_v2: true };
-    expect(readers(served)).toMatchObject({
-      tabsSidebar: false,
-      paneCorners: { available: false, floating: false },
-      pullRequestsV2: false,
-    });
+    const served = { workspace_sidebar_v2: true, pull_requests_v2: true };
+    expect(readers(served)).toMatchObject({ tabsSidebar: false, pullRequestsV2: false });
   });
 
   it("shows Pull Requests v2 with both overrides on, and the server's choice on Automatic", () => {

@@ -2876,7 +2876,7 @@ async def test_launch_success_registers_host_and_returns_workspace(
         assert config_writes == [render_host_config_write_command(slice_key)]
     # The workspace was created in the sandbox's home and returned.
     assert result.workspace == "/root/workspace"
-    assert any("mkdir -p /root/workspace" in cmd for cmd in fake.commands)
+    assert any('mkdir -p "$HOME/workspace"' in cmd for cmd in fake.commands)
     # The start command dials back to the configured server URL.
     start = fake.host_starts[0]
     assert "--server https://srv.example.com" in start.command
@@ -3204,7 +3204,11 @@ async def test_launch_persists_start_assigned_sandbox_id(db_uri: str) -> None:
     )
     config = _injected_config(fake)
 
-    result = await launch_managed_host(config=config, owner=_OWNER, host_store=host_store)
+    state = ManagedLaunch(settled=asyncio.Event())
+    result = await launch_managed_host(
+        config=config, owner=_OWNER, host_store=host_store, launch_state=state
+    )
+    assert state.started_sandbox_id == "microvm-real-1"
 
     host = host_store.get_host(result.host_id)
     assert host is not None
@@ -3298,9 +3302,13 @@ async def test_relaunch_terminates_real_sandbox_when_id_write_fails(
     monkeypatch.setattr(host_store, "update_sandbox_id", _failing_write)
     fake._started_sandbox_id = "microvm-gen-2"
 
+    state = ManagedLaunch(settled=asyncio.Event())
     with pytest.raises(HTTPException):
-        await relaunch_managed_host(host=host, host_store=host_store, config=config)
+        await relaunch_managed_host(
+            host=host, host_store=host_store, config=config, launch_state=state
+        )
 
+    assert state.started_sandbox_id == "microvm-gen-2"
     assert "microvm-gen-2" in fake.terminated
     kept = host_store.get_host(first.host_id)
     assert kept is not None
@@ -6600,7 +6608,9 @@ def test_launch_stage_rows_name_the_provider(caplog: pytest.LogCaptureFixture) -
     session_id = "conv_provider_rows"
     try:
         with caplog.at_level(logging.INFO):
-            helpers._publish_sandbox_status_impl(session_id, "provisioning", provider="arclet")
+            helpers._publish_sandbox_status_impl(
+                session_id, "provisioning", provider="test-sandbox"
+            )
             helpers._publish_sandbox_status_impl(session_id, "starting")
             helpers._publish_sandbox_status_impl(session_id, "failed", "host never connected")
     finally:
@@ -6611,9 +6621,15 @@ def test_launch_stage_rows_name_the_provider(caplog: pytest.LogCaptureFixture) -
         if getattr(record, "event_name", None) in {"sandbox_launch_stage", "sandbox_launch_failed"}
     ]
     assert rows == [
-        ("sandbox_launch_stage", {"stage": "provisioning", "provider": "arclet"}),
-        ("sandbox_launch_stage", {"stage": "starting", "provider": "arclet"}),
-        ("sandbox_launch_failed", {"stage": "starting", "provider": "arclet"}),
+        (
+            "sandbox_launch_stage",
+            {"stage": "provisioning", "provider": "test-sandbox", "error": None},
+        ),
+        ("sandbox_launch_stage", {"stage": "starting", "provider": "test-sandbox", "error": None}),
+        (
+            "sandbox_launch_failed",
+            {"stage": "starting", "provider": "test-sandbox", "error": "host never connected"},
+        ),
     ]
 
 
@@ -7659,6 +7675,118 @@ async def test_wait_for_host_online_wakes_on_local_registration(
         set_server_host_registry(None)
 
 
+@pytest.mark.parametrize(
+    ("registered_age_ms", "expected_process_started_ms", "expected_hello_ms"),
+    [
+        pytest.param(1500, 1500, 3000, id="first-hello-on-this-replica"),
+        pytest.param(None, None, 3000, id="older-host-reports-no-age"),
+        pytest.param("elsewhere", None, None, id="hello-on-another-replica"),
+    ],
+)
+async def test_host_startup_timer_logs_the_split_of_the_starting_stage(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    registered_age_ms: int | str | None,
+    expected_process_started_ms: int | None,
+    expected_hello_ms: int | None,
+) -> None:
+    """One server log line places the start command, host process start, hello and online."""
+    from omnigent.host.frames import HostHelloFrame
+    from omnigent.server.host_registry import HostRegistry
+    from omnigent.server.managed_hosts import _HostStartupTimer
+    from omnigent.server.routes._sessions.common import set_server_host_registry
+
+    now = [1000.0]
+    monkeypatch.setattr("omnigent.server.managed_hosts.time.time", lambda: now[0])
+    monkeypatch.setattr("omnigent.server.host_registry.time.time", lambda: now[0])
+    stages: list[tuple[str, str | None]] = []
+    registry = HostRegistry()
+    set_server_host_registry(registry)
+    caplog.set_level(logging.INFO, logger="omnigent.server.managed_hosts")
+    try:
+        timer = _HostStartupTimer(lambda stage, details=None: stages.append((stage, details)))
+        assert timer.on_stage is not None
+        now[0] += 7.0  # cloning is not part of the starting stage
+        timer.on_stage("starting")
+        now[0] += 2.0
+        timer.command_returned()
+        now[0] += 1.0
+        if registered_age_ms != "elsewhere":
+            registry.register(
+                "host_sandbox",
+                SimpleNamespace(),  # type: ignore[arg-type]
+                HostHelloFrame(
+                    version="0.1.0",
+                    frame_protocol_version=1,
+                    name="sandbox",
+                    process_age_ms=registered_age_ms,  # type: ignore[arg-type]
+                ),
+                owner=_OWNER,
+            )
+        now[0] += 0.5
+        timer.log_online("host_sandbox")
+    finally:
+        set_server_host_registry(None)
+
+    assert stages == [("starting", None)]
+    (row,) = [
+        r for r in caplog.records if getattr(r, "event_name", None) == "managed_host_startup"
+    ]
+    assert row.attributes == {
+        "host_id": "host_sandbox",
+        "start_command_ms": 2000,
+        "host_process_started_ms": expected_process_started_ms,
+        "host_hello_ms": expected_hello_ms,
+        "host_online_ms": 3500,
+    }
+    # The plain line carries the same split, for deployments without structured logs.
+    assert row.getMessage() == (
+        "Managed host host_sandbox startup, ms after the starting stage: "
+        f"start command returned 2000, host process started {expected_process_started_ms}, "
+        f"host hello {expected_hello_ms}, launch saw host online 3500"
+    )
+    # Launchers that predate the observer keep receiving none.
+    assert _HostStartupTimer(None).on_stage is None
+
+
+async def test_host_startup_timer_never_changes_the_outcome_of_a_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stages reach the observer as the launcher called it, and timing errors are swallowed."""
+    from omnigent.server.managed_hosts import _HostStartupTimer
+
+    calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+    timer = _HostStartupTimer(lambda *args, **kwargs: calls.append((args, kwargs)))
+    assert timer.on_stage is not None
+    timer.on_stage("starting")
+    timer.on_stage("action_required", "Sign in on your laptop.")
+    timer.on_stage("action_required", details="Sign in on your laptop.")
+    assert calls == [
+        (("starting",), {}),
+        (("action_required", "Sign in on your laptop."), {}),
+        (("action_required",), {"details": "Sign in on your laptop."}),
+    ]
+
+    # The observer's own failure is the launch's failure, as before the timer existed.
+    def _refuse(stage: str) -> None:
+        raise RuntimeError(f"observer refused {stage}")
+
+    refusing = _HostStartupTimer(_refuse).on_stage
+    assert refusing is not None
+    with pytest.raises(RuntimeError, match="observer refused starting"):
+        refusing("starting")
+
+    # A failure while reading the registry for the log line stays inside the timer.
+    def _broken_registry() -> None:
+        raise RuntimeError("registry unavailable")
+
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.common.get_server_host_registry", _broken_registry
+    )
+    timer.command_returned()
+    timer.log_online("host_sandbox")
+
+
 async def test_wait_for_host_online_polls_when_the_host_registers_elsewhere(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -7683,3 +7811,85 @@ async def test_wait_for_host_online_polls_when_the_host_registers_elsewhere(
     finally:
         set_server_host_registry(None)
     assert checks == ["host_remote"] * 3
+
+
+@pytest.mark.parametrize(
+    ("ready_after", "read_seconds", "timeout_s", "expected_delays", "expected_reads"),
+    [
+        pytest.param(6, 0, 60, [1, 2, 4, 5, 5], 6, id="backoff-and-cap"),
+        pytest.param(None, 0, 6, [1, 2, 3], 3, id="remaining-deadline"),
+        pytest.param(None, 7, 6, [], 1, id="database-read-past-deadline"),
+    ],
+)
+async def test_wait_for_host_online_bounds_database_polling(
+    monkeypatch: pytest.MonkeyPatch,
+    ready_after: int | None,
+    read_seconds: int,
+    timeout_s: int,
+    expected_delays: list[int],
+    expected_reads: int,
+) -> None:
+    import omnigent.server.managed_hosts as managed
+
+    elapsed = 0.0
+    reads = 0
+    delays: list[float] = []
+
+    # Control only this module's clock and database so event-loop timers remain real.
+    def is_online(host_id: str) -> bool:
+        nonlocal elapsed, reads
+        assert host_id == "host_remote"
+        elapsed += read_seconds
+        reads += 1
+        return ready_after is not None and reads >= ready_after
+
+    async def sleep(delay: float) -> None:
+        nonlocal elapsed
+        delays.append(delay)
+        elapsed += delay
+
+    monkeypatch.setattr(
+        managed, "asyncio", SimpleNamespace(to_thread=asyncio.to_thread, sleep=sleep)
+    )
+    monkeypatch.setattr(managed, "time", SimpleNamespace(monotonic=lambda: elapsed))
+    monkeypatch.setattr(managed, "MANAGED_HOST_ONLINE_TIMEOUT_S", timeout_s)
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.common.get_server_host_registry", lambda: None
+    )
+    store = SimpleNamespace(is_online=is_online)
+    if ready_after is None:
+        with pytest.raises(HTTPException, match="did not come online") as caught:
+            await managed._wait_for_host_online(store, "host_remote")  # type: ignore[arg-type]
+        assert caught.value.status_code == 502
+    else:
+        await managed._wait_for_host_online(store, "host_remote")  # type: ignore[arg-type]
+    assert delays == expected_delays
+    assert reads == expected_reads
+
+
+def test_failed_launch_stage_logs_a_bounded_single_line_reason(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server.routes._sessions import helpers
+
+    reason = "sandbox launch failed: quota\nexceeded for owner " + "x" * 300
+    # The publisher is the subject; isolate its external stream sink.
+    monkeypatch.setattr("omnigent.runtime.session_stream.publish", lambda _sid, _event: None)
+    try:
+        with caplog.at_level(logging.INFO):
+            helpers._publish_sandbox_status_impl("conv_stage_log", "provisioning")
+            helpers._publish_sandbox_status_impl("conv_failed_log", "failed", reason)
+    finally:
+        helpers._session_sandbox_status_cache.pop("conv_stage_log", None)
+        helpers._session_sandbox_status_cache.pop("conv_failed_log", None)
+    stage, failure = [
+        record
+        for record in caplog.records
+        if getattr(record, "event_name", None) in {"sandbox_launch_stage", "sandbox_launch_failed"}
+    ]
+    logged_reason = vars(failure)["attributes"]["error"]
+    assert failure.levelno == logging.ERROR
+    assert logged_reason.startswith("sandbox launch failed: quota exceeded for owner ")
+    assert len(logged_reason) == 200
+    assert logged_reason.endswith("…")
+    assert vars(stage)["attributes"]["error"] is None

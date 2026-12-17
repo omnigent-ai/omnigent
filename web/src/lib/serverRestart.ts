@@ -20,6 +20,22 @@ export function isNetworkFailure(error: unknown): boolean {
   );
 }
 
+const recoveryListeners = new Set<() => void>();
+// Requests refused with 429 since the last success. A 429 also opens the page's
+// rate-limit window, so a later success can't hurry anything past that wait.
+let refusalsSinceSuccess = 0;
+
+/**
+ * Call *listener* when a request succeeds after earlier ones were refused with 429:
+ * the rate limit may have lifted. Successes with no refusal before them don't count.
+ */
+export function subscribeServerRecovered(listener: () => void): () => void {
+  recoveryListeners.add(listener);
+  return () => {
+    recoveryListeners.delete(listener);
+  };
+}
+
 export function notifyServerAnswer(restarting: boolean): void {
   if (typeof window !== "undefined") {
     window.dispatchEvent(new Event(restarting ? SERVER_RESTART_EVENT : SERVER_ANSWER_EVENT));
@@ -39,9 +55,13 @@ export async function observeServerResponse(
       notifyServerAnswer(isRestartResponse(response));
       // Every 429 is a rate limit, whatever its body, and holds back the page's retries.
       if (response.status === 429) {
+        refusalsSinceSuccess += 1;
         noteRateLimited(parseRetryAfterMs(response.headers?.get("Retry-After") ?? null));
       } else if (response.ok) {
         noteAnswered();
+        const recovered = refusalsSinceSuccess > 0;
+        refusalsSinceSuccess = 0;
+        if (recovered) for (const listener of recoveryListeners) listener();
       }
     }
     return response;
