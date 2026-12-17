@@ -200,6 +200,21 @@ async def test_keeps_a_sandbox_a_side_chat_or_sub_agent_runs_on(db_uri, archived
     assert fake.stopped == []
 
 
+async def test_archived_host_handoff_requires_exclusive_unchanged_binding(db_uri):
+    _, hosts, conversations, previous = await _archived_session_on_a_sandbox(db_uri)
+    host = hosts.get_host(previous.host_id)
+    successor = conversations.create_conversation()
+    other = conversations.create_conversation(host_id=previous.host_id, workspace="/other")
+    assert not conversations.handoff_archived_host(previous, successor, host, reuse=True)
+    conversations.clear_host_binding(other.id)
+    stale = replace(host, sandbox_id="previous-generation")
+    assert not conversations.handoff_archived_host(previous, successor, stale, reuse=True)
+    conversations.update_conversation(previous.id, archived=False)
+    assert not conversations.handoff_archived_host(previous, successor, host, reuse=True)
+    assert conversations.get_conversation(previous.id).host_id == host.host_id
+    assert conversations.get_conversation(successor.id).host_id is None
+
+
 async def test_a_session_without_its_own_host_binding_is_left_alone(db_uri):
     fake, host_store, conversations, conv = await _archived_session_on_a_sandbox(db_uri)
     side_chat = conversations.create_conversation(side_chat_parent_id=conv.id)

@@ -7853,8 +7853,17 @@ def _persist_managed_binding(
     sandbox_profile: dict[str, Any] | None = None,
     relaunch_host: Host | None = None,
     held_runner_id: str | None = None,
+    reused: bool = False,
 ) -> Conversation:
     """Bind and check withdrawal on the resulting row, including during shutdown."""
+    if reused:
+        bound = conversation_store.get_conversation(session_id)
+        if bound is None:
+            raise ConversationNotFoundError(f"conversation {session_id!r} does not exist")
+        if bound.host_id != managed.host_id:
+            raise _ManagedLaunchSuperseded
+        return _drop_claude_launch_args_from_another_host(conversation_store, bound)
+
     snapshot = sandbox_profile or (
         sandbox_profiles.get_session_snapshot(session_id) if sandbox_profiles is not None else None
     )

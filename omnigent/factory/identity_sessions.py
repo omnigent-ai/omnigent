@@ -60,6 +60,7 @@ from omnigent.server.auth import LEVEL_MANAGE, RESERVED_USER_LOCAL
 from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
+    ROLE_LAUNCH_WITHDRAWN_LABEL_KEY,
     STARTUP_LABEL,
     runner_seen_is_fresh,
 )
@@ -828,6 +829,15 @@ async def _start_identity_session(
             title=identity.name,
             fields=fields,
             identity_source=caller.source_session_id,
+            stopped_session_id=expected
+            if fields.get("host_type") == "managed"
+            and existing is not None
+            and existing.archived
+            and existing.host_id
+            and existing.labels.get(ROLE_LAUNCH_WITHDRAWN_LABEL_KEY) != "1"
+            and existing.project_id == project.id
+            and existing.labels.get(PROJECT_IDENTITY_LABEL_KEY) == identity.id
+            else None,
             authority=RoleSessionAuthority.capture(),
             caller_slice_keyed=managed and routed_slice_key(request) is not None,
             client_surface=client_surface,

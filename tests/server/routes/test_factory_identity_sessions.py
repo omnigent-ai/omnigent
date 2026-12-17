@@ -5674,6 +5674,75 @@ async def test_a_role_in_a_sandbox_project_launches_its_own_sandbox(
         assert launches == []
 
 
+@pytest.mark.parametrize("state", ["healthy", "offline", "release-fails"])
+async def test_restart_stopped_role_sandbox(
+    client_for: Any, db_uri: str, state: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server.managed_hosts import ManagedSandboxConfig, ManagedSandboxDeployment
+    from tests.server.helpers import FakeSandboxLauncher
+    from tests.server.scheduled.test_fire import _drain_managed_launches
+    from tests.server.test_managed_hosts import _registering_host
+
+    client = client_for("factory")
+    app = client._transport.app
+    factory = app.state.factory
+    hosts = app.state.host_store
+    launcher = FakeSandboxLauncher(on_host_start=_registering_host(hosts))
+    app.state.sandbox_config = ManagedSandboxDeployment.single(
+        ManagedSandboxConfig(
+            "https://sandbox.example.test", lambda: launcher, 3600, provider="modal"
+        )
+    )
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    SqlAlchemyProjectStore(db_uri).update(
+        project_id, config={"host_type": "managed", "agent_id": PROJECT_AGENT_ID}, user_id=ALICE
+    )
+
+    async def start():
+        response = await _start(client, project_id, "orchestrator")
+        assert response.status_code == 200, response.text
+        await _drain_managed_launches()
+        session = factory.conversation_store.get_conversation(response.json()["session_id"])
+        assert session.host_id and hosts.get_host(session.host_id)
+        return session
+
+    async def stop() -> None:
+        stopped = await client.post(
+            f"/v1/projects/{project_id}/identities/orchestrator/session/stop", headers=HEADERS
+        )
+        assert stopped.json()["stopped"]
+
+    old = await start()
+    await stop()
+    if state != "healthy":
+        hosts.set_offline(old.host_id)
+    released = []
+
+    def terminate(sandbox_id: str) -> None:
+        active = factory.identities.get_identity(project_id, "orchestrator").active_session_id
+        released.append(
+            (sandbox_id, active, factory.conversation_store.get_conversation(active).host_id)
+        )
+        if state == "release-fails":
+            raise RuntimeError("provider unavailable")
+
+    monkeypatch.setattr(launcher, "terminate", terminate)
+    new = await start()
+    assert new.id != old.id
+    if state == "healthy":
+        assert len(launcher.provisioned_names) == 1
+        assert (new.host_id, new.workspace) == (old.host_id, old.workspace)
+        await stop()
+        _use_role_form(client, "http")
+        assert (await start()).host_id == old.host_id
+        assert len(launcher.provisioned_names) == 1
+        assert released == []
+    else:
+        assert len(launcher.provisioned_names) == 2
+        assert new.host_id != old.host_id
+        assert released == [("sb-fake-1", new.id, new.host_id)]
+
+
 async def _filed_session(client: httpx.AsyncClient, project_id: str, **fields: Any) -> str:
     response = await client.post(
         "/v1/sessions", json={"project_id": project_id, **fields}, headers=HEADERS

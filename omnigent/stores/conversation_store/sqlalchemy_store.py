@@ -190,6 +190,7 @@ from omnigent.stores.conversation_store.overrides import (
 )
 from omnigent.stores.host_store import (
     HOST_LIVENESS_TTL_S,
+    Host,
     delete_host_in_session,
     delete_unused_host_in_session,
     host_has_bindings_in_session,
@@ -7651,6 +7652,64 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
             labels = _fetch_labels(ap_sess, conversation_id)
         return _to_conversation(ap_row, meta, labels)
+
+    def handoff_archived_host(
+        self, previous: Conversation, successor: Conversation, host: Host, *, reuse: bool
+    ) -> bool:
+        """Serialize a stopped session's handoff with other bindings and generation changes."""
+        if self.has_runner_dependents(previous.id):
+            return False
+        workspace = current_workspace_id()
+
+        def write(session: Session) -> bool:
+            row = session.get(SqlHost, (workspace, host.host_id), with_for_update=True)
+            if (
+                row is None
+                or row.deleted_at is not None
+                or row.user_id != host.user_id
+                or row.account_generation != host.account_generation
+                or not row.sandbox_id
+                or not row.sandbox_provider
+                or row.sandbox_id != host.sandbox_id
+                or row.sandbox_provider != host.sandbox_provider
+                or row.status != encode_host_status(host.status)
+                or (not reuse and row.updated_at != host.updated_at)
+                or host_has_bindings_in_session(session, row, except_conversation_id=previous.id)
+            ):
+                return False
+            source = session.get(
+                SqlConversationMetadata, (workspace, previous.id), with_for_update=True
+            )
+            target = session.get(
+                SqlConversationMetadata, (workspace, successor.id), with_for_update=True
+            )
+            if (
+                source is None
+                or target is None
+                or source.project_id != successor.project_id
+                or target.project_id != successor.project_id
+                or source.host_id != host.host_id
+                or source.workspace != previous.workspace
+                or (reuse and (target.host_id is not None or target.runner_id is not None))
+                or (not reuse and target.host_id in (None, host.host_id))
+            ):
+                return False
+            with self._profile_label_session(
+                session, operation="handoff_archived_host"
+            ) as conversations:
+                archived = conversations.get(
+                    SqlConversation, (workspace, previous.id), with_for_update=True
+                )
+                if archived is None or not archived.archived:
+                    return False
+                if reuse:
+                    target.host_id, target.workspace = source.host_id, source.workspace
+                    target.git_branch = source.git_branch
+                # Keep the old runner addressable for its deferred archive teardown.
+                source.host_id = source.workspace = source.git_branch = None
+                return True
+
+        return run_write_transaction(self._session_immediate, "handoff_archived_host", write)
 
     def clear_host_binding(
         self,

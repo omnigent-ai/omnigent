@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import hashlib
 import json
+import logging
 import math
 import re
 import secrets
@@ -5829,6 +5830,77 @@ async def _wait_for_host_bound_runner_client(
             await asyncio.gather(*outstanding, return_exceptions=True)
 
 
+def _stopped_role_sandbox(
+    stopped_session_id: str,
+    successor: Conversation,
+    owner: str,
+    conversations: ConversationStore,
+    hosts: HostStore,
+) -> tuple[Conversation, Host] | None:
+    from omnigent.db.account_authority import account_generation
+    from omnigent.stores.sandbox_profile_store import PROFILE_LABEL_KEYS
+
+    # A project selects at most one repository. A second entry rules out reuse.
+    previous = conversations.get_conversation(
+        stopped_session_id,
+        label_keys=(
+            PROJECT_IDENTITY_LABEL_KEY,
+            MANAGED_REPO_LABEL_KEY,
+            f"{MANAGED_REPO_LABEL_KEY}.0",
+            f"{MANAGED_REPO_LABEL_KEY}.1",
+            *PROFILE_LABEL_KEYS,
+        ),
+    )
+    identity = successor.labels.get(PROJECT_IDENTITY_LABEL_KEY)
+    if (
+        previous is None
+        or not previous.archived
+        or not previous.host_id
+        or not previous.workspace
+        or not identity
+        or previous.labels.get(PROJECT_IDENTITY_LABEL_KEY) != identity
+        or not successor.project_id
+        or previous.project_id != successor.project_id
+    ):
+        return None
+    host = hosts.get_host(previous.host_id)
+    if (
+        host is None
+        or not host.sandbox_provider
+        or not host.sandbox_id
+        or host.user_id != owner
+        or host.account_generation != account_generation(owner)
+    ):
+        return None
+    return previous, host
+
+
+def _can_reuse_role_sandbox(
+    previous: Conversation,
+    host: Host,
+    successor: Conversation,
+    provider: str | None,
+    profile: dict[str, Any] | None,
+) -> bool:
+    from omnigent.stores.sandbox_profile_store import profile_from_labels, same_profile_identity
+
+    saved = profile_from_labels(previous.labels)
+    return bool(
+        host_is_live(host)
+        and previous.agent_id == successor.agent_id
+        and host.sandbox_provider == provider
+        and previous.inference_snapshot == successor.inference_snapshot
+        and read_managed_repo_workspaces(previous.labels)
+        == read_managed_repo_workspaces(successor.labels)
+        and (
+            (saved is None and profile is None)
+            or (
+                saved is not None and profile is not None and same_profile_identity(saved, profile)
+            )
+        )
+    )
+
+
 async def _run_managed_launch(
     *,
     session_id: str,
@@ -5849,6 +5921,7 @@ async def _run_managed_launch(
     held_runner_id: str | None = None,
     adopt_default_profile: bool = False,
     keyed_wake: bool | None = None,
+    role_restart: tuple[FactoryRuntime, str] | None = None,
 ) -> None:
     """
     Provision a managed sandbox for a session in the background.
@@ -5920,6 +5993,7 @@ async def _run_managed_launch(
     :param adopt_default_profile: Whether a relaunch whose host has no
         recorded profile takes the provider's default, as a scheduled
         fire's session reset does.
+    :param role_restart: Factory and the stopped session whose sandbox may be reused.
     :param keyed_wake: On a relaunch, whether the host routes by its own id (see
         :func:`_managed_wake_is_keyed`), or ``None`` to read it from the session's labels.
     """
@@ -6032,8 +6106,46 @@ async def _run_managed_launch(
             agent_id,
             session_id=session_id,
         )
+    reused = None
+    stale = None
+    if role_restart is not None and saved_conversation is not None:
+        factory, stopped_session_id = role_restart
+        try:
+            candidate = await asyncio.to_thread(
+                _stopped_role_sandbox,
+                stopped_session_id,
+                saved_conversation,
+                owner,
+                conversation_store,
+                host_store,
+            )
+            if candidate is not None:
+                previous, host = candidate
+                if not _can_reuse_role_sandbox(
+                    previous,
+                    host,
+                    saved_conversation,
+                    provider or sandbox_config.default.provider,
+                    profile,
+                ):
+                    stale = factory, previous, host
+                elif previous.workspace and await asyncio.to_thread(
+                    conversation_store.handoff_archived_host,
+                    previous,
+                    saved_conversation,
+                    host,
+                    reuse=True,
+                ):
+                    reused = ManagedHostLaunch(
+                        host.host_id, previous.workspace, host.sandbox_id, host.sandbox_provider
+                    )
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "Failed to reuse stopped role sandbox for %s", session_id, exc_info=True
+            )
+
     with runner_log_scope(session_id, None):
-        managed = await _provision_managed_sandbox(
+        managed = reused or await _provision_managed_sandbox(
             session_id=session_id,
             owner=owner,
             sandbox_config=sandbox_config,
@@ -6077,7 +6189,36 @@ async def _run_managed_launch(
             sandbox_profiles=sandbox_profiles,
             sandbox_profile=profile,
             held_runner_id=held_runner_id,
+            reused=reused is not None,
         )
+        if stale is not None and saved_conversation is not None and saved_conversation.project_id:
+            from omnigent.server.managed_hosts import terminate_managed_host
+
+            factory, previous, host = stale
+            try:
+                identity = await asyncio.to_thread(
+                    factory.identities.get_identity,
+                    saved_conversation.project_id,
+                    saved_conversation.labels[PROJECT_IDENTITY_LABEL_KEY],
+                )
+                if (
+                    identity is not None
+                    and identity.active_session_id == session_id
+                    and await asyncio.to_thread(
+                        conversation_store.handoff_archived_host,
+                        previous,
+                        saved_conversation,
+                        host,
+                        reuse=False,
+                    )
+                ):
+                    await terminate_managed_host(
+                        host, host_store, sandbox_config, keep_if_bound=True
+                    )
+            except Exception:
+                logging.getLogger(__name__).warning(
+                    "Failed to release stopped role sandbox for %s", session_id, exc_info=True
+                )
 
 
 _LAUNCH_SUPERSEDED_REASON = "sandbox launch was superseded during provisioning"
@@ -6171,6 +6312,7 @@ async def _bind_and_launch_managed_runner(
     sandbox_profiles: Any = None,
     sandbox_profile: dict[str, Any] | None = None,
     held_runner_id: str | None = None,
+    reused: bool = False,
 ) -> None:
     """
     Bind a provisioned managed host to its session and launch a runner.
@@ -6191,6 +6333,7 @@ async def _bind_and_launch_managed_runner(
 
     :param session_id: Session/conversation identifier.
     :param managed: The provision result (host id + workspace).
+    :param reused: An archived role handed over the host. Never roll it back as fresh.
     :param sandbox_config: The deployment's sandbox config.
     :param tracker: The app's launch tracker.
     :param conversation_store: Store holding the session row.
@@ -6220,6 +6363,7 @@ async def _bind_and_launch_managed_runner(
             sandbox_profile=sandbox_profile,
             relaunch_host=relaunch_host,
             held_runner_id=held_runner_id,
+            reused=reused,
         )
     )
 
@@ -6344,7 +6488,7 @@ async def _bind_and_launch_managed_runner(
                         launch.bound.set()
                     return
                 try:
-                    if relaunch_host is None:
+                    if relaunch_host is None and not reused:
                         await _rollback_fresh_managed_host(
                             session_id,
                             managed,

@@ -1317,6 +1317,7 @@ def register_core_routes(
         caller_slice_keyed: bool = False,
         held_runner_id: str | None = None,
         before_start: Callable[[], Awaitable[None]] | None = None,
+        stopped_session_id: str | None = None,
     ) -> None:
         """
         Provision a managed sandbox host for a session that has no host.
@@ -1484,6 +1485,9 @@ def register_core_routes(
             host_id=requested_host_id,
             sandbox_profiles=profile_catalog,
             held_runner_id=held_runner_id,
+            role_restart=(request.app.state.factory, stopped_session_id)
+            if stopped_session_id
+            else None,
         )
         _start_managed_launch_task(
             session_id,
@@ -2563,6 +2567,9 @@ def register_core_routes(
                         caller_slice_keyed=(
                             role_session is not None and role_session.caller_slice_keyed
                         ),
+                        stopped_session_id=role_session.stopped_session_id
+                        if role_session
+                        else None,
                     )
             finally:
                 # Push the new session to this user's other open tabs (see the

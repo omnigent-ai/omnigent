@@ -5625,13 +5625,7 @@ async def _sandbox_has_other_users(
     )
     if host_sessions != [session_id]:
         return True
-    side_chats = await asyncio.to_thread(
-        conversation_store.list_side_chat_ids, session_id, limit=1
-    )
-    children = await asyncio.to_thread(
-        conversation_store.list_child_conversation_ids_page, session_id, limit=1
-    )
-    if side_chats or children:
+    if await asyncio.to_thread(conversation_store.has_runner_dependents, session_id):
         return True
     activity = await asyncio.to_thread(conversation_store.get_session_activity, [session_id])
     row = activity.get(session_id)
