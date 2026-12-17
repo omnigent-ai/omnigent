@@ -2,6 +2,7 @@ import { BotIcon } from "lucide-react";
 import { AntigravityIcon } from "@/components/icons/AntigravityIcon";
 import { ClaudeIcon } from "@/components/icons/ClaudeIcon";
 import { CodexIcon } from "@/components/icons/CodexIcon";
+import { CopilotIcon } from "@/components/icons/CopilotIcon";
 import { CursorIcon } from "@/components/icons/CursorIcon";
 import { DevinIcon } from "@/components/icons/DevinIcon";
 import { GenieIcon } from "@/components/icons/GenieIcon";
@@ -65,5 +66,7 @@ export function iconForAgent(
   // Both the native (`antigravity-native`) and SDK (`antigravity`) harnesses
   // share the Antigravity glyph.
   if (agent.harness?.includes("antigravity")) return AntigravityIcon;
+  // Covers the `copilot` and `github-copilot` harness spellings.
+  if (agent.harness?.includes("copilot")) return CopilotIcon;
   return BotIcon;
 }

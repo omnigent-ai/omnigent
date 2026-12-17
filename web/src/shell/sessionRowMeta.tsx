@@ -130,7 +130,10 @@ export function SessionHarnessIcon({
     ? { name: nativeAgent.agentName, harness: nativeAgent.harness }
     : conversation.agent_name === "nessie"
       ? { name: "nessie", harness: null }
-      : isHeadlessCliHarness({ harness: conversation.harness ?? null }) || withFallback
+      : isHeadlessCliHarness({ harness: conversation.harness ?? null }) ||
+          conversation.harness === "copilot" ||
+          conversation.harness === "github-copilot" ||
+          withFallback
         ? { name: conversation.agent_name ?? "", harness: conversation.harness ?? null }
         : null;
   if (!harnessAgent) return null;

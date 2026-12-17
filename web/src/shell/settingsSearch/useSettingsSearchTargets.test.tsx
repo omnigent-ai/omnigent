@@ -9,8 +9,8 @@ import type * as CuratedOutHarnessesModule from "@/hooks/useCuratedOutHarnesses"
 import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
 import { CapabilitiesContext } from "@/lib/CapabilitiesContext";
 import { writeSubmitWithModEnter } from "@/lib/composerSendShortcutPreferences";
-import { NATIVE_CODING_AGENTS } from "@/lib/nativeCodingAgents";
 import { shortcutPageGroups } from "@/lib/shortcuts/shortcutPage";
+import { SETTINGS_HARNESS_IDS } from "@/pages/settings/search/catalog/harnesses";
 import { searchSettings } from "@/pages/settings/search/settingsSearchIndex";
 
 import { useSettingsSearchTargets } from "./useSettingsSearchTargets";
@@ -21,7 +21,7 @@ vi.mock("@/hooks/useCuratedOutHarnesses", async (importOriginal) => ({
   useCuratedOutHarnesses: () => curation.curatedOut,
 }));
 
-const HARNESSES = NATIVE_CODING_AGENTS.map((spec) => spec.harness);
+const HARNESSES = SETTINGS_HARNESS_IDS;
 
 function settingsWrapper(info: ServerInfo | "loading") {
   return ({ children }: { children: ReactNode }) => (
