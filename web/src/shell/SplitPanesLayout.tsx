@@ -39,6 +39,7 @@ import {
   followCorner,
   holdsItsDividers,
 } from "./paneDividerCorners";
+import { HIDDEN_LAYER } from "./hiddenLayer";
 import { PaneSplitDivider } from "./PaneSplitDivider";
 import {
   type LayoutDragEnd,
@@ -283,7 +284,7 @@ export function SplitPanesLayout({
               data-terminal-pane={key}
               data-pane-hidden=""
               aria-hidden
-              className="invisible absolute inset-0 flex flex-col"
+              className={`${HIDDEN_LAYER} absolute inset-0 flex flex-col`}
               // Kept at the size it has when it shows alone: below its row.
               style={rowed ? { paddingTop: paneRowHeight(atWindowTop) } : undefined}
             >
@@ -323,7 +324,7 @@ export function SplitPanesLayout({
             }}
             className={cn(
               "absolute flex flex-col",
-              zoomedAway && "invisible",
+              zoomedAway && HIDDEN_LAYER,
               // Above its neighbours, so its lift's shadow falls over them.
               held && "z-[5]",
               !rowed && split && focused && !isZoomed && "ring-1 ring-ring ring-inset",
