@@ -49,6 +49,8 @@ DEFAULT_MAX_CONSECUTIVE_ERRORS = 5
 MAX_CONSECUTIVE_ERRORS_LIMIT = 50
 MAX_WATCH_OUTPUT_CHARS = 8_192
 MAX_WATCH_COMMAND_CHARS = 4_096
+MAX_WATCH_BASELINE_CHARS = 65_536
+MAX_WATCH_NOTE_CHARS = 1_024
 
 
 @dataclass(frozen=True)
@@ -144,8 +146,11 @@ def validate_watch_set_args(args: dict[str, Any]) -> WatchConfig | str:
         return "repeat is only supported with mode='on_change'"
 
     baseline = args.get("baseline")
-    if baseline is not None and not isinstance(baseline, str):
-        return "baseline must be a string"
+    if baseline is not None:
+        if not isinstance(baseline, str):
+            return "baseline must be a string"
+        if len(baseline) > MAX_WATCH_BASELINE_CHARS:
+            return f"baseline must be at most {MAX_WATCH_BASELINE_CHARS} characters"
 
     max_errors_raw = args.get("max_consecutive_errors", DEFAULT_MAX_CONSECUTIVE_ERRORS)
     if not isinstance(max_errors_raw, int) or isinstance(max_errors_raw, bool):
@@ -158,8 +163,11 @@ def validate_watch_set_args(args: dict[str, Any]) -> WatchConfig | str:
         return "notify_on_timeout must be a boolean"
 
     note = args.get("note")
-    if note is not None and not isinstance(note, str):
-        return "note must be a string"
+    if note is not None:
+        if not isinstance(note, str):
+            return "note must be a string"
+        if len(note) > MAX_WATCH_NOTE_CHARS:
+            return f"note must be at most {MAX_WATCH_NOTE_CHARS} characters"
 
     return WatchConfig(
         command=command,

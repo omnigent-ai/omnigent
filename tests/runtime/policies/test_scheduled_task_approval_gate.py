@@ -88,6 +88,16 @@ async def test_scheduled_task_mutation_asks_without_guardrails(
         )
     )
     assert result.action == expected, result.reason
+    if tool_name == "sys_watch_set":
+        assert "> gh pr view 42 --json state" in (result.reason or "")
+        bad = await engine.evaluate(
+            EvaluationContext(
+                phase=Phase.TOOL_CALL,
+                content={"name": "sys_watch_set", "arguments": {}},
+                tool_name="sys_watch_set",
+            )
+        )
+        assert bad.action == PolicyAction.DENY
 
 
 @pytest.mark.parametrize(
@@ -97,6 +107,7 @@ async def test_scheduled_task_mutation_asks_without_guardrails(
         "sys_scheduled_task_create",
         "sys_scheduled_task_update",
         "sys_reminder_set",
+        "sys_watch_set",
     ],
 )
 def test_no_policy_fast_path_keeps_mutation_gates(

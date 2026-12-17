@@ -15,6 +15,7 @@ failures, while one-shot watchers still finish after firing.
 from __future__ import annotations
 
 import asyncio
+import codecs
 import contextlib
 import hashlib
 import json
@@ -29,6 +30,11 @@ from typing import Any
 
 import httpx
 
+from omnigent.inner._proc import remember_process_group
+from omnigent.inner._subprocess_lifecycle import (
+    close_subprocess_transport,
+    terminate_subprocess,
+)
 from omnigent.runner.identity import strip_runner_auth_secrets
 from omnigent.tools.builtins.watch import (
     MAX_WATCH_OUTPUT_CHARS,
@@ -47,6 +53,17 @@ _REAP_SIGTERM_GRACE_S = 0.2
 _REAP_WAIT_TIMEOUT_S = 2.0
 _WATCH_ID_PREFIX = "watch_"
 
+_NATIVE_HOST_HARNESSES: frozenset[str] = frozenset(
+    {
+        "claude-native",
+        "codex-native",
+        "pi-native",
+        "antigravity-native",
+        "cursor-native",
+        "hermes-native",
+    }
+)
+
 
 @dataclass(frozen=True)
 class _StreamCapture:
@@ -55,6 +72,7 @@ class _StreamCapture:
     preview: str
     digest: str
     total_chars: int
+    preview_truncated: bool = False
     overflowed: bool = False
 
 
@@ -74,36 +92,34 @@ def _digest(text: str) -> str:
 
 
 def _format_preview(capture: _StreamCapture, limit: int = MAX_WATCH_OUTPUT_CHARS) -> str:
-    """Render a bounded preview string with a truncation notice when clipped."""
+    """Render a bounded preview string with a truncation notice only when actually clipped."""
     text = capture.preview.strip()
+    clipped = capture.preview_truncated
     if len(text) > limit:
         text = text[:limit]
-    if capture.total_chars > len(text):
-        clipped = capture.total_chars - len(text)
-        return f"{text}\n... [truncated {clipped} chars]"
+        clipped = True
+    if clipped:
+        extra = max(capture.total_chars - len(capture.preview), 0)
+        return f"{text}\n... [truncated {extra} chars]"
     return text
 
 
 async def _terminate_and_reap(proc: asyncio.subprocess.Process) -> None:
-    """Terminate the watched command's process group and reap with bounded waits."""
-    if proc.returncode is not None:
-        return
-
-    if os.name == "posix" and proc.pid > 1:
-        with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.killpg(proc.pid, signal.SIGTERM)
-        with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(proc.wait(), timeout=_REAP_SIGTERM_GRACE_S)
-        if proc.returncode is None:
+    """Terminate the owned process group (even if the shell leader exited) and close transport."""
+    try:
+        await terminate_subprocess(
+            proc,
+            terminate_timeout=_REAP_SIGTERM_GRACE_S,
+            kill_timeout=_REAP_WAIT_TIMEOUT_S,
+            label="watch-check",
+        )
+        # If the leader exited before remember_process_group could observe it,
+        # its PID is still the isolated session/process-group ID on POSIX.
+        if os.name == "posix" and proc.pid > 1 and proc.pid != os.getpgrp():
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.killpg(proc.pid, signal.SIGKILL)
-    else:
-        with contextlib.suppress(ProcessLookupError):
-            proc.kill()
-
-    if proc.returncode is None:
-        with contextlib.suppress(TimeoutError, Exception):
-            await asyncio.wait_for(proc.wait(), timeout=_REAP_WAIT_TIMEOUT_S)
+    finally:
+        close_subprocess_transport(proc)
 
 
 async def _read_bounded_stream(
@@ -112,10 +128,11 @@ async def _read_bounded_stream(
     max_preview_chars: int,
     max_bytes: int,
 ) -> _StreamCapture:
-    """Read a pipe in chunks, hashing incrementally while retaining a bounded preview."""
+    """Read a pipe in chunks with incremental UTF-8 decoding and SHA-256 hashing."""
     if stream is None:
         return _StreamCapture(preview="", digest=_digest(""), total_chars=0)
 
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     hasher = hashlib.sha256()
     seen_non_ws = False
     pending_ws: list[str] = []
@@ -123,34 +140,26 @@ async def _read_bounded_stream(
     preview_len = 0
     total_chars = 0
     total_bytes = 0
+    preview_truncated = False
 
-    while True:
-        chunk = await stream.read(_STREAM_CHUNK_BYTES)
-        if not chunk:
-            break
-        total_bytes += len(chunk)
-        if total_bytes > max_bytes:
-            return _StreamCapture(
-                preview="".join(preview_parts),
-                digest="",
-                total_chars=total_chars,
-                overflowed=True,
-            )
-
-        text = chunk.decode("utf-8", errors="replace")
+    def _consume_text(text: str) -> None:
+        nonlocal seen_non_ws, preview_len, total_chars, preview_truncated
+        if not text:
+            return
         total_chars += len(text)
         if preview_len < max_preview_chars:
             take = text[: max_preview_chars - preview_len]
             preview_parts.append(take)
             preview_len += len(take)
+            if len(take) < len(text):
+                preview_truncated = True
+        else:
+            preview_truncated = True
 
-        # Streaming equivalent of text.strip() for the SHA-256 digest: drop leading
-        # whitespace before the first non-whitespace char and defer trailing
-        # whitespace until a later non-whitespace char arrives.
         if not seen_non_ws:
             stripped_left = text.lstrip()
             if not stripped_left:
-                continue
+                return
             seen_non_ws = True
             text = stripped_left
 
@@ -166,25 +175,74 @@ async def _read_bounded_stream(
             if trailing:
                 pending_ws.append(trailing)
 
+    while True:
+        chunk = await stream.read(_STREAM_CHUNK_BYTES)
+        if not chunk:
+            break
+        total_bytes += len(chunk)
+        if total_bytes > max_bytes:
+            return _StreamCapture(
+                preview="".join(preview_parts),
+                digest="",
+                total_chars=total_chars,
+                preview_truncated=True,
+                overflowed=True,
+            )
+        _consume_text(decoder.decode(chunk, final=False))
+
+    _consume_text(decoder.decode(b"", final=True))
+
     return _StreamCapture(
         preview="".join(preview_parts),
         digest=hasher.hexdigest(),
         total_chars=total_chars,
+        preview_truncated=preview_truncated,
     )
 
 
-def _has_active_os_sandbox(agent_spec: object) -> bool:
-    """Return True if ``agent_spec`` configures an active OS sandbox."""
+def _has_unsandboxed_host_command_authority(
+    agent_spec: object,
+    *,
+    harness: str | None = None,
+) -> bool:
+    """
+    Return True only when the session has positively established host-command authority.
+
+    Missing specs, container sandboxes, terminal-only confinement, and
+    default-resolved OS sandboxes (``os_env.sandbox is None``) all fail closed.
+    """
     if agent_spec is None:
         return False
+
+    # Reject container-sandboxed agents.
+    spec_sandbox = getattr(agent_spec, "sandbox", None)
+    if spec_sandbox is not None and (
+        getattr(spec_sandbox, "container_image", None)
+        or getattr(spec_sandbox, "docker_image", None)
+    ):
+        return False
+
     os_env = getattr(agent_spec, "os_env", None)
-    if os_env is None:
+    if os_env is not None:
+        # An OSEnvSpec with sandbox=None resolves to the default OS sandbox (e.g. linux_bwrap).
+        # Require an explicit opt-out (sandbox.type == "none").
+        os_sandbox = getattr(os_env, "sandbox", None)
+        return os_sandbox is not None and getattr(os_sandbox, "type", None) == "none"
+
+    # Without os_env, terminal-only confinement must not be bypassed by host shell execution.
+    if getattr(agent_spec, "terminals", None):
         return False
-    sandbox = getattr(os_env, "sandbox", None)
-    if sandbox is None:
-        return False
-    sandbox_type = getattr(sandbox, "type", None)
-    return bool(sandbox_type and sandbox_type != "none")
+
+    # Native host CLI sessions (claude-native, codex-native, etc.) run directly on the host.
+    effective_harness = harness
+    if effective_harness is None:
+        execution = getattr(agent_spec, "execution", None)
+        config = getattr(execution, "config", None) if execution is not None else None
+        if isinstance(config, dict):
+            raw_h = config.get("harness")
+            if isinstance(raw_h, str):
+                effective_harness = raw_h
+    return effective_harness in _NATIVE_HOST_HARNESSES
 
 
 async def _server_supports_watch_approval(server_client: httpx.AsyncClient) -> bool:
@@ -209,7 +267,7 @@ async def _run_check_command(
     Run one check command in its own process group with scrubbed runner env.
 
     Terminates and reaps the entire process tree on timeout, stream overflow,
-    or task cancellation.
+    or task cancellation, even if the shell leader already exited.
     """
     empty = _StreamCapture(preview="", digest=_digest(""), total_chars=0)
     child_env = strip_runner_auth_secrets(os.environ)
@@ -230,6 +288,7 @@ async def _run_check_command(
             stderr=empty,
             error=f"failed to launch command: {exc}",
         )
+    remember_process_group(proc)
 
     async def _collect() -> tuple[_StreamCapture, _StreamCapture, int | None]:
         out_cap, err_cap = await asyncio.gather(
@@ -248,6 +307,7 @@ async def _run_check_command(
             await _terminate_and_reap(proc)
             return out_cap, err_cap, None
         rc = await proc.wait()
+        close_subprocess_transport(proc)
         return out_cap, err_cap, rc
 
     try:
@@ -349,13 +409,13 @@ async def _watch_loop(
     conversation_id: str,
     config: WatchConfig,
     baseline_digest: str | None,
+    deadline: float,
     server_client: httpx.AsyncClient,
     cwd: str | Path | None,
 ) -> None:
     """Poll ``config.command`` on the runner and wake only on trigger, error cap, or TTL."""
     from omnigent.runner import app as _app
 
-    deadline = time.monotonic() + config.ttl_seconds
     current_digest = baseline_digest
     consecutive_errors = 0
 
@@ -389,7 +449,6 @@ async def _watch_loop(
                 cwd=cwd,
             )
 
-            # Reject late results if the watcher's TTL elapsed while the command ran.
             if time.monotonic() >= deadline:
                 await _notify_expired(
                     server_client=server_client,
@@ -485,15 +544,16 @@ async def execute_watch_set(
     conversation_id: str | None = None,
     runner_workspace: str | Path | None = None,
     agent_spec: object = None,
+    harness: str | None = None,
 ) -> str:
     """
     Register a runner-side watcher for ``conversation_id``.
 
-    Fails closed when the server does not advertise ``session_watch_approval``
-    or when the session configures an active OS sandbox. Reserves the watcher
-    slot in ``_session_timers`` before awaiting baseline capture so concurrent
-    registrations honor ``MAX_WATCHERS_PER_SESSION`` and session teardown
-    cancels in-flight baselines cleanly.
+    Fails closed when the session lacks positively established unsandboxed
+    host-command authority or when the server does not advertise
+    ``session_watch_approval``. Establishes one TTL deadline covering both
+    automatic baseline capture and polling, and reserves the watcher slot in
+    ``_session_timers`` before awaiting baseline capture.
     """
     from omnigent.runner import app as _app
 
@@ -503,12 +563,12 @@ async def execute_watch_set(
     if server_client is None or conversation_id is None:
         return json.dumps({"error": "sys_watch_set requires server_client and conversation_id"})
 
-    if _has_active_os_sandbox(agent_spec):
+    if not _has_unsandboxed_host_command_authority(agent_spec, harness=harness):
         return json.dumps(
             {
                 "error": (
-                    "sys_watch_set is not supported in sessions with an active OS sandbox "
-                    "(direct host command execution would bypass the sandbox)"
+                    "sys_watch_set requires unsandboxed host-command authority "
+                    "(an explicit os_env.sandbox.type='none' or native host harness)"
                 )
             }
         )
@@ -533,6 +593,7 @@ async def execute_watch_set(
             }
         )
 
+    deadline = time.monotonic() + validated.ttl_seconds
     watch_id = f"{_WATCH_ID_PREFIX}{uuid.uuid4().hex}"
     baseline_digest: str | None = None
 
@@ -540,11 +601,14 @@ async def execute_watch_set(
         if validated.baseline is not None:
             baseline_digest = _digest(validated.baseline)
         else:
-            # Reserve capacity and session-teardown ownership before awaiting the baseline check.
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return json.dumps({"error": "initial baseline check exceeded ttl_seconds"})
+            baseline_timeout = min(validated.timeout_seconds, remaining)
             baseline_task: asyncio.Task[Any] = asyncio.create_task(
                 _run_check_command(
                     validated.command,
-                    timeout_seconds=validated.timeout_seconds,
+                    timeout_seconds=baseline_timeout,
                     cwd=runner_workspace,
                 ),
                 name=f"watch-baseline-{watch_id}",
@@ -558,7 +622,6 @@ async def execute_watch_set(
                     {"error": "watcher registration cancelled before baseline completed"}
                 )
 
-            # Verify the reservation is still owned by this session (not cleared by teardown).
             session_map = _app._session_timers.get(conversation_id)
             if session_map is None or session_map.get(watch_id) is not baseline_task:
                 return json.dumps(
@@ -573,6 +636,9 @@ async def execute_watch_set(
                 detail = _format_preview(res.stderr, 1024) or _format_preview(res.stdout, 1024)
                 err_msg = f"initial baseline check exited with status {res.returncode}: {detail}"
                 return json.dumps({"error": err_msg})
+            if time.monotonic() >= deadline:
+                _app.unregister_timer(conversation_id, watch_id)
+                return json.dumps({"error": "initial baseline check exceeded ttl_seconds"})
             baseline_digest = res.stdout.digest
 
     task = asyncio.create_task(
@@ -581,6 +647,7 @@ async def execute_watch_set(
             conversation_id=conversation_id,
             config=validated,
             baseline_digest=baseline_digest,
+            deadline=deadline,
             server_client=server_client,
             cwd=runner_workspace,
         ),

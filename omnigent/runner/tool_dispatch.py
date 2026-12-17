@@ -611,6 +611,7 @@ _NATIVE_RELAY_BUILTIN_TOOLS = (
     # A timer's wake reaches a native session as a message does, and a saved one
     # outlives the CLI's own background waits.
     | _TIMER_TOOLS
+    | _WATCH_TOOLS
     # ``browser_*`` must ride the native relay: the Omnigent desktop app
     # runs native (claude/codex/pi) sessions, which ignore ``request.tools``
     # and see ONLY this relay surface — without this union member the
@@ -1160,6 +1161,7 @@ _ALL_LOCAL_TOOLS = (
     | _NIMBLE_EXTRACT_TOOLS
     | _HINDSIGHT_TOOLS
     | _TIMER_TOOLS
+    | _WATCH_TOOLS
     | _TASK_LIFECYCLE_TOOLS
     | _SKILL_TOOLS
     | _COMMENT_TOOLS

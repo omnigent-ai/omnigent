@@ -590,6 +590,9 @@ class ServerInfoResponse(BaseModel):
     # Sub-agent archives check runner ownership and route through inherited hosts;
     # runner tools require this capability before archiving a sub-agent.
     session_archive_runner_checks: bool = False
+    # Session watcher registration (``sys_watch_set``) is gated by
+    # ``SCHEDULED_TASK_APPROVAL_TOOLS`` on this server; older servers omit it.
+    session_watch_approval: bool = False
     # An agent's create that names a project other than its source's project makes a
     # standalone session; older servers refuse it while sibling sessions are on.
     sibling_other_project_standalone: bool = False
