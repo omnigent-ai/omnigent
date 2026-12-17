@@ -319,12 +319,21 @@ def test_switch_app_puts_a_new_tab_in_the_tabs_place(
     expect(selected).to_have_attribute("data-workspace-tab-id", new_tab)
 
 
-# Counts what the tab just left still draws: its buttons and badges ease their inherited
-# `visibility` over 150ms, so they show on unless the panel itself is transparent.
+# Counts what the tab just left still draws over the 300ms after `tab` is selected: its buttons
+# and badges ease their inherited `visibility` over 150ms, so they show on unless the panel itself
+# is transparent.
 _COUNT_GHOSTS = """
-() => {
+(tab) => {
   window.__ghosts = null;
   (async () => {
+    const waitUntil = performance.now() + 5000;
+    while (tab.getAttribute("aria-selected") !== "true" && performance.now() < waitUntil) {
+      await new Promise((frame) => requestAnimationFrame(frame));
+    }
+    if (tab.getAttribute("aria-selected") !== "true") {
+      window.__ghosts = "the tab was never selected";
+      return;
+    }
     const start = performance.now();
     let worst = 0;
     while (performance.now() - start < 300) {
@@ -361,8 +370,10 @@ def test_switching_tabs_leaves_nothing_of_the_old_tab_showing(
     page.wait_for_timeout(1_000)
 
     for name in ("Files", "Diffs"):
-        page.evaluate(_COUNT_GHOSTS)
-        sidebar.get_by_role("tab", name=re.compile(rf"^{name}")).first.click()
+        tab = sidebar.get_by_role("tab", name=re.compile(rf"^{name}")).first
+        expect(tab).to_have_attribute("aria-selected", "false")
+        tab.evaluate(_COUNT_GHOSTS)
+        tab.click()
         page.wait_for_function("window.__ghosts !== null")
         assert page.evaluate("window.__ghosts") == 0, f"switching to {name} left ghosts"
 
