@@ -957,6 +957,22 @@ describe("TerminalSession", () => {
       session.dispose();
     });
 
+    it("presses Enter after the paste when submitting", async () => {
+      const { socket, session } = makeSession();
+      const term = (session as unknown as { term: Terminal }).term;
+      const onResult = vi.fn();
+      socket.open();
+      session.pasteCommand("pwd\n", onResult, { submit: true });
+      expect(inputFrames(socket)).toEqual(["pwd", "\r"]);
+      session.pasteCommand("printf hello\npwd", onResult, { submit: true });
+      await new Promise<void>((resolve) => {
+        term.write("\x1b[?2004h", resolve);
+      });
+      expect(inputFrames(socket).slice(2)).toEqual(["\x1b[200~printf hello\rpwd\x1b[201~", "\r"]);
+      expect(onResult).toHaveBeenCalledTimes(2);
+      session.dispose();
+    });
+
     it.each(["printf hello\npwd\n", "printf hello\r\npwd\r\n", "printf\t'hello'\n"])(
       "waits for bracketed paste and sends %j once without Enter",
       async (command) => {

@@ -35,6 +35,11 @@ vi.mock("./SubagentsGraphView", () => ({
   ),
 }));
 
+// The panel's tree listing needs a QueryClient these tests don't mount.
+vi.mock("@/hooks/useSessionDescendants", () => ({
+  useSubAgentParents: () => ({ ids: new Set<string>(), incomplete: false }),
+}));
+
 vi.mock("@/hooks/useChildSessions", async (importOriginal) => ({
   ...(await importOriginal<typeof UseChildSessionsModule>()),
   useChildSessions: vi.fn(),

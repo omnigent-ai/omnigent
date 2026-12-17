@@ -26,6 +26,7 @@ from omnigent.native.native_coding_agents import (
     ANTIGRAVITY_NATIVE_AGENT_NAME,
     QWEN_NATIVE_AGENT_NAME,
 )
+from omnigent.planes.routes import iter_effective_routes
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import app as server_app
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_NAME
@@ -521,13 +522,14 @@ async def test_info_harness_install_gate_overrides_feature_snapshot(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Static and callable gates keep both info fields synchronized."""
-    monkeypatch.setenv("OMNIGENT_FEATURES", "harness_install")
+    monkeypatch.setenv("OMNIGENT_FEATURES", "harness_install,sidebar_owner_filter_all_default")
     env_app = _build_branding_app(db_uri, tmp_path, "install-env")
     static_off_app = _build_branding_app(
         db_uri,
         tmp_path,
         "install-off",
         harness_install=False,
+        sidebar_owner_filter_all_default=False,
     )
     monkeypatch.setenv("OMNIGENT_FEATURES", "")
     static_on_app = _build_branding_app(
@@ -537,11 +539,13 @@ async def test_info_harness_install_gate_overrides_feature_snapshot(
         harness_install=True,
     )
     values = iter([False, True])
+    default_all = False
     callable_app = _build_branding_app(
         db_uri,
         tmp_path,
         "install-callable",
         harness_install=lambda: next(values),
+        sidebar_owner_filter_all_default=lambda: default_all,
     )
 
     async def info(app: FastAPI) -> dict[str, Any]:
@@ -551,15 +555,18 @@ async def test_info_harness_install_gate_overrides_feature_snapshot(
             return (await client.get("/v1/info")).json()
 
     env_info = await info(env_app)
+    assert env_info["features"]["sidebar_owner_filter_all_default"] is True
     assert env_info["features"]["harness_install"] is True
     assert env_info["harness_install_enabled"] is True
 
     off_info = await info(static_off_app)
+    assert off_info["features"]["sidebar_owner_filter_all_default"] is False
     assert off_info["features"]["harness_install"] is False
     assert off_info["harness_install_enabled"] is False
     assert off_info["installable_harnesses"] == []
 
     on_info = await info(static_on_app)
+    assert on_info["features"]["sidebar_owner_filter_all_default"] is False
     assert on_info["features"]["harness_install"] is True
     assert on_info["harness_install_enabled"] is True
 
@@ -567,7 +574,10 @@ async def test_info_harness_install_gate_overrides_feature_snapshot(
         transport=httpx.ASGITransport(app=callable_app), base_url="http://test"
     ) as client:
         first = (await client.get("/v1/info")).json()
+        default_all = True
         second = (await client.get("/v1/info")).json()
+    assert first["features"]["sidebar_owner_filter_all_default"] is False
+    assert second["features"]["sidebar_owner_filter_all_default"] is True
     assert first["features"]["harness_install"] is first["harness_install_enabled"] is False
     assert second["features"]["harness_install"] is second["harness_install_enabled"] is True
     assert second["installable_harnesses"]
@@ -1117,8 +1127,10 @@ def test_generic_credentials_route_does_not_shadow_detected(
     )
 
     def endpoint_for(path: str) -> str | None:
+        # Flatten fastapi 0.162's included-router markers so registration order
+        # across routers still decides which endpoint a literal path resolves to.
         scope = {"type": "http", "method": "GET", "path": path}
-        for route in app.router.routes:
+        for route in iter_effective_routes(app.router.routes):
             match, _ = route.matches(scope)
             if match == Match.FULL:
                 return getattr(getattr(route, "endpoint", None), "__name__", None)
@@ -2702,7 +2714,7 @@ async def test_offline_runner_is_logged_as_state_while_real_faults_stay_errors(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """
-    ``RUNNER_UNAVAILABLE`` logs a stateful WARN; other 5xx keep ERROR.
+    Runner/host/sandbox state 503s log a stateful WARN; other 5xx keep ERROR.
 
     Both arms are asserted together because the point is the contrast:
     downgrading every 5xx would hide genuine faults just as effectively
@@ -2726,27 +2738,30 @@ async def test_offline_runner_is_logged_as_state_while_real_faults_stay_errors(
         }
     )
 
+    state_codes = (
+        ErrorCode.RUNNER_UNAVAILABLE,
+        ErrorCode.HOST_OFFLINE,
+        ErrorCode.SANDBOX_STARTING,
+    )
     with caplog.at_level(logging.WARNING, logger="omnigent.server.app"):
-        offline = await handler(
-            request,
-            OmnigentError(
-                "runner 'runner_token_x' is offline",
-                code=ErrorCode.RUNNER_UNAVAILABLE,
-            ),
-        )
+        states = [
+            await handler(request, OmnigentError("runner 'runner_token_x' is offline", code=code))
+            for code in state_codes
+        ]
         fault = await handler(request, OmnigentError("boom", code=ErrorCode.INTERNAL_ERROR))
 
     # The wire contract is untouched: only the log level moves.
-    assert offline.status_code == 503
+    assert [r.status_code for r in states] == [503] * len(state_codes)
     assert fault.status_code == 500
 
     records = [r for r in caplog.records if r.name == "omnigent.server.app"]
-    assert len(records) == 2, f"expected one record per error, got {records}"
-    unavailable, internal = records
-    assert unavailable.levelno == logging.WARNING
-    # Raised deliberately from a known site, so a stack adds no information.
-    assert unavailable.exc_info is None
-    assert "Internal error" not in unavailable.getMessage()
+    assert len(records) == len(state_codes) + 1, f"expected one record per error, got {records}"
+    *unavailable, internal = records
+    for record in unavailable:
+        assert record.levelno == logging.WARNING
+        # Raised deliberately from a known site, so a stack adds no information.
+        assert record.exc_info is None
+        assert "Internal error" not in record.getMessage()
     assert internal.levelno == logging.ERROR
     assert internal.exc_info is not None
 

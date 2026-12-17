@@ -407,7 +407,9 @@ async def test_prompt_logs_measure_delivery_and_locate_failures(
 
     async def dispatch(conv, task):
         if native_refusal:
-            conv = SimpleNamespace(**vars(conv), kind="default", harness_override="claude-native")
+            conv = SimpleNamespace(
+                **{**vars(conv), "kind": "default", "harness_override": "claude-native"}
+            )
             conv.labels = {**conv.labels, "omnigent.wrapper": "claude-native"}
         if post_acceptance:
             async with httpx.AsyncClient(
@@ -565,35 +567,68 @@ async def test_delivery_log_failure_does_not_fail_the_run(store, monkeypatch) ->
 # run continues the session; delivery and settlement must work the same.
 @pytest.mark.parametrize("one_time", [False, True])
 @pytest.mark.parametrize("missing_pinned", [False, True])
+@pytest.mark.parametrize("agent_present", [False, True])
 async def test_continued_session_fire_runs_on_the_claimed_run(
-    store, one_time, missing_pinned
+    store, db_uri, tmp_path, one_time, missing_pinned, agent_present
 ) -> None:
+    from omnigent.runtime import init as init_runtime
+    from omnigent.runtime.agent_cache import AgentCache
+    from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+    from omnigent.stores.artifact_store.local import LocalArtifactStore
+    from tests._helpers.statements import recorded_statements
+    from tests.server.helpers import build_agent_bundle
+
+    agents = SqlAlchemyAgentStore(db_uri)
+    artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
+    artifacts.put(f"{_AGENT_ID}/bundle", build_agent_bundle("continuation-agent"))
+    agents.create(_AGENT_ID, "continuation-agent", f"{_AGENT_ID}/bundle")
+    cache = AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "cache")
+    conversations = SqlAlchemyConversationStore(db_uri)
+    init_runtime(conversation_store=conversations, agent_store=agents, agent_cache=cache)
     claimed = _claim(store, one_time=one_time, session_mode="continue", session_id=_CONV_ID)
     if one_time:
         settled = store.get(claimed.task.id)
         assert (settled.state, settled.next_run_at) == ("completed", None)
-    conversations = _ExistingConversationStore(
-        _FakeConversation(id=_CONV_ID, agent_id=_AGENT_ID, host_id=_HOST_ID, workspace="/repo")
+    conversations.create_conversation(
+        conversation_id=_CONV_ID,
+        agent_id=_AGENT_ID,
+        host_id=_HOST_ID,
+        workspace="/repo",
+        terminal_launch_args=["--append-system-prompt=--dangerously-skip-permissions"],
     )
+    if not agent_present:
+        agents.delete(_AGENT_ID)
     seen: list[tuple[str, ScheduledTaskRun]] = []
 
     async def dispatch(conv: Any, task: ScheduledTask) -> None:
         seen.append((conv.id, store.list_runs(task.id)[0][0]))
 
     if missing_pinned:
-        conversations.existing.clear()
+        await conversations.delete_conversation(_CONV_ID)
         claimed.lease.run.trigger_key = f"manual:{uuid.uuid4().hex}:session:{_CONV_ID}"
     executor = ClaimedRunExecutor(
-        _deps(store, conversation_store=conversations), launch_dispatch=dispatch
+        FireDeps(
+            scheduled_task_store=store,
+            agent_store=agents,
+            conversation_store=conversations,
+            permission_store=None,
+            host_store=None,
+            host_registry=None,
+            agent_cache=cache,
+        ),
+        launch_dispatch=dispatch,
     )
-    await executor.fire(claimed.task, claimed.lease)
+    with recorded_statements(db_uri) as statements:
+        await executor.fire(claimed.task, claimed.lease)
 
-    assert conversations.created == []
     if missing_pinned:
         assert seen == []
         [run] = _runs(store, claimed.task)
         assert (run.status, run.error_code) == ("failed", "continued_session_missing")
         return
+    agent_reads = [sql for sql in statements if "FROM agents" in sql]
+    created_sessions = [sql for sql in statements if sql.startswith("INSERT INTO conversations")]
+    assert (len(agent_reads), created_sessions) == (1, []), agent_reads
     # The session goes on the run only once the prompt is delivered, so recovery
     # of an interrupted send fails the run instead of judging an earlier turn.
     assert [(conv_id, run.status, run.conversation_id) for conv_id, run in seen] == [
@@ -1750,7 +1785,9 @@ async def test_sandbox_that_never_registers_is_abandoned_and_torn_down(
     release_hint = threading.Event()
     event_loop_thread = threading.get_ident()
     hint_threads: list[int] = []
-    monkeypatch.setattr(managed_hosts, "PROVIDER_RECOVERY_HINT_TIMEOUT_S", 0.01)
+    # Only the deliberately blocked provider needs a shortened hint deadline.
+    if hint_outcome == "blocked":
+        monkeypatch.setattr(managed_hosts, "PROVIDER_RECOVERY_HINT_TIMEOUT_S", 0.01)
 
     def hint() -> str | None:
         hint_threads.append(threading.get_ident())
@@ -2249,9 +2286,12 @@ class _RecoveryConversationStore:
             live_status=self.live_status,
         )
 
-    def clear_host_binding(self, conversation_id: str, **kwargs: Any) -> None:
+    def clear_host_binding(
+        self, conversation_id: str, *, return_conversation: bool = True, **kwargs: Any
+    ) -> _FakeConversation | None:
         if self.conversation and self.conversation.host_id == kwargs["expected_host_id"]:
             self.conversation.host_id = None
+        return self.conversation if return_conversation else None
 
     def list_items(
         self, conversation_id: str, limit: int = 100, order: str = "asc", **_: Any

@@ -42,9 +42,24 @@ from .model_auth import (
 )
 from .model_credential import CredentialLifecycle
 from .model_egress import FrozenModelRoute
-from .model_signing import SignedModelRequest, SigningRejected, reconstruct_signed_request
+from .model_signing import (
+    SIGNER_EVENT_PREFIX,
+    SIGNING_REJECTED_BODY,
+    SignedModelRequest,
+    SigningRejected,
+    reconstruct_signed_request,
+)
 
 _CONFIG_KEYS = frozenset({"binding_id", "endpoint", "routes"})
+
+
+def _emit_signer_event(event: dict[str, object]) -> None:
+    """Write one event line for the supervisor, which logs it on the runner side."""
+    with contextlib.suppress(Exception):
+        sys.stderr.write(SIGNER_EVENT_PREFIX + json.dumps(event, separators=(",", ":")) + "\n")
+        sys.stderr.flush()
+
+
 _UCODE_CONFIG_KEYS = _CONFIG_KEYS | {"auth_profile"}
 _ROUTE_KEYS = frozenset({"method", "host", "path"})
 _TEST_BINDING = "test-fake-provider-v1"
@@ -344,7 +359,7 @@ class _SignerRelay(EgressProxy):
                 body=body,
             )
         except SigningRejected:
-            await self._send_forbidden(client_writer, "")
+            await self._send_signing_rejected(client_writer)
             return False
         try:
             bearer_token = await self._credential_source.token_for_request()
@@ -363,11 +378,15 @@ class _SignerRelay(EgressProxy):
                 body=body,
             )
         except SigningRejected:
-            await self._send_forbidden(client_writer, "")
+            await self._send_signing_rejected(client_writer)
             return False
         if port != 443:
             await self._send_forbidden(client_writer, "")
             return False
+        if signed.dropped_tool_types:
+            _emit_signer_event(
+                {"event": "tool_declarations_dropped", "types": list(signed.dropped_tool_types)}
+            )
 
         try:
             connect_host = (
@@ -639,6 +658,20 @@ class _SignerRelay(EgressProxy):
     async def _send_forbidden(writer: asyncio.StreamWriter, message: str) -> None:
         del message
         await _send_generic_error(writer, 403, "Forbidden")
+
+    @staticmethod
+    async def _send_signing_rejected(writer: asyncio.StreamWriter) -> None:
+        response = (
+            b"HTTP/1.1 403 Forbidden\r\n"
+            b"Content-Type: application/json\r\n"
+            b"Content-Length: "
+            + str(len(SIGNING_REJECTED_BODY)).encode()
+            + b"\r\nConnection: close\r\n\r\n"
+            + SIGNING_REJECTED_BODY
+        )
+        with contextlib.suppress(Exception):
+            writer.write(response)
+            await writer.drain()
 
     @staticmethod
     async def _send_bad_gateway(writer: asyncio.StreamWriter, message: str) -> None:

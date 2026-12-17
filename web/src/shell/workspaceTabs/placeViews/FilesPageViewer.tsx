@@ -13,6 +13,7 @@ import {
 } from "react";
 
 import { isVegaLitePath } from "@/components/charts/vegaLiteSpec";
+import { SandboxResumeNoticeView } from "@/components/SandboxResumeNotice";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -27,6 +28,7 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/comp
 import { type Comment, useComments } from "@/hooks/useComments";
 import { useComparisonFileDiff } from "@/hooks/useComparisonFileDiff";
 import { useFileContent } from "@/hooks/useFileContent";
+import { useSandboxResume } from "@/hooks/useSandboxResume";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { useStickyScroll } from "@/lib/fileViewPreferences";
@@ -74,6 +76,8 @@ export interface FilesPageViewerProps {
   onShowChanges?: () => void;
   /** Opens a file picked from the path's breadcrumbs; without it they only show the path. */
   onOpenFile?: (path: string) => void;
+  /** Leaves the file for the list of every file, from its path's leading `/`. */
+  onShowAllFiles?: () => void;
   /** Registers the question the tab asks before it leaves unsaved edits; returns the unregister. */
   registerLeaveGuard?: (guard: FilesPageLeaveGuard) => () => void;
   /** The session's permission level, which limits the app's viewer as it does elsewhere. */
@@ -104,6 +108,7 @@ export function FilesPageViewer({
   onClose,
   onShowChanges,
   onOpenFile,
+  onShowAllFiles,
   registerLeaveGuard,
   permissionLevel,
   commentId,
@@ -119,10 +124,12 @@ export function FilesPageViewer({
         workspaceName={workspaceFolderName(workspaceRoot)}
         onOpenFile={onOpenFile}
         canBrowseOutside={isOwnerLevel(permissionLevel ?? null)}
+        onShowAllFiles={onShowAllFiles}
       />
     </TooltipProvider>
   );
   const file = useFileContent(conversationId, path, { visible: active });
+  const sandbox = useSandboxResume(conversationId);
   const contentType = file.data?.content_type;
   const chartsEnabled = isFeatureEnabled(useServerInfo(), "vega_lite_charts");
   // Rich previews show in the app's viewer, which then draws the toolbar row.
@@ -207,7 +214,11 @@ export function FilesPageViewer({
     >
       {!file.data || text === null ? (
         <div className="flex flex-1 items-center justify-center">
-          <Spinner aria-label={`Loading ${path}`} />
+          {sandbox.status === "none" ? (
+            <Spinner aria-label={`Loading ${path}`} />
+          ) : (
+            <SandboxResumeNoticeView view={sandbox} purpose="open this file" />
+          )}
         </div>
       ) : (
         <TextFile

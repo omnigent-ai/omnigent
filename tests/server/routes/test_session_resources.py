@@ -372,6 +372,8 @@ class _FakeRunnerClient:
         self._text_responses = text_responses or {}
         self.calls: list[tuple[str, str]] = []
         self.post_json_calls: list[tuple[str, Any]] = []
+        # Each PUT's body as sent: ``("json", obj)`` or ``("content", bytes)``.
+        self.put_bodies: list[tuple[str, Any]] = []
         # Query params passed to each GET, in call order. ``None`` when
         # the caller sent no params — lets tests assert that a proxy
         # forwarded (or deliberately dropped) the incoming query string.
@@ -460,10 +462,13 @@ class _FakeRunnerClient:
         url: str,
         *,
         json: Any = None,
+        content: bytes | None = None,
+        headers: dict[str, str] | None = None,
         timeout: float | None = None,
     ) -> httpx.Response:
         """Record and return a PUT response."""
-        del json, timeout
+        del headers, timeout
+        self.put_bodies.append(("content", content) if content is not None else ("json", json))
         return self._make_response("PUT", url)
 
     async def patch(
@@ -490,10 +495,15 @@ class _RoutedRunner:
 
 
 class _FakeRunnerRouter:
-    def __init__(self, client: _FakeRunnerClient) -> None:
+    def __init__(self, client: _FakeRunnerClient, *, capabilities: tuple[str, ...] = ()) -> None:
         self.client = client
         self.resource_calls: list[str] = []
         self.resource_conversations: list[Conversation | None] = []
+        self.capabilities = capabilities
+
+    def runner_has_capability(self, runner_id: str, capability: str) -> bool:
+        del runner_id
+        return capability in self.capabilities
 
     def client_for_session_control(
         self, conversation_id: str, *, conversation: Conversation | None = None
@@ -4202,8 +4212,8 @@ async def test_the_server_vouches_for_its_prs_and_owns_unlinks(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("features", "stamp"),
-    [(None, None), ("", True), ("-github_read_budget", False)],
-    ids=["outside-a-server", "default-on", "off"],
+    [(None, None), ("", True), ("-github_read_budget", False), ("github_etag_reads", True)],
+    ids=["outside-a-server", "default-on", "off", "etag-reads-on"],
 )
 async def test_the_server_stamps_its_read_budget_on_every_github_request(
     pr_client: httpx.AsyncClient,
@@ -4220,15 +4230,23 @@ async def test_the_server_stamps_its_read_budget_on_every_github_request(
     set_runner_router(_FakeRunnerRouter(runner))  # type: ignore[arg-type]
     path = f"/v1/sessions/{_PR_SESSION}/resources/github"
 
+    # github_etag_reads is off unless turned on, and stamped beside the budget.
+    etag_reads = None if features is None else features == "github_etag_reads"
     for read in (path, f"{path}/changes"):
         assert (await pr_client.get(read)).status_code == 200
         assert (runner.get_params[-1] or {}).get("github_read_budget") is stamp
+        assert (runner.get_params[-1] or {}).get("github_etag_reads") is etag_reads
 
     # A write's stamp also goes in the runner's query, where the runner reads it.
     labels = {"pr_url": _FIRST_PR, "add": ["bug"], "remove": []}
     await pr_client.post(f"{path}/prs", json={"url": _FIRST_PR, "action": "attach"})
     assert (await pr_client.post(f"{path}/labels", json=labels)).status_code == 200
-    expected = "" if stamp is None else f"?github_read_budget={str(stamp).lower()}"
+    expected = (
+        ""
+        if stamp is None
+        else f"?github_read_budget={str(stamp).lower()}"
+        f"&github_etag_reads={str(etag_reads).lower()}"
+    )
     assert runner.post_json_calls[-1][0] == f"{path}/labels{expected}"
 
 
@@ -6248,6 +6266,81 @@ async def test_file_write_and_edit_refuse_a_body_that_is_not_a_json_object(
     assert resp.status_code == 400, resp.text
     assert resp.json()["detail"].startswith(detail), resp.text
     assert fake_runner.calls == []
+
+
+_LARGE_WRITE_PATH = (
+    "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/environments/default"
+    "/filesystem/big.txt"
+)
+
+
+def _bind_test_session_to_runner(app: FastAPI) -> None:
+    store = app.state.test_conversation_store
+    conversation = store._conversations["79b22ebd2309e48fdeb450c65611d51b"]
+    store._conversations[conversation.id] = dataclasses.replace(
+        conversation, runner_id="runner_one"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runner_takes_chunks", [True, False], ids=["new_runner", "old_runner"])
+async def test_a_large_file_write_reaches_the_runner_unparsed_only_if_it_takes_chunks(
+    client: httpx.AsyncClient, app: FastAPI, runner_takes_chunks: bool
+) -> None:
+    """A large body goes as received to a runner that checks it, else as today."""
+    from omnigent.runner.transports.ws_tunnel.frames import (
+        BODY_CHUNK_MAX_BYTES,
+        CAP_REQUEST_BODY_CHUNKS,
+    )
+
+    _bind_test_session_to_runner(app)
+    fake_runner = _FakeRunnerClient(payload=_fs_write_payload())
+    capabilities = (CAP_REQUEST_BODY_CHUNKS,) if runner_takes_chunks else ()
+    set_runner_router(_FakeRunnerRouter(fake_runner, capabilities=capabilities))  # type: ignore[arg-type]
+    document = {"content": "x" * (BODY_CHUNK_MAX_BYTES + 10), "encoding": "utf-8"}
+    raw = json.dumps(document).encode()
+
+    resp = await client.put(
+        _LARGE_WRITE_PATH, content=raw, headers={"content-type": "application/json"}
+    )
+
+    assert resp.status_code == 200, resp.text
+    expected = ("content", raw) if runner_takes_chunks else ("json", document)
+    assert fake_runner.put_bodies == [expected]
+
+
+@pytest.mark.asyncio
+async def test_a_large_invalid_body_gets_a_400_from_either_runner(
+    client: httpx.AsyncClient, app: FastAPI
+) -> None:
+    """An older runner's write is refused here; a new runner refuses it with the same 400."""
+    from omnigent.runner.transports.ws_tunnel.frames import (
+        BODY_CHUNK_MAX_BYTES,
+        CAP_REQUEST_BODY_CHUNKS,
+    )
+
+    _bind_test_session_to_runner(app)
+    raw = b"[" + b"1," * BODY_CHUNK_MAX_BYTES + b"1]"
+    older = _FakeRunnerClient(payload=_fs_write_payload())
+    set_runner_router(_FakeRunnerRouter(older))  # type: ignore[arg-type]
+    resp = await client.put(
+        _LARGE_WRITE_PATH, content=raw, headers={"content-type": "application/json"}
+    )
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["detail"] == "Request body must be a JSON object."
+    assert older.put_bodies == []
+
+    refusal: dict[str, object] = {
+        "error": {"code": "invalid_input", "message": "Request body must be a JSON object."}
+    }
+    newer = _FakeRunnerClient(payload=refusal, status_code=400)
+    set_runner_router(_FakeRunnerRouter(newer, capabilities=(CAP_REQUEST_BODY_CHUNKS,)))  # type: ignore[arg-type]
+    resp = await client.put(
+        _LARGE_WRITE_PATH, content=raw, headers={"content-type": "application/json"}
+    )
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["detail"] == "Request body must be a JSON object."
+    assert newer.put_bodies == [("content", raw)]
 
 
 @pytest.mark.asyncio
@@ -12988,7 +13081,7 @@ async def test_claude_native_slash_command_drains_its_queued_entry_under_either_
 ) -> None:
     """A web-typed command drains its entry whether Claude records it plugin-qualified or bare.
 
-    The older entry still waits for its own mirror.
+    The command keeps its web author, and the older entry still waits for its own mirror.
     """
     from omnigent.runtime import pending_inputs
     from omnigent.server.routes.sessions import _persist_external_conversation_item
@@ -12999,7 +13092,9 @@ async def test_claude_native_slash_command_drains_its_queued_entry_under_either_
     conv = store.get_conversation(sid)
     assert conv is not None
     older = pending_inputs.record(sid, [{"type": "input_text", "text": "still on its way"}])
-    pending_inputs.record(sid, [{"type": "input_text", "text": typed}])
+    pending_inputs.record(
+        sid, [{"type": "input_text", "text": typed}], created_by="bob@example.com"
+    )
     body = SessionEventInput(
         type="external_conversation_item",
         data={
@@ -13021,9 +13116,11 @@ async def test_claude_native_slash_command_drains_its_queued_entry_under_either_
             conv,
             body,
             store,  # type: ignore[arg-type]
+            created_by="owner@example.com",
         )
 
         assert [item.type for item in store.appended_items] == ["slash_command"]
+        assert store.appended_items[0].created_by == "bob@example.com"
         assert [entry["pending_id"] for entry in pending_inputs.snapshot_for(sid)] == [older]
     finally:
         pending_inputs.reset_for_tests()
@@ -13108,6 +13205,7 @@ async def test_claude_native_plugin_slash_command_leaves_a_different_queued_comm
     """Trying the bare name never settles an entry with other arguments or another command.
 
     The receipt says so: it names no entry, so clients leave their bubbles alone.
+    A command typed in the terminal takes the forwarding user as its author.
     """
     from omnigent.runtime import pending_inputs
     from omnigent.server.routes.sessions import _persist_external_conversation_item
@@ -13119,7 +13217,9 @@ async def test_claude_native_plugin_slash_command_leaves_a_different_queued_comm
     sid = "64a784c3aa907d1774f44313546947c6"
     conv = store.get_conversation(sid)
     assert conv is not None
-    other = pending_inputs.record(sid, [{"type": "input_text", "text": typed}])
+    other = pending_inputs.record(
+        sid, [{"type": "input_text", "text": typed}], created_by="alice@example.com"
+    )
     body = SessionEventInput(
         type="external_conversation_item",
         data={
@@ -13141,10 +13241,13 @@ async def test_claude_native_plugin_slash_command_leaves_a_different_queued_comm
             conv,
             body,
             store,  # type: ignore[arg-type]
+            created_by="bob@example.com",
         )
 
         assert [item.type for item in store.appended_items] == ["slash_command"]
+        assert store.appended_items[0].created_by == "bob@example.com"
         assert [event["cleared_pending_id"] for event in published] == [None]
+        assert [event["item"].get("created_by") for event in published] == ["bob@example.com"]
         assert [entry["pending_id"] for entry in pending_inputs.snapshot_for(sid)] == [other]
     finally:
         pending_inputs.reset_for_tests()

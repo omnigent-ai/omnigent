@@ -311,6 +311,50 @@ def _is_login_redirect_or_unauthorized(response: httpx.Response) -> bool:
     return "/oidc/" in location or "/.auth/" in location
 
 
+# Deeper argument objects stay strings: httpx's JSON encoder can exhaust the stack on them.
+_MAX_ARGUMENT_NESTING_DEPTH = 128
+
+
+def _json_nesting_depth(value: object) -> int:
+    """Count the container levels in a decoded JSON value, walking iteratively."""
+    deepest = 0
+    pending: list[tuple[object, int]] = [(value, 0)]
+    while pending:
+        node, depth = pending.pop()
+        if isinstance(node, dict):
+            children: list[object] = list(node.values())
+        elif isinstance(node, list):
+            children = node
+        else:
+            continue
+        deepest = max(deepest, depth + 1)
+        pending.extend((child, depth + 1) for child in children)
+    return deepest
+
+
+def decode_json_object_arguments(arguments: object) -> object:
+    """
+    Decode a JSON-object argument string; return anything else unchanged.
+
+    Producers call this before posting a ``PHASE_TOOL_CALL`` so structured
+    arguments travel as a dict in the body the server parses once. Free-form
+    text (e.g. Codex's patch text), invalid or deeply nested JSON, and objects
+    nested past :data:`_MAX_ARGUMENT_NESTING_DEPTH` stay strings.
+
+    :param arguments: A tool call's ``arguments``, e.g. ``'{"command": "ls"}'``.
+    :returns: The decoded dict, or ``arguments`` itself.
+    """
+    if not isinstance(arguments, str):
+        return arguments
+    try:
+        decoded = json.loads(arguments)
+    except (ValueError, RecursionError):
+        return arguments
+    if not isinstance(decoded, dict) or _json_nesting_depth(decoded) > _MAX_ARGUMENT_NESTING_DEPTH:
+        return arguments
+    return decoded
+
+
 def hook_payload_to_evaluation_request(
     hook_event: str,
     payload: dict[str, object],
@@ -367,14 +411,19 @@ def hook_payload_to_evaluation_request(
         return None
     tool_input = payload.get("tool_input") or {}
     if hook_event == _PRE_TOOL_USE:
+        data: dict[str, object] = {
+            "name": tool_name,
+            "arguments": decode_json_object_arguments(tool_input),
+        }
+        # Codex's apply_patch names files by absolute path; the hook's cwd places them.
+        cwd = payload.get("cwd")
+        if isinstance(cwd, str):
+            data["cwd"] = cwd
         return {
             "event": {
                 "type": "PHASE_TOOL_CALL",
                 "target": "",
-                "data": {
-                    "name": tool_name,
-                    "arguments": tool_input,
-                },
+                "data": data,
                 "context": {},
             },
         }
@@ -747,6 +796,15 @@ def _reauth_before_deadline(
     return result.result(timeout=max(0.0, absolute_deadline - time.monotonic()))
 
 
+# Prefix of the error returned when the request body cannot be encoded.
+REQUEST_ENCODING_FAILED_ERROR = "policy request could not be encoded"
+
+
+def is_request_encoding_failure(api_error: str | None) -> bool:
+    """Return True when ``post_evaluate_with_retry`` failed to encode the request body."""
+    return api_error is not None and api_error.startswith(REQUEST_ENCODING_FAILED_ERROR)
+
+
 def post_evaluate_with_retry(
     url: str,
     headers: dict[str, str],
@@ -843,9 +901,13 @@ def post_evaluate_with_retry(
         attempt_started = time.monotonic()
         held_poll_severed = False
         try:
-            resp = _post_evaluate_request(
-                url, headers, request_body, timeout, trust_env, absolute_deadline
-            )
+            try:
+                resp = _post_evaluate_request(
+                    url, headers, request_body, timeout, trust_env, absolute_deadline
+                )
+            except (RecursionError, TypeError, ValueError) as exc:
+                # The body cannot be encoded; retrying the same request cannot succeed.
+                return None, f"{REQUEST_ENCODING_FAILED_ERROR}: {type(exc).__name__}"
             if absolute_deadline is not None and time.monotonic() >= absolute_deadline:
                 return None, "hook deadline exhausted"
             if reauth is not None and not reauthed and _is_login_redirect_or_unauthorized(resp):

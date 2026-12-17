@@ -1,4 +1,20 @@
-import { useProjectFileScope } from "@/projectHome/projectFileViewerScope";
+import { ProjectDocumentEditor } from "@/projectHome/ProjectDocumentEditor";
+import {
+  type ProjectDocumentSource,
+  useProjectFileScope,
+} from "@/projectHome/projectFileViewerScope";
+import { SIGNED_OUT_DRAFT_OWNER } from "@/lib/workspaceDraftOwner";
+import {
+  readProjectFileDraft,
+  updateProjectFileDraft,
+  acknowledgeProjectFileDraft,
+  acknowledgeProjectFileEditDraft,
+  DELETED_PROJECT_FILE_COMMENT,
+  subscribeProjectFileDraftAcknowledgement,
+  getProjectFileDraftSubmission,
+  submitProjectFileDraft,
+  type ProjectFileDraft,
+} from "@/projectHome/projectFileDrafts";
 import { anchorStartIn } from "./commentAnchoring";
 // Right-panel file viewer with Shiki syntax highlighting and a comments side panel.
 //
@@ -12,6 +28,7 @@ import { anchorStartIn } from "./commentAnchoring";
 //   └──────────────────────────────────┴──────────────────┘
 
 import { DEFAULT_FILES_PANEL_PREFERENCES } from "@/lib/filesPanelPreferences";
+import { SandboxResumeNoticeView } from "@/components/SandboxResumeNotice";
 import { FileViewerContext, useWorkspacePaths, type FilePosition } from "./FileViewerContext";
 import {
   revealInFileManager,
@@ -99,6 +116,7 @@ import {
 } from "@/components/KeyboardShortcut";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { downloadApiFile, downloadWorkspaceFile, useFileContent } from "@/hooks/useFileContent";
+import { useSandboxResume } from "@/hooks/useSandboxResume";
 import { useHostSshTarget } from "@/hooks/useHostSshTarget";
 import { useRepositoryContext } from "@/hooks/useRepositoryContext";
 import { useSessionPullRequests } from "@/hooks/useSessionPullRequests";
@@ -152,9 +170,11 @@ import {
   MONACO_SPLIT_BREAKPOINT,
   type SaveStatus,
   detectLang,
+  hasNoTextDiff,
   isBinaryPath,
   isImageFile,
   isMarkdownTooLargeForPreview,
+  isMarkdownTooLargeForCommentablePreview,
   isMarkdownTooLargeForRichView,
   type PreviewableViewMode,
   resolveFileViewMode,
@@ -163,7 +183,7 @@ import {
   isPdfFile,
   openHtmlArtifactInNewTab,
 } from "./codeViewerHelpers";
-import { CommentsPanel, type ActiveSelection } from "./CommentsPanel";
+import { CommentsPanel, hasPendingCommentEdit, type ActiveSelection } from "./CommentsPanel";
 import { isDataTablePath, isSpreadsheetPath } from "./dataTable";
 import { isVegaLitePath } from "@/components/charts/vegaLiteSpec";
 import { useScrollRestore } from "./useScrollRestore";
@@ -622,6 +642,7 @@ function FileViewerBody({
       ...(sshTarget ? { sshTarget } : {}),
     },
   );
+  const sandboxResume = useSandboxResume(project ? null : conversationId);
 
   // Build the navigable file list from all changed files (including deleted),
   // sorted the same way FilesPanel sorts its flat view so the "X/N" index
@@ -687,7 +708,51 @@ function FileViewerBody({
   }, [projectDocument, linkedCommentId, project?.commentActivation]);
   const viewModeInitializedRef = useRef(false);
   const prevOpenRef = useRef(open);
-  const [activeSelection, setActiveSelection] = useState<ActiveSelection | null>(null);
+  const [savedDraft, setSavedDraft] = useState(() =>
+    project ? readProjectFileDraft(project.projectId, project.file.id, project.owner) : null,
+  );
+  const [, refreshDraftSubmission] = useState(0);
+  const draftSubmission = project
+    ? getProjectFileDraftSubmission(
+        project.projectId,
+        project.file.id,
+        project.owner,
+        savedDraft?.revision,
+      )
+    : undefined;
+  useEffect(() => {
+    if (!draftSubmission) return;
+    let mounted = true;
+    const settled = () => {
+      if (mounted) refreshDraftSubmission((version) => version + 1);
+    };
+    void draftSubmission.then(settled, settled);
+    return () => {
+      mounted = false;
+    };
+  }, [draftSubmission]);
+  const saveDraft = useCallback(
+    (
+      patch: Partial<ProjectFileDraft> | ((current: ProjectFileDraft) => Partial<ProjectFileDraft>),
+    ) => {
+      if (!project) return;
+      const next = updateProjectFileDraft(
+        project.projectId,
+        project.file.id,
+        patch,
+        project.owner,
+        savedDraftRef.current,
+      );
+      savedDraftRef.current = next;
+      setSavedDraft(next);
+      return next;
+    },
+    [project],
+  );
+  const [activeSelection, setActiveSelection] = useState<ActiveSelection | null>(
+    savedDraft?.selection ?? null,
+  );
+  const restoredDraftSelection = useRef(savedDraft?.selection);
   const [viewedSelection, setViewedSelection] = useState<ActiveSelection | null>(null);
   // Measured width of the code/diff content area. Drives whether the
   // split/unified toggle is offered: split is only usable at >= the Monaco
@@ -706,23 +771,84 @@ function FileViewerBody({
   const [contentWidth, setContentWidth] = useState<number | null>(null);
   // Tracks the in-progress comment textarea body. Used by MarkdownCommentPlugin
   // to decide whether to preserve the pending mark when the user clicks away.
-  const pendingBodyRef = useRef("");
+  const pendingBodyRef = useRef(savedDraft?.body ?? "");
+  const savedDraftRef = useRef(savedDraft);
+  savedDraftRef.current = savedDraft;
+  useEffect(() => {
+    if (!project) return;
+    return subscribeProjectFileDraftAcknowledgement(
+      project.projectId,
+      project.file.id,
+      project.owner,
+      (revision, next, commentId) => {
+        if (commentId) {
+          if (
+            revision !== DELETED_PROJECT_FILE_COMMENT &&
+            savedDraftRef.current?.editRevisions?.[commentId] !== revision
+          )
+            return false;
+          const { [commentId]: _edit, ...edits } = savedDraftRef.current?.edits ?? {};
+          const { [commentId]: _revision, ...editRevisions } =
+            savedDraftRef.current?.editRevisions ?? {};
+          const acknowledged = {
+            body: "",
+            selection: null,
+            ...savedDraftRef.current,
+            edits,
+            editRevisions,
+          };
+          savedDraftRef.current = acknowledged;
+          setSavedDraft(acknowledged);
+          return true;
+        }
+        if (savedDraftRef.current?.revision !== revision) return false;
+        const acknowledged =
+          project.owner === SIGNED_OUT_DRAFT_OWNER
+            ? {
+                ...next,
+                edits: savedDraftRef.current?.edits ?? {},
+                editRevisions: savedDraftRef.current?.editRevisions,
+              }
+            : next;
+        pendingBodyRef.current = "";
+        savedDraftRef.current = acknowledged;
+        setSavedDraft(acknowledged);
+        setActiveSelection(null);
+        return true;
+      },
+    );
+  }, [project]);
   const selectionRef = useRef(activeSelection);
   selectionRef.current = activeSelection;
   const pendingCommentEdits = useRef(new Set<string>());
+  // Only a successful final page can rule out an edit's comment. Keep its draft either way.
+  const completeComments =
+    commentsQuery.isSuccess &&
+    commentsQuery.fetchStatus === "idle" &&
+    projectPaging?.hasMore === false
+      ? commentsQuery.data
+      : undefined;
   useLayoutEffect(() => {
     const reader = project?.pendingComment;
     if (!reader) return;
     const fileId = project?.file.id;
-    reader.current = (targetFileId) =>
-      Boolean(
+    reader.current = (targetFileId) => {
+      if (
         pendingCommentEdits.current.size ||
-        (targetFileId !== fileId && pendingBodyRef.current.trim()),
-      );
+        (targetFileId !== fileId && pendingBodyRef.current.trim())
+      )
+        return true;
+      const edits = savedDraftRef.current?.edits;
+      if (!edits) return false;
+      return completeComments
+        ? completeComments.some(({ id, body }) => hasPendingCommentEdit(edits[id], body))
+        : Object.values(edits).some((body) => body.trim());
+    };
     return () => {
       reader.current = null;
     };
-  }, [project?.pendingComment, project?.file.id]);
+  }, [project?.pendingComment, project?.file.id, completeComments]);
+  const [projectEdit, setProjectEdit] = useState<ProjectDocumentSource | null>(null);
   const [isEditorDirty, setIsEditorDirty] = useState(false);
   // Acceptance clears this synchronously before entering another navigation guard.
   const isEditorDirtyRef = useRef(false);
@@ -764,9 +890,11 @@ function FileViewerBody({
   const [tocOpen, setTocOpen] = useState(false);
   // Reset selection state whenever the file changes.
   useEffect(() => {
-    if (!projectDocument) setActiveSelection(null);
+    if (!projectDocument) {
+      setActiveSelection(null);
+      handleDirtyChange(false);
+    }
     setViewedSelection(null);
-    handleDirtyChange(false);
     setSaveStatus("idle");
     setTocOpen(false);
   }, [path, handleDirtyChange, projectDocument]);
@@ -1012,12 +1140,21 @@ function FileViewerBody({
     pages: new Map<number, HTMLElement>(),
   });
   const handlePdfTextLayerReady = useCallback(
-    (page: number, element: HTMLElement) =>
+    (page: number, element: HTMLElement) => {
       setPdfTextPages((current) => ({
         blob: pdfBlob,
         pages: new Map(current.blob === pdfBlob ? current.pages : []).set(page, element),
-      })),
-    [pdfBlob],
+      }));
+      const restored = restoredDraftSelection.current;
+      if (restored && restored === selectionRef.current) {
+        const anchor = decodePdfAnchor(restored.anchor_content);
+        if (anchor?.page === page && !pdfAnchorMatchesPage(anchor, element)) {
+          setActiveSelection(null);
+          saveDraft({ selection: null });
+        }
+      }
+    },
+    [pdfBlob, saveDraft],
   );
   const [pdfAnchorVersion, setPdfAnchorVersion] = useState<{
     blob: Blob;
@@ -1109,13 +1246,19 @@ function FileViewerBody({
     if (!fileQuery.data || markdownAnchorPending) return null;
     const anchor = activeSelection.anchor_content;
     if (!anchor) return activeSelection;
-    if (isPdfAnchor(anchor))
+    const restored = activeSelection === restoredDraftSelection.current;
+    if (isPdfAnchor(anchor)) {
+      const decoded = decodePdfAnchor(anchor);
+      const page =
+        pdfTextPages.blob === pdfBlob ? pdfTextPages.pages.get(decoded?.page ?? 0) : undefined;
       return fileQuery.data.content_type !== "application/pdf" ||
-        !decodePdfAnchor(anchor) ||
+        !decoded ||
         pdfAnchorPending ||
-        activeSelection === stalePdfSelection
+        activeSelection === stalePdfSelection ||
+        (restored && (!page || !pdfAnchorMatchesPage(decoded, page)))
         ? null
         : activeSelection;
+    }
     const comment: Comment = {
       ...activeSelection,
       id: "",
@@ -1128,6 +1271,7 @@ function FileViewerBody({
       created_by: null,
     };
     if (detectLang(path) === "markdown") {
+      if (restored && !projectAnchorMatch?.originalRangeMatches(comment)) return null;
       const moved = projectAnchorMatch?.remap(comment);
       if (!moved) return null;
       return moved.start_index === activeSelection.start_index &&
@@ -1136,7 +1280,7 @@ function FileViewerBody({
         : { ...activeSelection, start_index: moved.start_index, end_index: moved.end_index };
     }
     const start = anchorStartIn(fileContent, anchor, activeSelection.start_index);
-    if (start < 0) return null;
+    if (start < 0 || (restored && start !== activeSelection.start_index)) return null;
     return start === activeSelection.start_index
       ? activeSelection
       : { ...activeSelection, start_index: start, end_index: start + anchor.length };
@@ -1148,6 +1292,8 @@ function FileViewerBody({
     unanchoredIds,
     stalePdfSelection,
     pdfAnchorPending,
+    pdfTextPages,
+    pdfBlob,
     conversationId,
     path,
     projectAnchorMatch,
@@ -1184,6 +1330,7 @@ function FileViewerBody({
         }
       : null;
   }, [viewedSelection, viewerSelection, openComments, addressedComments]);
+  const persistDraft = (body: string) => saveDraft({ body, selection: activeSelection });
   // Address All sends Files drafts across paths; this file's own query supplies its drafts.
   // Until both lists load, a send would silently skip the unloaded list's drafts.
   const { ids: addressableCommentIds, fileCount: addressableFileCount } = useMemo(() => {
@@ -1232,12 +1379,14 @@ function FileViewerBody({
       )
         nextSelection = selectionRef.current;
       setActiveSelection(nextSelection);
+      if (project && pendingBodyRef.current)
+        saveDraft({ body: pendingBodyRef.current, selection: nextSelection });
       if (selection !== null) {
         commentsInitializedRef.current = true;
         setCommentsOpen(true);
       }
     },
-    [filePosition, openComments, project],
+    [filePosition, openComments, project, saveDraft],
   );
 
   // Apply the linked comment from the URL once per explicit activation.
@@ -1376,7 +1525,8 @@ function FileViewerBody({
     path: string;
     source: boolean | undefined;
     noPreview: boolean;
-  }>({ conversationId, path, source: undefined, noPreview: false });
+    overCommentLimit: boolean;
+  }>({ conversationId, path, source: undefined, noPreview: false, overCommentLimit: false });
   // A Markdown file always opens in its default view, so a Preview/Edit/Source
   // choice lasts only for this file visit; persisting it would change how every
   // later Markdown file opens.
@@ -1389,6 +1539,7 @@ function FileViewerBody({
   // replace the editor while it contains newer unsaved edits.
   let markdownSourceFallback = markdownRouting.source;
   let markdownPreviewFallback = markdownRouting.noPreview;
+  let markdownOverCommentLimit = markdownRouting.overCommentLimit;
   if (
     markdownRouting.conversationId !== conversationId ||
     markdownRouting.path !== path ||
@@ -1397,15 +1548,18 @@ function FileViewerBody({
     markdownSourceFallback = fileQuery.data
       ? isMarkdownTooLargeForRichView(lang, fileContent)
       : undefined;
+    // Truncated Markdown stays read-only: the rich view within its limit, Source above it.
     markdownPreviewFallback =
-      !!fileQuery.data &&
-      lang === "markdown" &&
-      (!!fileQuery.data.truncated || isMarkdownTooLargeForPreview(lang, fileContent));
+      !!fileQuery.data && lang === "markdown" && isMarkdownTooLargeForPreview(lang, fileContent);
+    // Latched with the other routing so an autosave crossing the limit keeps the editor mounted.
+    markdownOverCommentLimit =
+      !!fileQuery.data && isMarkdownTooLargeForCommentablePreview(lang, fileContent);
     setMarkdownRouting({
       conversationId,
       path,
       source: markdownSourceFallback,
       noPreview: markdownPreviewFallback,
+      overCommentLimit: markdownOverCommentLimit,
     });
     // Reset the per-visit Preview/Edit choice when the file changes.
     if (markdownRouting.conversationId !== conversationId || markdownRouting.path !== path) {
@@ -1544,11 +1698,12 @@ function FileViewerBody({
     }
   }
 
-  // Switch large markdown to Source for the preview's "switch to edit mode" hint.
+  // The preview's "switch to edit mode" hint opens the editor the file would open in:
+  // Source above the rich-editor limit, the rich editor otherwise.
   const handleRequestEditMode = useCallback(() => {
     setDeepLinkBiasPath(null);
-    setMarkdownMode({ conversationId, path, mode: "source" });
-  }, [conversationId, path]);
+    setMarkdownMode({ conversationId, path, mode: markdownSourceFallback ? "source" : "editor" });
+  }, [conversationId, path, markdownSourceFallback]);
 
   // Persist this viewer's own preferences so they survive a refresh. commentsOpen
   // is intentionally excluded — it's contextual (per-open), not a sticky
@@ -1594,12 +1749,30 @@ function FileViewerBody({
   // Keep cited chart and large Markdown source for the visit so clearing the
   // citation cannot drop unsaved edits by returning to Preview.
   const citedPreviewSource = viewMode === "source" && fileViewMode === "preview";
+  // A citation into medium Markdown opens its editable Source; pin it so clearing the
+  // citation does not return to the rich editor and drop the draft.
+  const citedMediumSource =
+    viewMode === "source" &&
+    fileViewMode === "editor" &&
+    lang === "markdown" &&
+    markdownOverCommentLimit;
   useEffect(() => {
     if (citedPreviewSource) {
-      if (markdownSourceFallback) setMarkdownMode({ conversationId, path, mode: "source" });
-      else if (isChartFile) setDeepLinkBiasPath(path);
+      if (markdownSourceFallback || markdownOverCommentLimit) {
+        setMarkdownMode({ conversationId, path, mode: "source" });
+      } else if (isChartFile) setDeepLinkBiasPath(path);
+    } else if (citedMediumSource) {
+      setMarkdownMode({ conversationId, path, mode: "source" });
     }
-  }, [citedPreviewSource, markdownSourceFallback, isChartFile, conversationId, path]);
+  }, [
+    citedPreviewSource,
+    citedMediumSource,
+    markdownSourceFallback,
+    markdownOverCommentLimit,
+    isChartFile,
+    conversationId,
+    path,
+  ]);
 
   const registerNavigationGuard = useContext(FileViewerContext)?.registerNavigationGuard;
   useLayoutEffect(() => {
@@ -1659,7 +1832,8 @@ function FileViewerBody({
   // would swallow the browser's find-in-page with no find widget to show.
   const isMonacoFindSurface =
     diffViewActive ||
-    ((lang !== "markdown" || markdownSourceFallback) &&
+    ((lang !== "markdown" ||
+      ((markdownSourceFallback || markdownOverCommentLimit) && viewMode === "source")) &&
       viewMode !== "preview" &&
       !isImage &&
       !isPdf &&
@@ -1704,7 +1878,7 @@ function FileViewerBody({
     };
   }, [open]);
   useEffect(() => {
-    if (!open || !isMonacoFindSurface) return;
+    if (!open || !isMonacoFindSurface || projectEdit) return;
     const handler = (e: KeyboardEvent) => {
       if (!(hasCommandModifier(e) && !e.altKey && !e.shiftKey && e.key === "f")) return;
       if (!viewerIsActiveSurfaceRef.current) return;
@@ -1720,7 +1894,7 @@ function FileViewerBody({
     // host page, not the file).
     window.addEventListener("keydown", handler, true);
     return () => window.removeEventListener("keydown", handler, true);
-  }, [open, isMonacoFindSurface, setSearchOpen]);
+  }, [open, isMonacoFindSurface, projectEdit, setSearchOpen]);
 
   // Reset the toggle when find is closed from inside Monaco (Escape or the
   // widget's ✕) so the next Cmd+F re-opens it instead of no-opping. Shared by
@@ -1758,7 +1932,7 @@ function FileViewerBody({
   const splitToggleAvailable =
     contentWidth === null || contentWidth === 0 || contentWidth >= MONACO_SPLIT_BREAKPOINT;
   useEffect(() => {
-    if (viewMode !== "editor") handleDirtyChange(false);
+    if (!projectDocument && viewMode !== "editor") handleDirtyChange(false);
     // Skip on mount — only clear when the user actively switches modes.
     // Clearing on mount would race with the linked-comment effect.
     if (
@@ -1857,6 +2031,25 @@ function FileViewerBody({
     onMenuOpen?: () => void;
   }
   const toolbarActions: ToolbarAction[] = [];
+  // The project preview path can end in .txt even when the upload has a binary extension.
+  const canEditUpload =
+    canEdit &&
+    project?.file.kind === "upload" &&
+    project.file.type !== "link" &&
+    !hasNoTextDiff(project.file.filename) &&
+    !isSpreadsheetPath(project.file.filename);
+  const projectEditSource = fileQuery.data?.projectEditSource;
+  if (canEditUpload && !projectFallback && fileQuery.isSuccess && projectEditSource) {
+    toolbarActions.push({
+      key: "project-edit",
+      label: "Edit",
+      icon: <PencilLineIcon className="size-4" />,
+      onSelect: () => {
+        setSearchOpen(false);
+        setProjectEdit(projectEditSource);
+      },
+    });
+  }
   if (onOpenInNewTab)
     toolbarActions.push({
       key: "project-new-tab",
@@ -1882,7 +2075,6 @@ function FileViewerBody({
     // Source. Large Markdown has no rich editor: Edit opens editable source for
     // this visit. Leaving the editable surface guards its unsaved edits.
     const largeMarkdown = !!markdownSourceFallback;
-    const editableMode = largeMarkdown ? "source" : "editor";
     const switchTo = (mode: PreviewableViewMode) => {
       // Re-selecting the active mode must not pop a discard dialog for nothing.
       if (mode === viewMode) return;
@@ -1903,7 +2095,12 @@ function FileViewerBody({
           setPreviewableViewMode(mode);
         }
       };
-      if (viewMode === editableMode) {
+      // Markdown's rich editor and its source view both hold unsaved edits, so leaving either guards them.
+      const holdsEdits =
+        lang === "markdown"
+          ? viewMode === "editor" || viewMode === "source"
+          : viewMode === "editor";
+      if (holdsEdits) {
         guardDirty(apply);
       } else {
         apply();
@@ -2182,6 +2379,9 @@ function FileViewerBody({
     });
   }
 
+  const visibleActions = projectEdit
+    ? toolbarActions.filter((action) => action.key === "comments")
+    : toolbarActions;
   const showNavButtons = currentNavIdx !== -1 && navigableFiles.length > 1 && !!onNavigateTo;
   const {
     headerRef: toolbarHeaderRef,
@@ -2199,7 +2399,7 @@ function FileViewerBody({
     // intrinsic width feeds the path-aware title reserve). Each shifts the constants
     // the effect reads.
     [
-      toolbarActions.map((a) => a.key).join(","),
+      visibleActions.map((a) => a.key).join(","),
       `back:${!frameless || mobileOverlay}`,
       `chip:${saveStatus !== "idle"}`,
       `nav:${showNavButtons}`,
@@ -2245,7 +2445,7 @@ function FileViewerBody({
   const renderActionButtons = (interactive: boolean) =>
     project?.readRefusalError
       ? null
-      : toolbarActions.map((action) =>
+      : visibleActions.map((action) =>
           action.menu ? (
             // A settings menu: one trigger opening a list of independent items
             // (toggles + actions). Toggles carry `keepOpen` so the menu stays open
@@ -2479,7 +2679,7 @@ function FileViewerBody({
               <DropdownMenu
                 onOpenChange={(isOpen) => {
                   // The overflow shows every menu's items, so each one opening applies.
-                  if (isOpen) for (const action of toolbarActions) action.onMenuOpen?.();
+                  if (isOpen) for (const action of visibleActions) action.onMenuOpen?.();
                 }}
               >
                 <DropdownMenuTrigger asChild>
@@ -2492,7 +2692,7 @@ function FileViewerBody({
                   className="w-auto min-w-40"
                   onCloseAutoFocus={closeFindMenu}
                 >
-                  {toolbarActions.map((action) =>
+                  {visibleActions.map((action) =>
                     action.options ? (
                       // Keep view-mode choices grouped in a submenu.
                       <DropdownMenuSub key={action.key}>
@@ -2610,6 +2810,9 @@ function FileViewerBody({
       </div>
 
       <BesideSidebarContent beside={besideSidebar}>
+        {!project && !fileQuery.data && sandboxResume.status !== "none" && (
+          <SandboxResumeNoticeView view={sandboxResume} layout="banner" purpose="open this file" />
+        )}
         {fileQuery.isRefetchError && !isDeletedFile && (
           <div
             role="status"
@@ -2651,7 +2854,21 @@ function FileViewerBody({
               name="this file"
               resetKey={JSON.stringify([conversationId, path, viewMode])}
             >
-              {projectReadDenied && !isEditorDirty ? null : isDeletedFile && viewMode !== "diff" ? (
+              {project && projectEdit ? (
+                <ProjectDocumentEditor
+                  {...projectEdit}
+                  projectId={project.projectId}
+                  fileId={project.file.id}
+                  path={path}
+                  canEdit={canEditUpload}
+                  onDirtyChange={handleDirtyChange}
+                  onDone={() => {
+                    handleDirtyChange(false);
+                    setProjectEdit(null);
+                  }}
+                />
+              ) : projectReadDenied && !isEditorDirty ? null : isDeletedFile &&
+                viewMode !== "diff" ? (
                 <div className="flex flex-col items-center justify-center gap-2 p-8 text-ui text-muted-foreground">
                   <Trash2Icon className="size-5 opacity-40" />
                   <span>This file has been deleted.</span>
@@ -2749,11 +2966,12 @@ function FileViewerBody({
                     searchInputRef={searchInputRef}
                     viewMode={viewMode}
                     markdownSourceFallback={markdownSourceFallback ?? false}
+                    markdownOverCommentLimit={markdownOverCommentLimit}
                     wrapLines={wrapLines}
                     tocOpen={tocOpen}
                     onTocToggle={() => setTocOpen((prev) => !prev)}
                     onRequestEditMode={
-                      lang === "markdown" && markdownSourceFallback
+                      lang === "markdown" && (markdownSourceFallback || markdownOverCommentLimit)
                         ? handleRequestEditMode
                         : undefined
                     }
@@ -2807,6 +3025,21 @@ function FileViewerBody({
                       paging: commentsQuery.projectPaging,
                       onClearSelection: () => handleSetActiveSelection(null, true),
                       unanchoredIds,
+                      draftBody: savedDraft?.body ?? "",
+                      draftSending: !!draftSubmission,
+                      editDrafts: savedDraft?.edits ?? {},
+                      onEditDraftChange: (id, text) => {
+                        saveDraft((current) => {
+                          const edits = { ...current.edits };
+                          if (text === null) {
+                            const { [id]: _removed, ...remaining } = edits;
+                            return { edits: remaining };
+                          }
+                          edits[id] = text;
+                          return { edits };
+                        });
+                      },
+                      onDraftChange: persistDraft,
                       onReply: (comment) =>
                         handleSetActiveSelection(
                           {
@@ -2838,41 +3071,58 @@ function FileViewerBody({
                     return Promise.resolve(false);
                   const selection = viewerSelection;
                   if ((selection?.anchor_content.length ?? 0) > 2000) return Promise.resolve(false);
+                  const submittedRevision =
+                    readProjectFileDraft(project.projectId, project.file.id, project.owner)
+                      ?.revision ?? savedDraftRef.current?.revision;
                   const submittedPdfGeneration = pdfAnchorPending
                     ? undefined
                     : pdfAnchorVersion?.generation;
-                  return writeProjectComment(() =>
-                    addComment
-                      .mutateAsync({
-                        path,
-                        body,
-                        start_index: selection?.start_index ?? 0,
-                        end_index: selection?.end_index ?? 0,
-                        anchor_content: selection?.anchor_content || null,
-                      })
-                      .then((created) => {
-                        if (
-                          selection &&
-                          isPdfAnchor(selection.anchor_content) &&
-                          submittedPdfGeneration !== undefined
-                        )
-                          setPdfAnchorVersion((current) =>
-                            current?.generation === submittedPdfGeneration
-                              ? {
-                                  ...current,
-                                  currentIds: new Set([...current.currentIds, created.id]),
-                                }
-                              : current,
-                          );
-                        return true;
+                  const submission = submitProjectFileDraft(
+                    project.projectId,
+                    project.file.id,
+                    project.owner,
+                    submittedRevision,
+                    () =>
+                      writeProjectComment(() =>
+                        addComment
+                          .mutateAsync({
+                            path,
+                            body,
+                            start_index: selection?.start_index ?? 0,
+                            end_index: selection?.end_index ?? 0,
+                            anchor_content: selection?.anchor_content || null,
+                          })
+                          .then((created) => {
+                            if (
+                              selection &&
+                              isPdfAnchor(selection.anchor_content) &&
+                              submittedPdfGeneration !== undefined
+                            )
+                              setPdfAnchorVersion((current) =>
+                                current?.generation === submittedPdfGeneration
+                                  ? {
+                                      ...current,
+                                      currentIds: new Set([...current.currentIds, created.id]),
+                                    }
+                                  : current,
+                              );
+                            return true;
+                          }),
+                      ).then((saved) => {
+                        return (
+                          saved &&
+                          acknowledgeProjectFileDraft(
+                            project.projectId,
+                            project.file.id,
+                            project.owner,
+                            submittedRevision,
+                            body,
+                          )
+                        );
                       }),
-                  ).then((saved) => {
-                    if (saved)
-                      setActiveSelection((current) =>
-                        current === activeSelection ? null : current,
-                      );
-                    return saved;
-                  });
+                  );
+                  refreshDraftSubmission((version) => version + 1);
+                  return submission;
                 }
                 if (activeSelection == null) return undefined;
                 addComment.mutate(
@@ -2922,17 +3172,44 @@ function FileViewerBody({
                   );
               }}
               onEditComment={(id, body) => {
-                if (project)
+                if (project) {
+                  const submitted = saveDraft((current) => ({
+                    edits: { ...current.edits, [id]: body },
+                  }));
+                  const submittedRevision = submitted?.editRevisions?.[id];
                   return writeProjectComment(() =>
                     updateComment.mutateAsync({ commentId: id, body }),
+                  ).then(
+                    (saved) =>
+                      saved &&
+                      acknowledgeProjectFileEditDraft(
+                        project.projectId,
+                        project.file.id,
+                        project.owner,
+                        id,
+                        submittedRevision,
+                        savedDraftRef.current,
+                      ),
                   );
+                }
                 updateComment.mutate({ commentId: id, body });
                 return undefined;
               }}
               onDeleteComment={(id) => {
                 if (viewedSelection?.comment_id === id) setViewedSelection(null);
-                if (project) void writeProjectComment(() => deleteComment.mutateAsync(id));
-                else deleteComment.mutate(id);
+                if (project) {
+                  void writeProjectComment(() => deleteComment.mutateAsync(id)).then((saved) => {
+                    if (saved)
+                      acknowledgeProjectFileEditDraft(
+                        project.projectId,
+                        project.file.id,
+                        project.owner,
+                        id,
+                        DELETED_PROJECT_FILE_COMMENT,
+                        savedDraftRef.current,
+                      );
+                  });
+                } else deleteComment.mutate(id);
                 const deleted = [...openComments, ...addressedComments].find((c) => c.id === id);
                 if (
                   deleted &&

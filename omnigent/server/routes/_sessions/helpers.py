@@ -17,7 +17,7 @@ import threading
 import time
 import urllib.parse
 import weakref
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import (
     AsyncIterator,
     Awaitable,
@@ -45,7 +45,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError, StatementError
 from starlette.datastructures import UploadFile
 
 from omnigent.codex_approval_modes import CODEX_NATIVE_PERMISSION_VALUES
-from omnigent.db.utils import generate_task_id
+from omnigent.db.utils import generate_task_id, now_epoch_us
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.debug_logging import debug_event, runner_log_scope
 from omnigent.entities import (
@@ -100,7 +100,6 @@ from omnigent.native.native_coding_agents import (
     native_coding_agent_for_wrapper_label,
 )
 from omnigent.native.permission_modes import (
-    PERMISSION_LAUNCH_ARGS,
     created_session_launch_args,
     inherited_permission_mode,
     without_codex_permission_args,
@@ -154,6 +153,13 @@ from omnigent.server.host_registry import (
     RunnerExitReports,
 )
 from omnigent.server.journal_markers import record_todo_markers
+from omnigent.server.launch_resolver import (  # noqa: F401
+    _derive_terminal_launch_args_from_spec,
+    _spec_config_flag_explicitly_disabled,
+    _spec_config_flag_explicitly_enabled,
+    _spec_harness,
+    _validate_terminal_launch_args,
+)
 from omnigent.server.managed_hosts import (
     MANAGED_SANDBOX_LABEL_NAMESPACE,
     ManagedHostLaunch,
@@ -268,6 +274,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     COST_CONTROL_OVERRIDE_VALUES,
     SUBAGENT_ROUTING_OVERRIDE_VALUES,
     _catalog_prefetch_tasks,
+    _ErrorLabelWriteLock,
     _logger,
     _managed_launch_tasks,
     _model_options_cache,
@@ -280,13 +287,19 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _pushed_model_options_cache,
     _read_explicit_unread,
     _read_last_seen,
+    _read_state_revision,
     _session_active_response_cache,
     _session_background_agents_cache,
     _session_background_task_count_cache,
     _session_background_tasks_cache,
     _session_blocked_on_cache,
+    _session_error_label_intake,
+    _session_error_label_locks,
+    _session_forwarded_input_ids,
     _session_last_applied_intake,
+    _session_last_running_intake,
     _session_mcp_startup_cache,
+    _session_response_opener_cache,
     _session_sandbox_status_cache,
     _session_status_cache,
     _session_terminal_pending_cache,
@@ -352,7 +365,10 @@ from omnigent.server.schemas import (
     SupersessionReason,
     ToolOutputDeltaEvent,
 )
-from omnigent.server.session_instructions import with_session_instructions
+from omnigent.server.session_instructions import (
+    current_session_skills,
+    session_init_payload_with_window,
+)
 from omnigent.server.session_metadata_logging import harness_attributes
 from omnigent.server.session_provenance import with_execution_source
 from omnigent.server.startup_inputs import ManagedStartupInputs, StartupInputContext
@@ -368,6 +384,8 @@ from omnigent.stores.conversation_store import (
     FORK_SOURCE_LABEL_KEY,
     MUTED_LABEL_KEY,
     PINNED_LABEL_KEY,
+    PROJECT_IDENTITY_LABEL_KEY,
+    ROLE_LAUNCH_WITHDRAWN_LABEL_KEY,
     RUN_INTERRUPTED_AT_LABEL_KEY,
     ConversationNotFoundError,
     NameAlreadyExistsError,
@@ -654,23 +672,26 @@ def _claude_native_remember_host(tool_name: str, tool_input: Any) -> str | None:
     return host
 
 
-def _read_state_entry(user_id: str | None, session_id: str) -> tuple[int | None, bool]:
+def _read_state_entry(user_id: str | None, session_id: str) -> tuple[int | None, bool, int | None]:
     """
     Read the caller's read-state for one session, for embedding in the
     per-user ``GET /v1/sessions`` list items.
 
     :param user_id: Authenticated user id, or ``None`` in single-user mode.
     :param session_id: Session/conversation identifier.
-    :returns: ``(last_seen, unread)`` — the wall-clock baseline (or ``None``
-        when the user has never seen the session) and the explicit-unread flag.
+    :returns: ``(last_seen, unread, revision)`` — the wall-clock baseline (or
+        ``None`` when the user has never seen the session), the explicit-unread
+        flag, and the epoch-microsecond revision of the latest write (or
+        ``None`` when there is none).
     """
     key = _discovery_key(user_id)
     last_seen = _read_last_seen.get(key, {}).get(session_id)
     unread = session_id in _read_explicit_unread.get(key, set())
-    return last_seen, unread
+    revision = _read_state_revision.get(session_id, {}).get(key)
+    return last_seen, unread, revision
 
 
-def _set_read_state(user_id: str | None, session_id: str, last_seen: int, unread: bool) -> None:
+def _set_read_state(user_id: str | None, session_id: str, last_seen: int, unread: bool) -> int:
     """
     Set the caller's read-state for one session.
 
@@ -678,15 +699,21 @@ def _set_read_state(user_id: str | None, session_id: str, last_seen: int, unread
     :param session_id: Session/conversation identifier.
     :param last_seen: Wall-clock baseline in seconds.
     :param unread: Whether the session is explicitly flagged unread.
+    :returns: The epoch-microsecond revision assigned to this write, strictly
+        greater than the session's previous revision for this user.
     """
     key = _discovery_key(user_id)
     _read_last_seen.setdefault(key, {})[session_id] = last_seen
+    revisions = _read_state_revision.setdefault(session_id, {})
+    revision = max(now_epoch_us(), revisions.get(key, 0) + 1)
+    revisions[key] = revision
     if unread:
         _read_explicit_unread.setdefault(key, set()).add(session_id)
     else:
         unread_set = _read_explicit_unread.get(key)
         if unread_set is not None:
             unread_set.discard(session_id)
+    return revision
 
 
 def _prune_session_read_state(session_id: str) -> None:
@@ -707,6 +734,7 @@ def _prune_session_read_state(session_id: str) -> None:
         seen.pop(session_id, None)
     for unread in _read_explicit_unread.values():
         unread.discard(session_id)
+    _read_state_revision.pop(session_id, None)
 
 
 def _discovery_key(user_id: str | None) -> str:
@@ -1268,7 +1296,7 @@ def _consume_pre_resolved_harness_elicitation(
     request_fingerprint: str | None = None,
 ) -> _PreResolvedHarnessElicitation | None:
     """
-    Consume a resolution that arrived before the hook wait registered.
+    Retrieve a resolution that arrived before the hook wait registered.
 
     :param session_id: Omnigent session id, e.g. ``"conv_abc123"``.
     :param elicitation_id: Harness elicitation id, e.g.
@@ -1284,7 +1312,10 @@ def _consume_pre_resolved_harness_elicitation(
         question that reused this id. Terminal-side tombstones
         (``result is None``) skip the check: adopting one only
         fail-asks, and their producer has no params to fingerprint.
-    :returns: The consumed tombstone when one matched this session
+    Claude's unique per-prompt ids retain a matching tombstone until expiry
+    so multiple lost replies recover the same verdict; other ids consume it.
+
+    :returns: The tombstone when one matched this session
         (its ``result`` carries the web verdict to honor, or ``None``
         for a terminal-side resolution), or ``None`` when nothing was
         pre-resolved.
@@ -1307,6 +1338,10 @@ def _consume_pre_resolved_harness_elicitation(
         # published — the safe cost is one re-ask, never a stale
         # approval gating a new question.
         return None
+    # A Claude hook mints a unique ID for each prompt. Keep its original
+    # verdict through multiple lost replies without extending its lifetime.
+    if _PER_PROMPT_ELICITATION_ID_RE.fullmatch(elicitation_id):
+        _harness_pre_resolved_elicitations[elicitation_id] = tombstone
     return tombstone
 
 
@@ -1393,6 +1428,52 @@ def _format_sse(event_type: str, data: dict[str, Any]) -> str:
     :returns: A formatted SSE message string ending in two newlines.
     """
     return f"event: {event_type}\ndata: {json.dumps(data)}\n\n"
+
+
+class _SharedSseEncodings:
+    """The SSE wire form of recently streamed events, shared by their viewers.
+
+    ``session_stream.publish`` hands every subscriber of a session the same
+    event dict, so without this each viewer's stream validated and JSON-encoded
+    the same event again on the event loop: a large item cost milliseconds per
+    megabyte per viewer. Entries are keyed by the event object's identity and
+    keep the event alive, so an id can't be reused while its entry is cached.
+    Viewers already share the published dict, so it isn't changed after
+    publish. Bounded by entry count and by the size of
+    the cached strings, oldest first; a miss just encodes again. Only the event
+    loop uses it.
+    """
+
+    def __init__(self, *, max_entries: int, max_chars: int) -> None:
+        self._max_entries = max_entries
+        self._max_chars = max_chars
+        self._chars = 0
+        self._entries: OrderedDict[int, tuple[dict[str, Any], str]] = OrderedDict()
+
+    def encode(self, event: dict[str, Any], event_type: str) -> str:
+        """Validate and format *event* once; return the cached string after that.
+
+        :param event: A published session-stream event dict.
+        :param event_type: Its ``type``.
+        :returns: The SSE message for the wire, as :func:`_format_sse` writes it.
+        """
+        key = id(event)
+        entry = self._entries.get(key)
+        if entry is not None and entry[0] is event:
+            return entry[1]
+        validated = _SERVER_STREAM_EVENT_ADAPTER.validate_python(event)
+        wire = _format_sse(event_type, validated.model_dump())
+        if len(wire) <= self._max_chars:
+            if entry is not None:
+                self._chars -= len(self._entries.pop(key)[1])
+            self._entries[key] = (event, wire)
+            self._chars += len(wire)
+            while len(self._entries) > self._max_entries or self._chars > self._max_chars:
+                self._chars -= len(self._entries.popitem(last=False)[1][1])
+        return wire
+
+
+_shared_sse_encodings = _SharedSseEncodings(max_entries=256, max_chars=64 * 1024 * 1024)
 
 
 def tunnel_is_local(conv: Conversation, host_registry: HostRegistry | None) -> bool:
@@ -1986,6 +2067,26 @@ def _targeted_elicitation_event(
     return mirrored
 
 
+def _untargeted_elicitation_event(event: dict[str, Any]) -> dict[str, Any]:
+    """
+    Return ``event`` without an externally supplied ``params.target_session_id``.
+
+    Runner streams are not trusted to name a resolve target; only
+    :func:`_targeted_elicitation_event` sets one.
+
+    :param event: ``response.elicitation_request`` event received from
+        outside the server, e.g. from a runner stream.
+    :returns: ``event`` itself when it names no target, else a shallow
+        copy whose ``params`` omit the target.
+    """
+    params = event.get("params")
+    if not isinstance(params, dict) or params.get("target_session_id") is None:
+        return event
+    untargeted = dict(event)
+    untargeted["params"] = {k: v for k, v in params.items() if k != "target_session_id"}
+    return untargeted
+
+
 def _ancestor_session_ids(
     conv_store: ConversationStore,
     session_id: str,
@@ -2159,9 +2260,9 @@ def _pending_descendant_session_ids(
     Matches what listing ``conv``'s sub-agent tree would reach: every
     session on the path below ``conv`` must be a readable, unarchived
     ``sub_agent``. All candidates move up one level per batch read, so
-    the cost follows the deepest candidate's depth, not the tree size.
-    A session's root never changes, so candidates from another tree stop
-    after the first read.
+    database cost follows the deepest candidate's depth, not the tree size.
+    Shared ancestor paths are resolved once per call. A session's root never
+    changes, so candidates from another tree stop after the first read.
 
     :param conv_store: Store used to batch-read conversations.
     :param conv: Session whose descendants are wanted.
@@ -2192,18 +2293,27 @@ def _pending_descendant_session_ids(
                 next_ids.append(parent_id)
         frontier = list(dict.fromkeys(next_ids))
 
+    descendant_by_id: dict[str, bool] = {}
+
     def below_conv(session_id: str) -> bool:
         visited: set[str] = set()
         current: str | None = session_id
+        is_descendant = False
         while current is not None and current not in visited:
+            if current in descendant_by_id:
+                is_descendant = descendant_by_id[current]
+                break
             visited.add(current)
             node = known.get(current)
             if node is None or not on_visible_path(node):
-                return False
+                break
             if node.parent_conversation_id == conv.id:
-                return True
+                is_descendant = True
+                break
             current = node.parent_conversation_id
-        return False
+        for visited_id in visited:
+            descendant_by_id[visited_id] = is_descendant
+        return is_descendant
 
     return [session_id for session_id in dict.fromkeys(candidate_ids) if below_conv(session_id)]
 
@@ -4172,11 +4282,11 @@ def _find_claude_native_subagent_child(
     # existing child id.
     after: str | None = None
     while True:
-        page = conversation_store.list_conversations(
-            kind="sub_agent",
-            parent_conversation_id=parent_id,
-            limit=100,
+        page = conversation_store.find_sub_agent_children_by_label_page(
+            parent_id,
+            {_CLAUDE_NATIVE_SUBAGENT_ID_LABEL_KEY: [subagent_id]},
             after=after,
+            include_archived=True,
         )
         for child in page.data:
             if child.labels.get(_CLAUDE_NATIVE_SUBAGENT_ID_LABEL_KEY) == subagent_id:
@@ -4206,11 +4316,11 @@ def _find_acp_subagent_child(
     """
     after: str | None = None
     while True:
-        page = conversation_store.list_conversations(
-            kind="sub_agent",
-            parent_conversation_id=parent_id,
-            limit=100,
+        page = conversation_store.find_sub_agent_children_by_label_page(
+            parent_id,
+            {_ACP_SUBAGENT_ID_LABEL_KEY: [subagent_id]},
             after=after,
+            include_archived=True,
         )
         for child in page.data:
             if child.labels.get(_ACP_SUBAGENT_ID_LABEL_KEY) == subagent_id:
@@ -4363,6 +4473,7 @@ def _find_subagent_child_by_title(
         page = conversation_store.list_conversations(
             kind="sub_agent",
             parent_conversation_id=parent_id,
+            title=title,
             limit=100,
             after=after,
             include_archived=include_archived,
@@ -4750,11 +4861,11 @@ def _find_codex_native_subagent_child(
     """
     after: str | None = None
     while True:
-        page = conversation_store.list_conversations(
-            kind="sub_agent",
-            parent_conversation_id=parent_id,
-            limit=100,
+        page = conversation_store.find_sub_agent_children_by_label_page(
+            parent_id,
+            {_CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY: [thread_id]},
             after=after,
+            include_archived=True,
         )
         for child in page.data:
             if child.labels.get(_CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY) == thread_id:
@@ -5053,11 +5164,11 @@ def _find_devin_native_subagent_child(
     """
     after: str | None = None
     while True:
-        page = conversation_store.list_conversations(
-            kind="sub_agent",
-            parent_conversation_id=parent_id,
-            limit=100,
+        page = conversation_store.find_sub_agent_children_by_label_page(
+            parent_id,
+            {_DEVIN_NATIVE_SUBAGENT_AGENT_ID_LABEL_KEY: [agent_id]},
             after=after,
+            include_archived=True,
         )
         for child in page.data:
             if child.labels.get(_DEVIN_NATIVE_SUBAGENT_AGENT_ID_LABEL_KEY) == agent_id:
@@ -5678,6 +5789,7 @@ def _publish_status(
     persist_live_status: bool = True,
     scheduled_run_outcome: Literal["auto", "failed"] = "auto",
     failure_origin: str | None = None,
+    failure_detail: ErrorDetail | None = None,
     failure_context: object = None,
     failure_intake: Mapping[str, str] | None = None,
     disconnect_evidence: Mapping[str, str] | None = None,
@@ -5723,6 +5835,8 @@ def _publish_status(
         server-side failure logs one ERROR from here, so without it the
         dozen unrelated causes that reach this function are one
         undifferentiated signature. Ignored for non-failed edges.
+    :param failure_detail: Log-only reason when a failed edge has no wire error.
+        This detail is never forwarded to the status event or scheduled-run record.
     :param failure_context: Untrusted optional native evidence, normalized at
         the failure-log boundary. Malformed values cannot reject the status edge.
     :param failure_intake: Content-free observations from the failed-status intake path.
@@ -5812,6 +5926,8 @@ def _publish_status(
         # tracked in-flight response id rather than leaving it for the
         # snapshot to reopen a streaming bubble.
         _session_active_response_cache.pop(session_id, None)
+        _session_response_opener_cache.pop(session_id, None)
+        _session_forwarded_input_ids.pop(session_id, None)
         return
     previous_status = _session_status_cache.get(session_id)
     _session_status_cache[session_id] = status
@@ -5819,6 +5935,9 @@ def _publish_status(
         from omnigent.server.startup_inputs import forget_factory_idle
 
         forget_factory_idle(session_id)
+        _session_last_running_intake[session_id] = max(
+            _session_last_running_intake.get(session_id, 0), status_intake
+        )
     if previous_status != status:
         _session_last_applied_intake[session_id] = max(
             _session_last_applied_intake.get(session_id, 0), status_intake
@@ -5912,14 +6031,15 @@ def _publish_status(
         # the session was leaving. The message keeps its "session turn failed
         # for <id>: <detail>" shape so existing detail-matching stays valid.
         origin = failure_origin or "unattributed"
-        failure_code = error.code if error is not None else "none"
+        logged_error = error if error is not None else failure_detail
+        failure_code = logged_error.code if logged_error is not None else "none"
         _logger.error(
             "session turn failed for %s (origin=%s code=%s prev=%s): %s",
             session_id,
             origin,
             failure_code,
             previous_status or "unknown",
-            _failure_log_detail(error),
+            _failure_log_detail(logged_error),
             extra=debug_event(
                 "session_turn_failed",
                 session_id=session_id,
@@ -5948,6 +6068,8 @@ def _publish_status(
             _session_active_response_cache[session_id] = response_id
     else:
         _session_active_response_cache.pop(session_id, None)
+        _session_response_opener_cache.pop(session_id, None)
+        _session_forwarded_input_ids.pop(session_id, None)
     # Keep the background-shell tally sticky alongside the status (see the
     # cache's declaration). A ``Stop`` hook reports an authoritative count
     # (``None`` is never sent by it): a positive count sets the tally, and
@@ -6131,6 +6253,7 @@ async def _persist_session_status_error_labels(
     agent_name: str | None = None,
     item_id: str | None = None,
     keep_run_interruption: bool = False,
+    status_intake: int | None = None,
 ) -> None:
     """
     Persist or clear the reload-visible failure detail for a session status.
@@ -6153,6 +6276,8 @@ async def _persist_session_status_error_labels(
         a client whose POST answer was lost can match the refusal to its own send.
     :param keep_run_interruption: Leave the run-interruption marker when clearing,
         because the runner's return does not show that the turn continued.
+    :param status_intake: Intake of the status edge this write records, so it is
+        skipped once a write for a newer edge has run. ``None`` is a fresh intake.
     """
     # Structured fields are optional (present only when the runner classified
     # the failure). Always write all keys — empty when absent — because the
@@ -6190,14 +6315,29 @@ async def _persist_session_status_error_labels(
         )
     elif not keep_run_interruption:
         updates[RUN_INTERRUPTED_AT_LABEL_KEY] = ""
+    if status_intake is None:
+        status_intake = _next_status_intake()
+    write_lock = _session_error_label_locks.get(session_id)
+    if write_lock is None:
+        write_lock = _session_error_label_locks[session_id] = _ErrorLabelWriteLock()
+    write_lock.writers += 1
     try:
-        await asyncio.to_thread(conversation_store.set_labels, session_id, updates)
+        async with write_lock.lock:
+            if _session_error_label_intake.get(session_id, 0) > status_intake:
+                return
+            _session_error_label_intake[session_id] = status_intake
+            # Joined, so a cancelled caller still holds the lock until its write lands.
+            await to_thread_joined(conversation_store.set_labels, session_id, updates)
     except Exception:  # noqa: BLE001
         _logger.exception(
             "Failed to persist session status error labels for %s",
             session_id,
             extra={"session_id": session_id},
         )
+    finally:
+        write_lock.writers -= 1
+        if not write_lock.writers:
+            _session_error_label_locks.pop(session_id, None)
 
 
 def _last_task_error_from_labels(labels: Mapping[str, str]) -> dict[str, str] | None:
@@ -6285,6 +6425,17 @@ def _publish_sandbox_status(*args: Any, **kwargs: Any) -> None:
     return _facade._publish_sandbox_status(*args, **kwargs)
 
 
+_SANDBOX_LAUNCH_LOG_REASON_MAX_CHARS = 200
+
+
+def _one_line_bounded(text: str, max_chars: int) -> str:
+    """Collapse launcher text to one printable line with a bounded prefix."""
+    line = " ".join("".join(ch if ch.isprintable() else " " for ch in text).split())
+    if len(line) > max_chars:
+        line = line[: max_chars - 1] + "…"
+    return line
+
+
 def _publish_sandbox_status_impl(
     session_id: str,
     stage: str,
@@ -6348,6 +6499,12 @@ def _publish_sandbox_status_impl(
             stage=(previous.stage if previous else "unknown") if stage == "failed" else stage,
             # Every stage row names the sandbox, even when the launch's host never connects.
             provider=status.provider,
+            # Launcher text can name the owner, so the log keeps only a bounded prefix.
+            error=(
+                _one_line_bounded(error, _SANDBOX_LAUNCH_LOG_REASON_MAX_CHARS)
+                if stage == "failed" and error
+                else None
+            ),
         ),
     )
     # "ready" evicts launch state; failures stay cached (like ManagedLaunchTracker)
@@ -7674,11 +7831,105 @@ async def _launch_runner_on_host_locked(
         return _HostLaunchAttempt(runner_id=new_runner_id, acknowledged=True)
 
 
+class _ManagedLaunchSuperseded(Exception):
+    """The session was rebound or its launch withdrawn during provisioning."""
+
+
+def _role_launch_withdrawn(conv: Conversation) -> bool:
+    """A role restart withdrew this launch under the binding lock."""
+    return (
+        conv.archived
+        and PROJECT_IDENTITY_LABEL_KEY in conv.labels
+        and conv.labels.get(ROLE_LAUNCH_WITHDRAWN_LABEL_KEY) == "1"
+    )
+
+
+def _persist_managed_binding(
+    session_id: str,
+    managed: ManagedHostLaunch,
+    conversation_store: ConversationStore,
+    *,
+    sandbox_profiles: Any,
+    sandbox_profile: dict[str, Any] | None = None,
+    relaunch_host: Host | None = None,
+    held_runner_id: str | None = None,
+) -> Conversation:
+    """Bind and check withdrawal on the resulting row, including during shutdown."""
+    snapshot = sandbox_profile or (
+        sandbox_profiles.get_session_snapshot(session_id) if sandbox_profiles is not None else None
+    )
+    if snapshot is None and held_runner_id is not None:
+        try:
+            conv = conversation_store.set_host_id(
+                session_id,
+                managed.host_id,
+                managed.workspace,
+                expected_runner_id=held_runner_id,
+            )
+        except ValueError as exc:
+            raise _ManagedLaunchSuperseded from exc
+    elif snapshot is None:
+        conv = conversation_store.set_host_id(session_id, managed.host_id, managed.workspace)
+    else:
+        try:
+            conversation_store.bind_profiled_host(
+                session_id,
+                managed.host_id,
+                managed.workspace,
+                snapshot,
+                expected_runner_id=held_runner_id,
+            )
+        except ValueError as exc:
+            if held_runner_id is None:
+                raise
+            raise _ManagedLaunchSuperseded from exc
+        conv = conversation_store.get_conversation(session_id)
+        if conv is None:
+            raise ConversationNotFoundError(f"conversation {session_id!r} does not exist")
+    if relaunch_host is None and held_runner_id is None and _role_launch_withdrawn(conv):
+        raise _ManagedLaunchSuperseded
+    return _drop_claude_launch_args_from_another_host(conversation_store, conv)
+
+
+async def _rollback_fresh_managed_host(
+    session_id: str,
+    managed: ManagedHostLaunch,
+    conversation_store: ConversationStore,
+    host_store: HostStore,
+    sandbox_config: ManagedSandboxDeployment,
+    *,
+    clear_profile: bool,
+) -> None:
+    """Release this launch's binding and sandbox without touching a newer generation."""
+    from omnigent.server.managed_hosts import terminate_managed_host
+
+    with contextlib.suppress(ConversationNotFoundError):
+        await asyncio.to_thread(
+            conversation_store.clear_host_binding,
+            session_id,
+            expected_host_id=managed.host_id,
+            expected_sandbox_id=managed.sandbox_id,
+            clear_profile=clear_profile,
+            return_conversation=False,
+        )
+    host = await asyncio.to_thread(host_store.get_host, managed.host_id)
+    if host is not None and (
+        managed.sandbox_id is None
+        or (
+            host.sandbox_id == managed.sandbox_id
+            and host.sandbox_provider == managed.sandbox_provider
+        )
+    ):
+        await terminate_managed_host(host, host_store, sandbox_config, keep_if_bound=True)
+
+
 def _start_managed_launch_task(
     session_id: str,
     launch: Coroutine[Any, Any, None],
     *,
     conversation_store: ConversationStore,
+    host_store: HostStore,
+    sandbox_config: ManagedSandboxDeployment,
     tracker: ManagedLaunchTracker,
     startup: ManagedStartupInputs | None,
     held_runner_id: str | None = None,
@@ -7695,6 +7946,8 @@ def _start_managed_launch_task(
     :param launch: The :func:`_run_managed_launch` coroutine (or a wrapper
         that awaits it).
     :param conversation_store: Store holding the session row.
+    :param host_store: Host registrations for a withdrawn shutdown handoff.
+    :param sandbox_config: Deployment used to release a withdrawn sandbox.
     :param tracker: The app's launch tracker; a settled failure is read here.
     :param startup: The server's saved-input service, or ``None`` when the
         server has none.
@@ -7710,6 +7963,8 @@ def _start_managed_launch_task(
     superseded_note = (
         "The message wasn't sent: the session's move to a new sandbox was cancelled "
         "before the sandbox was ready. Send it again."
+        if held_runner_id is not None
+        else "The message wasn't sent because the sandbox launch was cancelled. Send it again."
     )
 
     async def hold_to_settle(*, unbound_only: bool = False) -> str:
@@ -7806,7 +8061,7 @@ def _start_managed_launch_task(
 
     async def hand_off_to_sandbox_host(conv: Conversation) -> bool:
         """
-        Bind the session to the host its launch started; return whether it did.
+        Return whether shutdown handed off or withdrew the started host.
 
         That host can still connect once this server is gone, and the replica it
         connects to starts the runner of a bound session whose startup is pending,
@@ -7818,26 +8073,37 @@ def _start_managed_launch_task(
             return False
         if entry is None or entry.handoff_host is None or entry.error is not None:
             return False
-        if held_runner_id is not None or conv.archived:
+        if held_runner_id is not None:
             return False
-        host_id, workspace = entry.handoff_host
-
-        def bind() -> None:
-            snapshot = (
-                sandbox_profiles.get_session_snapshot(session_id)
-                if sandbox_profiles is not None
-                else None
-            )
-            if snapshot is None:
-                bound = conversation_store.set_host_id(session_id, host_id, workspace)
-            else:
-                conversation_store.bind_profiled_host(session_id, host_id, workspace, snapshot)
-                bound = conversation_store.get_conversation(session_id)
-            if bound is not None:
-                _drop_claude_launch_args_from_another_host(conversation_store, bound)
-
+        managed = entry.handoff_host
+        host_id = managed.host_id
         try:
-            await asyncio.to_thread(bind)
+            if conv.archived:
+                if not _role_launch_withdrawn(conv):
+                    return False
+                raise _ManagedLaunchSuperseded
+            await asyncio.to_thread(
+                _persist_managed_binding,
+                session_id,
+                managed,
+                conversation_store,
+                sandbox_profiles=sandbox_profiles,
+            )
+        except _ManagedLaunchSuperseded:
+            if not entry.superseded:
+                await _rollback_fresh_managed_host(
+                    session_id,
+                    managed,
+                    conversation_store,
+                    host_store,
+                    sandbox_config,
+                    clear_profile=sandbox_profiles is not None,
+                )
+                entry.superseded = True
+                tracker.finish(session_id)
+            if startup is not None:
+                await startup.release_held_inputs(session_id, superseded_note, move_claim=None)
+            return True
         except Exception:  # noqa: BLE001 — failing the launch is still the fallback.
             _logger.warning(
                 "Shutdown could not hand session %s's managed launch to host %s",
@@ -7923,8 +8189,8 @@ async def cancel_managed_launch_tasks(drain_s: float = 0.0) -> None:
     starts the runner and delivers them, so only the bind is waited for.
     A launch still unbound after *drain_s* is cancelled: one whose host has
     already started binds the session to that host, and any other records
-    itself failed. Cancellation stops the TASK only — an already-provisioned
-    sandbox is reaped by the provider lifetime cap.
+    itself failed. A role restart that withdrew the launch releases its sandbox
+    instead of handing it off.
 
     :param drain_s: Longest wait for unbound launches, in seconds — the
         deployment's :attr:`ManagedSandboxDeployment.shutdown_drain_s`.
@@ -8214,6 +8480,23 @@ async def _wait_for_managed_runner_tunnel(
     return False
 
 
+class ManagedLaunchWaitTimeoutError(OmnigentError):
+    """A wait on a managed launch ran out while the launch was still running.
+
+    A ``runner_unavailable`` error like any other rendezvous failure; its own type
+    lets a caller tell "still starting" from a launch that failed.
+
+    :param message: The user-facing reason, e.g. ``"The session's managed sandbox
+        is still provisioning; try again shortly"``.
+    :param provider_hint: The provider's recovery guidance read at the timeout, or
+        ``None`` when it offered none.
+    """
+
+    def __init__(self, message: str, *, provider_hint: str | None) -> None:
+        super().__init__(message, code=ErrorCode.RUNNER_UNAVAILABLE)
+        self.provider_hint = provider_hint
+
+
 async def _await_settled_managed_launch(launch: ManagedLaunch) -> None:
     """
     Block until a managed launch settles, raising its failure.
@@ -8227,8 +8510,9 @@ async def _await_settled_managed_launch(launch: ManagedLaunch) -> None:
     with the provider's recovery guidance when it offers some.
 
     :param launch: The session's tracker entry.
-    :raises OmnigentError: 503 when the launch failed or is still
+    :raises ManagedLaunchWaitTimeoutError: 503 when the launch is still
         running at the timeout.
+    :raises OmnigentError: 503 when the launch failed.
     """
     from omnigent.server.managed_hosts import (
         MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S,
@@ -8242,6 +8526,7 @@ async def _await_settled_managed_launch(launch: ManagedLaunch) -> None:
         )
     except TimeoutError:
         message = "The session's managed sandbox is still provisioning; try again shortly"
+        hint = None
         # The hint is bound only while a provisioned sandbox's host registers.
         if (hint_callback := launch.host_online_failure_hint) is not None:
             hint = await read_provider_recovery_hint(hint_callback)
@@ -8249,7 +8534,9 @@ async def _await_settled_managed_launch(launch: ManagedLaunch) -> None:
                 "The host in the session's managed sandbox has not connected to the server"
                 + (f" — {hint}" if hint else " yet; try again shortly")
             )
-        raise OmnigentError(message, code=ErrorCode.RUNNER_UNAVAILABLE) from None
+        # Provider advice can outlast the launch; its settled outcome takes precedence.
+        if not launch.settled.is_set():
+            raise ManagedLaunchWaitTimeoutError(message, provider_hint=hint) from None
     if launch.error is not None:
         raise OmnigentError(
             f"The session's managed sandbox failed to launch: {launch.error}",
@@ -9371,6 +9658,7 @@ async def _resolve_skill_meta_text_via_runner(
     runner_client: httpx.AsyncClient,
     *,
     legacy_name: str | None = None,
+    session_skills: list[str] | None = None,
 ) -> str:
     """
     Resolve a skill's hidden ``<skill>`` meta text on the bound runner.
@@ -9392,6 +9680,9 @@ async def _resolve_skill_meta_text_via_runner(
         for directory ``review``. Retried once when the runner rejects
         ``skill_name`` but lists this name, as runners from before
         directory-name invocation do.
+    :param session_skills: The skills a feature offers this session alone right
+        now, e.g. ``["setup-project"]``, which the runner saves before resolving.
+        ``None`` leaves the runner's saved offer as it is.
     :returns: The hidden ``<skill>`` meta text for a single
         ``input_text`` block.
     :raises OmnigentError: If the skill is not exposed for the session
@@ -9401,7 +9692,8 @@ async def _resolve_skill_meta_text_via_runner(
     try:
         resp = await runner_client.post(
             f"/v1/sessions/{session_id}/skills/resolve",
-            json={"name": skill_name, "arguments": arguments},
+            json={"name": skill_name, "arguments": arguments}
+            | ({} if session_skills is None else {"session_skills": session_skills}),
             timeout=10.0,
         )
     except (httpx.HTTPError, ConnectionError) as exc:
@@ -9507,12 +9799,20 @@ async def _dispatch_skill_slash_command_to_runner(
     import uuid
 
     skill_name, arguments = _parse_skill_slash_command(body)
+    from omnigent.spec.skill_sources import SESSION_FRAMEWORK_SKILLS
+
     meta_text = await _resolve_skill_meta_text_via_runner(
         session_id,
         skill_name,
         arguments,
         runner_client,
         legacy_name=(legacy_skill_names or {}).get(skill_name),
+        # The menu offers these live, so their invocation carries the same live offer.
+        session_skills=(
+            sorted(await asyncio.to_thread(current_session_skills, conv))
+            if skill_name in SESSION_FRAMEWORK_SKILLS
+            else None
+        ),
     )
     if startup_input is not None and not await startup_input.claim(
         conversation_store, session_id, conversation=conv
@@ -10900,6 +11200,13 @@ def _build_actor(user_id: str | None) -> dict[str, str] | None:
     return {"run_as": user_id}
 
 
+# Tool calls whose forwarded session cwd reaches the policies, for worktree_guard.
+CWD_PLACED_TOOLS = frozenset({"apply_patch", "write_text_file"})
+
+# Decode argument strings up to 64 KiB only; longer ones reach policies as ``{"input": ...}``.
+_TOOL_ARGUMENT_DECODE_MAX_CHARS = 64 * 1024
+
+
 def _build_evaluation_context(
     phase: Phase,
     data: dict[str, Any] | str,
@@ -10950,10 +11257,26 @@ def _build_evaluation_context(
         raw_tool_name = structured_data.get("name")
         tool_name = raw_tool_name if isinstance(raw_tool_name, str) else ""
         raw_args = structured_data.get("arguments")
+        # String arguments are kept, so a freeform tool's input (Codex's apply_patch
+        # text) still reaches the policies, with the forwarded session cwd.
         args = raw_args if isinstance(raw_args, dict) else {}
+        if isinstance(raw_args, str) and len(raw_args) <= _TOOL_ARGUMENT_DECODE_MAX_CHARS:
+            try:
+                decoded = json.loads(raw_args)
+            except (ValueError, RecursionError):
+                decoded = None
+            args = decoded if isinstance(decoded, dict) else {"input": raw_args}
+        elif isinstance(raw_args, str):
+            args = {"input": raw_args}
+        tool_call_content: dict[str, Any] = {"name": tool_name, "arguments": args}
+        raw_cwd = structured_data.get("cwd")
+        # Only the write tools whose absolute paths worktree_guard places get it, so
+        # policies that read every event's data (the prompt classifier) see no new field.
+        if isinstance(raw_cwd, str) and raw_cwd and tool_name in CWD_PLACED_TOOLS:
+            tool_call_content["cwd"] = raw_cwd
         return EvaluationContext(
             phase=phase,
-            content={"name": tool_name, "arguments": args},
+            content=tool_call_content,
             tool_name=tool_name or None,
             actor=actor,
             model=hook_model,
@@ -11431,15 +11754,19 @@ async def _stream_live_events(
                     raise ValueError(
                         f"session stream event missing string ``type`` field: {event!r}",
                     )
-                validated = _SERVER_STREAM_EVENT_ADAPTER.validate_python(event)
+                # Validated and encoded once per published event, then shared
+                # by every viewer of the session.
+                wire = _shared_sse_encodings.encode(event, event_type)
                 if event_type == "session.child_session.updated":
                     try:
-                        await require_session_scope(request, event["child_session_id"], "read")
+                        await require_session_scope(
+                            request, event["child_session_id"], "read", fresh_source=True
+                        )
                     except OmnigentError as error:
                         if error.code == ErrorCode.NOT_FOUND:
                             continue
                         raise
-                yield _format_sse(event_type, validated.model_dump())
+                yield wire
     except session_stream.SubscriberOverflowError:
         _logger.warning(
             "session stream subscriber overflowed for %s; closing for snapshot reconnect",
@@ -11460,39 +11787,6 @@ async def _stream_live_events(
             and presence_root_id is not None
         ):
             presence.disconnect(presence_root_id, viewer_user_id, presence_token)
-
-
-def _validate_terminal_launch_args(value: list[str] | None) -> list[str] | None:
-    """
-    Validate per-session native-terminal pass-through args.
-
-    Enforces a flat list of strings within bounded count / length.
-    The flat-list shape is the security boundary: there is no key for
-    a caller to smuggle internal launch wiring (bridge dir, Omnigent URL,
-    auth) through — those stay runner-owned (see
-    designs/NATIVE_RUNNER_SERVER_LAUNCH.md).
-
-    :param value: The candidate args, e.g.
-        ``["--dangerously-skip-permissions"]``, or ``None`` to leave
-        unset / unchanged.
-    :returns: The validated list unchanged, or ``None`` when *value*
-        is ``None``.
-    :raises ValueError: If *value* is not a list of strings, exceeds
-        :data:`_MAX_TERMINAL_LAUNCH_ARGS` entries, or any entry
-        exceeds :data:`_MAX_TERMINAL_LAUNCH_ARG_LEN` characters.
-    """
-    if value is None:
-        return None
-    if not isinstance(value, list) or not all(isinstance(arg, str) for arg in value):
-        raise ValueError("terminal_launch_args must be a list of strings")
-    if len(value) > _MAX_TERMINAL_LAUNCH_ARGS:
-        raise ValueError(f"terminal_launch_args exceeds {_MAX_TERMINAL_LAUNCH_ARGS} entries")
-    for arg in value:
-        if len(arg) > _MAX_TERMINAL_LAUNCH_ARG_LEN:
-            raise ValueError(
-                f"terminal_launch_args entry exceeds {_MAX_TERMINAL_LAUNCH_ARG_LEN} characters"
-            )
-    return value
 
 
 def _validated_cost_control_mode_override(value: str | None) -> str | None:
@@ -11960,21 +12254,6 @@ def _require_declared_subagent(
         )
 
 
-def _spec_harness(spec: AgentSpec) -> str:
-    """
-    Return the canonical harness identifier for a resolved spec.
-
-    :param spec: A parsed agent / sub-agent spec.
-    :returns: The canonical harness id, e.g. ``"claude-native"`` or
-        ``"codex-native"``; falls back to ``executor.type`` when no
-        ``harness`` is declared.
-    """
-    from omnigent.harness_aliases import canonicalize_harness
-
-    harness = spec.executor.config.get("harness") or spec.executor.type
-    return canonicalize_harness(harness) or harness
-
-
 def _session_model_and_context_window(
     conv: Conversation, spec: AgentSpec | None
 ) -> tuple[str | None, int | None]:
@@ -12000,236 +12279,6 @@ def _session_model_and_context_window(
         _logger.debug("Could not resolve a context window for %s", conv.id, exc_info=True)
         window = None
     return model, window
-
-
-def _spec_config_flag_explicitly_disabled(spec: AgentSpec, key: str) -> bool:
-    """
-    Return whether an ``executor.config`` flag is explicitly set false.
-
-    The spec parser stringifies every ``executor.config`` value (see
-    ``omnigent/spec/parser.py`` — ``{str(k): str(v) ...}``), so a YAML
-    ``yolo: false`` arrives here as the string ``"False"``. A naive
-    ``not bool(value)`` is wrong: ``bool("False")`` is ``True`` (so a
-    naive truthiness test would read ``"False"`` as enabled). This
-    compares against the falsey spellings explicitly so only an
-    intentional ``false`` / ``False`` counts as disabled — an absent key
-    or any other value is NOT disabled.
-
-    Used for opt-OUT semantics: the relevant flag defaults to enabled and
-    an explicit ``false`` is the escape hatch (see the codex-native branch
-    of :func:`_derive_terminal_launch_args_from_spec`).
-
-    :param spec: A parsed sub-agent spec.
-    :param key: The ``executor.config`` key to read, e.g. ``"yolo"``.
-    :returns: ``True`` only when the value is the boolean ``False`` or the
-        string ``"false"`` (case-insensitive); ``False`` otherwise
-        (including when the key is absent).
-    """
-    value = spec.executor.config.get(key)
-    if isinstance(value, bool):
-        return value is False
-    return isinstance(value, str) and value.strip().lower() == "false"
-
-
-def _spec_config_flag_explicitly_enabled(spec: AgentSpec, key: str) -> bool:
-    """
-    Return whether an ``executor.config`` flag is explicitly set true.
-
-    The mirror of :func:`_spec_config_flag_explicitly_disabled`, used for
-    opt-IN semantics: the flag defaults to off and only an intentional
-    ``true`` / ``True`` enables it. Enabling values are matched without
-    whitespace tolerance (the value-matching policy of
-    :func:`_derive_terminal_launch_args_from_spec`), so ``" true"`` does
-    not enable.
-
-    :param spec: A parsed agent / sub-agent spec.
-    :param key: The ``executor.config`` key to read, e.g. ``"yolo"``.
-    :returns: ``True`` only when the value is the boolean ``True`` or the
-        case-insensitive string ``"true"``; ``False`` otherwise (including
-        when the key is absent).
-    """
-    value = spec.executor.config.get(key)
-    if isinstance(value, bool):
-        return value is True
-    return isinstance(value, str) and value.lower() == "true"
-
-
-def _derive_terminal_launch_args_from_spec(
-    spec: AgentSpec, *, headless_defaults: bool = True
-) -> list[str] | None:
-    """
-    Derive native-terminal YOLO pass-through args from a trusted sub-spec.
-
-    polly's native workers (claude-native / codex-native / cursor-native /
-    kimi-native / antigravity-native)
-    launch in a headless pane where no human can answer an ApprovalCard, so
-    every Edit/Write/Bash that prompts stalls the worker. This translates a
-    worker bundle's declared full-bypass intent into the per-session
-    ``terminal_launch_args`` the runner already appends to the native CLI
-    argv:
-
-    - claude-native + ``executor.config.permission_mode`` set ->
-      ``["--permission-mode", "<value>"]``. The value is passed through
-      verbatim so non-YOLO modes (``acceptEdits``, ``plan``, ...) work too;
-      YOLO uses ``bypassPermissions``.
-    - codex-native -> ``["--dangerously-bypass-approvals-and-sandbox"]``
-      by DEFAULT. A headless codex worker has no human to answer codex's
-      approval prompts, and codex's own command sandbox often cannot even
-      start (e.g. inside a hardened container), so codex's default
-      ``approval_policy=on-request`` + own-sandbox stance stalls the
-      worker on its first Edit/Write/Bash. Full bypass is the only
-      non-stalling stance for the headless seam (the container / worktree
-      is the real boundary, matching claude-native's ``bypassPermissions``
-      and the codex-sdk executor's ``approvalPolicy="never"``). An explicit
-      ``executor.config.yolo: false`` opts back out for a read-only / must
-      -keep-prompting sub-agent. See issue #171. An
-      ``executor.config.permission_mode`` naming a codex-native mode in
-      :data:`~omnigent.native.permission_modes.PERMISSION_LAUNCH_ARGS`
-      (e.g. ``approve-for-me``) maps to that mode's args instead and takes
-      precedence over ``yolo`` and the headless default; ``default`` leaves
-      args unset. ``bypass`` is not mapped here; use ``yolo: true``.
-    - cursor-native -> ``["--yolo"]`` by DEFAULT. Headless cursor workers
-      otherwise stall on cursor-agent's in-terminal approval prompts (also
-      mirrored as web elicitation cards). ``--yolo`` is cursor-agent's
-      don't-ask / full-bypass flag (``--auto-review`` still prompts for
-      some calls). An explicit ``executor.config.yolo: false`` opts back
-      out. When ``executor.config.permission_mode`` / ``exec_mode`` is set
-      to ``auto`` or ``auto-review``, emit ``["--auto-review"]`` instead
-      (Smart Auto) so a bundle can choose Claude-style auto without full
-      yolo.
-    - kimi-native + ``executor.config.yolo: true`` -> ``["--yolo"]``
-      (kimi's auto-approve-tools flag; ``--auto`` full autonomy is NOT
-      mapped). Opt-IN: absent / false leaves args unset.
-    - antigravity-native + ``executor.config.permission_mode:
-      bypassPermissions`` -> ``["--dangerously-skip-permissions"]``, agy's
-      only pre-emptive permission control. Opt-IN like claude-native;
-      other / absent modes leave args unset.
-
-    Value-matching policy: enabling values are matched without whitespace
-    tolerance. Flag-valued keys (``yolo``) accept a real bool or the
-    case-insensitive strings ``"true"`` / ``"false"``. Mode-valued keys
-    (``permission_mode``) are matched exactly, mirroring claude-native's
-    verbatim pass-through and the runner's exact ``bypassPermissions``
-    comparison (``should_skip_permissions`` in
-    :mod:`omnigent.harnesses.antigravity_native.launch`). A present-but-unrecognized
-    value logs at debug and leaves args unset, except codex-native, which
-    falls back to its ``yolo`` / headless default.
-
-    Only those native harnesses are translated; for any other harness
-    (e.g. ``claude-sdk`` / ``cursor``, whose bypass is set via the SDK
-    ``permissionMode`` / ``auto_review`` spawn path, not a terminal flag)
-    this returns ``None`` so no terminal args are set. ``None`` is also
-    returned when the relevant field is absent / falsey.
-
-    ``headless_defaults`` selects the stance for a spec that declares
-    nothing: named-worker / bundled-child creates keep the headless
-    default above (codex-native / cursor-native bypass by DEFAULT, because
-    nobody can answer their prompts). Top-level and self-resolved-agent
-    creates pass ``headless_defaults=False``: those sessions are
-    interactive — a human can answer an ApprovalCard — so only the spec's
-    EXPLICIT declarations are honored (``yolo: true``, a
-    ``permission_mode`` / ``exec_mode`` value) and an undeclared spec
-    keeps the harness's own default approval stance.
-
-    :param spec: A trusted, server-loaded spec: a named worker's sub-spec
-        (via :func:`_resolve_subagent_spec`), a bundled child's spec, or —
-        with ``headless_defaults=False`` — the session's own agent spec.
-    :param headless_defaults: Whether an undeclared codex-native /
-        cursor-native spec falls back to the headless full-bypass default.
-        ``True`` for headless worker creates; ``False`` for top-level /
-        self-resolved creates, where only explicit opt-ins translate.
-    :returns: A flat CLI-arg list to store as the child session's
-        ``terminal_launch_args``, or ``None`` when nothing should be set.
-    :raises ValueError: If a spec-derived argument violates the same
-        bounds enforced for request-supplied ``terminal_launch_args``.
-    """
-    harness = _spec_harness(spec)
-    if harness == _CLAUDE_NATIVE_HARNESS:
-        permission_mode = spec.executor.config.get("permission_mode")
-        if permission_mode:
-            return _validate_terminal_launch_args(["--permission-mode", str(permission_mode)])
-        return None
-    if harness == _CODEX_NATIVE_HARNESS:
-        # Headless default: full bypass. The terminal_launch_args set the
-        # codex --remote TUI's launch flags, which is what creates the
-        # app-server thread and fixes its approval/sandbox stance for the
-        # session; the omnigent executor's later turn/start inherits that
-        # stance (codex_native_executor.run_turn carries no per-turn
-        # approval/sandbox). Without the flag the thread is created at
-        # codex's on-request + own-sandbox default and a headless worker
-        # stalls. An explicit ``yolo: false`` is the opt-out. See #171.
-        # An explicit permission_mode, the harness default included, wins.
-        mode = spec.executor.config.get("permission_mode")
-        codex_modes = PERMISSION_LAUNCH_ARGS[_CODEX_NATIVE_HARNESS]
-        if isinstance(mode, str) and mode in codex_modes and mode != "bypass":
-            return _validate_terminal_launch_args(list(codex_modes[mode]) or None)
-        if mode is not None:
-            _logger.debug(
-                "codex-native spec has unsupported permission_mode=%r; "
-                "falling back to the yolo / headless default.",
-                mode,
-            )
-        if _spec_config_flag_explicitly_disabled(spec, "yolo"):
-            return None
-        if not headless_defaults and not _spec_config_flag_explicitly_enabled(spec, "yolo"):
-            return None
-        return _validate_terminal_launch_args(["--dangerously-bypass-approvals-and-sandbox"])
-    if harness == _CURSOR_NATIVE_HARNESS:
-        # Prefer an explicit Smart Auto mode when the bundle asks for it
-        # (mirrors Claude's ``permission_mode: auto``), else full --yolo
-        # by default so headless polly workers don't stall on mirrored
-        # approval cards. ``yolo: false`` is the keep-prompting opt-out.
-        mode = (
-            spec.executor.config.get("permission_mode")
-            or spec.executor.config.get("exec_mode")
-            or ""
-        )
-        mode_norm = str(mode).strip().lower()
-        if mode_norm in ("auto", "auto-review"):
-            return _validate_terminal_launch_args(["--auto-review"])
-        if _spec_config_flag_explicitly_disabled(spec, "yolo"):
-            return None
-        if not headless_defaults and not _spec_config_flag_explicitly_enabled(spec, "yolo"):
-            return None
-        return _validate_terminal_launch_args(["--yolo"])
-    if harness == _KIMI_NATIVE_HARNESS:
-        # Opt-IN (unlike codex/cursor's headless default-bypass). The bool
-        # arm covers programmatically built specs; the string arm covers the
-        # parser's stringified ``"True"`` (see the value-matching policy).
-        yolo = spec.executor.config.get("yolo")
-        if yolo is True or (isinstance(yolo, str) and yolo.lower() == "true"):
-            return _validate_terminal_launch_args(["--yolo"])
-        if (
-            yolo is not None
-            and yolo is not False
-            and not _spec_config_flag_explicitly_disabled(spec, "yolo")
-        ):
-            _logger.debug(
-                "kimi-native sub-spec has unrecognized yolo=%r; launching without --yolo.",
-                yolo,
-            )
-        return None
-    if harness == _ANTIGRAVITY_NATIVE_HARNESS:
-        # Opt-IN, matched exactly like the runner's should_skip_permissions;
-        # other modes have no agy analogue and leave args unset.
-        mode = spec.executor.config.get("permission_mode")
-        if isinstance(mode, str):
-            if mode == "bypassPermissions":
-                return _validate_terminal_launch_args(["--dangerously-skip-permissions"])
-            if mode:
-                _logger.debug(
-                    "antigravity-native sub-spec permission_mode=%r has no agy analogue; "
-                    "launching without --dangerously-skip-permissions.",
-                    mode,
-                )
-        elif mode is not None:
-            _logger.debug(
-                "antigravity-native sub-spec has unrecognized permission_mode=%r; "
-                "launching without --dangerously-skip-permissions.",
-                mode,
-            )
-        return None
-    return None
 
 
 # Spec keys that declare a native session's own approval stance.
@@ -12324,7 +12373,7 @@ def _repl_terminal_ui_labels(
     construction and such sessions fall back to the passive "Connecting…"
     band instead. Stamping the same label at creation closes the gap.
 
-    Mirrors the runner's own auto-create predicate (non-native harness,
+    Mirrors the runner's own auto-create predicate (``hosts_repl_terminal``,
     top-level session — see ``_auto_create_repl_terminal``'s call site in
     ``omnigent/runner/app.py``); the caller adds the host-bound check.
 
@@ -12337,7 +12386,7 @@ def _repl_terminal_ui_labels(
     :returns: ``{ui_key: "terminal"}`` when the runner will host a REPL
         terminal, else ``{}``.
     """
-    from omnigent.harness_aliases import is_native_harness
+    from omnigent.harness_aliases import hosts_repl_terminal
 
     if agent_cache is None or harness_override == "auto":
         return {}
@@ -12353,7 +12402,7 @@ def _repl_terminal_ui_labels(
             # own later stamp rather than guessing at creation.
             return {}
         harness = _spec_harness(spec)
-    if is_native_harness(harness):
+    if not hosts_repl_terminal(harness):
         return {}
     return {_CLAUDE_NATIVE_UI_LABEL_KEY: _CLAUDE_NATIVE_UI_LABEL_VALUE}
 
@@ -12479,9 +12528,9 @@ def _reject_server_reserved_label_seed(
     if any(key.startswith(FAMILY_PIN_LABEL_PREFIX) for key in labels):
         raise OmnigentError("Family pins are server-owned", code=ErrorCode.INVALID_INPUT)
     from omnigent.stores.conversation_store import (
+        AUTO_COMPACT_WINDOW_LABEL_KEY,
         FACTORY_STARTED_BY_LABEL_KEY,
         FACTORY_STOPPED_BY_LABEL_KEY,
-        PROJECT_IDENTITY_LABEL_KEY,
         PROJECT_IDENTITY_PENDING_LABEL_KEY,
         ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     )
@@ -12505,6 +12554,13 @@ def _reject_server_reserved_label_seed(
         raise OmnigentError(
             "The project identity label is server-owned", code=ErrorCode.INVALID_INPUT
         )
+    if AUTO_COMPACT_WINDOW_LABEL_KEY in labels:
+        if not at_creation:
+            raise OmnigentError(
+                "The auto-compaction window is server-owned", code=ErrorCode.INVALID_INPUT
+            )
+        # Clients copy a snapshot's labels on /clear; the server sets the window itself.
+        del labels[AUTO_COMPACT_WINDOW_LABEL_KEY]
     for key in list(labels):
         if key.startswith(LOOP_TIMER_LABEL_PREFIX):
             if not at_creation:
@@ -12862,6 +12918,63 @@ def _delete_stored_session_bundle_after_failure(
         )
 
 
+_MAX_OWNER_LINEAGE_DEPTH = 32
+
+
+def _lineage_session_owner(
+    conversation_store: ConversationStore, conv: Conversation
+) -> str | None:
+    """Return the nearest owner grant in the session lineage, if known."""
+    current = conv
+    for _ in range(_MAX_OWNER_LINEAGE_DEPTH):
+        owner = conversation_store.get_session_owner(current.id, owner_only=True)
+        if owner is not None:
+            return owner
+        if current.parent_conversation_id is None:
+            return None
+        parent = conversation_store.get_conversation(current.parent_conversation_id)
+        if parent is None:
+            return None
+        current = parent
+    return None
+
+
+def _runner_launch_owner(
+    conversation_store: ConversationStore, conv: Conversation, runner_id: str
+) -> str | None:
+    """Return the owner of the topmost session bound to the runner."""
+    top = conv
+    for _ in range(_MAX_OWNER_LINEAGE_DEPTH):
+        parent_id = top.parent_conversation_id
+        parent = conversation_store.get_conversation(parent_id) if parent_id is not None else None
+        if parent is None or parent.runner_id != runner_id:
+            return conversation_store.get_session_owner(top.id, owner_only=True)
+        top = parent
+    return None
+
+
+async def _inheritable_parent_runner_id(
+    parent_conv: Conversation,
+    *,
+    user_id: str | None,
+    runner_router: RunnerRouter | None,
+    conversation_store: ConversationStore,
+) -> str | None:
+    """Return the parent's runner only when its owner permits inheritance."""
+    runner_id = parent_conv.runner_id
+    if runner_id is None or user_id is None or runner_router is None:
+        return runner_id
+    runner_owner = runner_router.runner_owner(runner_id)
+    if runner_owner is None:
+        # Offline runners take their owner from the launch session.
+        runner_owner = await asyncio.to_thread(
+            _runner_launch_owner, conversation_store, parent_conv, runner_id
+        )
+    if runner_owner is None or runner_owner != user_id:
+        return None
+    return runner_id
+
+
 async def _authorize_bundled_parent_and_inherit_runner(
     parent_session_id: str,
     *,
@@ -12907,11 +13020,12 @@ async def _authorize_bundled_parent_and_inherit_runner(
     )
     if parent_conv is None:
         return None, None
-    inherited_runner_id = parent_conv.runner_id
-    if inherited_runner_id is not None and user_id is not None and runner_router is not None:
-        runner_owner = runner_router.runner_owner(inherited_runner_id)
-        if runner_owner is not None and runner_owner != user_id:
-            return parent_conv, None
+    inherited_runner_id = await _inheritable_parent_runner_id(
+        parent_conv,
+        user_id=user_id,
+        runner_router=runner_router,
+        conversation_store=conversation_store,
+    )
     return parent_conv, inherited_runner_id
 
 
@@ -12968,7 +13082,7 @@ async def _notify_runner_of_bundled_child(
                 # The route forwards any initial input itself right after
                 # this notify, so a recovery turn would run it twice.
                 body = await with_execution_source(
-                    await with_session_instructions(
+                    await session_init_payload_with_window(
                         build_runner_session_init_payload(
                             conversation,
                             server_version=VERSION,
@@ -14260,6 +14374,7 @@ async def _load_model_options_from_host(
 __all__ = [
     "FACTORY_FILE_CONTENT_CACHE_CONTROL",
     "FILE_CONTENT_CACHE_CONTROL",
+    "ManagedLaunchWaitTimeoutError",
     "SessionLiveness",
     "_HostLaunchAttempt",
     "_NativeTerminalEnsureOutcome",
@@ -14345,6 +14460,7 @@ __all__ = [
     "_hold_model_options_after_failure",
     "_host_model_options_via_registry",
     "_if_none_match_matches",
+    "_inheritable_parent_runner_id",
     "_inherited_parent_permission_launch_args",
     "_invalidate_runner_backed_snapshot_state",
     "_is_acp_executor_harness",
@@ -14357,6 +14473,7 @@ __all__ = [
     "_latest_assistant_text_from_store",
     "_latest_message_preview",
     "_launch_runner_on_host",
+    "_lineage_session_owner",
     "_load_agent_spec_for_session",
     "_load_model_options",
     "_load_model_options_from_host",
@@ -14468,6 +14585,7 @@ __all__ = [
     "_resolve_subagent_spec",
     "_resource_event_item_from_sse",
     "_routing_decision_item_from_sse",
+    "_runner_launch_owner",
     "_same_provider_family",
     "_same_provider_family_impl",
     "_scope_muted_label_seed",

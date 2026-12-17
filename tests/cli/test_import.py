@@ -432,6 +432,48 @@ def test_import_command_binds_local_host_when_configured(tmp_path: Path) -> None
 
 
 @respx.mock
+def test_import_command_keys_its_request_by_the_host_it_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With host routing on, the import routes by the host it binds, not another key.
+
+    The default routing key reads the identity at its default path; the import's
+    host comes from the effective config path, so only an explicit key matches it.
+    """
+    from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
+    from omnigent.host.identity import HostIdentity
+
+    monkeypatch.setenv("OMNIGENT_HOST_SLICE_KEY_ENABLED", "1")
+    session_id = "a1b2c3d4-1234-5678-9abc-def01234567d"
+    _write_claude_transcript(tmp_path, session_id, text="route me")
+    route = respx.post(f"{_BASE}/v1/imports").mock(
+        return_value=httpx.Response(
+            201,
+            json={"session_id": "conv_keyed", "status": "imported", "item_count": 1},
+        )
+    )
+    identity = HostIdentity(host_id="a1b2c3d4e5f67890abcdef1234567890", name="my-box")
+
+    def _identity_at(config_path: object = None) -> HostIdentity | None:
+        return identity if config_path is not None else None
+
+    with (
+        patch("omnigent.cli._resolve_attach_server", return_value=_BASE),
+        patch("omnigent.host.identity.load_host_identity_if_present", _identity_at),
+    ):
+        result = CliRunner().invoke(
+            cli,
+            ["import", "--harness", "claude", "--session", session_id],
+            env={"HOME": str(tmp_path)},
+        )
+
+    assert result.exit_code == 0, result.output
+    request = route.calls.last.request
+    assert json.loads(request.content)["host_id"] == identity.host_id
+    assert request.headers[OMNIGENT_SLICE_KEY_HEADER] == identity.host_id
+
+
+@respx.mock
 def test_import_command_no_host_skips_binding(tmp_path: Path) -> None:
     """``--no-host`` leaves the imported session unbound even on a registered host."""
     from omnigent.host.identity import HostIdentity

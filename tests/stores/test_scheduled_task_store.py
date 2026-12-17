@@ -4475,13 +4475,19 @@ def test_inbox_failures_pages_examined_tasks_and_scopes_owner_workspace_generati
         assert store.list_inbox_failures(owner_user_id=tasks[0].user_id) == ([], None)
 
 
-def test_inbox_query_plans_use_bounded_task_and_run_indexes(store):
+@pytest.mark.parametrize("task_count", [1, 10, 100])
+def test_inbox_query_plans_use_bounded_task_and_run_indexes(store, task_count):
     from sqlalchemy import event
 
-    task = _session_task(store, "inbox-plan")
-    store.create_run(
-        run_id=_uid("plan-run"), scheduled_task_id=task.id, scheduled_at=100, status="failed"
-    )
+    tasks = [_session_task(store, f"inbox-plan-{index}") for index in range(task_count)]
+    for task in tasks:
+        store.create_run(
+            run_id=_uid(f"plan-run-{task.id}"),
+            scheduled_task_id=task.id,
+            scheduled_at=100,
+            status="failed",
+        )
+    ordered = sorted(tasks, key=lambda task: (task.created_at, task.id), reverse=True)
     queries = []
 
     def capture(conn, cursor, statement, parameters, context, executemany):
@@ -4490,10 +4496,12 @@ def test_inbox_query_plans_use_bounded_task_and_run_indexes(store):
 
     event.listen(store._engine, "before_cursor_execute", capture)
     try:
-        store.list_inbox_failures(owner_user_id=task.user_id, limit=1)
-        store.list_inbox_failures(
-            owner_user_id=task.user_id, after=(task.created_at + 1, task.id), limit=1
-        )
+        for after in (None, (ordered[0].created_at + 1, ordered[0].id)):
+            failures, cursor = store.list_inbox_failures(
+                owner_user_id=ordered[0].user_id, after=after, limit=task_count
+            )
+            assert [failure.task_id for failure in failures] == [task.id for task in ordered]
+            assert cursor is None
     finally:
         event.remove(store._engine, "before_cursor_execute", capture)
     assert len(queries) == 4
@@ -4513,6 +4521,43 @@ def test_inbox_query_plans_use_bounded_task_and_run_indexes(store):
             assert index in plan
             assert "SEARCH" in plan and "TEMP B-TREE" not in plan
             assert "LIMIT" in statement
+            if index == "ix_scheduled_task_runs_scheduled_task_id":
+                assert statement.count("LIMIT") == task_count
+                assert plan.count(index) == task_count
+
+
+def test_inbox_failures_reuse_batched_newest_runs_for_skipped_retries(
+    store: SqlAlchemyScheduledTaskStore,
+) -> None:
+    from omnigent.stores.scheduled_task_store.sqlalchemy_store import _LATEST_RUN_CLASSES
+
+    tasks = [
+        store.update(_due_task(store, f"inbox-retry-{index}").id, max_retries=1)
+        for index in range(3)
+    ]
+    failed_ids = set()
+    for task in tasks:
+        failed_ids.add(_failed_claim(store, task).id)
+        store.update(task.id, max_retries=0)
+
+    def read_failures() -> None:
+        failures, cursor = store.list_inbox_failures(owner_user_id=None)
+        assert {failure.run_id for failure in failures} == failed_ids
+        assert cursor is None
+
+    reads = _bounded_run_reads(store, read_failures)
+    assert len(reads) == 1 + len(tasks)
+    assert reads[0][0].count("LIMIT") == len(tasks)
+    _assert_seeks(reads[0][1], "ix_scheduled_task_runs_scheduled_task_id", "scheduled_task_id=?")
+    for statement, plan in reads[1:]:
+        assert statement.count("LIMIT") == len(_LATEST_RUN_CLASSES)
+        _assert_seeks(
+            plan,
+            "ix_scheduled_task_runs_task_status",
+            "scheduled_task_id=?",
+            "status=?",
+            "trigger_kind=?",
+        )
 
 
 @pytest.mark.parametrize("returned_owner", ["OWNER", "owner ", "ownér"])

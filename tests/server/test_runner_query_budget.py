@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 import logging
 import math
@@ -881,54 +882,111 @@ async def test_runner_recovery_crosses_an_orphan_metadata_page(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    # Temporary diagnostic for mock connection timeouts; remove with the fix.
+    test_started = time.perf_counter()
+    gc_starts: dict[int, float] = {}
+    gc_pauses: list[tuple[int, float, float, int]] = []
+    last_loop_tick = test_started
+    longest_loop_gap = 0.0
+
+    def record_gc(phase: str, info: dict[str, int]) -> None:
+        generation = info["generation"]
+        now = time.perf_counter()
+        if phase == "start":
+            gc_starts[generation] = now
+        elif generation in gc_starts:
+            started = gc_starts.pop(generation)
+            gc_pauses.append(
+                (generation, started - test_started, now - started, info["collected"])
+            )
+
+    async def record_loop_ticks() -> None:
+        nonlocal last_loop_tick, longest_loop_gap
+        while True:
+            await asyncio.sleep(0.05)
+            now = time.perf_counter()
+            longest_loop_gap = max(longest_loop_gap, now - last_loop_tick)
+            last_loop_tick = now
+
     # Durable orphan rows must not hide saved work beyond a completely missing page.
     from tests.server.integration.test_saved_message_recovery_grid import _recovery_stack
 
-    caplog.set_level(logging.INFO, logger="omnigent.server.routes.runner_tunnel")
-    async with _recovery_stack(
-        budget_app, db_uri, tmp_path, mock_llm_server_url, monkeypatch
-    ) as env:
-        convs = sorted([env.session() for _ in range(40)], key=lambda conv: conv.id)
-        text = "Recover the saved input beyond the orphaned page."
-        await env.save(convs[-1], text)
-        orphan_ids = [conv.id for conv in convs[:32]]
-        with env.store._conv_engine.begin() as connection:
-            connection.execute(
-                sa.delete(SqlConversation).where(
-                    SqlConversation.workspace_id == current_workspace_id(),
-                    SqlConversation.id.in_(orphan_ids),
+    gc.callbacks.append(record_gc)
+    loop_monitor = asyncio.create_task(record_loop_ticks())
+    try:
+        caplog.set_level(logging.INFO, logger="omnigent.server.routes.runner_tunnel")
+        async with _recovery_stack(
+            budget_app, db_uri, tmp_path, mock_llm_server_url, monkeypatch
+        ) as env:
+            convs = sorted([env.session() for _ in range(40)], key=lambda conv: conv.id)
+            text = "Recover the saved input beyond the orphaned page."
+            await env.save(convs[-1], text)
+            orphan_ids = [conv.id for conv in convs[:32]]
+            with env.store._conv_engine.begin() as connection:
+                connection.execute(
+                    sa.delete(SqlConversation).where(
+                        SqlConversation.workspace_id == current_workspace_id(),
+                        SqlConversation.id.in_(orphan_ids),
+                    )
                 )
-            )
-        assert len(env.store.list_runner_session_statuses(env.runner_id, limit=32)) == 32
-        assert env.store.get_conversations(orphan_ids) == {}
-        await env.connect()
-        await poll_until_async(
-            lambda: any(
-                getattr(row, "event_name", None) == "runner_recovery"
-                and row.attributes.get("outcome") == "completed"
-                for row in caplog.records
-            ),
-            timeout_s=10,
-        )
-        env.app.state.feature_flags = FeatureFlags(frozenset({Feature.SAVED_MESSAGE_DELIVERY}))
-        inputs = env.app.state.session_inputs
-        inputs.runner_changed(env.app, env.runner_id)
-        worker = next(iter(inputs._runner_workers.values()))[1]
-        await asyncio.wait_for(asyncio.shield(worker), timeout=15)
-        async with asyncio.timeout(15):
-            while not any(text in json.dumps(row) for row in await env.requests()):
-                await asyncio.sleep(0.05)
+            assert len(env.store.list_runner_session_statuses(env.runner_id, limit=32)) == 32
+            assert env.store.get_conversations(orphan_ids) == {}
+            await env.connect()
             await poll_until_async(
-                lambda: not env.store.list_pending_inputs(convs[-1].id), timeout_s=10
+                lambda: any(
+                    getattr(row, "event_name", None) == "runner_recovery"
+                    and row.attributes.get("outcome") == "completed"
+                    for row in caplog.records
+                ),
+                timeout_s=10,
             )
-        assert sum(text in json.dumps(row) for row in await env.requests()) == 1
-        short_reads = [
-            record.getMessage() for record in caplog.records if "hydrated" in record.getMessage()
-        ]
-        assert short_reads == [
-            f"Saved-input recovery hydrated 0 of 32 sessions on runner {env.runner_id}"
-        ], short_reads
-        print("RECOVERY_ORPHAN_PAGE orphaned=32 delivered=True pass_ended=True", flush=True)
+            env.app.state.feature_flags = FeatureFlags(frozenset({Feature.SAVED_MESSAGE_DELIVERY}))
+            inputs = env.app.state.session_inputs
+            inputs.runner_changed(env.app, env.runner_id)
+            worker = next(iter(inputs._runner_workers.values()))[1]
+            await asyncio.wait_for(asyncio.shield(worker), timeout=15)
+            async with asyncio.timeout(15):
+                try:
+                    while not any(text in json.dumps(row) for row in await env.requests()):
+                        await asyncio.sleep(0.05)
+                except httpx.ConnectTimeout as error:
+                    now = time.perf_counter()
+                    elapsed = now - test_started
+                    gen2_recent = sum(
+                        max(0.0, min(start + duration, elapsed) - max(start, elapsed - 10))
+                        for generation, start, duration, _collected in gc_pauses
+                        if generation == 2
+                    )
+                    long_pauses = "; ".join(
+                        f"gen={generation} start=+{start:.3f}s "
+                        f"duration={duration:.3f}s collected={collected}"
+                        for generation, start, duration, collected in gc_pauses
+                        if duration > 0.05
+                    )
+                    loop_gap = max(longest_loop_gap, now - last_loop_tick)
+                    raise httpx.ConnectTimeout(
+                        "Mock request connection timed out: "
+                        f"gen2_pause_last_10s={gen2_recent:.3f}s; "
+                        f"GC pauses over 50ms=[{long_pauses}]; longest_loop_gap={loop_gap:.3f}s",
+                        request=error.request,
+                    ) from error
+                await poll_until_async(
+                    lambda: not env.store.list_pending_inputs(convs[-1].id), timeout_s=10
+                )
+            assert sum(text in json.dumps(row) for row in await env.requests()) == 1
+            short_reads = [
+                record.getMessage()
+                for record in caplog.records
+                if "hydrated" in record.getMessage()
+            ]
+            assert short_reads == [
+                f"Saved-input recovery hydrated 0 of 32 sessions on runner {env.runner_id}"
+            ], short_reads
+            print("RECOVERY_ORPHAN_PAGE orphaned=32 delivered=True pass_ended=True", flush=True)
+    finally:
+        gc.callbacks.remove(record_gc)
+        loop_monitor.cancel()
+        await asyncio.gather(loop_monitor, return_exceptions=True)
 
 
 @pytest.mark.asyncio

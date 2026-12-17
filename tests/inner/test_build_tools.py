@@ -50,8 +50,7 @@ def _release(case: str) -> tuple[ToolRelease, bytes, bytes]:
     binary = b"verified release payload"
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
-        name = "../outside" if case == "traversal" else "bin/tool"
-        info = tarfile.TarInfo(name)
+        info = tarfile.TarInfo("bin/tool")
         info.size = len(binary)
         if case in {"symlink-member", "hardlink-member", "fifo-member"}:
             info.type = {
@@ -62,6 +61,10 @@ def _release(case: str) -> tuple[ToolRelease, bytes, bytes]:
             info.linkname = "../../outside"
             info.size = 0
         archive.addfile(info, io.BytesIO(binary))
+        if case == "traversal":
+            traversal = tarfile.TarInfo("../../outside")
+            traversal.size = len(binary)
+            archive.addfile(traversal, io.BytesIO(b"!" * len(binary)))
         if case == "duplicate-member":
             archive.addfile(info, io.BytesIO(binary))
     payload = binary if case == "raw" else buffer.getvalue()
@@ -84,7 +87,6 @@ def _release(case: str) -> tuple[ToolRelease, bytes, bytes]:
 @pytest.mark.parametrize(
     "case",
     [
-        "archive",
         "raw",
         "offline-hit",
         "corrupt",
@@ -125,7 +127,8 @@ def test_release_cache_boundary(case: str, tmp_path: Path) -> None:
     grants: list[Path] = []
     sentinel = tmp_path / "outside"
     sentinel.write_bytes(binary)
-    sentinel.chmod(0o500)
+    sentinel.chmod(0o600 if case == "lock-hardlink" else 0o500)
+    sentinel_info = sentinel.stat()
     if case == "write-grant":
         grants = [tmp_path]
     if case == "grant-inside-cache":
@@ -181,6 +184,8 @@ def test_release_cache_boundary(case: str, tmp_path: Path) -> None:
         with pytest.raises((CacheError, OSError)):
             prepare_tool_cache(root, source, write_paths=grants, releases=releases)
         assert sentinel.read_bytes() == binary
+        assert sentinel.stat().st_ino == sentinel_info.st_ino
+        assert sentinel.stat().st_mode == sentinel_info.st_mode
         if root.is_dir() and not root.is_symlink():
             assert not any(p.name.startswith(".stage-") for p in root.iterdir())
         if case == "second-release":
@@ -232,7 +237,7 @@ def test_release_cache_boundary(case: str, tmp_path: Path) -> None:
         if case == "extra-file":
             (first / "unexpected").write_bytes(b"not pinned")
         elif case == "file-mode":
-            (first / "tool").chmod(0o600)
+            (first / "tool").chmod(0o700)
         elif case == "file-not-executable":
             (first / "tool").chmod(0o400)
         else:
@@ -245,4 +250,6 @@ def test_release_cache_boundary(case: str, tmp_path: Path) -> None:
         with pytest.raises((CacheError, OSError)):
             prepare()
         assert sentinel.read_bytes() == binary
+        assert sentinel.stat().st_ino == sentinel_info.st_ino
+        assert sentinel.stat().st_mode == sentinel_info.st_mode
     assert not any(p.name.startswith(".stage-") for p in root.iterdir())

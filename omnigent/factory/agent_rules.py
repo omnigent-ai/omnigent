@@ -95,7 +95,7 @@ def spec_skips_approval(spec: AgentSpec, *, harness_override: str | None = None)
     """Whether *spec* opts into skipping approval: the launch args session create
     derives from it for an interactive session, or an SDK ``permission_mode``."""
     # Imported here: the session routes import the Factory runtime, which imports this.
-    from omnigent.server.routes._sessions.helpers import (
+    from omnigent.server.launch_resolver import (
         _derive_terminal_launch_args_from_spec,
         _spec_harness,
     )
@@ -113,7 +113,7 @@ def spec_skips_approval(spec: AgentSpec, *, harness_override: str | None = None)
         launch_args = _derive_terminal_launch_args_from_spec(spec, headless_defaults=False)
     except ValueError:
         return True
-    return launch_args_skip_approval(launch_args or []) or (
+    return launch_args_skip_approval(launch_args or [], harness=harness) or (
         spec.executor.config.get("permission_mode") in APPROVAL_SKIPPING_PERMISSION_MODES
     )
 
@@ -196,7 +196,7 @@ def role_spec_launch_args(
         require_role_launch_flags,
         role_permission_args,
     )
-    from omnigent.server.routes._sessions.helpers import _spec_harness
+    from omnigent.server.launch_resolver import _spec_harness
 
     require_spec_keeps_approval(spec, whose)
     require_role_labels(labels)

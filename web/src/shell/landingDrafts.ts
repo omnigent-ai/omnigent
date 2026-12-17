@@ -2,7 +2,8 @@ import type { LandingDraftState } from "./NewChatDialog";
 
 /**
  * New session's parked drafts, one slot per source session (`null` for New session without
- * one). They survive navigation within this page load; a refresh starts clean.
+ * one). They survive navigation within this page load; a refresh brings back only their text
+ * and tags, from sessionStorage.
  */
 export const landingDrafts = new Map<string | null, LandingDraftState>();
 
