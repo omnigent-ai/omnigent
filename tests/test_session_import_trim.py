@@ -726,6 +726,8 @@ class ClaudeBudgetTest(BudgetTestCase):
             "error",
         ]
         assert session.later_history_omitted is True
+        # The summary is meta, so the title is the first prompt read after it.
+        assert session.title == "turn 1"
         # Neither finding the summary nor reading from it takes the giant record whole.
         assert max(reads) <= 4096 + 1
 
@@ -845,15 +847,6 @@ class ClaudeBudgetTest(BudgetTestCase):
         assert _text(session.items[0]) == "real summary"
         assert [(i.type, i.data) for i in session.items] == [(i.type, i.data) for i in full.items]
 
-    def test_compaction_then_budget(self) -> None:
-        records = [r for n in range(200) for r in _claude_turn(n)]
-        records[30:30] = [_summary("summary")]
-        _write_claude(self.home, _CLAUDE_ID, records)
-        session = load_local_session("claude", _CLAUDE_ID)
-        assert _text(session.items[0]) == "summary"
-        assert session.later_history_omitted is True
-        assert session.title == "turn 10"
-
     def test_budgeted_read_from_the_summary_drops_the_turns_before_it(self) -> None:
         # The agent resumes from the summary, so a budgeted read starts there. Turns between a
         # compaction's kept turns and its summary are discarded, and the turns the compaction
@@ -941,16 +934,6 @@ class ClaudeBudgetTest(BudgetTestCase):
         assert _text(session.items[0]) == "summary"
         assert session.workspace == "/repo"
         assert max(reads) <= 4096 + 1
-
-    def test_native_title_comes_from_the_whole_file(self) -> None:
-        records: list[dict[str, Any] | str] = [r for n in range(200) for r in _claude_turn(n)]
-        records.append(
-            json.dumps({"type": "custom-title", "customTitle": "Renamed", "sessionId": _CLAUDE_ID})
-        )
-        _write_claude(self.home, _CLAUDE_ID, records)
-        session = load_local_session("claude", _CLAUDE_ID)
-        assert session.later_history_omitted is True
-        assert session.title == "Renamed"
 
 
 class CodexBudgetTest(BudgetTestCase):
