@@ -8512,7 +8512,9 @@ async def _await_settled_managed_launch(launch: ManagedLaunch) -> None:
     :param launch: The session's tracker entry.
     :raises ManagedLaunchWaitTimeoutError: 503 when the launch is still
         running at the timeout.
-    :raises OmnigentError: 503 when the launch failed.
+    :raises OmnigentError: The recorded code (a 4xx such as 409
+        ``sandbox_limit_reached``) when the provider refused for a reason only the
+        owner can fix; otherwise 503 when the launch failed.
     """
     from omnigent.server.managed_hosts import (
         MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S,
@@ -8540,7 +8542,7 @@ async def _await_settled_managed_launch(launch: ManagedLaunch) -> None:
     if launch.error is not None:
         raise OmnigentError(
             f"The session's managed sandbox failed to launch: {launch.error}",
-            code=ErrorCode.RUNNER_UNAVAILABLE,
+            code=launch.error_code or ErrorCode.RUNNER_UNAVAILABLE,
         )
 
 

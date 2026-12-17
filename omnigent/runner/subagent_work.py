@@ -24,6 +24,7 @@ from fastapi.responses import JSONResponse
 
 from omnigent._wrapper_labels import ANTIGRAVITY_NATIVE_SUBAGENT_WRAPPER_VALUE, WRAPPER_LABEL_KEY
 from omnigent.debug_logging import runner_primary_session_id
+from omnigent.errors import ErrorCode
 from omnigent.inner.executor import NativeTurnAcceptance
 from omnigent.native.native_coding_agents import native_coding_agent_for_harness
 from omnigent.runner.bounded_queue import INBOX_CAP, bounded_put
@@ -1333,6 +1334,27 @@ async def _wake_retry_sleep(seconds: float) -> None:
     await asyncio.sleep(seconds)
 
 
+def _is_sandbox_limit_refusal(exc: httpx.HTTPError) -> bool:
+    """
+    Return whether a failed wake POST is the owner-limit refusal of its parent.
+
+    The server answers a wake of a parent whose owner is at their sandbox limit
+    with HTTP 409 and the error code ``sandbox_limit_reached``. That refusal is
+    categorical: the owner has to stop or delete a sandbox before any wake can
+    succeed.
+
+    :param exc: HTTP error raised by the wake POST or ``raise_for_status``,
+        e.g. an ``httpx.HTTPStatusError`` wrapping a 409 response.
+    :returns: ``True`` only for a 409 whose body names ``sandbox_limit_reached``.
+    """
+    if not isinstance(exc, httpx.HTTPStatusError) or exc.response.status_code != 409:
+        return False
+    try:
+        return exc.response.json().get("error", {}).get("code") == ErrorCode.SANDBOX_LIMIT_REACHED
+    except (ValueError, AttributeError):
+        return False
+
+
 def _wake_post_is_retryable(exc: httpx.HTTPError) -> bool:
     """
     Return whether a failed wake POST should be retried.
@@ -1342,7 +1364,9 @@ def _wake_post_is_retryable(exc: httpx.HTTPError) -> bool:
     5xx statuses are transient (notably the 503 ``RUNNER_UNAVAILABLE`` that
     Omnigent returns while the parent's runner tunnel is reconnecting), as
     are a few 4xx codes; every other 4xx is a permanent client-side rejection
-    that retrying cannot fix.
+    that retrying cannot fix. The 409 ``sandbox_limit_reached`` refusal is
+    permanent too, though it is a 409: no retry can wake the parent until its
+    owner frees a sandbox (see :func:`_is_sandbox_limit_refusal`).
 
     :param exc: HTTP error raised by the wake POST or ``raise_for_status``,
         e.g. an ``httpx.HTTPStatusError`` wrapping a 503 response.
@@ -1352,6 +1376,12 @@ def _wake_post_is_retryable(exc: httpx.HTTPError) -> bool:
         # Transport failure — the POST may never have reached Omnigent.
         return True
     status_code = exc.response.status_code
+    if _is_sandbox_limit_refusal(exc):
+        # The parent's owner is at their sandbox limit, so no retry can wake it. The
+        # child's result stays in the parent's inbox on this runner, and a parent turn
+        # or a reconnect re-drives the wake. If the parent's runner is new,
+        # ``_recover_subagent_results_from_server`` rebuilds the result from the server.
+        return False
     if status_code >= 500:
         return True
     return status_code in _WAKE_POST_TRANSIENT_4XX
@@ -1364,6 +1394,7 @@ async def _deliver_subagent_wake_post(
     *,
     created_by: str | None = None,
     stable_id: str | None = None,
+    on_limit_refused: Callable[[], None] | None = None,
 ) -> bool:
     """
     POST a sub-agent wake notice with a bounded retry on transient failure.
@@ -1385,6 +1416,9 @@ async def _deliver_subagent_wake_post(
         turn, if known.
     :param stable_id: The trigger's identity, reused across redelivery calls. If omitted,
         one identity is allocated for this call's retry loop.
+    :param on_limit_refused: Called once, just before this returns ``False``, when the
+        final failure is the owner-limit 409 ``sandbox_limit_reached`` refusal, so the
+        caller can tell that refusal from any other failure. ``None`` for no signal.
     :returns: ``True`` if a 2xx was confirmed, ``False`` if every attempt
         failed (transport error, timeout, or non-2xx response).
     """
@@ -1467,6 +1501,8 @@ async def _deliver_subagent_wake_post(
                 extra={"session_id": runner_primary_session_id()},
             )
             if last_attempt or not retryable:
+                if on_limit_refused is not None and _is_sandbox_limit_refusal(exc):
+                    on_limit_refused()
                 return False
             delay_s = min(
                 _WAKE_POST_RETRY_BASE_DELAY_S * (2 ** (attempt - 1)),

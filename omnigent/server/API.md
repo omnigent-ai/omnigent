@@ -689,7 +689,13 @@ already uploaded or registered an agent. The response is the full
     503 `sandbox_starting` if it sent
     `x-omnigent-hold-when-host-offline: on`, otherwise 503
     `runner_unavailable`. Neither case records the message, so it can
-    be sent again. 400 when the server has no
+    be sent again. When a stopped sandbox's wake is refused for a
+    reason only its owner can fix, the message gets that refusal as a
+    409 instead, again without recording it: `sandbox_limit_reached`
+    when the owner is at their sandbox limit with the provider (stop
+    or delete another sandbox first), or `conflict` when the owner
+    hasn't connected the provider. A retry can't succeed until the
+    owner acts, so no `Retry-After` is sent. 400 when the server has no
     `sandbox:` config or the configured provider lacks managed
     support. Deleting a managed session terminates its sandbox
     (best-effort), including a session deleted mid-provision.

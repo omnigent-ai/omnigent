@@ -7530,6 +7530,7 @@ async def _run_managed_wake(
     """
     from omnigent.onboarding.sandboxes.base import SandboxGoneError
     from omnigent.server.managed_hosts import (
+        ManagedWakeRefusedError,
         deployment_with_inference_snapshot,
         deployment_with_sandbox_profile,
         host_slice_key_enabled,
@@ -7719,6 +7720,10 @@ async def _run_managed_wake(
                 return
         tracker.finish(session_id)
         _publish_sandbox_status(session_id, "ready")
+    except ManagedWakeRefusedError as exc:
+        # Only the owner can clear it, so the waiting request answers its code.
+        tracker.fail(session_id, str(exc), code=exc.code)
+        _publish_sandbox_status(session_id, "failed", str(exc))
     except OmnigentError as exc:
         tracker.fail(session_id, str(exc))
         _publish_sandbox_status(session_id, "failed", str(exc))

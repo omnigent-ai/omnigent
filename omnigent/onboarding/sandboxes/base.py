@@ -427,6 +427,20 @@ class OwnerCredentialMissingError(click.ClickException, _sandbox_types.SandboxEr
     """
 
 
+class SandboxLimitReachedError(click.ClickException, _sandbox_types.SandboxError):
+    """Raised when the provider refuses a sandbox because its owner is at their limit.
+
+    A provider that caps how many sandboxes one owner may run raises this from
+    :meth:`SandboxHostLauncher.resume` (or a launch) when the owner already runs
+    that many. It is categorical, not transient: retrying cannot succeed until the
+    owner stops or deletes another sandbox, so the server answers it as a
+    non-retryable ``sandbox_limit_reached`` (HTTP 409) rather than ``503``. The
+    message is shown to the user as is, so it should say what to stop or delete.
+    A provider that is only out of shared capacity for a while must not raise
+    this; that stays an ordinary, retryable launch failure.
+    """
+
+
 @dataclass
 class RemoteCommandResult:
     """

@@ -1936,6 +1936,11 @@ def create_runner_app(
     # child finished). The catch-up scan re-attempts these on tunnel reconnect.
     _stranded_wake_parents: set[str] = set()
     _stranded_wake_kinds: dict[str, _InboxWakeDelivery] = {}
+    # The stranded parents whose last wake POST the owner-limit refusal (409
+    # ``sandbox_limit_reached``) answered. Only the owner can clear that refusal, so
+    # these get one re-attempt per reconnect and no paced re-drives (see
+    # _retry_stranded_wakes_soon). A parent turn still re-drives them.
+    _limit_refused_wake_parents: set[str] = set()
     # Single-flight holder for the paced stranded-wake retry loop, so
     # back-to-back reconnects don't stack concurrent retry loops.
     _stranded_wake_retry_task: list[asyncio.Task[None]] = []
@@ -4731,6 +4736,7 @@ def create_runner_app(
         _subagent_wake_pending.discard(session_id)
         _stranded_wake_parents.discard(session_id)
         _stranded_wake_kinds.pop(session_id, None)
+        _limit_refused_wake_parents.discard(session_id)
         _last_rewake_notice.pop(session_id, None)
         _latest_async_results.pop(session_id, None)
         _deferred_async_result_wakes.discard(session_id)
@@ -6034,13 +6040,25 @@ def create_runner_app(
         *,
         delivery: _InboxWakeDelivery,
     ) -> None:
+        limit_refused = False
+
+        def _note_limit_refusal() -> None:
+            nonlocal limit_refused
+            limit_refused = True
+
         delivered = await _deliver_subagent_wake_post(
-            server_client, parent_id, notice, created_by=created_by, stable_id=delivery.stable_id
+            server_client,
+            parent_id,
+            notice,
+            created_by=created_by,
+            stable_id=delivery.stable_id,
+            on_limit_refused=_note_limit_refusal,
         )
         # A delayed reply from an older episode must not clear its recovery wake.
         if _stranded_wake_kinds.get(parent_id) is not delivery:
             return
         if delivered:
+            _limit_refused_wake_parents.discard(parent_id)
             _stranded_wake_parents.discard(parent_id)
             _stranded_wake_kinds.pop(parent_id, None)
             if delivery.is_rewake:
@@ -6048,6 +6066,11 @@ def create_runner_app(
         else:
             _subagent_wake_pending.discard(parent_id)
             _stranded_wake_parents.add(parent_id)
+            # Replaced by this attempt's own cause, so a different failure is paced again.
+            if limit_refused:
+                _limit_refused_wake_parents.add(parent_id)
+            else:
+                _limit_refused_wake_parents.discard(parent_id)
             _logger.warning(
                 "Sub-agent wake POST failed for parent=%s child=%s after %d attempt(s); "
                 "result remains in the parent inbox; the wake will be re-attempted "
@@ -6199,6 +6222,7 @@ def create_runner_app(
             _last_rewake_notice.pop(parent_session_id, None)
             _stranded_wake_parents.discard(parent_session_id)
             _stranded_wake_kinds.pop(parent_session_id, None)
+            _limit_refused_wake_parents.discard(parent_session_id)
         # A parent whose wake POST exhausted its retries has no pending flag,
         # but its inbox still holds an undelivered result — rescue it too.
         stranded_retry = parent_session_id in _stranded_wake_parents
@@ -6221,15 +6245,24 @@ def create_runner_app(
         # attempts are deduped by _subagent_wake_pending. Recovery is bounded:
         # a parent still failing after the last round stays stranded until the
         # NEXT tunnel reconnect or an explicit parent turn re-attempts it.
+        # A parent refused for its owner's sandbox limit gets one attempt per
+        # reconnect, here, and no paced re-drives after it: no timed retry can
+        # succeed until the owner frees a sandbox. A parent turn still re-drives it.
+        redriven_this_reconnect: set[str] = set()
         for delay_s in _STRANDED_WAKE_RETRY_DELAYS_S:
             await _subagent_work._wake_retry_sleep(delay_s)
             if not _stranded_wake_parents:
                 return
             for parent_id in list(_stranded_wake_parents):
+                if parent_id in _limit_refused_wake_parents:
+                    if parent_id in redriven_this_reconnect:
+                        continue
+                redriven_this_reconnect.add(parent_id)
                 _stranded_wake_parents.discard(parent_id)
                 inbox = _session_inboxes.get(parent_id)
                 if inbox is None or inbox.empty():
                     _stranded_wake_kinds.pop(parent_id, None)
+                    _limit_refused_wake_parents.discard(parent_id)
                     continue
                 _logger.info(
                     "Re-attempting stranded sub-agent wake for parent=%s after reconnect",

@@ -187,6 +187,10 @@ class ErrorCode:
     :cvar SANDBOX_STARTING: A message waited out the server's launch wait while
         its session's managed sandbox was still launching, and the client said it
         keeps the message and resends it (HTTP 503). Nothing was recorded.
+    :cvar SANDBOX_LIMIT_REACHED: Waking the session's sandbox was refused because
+        its owner is at their sandbox limit with the provider (HTTP 409). Nothing
+        was recorded. Retrying cannot succeed until the owner stops or deletes
+        another sandbox, so it is not a 503; the message says what to do.
     :cvar WRONG_REPLICA: The session's bound runner exists but its
         tunnel is not registered on the replica that served this request
         (HTTP 400). When replicas are sharded by host, a request keyed for
@@ -265,6 +269,7 @@ class ErrorCode:
     RUNNER_UNAVAILABLE = "runner_unavailable"
     HOST_OFFLINE = "host_offline"
     SANDBOX_STARTING = "sandbox_starting"
+    SANDBOX_LIMIT_REACHED = "sandbox_limit_reached"
     WRONG_REPLICA = "wrong_replica"
     RUNNER_CAPABILITY_MISMATCH = "runner_capability_mismatch"
     # Keep the string equal to frames.HARNESS_NOT_CONFIGURED_ERROR_CODE —
@@ -314,6 +319,9 @@ _CODE_TO_HTTP_STATUS: dict[str, int] = {
     ErrorCode.HOST_OFFLINE: 503,
     # 503 like HOST_OFFLINE: the resend succeeds once the sandbox is up.
     ErrorCode.SANDBOX_STARTING: 503,
+    # 409, not 503: the owner's running sandboxes block the wake, and a retry
+    # can't succeed until the owner frees one.
+    ErrorCode.SANDBOX_LIMIT_REACHED: 409,
     # 400, not 503: the request reached a replica that can't serve it, but the
     # request is valid — the fix is to re-address it (reissue without the key),
     # not to wait and retry. A 4xx also keeps this expected routing event out of
@@ -379,6 +387,7 @@ _CODE_TO_CATEGORY: dict[str, ErrorCategory] = {
     ErrorCode.HOST_OFFLINE: ErrorCategory.USER,
     # A provider launch condition, like RUNNER_UNAVAILABLE, not the user's machine.
     ErrorCode.SANDBOX_STARTING: ErrorCategory.CONFIG,
+    ErrorCode.SANDBOX_LIMIT_REACHED: ErrorCategory.CONFIG,
     ErrorCode.RUNNER_CAPABILITY_MISMATCH: ErrorCategory.CONFIG,
     ErrorCode.HARNESS_NOT_CONFIGURED: ErrorCategory.CONFIG,
     ErrorCode.REFRESH_UNSUPPORTED: ErrorCategory.CONFIG,
@@ -427,6 +436,7 @@ _CODE_TO_IMPACT: dict[str, ErrorImpact] = {
     # Launch-time hard stops: the task cannot start until the host/deploy changes.
     ErrorCode.RUNNER_CAPABILITY_MISMATCH: ErrorImpact.BLOCKING,
     ErrorCode.HARNESS_NOT_CONFIGURED: ErrorImpact.BLOCKING,
+    ErrorCode.SANDBOX_LIMIT_REACHED: ErrorImpact.BLOCKING,
     ErrorCode.WORKSPACE_MISSING: ErrorImpact.BLOCKING,
     ErrorCode.SESSION_AGENT_MISSING: ErrorImpact.BLOCKING,
     # Self-healing: a session state that resumes on reconnect, a routing
@@ -482,6 +492,7 @@ _CODE_TO_PHASE: dict[str, ErrorPhase] = {
     ErrorCode.RUNNER_UNAVAILABLE: ErrorPhase.RUNNER_LAUNCH,
     ErrorCode.HOST_OFFLINE: ErrorPhase.RUNNER_LAUNCH,
     ErrorCode.SANDBOX_STARTING: ErrorPhase.RUNNER_LAUNCH,
+    ErrorCode.SANDBOX_LIMIT_REACHED: ErrorPhase.RUNNER_LAUNCH,
     ErrorCode.RUNNER_CAPABILITY_MISMATCH: ErrorPhase.RUNNER_LAUNCH,
     ErrorCode.HARNESS_NOT_CONFIGURED: ErrorPhase.HARNESS_SETUP,
     ErrorCode.REFRESH_UNSUPPORTED: ErrorPhase.HARNESS_SETUP,

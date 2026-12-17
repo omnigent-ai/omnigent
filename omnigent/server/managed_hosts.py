@@ -230,6 +230,7 @@ from omnigent.onboarding.sandboxes.base import (
     OwnerCredentialMissingError,
     SandboxCapabilityError,
     SandboxGoneError,
+    SandboxLimitReachedError,
     resolve_managed_keepalive_interval_s,
 )
 from omnigent.onboarding.sandboxes.profiles import PROFILE_ID_PATTERN
@@ -651,6 +652,18 @@ def resolve_managed_agent_label(
     return agent.name
 
 
+class ManagedWakeRefusedError(OmnigentError):
+    """
+    The provider refused to wake a sandbox for a reason only its owner can fix.
+
+    Raised by :func:`resume_managed_host` for a categorical refusal, e.g. the
+    owner is at their sandbox limit or hasn't connected the provider. The wake
+    task records its :attr:`code` with the failure, so a message waiting on the
+    wake gets that code (a 4xx) instead of the retryable ``runner_unavailable``
+    any other wake failure gets.
+    """
+
+
 @dataclass
 class ManagedLaunch:
     """
@@ -667,6 +680,9 @@ class ManagedLaunch:
     :param error: Failure detail once settled unsuccessfully, e.g.
         ``"managed sandbox launch failed: …"``. ``None`` while
         in flight and on success.
+    :param error_code: The API error code of a failure no retry can fix, e.g.
+        ``"sandbox_limit_reached"``, which a waiting request answers with
+        instead of ``runner_unavailable``; ``None`` for any other failure.
     :param bound: Set once the session row records its new host. From
         then on the host's replica can finish the launch and deliver
         saved inputs, so a scheduled fire can hand off at this point.
@@ -677,6 +693,7 @@ class ManagedLaunch:
 
     settled: asyncio.Event
     error: str | None = None
+    error_code: str | None = None
     bound: asyncio.Event = dataclass_field(default_factory=asyncio.Event)
     # Set when another host took the session before its sandbox was ready.
     superseded: bool = False
@@ -857,7 +874,7 @@ class ManagedLaunchTracker:
         if entry is not None:
             entry.settled.set()
 
-    def fail(self, session_id: str, error: str) -> None:
+    def fail(self, session_id: str, error: str, *, code: str | None = None) -> None:
         """
         Settle *session_id*'s launch as failed, retaining the reason.
 
@@ -866,6 +883,8 @@ class ManagedLaunchTracker:
         :param session_id: Session/conversation identifier.
         :param error: Human-readable failure detail, e.g.
             ``"managed sandbox launch failed: spend limit reached"``.
+        :param code: The API error code of a failure no retry can fix (see
+            :class:`ManagedWakeRefusedError`), or ``None`` for any other failure.
         """
         entry = self._by_session.get(session_id)
         if entry is None:
@@ -879,6 +898,7 @@ class ManagedLaunchTracker:
                 retry_after=self._clock() + unattended_relaunch_backoff_s(failures),
             )
         entry.error = error
+        entry.error_code = code
         entry.settled.set()
 
     def unattended_backoff(self, session_id: str) -> tuple[LaunchFailureStreak, float] | None:
@@ -5335,6 +5355,9 @@ async def resume_managed_host(
         registers, or ``None`` when no request waits on the wake.
     :raises SandboxGoneError: When the sandbox generation definitively no
         longer exists, allowing the caller to create a fresh one.
+    :raises ManagedWakeRefusedError: When the provider refuses for a reason only
+        the owner can fix: ``sandbox_limit_reached`` when the owner is at their
+        sandbox limit, ``conflict`` when they haven't connected the provider.
     :raises HTTPException: 502 when the resume or host restart otherwise fails.
     """
     if config is None:
@@ -5423,7 +5446,12 @@ async def resume_managed_host(
             if isinstance(exc, HTTPException):
                 raise
             if isinstance(exc, OwnerCredentialMissingError):
-                raise HTTPException(status_code=409, detail=exc.message) from exc
+                raise ManagedWakeRefusedError(exc.message, code=ErrorCode.CONFLICT) from exc
+            if isinstance(exc, SandboxLimitReachedError):
+                raise ManagedWakeRefusedError(
+                    f"managed host wake failed: {exc.message}",
+                    code=ErrorCode.SANDBOX_LIMIT_REACHED,
+                ) from exc
             message = exc.message if isinstance(exc, click.ClickException) else str(exc)
             raise HTTPException(
                 status_code=502, detail=f"managed host wake failed: {message}"

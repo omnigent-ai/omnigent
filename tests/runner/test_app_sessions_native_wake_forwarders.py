@@ -366,6 +366,60 @@ def test_wake_post_is_retryable_status_classification(
     assert subagent_work._wake_post_is_retryable(exc) is expected_retryable
 
 
+def _coded_wake_rejection(status_code: int, code: str, parent_id: str) -> httpx.Response:
+    """A wake POST rejected with *status_code* and the structured error *code*."""
+    request = httpx.Request("POST", f"http://test/v1/sessions/{parent_id}/events")
+    return httpx.Response(
+        status_code, request=request, json={"error": {"code": code, "message": "refused"}}
+    )
+
+
+async def test_wake_post_sandbox_limit_409_stops_at_first_try(
+    _no_wake_backoff: list[float],
+) -> None:
+    """
+    A parent whose owner is at their sandbox limit is not woken again and again.
+
+    The 409 ``sandbox_limit_reached`` means no retry can wake the parent until its
+    owner frees a sandbox, so the loop gives up after one attempt. The child's
+    result stays on the server for the parent's runner to recover when it wakes.
+    """
+    parent_id = "5a7d0f3c9b2e4d61a8f0c3b7e9d1a2c4"
+    client = _QueuedResponseServerClient(
+        [_coded_wake_rejection(409, "sandbox_limit_reached", parent_id)]
+    )
+
+    delivered = await subagent_work._deliver_subagent_wake_post(
+        client,  # type: ignore[arg-type]
+        parent_id,
+        "[System: worker completed]",
+    )
+
+    assert delivered is False
+    assert len(client.calls) == 1, (
+        f"Expected a single attempt on 409 sandbox_limit_reached, got {len(client.calls)}."
+    )
+    assert _no_wake_backoff == []
+
+
+@pytest.mark.parametrize(
+    "code,expected_retryable",
+    [
+        ("sandbox_limit_reached", False),  # the owner must free a sandbox first
+        ("conflict", True),  # any other 409 stays transient, as before
+        ("already_exists", True),
+    ],
+)
+def test_wake_post_409_classification_by_code(code: str, expected_retryable: bool) -> None:
+    """Only the sandbox-limit 409 is permanent; other 409s keep their retry."""
+    exc = httpx.HTTPStatusError(
+        "wake rejected",
+        request=httpx.Request("POST", "http://test/v1/sessions/p/events"),
+        response=_coded_wake_rejection(409, code, "p"),
+    )
+    assert subagent_work._wake_post_is_retryable(exc) is expected_retryable
+
+
 def test_wake_post_transport_error_is_retryable() -> None:
     """
     A transport-level error (no response) is always retryable.
