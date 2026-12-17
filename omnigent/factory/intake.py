@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 import uuid
+from dataclasses import dataclass
 from typing import Any
 
 from fastapi import Request
@@ -13,7 +14,7 @@ from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import board_reads, redaction, tickets
 from omnigent.factory.access import not_found, project_access
-from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, ProjectIdentity
 from omnigent.factory.instructions import WRAPPER_TAGS, defuse_tags, fenced_data
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.runtime import (
@@ -161,6 +162,37 @@ def queued_lead_source(
     return own
 
 
+@dataclass(frozen=True)
+class LeadMessageAccess:
+    """Project and role checks shared by preflight and execution of one message."""
+
+    own: Project
+    target: Project
+    source_lead: ProjectIdentity
+    target_lead: ProjectIdentity
+
+
+def preflight_message(
+    factory: FactoryRuntime,
+    source: Conversation,
+    actor: dict[str, str] | None,
+    target_id: str,
+) -> LeadMessageAccess:
+    """Require the link and the source owner's Editor grants before tool policies run."""
+    own, target = board_reads.preflight(factory, source, target_id)
+    board_reads.require_reader(own, target)
+    filed_for_person(factory, source, actor)
+    source_lead = factory.active_lead(own)
+    target_lead = factory.active_lead(target)
+    # The source owner manages the source project by definition.
+    level = factory.project_level(target, own.user_id, lead=target_lead)
+    if level is None:
+        raise not_found()
+    if level < LEVEL_EDIT:
+        raise OmnigentError("This needs Editor access to the project", code=ErrorCode.FORBIDDEN)
+    return LeadMessageAccess(own, target, source_lead, target_lead)
+
+
 async def message_lead(
     factory: FactoryRuntime,
     source: Conversation,
@@ -176,25 +208,36 @@ async def message_lead(
         raise OmnigentError("Session delivery is unavailable", code=ErrorCode.STORAGE_UNAVAILABLE)
 
     def admit() -> tuple[Conversation, str | None, int | None, SessionEventInput]:
-        own, target, _ = board_reads.authorize_lead(
-            factory, source, actor, arguments.project_id, reading=False
+        access: LeadMessageAccess | None = getattr(request.state, "lead_message_access", None)
+        # A policy can transform the destination, and direct calls have no preflight.
+        if (
+            access is None
+            or access.own.id != source.project_id
+            or access.target.id != parse_id(arguments.project_id)
+        ):
+            access = preflight_message(factory, source, actor, arguments.project_id)
+        own, target = access.own, access.target
+        if not factory.enabled_for(own.user_id) or not factory.enabled_for(target.user_id):
+            raise not_found()
+        board_reads.require_source_role(
+            factory, own, source, actor, access.source_lead, reading=False
         )
-        person = authorize_person(factory, source, own, target, actor)
-        # Filing checks the Lead owner's grants. Messaging also requires the asker's.
+        # The verified turn opener can change the acting person after preflight.
+        person = filed_for_person(factory, source, actor)
         if person != own.user_id and any(
-            (factory.project_level(project, person) or 0) < LEVEL_EDIT for project in (own, target)
+            (factory.project_level(project, person, lead=lead) or 0) < LEVEL_EDIT
+            for project, lead in ((own, access.source_lead), (target, access.target_lead))
         ):
             raise OmnigentError(
                 "Messaging needs Editor on both projects", code=ErrorCode.FORBIDDEN
             )
 
-        lead = factory.identities.get_identity(target.id, LEAD_IDENTITY_UUID)
+        lead = access.target_lead
         session = factory.project_session(
-            target, lead.active_session_id if lead else None, label_keys=LIVE_IDENTITY_LABEL_KEYS
+            target, lead.active_session_id, label_keys=LIVE_IDENTITY_LABEL_KEYS
         )
         if (
-            lead is None
-            or session is None
+            session is None
             or factory.live_identity_session(target, lead, read_only=True, conversation=session)
             is None
         ):

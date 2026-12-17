@@ -14,7 +14,7 @@ from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import not_found
 from omnigent.factory.identities import router_identity
-from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, ProjectIdentity
 from omnigent.factory.project_settings import factory_enabled, factory_settings
 from omnigent.factory.runtime import (
     COORDINATION_LABEL_KEYS,
@@ -127,42 +127,52 @@ def authorize_lead(
 ) -> tuple[Project, Project, str | None]:
     """Check the live router for reads or the live Lead for filing, with current grants."""
     own, target = preflight(factory, source, target_id)
-    # Re-read the session: a cached tool conversation may predate a role rollover.
-    store = factory.conversation_store
-    if store is None:
-        raise _refused()
-    current = store.get_conversation(
-        source.id, label_keys=(*COORDINATION_LABEL_KEYS, TURN_LEVEL_CAP_LABEL)
-    )
-    if current is None or current.project_id != own.id or current.archived:
-        raise _refused()
-    user_id = (actor or {}).get("run_as") or None
-    if _has_level_cap(current) or (actor or {}).get("level_cap") is not None:
-        raise _refused()
     for project in (own, target):
         if not factory.project_active(project):
             raise not_found()
         if (factory.project_level(project, own.user_id) or 0) < LEVEL_READ:
             raise not_found()
     require_reader(own, target)
+    identity_id = router_identity(factory, own) if reading else LEAD_IDENTITY_UUID
+    role = factory.identities.get_identity(own.id, identity_id) if identity_id else None
+    require_source_role(factory, own, source, actor, role, reading=reading)
+    return own, target, (actor or {}).get("run_as") or None
+
+
+def require_source_role(
+    factory: FactoryRuntime,
+    own: Project,
+    source: Conversation,
+    actor: dict[str, str] | None,
+    role: ProjectIdentity | None,
+    *,
+    reading: bool,
+) -> None:
+    """Check the source against the loaded router or Lead binding."""
+    if role is None or role.active_session_id != source.id:
+        raise _refused()
+    # Policy evaluation can write labels before execution. Refresh them together.
+    current = factory.project_session(
+        own,
+        source.id,
+        label_keys=(*COORDINATION_LABEL_KEYS, *LIVE_IDENTITY_LABEL_KEYS, TURN_LEVEL_CAP_LABEL),
+    )
+    if (
+        current is None
+        or current.project_id != own.id
+        or _has_level_cap(current)
+        or (actor or {}).get("level_cap") is not None
+        or current.labels.get(PROJECT_IDENTITY_LABEL_KEY) != role.id
+    ):
+        raise _refused()
     factory.require_coordination(
         source.id,
         "Reading another project's board" if reading else "Filing in another project",
         conversation=current,
         label_keys=COORDINATION_LABEL_KEYS,
     )
-    identity_id = router_identity(factory, own) if reading else LEAD_IDENTITY_UUID
-    role = factory.identities.get_identity(own.id, identity_id) if identity_id else None
-    if role is None or role.active_session_id != source.id:
+    if factory.live_identity_session(own, role, conversation=current) is None:
         raise _refused()
-    session = factory.project_session(own, source.id, label_keys=LIVE_IDENTITY_LABEL_KEYS)
-    if (
-        session is None
-        or session.labels.get(PROJECT_IDENTITY_LABEL_KEY) != identity_id
-        or factory.live_identity_session(own, role, conversation=session) is None
-    ):
-        raise _refused()
-    return own, target, user_id
 
 
 def _summary(ticket: Ticket) -> dict[str, Any]:

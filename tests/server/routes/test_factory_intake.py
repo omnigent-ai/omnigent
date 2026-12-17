@@ -387,6 +387,7 @@ async def test_agent_writes_to_another_board_need_the_link(
         ("replay-editor-caps-off", None),
         ("unlinked", "Project not found"),
         ("viewer", "Editor on both projects"),
+        ("owner-viewer", "Editor access to the project"),
         ("inactive", "File a ticket instead"),
         ("caps-off", "require forwarded turn caps"),
         ("budget", "10 ticket intakes per hour"),
@@ -411,7 +412,8 @@ async def test_linked_lead_message(
             app.state.feature_flags = resolve_feature_flags(
                 {"OMNIGENT_FEATURES": "factory,factory_forwarded_turn_caps"}
             )
-        _grant(db_uri, board.target, owner, person, LEVEL_READ if case == "viewer" else LEVEL_EDIT)
+        grant = LEVEL_READ if case in {"viewer", "owner-viewer"} else LEVEL_EDIT
+        _grant(db_uri, board.target, owner, person, grant)
     if case == "worker":
         board.agent = _agent_in(db_uri, board.source)
     readers = [] if case == "unlinked" else [board.source]
@@ -453,6 +455,11 @@ async def test_linked_lead_message(
         return
 
     assert not failed and result["queued"], result
+    if case == "different-owner":
+        # One project and Lead per endpoint. The budget also locks the target id.
+        assert sum("FROM projects " in sql and "projects.config" in sql for sql in statements) == 2
+        assert sum("FROM project_identities " in sql for sql in statements) == 2
+        assert sum("FROM project_shares " in sql for sql in statements) == 1
     [saved] = pending
     cap = LEVEL_EDIT if person != owner else None
     assert saved.created_by == person
