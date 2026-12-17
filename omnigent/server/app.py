@@ -3508,6 +3508,9 @@ def create_app(
                 await factory_inputs.shutdown()
             if host_session_recoverer is not None:
                 await host_session_recoverer.shutdown()
+            huddle_coord = getattr(app.state, "huddle_coordinator", None)
+            if huddle_coord is not None:
+                await huddle_coord.shutdown()
             await background_title_coordinator.shutdown()
             _uninstall_subagent_block_notifier()
             set_resource_registry(None)
@@ -5401,6 +5404,12 @@ def create_app(
         # Still report the list, so admin chrome shows even if promotion failed.
         return {"user_id": user_id, "is_admin": flagged or listed}
 
+    def _register_event_dispatch(handler: Any) -> None:
+        """Expose the session event handler to in-process callers that act for a user."""
+        app.state.session_event_dispatch = handler
+        if factory_inputs is not None:
+            factory_inputs.dispatch = handler
+
     app.include_router(
         create_sessions_router(
             conversation_store,
@@ -5436,11 +5445,7 @@ def create_app(
             project_store=project_store,
             background_title_coordinator=background_title_coordinator,
             pull_request_refresher=pull_request_refresher,
-            register_startup_dispatch=lambda handler: (
-                setattr(factory_inputs, "dispatch", handler)
-                if factory_inputs is not None
-                else None
-            ),
+            register_startup_dispatch=_register_event_dispatch,
             register_initial_file_upload=lambda handler: setattr(
                 app.state, "initial_file_upload", handler
             ),
@@ -5635,6 +5640,42 @@ def create_app(
         ),
         prefix="/v1",
         tags=["workflows"],
+    )
+    from omnigent.server.huddles.cleanup import delete_session_tree
+    from omnigent.server.huddles.orchestrator import HuddleCoordinator, ServerHuddleTurnExecutor
+    from omnigent.server.routes.huddles import create_huddles_router
+
+    huddle_coordinator = HuddleCoordinator(
+        conversation_store=conversation_store,
+        permission_store=permission_store,
+        feature_flags_getter=lambda: app.state.feature_flags,
+        executor=ServerHuddleTurnExecutor(
+            app_getter=lambda: app,
+            conversation_store=conversation_store,
+            host_registry=host_registry,
+        ),
+        delete_session_tree=lambda session_id: delete_session_tree(
+            session_id,
+            conversation_store=conversation_store,
+            runner_router=runner_router,
+            file_store=file_store,
+            artifact_store=artifact_store,
+        ),
+    )
+    app.state.huddle_coordinator = huddle_coordinator
+    app.include_router(
+        create_huddles_router(
+            coordinator=huddle_coordinator,
+            conversation_store=conversation_store,
+            agent_store=agent_store,
+            permission_store=permission_store,
+            auth_provider=auth_provider,
+            host_store=host_store,
+            host_registry=host_registry,
+            project_store=project_store,
+        ),
+        prefix="/v1",
+        tags=["huddles"],
     )
     if inbox_item_store is not None:
         app.include_router(

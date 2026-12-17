@@ -1,7 +1,13 @@
 import AntigravityColor from "@lobehub/icons/es/Antigravity/components/Color";
 import DevinColor from "@lobehub/icons/es/Devin/components/Color";
 import KiroColor from "@lobehub/icons/es/Kiro/components/Color";
-import { FolderGit2Icon, GitBranchIcon, LaptopIcon, type LucideIcon } from "lucide-react";
+import {
+  FolderGit2Icon,
+  GitBranchIcon,
+  LaptopIcon,
+  type LucideIcon,
+  MessagesSquareIcon,
+} from "lucide-react";
 import { Fragment, type ComponentType, type ReactNode } from "react";
 
 import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
@@ -152,11 +158,14 @@ export function SessionHarnessIcon({
 
 /** A session row's second line: the shown project, environment, repo and branch, dot-separated. */
 export function SessionMetaLine({
+  huddle = null,
   project,
   environment,
   repo,
   branch,
 }: {
+  /** A huddle's mode and status, or a participant's harness; `null` for other sessions. */
+  huddle?: string | null;
   project: { name: string; icon: string | null } | null;
   environment: ReactNode;
   repo: string | null;
@@ -164,6 +173,8 @@ export function SessionMetaLine({
 }) {
   const metaIcon = (Icon: LucideIcon) => <Icon aria-hidden className="size-3.5 shrink-0" />;
   const parts: { key: string; icon: ReactNode; value: ReactNode }[] = [];
+  if (huddle !== null)
+    parts.push({ key: "huddle", icon: metaIcon(MessagesSquareIcon), value: huddle });
   if (project !== null)
     parts.push({
       key: "project",

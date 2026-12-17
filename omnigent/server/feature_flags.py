@@ -102,6 +102,7 @@ class Feature(StrEnum):
     SAVED_MESSAGE_DELIVERY = "saved_message_delivery"
     TRANSIENT_ERROR_RETRIES = "transient_error_retries"
     INBOX_SUBAGENT_READ_ONLY = "inbox_subagent_read_only"
+    HUDDLES = "huddles"
 
 
 class FeatureIntent(StrEnum):
@@ -166,6 +167,14 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="server",
         review_by_release="0.32.0",
         frontend_visible=False,
+        default_enabled=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.HUDDLES,
+        description="Multi-AI Huddles (Forum, Competition, and Debate sessions)",
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=True,
         default_enabled=False,
     ),
     FeatureDefinition(

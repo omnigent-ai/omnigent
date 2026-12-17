@@ -31,6 +31,14 @@ import { withBasePath } from "@/lib/basePath";
 import { attachBrowserView, detachBrowserViews } from "@/lib/browserViewAttachment";
 import { onSessionCreatedHere, onSessionCreationAttempt } from "@/lib/sessionCreations";
 import { sessionIdAtPath } from "@/lib/sessionRoutes";
+import { toggleHuddleExpanded, useExpandedHuddles } from "@/lib/expandedHuddles";
+import {
+  hideCollapsedHuddleRows,
+  huddleRowLabel,
+  isHuddleChild,
+  isHuddleParent,
+  orderHuddleRows,
+} from "@/lib/huddlesApi";
 import { isTempConvId } from "@/lib/tempConversationId";
 import { switchSessionBeforeNavigate } from "@/lib/warmSessionSwitch";
 import { PinCapacityContext, SidebarConfigContext } from "@/lib/sidebarConfig";
@@ -96,6 +104,7 @@ import {
   CircleAlertIcon,
   CircleStopIcon,
   CornerDownRightIcon,
+  MessagesSquareIcon,
   FolderGit2Icon,
   FolderIcon,
   FolderInputIcon,
@@ -242,6 +251,7 @@ import {
   useRenameConversation,
   useAutomationsEnabled,
   type ProjectSummary,
+  useHuddlesEnabled,
 } from "@/hooks/useConversations";
 import { fetchConversationById, useOpenSessionRow } from "@/hooks/useOpenSessionRow";
 import { isOwnerLevel } from "@/lib/permissionsApi";
@@ -735,6 +745,7 @@ interface SidebarProps {
  */
 function useActiveNavItem(): {
   isNewChatPage: boolean;
+  isHuddlesPage: boolean;
   isInboxPage: boolean;
   isCanvasPage: boolean;
   isTasksPage: boolean;
@@ -756,6 +767,7 @@ function useActiveNavItem(): {
   const segments = location.pathname.split("/").filter(Boolean);
   const leaf = segments.at(-1);
   const isExtensionRoute = extensionPathParts(location.pathname) !== null;
+  const isHuddlesPage = !isExtensionRoute && leaf === "huddles";
   const isInboxPage = !isExtensionRoute && leaf === "inbox";
   const isCanvasPage =
     !isExtensionRoute && isCanvasPathname(location.pathname, rebasePath("/canvas"));
@@ -781,6 +793,7 @@ function useActiveNavItem(): {
     projectHomeName == null &&
     (gridId == null || !isFeatureEnabled(serverInfo, "grid_sessions_display_ui")) &&
     !isInboxPage &&
+    !isHuddlesPage &&
     !isCanvasPage &&
     !isTasksPage &&
     !isWorkflowsPage &&
@@ -798,6 +811,7 @@ function useActiveNavItem(): {
     isNewSessionRoute && newSessionProjectName == null && !searchParams.get("sibling");
   return {
     isNewChatPage,
+    isHuddlesPage,
     isInboxPage,
     isCanvasPage,
     isTasksPage,
@@ -1233,6 +1247,7 @@ function SidebarImpl({
   // Which top-level nav button to highlight for the current route.
   const {
     isNewChatPage: isNewChatRoute,
+    isHuddlesPage,
     isInboxPage,
     isCanvasPage,
     isTasksPage,
@@ -1313,6 +1328,7 @@ function SidebarImpl({
     },
   );
   const automationsEnabled = useAutomationsEnabled();
+  const huddlesEnabled = useHuddlesEnabled();
 
   // On /settings the card keeps its chrome but swaps the conversation list
   // for the settings section nav (see settingsNav.tsx) — entering settings
@@ -1946,6 +1962,40 @@ function SidebarImpl({
                   <NewSessionShortcutHint />
                 </Link>
               </Button>
+              {huddlesEnabled && (
+                <Button
+                  asChild
+                  className={cn(
+                    SIDEBAR_ROW,
+                    "w-full justify-start border-0 font-normal mobile-touch-target",
+                    SIDEBAR_HOVER_HIGHLIGHT,
+                    isHuddlesPage && SIDEBAR_ACTIVE_HIGHLIGHT,
+                  )}
+                  variant="ghost"
+                  data-testid="huddles-nav"
+                >
+                  <Link
+                    to="/huddles"
+                    onClick={(e) => {
+                      // A huddle is a session the viewer owns, as with New session.
+                      if (activeTab === "shared" || activeTab === "archived") showMine();
+                      else exitSelectionMode();
+                      onNavClick(e);
+                    }}
+                    componentId="sidebar.huddles"
+                  >
+                    <MessagesSquareIcon
+                      className={cn(
+                        "ui-icon",
+                        isHuddlesPage
+                          ? "text-[var(--sidebar-active-foreground)]"
+                          : "text-muted-foreground",
+                      )}
+                    />
+                    Huddles
+                  </Link>
+                </Button>
+              )}
               {/* Keep Scheduled in the primary nav group with the same row treatment as New session. */}
               {automationsEnabled && (
                 <Button
@@ -3035,9 +3085,15 @@ function ConversationList({
       ]),
     [draftBackfills, authoritativeRows],
   );
+  // A huddle's agents stay out of the list until the user expands that huddle.
+  const expandedHuddles = useExpandedHuddles();
   const allConversations = useMemo(
-    () => withNestedSessionDrafts(authoritativeRows, nestedDrafts, unavailableDraftRows),
-    [authoritativeRows, nestedDrafts, unavailableDraftRows],
+    () =>
+      hideCollapsedHuddleRows(
+        withNestedSessionDrafts(authoritativeRows, nestedDrafts, unavailableDraftRows),
+        expandedHuddles,
+      ),
+    [authoritativeRows, nestedDrafts, unavailableDraftRows, expandedHuddles],
   );
   useEffect(() => {
     const knownRows = [
@@ -5913,8 +5969,17 @@ function ConversationSection({
     families.get(row.family.id)!.length > 1
       ? !collapsedFamilies.has(row.family.id)
       : undefined;
-  const visibleFamilyRows = orderSessionFamilies(rows, collapsedFamilies);
-  const reorderRows = visibleFamilyRows.filter((row) => !isNestedFamilyRow(row));
+  // A huddle's agents are folded under it until its toggle is used; rows a
+  // project folder loads itself are folded here.
+  const expandedHuddles = useExpandedHuddles();
+  const huddlesEnabled = useHuddlesEnabled();
+  const huddleToggles = (row: Conversation) => huddlesEnabled && isHuddleParent(row);
+  const visibleFamilyRows = orderHuddleRows(
+    hideCollapsedHuddleRows(orderSessionFamilies(rows, collapsedFamilies), expandedHuddles),
+  );
+  const reorderRows = visibleFamilyRows.filter(
+    (row) => !isNestedFamilyRow(row) && !isHuddleChild(row),
+  );
 
   const groupingEmptyState = isFeatureEnabled(useContext(ServerInfoContext), "sidebar_grouping_ui");
   const grids = useGridSessions();
@@ -6035,14 +6100,20 @@ function ConversationSection({
                 <ConversationRow
                   key={nestedSessionSidebarKey(conv.id)}
                   conversation={conv}
-                  familyIndented={isNestedFamilyRow(conv)}
+                  familyIndented={isNestedFamilyRow(conv) || isHuddleChild(conv)}
                   familyNestedCount={familyNestedCount(conv)}
                   familyParentTitle={familyParentTitle(conv)}
                   familyParentId={familyParentId(conv)}
-                  familyExpanded={familyExpandedState(conv)}
+                  familyExpanded={
+                    huddleToggles(conv) ? expandedHuddles.has(conv.id) : familyExpandedState(conv)
+                  }
                   familyMenuCount={familyMenuCount(conv) || undefined}
                   alignTitleWithFamilies={!headsOnly}
-                  onToggleFamily={() => onToggleFamily(conv.family!.id)}
+                  onToggleFamily={() =>
+                    huddleToggles(conv)
+                      ? toggleHuddleExpanded(conv.id)
+                      : onToggleFamily(conv.family!.id)
+                  }
                   isActive={
                     conv.id === activeConversationId ||
                     conv.nested_draft_source_id === activeDraftSourceId ||
@@ -7801,6 +7872,7 @@ function ConversationRowImpl({
       </div>
       {/* Row 2: the "Show" metadata, each part omitted when it has no value. */}
       <SessionMetaLine
+        huddle={huddleRowLabel(conversation)}
         project={metaProject}
         environment={metaEnvironment}
         repo={metaRepo}
@@ -7825,7 +7897,15 @@ function ConversationRowImpl({
       {familyExpanded !== undefined && (
         <button
           type="button"
-          aria-label={familyExpanded ? "Collapse session family" : "Expand session family"}
+          aria-label={
+            isHuddleParent(conversation)
+              ? familyExpanded
+                ? "Hide this huddle's agents"
+                : "Show this huddle's agents"
+              : familyExpanded
+                ? "Collapse session family"
+                : "Expand session family"
+          }
           aria-expanded={familyExpanded}
           onClick={onToggleFamily}
           className={cn(

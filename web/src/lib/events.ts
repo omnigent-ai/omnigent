@@ -733,6 +733,26 @@ export interface SessionAgentChangedEvent {
  * - `activeForm`: present-continuous form of the task (e.g. `"Running tests"`),
  *   the present-continuous label for an in-progress item when distinct from `content`.
  */
+/**
+ * `session.huddle.updated` — a parent Huddle's orchestration state changed
+ * (status, round, active turn or roster). Carries the full state.
+ */
+export interface SessionHuddleUpdatedEvent {
+  type: "session_huddle_updated";
+  conversationId: string;
+  /** The huddle state as on the session snapshot's `huddle` field. */
+  huddle: Record<string, unknown>;
+}
+
+/** `session.huddle.delta` — streaming text of one participant's in-flight turn. */
+export interface SessionHuddleDeltaEvent {
+  type: "session_huddle_delta";
+  conversationId: string;
+  participantId: string;
+  round: number;
+  delta: string;
+}
+
 export interface SessionTodosEvent {
   type: "session_todos";
   conversationId: string;
@@ -1093,6 +1113,8 @@ export type StreamEvent =
   | SessionBackgroundTasksEvent
   | SessionAgentChangedEvent
   | SessionTodosEvent
+  | SessionHuddleUpdatedEvent
+  | SessionHuddleDeltaEvent
   | SessionTerminalPendingEvent
   | SessionSandboxStatusEvent
   | SessionMcpStartupEvent

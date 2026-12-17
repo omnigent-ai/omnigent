@@ -233,6 +233,7 @@ import {
   subscribeIdentity,
 } from "@/lib/identity";
 import { isDatabricksWorkspace, isHostRoutingEnabled } from "@/lib/host";
+import { publishHuddleEvent } from "@/lib/huddleEvents";
 // Routing-free emit primitive (not "@/lib/analytics", which pulls in useLocation
 // and would form a routing↔store import cycle).
 import { emitInteractionPhase, startTimedInteraction } from "@/lib/analyticsEmit";
@@ -10773,6 +10774,11 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       // Replace the todo list entirely — each event carries the full
       // current list, not a diff.
       applyToConversation({ todos: event.todos });
+      return;
+    case "session_huddle_updated":
+    case "session_huddle_delta":
+      // The Huddle view owns this state; hand the event over on its bus.
+      publishHuddleEvent(event);
       return;
     case "session_terminal_pending":
       // Toggle the Terminal-pill spinner. The runner sets pending=true

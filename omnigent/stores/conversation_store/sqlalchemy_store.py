@@ -102,6 +102,7 @@ from omnigent.entities import (
     PagedList,
     SlashCommandData,
     parse_item_data,
+    validate_huddle_state,
 )
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
@@ -127,6 +128,7 @@ from omnigent.stores.conversation_store import (
     FORK_CARRY_HISTORY_LABEL_KEY,
     FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
     FORK_SOURCE_LABEL_KEY,
+    HUDDLE_LABEL_KEY,
     LOOP_TIMER_LABEL_KEY,
     LOOP_TIMER_LABEL_PREFIX,
     LOOP_TIMER_SUPERSEDED_LABEL_KEY,
@@ -225,14 +227,17 @@ _RECOVERY_LABEL_KEYS = tuple(
 )
 
 _SESSION_TODOS_STATE_KEY = "_omnigent_native_plan_snapshot_v1"
+_HUDDLE_STATE_KEY = "_omnigent_huddle_state_v1"
+# Mirrors ``omnigent.server.routes._host_worktree.WORKTREE_ROOT_LABEL_KEY``.
+_WORKTREE_ROOT_LABEL_KEY = "omnigent.git.worktree_root_sha256"
 _RUNNER_BINDING_LIMIT = 200
 _RUNNER_HOST_LOOKUP_LIMIT = 10_000
 
 
 def _decode_session_state(
     value: str | None,
-) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Split policy state from the reserved native Plan snapshot."""
+) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any] | None]:
+    """Split policy state from the reserved native Plan snapshot and huddle state."""
     state = json.loads(value) if value else {}
     if not isinstance(state, dict):
         raise TypeError("session_state must decode to an object")
@@ -241,18 +246,34 @@ def _decode_session_state(
     if raw_todos is not None:
         with suppress(TypeError, ValueError):
             todos = validate_session_todos(raw_todos)
-    return state, todos
+    # Returned unvalidated so a state this binary cannot parse still survives
+    # the policy and Plan writes that re-encode the column.
+    raw_huddle = state.pop(_HUDDLE_STATE_KEY, None)
+    return state, todos, raw_huddle if isinstance(raw_huddle, dict) else None
+
+
+def _valid_huddle_state(raw_huddle: dict[str, Any] | None) -> dict[str, Any] | None:
+    """The stored huddle state, or ``None`` when absent or unreadable by this binary."""
+    if raw_huddle is None:
+        return None
+    with suppress(TypeError, ValueError):
+        return validate_huddle_state(raw_huddle)
+    return None
 
 
 def _encode_session_state(
     state: dict[str, Any],
     todos: list[dict[str, Any]] | None,
+    huddle_state: dict[str, Any] | None = None,
 ) -> str:
-    """Serialize policy state while preserving an optional Plan snapshot."""
+    """Serialize policy state while preserving optional Plan and huddle snapshots."""
     payload = dict(state)
     payload.pop(_SESSION_TODOS_STATE_KEY, None)
+    payload.pop(_HUDDLE_STATE_KEY, None)
     if todos:
         payload[_SESSION_TODOS_STATE_KEY] = todos
+    if huddle_state is not None:
+        payload[_HUDDLE_STATE_KEY] = huddle_state
     return json.dumps(payload, separators=(",", ":"))
 
 
@@ -397,7 +418,10 @@ def _to_conversation(
         callers pass the JOINed ``{key: value}`` map.
     :returns: A :class:`Conversation` dataclass instance.
     """
-    session_state, session_todos = _decode_session_state(meta.session_state if meta else None)
+    session_state, session_todos, raw_huddle_state = _decode_session_state(
+        meta.session_state if meta else None
+    )
+    huddle_state = _valid_huddle_state(raw_huddle_state)
     session_usage: dict[str, Any] = {}
     if meta and meta.session_usage:
         session_usage = json.loads(meta.session_usage)
@@ -421,6 +445,7 @@ def _to_conversation(
         session_state=session_state,
         session_usage=session_usage,
         session_todos=session_todos,
+        huddle_state=huddle_state,
         reasoning_effort=overrides["reasoning_effort"],
         model_override=overrides["model_override"],
         inference_snapshot=(
@@ -2646,8 +2671,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                 q, {"workspace_id": current_workspace_id(), "conversation_id": conversation_id}
             ).first()
             if meta is not None:
-                _, todos = _decode_session_state(meta.session_state)
-                meta.session_state = _encode_session_state(state, todos)
+                _, todos, huddle_state = _decode_session_state(meta.session_state)
+                meta.session_state = _encode_session_state(state, todos, huddle_state)
 
         run_write_transaction(self._session_immediate, "set_session_state", write)
 
@@ -2719,11 +2744,215 @@ class SqlAlchemyConversationStore(ConversationStore):
             ).first()
             if meta is None:
                 return None
-            state, previous = _decode_session_state(meta.session_state)
-            meta.session_state = _encode_session_state(state, validated)
+            state, previous, huddle_state = _decode_session_state(meta.session_state)
+            meta.session_state = _encode_session_state(state, validated, huddle_state)
             return SessionTodosUpdate(id=uuid.uuid4().hex, previous=previous)
 
         return run_write_transaction(self._session_immediate, "set_session_todos", write)
+
+    def set_huddle_state(
+        self,
+        conversation_id: str,
+        huddle_state: dict[str, Any] | None,
+    ) -> bool:
+        """Store validated huddle orchestration state while preserving policy state and todos."""
+        validated = validate_huddle_state(huddle_state) if huddle_state is not None else None
+
+        def write(session: Session) -> bool:
+            q = select(SqlConversationMetadata).where(
+                SqlConversationMetadata.workspace_id == current_workspace_id(),
+                SqlConversationMetadata.id == conversation_id,
+            )
+            if self._meta_supports_for_update:
+                q = q.with_for_update()
+            meta = session.scalars(q).first()
+            if meta is None:
+                return False
+            state, todos, _ = _decode_session_state(meta.session_state)
+            meta.session_state = _encode_session_state(state, todos, validated)
+            return True
+
+        return run_write_transaction(self._session_immediate, "set_huddle_state", write)
+
+    def update_huddle_state(
+        self,
+        conversation_id: str,
+        update: Callable[[dict[str, Any] | None], dict[str, Any] | None],
+    ) -> dict[str, Any] | None:
+        """Apply *update* to the stored huddle state under the metadata row lock."""
+
+        def write(session: Session) -> dict[str, Any] | None:
+            q = select(SqlConversationMetadata).where(
+                SqlConversationMetadata.workspace_id == current_workspace_id(),
+                SqlConversationMetadata.id == conversation_id,
+            )
+            if self._meta_supports_for_update:
+                q = q.with_for_update()
+            meta = session.scalars(q).first()
+            if meta is None:
+                return None
+            state, todos, raw_huddle = _decode_session_state(meta.session_state)
+            current = _valid_huddle_state(raw_huddle)
+            updated = update(current)
+            if updated is None:
+                return current
+            validated = validate_huddle_state(updated)
+            meta.session_state = _encode_session_state(state, todos, validated)
+            return validated
+
+        return run_write_transaction(self._session_immediate, "update_huddle_state", write)
+
+    def promote_huddle_survivor_metadata(
+        self,
+        parent_id: str,
+        survivor_id: str,
+    ) -> bool:
+        """Promote the last Forum participant's metadata row to a standalone regular session."""
+        encoded_default_kind = encode_conversation_kind("default")
+
+        def write(session: Session) -> bool:
+            ws = current_workspace_id()
+            q = select(SqlConversationMetadata).where(
+                SqlConversationMetadata.workspace_id == ws,
+                SqlConversationMetadata.id.in_([parent_id, survivor_id]),
+            )
+            if self._meta_supports_for_update:
+                q = q.with_for_update()
+            rows = {row.id: row for row in session.scalars(q).all()}
+            survivor_meta = rows.get(survivor_id)
+            if survivor_meta is None:
+                return False
+            parent_meta = rows.get(parent_id)
+            survivor_meta.kind = encoded_default_kind
+            if (
+                parent_meta is not None
+                and survivor_meta.project_id is None
+                and parent_meta.project_id is not None
+            ):
+                survivor_meta.project_id = parent_meta.project_id
+            # The Forum's worktree branch lives on the wrapper; the survivor
+            # keeps working in that worktree, so it takes the branch over.
+            if (
+                parent_meta is not None
+                and parent_meta.git_branch
+                and survivor_meta.git_branch is None
+                and survivor_meta.workspace == parent_meta.workspace
+            ):
+                survivor_meta.git_branch = parent_meta.git_branch
+            # Strip any reserved huddle state if present on the survivor.
+            state, todos, existing_huddle = _decode_session_state(survivor_meta.session_state)
+            if existing_huddle is not None:
+                survivor_meta.session_state = _encode_session_state(state, todos, None)
+            return True
+
+        return run_write_transaction(
+            self._session_immediate, "promote_huddle_survivor_metadata", write
+        )
+
+    def promote_huddle_survivor_conversation(
+        self,
+        parent_id: str,
+        survivor_id: str,
+    ) -> bool:
+        """Detach the surviving Forum participant from its parent huddle in the AP store."""
+
+        def write(session: Session) -> bool:
+            ws = current_workspace_id()
+            survivor_row = session.get(SqlConversation, (ws, survivor_id))
+            if survivor_row is None:
+                return False
+            parent_row = session.get(SqlConversation, (ws, parent_id))
+            # The worktree marker follows the branch the survivor takes over
+            # in the metadata step.
+            inherited_label_keys = [_WORKTREE_ROOT_LABEL_KEY]
+            if parent_row is not None and parent_row.title:
+                survivor_row.title = parent_row.title
+            survivor_row.parent_conversation_id = None
+            survivor_row.root_conversation_id = survivor_id
+
+            # Rewrite root_conversation_id on any sub-agent descendants of the survivor
+            # level-by-level (avoids MySQL temporary-table recursive CTE limits).
+            frontier = [survivor_id]
+            descendants: list[str] = []
+            seen = {survivor_id}
+            while frontier:
+                child_ids = list(
+                    session.scalars(
+                        select(SqlConversation.id).where(
+                            SqlConversation.workspace_id == ws,
+                            SqlConversation.parent_conversation_id.in_(frontier),
+                        )
+                    ).all()
+                )
+                next_frontier = [cid for cid in child_ids if cid not in seen]
+                seen.update(next_frontier)
+                descendants.extend(next_frontier)
+                frontier = next_frontier
+            if descendants:
+                session.execute(
+                    update(SqlConversation)
+                    .where(
+                        SqlConversation.workspace_id == ws,
+                        SqlConversation.id.in_(descendants),
+                    )
+                    .values(root_conversation_id=survivor_id)
+                    .execution_options(synchronize_session=False)
+                )
+
+            # Copy per-user pin labels (and an inherited worktree marker) from
+            # parent -> survivor where the survivor has none of its own.
+            pin_prefix = PINNED_LABEL_KEY + "."
+            parent_pins = list(
+                session.scalars(
+                    select(SqlConversationLabel).where(
+                        SqlConversationLabel.workspace_id == ws,
+                        SqlConversationLabel.conversation_id == parent_id,
+                        or_(
+                            SqlConversationLabel.key.like(f"{pin_prefix}%"),
+                            SqlConversationLabel.key.in_(inherited_label_keys),
+                        ),
+                    )
+                ).all()
+            )
+            if parent_pins:
+                existing_keys = set(
+                    session.scalars(
+                        select(SqlConversationLabel.key).where(
+                            SqlConversationLabel.workspace_id == ws,
+                            SqlConversationLabel.conversation_id == survivor_id,
+                            SqlConversationLabel.key.in_([pin.key for pin in parent_pins]),
+                        )
+                    ).all()
+                )
+                now = now_epoch()
+                for pin in parent_pins:
+                    if pin.key not in existing_keys:
+                        session.add(
+                            SqlConversationLabel(
+                                workspace_id=ws,
+                                conversation_id=survivor_id,
+                                key=pin.key,
+                                value=pin.value,
+                                updated_at=now,
+                            )
+                        )
+
+            # Strip all huddle labels from the promoted survivor.
+            session.execute(
+                delete(SqlConversationLabel).where(
+                    SqlConversationLabel.workspace_id == ws,
+                    SqlConversationLabel.conversation_id == survivor_id,
+                    or_(
+                        SqlConversationLabel.key == HUDDLE_LABEL_KEY,
+                        SqlConversationLabel.key.like(f"{HUDDLE_LABEL_KEY}.%"),
+                    ),
+                )
+            )
+            return True
+
+        return run_write_transaction(
+            self._conv_session_immediate, "promote_huddle_survivor_conversation", write
+        )
 
     def _lock_session_family(self, session: Session, family_id: str) -> SqlPreference:
         """Keep the family lock after the member naming it is deleted."""

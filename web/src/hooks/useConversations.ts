@@ -29,6 +29,7 @@ import {
   type QueryClient,
 } from "@tanstack/react-query";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { getCachedServerInfo, isFeatureEnabled } from "@/lib/capabilities";
 import { currentPendingOrder, streamPendingStateSince } from "@/lib/pendingStateLedger";
 import { authenticatedFetch, getCurrentUserId } from "@/lib/identity";
 import { isSupersededWrite, supersededWriteLanded } from "@/lib/supersededWrite";
@@ -738,6 +739,7 @@ export async function fetchConversationsPage({
   limit?: number;
   sortBy?: SessionSortBy;
 }): Promise<ConversationsPage> {
+  const huddlesEnabled = isFeatureEnabled(getCachedServerInfo() ?? "loading", "huddles");
   // Match the visible order so pagination selects the same session window.
   const params = new URLSearchParams({
     order: "desc",
@@ -745,6 +747,7 @@ export async function fetchConversationsPage({
     limit: String(limit),
     visibility: visibility ?? "all",
     ...(!searchQuery ? { expand_families: "true" } : {}),
+    ...(!searchQuery && huddlesEnabled ? { expand_huddles: "true" } : {}),
   });
   if (after) params.set("after", after);
   if (searchQuery) params.set("search_query", searchQuery);
@@ -2741,6 +2744,12 @@ export { PROJECT_LABEL_KEY };
 export function useAutomationsEnabled(): boolean {
   const serverInfo = useServerInfo();
   return serverInfo !== "loading" && serverInfo.automations_enabled !== false;
+}
+
+/** Whether Multi-AI Huddles are enabled on the server; false while server info loads. */
+export function useHuddlesEnabled(): boolean {
+  const serverInfo = useServerInfo();
+  return isFeatureEnabled(serverInfo, "huddles");
 }
 
 /**

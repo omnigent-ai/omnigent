@@ -361,6 +361,8 @@ from omnigent.session_event_batch import (
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.conversation_store import (
+    HUDDLE_LABEL_KEY,
+    HUDDLE_PARENT_ID_LABEL_KEY,
     RUN_INTERRUPTED_AT_LABEL_KEY,
     RUNNER_LIVENESS_TTL_S,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
@@ -1920,6 +1922,19 @@ def register_events_routes(
             )
         if not scope_checked:
             await require_session_events(request, session_id, [body])
+        # Parent Huddle sessions never bind a single-agent runner; reject direct
+        # single-agent turns unconditionally (even when Feature.HUDDLES is off)
+        # so flag-off clients cannot corrupt huddle transcripts.
+        if (conv.labels or {}).get(HUDDLE_LABEL_KEY) == "1" and body.type in {
+            "message",
+            _RETRY_SESSION_TYPE,
+            _SLASH_COMMAND_TYPE,
+        }:
+            raise OmnigentError(
+                "This session is a Huddle; enable Huddles to send messages here, "
+                "or open one of its participant sessions directly.",
+                code=ErrorCode.CONFLICT,
+            )
         from omnigent.server.session_journal import require_current_workflow_run
 
         await require_current_workflow_run(conversation_store, session_id, body.workflow_run_id)
@@ -3701,7 +3716,17 @@ def register_events_routes(
                     turn_outcome=data.get("turn_outcome"),
                     turn_completed=data.get("turn_completed"),
                 )
-                if outcome is not None:
+                huddle_coord = (
+                    getattr(request.app.state, "huddle_coordinator", None)
+                    if HUDDLE_PARENT_ID_LABEL_KEY in conv.labels
+                    else None
+                )
+                if outcome is not None and huddle_coord is not None:
+                    # A huddle participant reports to its huddle's loop, which
+                    # records the turn itself; the parent chat gets no link.
+                    # ``conv.id`` is the canonical spelling the huddle stored.
+                    huddle_coord.participant_turn_ended(conv.id, outcome, data.get("output"))
+                elif outcome is not None:
                     await record_subagent_activity(
                         session_id,
                         "returned",
@@ -5342,8 +5367,18 @@ def register_events_routes(
             await asyncio.to_thread(
                 request.app.state.agent_session_scope.require_subtree, request, session_id
             )
+        # Stop a huddle's loop first so it cannot dispatch a turn after its
+        # participants are stopped below.
+        huddle_coord = getattr(request.app.state, "huddle_coordinator", None)
+        if huddle_coord is not None:
+            await huddle_coord.stop_for_delete(session_id)
         # Capture relay IDs before subtree deletion removes parent links.
         descendant_ids = await _best_effort_stop(session_id, conversation_store, runner_router)
+        if descendant_ids and (conv.labels or {}).get(HUDDLE_LABEL_KEY) == "1":
+            # Each participant owns a runner, which the parent's cleanup below never reaches.
+            from omnigent.server.huddles.cleanup import release_participant_runners
+
+            await release_participant_runners(descendant_ids, runner_router)
         # Runner-side resource cleanup is best-effort: if the bound
         # runner is offline or unbound, the session must still be
         # deletable. Server-owned records (files and conversation row

@@ -215,7 +215,7 @@ export function SessionStartWorkspaceBar({
   );
 }
 
-function HostPicker({ start, testIdPrefix }: { start: SessionStart; testIdPrefix: string }) {
+export function HostPicker({ start, testIdPrefix }: { start: SessionStart; testIdPrefix: string }) {
   const [open, setOpen] = useState(false);
   const {
     hosts,

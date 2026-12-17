@@ -30,6 +30,27 @@ from omnigent.entities.databricks_connection import DatabricksConnection
 from omnigent.entities.device_grant import DeviceGrant
 from omnigent.entities.file import StoredFile
 from omnigent.entities.github_connection import GithubConnection
+from omnigent.entities.huddle import (
+    DEFAULT_HUDDLE_MAX_ROUNDS,
+    HUDDLE_DEFAULT_MODEL,
+    HUDDLE_SUBDIR_ROOT,
+    MAX_HUDDLE_MAX_ROUNDS,
+    MAX_HUDDLE_PARTICIPANTS,
+    MIN_HUDDLE_MAX_ROUNDS,
+    HuddleMessageKind,
+    HuddleMessageMeta,
+    HuddleMode,
+    HuddleParticipant,
+    HuddleRole,
+    HuddleState,
+    HuddleStatus,
+    assign_indexed_display_names,
+    competition_subdir_relative,
+    format_model_base_name,
+    sanitize_huddle_slug,
+    validate_huddle_roster,
+    validate_huddle_state,
+)
 from omnigent.entities.inbox_item import InboxItem
 from omnigent.entities.pagination import PagedList
 from omnigent.entities.permission import (
@@ -53,6 +74,12 @@ from omnigent.entities.session_resources import (
 __all__ = [
     "DEFAULT_ENVIRONMENT_ID",
     "DEFAULT_GENERATED_TITLE_MAX_CHARS",
+    "DEFAULT_HUDDLE_MAX_ROUNDS",
+    "HUDDLE_DEFAULT_MODEL",
+    "HUDDLE_SUBDIR_ROOT",
+    "MAX_HUDDLE_MAX_ROUNDS",
+    "MAX_HUDDLE_PARTICIPANTS",
+    "MIN_HUDDLE_MAX_ROUNDS",
     "NON_CONTENT_ITEM_TYPES",
     "USER_SESSION_TITLE_MAX_CHARS",
     "Account",
@@ -69,6 +96,13 @@ __all__ = [
     "FunctionCallData",
     "FunctionCallOutputData",
     "GithubConnection",
+    "HuddleMessageKind",
+    "HuddleMessageMeta",
+    "HuddleMode",
+    "HuddleParticipant",
+    "HuddleRole",
+    "HuddleState",
+    "HuddleStatus",
     "InboxItem",
     "ItemData",
     "LoadedAgent",
@@ -93,9 +127,15 @@ __all__ = [
     "StoredFile",
     "TerminalCommandData",
     "WorkflowPermission",
+    "assign_indexed_display_names",
+    "competition_subdir_relative",
     "filter_resources_by_type",
+    "format_model_base_name",
     "get_resource_by_id",
     "parse_item_data",
     "resolve_terminal_entry_by_resource_id",
+    "sanitize_huddle_slug",
     "synthesize_conversation_title",
+    "validate_huddle_roster",
+    "validate_huddle_state",
 ]

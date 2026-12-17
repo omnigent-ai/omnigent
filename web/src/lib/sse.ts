@@ -62,6 +62,8 @@ import type {
   SessionCodexApprovalModeEvent,
   SessionReasoningEffortEvent,
   SessionAgentChangedEvent,
+  SessionHuddleDeltaEvent,
+  SessionHuddleUpdatedEvent,
   SessionTodosEvent,
   SessionSandboxStatusEvent,
   McpServerStartup,
@@ -790,6 +792,30 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
       conversationId,
       todos,
     } satisfies SessionTodosEvent;
+  }
+  if (eventType === "session.huddle.updated") {
+    const conversationId = data.conversation_id;
+    if (typeof conversationId !== "string" || !conversationId) return null;
+    const huddle = data.huddle;
+    if (huddle === null || typeof huddle !== "object" || Array.isArray(huddle)) return null;
+    return {
+      type: "session_huddle_updated",
+      conversationId,
+      huddle: huddle as Record<string, unknown>,
+    } satisfies SessionHuddleUpdatedEvent;
+  }
+  if (eventType === "session.huddle.delta") {
+    const conversationId = data.conversation_id;
+    const participantId = data.participant_id;
+    if (typeof conversationId !== "string" || !conversationId) return null;
+    if (typeof participantId !== "string" || typeof data.delta !== "string") return null;
+    return {
+      type: "session_huddle_delta",
+      conversationId,
+      participantId,
+      round: typeof data.round === "number" ? data.round : 0,
+      delta: data.delta,
+    } satisfies SessionHuddleDeltaEvent;
   }
   if (eventType === "session.terminal_pending") {
     const conversationId = data.conversation_id;
