@@ -80,6 +80,7 @@ from omnigent.stores.conversation_store import (
     FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
     FORK_SOURCE_LABEL_KEY,
     MUTED_LABEL_KEY,
+    RUNNER_LIVENESS_TTL_S,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SCHEDULED_TASK_SOURCE_LABEL_KEY,
@@ -6300,24 +6301,27 @@ async def test_a_continued_session_is_busy_while_it_works_or_waits_on_its_owner(
 
 
 @pytest.mark.parametrize(
-    ("live_status", "pending", "blocked_on", "awaits"),
+    ("live_status", "pending", "blocked_on", "runner_seen_ago", "awaits"),
     [
-        pytest.param("running", None, None, False, id="turn-in-progress"),
-        pytest.param("idle", 1, None, True, id="waiting-on-approval"),
+        pytest.param("running", None, None, 10, False, id="turn-in-progress"),
+        pytest.param("idle", 1, None, 10, True, id="waiting-on-approval"),
         # A terminal prompt with no web card shows as a running session parked on it.
-        pytest.param("running", 0, "permission prompt", True, id="waiting-on-terminal-prompt"),
+        pytest.param("running", 0, "permission prompt", 10, True, id="waiting-on-terminal-prompt"),
         # An OpenCode provider retry parks nothing on a person: its turn is still working.
         pytest.param(
-            "running", 0, "Retrying (attempt 2): 429 slow down", False, id="provider-retry"
+            "running", 0, "Retrying (attempt 2): 429 slow down", 10, False, id="provider-retry"
         ),
-        pytest.param("idle", 0, None, False, id="idle"),
-        pytest.param(None, None, None, False, id="session-gone"),
+        # A dead runner's prompts died with it; the occurrence goes on to reconnect it.
+        pytest.param("idle", 1, None, RUNNER_LIVENESS_TTL_S + 60, False, id="runner-gone"),
+        pytest.param("running", 0, "permission prompt", None, False, id="runner-never-seen"),
+        pytest.param("idle", 0, None, 10, False, id="idle"),
+        pytest.param(None, None, None, 10, False, id="session-gone"),
     ],
 )
 async def test_a_continued_session_awaits_an_answer_only_while_an_approval_or_question_waits(
-    live_status, pending, blocked_on, awaits
+    live_status, pending, blocked_on, runner_seen_ago, awaits
 ) -> None:
-    now = 1_800_003_600
+    now = int(time.time())
     session_id = "sess_awaits_check"
     activity = (
         {}
@@ -6329,6 +6333,7 @@ async def test_a_continued_session_awaits_an_answer_only_while_an_approval_or_qu
                 pending_elicitation_count=pending,
                 runner_id="runner_awaits_check",
                 blocked_on=blocked_on,
+                runner_last_seen=None if runner_seen_ago is None else now - runner_seen_ago,
             )
         }
     )

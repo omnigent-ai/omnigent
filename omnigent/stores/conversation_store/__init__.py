@@ -592,6 +592,8 @@ class SessionActivity:
         e.g. ``"run_abc"``; ``None`` when unset or not reported.
     :param blocked_on: Why the agent is parked on a terminal prompt, e.g.
         ``"permission prompt"``; ``None`` when it isn't or the store doesn't report it.
+    :param runner_last_seen: Epoch seconds the bound runner was last seen live, for
+        :func:`runner_seen_is_fresh`; ``None`` when never seen or not reported.
     """
 
     updated_at: int
@@ -602,6 +604,7 @@ class SessionActivity:
     archived: bool | None = None
     current_run_id: str | None = None
     blocked_on: str | None = None
+    runner_last_seen: int | None = None
 
 
 # Freshness window for ``omnigent_conversation_metadata.runner_last_seen``. The tunnel

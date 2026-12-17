@@ -744,6 +744,7 @@ def test_get_session_activity(
     conversation_store.set_runner_id(a.id, "runner_activity")
     conversation_store.set_pending_elicitation_count(a.id, 2)
     conversation_store.set_blocked_on(a.id, "permission prompt")
+    conversation_store.touch_runner_liveness(["runner_activity"], 1_800_000_000)
     conversation_store.set_labels(
         a.id, {"omnigent.ui": "terminal", SCHEDULED_TASK_RUN_LABEL_KEY: "run_current"}
     )
@@ -781,6 +782,8 @@ def test_get_session_activity(
     assert result[a.id].pending_elicitation_count == 2
     assert result[a.id].blocked_on == "permission prompt"
     assert result[b.id].blocked_on is None
+    assert result[a.id].runner_last_seen == 1_800_000_000
+    assert result[b.id].runner_last_seen is None
     assert result[a.id].total_cost_usd == cost
     assert result[child.id].total_cost_usd == 5.0
     # A session that never reported a status has none recorded.

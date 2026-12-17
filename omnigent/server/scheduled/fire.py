@@ -219,6 +219,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
     ConversationNotFoundError,
     muted_labels,
+    runner_seen_is_fresh,
 )
 from omnigent.util.session_lifecycle import is_session_closed
 
@@ -748,7 +749,9 @@ def _session_is_busy(session_id: str, session: Any) -> bool:
     from omnigent.server.routes._sessions.helpers import _session_status_from_cache
 
     running = _session_status_from_cache(session_id, session.live_status) == "running"
-    return running or _session_awaits_answer(session)
+    # A native session can report idle while it waits on an approval or a question.
+    waiting = session.runner_id is not None and bool(session.pending_elicitation_count)
+    return running or waiting
 
 
 # How an OpenCode provider retry starts its ``blocked_on`` label (``_post_retry_status`` in
@@ -757,14 +760,15 @@ _PROVIDER_RETRY_BLOCKED_ON_PREFIX = "Retrying"
 
 
 def _session_awaits_answer(session: Any) -> bool:
-    """Whether a native session waits on an approval or a question.
+    """Whether a native session waits on an approval or a question from a live runner.
 
     Such a session can report idle while it waits, so it is checked apart from its status.
     A terminal prompt with no web card (Claude Code's own question or permission dialog)
     shows only as the reason its agent is parked, ``blocked_on``. A provider retry also
-    sets ``blocked_on`` while its turn works on, so it doesn't count.
+    sets ``blocked_on`` while its turn works on, so it doesn't count. A dead runner's
+    prompts died with it, though its persisted count stays until it reconnects.
     """
-    if session.runner_id is None:
+    if session.runner_id is None or not runner_seen_is_fresh(session.runner_last_seen):
         return False
     if session.pending_elicitation_count:
         return True
