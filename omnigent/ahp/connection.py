@@ -28,6 +28,7 @@ from urllib.parse import unquote, urlparse
 from omnigent.ahp.backend import (
     AgentEntry,
     DirectoryEntry,
+    ModelOption,
     PathDeniedError,
     PathNotFoundError,
     SessionBackend,
@@ -40,6 +41,7 @@ from omnigent.ahp.protocol import (
     AhpError,
     AhpErrorCode,
     JsonRpcErrorCode,
+    SessionStatus,
     negotiate_protocol_version,
     session_uri,
     uri_path,
@@ -49,6 +51,7 @@ from omnigent.ahp.translate import (
     ChatTranslator,
     build_turns,
     file_uri,
+    is_read,
     iso_timestamp,
     session_summary,
     status_flags,
@@ -67,6 +70,10 @@ MAX_CHAT_SUBSCRIPTIONS: Final[int] = 25
 STREAM_RETRY_SECONDS: Final[float] = 2.0
 #: Placeholder provider shown before the client signs in.
 SIGN_IN_PROVIDER: Final[str] = "omnigent"
+#: Model id that clears a session's model override (the agent's own default).
+DEFAULT_MODEL_ID: Final[str] = "default"
+#: How long listing one harness's models may take before the picker shows only the default.
+MODEL_OPTIONS_TIMEOUT_SECONDS: Final[float] = 5.0
 #: How long ``initialize`` waits for the host's home folder before leaving it out.
 DEFAULT_DIRECTORY_TIMEOUT_SECONDS: Final[float] = 3.0
 #: A ``file:`` URI path that starts with a Windows drive, e.g. ``/c:/work``.
@@ -123,6 +130,8 @@ class _SessionView:
     creation_error: str | None = None
     translator: ChatTranslator | None = None
     stream_task: asyncio.Task[None] | None = None
+    #: Read state the client set on this connection; ``None`` follows the row.
+    read: bool | None = None
     last_status: int | None = None
     #: Serializes loading the chat, which (re)starts its stream.
     chat_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -452,20 +461,45 @@ class AhpConnection:
             except Exception:
                 _logger.warning("AHP could not list agents", exc_info=True)
                 return []
+        harnesses = sorted({agent.harness for agent in self._agents if agent.harness})
+        catalogs = dict(
+            zip(
+                harnesses,
+                await asyncio.gather(*(self._harness_models(h) for h in harnesses)),
+                strict=True,
+            )
+        )
         infos: list[dict[str, Any]] = []
         for agent in self._agents:
+            models = [
+                {"id": DEFAULT_MODEL_ID, "provider": agent.agent_id, "name": "Agent default"}
+            ]
+            models.extend(
+                {"id": option.model_id, "provider": agent.agent_id, "name": option.name}
+                for option in catalogs.get(agent.harness or "", [])
+            )
             info: dict[str, Any] = {
                 "provider": agent.agent_id,
                 "displayName": agent.name,
                 "description": f"Omnigent agent ({agent.harness})"
                 if agent.harness
                 else "Omnigent agent",
-                "models": [{"id": "default", "provider": agent.agent_id, "name": "Agent default"}],
+                "models": models,
             }
             if resources:
                 info["protectedResources"] = resources
             infos.append(info)
         return infos
+
+    async def _harness_models(self, harness: str) -> list[ModelOption]:
+        """A harness's models for the picker; empty when the host can't say in time."""
+        try:
+            return await asyncio.wait_for(
+                self._require_backend().model_options(harness), MODEL_OPTIONS_TIMEOUT_SECONDS
+            )
+        except Exception:
+            _logger.info("AHP could not list models for %s", harness, exc_info=True)
+            return []
 
     async def _root_snapshot(self) -> dict[str, Any]:
         return {
@@ -560,12 +594,18 @@ class AhpConnection:
 
     def _view_status(self, view: _SessionView) -> int:
         if view.translator is not None:
-            return view.translator.status()
-        return status_flags(
-            view.row.get("status"),
-            pending_elicitations=len(view.row.get("pending_elicitations") or [])
-            or int(view.row.get("pending_elicitations_count") or 0),
-        )
+            flags = view.translator.status()
+        else:
+            flags = status_flags(
+                view.row.get("status"),
+                pending_elicitations=len(view.row.get("pending_elicitations") or [])
+                or int(view.row.get("pending_elicitations_count") or 0),
+            )
+        if view.row.get("archived"):
+            flags |= SessionStatus.IS_ARCHIVED
+        if view.read if view.read is not None else is_read(view.row):
+            flags |= SessionStatus.IS_READ
+        return int(flags)
 
     def _session_state(self, view: _SessionView) -> dict[str, Any]:
         status = self._view_status(view)
@@ -636,6 +676,12 @@ class AhpConnection:
             pending_elicitations=list(row.get("pending_elicitations") or []),
         )
         view.translator = ChatTranslator(view.uri, view.chat, seed)
+        # Seeds the client's model picker with the session's current model.
+        state["draft"] = {
+            "text": "",
+            "origin": {"kind": "user"},
+            "model": {"id": _current_model(view.row)},
+        }
         state["turns"] = turns
         state["title"] = view.title
         state["status"] = view.translator.status()
@@ -851,8 +897,14 @@ class AhpConnection:
         if view is None:
             return  # Unknown channels are ignored without an echo.
         action_type = action.get("type")
-        if action_type in ("chat/isReadChanged", "chat/draftChanged", "session/isReadChanged"):
+        if action_type == "chat/draftChanged":
             await self._emit(channel, action, origin=origin)
+            return
+        if action_type in ("chat/isReadChanged", "session/isReadChanged"):
+            await self._client_read(view, channel, action, origin)
+            return
+        if action_type == "session/isArchivedChanged" and channel == view.uri:
+            await self._client_archive(view, action, origin)
             return
         if channel != view.chat:
             await self._emit(
@@ -878,6 +930,58 @@ class AhpConnection:
                 rejection="This action is not supported by this host",
             )
 
+    async def _client_read(
+        self, view: _SessionView, channel: str, action: dict[str, Any], origin: dict[str, Any]
+    ) -> None:
+        read = action.get("isRead") is True
+        await self._emit(channel, action, origin=origin)
+        if view.read == read:
+            return
+        view.read = read
+        if view.session_id is not None:
+            self._spawn(
+                self._require_backend().set_read(
+                    view.session_id, read=read, updated_at=_int_or_none(view.row.get("updated_at"))
+                ),
+                "ahp-read-state",
+            )
+
+    async def _client_archive(
+        self, view: _SessionView, action: dict[str, Any], origin: dict[str, Any]
+    ) -> None:
+        archived = action.get("isArchived") is True
+        if view.session_id is None:
+            await self._emit(
+                view.uri, action, origin=origin, rejection="The session is still being created"
+            )
+            return
+        try:
+            await self._require_backend().set_archived(view.session_id, archived)
+        except Exception as error:
+            _logger.info("AHP archive failed", exc_info=True)
+            await self._emit(
+                view.uri,
+                action,
+                origin=origin,
+                rejection=f"Could not change archive state: {error}",
+            )
+            return
+        view.row = {**view.row, "archived": archived}
+        await self._emit(view.uri, action, origin=origin)
+        await self._summary_changed(view, {"status": self._view_status(view)})
+
+    async def _apply_model(self, view: _SessionView, message: dict[str, Any]) -> None:
+        """Switch the session to the model the client picked for this message, if it changed."""
+        selection = message.get("model")
+        requested = selection.get("id") if isinstance(selection, dict) else None
+        if not isinstance(requested, str) or not requested or view.session_id is None:
+            return
+        if requested == _current_model(view.row):
+            return
+        override = None if requested == DEFAULT_MODEL_ID else requested
+        await self._require_backend().set_model(view.session_id, override)
+        view.row = {**view.row, "model_override": override}
+
     async def _client_turn(
         self, view: _SessionView, action: dict[str, Any], origin: dict[str, Any]
     ) -> None:
@@ -893,10 +997,13 @@ class AhpConnection:
             view.translator.client_started_turn(str(action.get("turnId") or ""))
         await self._sync_status(view)
         self._spawn(
-            self._send_text(view, text, str(action.get("turnId") or "")), "ahp-send-message"
+            self._send_text(view, text, str(action.get("turnId") or ""), message),
+            "ahp-send-message",
         )
 
-    async def _send_text(self, view: _SessionView, text: str, turn_id: str) -> None:
+    async def _send_text(
+        self, view: _SessionView, text: str, turn_id: str, message: dict[str, Any] | None = None
+    ) -> None:
         await view.ready.wait()
         if view.session_id is None:
             return
@@ -908,6 +1015,8 @@ class AhpConnection:
             if view.translator is not None and view.translator.active_turn_id is None:
                 view.translator.client_started_turn(turn_id)
         try:
+            if message is not None:
+                await self._apply_model(view, message)
             await self._require_backend().send_message(view.session_id, text)
         except Exception as error:
             _logger.info("AHP message send failed", exc_info=True)
@@ -1008,6 +1117,20 @@ def _working_directory(params: dict[str, Any]) -> str | None:
         else params.get("workingDirectory")
     )
     return _file_path(uri)
+
+
+def _current_model(row: dict[str, Any]) -> str:
+    """The model id the client's picker should show for a session.
+
+    :param row: A session snapshot, e.g. ``{"model_override": "opus"}``.
+    :returns: The override, or :data:`DEFAULT_MODEL_ID` without one.
+    """
+    override = row.get("model_override")
+    return override if isinstance(override, str) and override else DEFAULT_MODEL_ID
+
+
+def _int_or_none(value: object) -> int | None:
+    return value if isinstance(value, int) else None
 
 
 def _path_error(error: PathNotFoundError | PathDeniedError) -> AhpError:

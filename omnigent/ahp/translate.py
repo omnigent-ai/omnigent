@@ -48,12 +48,14 @@ def status_flags(
     *,
     pending_elicitations: int = 0,
     archived: bool = False,
+    read: bool = False,
 ) -> int:
     """Map an Omnigent session status to AHP ``SessionStatus`` flags.
 
     :param status: Omnigent status, e.g. ``"running"``; ``None`` reads as idle.
     :param pending_elicitations: Approval prompts waiting on the user.
     :param archived: Whether the session is archived.
+    :param read: Whether the user has seen the session's latest changes.
     :returns: The flag value, e.g. ``SessionStatus.IN_PROGRESS``.
     """
     if pending_elicitations > 0:
@@ -66,7 +68,29 @@ def status_flags(
         flags = SessionStatus.IDLE
     if archived:
         flags |= SessionStatus.IS_ARCHIVED
+    if read:
+        flags |= SessionStatus.IS_READ
     return int(flags)
+
+
+def is_read(row: dict[str, Any]) -> bool:
+    """Whether the user has seen a session, by the web UI's unread rule.
+
+    A session is unread when the user flagged it unread, or when it finished
+    changing after the user last saw it. A session the user never opened in
+    the web UI counts as read, so old sessions don't all show as new.
+
+    :param row: A session list row, e.g. ``{"updated_at": 1767225600,
+        "viewer_last_seen": 1767225500, "viewer_unread": False}``.
+    :returns: ``True`` when read.
+    """
+    if row.get("viewer_unread"):
+        return False
+    last_seen = row.get("viewer_last_seen")
+    if not isinstance(last_seen, int) or row.get("status") in _ACTIVE_STATUSES:
+        return True
+    updated = row.get("updated_at")
+    return not isinstance(updated, int) or updated <= last_seen
 
 
 def file_uri(path: object) -> str | None:
@@ -118,6 +142,7 @@ def session_summary(row: dict[str, Any], *, uri: str, chat: str, provider: str) 
         row.get("status"),
         pending_elicitations=int(row.get("pending_elicitations_count") or 0),
         archived=bool(row.get("archived")),
+        read=is_read(row),
     )
     title = row.get("title") or "Untitled session"
     summary: dict[str, Any] = {
@@ -484,6 +509,8 @@ class ChatTranslator:
         #: A turn the client started; its user message must not start another.
         self._client_turn_pending = False
         self._errored = False
+        #: Activity text last sent to the client, e.g. ``"Running sys_os_shell"``.
+        self._activity: str | None = None
 
     @property
     def active_turn_id(self) -> str | None:
@@ -571,7 +598,7 @@ class ChatTranslator:
 
     def turn_cancelled(self) -> list[tuple[str, dict[str, Any]]]:
         """End the running turn as cancelled."""
-        return self._end_turn({"type": "chat/turnCancelled"})
+        return self._with_activity(self._end_turn({"type": "chat/turnCancelled"}))
 
     def client_cancelled_turn(self) -> list[tuple[str, dict[str, Any]]]:
         """Forget the running turn after echoing the client's ``chat/turnCancelled``.
@@ -579,7 +606,9 @@ class ChatTranslator:
         :returns: Actions that clear the turn's open input requests.
         """
         actions = self._end_turn({"type": "chat/turnCancelled"})
-        return [entry for entry in actions if entry[1]["type"] != "chat/turnCancelled"]
+        return self._with_activity(
+            [entry for entry in actions if entry[1]["type"] != "chat/turnCancelled"]
+        )
 
     def on_event(self, event: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
         """Translate one stream event.
@@ -588,6 +617,60 @@ class ChatTranslator:
             ``{"type": "response.output_text.delta", "delta": "Hi", "message_id": "msg_1"}``.
         :returns: ``(channel, action)`` pairs to send, possibly empty.
         """
+        return self._with_activity(self._translate(event))
+
+    def _current_activity(self) -> str | None:
+        """What the running turn is doing, in a few words; ``None`` when idle or writing."""
+        if self._turn is None:
+            return None
+        if self._turn.elicitations:
+            return "Waiting for approval"
+        running = [name for name, call in self._turn.tool_calls.items() if not call.done]
+        if running:
+            call = self._turn.tool_calls[running[-1]]
+            return f"Running {_tool_call_fields(call.name, '')['displayName']}"
+        if self._reasoning_part is not None:
+            return "Thinking"
+        return None
+
+    def _with_activity(
+        self, actions: list[tuple[str, dict[str, Any]]]
+    ) -> list[tuple[str, dict[str, Any]]]:
+        """Append activity updates for the chat and its session when the activity changed."""
+        activity = self._current_activity()
+        if activity == self._activity:
+            return actions
+        self._activity = activity
+        chat_action: dict[str, Any] = {"type": "chat/activityChanged"}
+        session_action: dict[str, Any] = {"type": "session/activityChanged"}
+        if activity is not None:
+            chat_action["activity"] = activity
+            session_action["activity"] = activity
+        return [*actions, self._chat(chat_action), (self.session_channel, session_action)]
+
+    def _on_completed(self, event: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+        """Report the finished response's token usage on the running turn."""
+        response = event.get("response")
+        usage = response.get("usage") if isinstance(response, dict) else None
+        if self._turn is None or not isinstance(usage, dict):
+            return []
+        info: dict[str, Any] = {}
+        for source, target in (
+            ("input_tokens", "inputTokens"),
+            ("output_tokens", "outputTokens"),
+            ("cache_read_input_tokens", "cacheReadTokens"),
+        ):
+            value = usage.get(source)
+            if isinstance(value, int):
+                info[target] = value
+        model = usage.get("model")
+        if isinstance(model, str) and model:
+            info["model"] = model
+        if not info:
+            return []
+        return [self._chat({"type": "chat/usage", "turnId": self._turn.turn_id, "usage": info})]
+
+    def _translate(self, event: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
         event_type = event.get("type")
         if event_type == "response.output_item.done":
             item = event.get("item")
@@ -608,6 +691,8 @@ class ChatTranslator:
             return self._on_elicitation_resolved(
                 str(event.get("elicitation_id") or ""), event.get("action")
             )
+        if event_type == "response.completed":
+            return self._on_completed(event)
         if event_type == "session.status":
             return self._on_status(event)
         if event_type == "session.interrupted":
@@ -888,7 +973,7 @@ class ChatTranslator:
         actions.append(
             (self.session_channel, {"type": "session/inputNeededRemoved", "id": elicitation_id})
         )
-        return actions
+        return self._with_activity(actions)
 
     def _on_elicitation_resolved(
         self, elicitation_id: str, action: object

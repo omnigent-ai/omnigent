@@ -363,6 +363,9 @@ class SessionListItem:
     :param workspace: Absolute folder on the session's host the agent works
         in, e.g. ``"/Users/dev/project"``, or a repository URL for a managed
         host. ``None`` when the session has no workspace.
+    :param viewer_last_seen: When the caller last saw the session, Unix
+        seconds, e.g. ``1717000000``; ``None`` when never recorded.
+    :param viewer_unread: Whether the caller flagged the session unread.
     """
 
     id: str
@@ -381,6 +384,8 @@ class SessionListItem:
     archived: bool = False
     parent_session_id: str | None = None
     workspace: str | None = None
+    viewer_last_seen: int | None = None
+    viewer_unread: bool = False
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> SessionListItem:
@@ -409,6 +414,12 @@ class SessionListItem:
             archived=bool(raw.get("archived", False)),
             parent_session_id=raw.get("parent_session_id"),
             workspace=raw.get("workspace"),
+            viewer_last_seen=(
+                int(raw["viewer_last_seen"])
+                if isinstance(raw.get("viewer_last_seen"), int)
+                else None
+            ),
+            viewer_unread=bool(raw.get("viewer_unread", False)),
         )
 
 
@@ -871,6 +882,38 @@ class SessionsNamespace:
             )
         return result
 
+    async def list_host_model_options(
+        self, host_id: str, harness: str
+    ) -> builtins.list[dict[str, Any]]:
+        """
+        List the models a harness on one of the caller's hosts can run.
+
+        A preview of the host's default catalog, as the web UI's model picker
+        shows before launch: rows like ``{"id": "opus", "displayName":
+        "Opus", "isDefault": True}``.
+
+        :param host_id: Host id, e.g. ``"host_abc123"``.
+        :param harness: Harness id, e.g. ``"claude-sdk"``.
+        :returns: Model rows; empty when the host lists none.
+        :raises ValueError: If *host_id* or *harness* is not a single path segment.
+        :raises OmnigentError: On a non-2xx status: 409 when the host is
+            offline or can't list models for that harness.
+        """
+        for segment in (host_id, harness):
+            if not segment or segment in (".", "..") or "/" in segment:
+                raise ValueError(f"invalid path segment {segment!r}")
+        resp = await self._http.get(
+            f"{self._base}/v1/hosts/{quote(host_id, safe='')}"
+            f"/harnesses/{quote(harness, safe='')}/model-options"
+        )
+        raise_for_status(resp.status_code, response_body(resp), resp.headers)
+        models = require_json_object(
+            resp, "GET /v1/hosts/{host_id}/harnesses/{harness}/model-options"
+        ).get("models")
+        if not isinstance(models, builtins.list):
+            return []
+        return [row for row in models if isinstance(row, dict)]
+
     async def list_host_directory(
         self,
         host_id: str,
@@ -1135,6 +1178,33 @@ class SessionsNamespace:
         return Session.from_dict(
             require_json_object(resp, "PATCH /v1/sessions/{session_id}"),
         )
+
+    async def set_read_state(
+        self,
+        session_id: str,
+        *,
+        last_seen: int,
+        unread: bool,
+    ) -> None:
+        """
+        Set the caller's read state for a session.
+
+        Calls ``PUT /v1/sessions/{session_id}/read-state``. The web UI shows a
+        session as unread when it changed after ``last_seen`` or when
+        ``unread`` is set.
+
+        :param session_id: Session/conversation identifier,
+            e.g. ``"conv_abc123"``.
+        :param last_seen: When the caller last saw the session, Unix seconds,
+            e.g. ``1717000000``.
+        :param unread: Whether to flag the session unread.
+        :raises OmnigentError: On non-2xx status (403 without read access).
+        """
+        resp = await self._http.put(
+            f"{session_url(self._base, session_id)}/read-state",
+            json={"last_seen": last_seen, "unread": unread},
+        )
+        raise_for_status(resp.status_code, response_body(resp), resp.headers)
 
     async def set_archived(
         self,

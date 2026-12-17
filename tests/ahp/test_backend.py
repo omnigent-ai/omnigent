@@ -11,6 +11,7 @@ from omnigent_client._sessions import HostDirectoryEntry, HostDirectoryPage
 from omnigent.ahp.backend import (
     ClientSessionBackend,
     DirectoryEntry,
+    ModelOption,
     PathDeniedError,
     PathNotFoundError,
 )
@@ -22,6 +23,17 @@ class _Sessions:
         self.page_size = page_size
         self.calls: list[tuple[str, str, str | None]] = []
         self.hosts = [LaunchHost("host_busy", "busy", False), LaunchHost("host_1", "laptop")]
+        self.model_calls: list[str] = []
+        self.read_state: list[tuple[str, int, bool]] = []
+
+    async def list_host_model_options(self, host_id: str, harness: str) -> list[dict[str, Any]]:
+        self.model_calls.append(harness)
+        if harness == "codex":
+            raise OmnigentError("host can't list models", status_code=409)
+        return [{"id": "opus", "displayName": "Opus"}, {"id": "haiku"}, {"displayName": "x"}]
+
+    async def set_read_state(self, session_id: str, *, last_seen: int, unread: bool) -> None:
+        self.read_state.append((session_id, last_seen, unread))
 
     async def list_launch_hosts(self) -> list[LaunchHost]:
         return self.hosts
@@ -108,3 +120,26 @@ async def test_no_host_means_nothing_to_browse(sessions: _Sessions) -> None:
     assert await backend.default_directory() is None
     with pytest.raises(PathNotFoundError):
         await backend.list_directory("/Users/dev")
+
+
+async def test_model_options_are_cached_per_harness(sessions: _Sessions) -> None:
+    backend = _backend(sessions)
+
+    first = await backend.model_options("claude-sdk")
+    again = await backend.model_options("claude-sdk")
+    unsupported = await backend.model_options("codex")
+
+    assert first == [ModelOption("opus", "Opus"), ModelOption("haiku", "haiku")]
+    assert again == first
+    assert unsupported == []
+    assert sessions.model_calls == ["claude-sdk", "codex"]
+
+
+async def test_marking_unread_sets_last_seen_before_the_last_change(sessions: _Sessions) -> None:
+    backend = _backend(sessions)
+
+    await backend.set_read("conv_1", read=False, updated_at=1767225600)
+    await backend.set_read("conv_1", read=True, updated_at=1767225600)
+
+    assert sessions.read_state[0] == ("conv_1", 1767225599, True)
+    assert sessions.read_state[1][2] is False

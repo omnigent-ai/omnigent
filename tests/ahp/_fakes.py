@@ -11,6 +11,7 @@ from omnigent.ahp.backend import (
     AgentEntry,
     DirectoryEntry,
     ItemPage,
+    ModelOption,
     PathDeniedError,
     PathNotFoundError,
 )
@@ -40,6 +41,10 @@ class FakeBackend:
             "/Users/dev/My Project": [],
         }
         self.denied: set[str] = set()
+        self.models = {"claude-native": [ModelOption(model_id="opus", name="Opus")]}
+        self.model_changes: list[tuple[str, str | None]] = []
+        self.archived: list[tuple[str, bool]] = []
+        self.read: list[tuple[str, bool]] = []
         self._streams: dict[str, list[asyncio.Queue[dict[str, Any]]]] = {}
 
     def add_session(
@@ -97,6 +102,20 @@ class FakeBackend:
 
     async def default_directory(self) -> str | None:
         return self.home
+
+    async def model_options(self, harness: str) -> list[ModelOption]:
+        return list(self.models.get(harness, []))
+
+    async def set_model(self, session_id: str, model: str | None) -> None:
+        self.model_changes.append((session_id, model))
+        self.sessions[session_id]["model_override"] = model
+
+    async def set_archived(self, session_id: str, archived: bool) -> None:
+        self.archived.append((session_id, archived))
+        self.sessions[session_id]["archived"] = archived
+
+    async def set_read(self, session_id: str, *, read: bool, updated_at: int | None) -> None:
+        self.read.append((session_id, read))
 
     async def list_directory(self, path: str) -> list[DirectoryEntry]:
         if path in self.denied:

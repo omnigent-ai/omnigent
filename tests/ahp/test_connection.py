@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 
 from omnigent.ahp.connection import AhpConnection, AuthGrant
-from omnigent.ahp.protocol import AhpError, AhpErrorCode
+from omnigent.ahp.protocol import AhpError, AhpErrorCode, SessionStatus
 from tests._helpers.polling import poll_until_async
 from tests.ahp._fakes import Client, FakeBackend
 
@@ -375,3 +375,62 @@ async def test_new_session_setup_and_folder_browsing(
     assert missing["error"]["code"] == AhpErrorCode.NOT_FOUND
     assert denied["error"]["code"] == AhpErrorCode.PERMISSION_DENIED
     assert remote["error"]["code"] == AhpErrorCode.NOT_FOUND
+
+
+async def test_model_picker_switches_the_session_model(
+    open_connection: tuple[AhpConnection, Client], backend: FakeBackend
+) -> None:
+    connection, client = open_connection
+    result = await _initialize(connection, client)
+    chat = await client.request(connection, "subscribe", {"channel": CHAT})
+
+    for turn_id, model in (("turn_1", "opus"), ("turn_2", "opus")):
+        await client.dispatch(
+            connection,
+            CHAT,
+            {
+                "type": "chat/turnStarted",
+                "turnId": turn_id,
+                "message": {"text": "hi", "origin": {"kind": "user"}, "model": {"id": model}},
+            },
+        )
+        await poll_until_async(lambda turn_id=turn_id: len(backend.sent) == int(turn_id[-1]))
+        backend.publish("conv_1", {"type": "session.status", "status": "idle"})
+        await poll_until_async(
+            lambda turn_id=turn_id: any(
+                frame["action"]["type"] == "chat/turnComplete"
+                and frame["action"]["turnId"] == turn_id
+                for frame in client.actions(CHAT)
+            )
+        )
+
+    agent = result["snapshots"][0]["state"]["agents"][0]
+    assert [model["id"] for model in agent["models"]] == ["default", "opus"]
+    # The picker starts at the session's current model.
+    assert chat["result"]["snapshot"]["state"]["draft"]["model"] == {"id": "default"}
+    # Switched once; the second message on the same model changes nothing.
+    assert backend.model_changes == [("conv_1", "opus")]
+
+
+async def test_archive_and_read_state_reach_the_session(
+    open_connection: tuple[AhpConnection, Client], backend: FakeBackend
+) -> None:
+    connection, client = open_connection
+    await _initialize(connection, client)
+    await client.request(connection, "listSessions")
+
+    await client.dispatch(
+        connection, SESSION, {"type": "session/isArchivedChanged", "isArchived": True}
+    )
+    await client.dispatch(connection, SESSION, {"type": "session/isReadChanged", "isRead": False})
+    summary = await client.wait_for(
+        lambda frame: frame.get("method") == "root/sessionSummaryChanged"
+    )
+    await poll_until_async(lambda: backend.read == [("conv_1", False)])
+
+    assert backend.archived == [("conv_1", True)]
+    assert summary["params"]["changes"]["status"] & SessionStatus.IS_ARCHIVED
+    assert client.action_types(SESSION)[:2] == [
+        "session/isArchivedChanged",
+        "session/isReadChanged",
+    ]

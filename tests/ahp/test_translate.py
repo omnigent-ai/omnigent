@@ -8,6 +8,7 @@ from omnigent.ahp.protocol import SessionStatus
 from omnigent.ahp.translate import (
     ChatTranslator,
     build_turns,
+    is_read,
     session_summary,
     status_flags,
     working_directories,
@@ -158,11 +159,23 @@ def test_tool_calls_run_then_complete() -> None:
         }
     )
 
-    assert _types(started) == [(CHAT, "chat/toolCallStart"), (CHAT, "chat/toolCallReady")]
+    assert _types(started) == [
+        (CHAT, "chat/toolCallStart"),
+        (CHAT, "chat/toolCallReady"),
+        (CHAT, "chat/activityChanged"),
+        (SESSION, "session/activityChanged"),
+    ]
     assert started[1][1]["confirmed"] == "not-needed"
+    # The session list shows what the session is doing.
+    assert started[3][1]["activity"] == "Running read_file"
     assert repeated == []
-    assert _types(finished) == [(CHAT, "chat/toolCallComplete")]
+    assert _types(finished) == [
+        (CHAT, "chat/toolCallComplete"),
+        (CHAT, "chat/activityChanged"),
+        (SESSION, "session/activityChanged"),
+    ]
     assert finished[0][1]["toolCallId"] == "call_1"
+    assert "activity" not in finished[2][1]
 
 
 def test_approval_prompt_needs_input_until_answered_elsewhere() -> None:
@@ -185,12 +198,17 @@ def test_approval_prompt_needs_input_until_answered_elsewhere() -> None:
         (CHAT, "chat/toolCallStart"),
         (CHAT, "chat/toolCallReady"),
         (SESSION, "session/inputNeededSet"),
+        (CHAT, "chat/activityChanged"),
+        (SESSION, "session/activityChanged"),
     ]
     assert requested[2][1]["request"]["id"] == "el_1"
+    assert requested[4][1]["activity"] == "Waiting for approval"
     assert _types(resolved) == [
         (CHAT, "chat/toolCallConfirmed"),
         (CHAT, "chat/toolCallComplete"),
         (SESSION, "session/inputNeededRemoved"),
+        (CHAT, "chat/activityChanged"),
+        (SESSION, "session/activityChanged"),
     ]
     assert resolved[0][1]["approved"] is True
     assert translator.status() == SessionStatus.IN_PROGRESS
@@ -208,7 +226,11 @@ def test_client_answer_clears_the_prompt_once() -> None:
         {"type": "response.elicitation_resolved", "elicitation_id": "el_1", "action": "decline"}
     )
 
-    assert _types(answered) == [(SESSION, "session/inputNeededRemoved")]
+    assert _types(answered) == [
+        (SESSION, "session/inputNeededRemoved"),
+        (CHAT, "chat/activityChanged"),
+        (SESSION, "session/activityChanged"),
+    ]
     assert echoed_back == []
 
 
@@ -305,3 +327,55 @@ def test_session_folder_becomes_its_working_directory() -> None:
     assert working_directories("C:\\work\\repo") == ["file:///C:/work/repo"]
     assert working_directories("https://github.com/example/repo") is None
     assert working_directories("relative/path") is None
+
+
+def test_completed_response_reports_token_usage_on_the_turn() -> None:
+    translator = ChatTranslator(SESSION, CHAT, None)
+    translator.client_started_turn("turn_1")
+    completed = {
+        "type": "response.completed",
+        "response": {
+            "usage": {
+                "input_tokens": 1200,
+                "output_tokens": 80,
+                "cache_read_input_tokens": 1000,
+                "model": "claude-sonnet-4-6",
+            }
+        },
+    }
+
+    usage = translator.on_event(completed)
+    translator.on_event({"type": "session.status", "status": "idle"})
+    after_turn = translator.on_event(completed)
+
+    assert usage == [
+        (
+            CHAT,
+            {
+                "type": "chat/usage",
+                "turnId": "turn_1",
+                "usage": {
+                    "inputTokens": 1200,
+                    "outputTokens": 80,
+                    "cacheReadTokens": 1000,
+                    "model": "claude-sonnet-4-6",
+                },
+            },
+        )
+    ]
+    assert after_turn == []
+
+
+def test_unread_follows_the_web_rule() -> None:
+    seen = {"status": "idle", "updated_at": 100, "viewer_last_seen": 100}
+
+    assert is_read(seen)
+    assert not is_read({**seen, "updated_at": 101})
+    assert not is_read({**seen, "viewer_unread": True})
+    assert is_read({**seen, "updated_at": 101, "status": "running"})
+    assert is_read({"status": "idle", "updated_at": 101})
+    flags = session_summary(
+        {**seen, "id": "conv_1", "archived": True}, uri=SESSION, chat=CHAT, provider="ag_1"
+    )["status"]
+    assert flags & SessionStatus.IS_READ
+    assert flags & SessionStatus.IS_ARCHIVED

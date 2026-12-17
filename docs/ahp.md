@@ -32,6 +32,12 @@ close.
 - **Actions**: send a message, queue one while a turn runs, stop a turn, and
   approve or deny an approval prompt. Creating a session picks the user's first
   launchable host. Deleting a session from the client is refused.
+- **Status and usage**: what a running session is doing ("Running a tool",
+  "Waiting for approval", "Thinking") and each turn's token usage.
+- **Model picker**: the agent's default plus the models its harness can run on
+  the user's host. Picking one sets the session's model override.
+- **Archive and read state**: archiving in VS Code archives the session;
+  marking it read or unread updates the same read state the web UI shows.
 - **Folders**: sessions are grouped under their folder on the host. To start a
   session, pick a folder on that host in VS Code's folder picker; browsing
   starts in the host's home folder and only the host's owner can browse it.
@@ -132,8 +138,10 @@ invites) still decide who gets in.
   list.
 - One chat per session; VS Code's subagent and multi-chat views show nothing
   extra.
-- Models, modes and other per-turn settings from VS Code are ignored; the
-  session's agent decides.
+- Modes and other per-turn settings from VS Code are ignored; only the model
+  choice is applied.
+- Archived sessions are not listed, so a session archived from VS Code can be
+  unarchived only in the web UI.
 - File edits show as tool calls, not as VS Code's editable diffs.
 - With Entra sign-in, VS Code asks where browsing starts before the user
   signs in, so the host can't name the home folder. The folder picker starts

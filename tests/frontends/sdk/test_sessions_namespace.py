@@ -2415,3 +2415,36 @@ async def test_list_host_directory_reads_one_page() -> None:
     assert home.has_more is True
     assert folder.entries[0].type == "directory"
     assert missing.value.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_read_state_and_model_options_calls() -> None:
+    seen: list[tuple[str, str, bytes]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.method, request.url.path, request.content))
+        if request.method == "PUT":
+            return httpx.Response(204)
+        return httpx.Response(
+            200,
+            json={
+                "models": [{"id": "opus", "displayName": "Opus"}, "junk"],
+                "routable_models": [],
+            },
+        )
+
+    ns, client = _make_namespace(handler)
+    try:
+        await ns.set_read_state("conv_abc", last_seen=1700000000, unread=True)
+        models = await ns.list_host_model_options("host_1", "claude-sdk")
+    finally:
+        await client.aclose()
+
+    assert seen[0][:2] == ("PUT", "/v1/sessions/conv_abc/read-state")
+    assert json.loads(seen[0][2]) == {"last_seen": 1700000000, "unread": True}
+    assert seen[1][1] == "/v1/hosts/host_1/harnesses/claude-sdk/model-options"
+    assert models == [{"id": "opus", "displayName": "Opus"}]
+    row = SessionListItem.from_dict(
+        _session_response_body() | {"viewer_last_seen": 1700000001, "viewer_unread": True}
+    )
+    assert (row.viewer_last_seen, row.viewer_unread) == (1700000001, True)

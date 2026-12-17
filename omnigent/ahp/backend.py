@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import posixpath
+import time
 from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING, Any, Final, Protocol
 
@@ -30,6 +31,18 @@ SESSION_LIST_LIMIT: Final[int] = 100
 DIRECTORY_PAGE_SIZE: Final[int] = 1000
 #: Most entries one ``resourceList`` returns; a folder picker needs no more.
 DIRECTORY_ENTRY_LIMIT: Final[int] = 5000
+
+
+@dataclasses.dataclass(frozen=True)
+class ModelOption:
+    """A model an agent's harness can run, for the client's model picker.
+
+    :param model_id: Id to pass as a session's model override, e.g. ``"opus"``.
+    :param name: Display name, e.g. ``"Opus"``.
+    """
+
+    model_id: str
+    name: str
 
 
 class PathNotFoundError(Exception):
@@ -112,6 +125,26 @@ class SessionBackend(Protocol):
         """Return the host's home folder, where folder browsing starts, if known."""
         ...
 
+    async def model_options(self, harness: str) -> list[ModelOption]:
+        """List the models *harness* can run on the user's host; empty when unknown."""
+        ...
+
+    async def set_model(self, session_id: str, model: str | None) -> None:
+        """Set the session's model override; ``None`` goes back to the agent default."""
+        ...
+
+    async def set_archived(self, session_id: str, archived: bool) -> None:
+        """Archive or unarchive the session."""
+        ...
+
+    async def set_read(self, session_id: str, *, read: bool, updated_at: int | None) -> None:
+        """Mark the session read or unread for the user.
+
+        :param updated_at: The session's last change, Unix seconds; marking
+            unread sets "last seen" just before it.
+        """
+        ...
+
     async def list_directory(self, path: str) -> list[DirectoryEntry]:
         """List a folder on the user's host.
 
@@ -170,7 +203,7 @@ def _path_error(error: OmnigentError, path: str) -> Exception:
     if error.status_code == 403:
         return PathDeniedError(f"Not allowed to browse {path}")
     if error.status_code in (400, 404, 409):
-        return PathNotFoundError(f"{path} is not available on the host")
+        return PathNotFoundError(f"{path} does not exist on the host")
     return error
 
 
@@ -192,6 +225,7 @@ class ClientSessionBackend:
     def __init__(self, client: OmnigentClient) -> None:
         self._client = client
         self._host_id: str | None = None
+        self._models: dict[str, list[ModelOption]] = {}
 
     async def list_agents(self) -> list[AgentEntry]:
         """List registered agents, in catalog order."""
@@ -260,6 +294,53 @@ class ClientSessionBackend:
         # The host expands ``~`` and returns absolute entry paths.
         return _parent(page.entries[0].path)
 
+    async def model_options(self, harness: str) -> list[ModelOption]:
+        """List *harness*'s models on the user's host, cached per connection."""
+        if harness in self._models:
+            return self._models[harness]
+        host_id = await self._launch_host()
+        if host_id is None:
+            return []
+        try:
+            rows = await self._client.sessions.list_host_model_options(host_id, harness)
+        except OmnigentError:
+            # Hosts that can't list this harness's models (409) leave the
+            # picker at the agent default.
+            rows = []
+        options: list[ModelOption] = []
+        for row in rows:
+            model_id = row.get("id")
+            if not isinstance(model_id, str) or not model_id:
+                continue
+            name = row.get("displayName")
+            options.append(
+                ModelOption(
+                    model_id=model_id, name=name if isinstance(name, str) and name else model_id
+                )
+            )
+        self._models[harness] = options
+        return options
+
+    async def set_model(self, session_id: str, model: str | None) -> None:
+        """Set or clear the session's model override."""
+        await self._client.sessions.set_model_override(session_id, model_override=model)
+
+    async def set_archived(self, session_id: str, archived: bool) -> None:
+        """Archive or unarchive the session (owner only)."""
+        await self._client.sessions.set_archived(session_id, archived=archived)
+
+    async def set_read(self, session_id: str, *, read: bool, updated_at: int | None) -> None:
+        """Record the user's read state the way the web UI does."""
+        if read:
+            await self._client.sessions.set_read_state(
+                session_id, last_seen=int(time.time()), unread=False
+            )
+        else:
+            last_seen = (updated_at or int(time.time())) - 1
+            await self._client.sessions.set_read_state(
+                session_id, last_seen=last_seen, unread=True
+            )
+
     async def list_directory(self, path: str) -> list[DirectoryEntry]:
         """List a folder on the user's host, up to :data:`DIRECTORY_ENTRY_LIMIT` entries."""
         host_id = await self._launch_host()
@@ -300,7 +381,7 @@ class ClientSessionBackend:
         for entry in await self.list_directory(_parent(path)):
             if entry.name == name:
                 return entry
-        raise PathNotFoundError(f"{path} does not exist")
+        raise PathNotFoundError(f"{path} does not exist on the host")
 
     async def send_message(self, session_id: str, text: str) -> None:
         """Post a user message."""
