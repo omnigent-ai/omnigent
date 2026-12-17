@@ -3823,7 +3823,10 @@ class _SessionLabels:
         assert conversation_id == self.conv.id
         if self.conv.labels.get(key) != expected:
             return False
-        self.set_labels(conversation_id, {key: value or ""})
+        if value is None:
+            self.conv.labels.pop(key, None)
+        else:
+            self.set_labels(conversation_id, {key: value})
         return True
 
 
@@ -4030,4 +4033,26 @@ async def test_a_stale_run_cannot_pause_again_after_the_owner_resumes(
     assert not await fire_mod._pause_after_repeated_failures(deps, task, stale, recorder)
     recorder.finish.assert_not_awaited()
     assert store.get(task.id).state == "active"
+    assert await _fire_checks(store, session, resumed) is None
+
+
+async def test_a_stale_streak_write_cannot_erase_another_runs_pause_mark(
+    store, failure_pause_on
+) -> None:
+    session = _SessionLabels(_SESSION_OLD)
+    task = _continuing_task(store, _SESSION_OLD)
+    for index in range(3):
+        session.fail(1000 + 900 * index)
+        assert await _fire_checks(store, session, task) is None
+    session.fail(1000 + 900 * 3)
+    # A stalls holding the three-failure streak and failure four; B records it.
+    stale = SimpleNamespace(id=session.conv.id, labels=dict(session.conv.labels))
+    assert await _fire_checks(store, session, task) is None
+    session.fail(1000 + 900 * 4)
+    assert await _fire_checks(store, session, task) is not None
+    deps = _deps(store, conversation_store=session)
+    # A's delayed write finds the pause mark, not the streak it read, and changes nothing.
+    assert not await fire_mod._pause_after_repeated_failures(deps, task, stale, AsyncMock())
+    resumed = store.update(task.id, state="active")
+    assert resumed is not None
     assert await _fire_checks(store, session, resumed) is None

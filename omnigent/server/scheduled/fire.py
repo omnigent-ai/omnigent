@@ -1769,40 +1769,29 @@ async def _pause_after_repeated_failures(
         error_at=labels.get(_LAST_TASK_ERROR_AT_LABEL_KEY, ""),
     )
 
-    async def save(value: str, *, previous: str) -> bool:
-        if value == previous:
-            return True
-        try:
-            # Joined, so a cancelled fire still finishes the write before the next one.
-            await to_thread_joined(deps.conversation_store.set_labels, conv.id, {key: value})
-        except Exception:
-            _logger.warning(
-                "scheduled fire: could not record task %s failure streak", task.id, exc_info=True
-            )
-            return False
-        return True
-
-    if streak is None or not streak.pauses:
-        await save(streak.label_value() if streak is not None else "", previous=stored)
-        return False
-    reason = non_transient_failure_reason(error_code, error_message)
-    mark = streak.after_pause().label_value()
-
     async def swap(expected: str, value: str) -> bool:
-        """Replace the streak only while it still holds *expected*."""
+        """Replace the streak only while it still holds *expected*, so a stale run loses."""
+        if value == expected:
+            return True
         try:
             return await to_thread_joined(
                 deps.conversation_store.replace_label_if,
                 conv.id,
                 key,
                 expected=expected or None,
-                value=value,
+                value=value or None,
             )
         except Exception:
             _logger.warning(
                 "scheduled fire: could not record task %s failure streak", task.id, exc_info=True
             )
             return False
+
+    if streak is None or not streak.pauses:
+        await swap(stored, streak.label_value() if streak is not None else "")
+        return False
+    reason = non_transient_failure_reason(error_code, error_message)
+    mark = streak.after_pause().label_value()
 
     async def mark_pause_and_record() -> bool:
         # The mark goes first, so a resumed task never counts these failures again. Only
