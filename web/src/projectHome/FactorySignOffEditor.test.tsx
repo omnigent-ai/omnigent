@@ -3,12 +3,18 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, expect, it, vi } from "vitest";
 import { listFactoryShares, updateSignOffs, type FactorySettings } from "@/lib/factoryApi";
 import type * as FactoryApiModule from "@/lib/factoryApi";
+import { authenticatedFetch } from "@/lib/identity";
+import type * as IdentityModule from "@/lib/identity";
 import { FactorySignOffEditor } from "./FactorySignOffEditor";
 
 vi.mock("@/lib/factoryApi", async (original) => ({
   ...(await original<typeof FactoryApiModule>()),
   listFactoryShares: vi.fn(),
   updateSignOffs: vi.fn(),
+}));
+vi.mock("@/lib/identity", async (original) => ({
+  ...(await original<typeof IdentityModule>()),
+  authenticatedFetch: vi.fn(),
 }));
 afterEach(() => {
   cleanup();
@@ -42,6 +48,7 @@ const settings: FactorySettings = {
   },
 };
 function setup(owner: boolean) {
+  vi.mocked(authenticatedFetch).mockReset();
   vi.mocked(listFactoryShares).mockResolvedValue({
     data: [{ user_id: "member@example.com", level: "viewer", factory_enabled: false }],
     next_cursor: null,
@@ -80,19 +87,42 @@ it("loads members only while editing and saves a Manager's selected named approv
   );
   expect(await screen.findByRole("button", { name: "Edit sign-offs" })).toBeEnabled();
 });
-it("lets the owner select kind requirements and keeps a refused draft for correction", async () => {
-  setup(true);
-  vi.mocked(updateSignOffs).mockRejectedValueOnce(new Error("policy changed"));
-  fireEvent.click(screen.getByRole("button", { name: "Edit sign-offs" }));
-  fireEvent.click(screen.getByText("Required sign-offs by ticket kind (owner only)"));
-  fireEvent.click(screen.getByRole("checkbox", { name: "Privacy" }));
-  fireEvent.click(screen.getByRole("button", { name: "Save sign-offs" }));
-  expect(await screen.findByRole("alert")).toHaveTextContent("policy changed");
-  expect(screen.getByRole("textbox", { name: "Label ID" })).toHaveValue("privacy-ok");
-  expect(vi.mocked(updateSignOffs).mock.calls[0][2]?.kinds[0].land?.owner?.requires).toEqual([
-    "approved",
-    "privacy-ok",
-  ]);
-  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-  expect(screen.getByRole("button", { name: "Edit sign-offs" })).toBeEnabled();
-});
+it.each([
+  {
+    status: 400,
+    body: { error: { code: "invalid_input", message: "policy changed" } },
+    message: "policy changed",
+  },
+  {
+    status: 422,
+    body: {
+      detail: [{ loc: ["body", "work_rules"], msg: "Keep the sign-off required by feature" }],
+    },
+    message: "Keep the sign-off required by feature",
+  },
+])(
+  "shows the server's $status save reason and keeps the owner's refused draft",
+  async ({ status, body, message }) => {
+    setup(true);
+    const actual = await vi.importActual<typeof FactoryApiModule>("@/lib/factoryApi");
+    vi.mocked(updateSignOffs).mockImplementation(actual.updateSignOffs);
+    vi.mocked(authenticatedFetch).mockResolvedValueOnce(
+      new Response(JSON.stringify(body), {
+        status,
+        statusText: status === 422 ? "Unprocessable Entity" : "Bad Request",
+      }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Edit sign-offs" }));
+    fireEvent.click(screen.getByText("Required sign-offs by ticket kind (owner only)"));
+    fireEvent.click(screen.getByRole("checkbox", { name: "Privacy" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save sign-offs" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(message);
+    expect(screen.getByRole("textbox", { name: "Label ID" })).toHaveValue("privacy-ok");
+    expect(vi.mocked(updateSignOffs).mock.calls[0][2]?.kinds[0].land?.owner?.requires).toEqual([
+      "approved",
+      "privacy-ok",
+    ]);
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.getByRole("button", { name: "Edit sign-offs" })).toBeEnabled();
+  },
+);

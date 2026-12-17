@@ -759,6 +759,23 @@ export function writeErrorMessage(error: unknown): string {
   return message;
 }
 
+async function formErrorFromResponse(res: Response): Promise<ApiError> {
+  if (res.status === 422) {
+    const body = (await res
+      .clone()
+      .json()
+      .catch(() => null)) as { detail?: { msg?: unknown }[] } | null;
+    if (Array.isArray(body?.detail)) {
+      const message = body.detail
+        .map((issue) => issue?.msg)
+        .filter((item) => typeof item === "string")
+        .join(" ");
+      if (message) return new ApiError(message, res.status, null);
+    }
+  }
+  return apiErrorFromResponse(res);
+}
+
 /** Recognize generic unmatched routes without hiding resource-specific refusals. */
 export function factoryFilesUnsupported(error: unknown): boolean {
   return (
@@ -973,25 +990,7 @@ export async function setFactoryKpis(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ kpis, base_revision: baseRevision }),
   });
-  if (!res.ok) {
-    // KPI form validation uses FastAPI's structured detail rather than an error envelope.
-    if (res.status === 422) {
-      const body = (await res
-        .clone()
-        .json()
-        .catch(() => null)) as {
-        detail?: { msg?: unknown }[];
-      } | null;
-      if (Array.isArray(body?.detail)) {
-        const message = body.detail
-          .map((issue) => issue?.msg)
-          .filter((item) => typeof item === "string")
-          .join(" ");
-        if (message) throw new ApiError(message, res.status, null);
-      }
-    }
-    throw await apiErrorFromResponse(res);
-  }
+  if (!res.ok) throw await formErrorFromResponse(res);
   return (await res.json()) as FactoryKpis;
 }
 
@@ -1965,15 +1964,22 @@ export async function readProjectFileContent(url: string, signal?: AbortSignal):
 }
 
 /** Change human gates and, for the owner, the kinds that require them. */
-export function updateSignOffs(
+export async function updateSignOffs(
   projectId: string,
   signOffs: FactorySignOff[],
   workRules?: FactoryWorkRules | null,
   expectedFingerprint?: string,
 ): Promise<FactorySettings> {
-  return send(projectPath(projectId, "/factory/settings"), "PATCH", {
-    sign_offs: signOffs,
-    ...(expectedFingerprint ? { expected_sign_offs_fingerprint: expectedFingerprint } : {}),
-    ...(workRules ? { work_rules: workRules } : {}),
+  const res = await authenticatedFetch(projectPath(projectId, "/factory/settings"), {
+    method: "PATCH",
+    retryRateLimited: false,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      sign_offs: signOffs,
+      ...(expectedFingerprint ? { expected_sign_offs_fingerprint: expectedFingerprint } : {}),
+      ...(workRules ? { work_rules: workRules } : {}),
+    }),
   });
+  if (!res.ok) throw await formErrorFromResponse(res);
+  return (await res.json()) as FactorySettings;
 }
