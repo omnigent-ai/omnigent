@@ -2439,3 +2439,14 @@ def test_claude_terminal_env_keeps_a_user_api_timeout(
         assert terminal_env["API_TIMEOUT_MS"] == "600000"
     else:
         assert "API_TIMEOUT_MS" not in terminal_env
+
+
+def test_claude_terminal_env_keeps_a_user_auto_background_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A user's own auto-background timeout wins over the 10s default."""
+    monkeypatch.setenv("CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS", "600000")
+
+    terminal_env = build_native_claude_terminal_env(None)
+
+    assert "CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS" not in terminal_env
