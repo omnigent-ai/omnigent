@@ -1519,7 +1519,7 @@ def kill_session(bridge_dir: Path, *, timeout_s: float = _TMUX_READY_TIMEOUT_S) 
 
 #: Flags Omnigent itself puts in Devin's argv. A passthrough copy hijacks the
 #: session (``--resume``), defeats the policy gate (``--config``), redirects the
-#: transcript (``--export``) or re-arms the trust prompt — and Devin refuses a
+#: transcript (``--export``) — and Devin refuses a
 #: repeated flag outright, so the launch would otherwise fail cryptically. This is
 #: the funnel every ingress reaches (CLI args, ``harness.devin-native.args`` from
 #: config, and API-persisted ``terminal_launch_args``), which the CLI-only guard
@@ -1528,7 +1528,7 @@ def kill_session(bridge_dir: Path, *, timeout_s: float = _TMUX_READY_TIMEOUT_S) 
 #: ``--permission-mode`` is deliberately NOT reserved: the web create flow
 #: delivers the user's picked mode through these very args.
 _RESERVED_PASSTHROUGH_FLAGS = frozenset(
-    {"--config", "--export", "--resume", "-r", "--continue", "-c", "--respect-workspace-trust"}
+    {"--config", "--export", "--resume", "-r", "--continue", "-c"}
 )
 
 
@@ -1600,9 +1600,8 @@ def build_devin_launch_args(
     """
     _reject_reserved_passthrough(passthrough)
     args = ["--config", str(config_path), "--export", str(export_path_value)]
-    # Omnigent owns workspace trust: the runner only launches in a workspace the
-    # user already chose, and an un-dismissable trust prompt would wedge the pane.
-    args.extend(["--respect-workspace-trust", "false"])
+    if not any(arg.split("=", 1)[0] == "--respect-workspace-trust" for arg in passthrough):
+        args.extend(["--respect-workspace-trust", "true"])
     if resume_id:
         args.extend(["--resume", resume_id])
     if model:

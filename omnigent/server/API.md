@@ -684,7 +684,12 @@ already uploaded or registered an agent. The response is the full
     on `GET /v1/sessions/{id}` once the sandbox host registers. A
     message POSTed before the launch settles waits for it (and
     reports the launch failure as 503 if it failed) instead of
-    failing with "no runner bound". 400 when the server has no
+    failing with "no runner bound". A message that waits out a launch
+    still running (at create, or when a stopped sandbox is woken) gets
+    503 `sandbox_starting` if it sent
+    `x-omnigent-hold-when-host-offline: on`, otherwise 503
+    `runner_unavailable`. Neither case records the message, so it can
+    be sent again. 400 when the server has no
     `sandbox:` config or the configured provider lacks managed
     support. Deleting a managed session terminates its sandbox
     (best-effort), including a session deleted mid-provision.
@@ -1131,9 +1136,18 @@ Request body matches `SessionEventInput`:
                                   published `session.usage` event additionally
                                   carries `total_cost_usd` (cumulative session
                                   spend, USD) when the session is priced; it is
-                                  omitted when unpriced. The same value is seeded
-                                  on the session snapshot as `total_cost_usd`
-                                  (`null` when unpriced). With
+                                  omitted when unpriced. A context-only report
+                                  publishes the event without cost fields. A
+                                  cost report that lands while its spawn tree's
+                                  roll-up runs, or within about a second (longer
+                                  for large trees) after one, publishes only its
+                                  context fields at once, or nothing if it has
+                                  none; the tree's next roll-up publishes the
+                                  cost, and a failed deferred roll-up is logged
+                                  and dropped. Clients keep their cached cost
+                                  while the fields are absent. The priced total is
+                                  also seeded on the session snapshot as
+                                  `total_cost_usd` (`null` when unpriced). With
                                   `OMNIGENT_HIDE_COST=1` both omit the cost and
                                   carry `cost_hidden: true`, so clients clear a
                                   cached cost.
@@ -1186,12 +1200,17 @@ Request body matches `SessionEventInput`:
 {"queued": false}                           # "interrupt" and status/control bypasses
 {"queued": false, "item_id": "item_..."}    # "external_conversation_item"
 {"queued": true, "pending_id": "pending_..."} # native-terminal "message" (see below)
+{"queued": true, "rejected": true, "reason": "..."} # definitive native launch failure
 [{"queued": false, "item_id": "item_..."}, ...] # top-level event array
 
 400 Bad Request — unknown `type`, or `data` fails the per-type schema
 404 Not Found — no session with that id
 422 Unprocessable Entity — request body fails Pydantic validation
 ```
+
+**Definitive native launch failures** retain HTTP 202 and return `rejected: true`
+with a `reason`. The input was consumed as a failed turn; it is not queued for
+later delivery. Clients can report the failure and cancel associated future work.
 
 **Native-terminal `message` events return `pending_id`.** On
 claude-native / codex-native sessions a web-composer `message` is NOT
@@ -1674,6 +1693,18 @@ across turns, transient races during reconnect are bounded to the
 in-flight HTTP roundtrip rather than the full turn duration. Clients
 should rely on `session.input.consumed` events and item-id dedupe
 against the snapshot to reconcile accepted inputs.
+
+User message items and `session.input.consumed` may carry `origin` (for example,
+`"loop"`). It identifies a generated prompt: it can label the message, but must
+not acknowledge an unrelated human send via FIFO. Reconnect should reconcile
+snapshot-replayed entries by `pending_inputs` ids, since native transcript text
+can differ from the submitted content.
+
+Native slash-command receipts carry `cleared_pending_id`: a string names the
+acknowledged entry; null means the server correlated no pending entry (including
+expired correlation); absent means a legacy receipt. A client may reconcile a
+unique, accepted local command by text when its id is unavailable, but should
+preserve ambiguous duplicates and unsent drafts. Correlation is ephemeral.
 
 Native shell-mode inputs (`!cmd`) settle when the matching `terminal_command`
 input is persisted. Its output does not acknowledge an input, and no

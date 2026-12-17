@@ -277,6 +277,19 @@ function groupOf(
 }
 
 /**
+ * `rows` with `held` in place of its own row: a row whose menu is open groups, sorts and filters
+ * as it did when the menu opened, so a change to it doesn't move the row and close the menu. A
+ * row no longer listed stays gone.
+ */
+export function withHeldRow(
+  rows: readonly PullRequestListRow[],
+  held: PullRequestListRow | null,
+): readonly PullRequestListRow[] {
+  if (!held || !rows.some((row) => row.url === held.url)) return rows;
+  return rows.map((row) => (row.url === held.url ? held : row));
+}
+
+/**
  * Rows grouped by lifecycle state, repository or author, keeping the order they came in.
  * Status groups follow the lifecycle even when merge readiness names a row's status.
  */
@@ -312,7 +325,7 @@ export function groupPageRows(
 }
 
 /**
- * Whether a group shows its header. A lone open group hides it unless it offers Remove All,
+ * Whether a group shows its header. A lone open group hides it unless it offers Remove all,
  * but a collapsed one keeps it, so filtering down to that group can't strand its rows.
  */
 export function showsGroupHeader({
@@ -325,7 +338,7 @@ export function showsGroupHeader({
   grouping: PageGrouping;
   groupCount: number;
   collapsed: boolean;
-  /** Whether its header offers Remove All, even one it can't run yet. */
+  /** Whether its header offers Remove all, even one it can't run yet. */
   offersRemoval: boolean;
   /** Actions its header's menus offer, such as Hide Repository, which keep it shown. */
   actionCount?: number;
@@ -663,20 +676,6 @@ export function initials(value: string): string {
   if (words.length === 0) return "?";
   if (words.length === 1) return words[0]!.slice(0, 2).toUpperCase();
   return (words[0]!.slice(0, 1) + words[1]!.slice(0, 1)).toUpperCase();
-}
-
-const GITHUB_LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
-
-/**
- * GitHub's public avatar for a github.com login, read without credentials. Other hosts'
- * logins name other people, and bot or team names have no picture, so they get none.
- */
-export function githubAvatarUrl(
-  login: string,
-  host: string | null | undefined,
-): string | undefined {
-  if (host !== "github.com" || !GITHUB_LOGIN.test(login)) return undefined;
-  return `https://avatars.githubusercontent.com/${encodeURIComponent(login)}?s=64`;
 }
 
 /**

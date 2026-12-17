@@ -24,9 +24,10 @@ import { useSessionAgent } from "@/hooks/useAgents";
 import type { SessionLiveness } from "@/hooks/useSessionLiveness";
 import type * as UsePermissionsModule from "@/hooks/usePermissions";
 import type * as UseTerminalsModule from "@/hooks/useTerminals";
-import type * as GadgetRailTabsModule from "@/gadgets/ui/GadgetRailTabs";
+import type * as SpaceRailTabsModule from "@/spaces/ui/SpaceRailTabs";
 import { useCreateTerminal, useTerminals } from "@/hooks/useTerminals";
 import { readSessionWorkspaceState, writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
+import { readSideChatNames, saveSideChatNames } from "@/lib/sideChatNames";
 import { AGENT_BROWSER_TAB_ID, browserViewId } from "@/lib/browserTabs";
 import { emitBrowserActionRequest } from "@/lib/browserActionBus";
 import { subagentTabId } from "@/lib/subagentTabs";
@@ -35,6 +36,7 @@ import { type FileNavigationGuard, FileViewerContext } from "./FileViewerContext
 import type { ShellCloseCallbacks } from "./WorkspacePanel";
 import type { ChangedSort } from "./FlatFileList";
 import type { RightRailTab } from "./railTabs";
+import { TerminalFirstContextProvider, type TerminalFirstView } from "./TerminalFirstContext";
 import {
   type DefaultWorkspaceTab,
   writeDefaultWorkspaceTab,
@@ -42,6 +44,36 @@ import {
 } from "@/lib/workspaceTabPreferences";
 import { resetDesktopCommandsForTests, useDesktopCommand } from "@/lib/desktopCommands";
 import { WorkspacePanel } from "./WorkspacePanel";
+import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
+import type * as CapabilitiesModule from "@/lib/capabilities";
+import { openLinkInChromeBrowser, takeChromeBrowserLink } from "@/lib/chromeBrowserLinks";
+import { writeDefaultBrowser } from "@/lib/linkOpenPreferences";
+import type { ChromeBrowserPaneProps } from "@/components/ChromeBrowserPane/ChromeBrowserPane";
+import { takeChromeBrowserNewTabs } from "@/lib/chromeBrowserCommands";
+import { resetChromeBrowserTabsForTests } from "@/components/ChromeBrowserPane/useChromeBrowserTab";
+import { chromeBrowserDesignTabId } from "@/components/ChromeBrowserPane/chromeBrowserDrawing";
+import {
+  closeTool,
+  openTool,
+  resetDesignTools,
+} from "@/components/BrowserPane/designTools/core/designToolsStore";
+
+// The server info links read when they open; null leaves the cached value as it is.
+const cachedInfo = vi.hoisted(() => ({ value: null as ServerInfo | null }));
+vi.mock("@/lib/capabilities", async (importOriginal) => {
+  const original = await importOriginal<typeof CapabilitiesModule>();
+  return {
+    ...original,
+    getCachedServerInfo: () => cachedInfo.value ?? original.getCachedServerInfo(),
+  };
+});
+
+function offerChromeBrowserToLinks() {
+  cachedInfo.value = {
+    ...FALLBACK_SERVER_INFO,
+    features: { ...FALLBACK_SERVER_INFO.features, chrome_browser: true },
+  };
+}
 
 // The rail's content children are exercised by their own suites; stub them so
 // these tests focus on WorkspacePanel's own logic (the open-file/shell tab
@@ -98,6 +130,18 @@ vi.mock("./ContentSearchPanel", () => ({
     return <input data-testid="content-search-stub" ref={inputRef} />;
   },
 }));
+// Stub pane rendering here; transport behavior is covered in ChromeBrowserPane.test.tsx.
+const chromePane = vi.hoisted(() => ({ props: null as ChromeBrowserPaneProps | null }));
+vi.mock("@/components/ChromeBrowserPane/ChromeBrowserPane", () => ({
+  ChromeBrowserPane: (props: ChromeBrowserPaneProps) => {
+    chromePane.props = props;
+    return (
+      <div data-testid="chrome-browser-pane-stub" data-read-only={String(props.readOnly)}>
+        {props.conversationId}
+      </div>
+    );
+  },
+}));
 vi.mock("@/components/BrowserPane/BrowserPane", () => ({
   BrowserPane: ({
     conversationId,
@@ -140,20 +184,20 @@ vi.mock("@/hooks/useAgents", () => ({
   useSessionAgent: vi.fn(() => ({ data: undefined })),
 }));
 vi.mock("sonner", () => ({ toast: { error: vi.fn() } }));
-// Tabs the gadget rail reports, for the cases that keep a gadget open; null uses the real hook.
-const gadgetRailTabs = vi.hoisted(() => ({
+// Tabs the space rail reports, for the cases that keep a space open; null uses the real hook.
+const spaceRailTabs = vi.hoisted(() => ({
   value: null as { key: string; label: string }[] | null,
-  // More of the rail's state, for cases that pick which gadget is selected and shown.
-  state: null as Partial<GadgetRailTabsModule.GadgetRailTabState> | null,
+  // More of the rail's state, for cases that pick which space is selected and shown.
+  state: null as Partial<SpaceRailTabsModule.SpaceRailTabState> | null,
 }));
-vi.mock("@/gadgets/ui/GadgetRailTabs", async (importOriginal) => {
-  const actual = await importOriginal<typeof GadgetRailTabsModule>();
+vi.mock("@/spaces/ui/SpaceRailTabs", async (importOriginal) => {
+  const actual = await importOriginal<typeof SpaceRailTabsModule>();
   return {
     ...actual,
-    useGadgetRailTabState: (...args: Parameters<typeof actual.useGadgetRailTabState>) => {
-      const state = actual.useGadgetRailTabState(...args);
-      const tabs = gadgetRailTabs.value === null ? state.tabs : gadgetRailTabs.value;
-      return { ...state, tabs, ...gadgetRailTabs.state };
+    useSpaceRailTabState: (...args: Parameters<typeof actual.useSpaceRailTabState>) => {
+      const state = actual.useSpaceRailTabState(...args);
+      const tabs = spaceRailTabs.value === null ? state.tabs : spaceRailTabs.value;
+      return { ...state, tabs, ...spaceRailTabs.state };
     },
   };
 });
@@ -185,17 +229,14 @@ vi.mock("@/components/chat/SideChatPane", () => ({
   ),
 }));
 const canEditMock = vi.hoisted(() => vi.fn(() => true));
+const isSessionOwnerMock = vi.hoisted(() => vi.fn((): boolean | null => true));
 vi.mock("@/hooks/usePermissions", async (importOriginal) => ({
   ...(await importOriginal<typeof UsePermissionsModule>()),
   useCanEdit: () => canEditMock(),
+  useIsSessionOwner: () => isSessionOwnerMock(),
 }));
 const isMobileMock = vi.hoisted(() => vi.fn(() => false));
 vi.mock("@/hooks/useIsMobileViewport", () => ({ useIsMobileViewport: () => isMobileMock() }));
-const floatingPanesMock = vi.hoisted(() => vi.fn(() => false));
-vi.mock("./useFloatingPanes", () => ({
-  useFloatingPanes: () => floatingPanesMock(),
-  useFloatingPanesShown: () => floatingPanesMock(),
-}));
 
 const useTerminalsMock = vi.mocked(useTerminals);
 const useCreateTerminalMock = vi.mocked(useCreateTerminal);
@@ -208,11 +249,13 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   localStorage.clear();
+  // The Chrome rail keeps sessions' pending tabs and queued requests in module state.
+  resetChromeBrowserTabsForTests();
   vi.clearAllMocks();
   vi.restoreAllMocks();
   isMobileMock.mockReturnValue(false);
-  floatingPanesMock.mockReturnValue(false);
   canEditMock.mockReturnValue(true);
+  isSessionOwnerMock.mockReturnValue(true);
   Reflect.deleteProperty(window, "omnigentDesktop");
   useTerminalsMock.mockReturnValue({ terminals: [], isLoading: false, error: null });
   useCreateTerminalMock.mockReturnValue({
@@ -253,6 +296,12 @@ function fileViewerContextWithGuard(guardFileNavigation: FileNavigationGuard) {
  * the spied callbacks the tests assert against (openFileViewer / onCloseFile /
  * onRightRailTabChange) alongside the render result.
  */
+/** Choose Open new > Chrome browser in the rail. */
+async function openNewChromeBrowser() {
+  fireEvent.pointerDown(screen.getByRole("button", { name: "Open new" }), { button: 0 });
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Chrome browser" }));
+}
+
 function renderWorkspace(
   initialOverrides: {
     conversationId?: string;
@@ -268,6 +317,8 @@ function renderWorkspace(
     showContentSearch?: boolean;
     showFilesPanel?: boolean;
     showBrowserTab?: boolean;
+    showChromeBrowser?: boolean;
+    chromeBrowserPending?: boolean;
     openTerminals?: string[];
     selectedTerminalKey?: string | null;
     maximized?: boolean;
@@ -283,6 +334,8 @@ function renderWorkspace(
     initialPath?: string;
     withHide?: boolean;
     permissionLevel?: number | null;
+    /** The main session's Chat/Terminal choice; omitted means not terminal-first. */
+    mainView?: TerminalFirstView;
     /** Stands in for the mounted viewer's unsaved-edits check. */
     fileGuard?: FileNavigationGuard;
   } = {},
@@ -303,62 +356,78 @@ function renderWorkspace(
     new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const onHide = vi.fn();
   const tree = () => (
-    <TooltipProvider delayDuration={0}>
-      <WorkspacePanel
-        conversationId={overrides.conversationId ?? "conv_ws"}
-        contained={overrides.contained}
-        keyboardTarget={overrides.keyboardTarget}
-        width={overrides.width ?? 360}
-        open={overrides.open}
-        animateVisibility={overrides.animateVisibility}
-        resizing={overrides.resizing}
-        inert={overrides.inert}
-        masked={overrides.masked}
-        handleProps={{
-          tabIndex: 0,
-          role: "separator",
-          "aria-label": "Resize panel",
-          onMouseDown: vi.fn(),
-          onKeyDown: vi.fn(),
-        }}
-        rightRailTab={overrides.rightRailTab === undefined ? "files" : overrides.rightRailTab}
-        onRightRailTabChange={onRightRailTabChange}
-        openPanels={overrides.openPanels ?? []}
-        onClosePanel={onClosePanel}
-        showFilesPanel={overrides.showFilesPanel ?? true}
-        showContentSearch={overrides.showContentSearch}
-        showGithubTab={overrides.showGithubTab ?? false}
-        showBrowserTab={overrides.showBrowserTab ?? false}
-        onReveal={onReveal}
-        onHide={overrides.withHide === false ? undefined : onHide}
-        changedCount={overrides.changedCount ?? 0}
-        subagentsWorking={0}
-        agentCount={1}
-        rootSessionId={null}
-        selectedFilePath={overrides.selectedFilePath ?? null}
-        openFiles={overrides.openFiles ?? []}
-        openFileViewer={openFileViewer}
-        onCloseFile={onCloseFile}
-        onShowScopeView={vi.fn()}
-        onCommentsOpenChange={vi.fn()}
-        openTerminalTab={openTerminalTab}
-        openTerminals={overrides.openTerminals ?? []}
-        selectedTerminalKey={overrides.selectedTerminalKey ?? null}
-        onCloseTerminal={onCloseTerminal}
-        onCloseTerminals={onCloseTerminals}
-        maximized={overrides.maximized ?? false}
-        onToggleMaximized={onToggleMaximized}
-        permissionLevel={overrides.permissionLevel ?? null}
-        filesPanelSort={"recent" as ChangedSort}
-        onSortChange={vi.fn()}
-        filesPanelShowHidden={false}
-        onShowHiddenChange={vi.fn()}
-        liveness={overrides.liveness}
-        pending={overrides.pending}
-        mobileSideChatsOpen={overrides.mobileSideChatsOpen}
-        onMobileSideChatsOpenChange={onMobileSideChatsOpenChange}
-      />
-    </TooltipProvider>
+    <TerminalFirstContextProvider
+      value={{
+        isClaudeNative: false,
+        isNativeWrapper: overrides.mainView !== undefined,
+        isTerminalFirst: overrides.mainView !== undefined,
+        isShellView: false,
+        view: overrides.mainView ?? "chat",
+        terminalViewKey: null,
+        setView: vi.fn(),
+        terminalsAvailable: overrides.mainView !== undefined,
+        terminalStartingUp: false,
+      }}
+    >
+      <TooltipProvider delayDuration={0}>
+        <WorkspacePanel
+          conversationId={overrides.conversationId ?? "conv_ws"}
+          contained={overrides.contained}
+          keyboardTarget={overrides.keyboardTarget}
+          width={overrides.width ?? 360}
+          open={overrides.open}
+          animateVisibility={overrides.animateVisibility}
+          resizing={overrides.resizing}
+          inert={overrides.inert}
+          masked={overrides.masked}
+          handleProps={{
+            tabIndex: 0,
+            role: "separator",
+            "aria-label": "Resize panel",
+            onMouseDown: vi.fn(),
+            onKeyDown: vi.fn(),
+          }}
+          rightRailTab={overrides.rightRailTab === undefined ? "files" : overrides.rightRailTab}
+          onRightRailTabChange={onRightRailTabChange}
+          openPanels={overrides.openPanels ?? []}
+          onClosePanel={onClosePanel}
+          showFilesPanel={overrides.showFilesPanel ?? true}
+          showContentSearch={overrides.showContentSearch}
+          showGithubTab={overrides.showGithubTab ?? false}
+          showBrowserTab={overrides.showBrowserTab ?? false}
+          showChromeBrowser={overrides.showChromeBrowser}
+          chromeBrowserPending={overrides.chromeBrowserPending}
+          onReveal={onReveal}
+          onHide={overrides.withHide === false ? undefined : onHide}
+          changedCount={overrides.changedCount ?? 0}
+          subagentsWorking={0}
+          agentCount={1}
+          rootSessionId={null}
+          selectedFilePath={overrides.selectedFilePath ?? null}
+          openFiles={overrides.openFiles ?? []}
+          openFileViewer={openFileViewer}
+          onCloseFile={onCloseFile}
+          onShowScopeView={vi.fn()}
+          onCommentsOpenChange={vi.fn()}
+          openTerminalTab={openTerminalTab}
+          openTerminals={overrides.openTerminals ?? []}
+          selectedTerminalKey={overrides.selectedTerminalKey ?? null}
+          onCloseTerminal={onCloseTerminal}
+          onCloseTerminals={onCloseTerminals}
+          maximized={overrides.maximized ?? false}
+          onToggleMaximized={onToggleMaximized}
+          permissionLevel={overrides.permissionLevel ?? null}
+          filesPanelSort={"recent" as ChangedSort}
+          onSortChange={vi.fn()}
+          filesPanelShowHidden={false}
+          onShowHiddenChange={vi.fn()}
+          liveness={overrides.liveness}
+          pending={overrides.pending}
+          mobileSideChatsOpen={overrides.mobileSideChatsOpen}
+          onMobileSideChatsOpenChange={onMobileSideChatsOpenChange}
+        />
+      </TooltipProvider>
+    </TerminalFirstContextProvider>
   );
   const fileViewerContext =
     initialOverrides.fileGuard && fileViewerContextWithGuard(initialOverrides.fileGuard);
@@ -441,32 +510,6 @@ describe("WorkspacePanel render failures", () => {
       }
     },
   );
-});
-
-describe("WorkspacePanel beside floating panes", () => {
-  const gutter = () => document.querySelector<HTMLElement>("[data-workspace-rail-gutter-handle]");
-
-  it("drags the docked rail from a band in the gutter, with one separator inside the rail", () => {
-    floatingPanesMock.mockReturnValue(true);
-    renderWorkspace({ open: true });
-    const rail = document.querySelector('aside[aria-label="Workspace"]')!;
-    expect(rail.nextElementSibling).toBe(gutter());
-    expect(gutter()).toHaveAttribute("aria-hidden", "true");
-    expect(gutter()!.style.right).toBe("355px");
-    expect(screen.getAllByRole("separator", { name: "Resize panel", hidden: true })).toHaveLength(
-      1,
-    );
-  });
-
-  it.each([
-    ["without floating panes", false, {}],
-    ["full screen", true, { maximized: true }],
-    ["in a grid cell", true, { contained: true }],
-  ])("has no band %s", (_case, floating, overrides) => {
-    floatingPanesMock.mockReturnValue(floating);
-    renderWorkspace({ open: true, ...overrides });
-    expect(gutter()).toBeNull();
-  });
 });
 
 describe("WorkspacePanel warm-switch mask", () => {
@@ -586,11 +629,11 @@ describe("WorkspacePanel surface presentation", () => {
     expect(onHide).not.toHaveBeenCalled();
   });
 
-  it("closes gadgets with Close all tabs and with their own close button", async () => {
+  it("closes spaces with Close all tabs and with their own close button", async () => {
     writePinnedWorkspaceTabs(["files", "subagents"]);
     const close = vi.fn();
-    const tabs = [{ key: "gadget:g1", label: "Board" }];
-    gadgetRailTabs.state = { tabs, canClose: true, close };
+    const tabs = [{ key: "space:g1", label: "Board" }];
+    spaceRailTabs.state = { tabs, canClose: true, close };
     try {
       const { rerender } = renderWorkspace({
         selectedFilePath: "README.md",
@@ -598,40 +641,40 @@ describe("WorkspacePanel surface presentation", () => {
       });
       fireEvent.contextMenu(screen.getByTitle("README.md"));
       fireEvent.click(await screen.findByRole("menuitem", { name: "Close all tabs" }));
-      expect(close).toHaveBeenCalledWith("gadget:g1");
+      expect(close).toHaveBeenCalledWith("space:g1");
 
       close.mockClear();
-      gadgetRailTabs.state = { tabs, canClose: true, close, selected: "gadget:g1" };
-      rerender({ rightRailTab: "gadget" });
-      fireEvent.click(screen.getByRole("button", { name: "Close Board" }));
-      expect(close).toHaveBeenCalledWith("gadget:g1");
+      spaceRailTabs.state = { tabs, canClose: true, close, selected: "space:g1" };
+      rerender({ rightRailTab: "space" });
+      fireEvent.click(screen.getByRole("button", { name: "Hide from this session" }));
+      expect(close).toHaveBeenCalledWith("space:g1");
     } finally {
-      gadgetRailTabs.state = null;
+      spaceRailTabs.state = null;
     }
   });
 
-  it("runs a gadget once: in the rail on a desktop, only in its drawer on a phone", () => {
+  it("runs a space once: in the rail on a desktop, only in its drawer on a phone", () => {
     let mounted = 0;
-    function CountedGadget() {
+    function CountedSpace() {
       useEffect(() => {
         mounted += 1;
         return () => {
           mounted -= 1;
         };
       }, []);
-      return <div data-testid="counted-gadget" />;
+      return <div data-testid="counted-space" />;
     }
     const rail = (mobileOpen: boolean) => ({
-      tabs: [{ key: "gadget:g1", label: "Board" }],
-      selected: "gadget:g1",
+      tabs: [{ key: "space:g1", label: "Board" }],
+      selected: "space:g1",
       loading: false,
       mobileOpen,
-      render: () => <CountedGadget />,
+      render: () => <CountedSpace />,
     });
-    gadgetRailTabs.state = rail(false);
+    spaceRailTabs.state = rail(false);
     try {
       const { rerender } = renderWorkspace({
-        rightRailTab: "gadget",
+        rightRailTab: "space",
         openFiles: [],
         selectedFilePath: null,
       });
@@ -641,19 +684,19 @@ describe("WorkspacePanel surface presentation", () => {
       isMobileMock.mockReturnValue(true);
       rerender({});
       expect(mounted).toBe(0);
-      gadgetRailTabs.state = rail(true);
+      spaceRailTabs.state = rail(true);
       rerender({});
       expect(mounted).toBe(1);
-      gadgetRailTabs.state = rail(false);
+      spaceRailTabs.state = rail(false);
       rerender({});
       expect(mounted).toBe(0);
 
-      // Back on a desktop, the selected gadget shows in the rail again.
+      // Back on a desktop, the selected space shows in the rail again.
       isMobileMock.mockReturnValue(false);
       rerender({});
       expect(mounted).toBe(1);
     } finally {
-      gadgetRailTabs.state = null;
+      spaceRailTabs.state = null;
     }
   });
 
@@ -796,6 +839,105 @@ describe("WorkspacePanel surface presentation", () => {
       expect(screen.getByTestId("content-search-stub")).toHaveFocus();
     },
   );
+
+  it("keeps a search focus request until the reopened rail's input takes focus", () => {
+    // A frame queue that honours cancellation, as the browser's does.
+    const frames = new Map<number, FrameRequestCallback>();
+    let lastFrame = 0;
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => {
+      frames.set(++lastFrame, callback);
+      return lastFrame;
+    });
+    vi.spyOn(window, "cancelAnimationFrame").mockImplementation((id) => frames.delete(id));
+    const runFrame = () => {
+      const [id, callback] = [...frames][0] ?? [];
+      if (id === undefined || callback === undefined) return;
+      frames.delete(id);
+      act(() => callback(0));
+    };
+    const { view, rerender } = renderWorkspace({
+      showContentSearch: true,
+      rightRailTab: "content-search",
+      open: true,
+    });
+    const input = screen.getByTestId("content-search-stub");
+    const focus = vi.spyOn(input, "focus");
+    const press = (init: object, target: Window | Element = window) =>
+      act(() => {
+        fireEvent.keyDown(target, init);
+      });
+    const chord = { code: "KeyF", ctrlKey: true, shiftKey: true };
+
+    // Retry: a first try refused by a still-hidden input, which fast local runs never hit.
+    focus.mockImplementationOnce(() => {});
+    press(chord);
+    expect(frames.size).toBe(1);
+    runFrame();
+    expect(input).toHaveFocus();
+
+    // Repeat: pressing the shortcut again mid-retry keeps the request instead of cancelling it.
+    act(() => input.blur());
+    focus.mockImplementationOnce(() => {});
+    press(chord);
+    press(chord);
+    runFrame();
+    expect(input).toHaveFocus();
+
+    // Inert: acting in the composer while the rail is inert, as after a resize, keeps focus there.
+    const composer = document.createElement("textarea");
+    document.body.append(composer);
+    act(() => input.blur());
+    focus.mockImplementationOnce(() => {});
+    press(chord);
+    rerender({ inert: true });
+    act(() => {
+      fireEvent.pointerDown(composer);
+      composer.focus();
+    });
+    rerender({ inert: false });
+    runFrame();
+    expect(composer).toHaveFocus();
+    composer.remove();
+
+    // Narrow window: a request made while the rail is inert focuses search once it is usable.
+    act(() => document.body.focus());
+    rerender({ inert: true });
+    press(chord);
+    expect(frames.size).toBe(0);
+    rerender({ inert: false });
+    expect(input).toHaveFocus();
+
+    // Abandonment: a click away, and a window-capture shortcut that stops propagation elsewhere.
+    const stopPropagation = (event: Event) => event.stopPropagation();
+    window.addEventListener("keydown", stopPropagation, true);
+    for (const intervene of [
+      () => act(() => void fireEvent.pointerDown(document.body)),
+      () => press({ code: "KeyB", ctrlKey: true }, document.body),
+    ]) {
+      act(() => input.blur());
+      focus.mockImplementationOnce(() => {});
+      press(chord);
+      expect(frames.size).toBe(1);
+      intervene();
+      runFrame();
+      expect(input).not.toHaveFocus();
+    }
+    window.removeEventListener("keydown", stopPropagation, true);
+
+    // Bound: an input that never takes focus is tried exactly 10 times, not forever.
+    focus.mockClear();
+    focus.mockImplementation(() => {});
+    press(chord);
+    expect(frames.size).toBe(1);
+    while (frames.size > 0 && focus.mock.calls.length < 100) runFrame();
+    expect(focus).toHaveBeenCalledTimes(10);
+
+    // Cleanup: unmounting mid-retry leaves no frame to run against a gone panel.
+    press(chord);
+    expect(frames.size).toBe(1);
+    view.unmount();
+    expect(frames.size).toBe(0);
+  });
 
   it.each([
     { showContentSearch: false },
@@ -1397,6 +1539,419 @@ describe('WorkspacePanel "+" new-tab menu', () => {
     // No declared terminals (default mock: data undefined) → nothing to open.
     renderWorkspace({ showBrowserTab: false });
     expect(screen.queryByRole("button", { name: "Open new" })).toBeNull();
+  });
+
+  it("leaves the Chrome browser out of the menu where the server doesn't offer it", async () => {
+    declaresShell();
+    renderWorkspace({});
+
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Open new" }), { button: 0 });
+    await screen.findByRole("menuitem", { name: /shell \(zsh\)/i });
+
+    expect(screen.queryByRole("menuitem", { name: "Chrome browser" })).toBeNull();
+  });
+
+  it("opens the Chrome browser as a tab from the menu", async () => {
+    const { onRightRailTabChange } = renderWorkspace({ showChromeBrowser: true });
+
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Open new" }), { button: 0 });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Chrome browser" }));
+
+    expect(onRightRailTabChange).toHaveBeenCalledWith("chrome-browser");
+    expect(await screen.findByRole("tab", { name: "Chrome browser" })).toBeInTheDocument();
+    // A first open leaves it to the host's own tabs.
+    expect(takeChromeBrowserNewTabs("conv_ws")).toEqual([]);
+
+    // Asked again, twice, before the host has listed its tabs: one new tab, shown meanwhile.
+    await openNewChromeBrowser();
+    await openNewChromeBrowser();
+    expect(takeChromeBrowserNewTabs("conv_ws")).toEqual([{ requestId: expect.any(String) }]);
+    expect(screen.getAllByRole("tab", { name: "New tab" })).toHaveLength(1);
+  });
+
+  it("asks the Chrome browser opened from the menu to focus its address bar once", async () => {
+    renderWorkspace({ showChromeBrowser: true, rightRailTab: "chrome-browser" });
+    expect(screen.queryByTestId("chrome-browser-pane-stub")).toBeNull();
+
+    await openNewChromeBrowser();
+    expect(chromePane.props?.focusAddress).toBe(true);
+
+    act(() => chromePane.props?.onFocused?.());
+    expect(chromePane.props?.focusAddress).toBe(false);
+
+    // A new tab after that is the pane's own to focus, once the host is asked for it.
+    await openNewChromeBrowser();
+    expect(chromePane.props?.focusAddress).toBe(false);
+  });
+
+  it("drops the address bar's focus when the Chrome browser is left before its page shows", async () => {
+    const { rerender } = renderWorkspace({
+      showChromeBrowser: true,
+      rightRailTab: "chrome-browser",
+    });
+    await openNewChromeBrowser();
+    expect(chromePane.props?.focusAddress).toBe(true);
+
+    rerender({ rightRailTab: "files" });
+    rerender({ rightRailTab: "chrome-browser" });
+
+    expect(chromePane.props?.focusAddress).toBe(false);
+  });
+
+  it("drops the address bar's focus when the session changes with the Chrome browser shown", async () => {
+    writeSessionWorkspaceState("conv_other", { chromeBrowserOpen: true });
+    const { rerender } = renderWorkspace({
+      showChromeBrowser: true,
+      rightRailTab: "chrome-browser",
+    });
+    await openNewChromeBrowser();
+    expect(chromePane.props?.focusAddress).toBe(true);
+
+    rerender({ conversationId: "conv_other" });
+    expect(chromePane.props?.conversationId).toBe("conv_other");
+    rerender({ conversationId: "conv_ws" });
+
+    expect(chromePane.props?.conversationId).toBe("conv_ws");
+    expect(chromePane.props?.focusAddress).toBe(false);
+  });
+
+  it("closes the Chrome browser's restored tab", async () => {
+    writeSessionWorkspaceState("conv_ws", { chromeBrowserOpen: true });
+    const { onRightRailTabChange } = renderWorkspace({
+      showChromeBrowser: true,
+      rightRailTab: "chrome-browser",
+    });
+
+    expect(screen.getByTestId("chrome-browser-pane-stub")).toHaveAttribute(
+      "data-read-only",
+      "false",
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Close Chrome browser" }));
+
+    await waitFor(() =>
+      expect(screen.queryByRole("tab", { name: "Chrome browser" })).not.toBeInTheDocument(),
+    );
+    expect(screen.queryByTestId("chrome-browser-pane-stub")).toBeNull();
+    expect(onRightRailTabChange).toHaveBeenCalledWith("files");
+  });
+
+  it("keeps the restored Chrome browser tab while the server's offer loads", async () => {
+    writeSessionWorkspaceState("conv_ws", { chromeBrowserOpen: true });
+    const { onRightRailTabChange, rerender } = renderWorkspace({
+      showChromeBrowser: false,
+      chromeBrowserPending: true,
+      rightRailTab: "chrome-browser",
+    });
+
+    rerender({ showChromeBrowser: true, chromeBrowserPending: false });
+
+    expect(await screen.findByTestId("chrome-browser-pane-stub")).toBeInTheDocument();
+    expect(onRightRailTabChange).not.toHaveBeenCalled();
+  });
+
+  it("keeps an owner's restored Chrome browser tab while ownership loads", async () => {
+    isSessionOwnerMock.mockReturnValue(null);
+    writeSessionWorkspaceState("conv_ws", { chromeBrowserOpen: true });
+    const { onRightRailTabChange, rerender } = renderWorkspace({
+      showChromeBrowser: true,
+      rightRailTab: "chrome-browser",
+    });
+    expect(screen.queryByTestId("chrome-browser-pane-stub")).toBeNull();
+
+    isSessionOwnerMock.mockReturnValue(true);
+    rerender({});
+
+    expect(await screen.findByTestId("chrome-browser-pane-stub")).toBeInTheDocument();
+    expect(onRightRailTabChange).not.toHaveBeenCalled();
+  });
+
+  describe("Chrome tabs in the rail", () => {
+    const TABS = [
+      { id: "t1", title: "Docs", url: "https://example.com/docs" },
+      { id: "t2", title: "", url: "https://docs.example.org/guide" },
+      { id: "t3", title: "about:blank", url: "about:blank" },
+    ];
+    beforeEach(() => {
+      chromePane.props = null;
+    });
+
+    function renderChromeTabs(tabs = TABS) {
+      writeSessionWorkspaceState("conv_ws", { chromeBrowserOpen: true, chromeBrowserTabs: tabs });
+      return renderWorkspace({ showChromeBrowser: true, rightRailTab: "chrome-browser" });
+    }
+    const railTab = (name: string) => screen.getByRole("tab", { name });
+    const report = (
+      tabs: typeof TABS,
+      shownTabId: string | null,
+      extra: {
+        tabControls?: boolean;
+        /** The host's answers: request id -> the tab it opened. */
+        opened?: Record<string, string>;
+        failed?: { action: "close_tab"; tabId: string };
+      } = {},
+    ) =>
+      act(() => {
+        chromePane.props?.onTabsChange?.({
+          tabs,
+          shownTabId,
+          tabControls: extra.tabControls ?? true,
+          firstOfConnection: false,
+          requests: { opened: extra.opened ?? {}, failed: [] },
+          ...(extra.failed === undefined ? {} : { failed: extra.failed }),
+        });
+      });
+    const closing = () => readSessionWorkspaceState("conv_ws").closingChromeBrowserTabs ?? [];
+
+    it("shows each Chrome tab the host listed as its own rail tab", () => {
+      renderChromeTabs();
+
+      expect(railTab("Docs")).toHaveAttribute("aria-selected", "true");
+      expect(railTab("docs.example.org")).toHaveAttribute("aria-selected", "false");
+      expect(railTab("New tab")).toHaveAttribute("aria-selected", "false");
+      expect(screen.queryByRole("tab", { name: "Chrome browser" })).toBeNull();
+      expect(chromePane.props?.pickedTabId).toBeNull();
+
+      // Listed in another order, as after a reconnect, they keep their place; a new one goes last.
+      report([{ id: "t4", title: "Notes", url: "https://example.net/" }, ...TABS].reverse(), "t1");
+      expect(
+        screen
+          .getAllByRole("tab")
+          .map((tab) => tab.getAttribute("aria-label"))
+          .filter((label) => ["Docs", "docs.example.org", "New tab", "Notes"].includes(label!)),
+      ).toEqual(["Docs", "docs.example.org", "New tab", "Notes"]);
+    });
+
+    it("asks the pane for the Chrome tab picked in the rail, until the host shows it", () => {
+      const { onRightRailTabChange } = renderChromeTabs();
+
+      fireEvent.click(railTab("docs.example.org"));
+
+      expect(onRightRailTabChange).toHaveBeenCalledWith("chrome-browser");
+      expect(chromePane.props?.pickedTabId).toBe("t2");
+      expect(railTab("docs.example.org")).toHaveAttribute("aria-selected", "true");
+      report(TABS, "t2");
+      expect(chromePane.props?.pickedTabId).toBeNull();
+      expect(railTab("docs.example.org")).toHaveAttribute("aria-selected", "true");
+      // Restored with the session.
+      expect(readSessionWorkspaceState("conv_ws").shownChromeBrowserTab).toBe("t2");
+    });
+
+    it("follows the tabs the pane reports, and an older host's single tab", () => {
+      renderChromeTabs();
+
+      report([...TABS, { id: "t4", title: "Notes", url: "https://example.net/" }], "t4");
+      expect(railTab("Notes")).toHaveAttribute("aria-selected", "true");
+      expect(readSessionWorkspaceState("conv_ws").chromeBrowserTabs).toHaveLength(4);
+
+      report(TABS, "t1", { tabControls: false });
+      expect(screen.getByRole("tab", { name: "Chrome browser" })).toBeInTheDocument();
+      expect(screen.queryByRole("tab", { name: "Docs" })).toBeNull();
+    });
+
+    it("closes a Chrome tab on the host and shows the one before it, as Browser pages do", () => {
+      renderChromeTabs();
+      fireEvent.click(railTab("docs.example.org"));
+
+      fireEvent.click(screen.getByRole("button", { name: "Close docs.example.org" }));
+
+      expect(closing()).toEqual(["t2"]);
+      expect(screen.queryByRole("tab", { name: "docs.example.org" })).toBeNull();
+      expect(railTab("Docs")).toHaveAttribute("aria-selected", "true");
+      expect(chromePane.props?.pickedTabId).toBe("t1");
+      // The host still lists it until Chrome closes it; once it doesn't, the close is done.
+      report(TABS, "t1");
+      expect(screen.queryByRole("tab", { name: "docs.example.org" })).toBeNull();
+      report([TABS[0], TABS[2]], "t1");
+      expect(closing()).toEqual([]);
+    });
+
+    it("closes the Chrome browser with its last Chrome tab once the host has", () => {
+      const { onRightRailTabChange } = renderChromeTabs([TABS[0]]);
+
+      fireEvent(railTab("Docs"), new MouseEvent("auxclick", { bubbles: true, button: 1 }));
+
+      // On screen, the pane stays to hear whether the host closed it.
+      expect(closing()).toEqual(["t1"]);
+      expect(screen.getByTestId("chrome-browser-pane-stub")).toBeInTheDocument();
+      const replacement = { id: "b1", title: "about:blank", url: "about:blank" };
+      report([replacement], "b1");
+
+      expect(screen.queryByTestId("chrome-browser-pane-stub")).toBeNull();
+      expect(onRightRailTabChange).toHaveBeenCalledWith("files");
+    });
+
+    it("brings the last Chrome tab back when the host can't close it", () => {
+      renderChromeTabs([TABS[0]]);
+
+      fireEvent.click(screen.getByRole("button", { name: "Close Docs" }));
+      report([TABS[0]], "t1", { failed: { action: "close_tab", tabId: "t1" } });
+
+      expect(railTab("Docs")).toHaveAttribute("aria-selected", "true");
+      expect(closing()).toEqual([]);
+      expect(screen.getByTestId("chrome-browser-pane-stub")).toBeInTheDocument();
+    });
+
+    it("closes the Chrome browser with its last Chrome tab at once when it isn't on screen", () => {
+      writeSessionWorkspaceState("conv_ws", {
+        chromeBrowserOpen: true,
+        chromeBrowserTabs: [TABS[0]],
+      });
+      renderWorkspace({ showChromeBrowser: true, rightRailTab: "files" });
+
+      fireEvent.click(screen.getByRole("button", { name: "Close Docs" }));
+
+      expect(screen.queryByRole("tab", { name: "Docs" })).toBeNull();
+      expect(screen.queryByRole("tab", { name: "Chrome browser" })).toBeNull();
+      // The close waits for the host the next time the Chrome browser opens.
+      expect(closing()).toEqual(["t1"]);
+    });
+
+    it("closes every Chrome tab with Close all tabs, and the others with Close other tabs", async () => {
+      renderChromeTabs();
+
+      fireEvent.contextMenu(screen.getByTitle("New tab"));
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Close other tabs" }));
+      expect(closing()).toEqual(["t1", "t2"]);
+      expect(railTab("New tab")).toHaveAttribute("aria-selected", "true");
+
+      fireEvent.contextMenu(screen.getByTitle("New tab"));
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Close all tabs" }));
+      expect(closing()).toEqual(["t1", "t2", "t3"]);
+      report([{ id: "b1", title: "about:blank", url: "about:blank" }], "b1");
+      expect(screen.queryByTestId("chrome-browser-pane-stub")).toBeNull();
+    });
+
+    it("shows a new Chrome tab from Open new in the rail until the host opens it", async () => {
+      renderChromeTabs();
+      await openNewChromeBrowser();
+      await openNewChromeBrowser();
+
+      // Asked twice before the host answered: one new tab.
+      const asked = takeChromeBrowserNewTabs("conv_ws");
+      expect(asked).toEqual([{ requestId: expect.any(String) }]);
+      const tabs = screen.getAllByRole("tab", { name: "New tab" });
+      expect(tabs).toHaveLength(2);
+      expect(tabs[1]).toHaveAttribute("aria-selected", "true");
+      expect(railTab("Docs")).toHaveAttribute("aria-selected", "false");
+
+      // Picked away and back while it opens, it is still the tab shown once it does.
+      fireEvent.click(railTab("Docs"));
+      expect(railTab("Docs")).toHaveAttribute("aria-selected", "true");
+      fireEvent.click(screen.getAllByRole("tab", { name: "New tab" })[1]);
+      expect(screen.getAllByRole("tab", { name: "New tab" })[1]).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
+      expect(chromePane.props?.pickedTabId).toBeNull();
+
+      const opened = { id: "t4", title: "", url: "about:blank" };
+      report([...TABS, opened], "t1", { opened: { [asked[0].requestId]: "t4" } });
+      expect(screen.getAllByRole("tab", { name: "New tab" })).toHaveLength(2);
+      expect(screen.getAllByRole("tab", { name: "New tab" })[1]).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
+      // Opened behind the tab the host shows: the pane is asked to switch to it.
+      expect(chromePane.props?.pickedTabId).toBe("t4");
+    });
+
+    it("takes a new tab the host can't open off the rail", async () => {
+      renderChromeTabs();
+      fireEvent.pointerDown(screen.getByRole("button", { name: "Open new" }), { button: 0 });
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Chrome browser" }));
+      expect(screen.getAllByRole("tab", { name: "New tab" })).toHaveLength(2);
+
+      act(() => chromePane.props?.onNewTabsDropped?.());
+
+      expect(screen.getAllByRole("tab", { name: "New tab" })).toHaveLength(1);
+      expect(railTab("Docs")).toHaveAttribute("aria-selected", "true");
+    });
+
+    it("lists Chrome tabs in the panel picker", async () => {
+      renderChromeTabs();
+
+      fireEvent.pointerDown(screen.getByRole("button", { name: "Select panel" }), { button: 0 });
+      fireEvent.click(await screen.findByRole("menuitem", { name: /docs\.example\.org/ }));
+
+      expect(chromePane.props?.pickedTabId).toBe("t2");
+      expect(railTab("docs.example.org")).toHaveAttribute("aria-selected", "true");
+    });
+  });
+
+  describe("links with Chrome browser as the default browser", () => {
+    beforeEach(() => offerChromeBrowserToLinks());
+    afterEach(() => {
+      cachedInfo.value = null;
+      takeChromeBrowserLink("conv_ws");
+    });
+
+    it.each([false, true])(
+      "opens a link in the session's Chrome browser tab (saved Chrome tabs: %s)",
+      async (savedTabs) => {
+        // The pane opens it, with its deadline and fallbacks, even when the rail lists tabs.
+        if (savedTabs) {
+          writeSessionWorkspaceState("conv_ws", {
+            chromeBrowserOpen: true,
+            chromeBrowserTabs: [{ id: "t1", title: "Docs", url: "https://docs.example.org/" }],
+          });
+        }
+        const { onRightRailTabChange } = renderWorkspace({ showChromeBrowser: true });
+
+        let taken = false;
+        act(() => {
+          taken = openLinkInChromeBrowser("conv_ws", "https://wiki.example.com/page");
+        });
+
+        expect(taken).toBe(true);
+        expect(onRightRailTabChange).toHaveBeenCalledWith("chrome-browser");
+        const railTab = savedTabs ? "Docs" : "Chrome browser";
+        expect(await screen.findByRole("tab", { name: railTab })).toBeInTheDocument();
+        expect(takeChromeBrowserLink("conv_ws")).toBe("https://wiki.example.com/page");
+        expect(takeChromeBrowserNewTabs("conv_ws")).toEqual([]);
+      },
+    );
+
+    it("leaves a link to another browser where the viewer can't have the tab", () => {
+      isSessionOwnerMock.mockReturnValue(false);
+      renderWorkspace({ showChromeBrowser: true, permissionLevel: 1 });
+      expect(openLinkInChromeBrowser("conv_ws", "https://wiki.example.com/page")).toBe(false);
+      cleanup();
+
+      // Nor can an admin without the owner grant, or anyone while ownership loads.
+      for (const sessionOwner of [false, null]) {
+        isSessionOwnerMock.mockReturnValue(sessionOwner);
+        renderWorkspace({ showChromeBrowser: true, permissionLevel: 4 });
+        expect(openLinkInChromeBrowser("conv_ws", "https://wiki.example.com/page")).toBe(false);
+        cleanup();
+      }
+      isSessionOwnerMock.mockReturnValue(true);
+
+      renderWorkspace({ showChromeBrowser: false });
+      expect(openLinkInChromeBrowser("conv_ws", "https://wiki.example.com/page")).toBe(false);
+    });
+  });
+
+  it.each([
+    { viewer: "a reader", permissionLevel: 1, sessionOwner: false },
+    { viewer: "an admin without the owner grant", permissionLevel: 4, sessionOwner: false },
+    { viewer: "an admin whose ownership is loading", permissionLevel: 4, sessionOwner: null },
+    { viewer: "a viewer whose access is loading", permissionLevel: null, sessionOwner: null },
+  ])("offers $viewer no Chrome browser entry or tab", async ({ permissionLevel, sessionOwner }) => {
+    isSessionOwnerMock.mockReturnValue(sessionOwner);
+    declaresShell();
+    writeSessionWorkspaceState("conv_ws", { chromeBrowserOpen: true });
+    renderWorkspace({
+      showChromeBrowser: true,
+      rightRailTab: "chrome-browser",
+      permissionLevel,
+    });
+
+    expect(screen.queryByRole("tab", { name: "Chrome browser" })).toBeNull();
+    expect(screen.queryByTestId("chrome-browser-pane-stub")).toBeNull();
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Open new" }), { button: 0 });
+    await screen.findByRole("menuitem", { name: /shell \(zsh\)/i });
+    expect(screen.queryByRole("menuitem", { name: "Chrome browser" })).toBeNull();
   });
 
   it("shows the Shell shortcut, and no Browser chord without the desktop menu's ⌘T", async () => {
@@ -2123,6 +2678,163 @@ describe("WorkspacePanel side chat start", () => {
       });
     }
   });
+
+  it.each([
+    ["new child", false, undefined, "pending", true, "Enter"],
+    ["existing unnamed child", false, null, "pending", false, "Enter"],
+    ["existing named child in drawer", true, "Saved", "pending", true, "Enter"],
+    ["cancel with named child", false, "Saved", "pending", false, "Escape"],
+    ["cancel with unnamed child in drawer", true, null, "pending", true, "Escape"],
+    ["existing destination editor", false, "Saved", "destination", false, "Enter"],
+    ["existing destination editor in drawer", true, null, "destination", false, "Escape"],
+    ["untouched pending editor Enter", false, "Saved", "pending", false, "Enter", "untouched"],
+    ["untouched pending editor blur", false, "Saved", "pending", false, "blur", "untouched"],
+    [
+      "remote destination rename untouched",
+      false,
+      "Saved",
+      "destination",
+      false,
+      "Enter",
+      "remote",
+    ],
+    [
+      "remote destination rename edited",
+      false,
+      "Saved",
+      "destination",
+      false,
+      "Enter",
+      "remote edited",
+    ],
+  ] as const)(
+    "keeps a name being typed while the pending tab's child is created (%s)",
+    async (
+      _scenario,
+      mobile,
+      destinationName,
+      editor,
+      selected,
+      finish,
+      edit: "typed" | "untouched" | "remote" | "remote edited" = "typed",
+    ) => {
+      vi.spyOn(identity, "getCurrentUserId").mockReturnValue("user_a");
+      isMobileMock.mockReturnValue(mobile);
+      const previousHarness = useChatStore.getState().sessionHarness;
+      useChatStore.setState({
+        sessionHarness: "openai-agents",
+        sideChatComposers: { "pending:one": { text: "question", files: [] } },
+        sideChatDrafts: {},
+      });
+      // Hold only the fork's HTTP response; creation and runner binding stay real.
+      let finishCreate = (_response: Response) => {};
+      const forkResponse = new Promise<Response>((resolve) => {
+        finishCreate = resolve;
+      });
+      const child = { id: "conv_fork", agent_id: "agent", status: "idle", created_at: 0 };
+      const requests = vi
+        .spyOn(identity, "authenticatedFetch")
+        .mockImplementation(async (url, init) => {
+          if (url === "/v1/sessions/conv_ws/fork") return forkResponse;
+          if (url === "/v1/sessions/conv_ws")
+            return new Response(
+              JSON.stringify({
+                id: "conv_ws",
+                agent_id: "agent",
+                status: "idle",
+                created_at: 0,
+                runner_id: "runner_parent",
+                runner_online: true,
+                side_chat_allowed: true,
+              }),
+            );
+          if (url === "/v1/sessions/conv_fork" && init?.method === "PATCH") {
+            return new Response(JSON.stringify({ ...child, runner_id: "runner_parent" }));
+          }
+          if (String(url).includes("/side_chats?"))
+            return new Response(JSON.stringify({ data: [] }));
+          throw new Error(`Unexpected request: ${String(url)}`);
+        });
+      try {
+        writeSessionWorkspaceState("conv_ws", {
+          openSideChats: ["pending:one"],
+          selectedSideChatId: "pending:one",
+        });
+        renderWorkspace({ rightRailTab: "sidechat", mobileSideChatsOpen: true });
+        const surface = mobile
+          ? screen.getByTestId("side-chats-panel-drawer")
+          : screen.getByRole("complementary", { name: "Workspace" });
+        fireEvent.click(screen.getByRole("button", { name: "Start side chat" }));
+        await waitFor(() =>
+          expect(requests).toHaveBeenCalledWith("/v1/sessions/conv_ws/fork", expect.anything()),
+        );
+        if (destinationName !== undefined) {
+          // Another window discovers the child; a local selection absorbs its stored tab.
+          writeSessionWorkspaceState("conv_ws", {
+            openSideChats: ["pending:one", "conv_fork"],
+            selectedSideChatId: "pending:one",
+          });
+          if (destinationName !== null)
+            saveSideChatNames("user_a", "conv_ws", { conv_fork: destinationName });
+          fireEvent.click(within(surface).getByRole("tab", { name: "Side chat 1" }));
+          if (!selected)
+            fireEvent.click(
+              within(surface).getByRole("tab", { name: destinationName ?? "Side chat 2" }),
+            );
+        }
+        const editingLabel =
+          editor === "pending" ? "Side chat 1" : (destinationName ?? "Side chat 2");
+        const editingTab = within(surface).getByRole("tab", { name: editingLabel });
+        if (!mobile && !selected) {
+          fireEvent.contextMenu(editingTab);
+          fireEvent.click(await screen.findByRole("menuitem", { name: "Rename" }));
+        } else {
+          fireEvent.doubleClick(editingTab);
+        }
+        const input = within(surface).getByRole("textbox", { name: "Side chat name" });
+        await waitFor(() => expect(input).toHaveFocus());
+        const edited = edit === "typed" || edit === "remote edited";
+        if (edited) fireEvent.change(input, { target: { value: "Half typed" } });
+        if (!selected)
+          expect(readSessionWorkspaceState("conv_ws").selectedSideChatId).toBe("conv_fork");
+        const savedName = edit.startsWith("remote") ? "Renamed elsewhere" : destinationName;
+        if (edit.startsWith("remote")) {
+          saveSideChatNames("user_a", "conv_ws", { conv_fork: "Renamed elsewhere" });
+        }
+
+        await act(async () => finishCreate(new Response(JSON.stringify(child))));
+        await waitFor(() =>
+          expect(readSessionWorkspaceState("conv_ws").openSideChats).toEqual(["conv_fork"]),
+        );
+        expect(within(surface).getByRole("textbox", { name: "Side chat name" })).toBe(input);
+        expect(input).toHaveValue(edited ? "Half typed" : editingLabel);
+        expect(input).toHaveFocus();
+        const savedNames = savedName ? { conv_fork: savedName } : {};
+        expect(readSideChatNames("user_a", "conv_ws")).toEqual(savedNames);
+        if (finish === "blur") {
+          const control = within(surface).getByRole("button", { name: "Full screen" });
+          await userEvent.setup().click(control);
+          await waitFor(() => expect(control).toHaveFocus());
+        } else {
+          fireEvent.keyDown(input, { key: finish });
+        }
+        const committed = finish !== "Escape" && edited;
+        const label = committed ? "Half typed" : (savedName ?? "Side chat 1");
+        const tab = within(surface).getByRole("tab", { name: label });
+        if (finish !== "blur") await waitFor(() => expect(tab).toHaveFocus());
+        expect(readSideChatNames("user_a", "conv_ws")).toEqual(
+          committed ? { conv_fork: "Half typed" } : savedNames,
+        );
+      } finally {
+        requests.mockRestore();
+        useChatStore.setState({
+          sessionHarness: previousHarness,
+          sideChatComposers: {},
+          sideChatDrafts: {},
+        });
+      }
+    },
+  );
 });
 
 describe("WorkspacePanel mobile side chats", () => {
@@ -2225,6 +2937,73 @@ describe("WorkspacePanel mobile side chats", () => {
     }
   });
 
+  it.each(["rail double-click", "drawer button"])("renames a side chat tab (%s)", async (entry) => {
+    vi.spyOn(identity, "getCurrentUserId").mockReturnValue("user_a");
+    const mobile = entry.startsWith("drawer");
+    isMobileMock.mockReturnValue(mobile);
+    openTabs();
+    renderWorkspace({ rightRailTab: "sidechat", mobileSideChatsOpen: true });
+    const surface = mobile
+      ? screen.getByTestId("side-chats-panel-drawer")
+      : screen.getByRole("complementary", { name: "Workspace" });
+    const startRename = async (name: string) => {
+      const tab = within(surface).getByRole("tab", { name });
+      if (entry === "drawer button") {
+        fireEvent.click(within(surface).getByRole("button", { name: `Rename ${name}` }));
+      } else {
+        fireEvent.doubleClick(tab);
+      }
+      return within(surface).findByRole("textbox", { name: "Side chat name" });
+    };
+
+    const input = await startRename("Side chat 2");
+    await waitFor(() => expect(input).toHaveFocus());
+    fireEvent.change(input, { target: { value: "Auth bug" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    // The other tab keeps its number; the name is saved for this account only.
+    const renamed = within(surface).getByRole("tab", { name: "Auth bug" });
+    await waitFor(() => expect(renamed).toHaveFocus());
+    expect(within(surface).getByRole("tab", { name: "Side chat 1" })).toBeInTheDocument();
+    expect(readSideChatNames("user_a", "conv_ws")).toEqual({ conv_side_b: "Auth bug" });
+    expect(readSessionWorkspaceState("conv_ws")).not.toHaveProperty("sideChatNames");
+
+    // Escape leaves the name unchanged and returns to the tab.
+    const again = await startRename("Auth bug");
+    fireEvent.change(again, { target: { value: "Discarded" } });
+    fireEvent.keyDown(again, { key: "Escape" });
+    const tab = within(surface).getByRole("tab", { name: "Auth bug" });
+    await waitFor(() => expect(tab).toHaveFocus());
+    if (entry === "rail double-click") {
+      const blurred = await startRename("Auth bug");
+      fireEvent.change(blurred, { target: { value: "Saved on blur" } });
+      const control = within(surface).getByRole("button", { name: "Full screen" });
+      await userEvent.setup().click(control);
+      expect(within(surface).getByRole("tab", { name: "Saved on blur" })).toBeInTheDocument();
+      expect(readSideChatNames("user_a", "conv_ws")).toEqual({ conv_side_b: "Saved on blur" });
+      await waitFor(() => expect(control).toHaveFocus());
+    }
+  });
+
+  it("gates rename until identity resolves and cancels it when the account changes", () => {
+    const userId = vi.spyOn(identity, "getCurrentUserId").mockReturnValue(null);
+    openTabs();
+    const { rerender } = renderWorkspace({ rightRailTab: "sidechat" });
+    fireEvent.doubleClick(screen.getByRole("tab", { name: "Side chat 2" }));
+    expect(screen.queryByRole("textbox", { name: "Side chat name" })).toBeNull();
+    userId.mockReturnValue("user_a");
+    rerender({});
+    fireEvent.doubleClick(screen.getByRole("tab", { name: "Side chat 2" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Side chat name" }), {
+      target: { value: "Private draft" },
+    });
+    userId.mockReturnValue("user_b");
+    rerender({});
+    expect(screen.queryByRole("textbox", { name: "Side chat name" })).toBeNull();
+    expect(screen.getByRole("tab", { name: "Side chat 2" })).toBeInTheDocument();
+    expect(readSideChatNames("user_b", "conv_ws")).toEqual({});
+  });
+
   it("shows the selected side chat in the drawer, not the hidden rail", () => {
     isMobileMock.mockReturnValue(true);
     openTabs();
@@ -2280,6 +3059,58 @@ describe("WorkspacePanel mobile side chats", () => {
 
     expect(screen.queryByTestId("side-chats-panel-drawer")).toBeNull();
     expect(screen.getByTestId("side-chat-pane-stub")).toHaveTextContent("conv_side_b");
+  });
+});
+
+describe("WorkspacePanel side chat view mode", () => {
+  const agentTerminal = {
+    id: "terminal_claude_main",
+    name: "main",
+    session: "claude",
+    running: true,
+  };
+  beforeEach(() => {
+    writeSessionWorkspaceState("conv_ws", {
+      openSideChats: ["conv_side"],
+      selectedSideChatId: "conv_side",
+    });
+    useTerminalsMock.mockImplementation((sessionId) => ({
+      terminals: sessionId === "conv_side" ? [agentTerminal] : [],
+      isLoading: false,
+      error: null,
+    }));
+  });
+
+  it("shows the side chat's own terminal while the main session is in Terminal view", async () => {
+    const { rerender } = renderWorkspace({ rightRailTab: "sidechat", mainView: "terminal" });
+
+    expect(await screen.findByTestId("terminal-view-stub")).toHaveTextContent(
+      "terminal_claude_main",
+    );
+    // The chat stays mounted behind the terminal so its drafts and queue survive.
+    const chat = screen.getByTestId("side-chat-pane-stub").parentElement!;
+    expect(chat).toHaveClass("hidden");
+    expect(chat).toHaveAttribute("inert");
+
+    rerender({ mainView: "chat" });
+    expect(screen.queryByTestId("terminal-view-stub")).toBeNull();
+    expect(screen.getByTestId("side-chat-pane-stub").parentElement).not.toHaveClass("hidden");
+    expect(screen.getByTestId("side-chat-pane-stub").parentElement).not.toHaveAttribute("inert");
+  });
+
+  it.each([
+    ["the main session is not terminal-first", undefined, "conv_side"],
+    ["the side chat has no agent terminal", "terminal" as const, "conv_other_side"],
+  ])("keeps the chat when %s", (_case, mainView, childId) => {
+    writeSessionWorkspaceState("conv_ws", {
+      openSideChats: [childId],
+      selectedSideChatId: childId,
+    });
+    renderWorkspace({ rightRailTab: "sidechat", mainView });
+
+    expect(screen.getByTestId("side-chat-pane-stub")).toHaveTextContent(childId);
+    expect(screen.getByTestId("side-chat-pane-stub").parentElement).not.toHaveClass("hidden");
+    expect(screen.queryByTestId("terminal-view-stub")).toBeNull();
   });
 });
 
@@ -2867,6 +3698,30 @@ describe("WorkspacePanel desktop menu commands", () => {
     expect(onHide).not.toHaveBeenCalled();
   });
 
+  it("opens the Chrome browser tab for New Browser Tab when it is the default browser", () => {
+    writeDefaultBrowser("chrome");
+    offerChromeBrowserToLinks();
+    try {
+      const { onRightRailTabChange } = renderWorkspace({
+        showBrowserTab: true,
+        showChromeBrowser: true,
+      });
+      act(() => sendCommand({ command: "new-browser-tab", browserViewId: null }));
+      expect(onRightRailTabChange).toHaveBeenCalledWith("chrome-browser");
+      expect(onRightRailTabChange).not.toHaveBeenCalledWith("browser");
+      // The first opens the Chrome browser on the host's own tabs.
+      expect(takeChromeBrowserNewTabs("conv_ws")).toEqual([]);
+
+      // Pressed again, it asks for a new tab, shown in the rail meanwhile.
+      act(() => sendCommand({ command: "new-browser-tab", browserViewId: null }));
+      expect(takeChromeBrowserNewTabs("conv_ws")).toEqual([{ requestId: expect.any(String) }]);
+      expect(screen.getByRole("tab", { name: "New tab" })).toBeInTheDocument();
+    } finally {
+      cachedInfo.value = null;
+      localStorage.clear();
+    }
+  });
+
   it("opens New Browser Tab over an open file only once its viewer allows it", () => {
     const allowLeaving: (() => void)[] = [];
     const fileGuard = vi.fn<FileNavigationGuard>((_path, _options, commit) => {
@@ -3176,6 +4031,221 @@ describe("WorkspacePanel desktop menu commands", () => {
     sendCommand({ command: "new-browser-tab", browserViewId: null });
     expect(onRightRailTabChange).toHaveBeenCalledWith("browser");
     expect(onReveal).toHaveBeenCalled();
+  });
+
+  describe("with Chrome tabs in the rail", () => {
+    const TABS = [
+      { id: "t1", title: "Docs", url: "https://example.com/docs" },
+      { id: "t2", title: "Guide", url: "https://example.org/guide" },
+    ];
+    beforeEach(() => {
+      vi.mocked(toast.error).mockClear();
+      writeSessionWorkspaceState("conv_ws", { chromeBrowserOpen: true, chromeBrowserTabs: TABS });
+    });
+    afterEach(() => {
+      cachedInfo.value = null;
+      writeDefaultBrowser("system");
+    });
+    const closing = () => readSessionWorkspaceState("conv_ws").closingChromeBrowserTabs ?? [];
+
+    describe("while Draw is open on the Chrome tab on screen", () => {
+      const drawOn = () => act(() => openTool(chromeBrowserDesignTabId("conv_ws"), "draw"));
+      afterEach(() => resetDesignTools());
+
+      it("doesn't switch, close or open Chrome tabs from the rail, menus or commands", async () => {
+        writeDefaultBrowser("chrome");
+        offerChromeBrowserToLinks();
+        renderWorkspace({ showChromeBrowser: true, rightRailTab: "chrome-browser" });
+        drawOn();
+
+        // Another Chrome tab can't be picked, and none can be closed.
+        expect(screen.getByRole("tab", { name: "Guide" })).toBeDisabled();
+        fireEvent.click(screen.getByRole("tab", { name: "Guide" }));
+        expect(screen.getByRole("tab", { name: "Docs" })).toHaveAttribute("aria-selected", "true");
+        expect(screen.getByRole("button", { name: "Close Docs" })).toBeDisabled();
+        fireEvent.mouseUp(screen.getByRole("tab", { name: "Guide" }), { button: 1 });
+        fireEvent(
+          screen.getByRole("tab", { name: "Guide" }),
+          new MouseEvent("auxclick", { bubbles: true, button: 1 }),
+        );
+        focusRail();
+        act(() => close());
+        act(() => sendCommand({ command: "next-tab", browserViewId: null }));
+        act(() => sendCommand({ command: "new-browser-tab", browserViewId: null }));
+        expect(closing()).toEqual([]);
+        expect(chromePane.props?.pickedTabId ?? null).toBeNull();
+        expect(takeChromeBrowserNewTabs("conv_ws")).toEqual([]);
+        // Open new keeps the item, unusable for now.
+        fireEvent.pointerDown(screen.getByRole("button", { name: "Open new" }), { button: 0 });
+        expect(await screen.findByRole("menuitem", { name: "Chrome browser" })).toHaveAttribute(
+          "aria-disabled",
+          "true",
+        );
+        fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+
+        // Once Draw closes, the rail picks Chrome tabs again.
+        act(() => closeTool(chromeBrowserDesignTabId("conv_ws")));
+        fireEvent.click(screen.getByRole("tab", { name: "Guide" }));
+        expect(chromePane.props?.pickedTabId).toBe("t2");
+        expect(screen.getByRole("tab", { name: "Guide" })).toHaveAttribute("aria-selected", "true");
+      });
+
+      it("keeps a closed Chrome tab to reopen once Draw closes", () => {
+        renderWorkspace({ showChromeBrowser: true, rightRailTab: "chrome-browser" });
+        fireEvent.click(screen.getByRole("button", { name: "Close Guide" }));
+        drawOn();
+
+        act(() => sendCommand({ command: "reopen-closed-tab", browserViewId: null }));
+        expect(takeChromeBrowserNewTabs("conv_ws")).toEqual([]);
+
+        act(() => closeTool(chromeBrowserDesignTabId("conv_ws")));
+        act(() => sendCommand({ command: "reopen-closed-tab", browserViewId: null }));
+        expect(takeChromeBrowserNewTabs("conv_ws")).toEqual([
+          { url: "https://example.org/guide", requestId: expect.any(String) },
+        ]);
+      });
+    });
+
+    it("closes the Chrome tab on screen for Close", () => {
+      renderWorkspace({ showChromeBrowser: true, rightRailTab: "chrome-browser" });
+      fireEvent.click(screen.getByRole("tab", { name: "Guide" }));
+      focusRail();
+
+      act(() => close());
+
+      expect(closing()).toEqual(["t2"]);
+      expect(screen.getByRole("tab", { name: "Docs" })).toHaveAttribute("aria-selected", "true");
+    });
+
+    it("steps between Chrome tabs and reopens a closed one at its page", () => {
+      renderWorkspace({ showChromeBrowser: true, rightRailTab: "chrome-browser" });
+
+      act(() => sendCommand({ command: "next-tab", browserViewId: null }));
+      expect(chromePane.props?.pickedTabId).toBe("t2");
+      expect(screen.getByRole("tab", { name: "Guide" })).toHaveAttribute("aria-selected", "true");
+      act(() => sendCommand({ command: "previous-tab", browserViewId: null }));
+      expect(chromePane.props?.pickedTabId).toBe("t1");
+      expect(screen.getByRole("tab", { name: "Docs" })).toHaveAttribute("aria-selected", "true");
+      act(() => sendCommand({ command: "next-tab", browserViewId: null }));
+
+      fireEvent.click(screen.getByRole("button", { name: "Close Guide" }));
+      act(() => sendCommand({ command: "reopen-closed-tab", browserViewId: null }));
+      expect(takeChromeBrowserNewTabs("conv_ws")).toEqual([
+        { url: "https://example.org/guide", requestId: expect.any(String) },
+      ]);
+      expect(screen.getByRole("tab", { name: "New tab" })).toBeInTheDocument();
+    });
+
+    it("finishes a reopen started before switching to another session and back", () => {
+      writeSessionWorkspaceState("conv_switch", {
+        chromeBrowserOpen: true,
+        chromeBrowserTabs: TABS,
+      });
+      const { rerender } = renderWorkspace({
+        conversationId: "conv_switch",
+        showChromeBrowser: true,
+        rightRailTab: "chrome-browser",
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Close Guide" }));
+      act(() => sendCommand({ command: "reopen-closed-tab", browserViewId: null }));
+      const asked = takeChromeBrowserNewTabs("conv_switch");
+      expect(asked).toEqual([{ url: "https://example.org/guide", requestId: expect.any(String) }]);
+
+      rerender({ conversationId: "conv_other" });
+      rerender({ conversationId: "conv_switch" });
+      // Still opening after the round trip, then settled by the host.
+      expect(screen.getByRole("tab", { name: "New tab" })).toBeInTheDocument();
+      const reopened = { id: "t9", title: "Guide", url: "https://example.org/guide" };
+      // The pane sends it, and the host then says it opened it.
+      act(() => chromePane.props?.onNewTabSent?.(asked[0].requestId));
+      expect(screen.getByRole("tab", { name: "New tab" })).toBeInTheDocument();
+      act(() =>
+        chromePane.props?.onTabsChange?.({
+          tabs: [TABS[0], reopened],
+          shownTabId: "t9",
+          tabControls: true,
+          firstOfConnection: false,
+          requests: { opened: { [asked[0].requestId]: "t9" }, failed: [] },
+        }),
+      );
+
+      expect(screen.getByRole("tab", { name: "Guide" })).toHaveAttribute("aria-selected", "true");
+      expect(toast.error).not.toHaveBeenCalled();
+      // The history entry went with it.
+      act(() => sendCommand({ command: "reopen-closed-tab", browserViewId: null }));
+      expect(takeChromeBrowserNewTabs("conv_switch")).toEqual([]);
+    });
+
+    it("leaves nothing to reopen for a close the host refused", () => {
+      // Its own session, so other tests' closed tabs stay out of its history.
+      writeSessionWorkspaceState("conv_refused", {
+        chromeBrowserOpen: true,
+        chromeBrowserTabs: TABS,
+      });
+      renderWorkspace({
+        conversationId: "conv_refused",
+        showChromeBrowser: true,
+        rightRailTab: "chrome-browser",
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Close Guide" }));
+      act(() =>
+        chromePane.props?.onTabsChange?.({
+          tabs: TABS,
+          shownTabId: "t1",
+          tabControls: true,
+          firstOfConnection: false,
+          requests: { opened: {}, failed: [] },
+          failed: { action: "close_tab", tabId: "t2" },
+        }),
+      );
+      expect(screen.getByRole("tab", { name: "Guide" })).toBeInTheDocument();
+
+      act(() => sendCommand({ command: "reopen-closed-tab", browserViewId: null }));
+
+      expect(takeChromeBrowserNewTabs("conv_refused")).toEqual([]);
+    });
+
+    it("keeps a closed Chrome tab reopenable until the host opens it again", () => {
+      // Its own session, so other tests' closed tabs stay out of its history.
+      writeSessionWorkspaceState("conv_reopen", {
+        chromeBrowserOpen: true,
+        chromeBrowserTabs: TABS,
+      });
+      renderWorkspace({
+        conversationId: "conv_reopen",
+        showChromeBrowser: true,
+        rightRailTab: "chrome-browser",
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Close Guide" }));
+      const reopen = () =>
+        act(() => sendCommand({ command: "reopen-closed-tab", browserViewId: null }));
+
+      reopen();
+      act(() => chromePane.props?.onNewTabsDropped?.());
+      expect(toast.error).toHaveBeenCalledWith("Couldn't reopen the Chrome tab.");
+
+      // Still in the history, so the next Reopen Closed Tab tries again, and succeeds.
+      takeChromeBrowserNewTabs("conv_reopen");
+      reopen();
+      const asked = takeChromeBrowserNewTabs("conv_reopen");
+      expect(asked).toEqual([{ url: "https://example.org/guide", requestId: expect.any(String) }]);
+      const reopened = { id: "t9", title: "Guide", url: "https://example.org/guide" };
+      // The pane sends it, and the host then says it opened it.
+      act(() => chromePane.props?.onNewTabSent?.(asked[0].requestId));
+      expect(screen.getByRole("tab", { name: "New tab" })).toBeInTheDocument();
+      act(() =>
+        chromePane.props?.onTabsChange?.({
+          tabs: [TABS[0], reopened],
+          shownTabId: "t9",
+          tabControls: true,
+          firstOfConnection: false,
+          requests: { opened: { [asked[0].requestId]: "t9" }, failed: [] },
+        }),
+      );
+      expect(screen.getByRole("tab", { name: "Guide" })).toHaveAttribute("aria-selected", "true");
+      reopen();
+      expect(takeChromeBrowserNewTabs("conv_reopen")).toEqual([]);
+    });
   });
 
   it("steps through the tabs in strip order, wrapping at either end, and shows the rail", () => {

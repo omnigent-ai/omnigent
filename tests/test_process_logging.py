@@ -42,6 +42,7 @@ from omnigent.process_logging import (
     process_log_dir_reference,
     process_log_reference,
     redact_log_text,
+    redact_log_text_with_hits,
     terminal_stream_handler,
     terminal_supports_color,
 )
@@ -661,24 +662,83 @@ def test_redact_log_text_filters_labeled_and_unlabeled_token_shapes(
     workspace_pat = "dapi" + "Test1234567890"
 
     samples = (
-        (f"Authorization: Bearer {labeled}", labeled),
-        (f'headers={{"token": "{labeled}"}}', labeled),
-        ("bearer abc:def", "abc:def"),
-        ("password=;supersecret", ";supersecret"),
-        ("password=p@ss,word", "p@ss,word"),
-        ('{"password":"p@ss,word"}', "p@ss,word"),
-        (f"response contained {opaque}", opaque),
-        (f"session credential {jwt}", jwt),
-        (f"provider key {provider_key}", provider_key),
-        (f"workspace PAT {workspace_pat}", workspace_pat),
+        (
+            f"Authorization: Bearer {labeled}",
+            labeled,
+            "Authorization: [REDACTED]",
+            ("authorization_header",),
+        ),
+        (
+            f'headers={{"token": "{labeled}"}}',
+            labeled,
+            'headers={"token": "[REDACTED]"}',
+            ("labeled_secret",),
+        ),
+        ("bearer abc:def", "abc:def", "bearer [REDACTED]", ("bearer_token",)),
+        ("password=;supersecret", ";supersecret", "password=[REDACTED]", ("labeled_secret",)),
+        ("password=p@ss,word", "p@ss,word", "password=[REDACTED]", ("labeled_secret",)),
+        (
+            '{"password":"p@ss,word"}',
+            "p@ss,word",
+            '{"password":"[REDACTED]"}',
+            ("labeled_secret",),
+        ),
+        (
+            f"response contained {opaque}",
+            opaque,
+            "response contained [REDACTED]",
+            ("long_mixed_string",),
+        ),
+        (f"session credential {jwt}", jwt, "session credential [REDACTED]", ("jwt",)),
+        (f"provider key {provider_key}", provider_key, "provider key [REDACTED]", ("sk_api_key",)),
+        (
+            f"workspace PAT {workspace_pat}",
+            workspace_pat,
+            "workspace PAT [REDACTED]",
+            ("databricks_token",),
+        ),
+        (
+            'password=;supersecret and token: "x y"',
+            ";supersecret",
+            'password=[REDACTED] and token: "[REDACTED]"',
+            ("labeled_secret",),
+        ),
+        (
+            f"key {provider_key} and {workspace_pat}",
+            provider_key,
+            "key [REDACTED] and [REDACTED]",
+            ("sk_api_key", "databricks_token"),
+        ),
+        (
+            "gh" + "p_" + "A" * 20 + " xo" + "xb-" + "1234567890-abc",
+            "A" * 20,
+            "[REDACTED] [REDACTED]",
+            ("github_token", "slack_token"),
+        ),
+        ("AI" + "za" + "B" * 24, "B" * 24, "[REDACTED]", ("google_api_key",)),
+        # Matching an earlier redaction leaves it unchanged and adds no hit.
+        (
+            "Bearer token=abc and Authorization: [REDACTED] already",
+            "abc",
+            "Bearer [REDACTED] and Authorization: [REDACTED] already",
+            ("labeled_secret", "bearer_token"),
+        ),
     )
 
-    for sample, secret in samples:
+    for sample, secret, expected, rules in samples:
         redacted = redact_log_text(
             sample, include_whitespace_credentials=include_whitespace_credentials
         )
-        assert "[REDACTED]" in redacted
+        assert redacted == expected
         assert secret not in redacted
+        assert redact_log_text_with_hits(
+            sample, include_whitespace_credentials=include_whitespace_credentials
+        ) == (expected, rules)
+        assert redact_log_text_with_hits(
+            sample,
+            include_whitespace_credentials=include_whitespace_credentials,
+            hit_prefix_chars=10_000,
+        ) == (expected, rules)
         assert (
             redact_log_text(
                 redacted, include_whitespace_credentials=include_whitespace_credentials
@@ -691,6 +751,7 @@ def test_redact_log_text_filters_labeled_and_unlabeled_token_shapes(
     "message",
     [
         "auth token invalidation failed",
+        "refresh token rotation failed",
         "password rotation failed",
         "client secret validation pending",
         "db-credential resolver unavailable",
@@ -700,6 +761,7 @@ def test_redact_log_text_filters_labeled_and_unlabeled_token_shapes(
 def test_default_app_logs_skip_whitespace_credential_matching(message: str) -> None:
     """Application logs keep prose while still redacting explicit secret assignments."""
     assert redact_log_text(message) == message
+    assert redact_log_text_with_hits(message) == (message, ())
     raw = f"{message}; password=synthetic-assigned-value"
     expected = f"{message}; password=[REDACTED]"
     record = logging.LogRecord("omnigent.example", logging.ERROR, __file__, 1, "%s", (raw,), None)
@@ -712,6 +774,15 @@ def test_default_app_logs_skip_whitespace_credential_matching(message: str) -> N
     assert row["message"] == expected
     assert row["stack_trace"] == f"ValueError: {expected}"
     assert row["attributes"] == {"detail": expected}
+
+
+def test_redact_log_text_with_hits_names_the_whitespace_rule_only_when_asked() -> None:
+    text = "DATABASE_PASSWORD synthetic-value"
+    assert redact_log_text_with_hits(text) == (text, ())
+    assert redact_log_text_with_hits(text, include_whitespace_credentials=True) == (
+        "DATABASE_PASSWORD [REDACTED]",
+        ("spaced_labeled_secret",),
+    )
 
 
 @pytest.mark.parametrize(
@@ -1316,6 +1387,9 @@ def test_log_once_respects_level_and_captures_exc_info(
 )
 def test_redact_log_text_strips_url_userinfo(text: str, expected: str) -> None:
     assert redact_log_text(text) == expected
+    rules = ("url_userinfo",) if text != expected else ()
+    assert redact_log_text_with_hits(text) == (expected, rules)
+    assert redact_log_text_with_hits(text, hit_prefix_chars=10_000) == (expected, rules)
 
 
 def test_redact_log_text_handles_large_url_without_userinfo_in_linear_time() -> None:
@@ -1402,3 +1476,25 @@ def test_stdio_hardening_tolerates_reconfigure_failure(
     monkeypatch.setattr(sys, "stderr", _FakeStream("cp1252", raises=True))
 
     ensure_stdio_survives_unencodable_output()  # must not raise
+
+
+@pytest.mark.parametrize(
+    ("text", "limit", "rules"),
+    [
+        ("token=x " + "gh" + "p_" + "A" * 20, 6, ()),
+        ("token=x " + "gh" + "p_" + "A" * 20, 16, ("labeled_secret",)),
+        ("gh" + "p_" + "A" * 20 + " token=x", 11, ("github_token",)),
+        ("Bearer token=abc", 100, ("labeled_secret", "bearer_token")),
+        ('token="x"', 7, ()),
+        ('token="x"', 8, ("labeled_secret",)),
+        ("token='x'", 7, ()),
+        ("token='x'", 8, ("labeled_secret",)),
+        ("gh" + "p_" + "A" * 20 + " " + "a " * 141 + 'token="x"', 300, ("github_token",)),
+    ],
+)
+def test_redaction_prefix_hits_follow_the_final_output(
+    text: str, limit: int, rules: tuple[str, ...]
+) -> None:
+    redacted, found = redact_log_text_with_hits(text, hit_prefix_chars=limit)
+    assert redacted == redact_log_text(text)
+    assert found == rules

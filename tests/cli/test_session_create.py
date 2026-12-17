@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -20,6 +21,7 @@ from omnigent.native.native_coding_agents import CLAUDE_NATIVE_AGENT_NAME
 _BASE = "http://localhost:6767"
 _LOCAL_HOST = "host_local"
 _SESSION = "conv_worker"
+_BAN_DETAIL = "Execution is temporarily disabled by an administrator."
 
 
 @dataclass
@@ -47,6 +49,11 @@ class _FakeServer:
                 httpx.Response(200, json={"host_id": _LOCAL_HOST, "status": status})
                 for status in statuses
             ]
+        )
+
+    def info(self, body: dict) -> respx.Route:
+        return self.router.get(f"{_BASE}/v1/info").mock(
+            return_value=httpx.Response(200, json=body)
         )
 
     def project(self, config: dict) -> respx.Route:
@@ -187,6 +194,30 @@ def test_a_project_without_a_saved_workspace_works_in_the_current_directory(
     assert body["project_id"] == "proj_1"
 
 
+@pytest.mark.parametrize(
+    ("response", "exit_code"),
+    [
+        (httpx.Response(403, json={"detail": _BAN_DETAIL}), 77),
+        (httpx.Response(429, headers={"retry-after": "120"}, json={}), 75),
+    ],
+    ids=["banned", "rate-limited-past-budget"],
+)
+def test_a_rejected_project_read_keeps_the_rejection(
+    server: _FakeServer, response: httpx.Response, exit_code: int
+) -> None:
+    """A ban, or a limit too long to wait out, on the project read ends the create."""
+    from omnigent.server_rejection import ServerRejectionError
+
+    server.router.get(f"{_BASE}/v1/projects/proj_1").mock(return_value=response)
+    create = server.create()
+
+    result = _invoke(["--agent", "codex", "--project-id", "proj_1"], standalone_mode=False)
+
+    assert isinstance(result.exception, ServerRejectionError), result.output
+    assert result.exception.rejection.exit_code == exit_code
+    assert not create.called
+
+
 def test_another_host_takes_the_workspace_as_given(
     server: _FakeServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -215,6 +246,117 @@ def test_another_host_takes_the_workspace_as_given(
     )
     assert server.routed_host_ids == ["host_remote"]
     assert message.calls.last.request.headers["X-Routed-Host"] == "host_remote"
+
+
+def test_a_managed_session_saves_its_task_with_the_create(
+    server: _FakeServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _no_local_host(server_url: str | None) -> str:
+        raise AssertionError("a managed session must not start this machine's host")
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("omnigent.cli._ensure_backend", _no_local_host)
+    server.info({"request_managed_sandbox_host_id": True, "durable_initial_input": True})
+    create = server.create()
+    message = server.message()
+
+    result = _invoke(
+        [
+            *("--agent-id", "ag_custom", "--host-type", "managed", "--json"),
+            *("--sandbox-provider", "modal", "--title", "Fix login", "-m", "Go"),
+        ]
+    )
+
+    assert result.exit_code == 0, result.output
+    body = json.loads(create.calls.last.request.content)
+    sandbox_host = body.pop("host_id")
+    assert re.fullmatch(r"[0-9a-f]{32}", sandbox_host)
+    assert body == {
+        "host_type": "managed",
+        "sandbox_provider": "modal",
+        "agent_id": "ag_custom",
+        "title": "Fix login",
+        "initial_input": {
+            "type": "message",
+            "data": {"role": "user", "content": [{"type": "input_text", "text": "Go"}]},
+        },
+    }
+    assert create.calls.last.request.headers["X-Routed-Host"] == sandbox_host
+    assert not message.called
+    assert json.loads(result.stdout)["message_queued"] is True
+
+
+def test_a_managed_session_sends_its_repository_and_sandbox_host_id_as_given(
+    server: _FakeServer,
+) -> None:
+    sandbox_host = "0123456789abcdef0123456789abcdef"
+    repository = "https://github.com/org/repo#release-1.2"
+    server.info({"request_managed_sandbox_host_id": True})
+    create = server.create()
+    message = server.message()
+
+    result = _invoke(
+        [
+            *("--agent-id", "ag_custom", "--host-type", "managed"),
+            *("--host-id", sandbox_host, "--workspace", repository, "-m", "Go"),
+        ]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(create.calls.last.request.content) == {
+        "host_type": "managed",
+        "host_id": sandbox_host,
+        "agent_id": "ag_custom",
+        "workspace": repository,
+    }
+    assert create.calls.last.request.headers["X-Routed-Host"] == sandbox_host
+    assert message.calls.last.request.headers["X-Routed-Host"] == sandbox_host
+
+
+def test_a_server_that_cannot_take_a_sandbox_host_id_picks_its_own(
+    server: _FakeServer,
+) -> None:
+    server.info({})
+    create = server.create()
+
+    refused = _invoke(
+        [*("--agent-id", "ag_1", "--host-type", "managed"), *("--host-id", "0" * 32)]
+    )
+    assert refused.exit_code == 1
+    assert "does not accept --host-id for --host-type managed" in refused.stderr
+    assert not create.called
+
+    result = _invoke(["--agent-id", "ag_1", "--host-type", "managed"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(create.calls.last.request.content) == {
+        "host_type": "managed",
+        "agent_id": "ag_1",
+    }
+
+
+def test_a_managed_session_without_a_server_starts_a_local_one(
+    server: _FakeServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started: list[bool] = []
+
+    def _local_server() -> SimpleNamespace:
+        started.append(True)
+        return SimpleNamespace(url=_BASE)
+
+    def _no_local_host(server_url: str | None) -> str:
+        raise AssertionError("a managed session must not start this machine's host")
+
+    monkeypatch.setattr("omnigent.cli._resolve_attach_server", lambda server, configured: None)
+    monkeypatch.setattr("omnigent.cli.ensure_local_omnigent_server", _local_server)
+    monkeypatch.setattr("omnigent.cli._ensure_backend", _no_local_host)
+    server.info({})
+    create = server.create()
+
+    result = _invoke(["--agent-id", "ag_1", "--host-type", "managed"])
+
+    assert result.exit_code == 0, result.output
+    assert started == [True]
+    assert create.called
 
 
 def test_another_host_needs_a_server_to_reach_it(
@@ -248,6 +390,7 @@ def test_a_refused_create_reports_the_server_reason_and_sends_nothing(
         (202, {"queued": False, "denied": True}, "a policy denied its message"),
         (202, {"queued": False}, "did not queue its message"),
         (409, {"error": {"message": "Session is archived"}}, "Session is archived"),
+        (403, {"detail": _BAN_DETAIL}, _BAN_DETAIL),
     ],
 )
 def test_a_session_whose_task_was_not_queued_is_still_named(
@@ -277,6 +420,19 @@ def test_a_session_whose_task_was_not_queued_is_still_named(
             "--workspace must be an absolute path",
         ),
         (["--agent", "claude", "-m", "  "], "The first message is empty."),
+        (
+            ["--agent", "claude", "--sandbox-provider", "modal"],
+            "--sandbox-provider needs --host-type managed.",
+        ),
+        (["--agent", "claude", "--host-type", "cloud"], "Invalid value for '--host-type'"),
+        (
+            ["--agent", "claude", "--host-type", "managed", "--workspace", "."],
+            "--host-type managed takes a git repository URL as --workspace",
+        ),
+        (
+            ["--agent", "claude", "--host-type", "managed", "--host-id", "host_abc"],
+            "--host-id for --host-type managed must be 32 lowercase hex characters.",
+        ),
     ],
 )
 def test_bad_arguments_fail_before_contacting_the_server(

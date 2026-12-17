@@ -33,9 +33,9 @@ afterEach(() => {
 describe("GoToFilePreview", () => {
   it("shows the file under a header naming it and its folder", () => {
     file.result = { data: { content: "print('hi')\n", encoding: "utf-8" } };
-    render(<GoToFilePreview sessionId="conv" path="widgets/gadget.py" />);
+    render(<GoToFilePreview sessionId="conv" path="widgets/space.py" />);
     const preview = screen.getByTestId("go-to-file-preview");
-    expect(preview).toHaveTextContent("gadget.py");
+    expect(preview).toHaveTextContent("space.py");
     expect(preview).toHaveTextContent("widgets");
     expect(preview).toHaveTextContent("print('hi')");
     expect(preview).not.toHaveTextContent(/Line \d/);

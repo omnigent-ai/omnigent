@@ -1,3 +1,4 @@
+// @vitest-environment node
 // Authors as the list filters to them: one login per provider and host, the Author filter's
 // choices and what it keeps, and an author header's Filter.
 
@@ -60,8 +61,8 @@ describe("an author header's actions", () => {
     const bot = { provider: undefined, host: "github.com", login: "github-actions" };
     const { actions, action, filter } = actionsOf([alice("github.com"), bot]);
     expect(actions.map((candidate) => [candidate.label, candidate.paletteLabel])).toEqual([
-      ["Filter to @alice", "Filter Pull Requests to @alice"],
-      ["Filter to @github-actions", "Filter Pull Requests to @github-actions"],
+      ["Filter to @alice", "Filter pull requests to @alice"],
+      ["Filter to @github-actions", "Filter pull requests to @github-actions"],
     ]);
     action("Filter to @alice").run();
     expect(filter).toHaveBeenCalledWith(alice("github.com"));

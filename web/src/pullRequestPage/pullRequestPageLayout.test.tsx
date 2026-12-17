@@ -53,6 +53,16 @@ describe("the Changes placeholder while a pull request reads", () => {
     expect(column?.style.width).toBe("300px");
   });
 
+  it("draws its files column at the diff's right, where the loaded review docks its tree", () => {
+    resetRememberedPaneWidthForTesting(PULL_REQUEST_REVIEW_TREE_WIDTH);
+    installResizableWidth(1000);
+    const { container } = renderChangesPreview();
+    const column = container.querySelector<HTMLElement>("[data-diff-review-tree-column]")!;
+    const content = container.querySelector<HTMLElement>("[data-diff-review-content]")!;
+    expect(column.previousElementSibling).toBe(content);
+    expect(column).toHaveClass("border-l");
+  });
+
   it("leaves the room the review's toolbar took at this width, and its own height elsewhere", () => {
     // A narrow review whose toolbar wrapped to a second row.
     PULL_REQUEST_REVIEW_TOOLBAR_HEIGHTS.remember(320, 63);

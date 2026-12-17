@@ -8,7 +8,6 @@ import logging
 import ssl
 import sys
 import threading
-import time
 from collections.abc import AsyncIterator, Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -33,6 +32,11 @@ GHES_PR_URL = f"https://{GHES}/example-org/example-repo/pull/7"
 GHES_ASSET = f"https://{GHES}/user-attachments/assets/0f1e2d3c-aaaa"
 ASSET = "https://github.com/user-attachments/assets/0f1e2d3c-aaaa-bbbb-cccc-000000000001"
 SIGNED = "https://private-user-images.githubusercontent.com/1/2-x.png?jwt=eyJ.secret.sig"
+# Where github.com now redirects an attachment: its user-asset bucket, signed with S3 credentials.
+S3_SIGNED = (
+    "https://github-production-user-asset-6210df.s3.amazonaws.com/1/2-x.png"
+    "?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=secret"
+)
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
 JPEG = b"\xff\xd8\xff" + b"\x00" * 64
 GIF = b"GIF89a" + b"\x00" * 64
@@ -219,15 +223,22 @@ def test_a_fragment_is_dropped_before_the_check_and_never_fetched(fake: FakeGitH
 # Redirects and where the token goes.
 
 
-def test_the_token_goes_only_on_the_first_request_to_the_pr_host(fake: FakeGitHub) -> None:
-    transport = Transport(_redirect(SIGNED), _image())
+@pytest.mark.parametrize(
+    "signed",
+    [SIGNED, S3_SIGNED],
+    ids=["private-user-images", "user-asset-bucket"],
+)
+def test_the_token_goes_only_on_the_first_request_to_the_pr_host(
+    fake: FakeGitHub, signed: str
+) -> None:
+    transport = Transport(_redirect(signed), _image())
 
     assert _read(ASSET, transport).data == PNG
 
     first, second = transport.seen
     assert first.headers["authorization"] == f"token {TOKEN}"
     assert first.headers["accept-encoding"] == "identity"
-    assert str(second.url) == SIGNED
+    assert str(second.url) == signed
     assert "authorization" not in second.headers
     assert fake.calls == []
 
@@ -268,6 +279,11 @@ def test_an_enterprise_attachment_redirects_to_its_hosts_signed_images(
         "https://github.com/storage/user/1/a.png",
         f"https://media.{GHES}/user/1/a.png",
         "https://raw.githubusercontent.com/a.png",
+        # Only GitHub's own user-asset bucket, by its exact name.
+        "https://github-production-user-asset-6210df.s3.amazonaws.com.example.net/a.png",
+        "https://example-bucket.s3.amazonaws.com/a.png",
+        "https://s3.amazonaws.com/github-production-user-asset-6210df/a.png",
+        "http://github-production-user-asset-6210df.s3.amazonaws.com/a.png",
         "/example-org/example-repo/issues/1",
         # Back to github.com: another asset, or the same one with a query.
         "https://github.com/user-attachments/assets/0f1e2d3c-aaaa-bbbb-cccc-000000000002",
@@ -311,11 +327,14 @@ def test_a_relative_redirect_on_the_signed_image_host_is_followed_without_the_to
     assert "authorization" not in followed.headers
 
 
+@pytest.mark.parametrize(
+    "signed", [SIGNED, S3_SIGNED], ids=["private-user-images", "user-asset-bucket"]
+)
 def test_an_enterprise_redirect_to_github_coms_signed_images_is_refused(
-    fake: FakeGitHub, monkeypatch: pytest.MonkeyPatch
+    fake: FakeGitHub, monkeypatch: pytest.MonkeyPatch, signed: str
 ) -> None:
     monkeypatch.setenv("GH_HOST", GHES)
-    transport = Transport(_redirect(SIGNED))
+    transport = Transport(_redirect(signed))
 
     assert _refusal(lambda: _read(GHES_ASSET, transport, pr_url=GHES_PR_URL)) == (
         "host_not_allowed"
@@ -450,13 +469,21 @@ def test_a_server_sending_past_the_deadline_is_cut_off(fake: FakeGitHub) -> None
     assert now[0] <= github_images.FETCH_DEADLINE_SECONDS + 10.0
 
 
-def _slow(header_seconds: float, *, status: int = 200, body_seconds: float = 0.0) -> Any:
+def _slow(
+    header_seconds: float,
+    *,
+    status: int = 200,
+    body_seconds: float = 0.0,
+    bodies_sent: list[bytes] | None = None,
+) -> Any:
     """An answer whose headers, then its one body part, each take real time to arrive."""
     headers = {"location": SIGNED} if status == 302 else {"content-type": "image/png"}
 
     async def answer(_request: httpx.Request) -> httpx.Response:
         async def body() -> AsyncIterator[bytes]:
             await asyncio.sleep(body_seconds)
+            if bodies_sent is not None:
+                bodies_sent.append(PNG)
             yield PNG
 
         await asyncio.sleep(header_seconds)
@@ -477,15 +504,18 @@ async def test_a_read_from_the_hosts_worker_thread_runs_its_own_event_loop(
 def test_the_whole_fetch_ends_at_its_deadline_though_no_wait_passes_its_cap(
     fake: FakeGitHub, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Each wait is under its hop's cap, but together they would run 0.8 s past the deadline."""
-    monkeypatch.setattr(github_images, "FETCH_DEADLINE_SECONDS", 2.0)
-    # The redirect takes 1 s of the 2; the image's headers and its body take 0.9 s each.
-    transport = Transport(_slow(1.0, status=302), _slow(0.9, body_seconds=0.9))
-    started = time.monotonic()
+    """Each wait is under its hop's cap, but together they would run 0.08 s past the deadline."""
+    monkeypatch.setattr(github_images, "FETCH_DEADLINE_SECONDS", 0.2)
+    # The redirect takes 0.1 s of the 0.2; the image's headers and its body take 0.09 s each.
+    bodies_sent: list[bytes] = []
+    transport = Transport(
+        _slow(0.1, status=302), _slow(0.09, body_seconds=0.09, bodies_sent=bodies_sent)
+    )
 
     assert _refusal(lambda: _read(ASSET, transport)) == "fetch_failed"
 
-    assert time.monotonic() - started < 2.4
+    # Cut off mid-body: the image's one part never arrived.
+    assert bodies_sent == []
 
 
 @pytest.mark.parametrize(
@@ -794,7 +824,7 @@ def test_a_pr_on_a_host_the_user_never_set_up_reads_nothing_and_sends_no_token(
     monkeypatch.setattr(github, "_gh_active_token", lambda _root, host: lookups.append(host))
     transport = Transport()
 
-    with pytest.raises(ValueError, match="Sign in to this GitHub host with gh"):
+    with pytest.raises(ValueError, match="isn't set up for GitHub"):
         _read(GHES_ASSET, transport, pr_url=GHES_PR_URL)
 
     assert fake.calls == []
