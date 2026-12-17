@@ -13,6 +13,8 @@ The grant-specific behaviour lives in ``test_device_auth.py`` and
 
 from __future__ import annotations
 
+import random
+from collections.abc import ItemsView
 from pathlib import Path
 
 import pytest
@@ -69,6 +71,110 @@ def test_sliding_window_allows_up_to_the_ceiling_then_refuses() -> None:
     assert [limiter.allow("ip", 1000.0) for _ in range(4)] == [True, True, True, False]
     # A key whose hits have aged out is admitted again.
     assert limiter.allow("ip", 1061.0) is True
+
+
+def test_saturated_limiter_reuses_unexpired_timestamps() -> None:
+    """Rejected requests need not copy the full accepted-event window."""
+    limiter = SlidingWindowRateLimiter(2048, 60, 10)
+    for _ in range(2048):
+        assert limiter.allow("ip", 1000.0)
+    retained = limiter._hits["ip"]
+    for _ in range(128):
+        assert limiter.allow("ip", 1001.0) is False
+        assert limiter._hits["ip"] is retained
+    assert len(retained) == 2048
+
+
+@pytest.mark.parametrize("maximum", [0, 1, 3, 64])
+def test_sliding_window_matches_accepted_events_after_clock_changes(maximum: int) -> None:
+    """Expiry follows timestamps even when a live key's clock moves backwards."""
+    limiter = SlidingWindowRateLimiter(maximum, 60, 10)
+    accepted: dict[str, list[float]] = {}
+    generator = random.Random(429)
+    now = 1000.0
+    for _ in range(1000):
+        now += generator.choice((-120.0, -1.0, 0.0, 0.001, 1.0, 60.0, 120.0))
+        key = f"ip-{generator.randrange(3)}"
+        retained = [stamp for stamp in accepted.get(key, ()) if stamp > now - 60]
+        expected = len(retained) < maximum
+        assert limiter.allow(key, now) is expected
+        if expected:
+            retained.append(now)
+        accepted[key] = retained
+        assert sorted(limiter._hits[key]) == sorted(retained)
+
+
+def test_existing_key_expires_older_hits_after_clock_rollback() -> None:
+    limiter = SlidingWindowRateLimiter(3, 60, 10)
+    assert limiter.allow("ip", 1000.0)
+    assert limiter.allow("ip", 1030.0)
+    assert limiter.allow("ip", 1010.0)
+    assert limiter.allow("ip", 1060.0)
+    assert limiter.allow("ip", 1069.999) is False
+    assert limiter.allow("ip", 1070.0)
+    assert limiter.allow("ip", 1089.999) is False
+    assert limiter.allow("ip", 1090.0)
+
+
+def test_full_limiter_does_not_rescan_live_keys_on_every_unknown_key() -> None:
+    """Fail-open traffic must not repeatedly scan a full, unexpired table."""
+
+    class CountedHits(dict[str, list[float]]):
+        entries_examined = 0
+
+        def items(self) -> ItemsView[str, list[float]]:
+            self.entries_examined += len(self)
+            return super().items()
+
+    limiter = SlidingWindowRateLimiter(1, 60, 64)
+    hits = CountedHits()
+    limiter._hits = hits
+    for index in range(64):
+        assert limiter.allow(f"tracked-{index}", 1000.0)
+    for index in range(512):
+        assert limiter.allow(f"overflow-{index}", 1001.0)
+    assert len(hits) == 64
+    assert limiter.allow("tracked-0", 1001.0) is False
+    assert hits.entries_examined == 64
+
+
+def test_full_limiter_reclaims_keys_at_the_exact_window_boundary() -> None:
+    """The newest accepted hit, not the first hit, keeps a key live."""
+    limiter = SlidingWindowRateLimiter(2, 60, 2)
+    assert limiter.allow("refreshed", 1000.0)
+    assert limiter.allow("earlier-expiry", 1010.0)
+    assert limiter.allow("refreshed", 1050.0)
+    assert limiter.allow("overflow", 1069.999)
+    assert set(limiter._hits) == {"refreshed", "earlier-expiry"}
+    assert limiter.allow("replacement", 1070.0)
+    assert set(limiter._hits) == {"refreshed", "replacement"}
+    assert limiter.allow("replacement", 1070.0)
+    assert limiter.allow("replacement", 1070.0) is False
+
+
+def test_full_limiter_handles_an_expired_key_refilled_before_the_next_sweep() -> None:
+    limiter = SlidingWindowRateLimiter(1, 60, 2)
+    assert limiter.allow("refilled", 1000.0)
+    assert limiter.allow("later-expiry", 1050.0)
+    assert limiter.allow("overflow", 1051.0)
+    assert limiter.allow("refilled", 1060.0)
+    assert limiter.allow("overflow", 1061.0)
+    assert limiter.allow("replacement", 1110.0)
+    assert set(limiter._hits) == {"refilled", "replacement"}
+    assert limiter.allow("refilled", 1110.0) is False
+
+
+def test_full_limiter_reclaims_new_keys_recorded_after_a_clock_rollback() -> None:
+    """Wall time may move backwards while there is room for another key."""
+    limiter = SlidingWindowRateLimiter(1, 60, 3)
+    assert limiter.allow("old-a", 1000.0)
+    assert limiter.allow("old-b", 1000.0)
+    assert limiter.allow("future", 1100.0)
+    assert limiter.allow("filler", 1110.0)
+    assert limiter.allow("rolled-back", 1000.0)
+    assert limiter.allow("replacement", 1060.0)
+    assert set(limiter._hits) == {"future", "filler", "replacement"}
+    assert limiter.allow("replacement", 1060.0) is False
 
 
 # ── RFC 8628 §3.2: the device authorize response ──────────────────

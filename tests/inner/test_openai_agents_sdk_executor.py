@@ -1857,6 +1857,8 @@ def test_get_openai_client_profile_uses_callback_auth(monkeypatch):
     from omnigent.inner.openai_agents_sdk_executor import _get_openai_async_client
 
     monkeypatch.setenv("OPENAI_API_KEY", "should-not-be-used")
+    # Any ambient Databricks source makes the resolver consult the SDK.
+    monkeypatch.setenv("DATABRICKS_CONFIG_PROFILE", "dev")
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
 
     class _FakeConfig:

@@ -1,23 +1,18 @@
 "use strict";
 
 /**
- * Arca host connection (Databricks-internal).
+ * Arca host connection.
  *
- * Arca is Databricks' internal sandbox CLI: each user has one EC2 dev
- * instance, `arca ssh <args...>` passes the args through to ssh against it
- * (starting the instance first when needed). Connecting that instance as an
- * Omnigent host means running, over `arca ssh`:
+ * Connecting an Arca instance as an Omnigent host means running, over
+ * `arca ssh`:
  *
  *   isaac omni host --server <url> --background --non-interactive
  *
- * (`isaac` is the Databricks-internal launcher that provides the `omni` CLI
- * on Arca instances.)
- *
  * The remote daemon then opens the ordinary outbound host tunnel using the
- * Arca box's own Omnigent OAuth grant; generic Arca sign-in is not sufficient.
- * `--background` exits 0 only once the daemon registered with the server,
- * and `--non-interactive` fails loud instead of dangling on a browser
- * login — both are what make the exit code a trustworthy signal here.
+ * instance's own Omnigent OAuth grant; generic Arca sign-in is not sufficient.
+ * `--background` exits 0 only once the daemon registered with the server, and
+ * `--non-interactive` fails instead of waiting on a browser login, so the exit
+ * code is a reliable signal.
  *
  * This module is main-process-free: the binary probe and process spawn are
  * injected so everything is unit-testable without Electron or a real arca.
@@ -164,10 +159,9 @@ function buildArcaArgs(serverUrl, login = false) {
   }
   return [
     "ssh",
-    // Ordinary arca ssh inherits -R 19222 from ~/.ssh/config. Arca Companion
-    // concurrently reclaims that reserved listener with `fuser -k`, which can
-    // kill this session during cold start even after the remote command
-    // succeeded. This headless launch needs no forwards, so opt out entirely.
+    // A headless launch needs no port forwards. Clear the reserved -R 19222
+    // from ~/.ssh/config so a listener reclaimed during cold start can't kill
+    // the session after the remote command succeeds.
     "-o",
     "ClearAllForwardings=yes",
     "isaac",
@@ -242,8 +236,8 @@ function describeConnectFailure(run) {
       errorAction: "Check `arca status` and try again.",
     };
   }
-  // `omni host --non-interactive` fails loud with a sign-in hint when the
-  // Arca box's Databricks credentials can't mint a server token.
+  // `omni host --non-interactive` fails with a sign-in hint when the instance's
+  // credentials can't mint a server token.
   if (/OMNIGENT_AUTH_REQUIRED|not signed in|authentication failed \(HTTP 401\)/i.test(output)) {
     return {
       ok: false,
@@ -399,6 +393,19 @@ function parseArcaStatus(stdout) {
   };
 }
 
+function signalProcessGroup(child, signal, kill = process.kill) {
+  try {
+    if (typeof child.pid === "number") kill(-child.pid, signal);
+    else child.kill(signal);
+  } catch {
+    try {
+      child.kill(signal);
+    } catch {
+      return;
+    }
+  }
+}
+
 /**
  * Run a headless Arca command and capture both output streams.
  * @param {string} arcaPath
@@ -431,18 +438,7 @@ function runArca(arcaPath, args, options) {
     let exitGraceTimer;
     let killTimer;
     let timedOut = false;
-    const killTree = (signal) => {
-      try {
-        if (typeof child.pid === "number") process.kill(-child.pid, signal);
-        else child.kill(signal);
-      } catch {
-        try {
-          child.kill(signal);
-        } catch {
-          // Already gone.
-        }
-      }
-    };
+    const killTree = (signal) => signalProcessGroup(child, signal);
     const onStdout = (chunk) => {
       if (stdoutBytes >= (options.maxOutputBytes ?? Infinity)) return;
       const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
@@ -669,6 +665,8 @@ async function runArcaExtend(mode, deps = {}) {
  *   timeoutMs?: number,
  *   resolveArcaPath?: () => string | null,
  *   spawn?: typeof spawn,
+ *   kill?: typeof process.kill,
+ *   killGraceMs?: number,
  *   onOutput?: (text: string) => void,
  *   onIdentityUnavailable?: (reason: string) => void,
  * }} [deps]
@@ -709,7 +707,8 @@ function startArcaCommand(serverUrl, deps = {}, login = false) {
       cancel: () => {},
     };
   }
-  const spawnFn = deps.spawn || spawn;
+  const spawnFn = (executable, parameters, options) =>
+    (deps.spawn || spawn)(executable, parameters, { ...options, detached: true });
   let child;
   try {
     child = spawnFn(arcaPath, args, { stdio: ["ignore", "pipe", "pipe"] });
@@ -723,8 +722,17 @@ function startArcaCommand(serverUrl, deps = {}, login = false) {
   let stdout = "";
   let stderr = "";
   let settle;
+  let settled = false;
+  const terminate = () => {
+    signalProcessGroup(child, "SIGTERM", deps.kill);
+    const killTimer = setTimeout(() => {
+      signalProcessGroup(child, "SIGKILL", deps.kill);
+    }, deps.killGraceMs ?? 5000);
+    killTimer.unref?.();
+  };
   const promise = new Promise((resolve) => {
     const timer = setTimeout(() => {
+      if (settled) return;
       settle(
         login
           ? {
@@ -735,14 +743,11 @@ function startArcaCommand(serverUrl, deps = {}, login = false) {
             }
           : describeConnectFailure({ code: null, stdout: "", stderr: "", timedOut: true }),
       );
-      try {
-        child.kill();
-      } catch {
-        // Already gone.
-      }
+      terminate();
     }, timeoutMs);
     if (typeof timer.unref === "function") timer.unref();
     child.stdout?.on("data", (chunk) => {
+      if (settled) return;
       const text = String(chunk);
       if (!login) {
         stdout = (stdout + text).slice(-8000);
@@ -750,6 +755,7 @@ function startArcaCommand(serverUrl, deps = {}, login = false) {
       }
     });
     child.stderr?.on("data", (chunk) => {
+      if (settled) return;
       const text = String(chunk);
       // Login output can contain an OAuth ticket; keep it out of every renderer.
       if (!login) {
@@ -757,7 +763,6 @@ function startArcaCommand(serverUrl, deps = {}, login = false) {
         onOutput(text);
       }
     });
-    let settled = false;
     settle = (result) => {
       if (settled) return;
       settled = true;
@@ -768,6 +773,7 @@ function startArcaCommand(serverUrl, deps = {}, login = false) {
       settle({ ok: false, error: `Couldn't run arca: ${error.message}` });
     });
     child.on("exit", (code) => {
+      if (settled) return;
       if (code === 0) {
         // `omni host --background` reuses a healthy daemon and says so — the
         // caller can then skip waiting for a host that was online all along.
@@ -811,16 +817,13 @@ function startArcaCommand(serverUrl, deps = {}, login = false) {
     command: `arca ${args.join(" ")}`,
     promise,
     cancel: () => {
+      if (settled) return;
       settle({
         ok: false,
         canceled: true,
         error: login ? "Arca sign-in was canceled." : "Connecting to Arca was canceled.",
       });
-      try {
-        child.kill();
-      } catch {
-        // Already gone.
-      }
+      terminate();
     },
   };
 }
@@ -846,7 +849,7 @@ function connectArcaHost(serverUrl, deps = {}) {
 }
 
 /**
- * Well-known install locations for dbcert, the corp certificate CLI.
+ * Well-known install locations for dbcert.
  *
  * @returns {string[]}
  */
@@ -877,10 +880,8 @@ function resolveDbcertPathAsync(deps = {}) {
 
 /**
  * Renew this machine's dbcert with `dbcert --force`, which signs in through
- * the browser. Unless skipped, dbcert syncs the primary Arca itself. Arca Companion
- * watches `~/.dbcert` and copies the certificate to the user's Arcas and Arclets.
- * `--force` mints a new certificate even while this
- * machine's is valid, so a box that missed the last copy gets one too.
+ * the browser. Unless skipped, dbcert also syncs the primary Arca instance.
+ * `--force` mints a new certificate even while the current one is valid.
  *
  * @param {{ resolveDbcertPath?: () => string | null | Promise<string | null>, spawn?: typeof spawn, timeoutMs?: number, killGraceMs?: number, skipArcaSync?: boolean }} [deps]
  * @returns {Promise<{ ok: true } | { ok: false, error: string }>}

@@ -401,6 +401,40 @@ describe("sub-agent timeline events", () => {
     ]);
   });
 
+  it.each(["parent_turn", "wake_turn", null])(
+    "groups a long activity burst before %s with bounded block inspections",
+    (responseId) => {
+      const notices = Array.from({ length: 512 }, (_, index) => notice(`notice_${index}`));
+      let inspections = 0;
+      const blocks = [
+        work,
+        ...notices,
+        ...(responseId === null ? [] : [text("reply", responseId, "Complete.")]),
+      ].map(
+        (block) =>
+          new Proxy(block, {
+            get(target, property, receiver) {
+              if (property === "type") inspections += 1;
+              return Reflect.get(target, property, receiver);
+            },
+          }),
+      );
+      const bubbles = buildBubbles(blocks, null);
+      // A generous per-block budget catches repeated scans without depending on machine speed.
+      expect(inspections).toBeLessThan(blocks.length * 128);
+      expect(bubbles).toHaveLength(responseId === "wake_turn" ? 2 : 1);
+      expect(bubbles.at(-1)).toMatchObject({
+        kind: "assistant",
+        responseId: responseId ?? "parent_turn",
+        items: [
+          ...(responseId === "wake_turn" ? [] : [{ kind: "tool" }]),
+          ...notices.map((block) => ({ kind: "subagent_activity", itemId: block.ctx.itemId })),
+          ...(responseId === null ? [] : [{ kind: "text", text: "Complete." }]),
+        ],
+      });
+    },
+  );
+
   it("keeps a late notice out of the turn's timing", () => {
     const stamped = (block: AnyBlock, createdAtS: number): AnyBlock => ({
       ...block,
@@ -411,6 +445,78 @@ describe("sub-agent timeline events", () => {
       null,
     );
     expect(bubble).toMatchObject({ workedForS: 30, lastActivityAtS: 130, createdAtS: 130 });
+  });
+
+  it("stamps each task marker with how far into the turn's work it landed", () => {
+    const taskMarker: AnyBlock = {
+      type: "native_tool",
+      ctx: ctx({ itemId: "marker_1", responseId: "journal_marker_1" }),
+      toolType: "subagent_activity",
+      label: "Task",
+      data: {
+        type: "resource_event",
+        event_type: "session.journal.task",
+        resource_type: "journal",
+        resource_id: "explain",
+        resource: { name: "Explain", status: "started", text: null, entry_id: "e1", native: false },
+      },
+    };
+    const at = (block: AnyBlock, stamps: Partial<BlockContext>): AnyBlock => ({
+      ...block,
+      ctx: { ...block.ctx, ...stamps },
+    });
+    const markerElapsed = (blocks: AnyBlock[]) =>
+      (buildBubbles(blocks, null)[0] as Extract<Bubble, { kind: "assistant" }>).items.flatMap(
+        (item) => (item.kind === "subagent_activity" ? [item.turnElapsedS] : []),
+      );
+
+    // Reloaded history uses the server's stamps, a live turn the page clock.
+    expect(
+      markerElapsed([
+        at(work, { createdAtS: 100 }),
+        at(taskMarker, { createdAtS: 136 }),
+        at(answer, { createdAtS: 250 }),
+      ]),
+    ).toEqual([36]);
+    expect(
+      markerElapsed([
+        at(work, { timestamp: 10 }),
+        at(taskMarker, { timestamp: 46.5 }),
+        at(answer, { timestamp: 160 }),
+      ]),
+    ).toEqual([36.5]);
+    // A marker recorded just before the call it marks counts from the turn's start.
+    expect(
+      markerElapsed([
+        at(taskMarker, { createdAtS: 95 }),
+        at(work, { createdAtS: 100 }),
+        at(answer, { createdAtS: 250 }),
+      ]),
+    ).toEqual([0]);
+    // Clocks that differ (a page loaded mid-turn) can't place the marker.
+    expect(
+      markerElapsed([
+        at(work, { createdAtS: 100 }),
+        at(taskMarker, { timestamp: 46.5 }),
+        at(answer, { timestamp: 160 }),
+      ]),
+    ).toEqual([undefined]);
+    // Only the clock that spans the turn places a marker, even when another one could.
+    expect(
+      markerElapsed([
+        at(work, { timestamp: 10, createdAtS: 100 }),
+        at(taskMarker, { createdAtS: 136 }),
+        at(answer, { timestamp: 160, createdAtS: 250 }),
+      ]),
+    ).toEqual([undefined]);
+    // A sub-agent's notice doesn't split the turn's time.
+    expect(
+      markerElapsed([
+        at(work, { createdAtS: 100 }),
+        at(notice(), { createdAtS: 136 }),
+        at(answer, { createdAtS: 250 }),
+      ]),
+    ).toEqual([undefined]);
   });
 
   it("never looks past an unconfirmed user message for the next turn", () => {
@@ -1109,6 +1215,59 @@ describe("buildBubbles — bubble grouping", () => {
     ]);
   });
 
+  it("retry block reaches the render item with its tool and error", () => {
+    const blocks: AnyBlock[] = [
+      {
+        type: "retry",
+        ctx: ctx({ itemId: null, responseId: "resp_retry" }),
+        source: "tool",
+        attempt: 2,
+        maxAttempts: 4,
+        delaySeconds: 1.5,
+        toolName: "web_search",
+        errorCode: "transient",
+        errorMessage: "rate limited",
+      },
+    ];
+
+    const asst = buildBubbles(blocks, null)[0] as Extract<Bubble, { kind: "assistant" }>;
+
+    expect(asst.items).toEqual([
+      {
+        kind: "retry",
+        itemId: null,
+        source: "tool",
+        attempt: 2,
+        maxAttempts: 4,
+        delaySeconds: 1.5,
+        toolName: "web_search",
+        errorCode: "transient",
+        errorMessage: "rate limited",
+      },
+    ]);
+  });
+
+  it("retry block without a tool or error leaves those render item fields absent", () => {
+    const blocks: AnyBlock[] = [
+      {
+        type: "retry",
+        ctx: ctx({ itemId: null, responseId: "resp_retry" }),
+        source: "llm",
+        attempt: 2,
+        maxAttempts: 3,
+        delaySeconds: 1,
+      },
+    ];
+
+    const asst = buildBubbles(blocks, null)[0] as Extract<Bubble, { kind: "assistant" }>;
+
+    expect(asst.items).toHaveLength(1);
+    expect(asst.items[0]).toMatchObject({ kind: "retry", source: "llm", attempt: 2 });
+    expect(asst.items[0]).not.toHaveProperty("toolName");
+    expect(asst.items[0]).not.toHaveProperty("errorCode");
+    expect(asst.items[0]).not.toHaveProperty("errorMessage");
+  });
+
   it("error block level reaches the render item", () => {
     const blocks: AnyBlock[] = [
       {
@@ -1241,6 +1400,39 @@ describe("buildBubbles — bubble grouping", () => {
     expect((bubbles[2] as Extract<Bubble, { kind: "compaction" }>).itemId).toBe("comp_1");
   });
 
+  it.each([128, 512])(
+    "does not rescan %i cached bubbles for every completed compaction",
+    (count) => {
+      const cache = createBubbleCache();
+      const history: AnyBlock[] = Array.from({ length: count }, (_, index) => ({
+        type: "user_message",
+        ctx: ctx({ itemId: `user_${index}` }),
+        content: [{ type: "input_text", text: "Continue" }],
+      }));
+      let inspections = 0;
+      cache.bubbles = buildBubbles(history, null, cache).map(
+        (bubble) =>
+          new Proxy(bubble, {
+            get(target, property, receiver) {
+              if (property === "kind") inspections += 1;
+              return Reflect.get(target, property, receiver);
+            },
+          }),
+      );
+      const completed: AnyBlock[] = Array.from({ length: count }, (_, index) => ({
+        type: "compaction",
+        ctx: ctx({ itemId: `comp_${index}` }),
+      }));
+      const bubbles = buildBubbles([...history, ...completed], null, cache);
+      // Count inspections of real cached bubbles, independently of machine speed.
+      expect(inspections).toBeLessThan((history.length + completed.length) * 16);
+      expect(bubbles).toEqual([
+        ...buildBubbles(history, null),
+        ...completed.map((block) => ({ kind: "compaction", itemId: block.ctx.itemId })),
+      ]);
+    },
+  );
+
   it("compaction_loading bubble is removed even when separated from compaction by assistant blocks", () => {
     const blocks: AnyBlock[] = [
       {
@@ -1338,6 +1530,46 @@ describe("buildBubbles — bubble grouping", () => {
     blocks = [...blocks, done];
     bubbles = buildBubbles(blocks, null, cache);
     expect(bubbles.map((b) => b.kind)).toEqual(["user", "compaction"]);
+  });
+
+  it("refreshes and clears a cached-prefix spinner across successive compactions", () => {
+    const cache = createBubbleCache();
+    const blocks: AnyBlock[] = [
+      {
+        type: "user_message",
+        ctx: ctx({ itemId: "u1" }),
+        content: [{ type: "input_text", text: "Continue" }],
+      },
+    ];
+    for (let cycle = 0; cycle < 2; cycle += 1) {
+      const loading: AnyBlock = {
+        type: "compaction_loading",
+        ctx: ctx({ clientCreatedAtS: 1_000 + cycle }),
+        startedAtS: 900 + cycle,
+      };
+      blocks.push(
+        loading,
+        {
+          type: "text_done",
+          ctx: ctx({ itemId: `a_${cycle}` }),
+          fullText: "Summarised",
+          hasCodeBlocks: false,
+        },
+        { ...loading, startedAtS: 950 + cycle },
+        { type: "compaction", ctx: ctx({ itemId: `comp_${cycle}` }) },
+      );
+    }
+    for (let length = 1; length <= blocks.length; length += 1) {
+      const prefix = blocks.slice(0, length);
+      expect(buildBubbles(prefix, null, cache)).toEqual(buildBubbles(prefix, null));
+    }
+    expect(cache.bubbles.map((bubble) => bubble.kind)).toEqual([
+      "user",
+      "assistant",
+      "compaction",
+      "assistant",
+      "compaction",
+    ]);
   });
 
   it("UserMessageBlock with mixed content preserves attachments", () => {
@@ -1588,6 +1820,39 @@ describe("buildBubbles — tool joining", () => {
     const items = (bubbles[0] as Extract<Bubble, { kind: "assistant" }>).items;
     const t = items[0] as Extract<RenderItem, { kind: "tool" }>;
     expect(t.state).toBe("input-available");
+  });
+
+  it("leaves out journal writes the chat marks, keeping rejected ones and other tools", () => {
+    const active: ActiveResponse = { responseId: "resp_1", state: "streaming", error: null };
+    const call = (itemId: string, name: string, callId: string): AnyBlock => ({
+      type: "tool_group",
+      ctx: ctx({ itemId }),
+      executions: [mkExec(name, callId)],
+      iteration: 0,
+    });
+    const result = (callId: string, name: string, output: string): AnyBlock => ({
+      type: "tool_result",
+      ctx: ctx({ itemId: `out_${callId}` }),
+      name,
+      callId,
+      agentName: "test",
+      output,
+    });
+    const status = "mcp__omnigent__sys_journal_write_status";
+    const blocks: AnyBlock[] = [
+      call("fc_1", status, "accepted"),
+      result("accepted", status, '{"id": "e1", "position": 1}'),
+      call("fc_2", status, "rejected"),
+      result("rejected", status, '{"error": "invalid_entry: step ship is not in the plan"}'),
+      call("fc_3", "Read", "read"),
+      result("read", "Read", "file content"),
+      // Still running: its plan line lands once the journal accepts it.
+      call("fc_4", "sys_journal_write_plan", "running"),
+    ];
+    const items = (buildBubbles(blocks, active)[0] as Extract<Bubble, { kind: "assistant" }>).items;
+    expect(items.map((item) => (item.kind === "tool" ? item.execution.callId : item.kind))).toEqual(
+      ["rejected", "read"],
+    );
   });
 
   it("settles an older result-less tool once the streaming turn moves past it", () => {
@@ -3819,6 +4084,24 @@ describe("bubblesEqual — React.memo comparator", () => {
     expect(bubblesEqual(none, alice)).toBe(false);
     expect(bubblesEqual(alice, alice)).toBe(true);
   });
+
+  it("carries a user block's origin onto its bubble and compares it", () => {
+    // A /loop run's label is drawn from the bubble, so the origin must reach it
+    // and a change in it alone must repaint.
+    const content: MessageContentBlock[] = [{ type: "input_text", text: "check CI" }];
+    const block = (origin?: string): AnyBlock => ({
+      type: "user_message",
+      ctx: ctx({ itemId: "u1", responseId: "u1" }),
+      content,
+      ...(origin !== undefined ? { origin } : {}),
+    });
+    const [loop] = buildBubbles([block("loop")], null);
+    const [typed] = buildBubbles([block()], null);
+    expect(loop).toMatchObject({ kind: "user", origin: "loop" });
+    expect(typed).not.toHaveProperty("origin");
+    expect(bubblesEqual(loop!, typed!)).toBe(false);
+    expect(bubblesEqual(loop!, buildBubbles([block("loop")], null)[0]!)).toBe(true);
+  });
 });
 
 describe("buildBubbles — incremental reuse cache", () => {
@@ -4356,6 +4639,69 @@ describe("buildBubbles — anonymous blocks join the surrounding turn", () => {
       null,
     );
     expect(assistants(bubbles)[0]!.stableId).toBe("m2");
+  });
+
+  it("keeps a streaming reply's keys while its turn's items commit", () => {
+    // The relay stamps a streamed text's id after the tool call that closed it has
+    // committed, and a step-wise turn moves to a new response id. Re-keying on any
+    // of these would remount the reply mid-turn.
+    const live = (block: AnyBlock): AnyBlock => ({
+      ...block,
+      ctx: { ...block.ctx, clientCreatedAtS: 1_700_000_000 },
+    });
+    const user: AnyBlock = {
+      type: "user_message",
+      ctx: ctx({ itemId: "u1", responseId: "" }),
+      content: [{ type: "input_text", text: "Read the file." }],
+    };
+    const streamed = live(textDone(null, "resp_1", "Reading it."));
+    const call = live({
+      type: "tool_group",
+      ctx: ctx({ itemId: "fc_1", responseId: "resp_1" }),
+      executions: [mkExec("shell", "c1")],
+      iteration: 0,
+    });
+    const stamped: AnyBlock = { ...streamed, ctx: { ...streamed.ctx, itemId: "msg_1" } };
+    const nextStep = live(textDone(null, "resp_2", "Next step."));
+    const reply = (blocks: AnyBlock[]) => assistants(buildBubbles(blocks, null))[0]!;
+
+    const opened = reply([user, streamed]);
+    for (const blocks of [
+      [user, streamed, call],
+      [user, stamped, call],
+      [user, stamped, call, nextStep],
+    ]) {
+      const bubble = reply(blocks);
+      expect(bubble.stableId).toBe(opened.stableId);
+      expect(bubble.items[0]).toMatchObject({ kind: "text", streamKey: "text#0" });
+    }
+    // History from the server keys by its first item id as before.
+    expect(reply([user, textDone("msg_1", "resp_1", "Reading it."), call]).stableId).toBe("msg_1");
+    // A queued message splits the response; the next streamed bubble gets its own key.
+    const queued: AnyBlock = { ...user, ctx: ctx({ itemId: "u2", responseId: "" }) };
+    const more = live(textDone(null, "resp_1", "Two names."));
+    const [first, second] = assistants(buildBubbles([user, stamped, call, queued, more], null));
+    expect(second!.stableId).not.toBe(first!.stableId);
+    // A cached build reusing that first reply numbers the next one as a fresh build does.
+    const cache = createBubbleCache();
+    const before = buildBubbles([user, stamped, call, queued], null, cache);
+    const after = buildBubbles([user, stamped, call, queued, more], null, cache);
+    expect(after[1]).toBe(before[1]);
+    expect(assistants(after).map((b) => b.stableId)).toEqual([first!.stableId, second!.stableId]);
+    // An empty segment is dropped once a non-empty text lands; the answer keeps its key.
+    const empty = live(textDone(null, "resp_1", ""));
+    const chunk = live({
+      type: "text_chunk",
+      ctx: ctx({ itemId: null, responseId: "resp_1" }),
+      text: "Two names.",
+    });
+    const answer = (blocks: AnyBlock[]) =>
+      reply(blocks).items.find(
+        (item): item is Extract<RenderItem, { kind: "text" }> =>
+          item.kind === "text" && item.text === "Two names.",
+      );
+    expect(answer([user, empty, call, chunk])).toMatchObject({ streamKey: "text#1" });
+    expect(answer([user, empty, call, chunk, more])).toMatchObject({ streamKey: "text#1" });
   });
 });
 
