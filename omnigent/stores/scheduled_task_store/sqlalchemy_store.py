@@ -2024,7 +2024,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         cursor = None
         try:
             while True:
-                cursor = self._purge_deleted_task_page(scheduled_task_id, after=cursor)
+                cursor, _ = self._purge_deleted_task_page(scheduled_task_id, after=cursor)
                 if cursor is None or not drain_history:
                     break
         except Exception:
@@ -2035,8 +2035,10 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
 
     def _purge_deleted_task_page(
         self, task_id: str, *, after: tuple[int, str] | None = None, skip_locked: bool = False
-    ) -> tuple[int, str] | None:
-        def write(session: Session) -> tuple[int, str] | None:
+    ) -> tuple[tuple[int, str] | None, bool]:
+        """Return the next run cursor and whether this visit removed the task."""
+
+        def write(session: Session) -> tuple[tuple[int, str] | None, bool]:
             # The background sweep skips a task another replica holds; an explicit delete waits.
             task = session.get(
                 SqlScheduledTask,
@@ -2044,7 +2046,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 with_for_update={"skip_locked": True} if skip_locked else True,
             )
             if task is None or task.state != encode_scheduled_task_state("deleted"):
-                return None
+                return None, False
             columns = (SqlScheduledTaskRun.scheduled_at, SqlScheduledTaskRun.id)
             stmt = (
                 select(SqlScheduledTaskRun)
@@ -2070,7 +2072,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 )
                 if remaining is None:
                     session.delete(task)
-                return None
+                return None, remaining is None
             cursor = (runs[-1].scheduled_at, runs[-1].id)
             timestamp = now_epoch()
             stale_before = timestamp - STALE_RUN_MAX_AGE_SECONDS
@@ -2086,12 +2088,16 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                     _fail_stale_run(run, timestamp)
                 elif run.trigger_key is None or run.status not in _UNFINISHED_CLAIM_STATUSES:
                     session.delete(run)
-            return cursor
+            return cursor, False
 
         return run_write_transaction(self._session_immediate, "purge_deleted_task_page", write)
 
     def purge_deleted_tasks(
-        self, *, after: DeletedTaskCursor | None = None, limit: int = 100
+        self,
+        *,
+        after: DeletedTaskCursor | None = None,
+        limit: int = 100,
+        on_purged: Callable[[ScheduledTask], None] | None = None,
     ) -> DeletedTaskCursor | None:
         """Retry one page of interrupted deletions; retain unfinished runs for recovery."""
         if limit < 1:
@@ -2099,7 +2105,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         with self._session("discover_deleted_tasks") as session:
             columns = (SqlScheduledTask.workspace_id, SqlScheduledTask.id)
             stmt = (
-                select(*columns)
+                select(SqlScheduledTask)
                 .where(
                     SqlScheduledTask.state == encode_scheduled_task_state("deleted"),
                     SqlScheduledTask.next_run_at.is_(None),
@@ -2118,8 +2124,9 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 stmt = stmt.where(
                     self._cursor_after(columns, task_key, inclusive=after[2] is not None)
                 )
-            tasks = list(session.execute(stmt).tuples())
-        for workspace_id, task_id in tasks:
+            tasks = [_to_entity(row) for row in session.scalars(stmt)]
+        for task in tasks:
+            workspace_id, task_id = task.workspace_id, task.id
             try:
                 with workspace_scope(workspace_id):
                     run_cursor = (
@@ -2127,9 +2134,19 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                         if after is not None and after[:2] == (workspace_id, task_id)
                         else None
                     )
-                    next_run_cursor = self._purge_deleted_task_page(
+                    next_run_cursor, purged = self._purge_deleted_task_page(
                         task_id, after=run_cursor, skip_locked=True
                     )
+                    if purged and on_purged is not None:
+                        try:
+                            on_purged(task)
+                        except Exception:
+                            # No retry: the provider's lifetime cap bounds orphaned sandboxes.
+                            _logger.exception(
+                                "Cleanup failed for purged task %s in workspace %s",
+                                task_id,
+                                workspace_id,
+                            )
                 if next_run_cursor is not None:
                     return (workspace_id, task_id, next_run_cursor)
             except Exception:
@@ -2139,7 +2156,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                     task_id,
                     workspace_id,
                 )
-        return (tasks[-1][0], tasks[-1][1], None) if len(tasks) == limit else None
+        return (tasks[-1].workspace_id, tasks[-1].id, None) if len(tasks) == limit else None
 
     def get_default_timezone(self, user_id: str | None) -> str | None:
         """Read the user's recorded zone; an invalid stored value reads as unset."""

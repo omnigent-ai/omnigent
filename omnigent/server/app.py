@@ -3321,6 +3321,7 @@ def create_app(
                 build_run_now,
                 build_session_awaits_answer,
                 build_session_busy,
+                cleanup_deleted_watcher,
             )
 
             fire_deps = FireDeps(
@@ -3367,6 +3368,7 @@ def create_app(
                     store=scheduled_task_store,
                     on_fire=dispatch_hooks.on_fire or executor.fire,
                     on_expired=dispatch_hooks.on_expired or executor.recover,
+                    on_purge=partial(cleanup_deleted_watcher, fire_deps),
                     owned_hosts=dispatch_hooks.owned_hosts,
                     dispatch_enabled=dispatch_hooks.dispatch_enabled,
                     poll_interval=dispatch_hooks.poll_interval,
