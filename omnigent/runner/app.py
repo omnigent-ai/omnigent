@@ -1741,6 +1741,21 @@ def create_runner_app(
     # background.
     _claude_model_options_rows: dict[str, tuple[float, list[dict[str, object]]]] = {}
 
+    # At most one background live-catalog refresh per runner process at a time.
+    _claude_catalog_refresh_task: asyncio.Task[None] | None = None
+
+    def _start_claude_catalog_refresh(refresh: Coroutine[object, object, None]) -> None:
+        nonlocal _claude_catalog_refresh_task
+
+        def _log_failure(done: asyncio.Task[None]) -> None:
+            if not done.cancelled() and done.exception() is not None:
+                _logger.debug(
+                    "claude catalog background refresh failed", exc_info=done.exception()
+                )
+
+        _claude_catalog_refresh_task = asyncio.create_task(refresh)
+        _claude_catalog_refresh_task.add_done_callback(_log_failure)
+
     async def _resolve_session_claude_launch_config(
         session_id: str,
     ) -> ClaudeNativeUcodeConfig | None:
@@ -1748,11 +1763,32 @@ def create_runner_app(
             return _session_claude_launch_configs[session_id]
         task = _session_claude_launch_config_tasks.get(session_id)
         if task is None:
-            from omnigent.harnesses.claude_native.main import resolve_native_claude_config
+            from omnigent.harnesses.claude_native.main import (
+                _UCODE_CLAUDE_TIER_TO_ENV,
+                resolve_native_claude_config,
+            )
+
+            async def _refresh_live(spec: object, cached: ClaudeNativeUcodeConfig) -> None:
+                # Warms the remembered discovery off the launch path; the session's
+                # config swaps to the live one only if nothing re-recorded it since.
+                live = await asyncio.to_thread(resolve_native_claude_config, spec=spec)
+                if _session_claude_launch_configs.get(session_id) is cached:
+                    _record_session_claude_launch_config(session_id, live)
 
             async def _load() -> ClaudeNativeUcodeConfig | None:
                 spec = await _resolve_session_agent_spec(session_id)
-                config = await asyncio.to_thread(resolve_native_claude_config, spec=spec)
+                # Cached catalog first: the live listing is a paginated HTTP call
+                # that would otherwise gate the terminal launch.
+                config = await asyncio.to_thread(
+                    resolve_native_claude_config, spec=spec, refresh_models=False
+                )
+                if config is not None and any(
+                    config.env.get(v) for v in _UCODE_CLAUDE_TIER_TO_ENV.values()
+                ):
+                    if _claude_catalog_refresh_task is None or _claude_catalog_refresh_task.done():
+                        _start_claude_catalog_refresh(_refresh_live(spec, config))
+                else:
+                    config = await asyncio.to_thread(resolve_native_claude_config, spec=spec)
                 _session_claude_launch_configs[session_id] = config
                 return config
 

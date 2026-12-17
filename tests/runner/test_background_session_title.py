@@ -562,7 +562,9 @@ async def test_claude_native_title_uses_tool_free_print_mode(
     lookup_release = threading.Event()
     loop_progressed: list[bool] = []
 
-    def resolve_config(*, spec: object = None) -> ClaudeNativeUcodeConfig:
+    def resolve_config(
+        *, spec: object = None, refresh_models: bool = True
+    ) -> ClaudeNativeUcodeConfig:
         assert spec is None
         loop.call_soon_threadsafe(lookup_started.set)
         loop_progressed.append(lookup_release.wait(timeout=1.0))

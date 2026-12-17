@@ -1039,8 +1039,9 @@ def test_ucode_config_refreshes_live_models_and_builds_picker_options(
         _discover,
     )
 
-    first_config = claude_native._ucode_config_for_profile("test-profile")
-    config = claude_native._ucode_config_for_profile("test-profile")
+    with claude_native.reusing_live_claude_discovery(0.0):
+        first_config = claude_native._ucode_config_for_profile("test-profile")
+        config = claude_native._ucode_config_for_profile("test-profile")
 
     assert config is not None
     assert first_config is not None
@@ -1093,7 +1094,7 @@ def test_ucode_config_refreshes_live_models_and_builds_picker_options(
 def test_live_claude_catalog_reuses_a_recent_discovery_only_where_allowed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Resolutions discover live; the picker's scope reuses a recent success, never a failure."""
+    """A zero age window discovers live; a recent success is reused, never a failure."""
     monkeypatch.setattr(
         "omnigent.runtime.credentials.databricks.resolve_databricks_workspace",
         lambda profile: SimpleNamespace(host="https://example.com", token="token"),
@@ -1125,8 +1126,9 @@ def test_live_claude_catalog_reuses_a_recent_discovery_only_where_allowed(
         assert claude_native._live_claude_catalog(*key) is first
     assert len(answers) == 2
 
-    # Outside the picker's scope every resolution discovers, refreshing what it reuses.
-    newer = claude_native._live_claude_catalog(*key)
+    # A zero age window always discovers, refreshing what it would otherwise reuse.
+    with claude_native.reusing_live_claude_discovery(0.0):
+        newer = claude_native._live_claude_catalog(*key)
     assert newer.families == {"opus": "catalog-opus-b"}
     with claude_native.reusing_live_claude_discovery(300.0):
         assert claude_native._live_claude_catalog(*key) is newer
@@ -1136,6 +1138,107 @@ def test_live_claude_catalog_reuses_a_recent_discovery_only_where_allowed(
     with claude_native.reusing_live_claude_discovery(300.0), pytest.raises(OSError):
         claude_native._live_claude_catalog(*key)
     assert claude_native._live_claude_discovery[key] == (remembered_at - 301.0, newer)
+
+
+def _cached_databricks_profile_state(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Stub a cached ucode state and a recording discovery; returns the discovery call log."""
+    from omnigent.onboarding.ucode_state import UcodeAgentState, UcodeWorkspaceState
+
+    workspace_state = UcodeWorkspaceState(
+        workspace_url="https://example.databricks.com",
+        claude_models={
+            "opus": "system.ai.claude-opus-4-7",
+            "sonnet": "system.ai.claude-sonnet-4-6",
+        },
+        fable_enabled=False,
+        agents={
+            "claude": UcodeAgentState(
+                model="databricks-claude-4-6-sonnet",
+                base_url="https://example.databricks.com/ai-gateway/anthropic",
+                auth_command="printf token",
+            )
+        },
+    )
+    monkeypatch.setattr(
+        "omnigent.onboarding.databricks_config.get_workspace_url_for_profile",
+        lambda profile: "https://example.databricks.com",
+    )
+    monkeypatch.setattr(
+        "omnigent.onboarding.ucode_state.read_ucode_state", lambda workspace_url: workspace_state
+    )
+    monkeypatch.setattr(
+        "omnigent.runtime.credentials.databricks.resolve_databricks_workspace",
+        lambda profile: SimpleNamespace(host="https://example.databricks.com", token="token"),
+    )
+    calls: list[str] = []
+
+    def _discover(host: str, token: str) -> DatabricksClaudeCatalog:
+        calls.append(host)
+        families = {"opus": "system.ai.claude-opus-4-10", "sonnet": "system.ai.claude-sonnet-5"}
+        return DatabricksClaudeCatalog(families=families, model_ids=tuple(families.values()))
+
+    monkeypatch.setattr(
+        "omnigent.models.databricks_model_discovery.discover_databricks_claude_catalog",
+        _discover,
+    )
+    return calls
+
+
+def test_ucode_config_without_refresh_uses_the_cached_catalog_and_never_discovers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``refresh_models=False`` is network-free and resolves the cached models."""
+    calls = _cached_databricks_profile_state(monkeypatch)
+
+    config = claude_native._ucode_config_for_profile("test-profile", refresh_models=False)
+
+    assert config is not None
+    assert calls == []
+    assert config.env["ANTHROPIC_DEFAULT_OPUS_MODEL"] == "system.ai.claude-opus-4-7"
+    assert config.routable_models == ("system.ai.claude-opus-4-7", "system.ai.claude-sonnet-4-6")
+    assert config.model_overrides == {
+        "claude-opus-4-7": "system.ai.claude-opus-4-7",
+        "claude-sonnet-4-6": "system.ai.claude-sonnet-4-6",
+    }
+
+
+def test_cached_routable_models_pin_routed_arms_and_drop_disabled_fable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Routed arms pin to cached ids offline; a fable id stays out unless opted in."""
+    calls = _cached_databricks_profile_state(monkeypatch)
+    from omnigent.onboarding import ucode_state
+
+    cached = ucode_state.read_ucode_state("https://example.databricks.com")
+    cached.claude_models["fable"] = "system.ai.claude-fable-5"
+
+    config = claude_native._ucode_config_for_profile("test-profile", refresh_models=False)
+    assert config is not None
+    assert "system.ai.claude-fable-5" not in config.routable_models
+    pinned = claude_native.claude_config_with_routed_arms_pinned(
+        config, ("claude-opus-4-7", "claude-haiku-4-5")
+    )
+    assert pinned is not None
+    assert pinned.env["ANTHROPIC_DEFAULT_OPUS_MODEL"] == "system.ai.claude-opus-4-7"
+    assert "ANTHROPIC_DEFAULT_HAIKU_MODEL" not in pinned.env
+    assert calls == []
+
+
+def test_ucode_config_reuses_a_discovery_for_the_default_window_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Repeat resolutions share one listing for five minutes, then list again."""
+    calls = _cached_databricks_profile_state(monkeypatch)
+    now = [1000.0]
+    monkeypatch.setattr(claude_native.time, "monotonic", lambda: now[0])
+
+    claude_native._ucode_config_for_profile("test-profile")
+    claude_native._ucode_config_for_profile("test-profile")
+    assert len(calls) == 1
+
+    now[0] += 301.0
+    claude_native._ucode_config_for_profile("test-profile")
+    assert len(calls) == 2
 
 
 def test_live_claude_catalog_keeps_each_profile_and_workspace_apart(

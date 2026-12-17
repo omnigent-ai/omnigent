@@ -2068,7 +2068,7 @@ async def _post_model_change_with_status_sequence(
     )
     monkeypatch.setattr(
         "omnigent.harnesses.claude_native.main.resolve_native_claude_config",
-        lambda *, spec: None,
+        lambda *, spec, refresh_models=True: None,
     )
     monkeypatch.setattr(
         claude_native_bridge,
@@ -3347,7 +3347,7 @@ async def test_events_model_change_applies_the_picked_alias_verbatim(
     )
     monkeypatch.setattr(
         "omnigent.harnesses.claude_native.main.resolve_native_claude_config",
-        lambda *, spec: config,
+        lambda *, spec, refresh_models=True: config,
     )
 
     native_spec = _harness_spec("claude-native")

@@ -311,13 +311,14 @@ _UCODE_CLAUDE_CUSTOM_TIER_LABEL = "Sonnet 5"
 _DEFAULT_UCODE_AUTH_REFRESH_INTERVAL_MS = 900_000
 #: How old a live Databricks Claude discovery (a token plus two model listings) the
 #: pre-launch picker accepts. It re-resolves every ~15 s, and model services
-#: change rarely; launches keep discovering live.
+#: change rarely.
 PRELAUNCH_LIVE_DISCOVERY_MAX_AGE_S = 300.0
 #: The latest live discovery per (profile, workspace URL), with its monotonic time.
 _live_claude_discovery: dict[tuple[str, str], tuple[float, DatabricksClaudeCatalog]] = {}
 #: Oldest live discovery the current resolution may reuse; ``0`` always discovers.
+#: Defaults to the pre-launch window so repeat resolutions skip the paginated listing.
 _live_discovery_max_age_s: ContextVar[float] = ContextVar(
-    "omnigent_live_claude_discovery_max_age_s", default=0.0
+    "omnigent_live_claude_discovery_max_age_s", default=PRELAUNCH_LIVE_DISCOVERY_MAX_AGE_S
 )
 _SESSION_LABELS = {
     "omnigent.ui": "terminal",
@@ -3536,6 +3537,14 @@ def _ucode_config_for_profile(
                     "after Claude models are enabled."
                 )
             claude_models = live_models
+    else:
+        # Offline resolution: the cached map's ids stand in for the live listing, so
+        # routed-arm pinning and canonical-id overrides still apply at launch.
+        routable_models = tuple(
+            model_id
+            for model_id in dict.fromkeys(claude_models.values())
+            if workspace_state.fable_enabled or "fable" not in model_id.lower()
+        )
 
     env: dict[str, str] = {
         _UCODE_CLAUDE_BASE_URL_ENV: base_url,

@@ -730,7 +730,10 @@ async def test_handle_model_options_serves_the_claude_catalog(
     )
     # The picker accepts a recent live model discovery; nothing outside it does.
     assert discovery_max_ages == [claude_native.PRELAUNCH_LIVE_DISCOVERY_MAX_AGE_S] * 2
-    assert claude_native._live_discovery_max_age_s.get() == 0.0
+    assert (
+        claude_native._live_discovery_max_age_s.get()
+        == claude_native.PRELAUNCH_LIVE_DISCOVERY_MAX_AGE_S
+    )
 
     assert first == HostModelOptionsResultFrame(
         request_id="req_1",

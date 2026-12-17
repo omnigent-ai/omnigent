@@ -1934,7 +1934,9 @@ async def test_claude_native_model_options_use_session_launch_catalog(
     )
     resolved_specs: list[AgentSpec | None] = []
 
-    def _resolve(*, spec: AgentSpec | None) -> ClaudeNativeUcodeConfig:
+    def _resolve(
+        *, spec: AgentSpec | None, refresh_models: bool = True
+    ) -> ClaudeNativeUcodeConfig:
         resolved_specs.append(spec)
         return config
 
@@ -2023,9 +2025,11 @@ async def test_claude_native_model_options_use_session_launch_catalog(
     assert first.status_code == 200
     assert first.json() == expected
     assert second.json() == expected
-    # Auto-create and both UI reads shared one launch-time live query, and
-    # the store's fingerprint cache kept the probe to a single boot.
-    assert resolved_specs == [claude_spec]
+    # Auto-create and both UI reads shared one launch-time cached resolution plus
+    # its single background live refresh, and the store's fingerprint cache kept
+    # the probe to a single boot.
+    await asyncio.sleep(0.2)
+    assert resolved_specs == [claude_spec, claude_spec]
     assert probe_calls == [1]
 
 
@@ -2055,7 +2059,9 @@ async def test_claude_native_model_options_refresh_the_bridge_vocabulary(
 
     monkeypatch.setattr(
         "omnigent.harnesses.claude_native.main.resolve_native_claude_config",
-        lambda *, spec: ClaudeNativeUcodeConfig(env={}, api_key_helper="printf token", model=None),
+        lambda *, spec, refresh_models=True: ClaudeNativeUcodeConfig(
+            env={}, api_key_helper="printf token", model=None
+        ),
     )
 
     async def _probe(claude_config: object) -> ClaudeModelProbe:
@@ -2150,7 +2156,7 @@ async def test_claude_native_model_options_serves_probe_rows_after_pending(
     )
     monkeypatch.setattr(
         "omnigent.harnesses.claude_native.main.resolve_native_claude_config",
-        lambda *, spec: config,
+        lambda *, spec, refresh_models=True: config,
     )
     release = asyncio.Event()
 
@@ -2255,7 +2261,9 @@ async def test_claude_native_model_options_config_error_is_not_retryable(
     conv_id = "7b527915981fe729dd9a19a6dfcbca48"
     claude_spec = _harness_spec("claude-native")
 
-    def _resolve(*, spec: AgentSpec | None) -> ClaudeNativeUcodeConfig:
+    def _resolve(
+        *, spec: AgentSpec | None, refresh_models: bool = True
+    ) -> ClaudeNativeUcodeConfig:
         del spec
         raise click.ClickException("Databricks profile 'p' exposes no Claude model services.")
 
@@ -2332,7 +2340,9 @@ async def test_claude_native_model_options_expire_and_reread_the_store(
         model="system.ai.claude-opus-4-10",
     )
 
-    def _resolve(*, spec: AgentSpec | None) -> ClaudeNativeUcodeConfig:
+    def _resolve(
+        *, spec: AgentSpec | None, refresh_models: bool = True
+    ) -> ClaudeNativeUcodeConfig:
         del spec
         return config
 
@@ -2432,7 +2442,9 @@ async def test_claude_native_model_options_retire_when_a_launch_records_its_conf
             model=model,
         )
 
-    def _resolve(*, spec: AgentSpec | None) -> ClaudeNativeUcodeConfig:
+    def _resolve(
+        *, spec: AgentSpec | None, refresh_models: bool = True
+    ) -> ClaudeNativeUcodeConfig:
         del spec
         return _config("system.ai.claude-opus-4-10")
 
