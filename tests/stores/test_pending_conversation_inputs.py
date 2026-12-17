@@ -136,8 +136,9 @@ def test_pending_input_cleanup_rolls_back_labels_and_deletions_together(db_uri, 
     assert store.get_labels(session.id, (STARTUP_LABEL,)) == {STARTUP_LABEL: "ready"}
 
 
-def test_native_receipt_replaces_pending_row_once_and_keeps_order(db_uri):
-    store = SqlAlchemyConversationStore(db_uri)
+@pytest.mark.parametrize("conversation_db_uri", ["shared", "separate"], indirect=True)
+def test_native_receipt_replaces_pending_row_once_and_keeps_order(db_uri, conversation_db_uri):
+    store = SqlAlchemyConversationStore(db_uri, conversation_db_uri)
     session = store.create_conversation()
     first, second = store.append(session.id, [_input("first"), _input("second")])
     native = NewConversationItem(
@@ -147,7 +148,23 @@ def test_native_receipt_replaces_pending_row_once_and_keeps_order(db_uri):
         replaces_pending_id=first.id,
         data=first.data,
     )
-    committed = store.append(session.id, [native])[0]
+    with recorded_statements(engines=[store._conv_engine]) as statements:
+        committed = store.append(session.id, [native])[0]
+    item_reads = [
+        sql.replace('"', "").replace("`", "")
+        for sql in statements
+        if sql.lstrip().upper().startswith("SELECT") and "FROM conversation_items" in sql
+    ]
+    assert len(item_reads) == 2
+    replacement_read = next(sql for sql in item_reads if "conversation_items.id IN" not in sql)
+    selected_columns = set(
+        re.findall(r"conversation_items\.([a-z_]+)", replacement_read.split("FROM")[0])
+    )
+    assert selected_columns == {
+        "id",
+        "position",
+        "created_at",
+    }
     assert committed.created_at == first.created_at
     assert store.get_item(session.id, first.id) is None
     assert store.list_pending_inputs(session.id) == [second]
@@ -159,6 +176,43 @@ def test_native_receipt_replaces_pending_row_once_and_keeps_order(db_uri):
         assert list(
             db.scalars(select(SqlConversationItem.id).order_by(SqlConversationItem.position))
         ) == [committed.id, second.id]
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+@pytest.mark.parametrize("conversation_db_uri", ["shared", "separate"], indirect=True)
+def test_settlement_reads_only_pending_control_columns(db_uri, conversation_db_uri, cancel):
+    store = SqlAlchemyConversationStore(db_uri, conversation_db_uri)
+    session = store.create_conversation()
+    submitted, queued = store.append(session.id, [_input(), _input()])
+    history = store.append(
+        session.id,
+        [NewConversationItem(type="message", response_id="turn", data=queued.data)],
+    )[0]
+    assert store.transition_pending_input(
+        session.id, submitted.id, expected="in_progress", status="incomplete"
+    )
+    with recorded_statements(engines=[store._conv_engine]) as statements:
+        assert store.settle_pending_inputs(session.id, cancel=cancel) == [submitted.id]
+    item_reads = [
+        sql.replace('"', "").replace("`", "")
+        for sql in statements
+        if sql.lstrip().upper().startswith("SELECT") and "FROM conversation_items" in sql
+    ]
+    assert len(item_reads) == 1
+    assert set(re.findall(r"conversation_items\.([a-z_]+)", item_reads[0].split("FROM")[0])) == {
+        "workspace_id",
+        "conversation_id",
+        "id",
+        "created_at",
+        "status",
+    }
+    assert [item.id for item in store.list_pending_inputs(session.id)] == (
+        [submitted.id] if cancel else [submitted.id, queued.id]
+    )
+    assert store.list_items(session.id).data == [history]
+    assert store.get_labels(session.id, (STARTUP_LABEL,)) == {
+        STARTUP_LABEL: "cancelled" if cancel else "ready"
+    }
 
 
 def test_sdk_activation_keeps_stable_id_and_becomes_history(db_uri):
@@ -201,6 +255,20 @@ def test_bound_pending_read_and_failed_claim_does_not_change_history(db_uri):
             {"id": bytes.fromhex(session.id), "response": PENDING_INPUT_RESPONSE_ID},
         ).all()
     assert "ix_conversation_items_response_id" in str(plan)
+
+
+def test_pending_input_probe_matches_its_unbatched_form(db_uri):
+    from omnigent.stores.conversation_store import ConversationStore
+
+    store = SqlAlchemyConversationStore(db_uri)
+    ids = sorted(store.create_conversation().id for _ in range(3))
+    store.append(ids[0], [_input()])
+    store.append(ids[1], [_input().model_copy(update={"status": "failed"})])
+    for read in (SqlAlchemyConversationStore, ConversationStore):
+        # A failed-only queue has nothing to deliver, so neither form reports it.
+        assert read.sessions_with_pending_inputs(store, ids) == [ids[0]]
+    with workspace_scope(17):
+        assert store.sessions_with_pending_inputs(ids) == []
 
 
 def test_transition_is_one_conditional_write_on_the_pending_row(db_uri, monkeypatch):

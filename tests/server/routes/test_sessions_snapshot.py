@@ -740,6 +740,110 @@ async def test_session_snapshot_reads_overlays_in_one_executor_job(
 
 
 @pytest.mark.asyncio
+async def test_session_snapshot_makes_one_hop_per_read_phase(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The snapshot's reads take three executor hops, one per phase.
+
+    The items page and the runner routing share the hop before the live-status
+    probe; the agent row, its spec, the model and context window and the harness
+    share the hop after it; the overlays take the last one.
+    """
+    from omnigent.server.routes._sessions import orchestration
+
+    session_id = "1949523062921b6989466e2fc257925a"
+    spec = AgentSpec(
+        spec_version=1,
+        name="assistant",
+        executor=ExecutorSpec(config={"harness": "codex"}, model="gpt-4o", context_window=64_000),
+    )
+    executor = _JobTaggingExecutor()
+    jobs: dict[str, int] = {}
+
+    class _RecordingConversationStore(_ConversationStore):
+        def list_items(self, **kwargs: Any) -> PagedList[ConversationItem]:
+            jobs["items"] = executor.current.job
+            return super().list_items(**kwargs)
+
+    conv_store = _RecordingConversationStore([_message_item("item_1", "hi")])
+    conv = conv_store.get_conversation(session_id)
+    assert conv is not None
+    conv.agent_id = "ag_assistant"
+
+    class _Router:
+        def client_for_session_resources(self, conversation_id: str, **kwargs: Any) -> Any:
+            jobs["routing"] = executor.current.job
+            raise LookupError("no runner bound")
+
+    class _AgentStore:
+        @staticmethod
+        def get(agent_id: str) -> Any:
+            jobs["agent"] = executor.current.job
+            return SimpleNamespace(
+                id=agent_id,
+                name="assistant-row",
+                bundle_location="bundle",
+                session_id=None,
+                operator_authored=False,
+            )
+
+    class _AgentCache:
+        @staticmethod
+        def load_spec(agent_id: str, bundle_location: str, *, expand_env: bool = False) -> Any:
+            return spec
+
+        @staticmethod
+        def load(agent_id: str, bundle_location: str, *, expand_env: bool = False) -> Any:
+            jobs["spec"] = executor.current.job
+            return SimpleNamespace(spec=spec)
+
+    real_model_and_window = orchestration._session_model_and_context_window
+    real_resolve_harness = orchestration._resolve_harness
+
+    def _model_and_window(*args: Any, **kwargs: Any) -> Any:
+        jobs["model"] = executor.current.job
+        return real_model_and_window(*args, **kwargs)
+
+    def _resolve_harness(*args: Any, **kwargs: Any) -> Any:
+        jobs["harness"] = executor.current.job
+        return real_resolve_harness(*args, **kwargs)
+
+    def _liveness_lookup(session_ids: list[str]) -> dict[str, SessionLiveness]:
+        jobs["overlays"] = executor.current.job
+        return {}
+
+    monkeypatch.setattr("omnigent.runtime.get_runner_client", lambda: None)
+    monkeypatch.setattr("omnigent.runtime.get_runner_router", _Router)
+    monkeypatch.setattr(orchestration, "_session_model_and_context_window", _model_and_window)
+    monkeypatch.setattr(orchestration, "_resolve_harness", _resolve_harness)
+    loop = asyncio.get_running_loop()
+    loop.set_default_executor(executor)
+    try:
+        snapshot = await _get_session_snapshot(
+            conv_store,  # type: ignore[arg-type]
+            session_id,
+            agent_store=_AgentStore(),  # type: ignore[arg-type]
+            agent_cache=_AgentCache(),  # type: ignore[arg-type]
+            conversation=conv,
+            liveness_lookup=_liveness_lookup,
+        )
+        hops = next(executor._next_job)
+    finally:
+        loop.set_default_executor(concurrent.futures.ThreadPoolExecutor())
+        executor.shutdown(wait=True)
+
+    assert jobs["items"] == jobs["routing"]
+    assert jobs["agent"] == jobs["spec"] == jobs["model"] == jobs["harness"]
+    assert jobs["items"] < jobs["agent"] < jobs["overlays"]
+    assert hops == 3
+    assert [item.id for item in snapshot.items] == ["item_1"]
+    assert snapshot.agent_name == "assistant"
+    assert snapshot.llm_model == "gpt-4o"
+    assert snapshot.context_window == 64_000
+    assert snapshot.harness == "codex"
+
+
+@pytest.mark.asyncio
 async def test_session_snapshot_surfaces_runner_exit_report_as_failed() -> None:
     """A crashed runner's exit report surfaces as failed + last_task_error.
 

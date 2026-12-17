@@ -86,7 +86,8 @@ assert response.status_code == 403
 `bundle_files` archives caller-supplied member names/bytes. Use
 `create_native_session(client, base_url, harness="codex", metadata=metadata)` for
 the production native-wrapper spec; it returns a response dict with `session_id`.
-Its supported harnesses and model restrictions are documented in the function.
+Its supported harnesses and model restrictions are documented in the function;
+`tool_groups={"files": True}` turns on an opt-in tool group in that spec.
 Neither upload helper binds a runner or deletes the session. Bind explicitly with
 `bind_session_runner` when needed: binding can start native terminals.
 
