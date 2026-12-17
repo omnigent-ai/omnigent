@@ -1901,6 +1901,7 @@ class SqlAlchemyProjectTicketStore:
         ]
         | None = None,
         approval_enabled: Callable[[Project], bool] | None = None,
+        read_ask: bool = True,
     ) -> tuple[Ticket, list[TicketEvent]] | None:
         """Apply the change *edit* chooses from the locked ticket, with its events, at once.
 
@@ -1913,7 +1914,8 @@ class SqlAlchemyProjectTicketStore:
         *check_project* runs under both locks using the write session.
         *before_lock* runs first, for account checks preceding resource locks.
         *edit_approval* replaces *edit* and receives the latest approval and ask
-        events through two fixed indexed reads under the project and ticket locks.
+        events through up to two indexed reads under the project and ticket locks.
+        With *read_ask* false, approval edits skip the ask read and receive ``None``.
 
         :returns: The ticket and the events recorded, or ``None`` when the ticket (or,
             with *lock_project*, its project) is missing.
@@ -1966,7 +1968,11 @@ class SqlAlchemyProjectTicketStore:
                     if enabled
                     else None
                 )
-                ask = session.execute(_latest_event_query(key, "ask")).scalars().first()
+                ask = (
+                    session.execute(_latest_event_query(key, "ask")).scalars().first()
+                    if read_ask
+                    else None
+                )
                 change = edit_approval(
                     session,
                     project,
