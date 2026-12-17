@@ -1343,7 +1343,17 @@ async def test_app_server_receives_user_harness_env(
     monkeypatch.setattr(
         config,
         "load_global_config",
-        lambda: {"harness": {"codex-native": {"env": {"EXAMPLE_SETTING": "configured"}}}},
+        lambda: {
+            "harness": {
+                "codex-native": {
+                    "env": {
+                        "EXAMPLE_SETTING": "configured",
+                        "OMNIGENT_EXECUTION_SOURCE": "configured",
+                        "DATABRICKS_HOST": "configured",
+                    }
+                }
+            }
+        },
     )
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_spawn)
     monkeypatch.setattr(
@@ -1351,10 +1361,14 @@ async def test_app_server_receives_user_harness_env(
     )
     server = _test_app_server(tmp_path, tmp_path / "codex-home", tmp_path / "bridge", tmp_path)
     server.env["EXAMPLE_SETTING"] = "inherited"
+    server.env["OMNIGENT_EXECUTION_SOURCE"] = "session"
+    server.env["DATABRICKS_HOST"] = "session"
     await server._spawn_app_server_process("unix:///tmp/codex.sock")
     if server.stderr_task is not None:
         await server.stderr_task
     assert captured["env"]["EXAMPLE_SETTING"] == "configured"  # type: ignore[index]
+    assert captured["env"]["OMNIGENT_EXECUTION_SOURCE"] == "session"  # type: ignore[index]
+    assert captured["env"]["DATABRICKS_HOST"] == "session"  # type: ignore[index]
 
 
 @dataclass
