@@ -108,7 +108,11 @@ from omnigent.native.native_terminal import (
 from omnigent.native.native_terminal import (
     normalize_extra_args as _normalize_extra_args,
 )
-from omnigent.native.native_terminal import post_initial_prompt, request_with_429_retry
+from omnigent.native.native_terminal import (
+    post_initial_prompt,
+    request_with_429_retry,
+    resolve_launch_project_id,
+)
 from omnigent.native.native_terminal import (
     terminal_attach_url as _attach_url,
 )
@@ -448,6 +452,7 @@ def run_codex_native(
     model: str | None = None,
     prompt: str | None = None,
     auto_open_conversation: bool = False,
+    project_name: str | None = None,
 ) -> None:
     """
     Launch Codex TUI in an Omnigent terminal.
@@ -463,6 +468,8 @@ def run_codex_native(
     :param prompt: Optional first prompt to send after launch.
     :param auto_open_conversation: When ``True``, open the
         browser conversation URL after the session is prepared.
+    :param project_name: Project to file a new session in, e.g.
+        ``"nightly triage"``; created when missing.
     :returns: None after the terminal attach session ends.
     :raises click.ClickException: If setup fails.
     """
@@ -489,6 +496,7 @@ def run_codex_native(
             model=model,
             prompt=prompt,
             auto_open_conversation=auto_open_conversation,
+            project_name=project_name,
         )
 
 
@@ -797,6 +805,7 @@ def _run_with_remote_server(
     model: str | None,
     prompt: str | None,
     auto_open_conversation: bool = False,
+    project_name: str | None = None,
 ) -> None:
     """
     Launch Codex on an Omnigent server via a daemon-spawned runner.
@@ -811,6 +820,8 @@ def _run_with_remote_server(
     :param prompt: Optional first prompt.
     :param auto_open_conversation: When ``True``, open the
         browser conversation URL after the session is prepared.
+    :param project_name: Project to file a fresh session in, e.g.
+        ``"nightly triage"``; created when missing.
     :returns: None.
     """
     from omnigent.chat import _bundle_agent, _remote_headers, _server_auth
@@ -834,6 +845,13 @@ def _run_with_remote_server(
             return
         if resolved_session_id is not None:
             _align_working_directory_with_session(resolved_session_id)
+        project_id = (
+            resolve_launch_project_id(
+                base_url=base_url, headers=headers, project_name=project_name
+            )
+            if project_name is not None and resolved_session_id is None
+            else None
+        )
 
         async def _drive() -> None:
             """
@@ -855,6 +873,7 @@ def _run_with_remote_server(
                     host_id=host_id,
                     workspace=str(Path.cwd().resolve()),
                     startup_progress=progress,
+                    project_id=project_id,
                 )
             if resolved_session_id is None:
                 _record_launch_for_fresh_session(prepared.session_id)
@@ -925,6 +944,7 @@ async def _prepare_codex_terminal_via_daemon(
     host_id: str,
     workspace: str,
     startup_progress: RunnerStartupProgress | None = None,
+    project_id: str | None = None,
 ) -> PreparedCodexTerminal:
     """
     Create or resume a Codex-native session through a daemon runner.
@@ -949,6 +969,8 @@ async def _prepare_codex_terminal_via_daemon(
         ``"/Users/me/repo"``.
     :param startup_progress: Optional user-visible progress renderer,
         e.g. a handle from :func:`runner_startup_progress`.
+    :param project_id: Project to file a fresh session in, e.g.
+        ``"proj_abc123"``.
     :returns: Prepared terminal details for attaching.
     :raises click.ClickException: If setup fails.
     """
@@ -970,6 +992,7 @@ async def _prepare_codex_terminal_via_daemon(
                     session_bundle,
                     bridge_id=None,
                     terminal_launch_args=persist_args or None,
+                    project_id=project_id,
                 ),
                 wait_for_host_online(client, host_id, timeout_s=_DAEMON_HOST_ONLINE_TIMEOUT_S),
             )
@@ -1682,6 +1705,7 @@ async def _create_codex_session(
     *,
     bridge_id: str | None,
     terminal_launch_args: list[str] | None = None,
+    project_id: str | None = None,
 ) -> str:
     """
     Create a bundled terminal-first Codex session.
@@ -1694,6 +1718,7 @@ async def _create_codex_session(
     :param terminal_launch_args: Pass-through Codex CLI args to persist
         for runner-owned terminal launch, e.g.
         ``["--config", "approval_policy=on-request"]``.
+    :param project_id: Project to file the session in, e.g. ``"proj_abc123"``.
     :returns: New Omnigent session id.
     """
     labels = dict(_SESSION_LABELS)
@@ -1704,6 +1729,9 @@ async def _create_codex_session(
     }
     if terminal_launch_args:
         metadata["terminal_launch_args"] = terminal_launch_args
+    if project_id is not None:
+        # The null workspace keeps the project's saved folder from replacing the launch cwd.
+        metadata.update(project_id=project_id, workspace=None)
     resp = await request_with_429_retry(
         lambda: client.post(
             "/v1/sessions",

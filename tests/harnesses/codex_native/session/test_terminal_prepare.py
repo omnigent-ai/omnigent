@@ -585,6 +585,7 @@ async def test_prepare_codex_terminal_via_daemon_creates_runner_and_ensures_term
                 host_id="host_local",
                 workspace="/repo",
                 startup_progress=RunnerStartupProgress(update=progress_updates.append),
+                project_id="proj_launch",
             )
     if ensure_status != 200:
         events = [r.attributes["event"] for r in caplog.records if r.name == "omnigent.startup"]
@@ -606,6 +607,8 @@ async def test_prepare_codex_terminal_via_daemon_creates_runner_and_ensures_term
     assert isinstance(create_body, bytes)
     assert b'"terminal_launch_args"' in create_body
     assert b"approval_policy=on-request" in create_body
+    assert b'"project_id": "proj_launch"' in create_body
+    assert b'"workspace": null' in create_body
     assert (
         "POST",
         "/v1/hosts/host_local/runners",
@@ -668,9 +671,10 @@ async def test_prepare_codex_terminal_via_daemon_overlaps_create_and_host_wait(
         *,
         bridge_id: str | None,
         terminal_launch_args: list[str] | None = None,
+        project_id: str | None = None,
     ) -> str:
         """Record the create window, yielding so a concurrent wait can start."""
-        del client, bundle, bridge_id, terminal_launch_args
+        del client, bundle, bridge_id, terminal_launch_args, project_id
         order.append("create:start")
         await asyncio.sleep(0)
         order.append("create:end")

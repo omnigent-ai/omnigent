@@ -16,6 +16,8 @@ from omnigent.util.http_retry import bounded_retry_after_seconds
 DAEMON_HOST_ONLINE_TIMEOUT_S = 30.0
 DAEMON_RUNNER_ONLINE_TIMEOUT_S = 60.0
 DAEMON_TERMINAL_READY_TIMEOUT_S = 60.0
+# First release whose multipart session create accepts ``project_id``.
+PROJECT_FILING_MIN_SERVER_VERSION = "0.12.0"
 _HTTP_429_RETRY_DELAYS_S = (0.5, 1.0, 2.0, 4.0)
 _HTTP_429_MAX_RETRY_AFTER_S = 10.0
 _sleep = asyncio.sleep
@@ -154,6 +156,53 @@ async def post_initial_prompt(
             f"{harness_name} initial prompt failed ({response.status_code}): "
             f"{error_text(response)}\n{unsent}"
         )
+
+
+def resolve_launch_project_id(*, base_url: str, headers: dict[str, str], project_name: str) -> str:
+    """Return the id of the caller's project named *project_name*, creating it if missing.
+
+    Runs before the session is created, so a failure leaves no session behind.
+
+    :param base_url: Omnigent server base URL.
+    :param headers: HTTP auth headers for Omnigent requests.
+    :param project_name: Name passed to ``--project``, e.g. ``"nightly triage"``.
+    :returns: The project id, e.g. ``"proj_abc123"``.
+    :raises click.ClickException: If the server can't file new sessions in a
+        project, or the project can't be listed or created.
+    """
+    from packaging.version import InvalidVersion, Version
+
+    from omnigent.cli_auth import open_server_client
+    from omnigent.runner.session_projects import (
+        _MOVE_SOURCE_CHECKS,
+        _server_checks_source,
+        resolve_project_id,
+    )
+
+    async def resolve() -> tuple[str, bool]:
+        async with open_server_client(base_url, headers=headers, timeout=30.0) as client:
+            response = await client.get("/api/version")
+            response.raise_for_status()
+            reported = response.json().get("version")
+            try:
+                supported = Version(str(reported)) >= Version(PROJECT_FILING_MIN_SERVER_VERSION)
+            except InvalidVersion:
+                # Workspace builds report a placeholder; servers with this flag (0.22+) accept it.
+                supported = await _server_checks_source(client, _MOVE_SOURCE_CHECKS)
+            if not supported:
+                raise click.ClickException(
+                    f"This Omnigent server ({reported}) can't file new sessions in a project. "
+                    f"--project needs server {PROJECT_FILING_MIN_SERVER_VERSION} or later."
+                )
+            return await resolve_project_id(client, project_name)
+
+    try:
+        project_id, created = asyncio.run(resolve())
+    except (httpx.HTTPError, ValueError) as exc:
+        raise click.ClickException(f"Could not use project {project_name!r}: {exc}") from exc
+    if created:
+        click.echo(f"omnigent: created project {project_name!r}.", err=True)
+    return project_id
 
 
 def terminal_attach_url(base_url: str, session_id: str, terminal_id: str) -> str:

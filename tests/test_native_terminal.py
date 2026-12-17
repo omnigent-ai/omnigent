@@ -395,3 +395,93 @@ def test_normalize_extra_args_extra_args_wins_over_legacy_with_warning() -> None
             extra_args=("--new",), legacy_args=("--old",), legacy_param="pi_args"
         )
     assert result == ("--new",)
+
+
+def _serve_projects(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    version: str,
+    projects: list[dict[str, str]],
+    list_status: int = 200,
+    info: dict[str, bool] | None = None,
+) -> list[httpx.Request]:
+    """Route ``open_server_client`` to a mock server that lists and creates projects."""
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.path == "/api/version":
+            return httpx.Response(200, json={"version": version})
+        if request.url.path == "/v1/info" and info is not None:
+            return httpx.Response(200, json=info)
+        if request.method == "GET" and request.url.path == "/v1/projects":
+            return httpx.Response(list_status, json={"data": projects, "has_more": False})
+        if request.method == "POST" and request.url.path == "/v1/projects":
+            return httpx.Response(201, json={"id": "proj_new", **json.loads(request.content)})
+        return httpx.Response(404)
+
+    monkeypatch.setattr(
+        "omnigent.cli_auth.open_server_client",
+        lambda base_url, **kwargs: httpx.AsyncClient(
+            base_url=base_url, transport=httpx.MockTransport(handler), **kwargs
+        ),
+    )
+    return requests
+
+
+_EXISTING = [{"id": "proj_old", "name": "nightly triage"}]
+
+
+@pytest.mark.parametrize(
+    ("version", "info", "projects", "expected_id", "created"),
+    [
+        ("0.12.0", None, _EXISTING, "proj_old", False),
+        ("0.12.0", None, [], "proj_new", True),
+        ("source", {"session_move_source_checks": True}, _EXISTING, "proj_old", False),
+    ],
+)
+def test_resolve_launch_project_id_reuses_or_creates_the_named_project(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    version: str,
+    info: dict[str, bool] | None,
+    projects: list[dict[str, str]],
+    expected_id: str,
+    created: bool,
+) -> None:
+    """An existing project is reused; a missing one is created and the user is told."""
+    requests = _serve_projects(monkeypatch, version=version, projects=projects, info=info)
+
+    project_id = native_terminal.resolve_launch_project_id(
+        base_url="https://example.test", headers={}, project_name="nightly triage"
+    )
+
+    assert project_id == expected_id
+    posts = [json.loads(r.content) for r in requests if r.method == "POST"]
+    assert posts == ([{"name": "nightly triage"}] if created else [])
+    assert ("created project 'nightly triage'" in capsys.readouterr().err) is created
+
+
+@pytest.mark.parametrize(
+    ("version", "list_status", "message"),
+    [
+        ("0.11.9", 200, "needs server 0.12.0 or later"),
+        ("dev", 200, "needs server 0.12.0 or later"),
+        ("0.12.0", 500, "Could not use project 'nightly triage'"),
+    ],
+)
+def test_resolve_launch_project_id_fails_before_creating_anything(
+    monkeypatch: pytest.MonkeyPatch,
+    version: str,
+    list_status: int,
+    message: str,
+) -> None:
+    """A server that can't file sessions in a project, or a failed lookup, stops the launch."""
+    requests = _serve_projects(monkeypatch, version=version, projects=[], list_status=list_status)
+
+    with pytest.raises(click.ClickException, match=message):
+        native_terminal.resolve_launch_project_id(
+            base_url="https://example.test", headers={}, project_name="nightly triage"
+        )
+
+    assert [r for r in requests if r.method == "POST"] == []

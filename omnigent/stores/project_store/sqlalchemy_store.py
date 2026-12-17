@@ -17,10 +17,11 @@ import zstandard
 from sqlalchemy import (
     LargeBinary,
     asc,
+    case,
     delete,
+    func,
     select,
     text,
-    tuple_,
     type_coerce,
     update,
 )
@@ -37,6 +38,7 @@ from omnigent.db.db_models import (
     SqlProjectTicketCounter,
     current_workspace_id,
 )
+from omnigent.db.keyset import keyset_after
 from omnigent.db.preference_rows import upsert_preference_row
 from omnigent.db.query_context import query_name_scope
 from omnigent.db.utils import (
@@ -70,6 +72,8 @@ _TICKET_NUMBER_INDEX_COLUMNS = ["workspace_id", "project_id", "number"]
 _TICKET_COUNTER_COLUMNS = ["workspace_id", "project_id", "last_number"]
 _TICKET_COUNTER_PRIMARY_KEY = ["workspace_id", "project_id"]
 _TICKET_NUMBER_READINESS_RETRY_SECONDS = 60.0
+# Name uniqueness is checked over at most this many of an owner's projects.
+_NAME_CHECK_PROJECTS_MAX = 10_000
 
 
 @dataclass
@@ -681,15 +685,33 @@ class SqlAlchemyProjectStore(ProjectStore):
         :param name: The candidate name.
         :param exclude_id: A project id to exclude (the row being renamed).
         :returns: ``True`` if another of the owner's projects has this name.
+        :raises OmnigentError: ``CONFLICT`` when the owner has more projects than
+            the check reads.
         """
-        stmt = select(SqlProject.id).where(
-            SqlProject.workspace_id == current_workspace_id(),
-            SqlProject.user_id == user_id,
-            SqlProject.name == name,
+        owned = (
+            select(SqlProject.id, SqlProject.name)
+            .where(
+                SqlProject.workspace_id == current_workspace_id(),
+                SqlProject.user_id == user_id,
+            )
+            .order_by(asc(SqlProject.created_at), asc(SqlProject.id))
+            .limit(_NAME_CHECK_PROJECTS_MAX + 1)
+            .subquery()
         )
+        same_name = owned.c.name == name
         if exclude_id is not None:
-            stmt = stmt.where(SqlProject.id != exclude_id)
-        return session.execute(stmt).first() is not None
+            same_name = same_name & (owned.c.id != exclude_id)
+        examined, matches = session.execute(
+            select(func.count(), func.sum(case((same_name, 1), else_=0))).select_from(owned)
+        ).one()
+        if matches:
+            return True
+        if examined > _NAME_CHECK_PROJECTS_MAX:
+            raise OmnigentError(
+                f"Can't check project names past {_NAME_CHECK_PROJECTS_MAX} projects",
+                code=ErrorCode.CONFLICT,
+            )
+        return False
 
     def create(
         self,
@@ -779,7 +801,11 @@ class SqlAlchemyProjectStore(ProjectStore):
                 if after is None or after.user_id != user_id:
                     raise ValueError("after must be the id of one of your projects")
                 stmt = stmt.where(
-                    tuple_(SqlProject.created_at, SqlProject.id) > (after.created_at, after.id)
+                    keyset_after(
+                        self._engine.dialect.name,
+                        (SqlProject.created_at, SqlProject.id),
+                        (after.created_at, after.id),
+                    )
                 )
             stmt = stmt.order_by(asc(SqlProject.created_at), asc(SqlProject.id)).limit(limit + 1)
             rows = session.execute(stmt).scalars().all()

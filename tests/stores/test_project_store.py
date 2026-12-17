@@ -688,6 +688,31 @@ def test_duplicate_name_rejected_for_null_owner(store: SqlAlchemyProjectStore) -
     assert exc.value.code == ErrorCode.ALREADY_EXISTS
 
 
+def test_name_check_refuses_owners_past_its_row_cap(
+    store: SqlAlchemyProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An owner with more projects than the name check reads can't add an unchecked name."""
+    monkeypatch.setattr(project_store_module, "_NAME_CHECK_PROJECTS_MAX", 2)
+    for name in ("First", "Second", "Third"):
+        store.create(_uid(name), name, "alice@example.com")
+
+    with pytest.raises(OmnigentError) as duplicate:
+        store.create(_uid("again"), "First", "alice@example.com")
+    with pytest.raises(OmnigentError) as unchecked:
+        store.create(_uid("Fourth"), "Fourth", "alice@example.com")
+    with pytest.raises(OmnigentError) as renamed:
+        store.update(_uid("Third"), user_id="alice@example.com", name="Renamed")
+
+    assert duplicate.value.code == ErrorCode.ALREADY_EXISTS
+    assert unchecked.value.code == renamed.value.code == ErrorCode.CONFLICT
+    assert sorted(p.name for p in store.list(user_id="alice@example.com")) == [
+        "First",
+        "Second",
+        "Third",
+    ]
+    assert store.create(_uid("bob"), "Fourth", "bob@example.com").name == "Fourth"
+
+
 def test_duplicate_name_lands_when_precheck_is_bypassed(
     store: SqlAlchemyProjectStore,
 ) -> None:

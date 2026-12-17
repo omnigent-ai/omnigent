@@ -296,6 +296,32 @@ async def test_create_claude_session_persists_terminal_launch_args() -> None:
     assert BRIDGE_ID_LABEL_KEY.encode() not in body
 
 
+@pytest.mark.parametrize(
+    "create_session", [claude_native._create_claude_session, codex_native._create_codex_session]
+)
+async def test_create_session_files_project_and_keeps_launch_workspace(
+    create_session: Any,
+) -> None:
+    """A project-filed create sends a null workspace so the project folder can't replace cwd."""
+    bodies: list[bytes] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(request.content)
+        return httpx.Response(201, json={"session_id": "conv_new"})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="https://example.com"
+    ) as client:
+        await create_session(client, b"bundle", bridge_id=None, project_id="proj_launch")
+        await create_session(client, b"bundle", bridge_id=None)
+
+    filed, unfiled = bodies
+    assert b'"project_id": "proj_launch"' in filed
+    assert b'"workspace": null' in filed
+    assert b'"project_id"' not in unfiled
+    assert b'"workspace"' not in unfiled
+
+
 async def test_create_claude_session_stamps_passed_effort_over_settings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
