@@ -944,6 +944,30 @@ def test_resolve_matching_text_drops_only_generated_leading_markers() -> None:
     assert pending_inputs.snapshot_for("conv_a") == []
 
 
+def test_an_attachment_match_does_not_excuse_a_text_only_twin() -> None:
+    """A record behind an attachment marker cannot be a text-only entry's, even with equal text.
+
+    Only the entries the matching pass could have selected count as same-text
+    twins, so a never-recorded text-only copy stays reportable as skipped.
+    """
+    with_image = pending_inputs.record(
+        "conv_a", [{"type": "input_image", "url": "img://1"}, _text_block("same")]
+    )
+    text_only = pending_inputs.record("conv_a", [_text_block("same")])
+    later = pending_inputs.record("conv_a", [_text_block("later")])
+
+    first = pending_inputs.resolve_matching_text("conv_a", "[Attached: /tmp/x.png]\n\nsame")
+    assert first.matched is not None and first.matched.pending_id == with_image
+    assert first.match_method == "attachment_normalized_text"
+    assert first.same_text_pending_ids == []
+    pending_inputs.mark_text_matched_elsewhere("conv_a", first.same_text_pending_ids)
+
+    second = pending_inputs.resolve_matching_text("conv_a", "later")
+    assert second.matched is not None and second.matched.pending_id == later
+    assert [entry.pending_id for entry in second.skipped] == [text_only]
+    assert second.uncertain == []
+
+
 def test_record_keeps_a_new_entry_when_every_other_entry_is_held() -> None:
     """A fresh record is never the eviction victim, even with the whole cap held."""
     cap = pending_inputs._MAX_ENTRIES_PER_CONVERSATION

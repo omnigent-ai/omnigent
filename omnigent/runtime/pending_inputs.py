@@ -1119,6 +1119,8 @@ def resolve_matching_text(
         interrupted = [entry.interrupted for _pid, entry in ordered]
         match_index = _first_match(texts, exact_needle, interrupted)
         match_method = "normalized_text"
+        # Entries the selected pass could have matched; only they are same-text twins.
+        pass_candidates = [index for index, body in enumerate(texts) if body == exact_needle]
         if match_index is None:
             match_method = "attachment_normalized_text"
             marker_matches: list[int] = []
@@ -1132,6 +1134,7 @@ def resolve_matching_text(
                 ):
                     marker_matches.append(index)
             match_index = _prefer_live(marker_matches, interrupted)
+            pass_candidates = marker_matches
         if match_index is None:
             return MatchedDrain(matched=None, skipped=[])
         if report_ambiguity:
@@ -1158,12 +1161,8 @@ def resolve_matching_text(
         # Queue order cannot tell which same-text entry this mirror belongs to;
         # the caller marks the others once the mirror is saved.
         same_text_pending_ids = (
-            [
-                pid
-                for index, (pid, _entry) in enumerate(ordered)
-                if index != match_index and texts[index] == texts[match_index]
-            ]
-            if not shell_command and texts[match_index]
+            [ordered[index][0] for index in pass_candidates if index != match_index]
+            if not shell_command
             else []
         )
         for pending_id, entry in [*skipped_entries, (matched_id, matched_entry)]:
