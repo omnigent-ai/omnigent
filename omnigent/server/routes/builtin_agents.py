@@ -208,7 +208,8 @@ class _AgentRoute(APIRoute):
 
     def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
         handler = super().get_route_handler()
-        patch = "PATCH" in self.methods
+        # APIRoute.methods is Optional on fastapi 0.162.
+        patch = "PATCH" in (self.methods or ())
         if not patch and not self.path.endswith("/{agent_id}/config"):
             return handler
 

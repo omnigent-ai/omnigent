@@ -12,7 +12,12 @@ from typing import Any
 
 import pytest
 
-from omnigent.runner import github_etag_reads, github_resource, pr_resource
+from omnigent.runner import (
+    github_etag_reads,
+    github_resource,
+    github_review_threads,
+    pr_resource,
+)
 from omnigent.runner.session_prs import PullRequestRef
 
 _URL = "https://github.com/example/app/pull/7"
@@ -43,10 +48,15 @@ class FakeGitHub:
     pr_reads: int = 0
     echo_etags: bool = True
     merge_state: str = "CLEAN"
+    state: str = "OPEN"
     # Whether the token may read checks; gh drops ``statusCheckRollup`` when it may not.
     checks_readable: bool = True
     # The timeout each REST probe ran with.
     probe_timeouts: list[float] = field(default_factory=list)
+    thread_reads: int = 0
+    base: str = "b" * 40
+    # Whether GitHub answers the review-thread query with errors beside its data.
+    thread_errors: bool = False
 
     def change(self, endpoint: str) -> None:
         self.etags[endpoint] = f'W/"{endpoint}-{len(self.calls)}"'
@@ -63,11 +73,29 @@ class FakeGitHub:
             self.pr_reads += 1
             pr = {"number": 7, "url": _URL, "title": self.title, "headRefOid": self.head}
             pr["mergeStateStatus"] = self.merge_state
+            pr["state"] = self.state
             if self.checks_readable:
                 pr["statusCheckRollup"] = []
             return 0, json.dumps({**pr, "read": self.pr_reads}), ""
         if argv[1:3] == ["auth", "token"]:
             return 0, "active-token\n", ""
+        if argv[1] == "api" and "graphql" in argv:
+            with open(argv[argv.index("--input") + 1], encoding="utf-8") as payload:
+                assert "reviewThreads" in json.load(payload)["query"]
+            self.thread_reads += 1
+            thread = {"id": f"PRRT_{self.thread_reads}", "comments": {"nodes": [{"id": "C_1"}]}}
+            pr = {
+                "headRefOid": self.head,
+                "baseRefOid": self.base,
+                "reviewThreads": {
+                    "nodes": [thread],
+                    "pageInfo": {"hasNextPage": True, "endCursor": "next"},
+                },
+            }
+            answer: dict[str, Any] = {"data": {"repository": {"pullRequest": pr}}}
+            if self.thread_errors:
+                answer["errors"] = [{"message": "Something went wrong"}]
+            return 0, json.dumps(answer), ""
         assert argv[1] == "api" and "--include" in argv, argv
         self.probe_timeouts.append(timeout)
         endpoint = next(word for word in argv[2:] if word.startswith("repos/"))
@@ -78,6 +106,14 @@ class FakeGitHub:
         if f"If-None-Match: {etag}" in sent:
             echoed = f"Etag: {etag}\r\n" if self.echo_etags else ""
             return 1, f"HTTP/1.1 304 Not Modified\r\n{echoed}\r\n", "gh: HTTP 304"
+        jq = argv[argv.index("--jq") + 1]
+        if "/comments?" in endpoint and not jq.startswith("if type"):
+            # gh's jq on a list answer: ``.total_count`` fails, so gh exits 1 after the 200.
+            return (
+                1,
+                f"HTTP/2.0 200 OK\r\nEtag: {etag}\r\n\r\n",
+                "expected an object but got: array",
+            )
         total = f"{self.check_runs}\n" if "/check-runs?" in endpoint else ""
         return 0, f"HTTP/2.0 200 OK\r\nEtag: {etag}\r\nX-Ratelimit-Used: 1\r\n\r\n{total}", ""
 
@@ -85,7 +121,7 @@ class FakeGitHub:
         return [
             next(word for word in argv if word.startswith("repos/"))
             for argv, _ in self.calls
-            if argv[1] == "api"
+            if argv[1] == "api" and "--include" in argv
         ]
 
 
@@ -171,6 +207,16 @@ def test_a_read_whose_merge_state_is_still_unknown_isnt_reused(github: FakeGitHu
     assert not github_etag_reads._kept
     github.merge_state = "BEHIND"
     assert [_read()["read"] for _ in range(3)] == [6, 7, 7]
+
+
+@pytest.mark.parametrize("state", ["MERGED", "CLOSED"])
+def test_a_pr_no_longer_open_is_reused_though_its_merge_state_is_unknown(
+    github: FakeGitHub, state: str
+) -> None:
+    # GitHub reports no mergeability for a merged or closed PR; there's nothing left to settle.
+    github.merge_state, github.state = "UNKNOWN", state
+
+    assert [_read()["read"] for _ in range(4)] == [1, 2, 2, 2]
 
 
 def test_a_head_that_isnt_a_commit_sha_is_never_probed(github: FakeGitHub) -> None:
@@ -446,3 +492,114 @@ def test_a_polled_head_with_too_many_check_runs_stays_recent(
 
     # The idle entry goes first, not the mark polled a moment ago.
     assert [key[0] for key in github_etag_reads._kept] == [_URL, "third"]
+
+
+_COMMENTS = "repos/example/app/pulls/7/comments?per_page=100&sort=updated&direction=desc"
+
+
+def _threads(etag_reads: object = True, **page: str) -> dict[str, Any]:
+    with pr_resource.github_read_budget_scope(None, etag_reads):
+        return github_review_threads.read_threads("/root", _REFERENCE, **page)
+
+
+def _thread_read(page: dict[str, Any]) -> str:
+    """Which GraphQL read the page came from, as its one thread's id names it."""
+    return page["data"][0]["id"]
+
+
+def test_an_unchanged_first_page_of_review_threads_is_reused_for_60_s(github: FakeGitHub) -> None:
+    assert _thread_read(_threads()) == "PRRT_1"
+    # With no account chosen, the read runs as the account its probes asked as, so the page
+    # kept under that account's key holds that account's rights.
+    reads = [env for argv, env in github.calls if "graphql" in argv]
+    assert [env["GH_TOKEN"] if env else None for env in reads] == ["active-token"]
+    github.calls.clear()
+    assert _thread_read(_threads()) == "PRRT_1"
+    assert github.thread_reads == 1
+    # The probes run concurrently, so they're recorded in either order.
+    assert Counter(github.probes()) == Counter([_ISSUE, _COMMENTS])
+    # Each asked with the ETag GitHub gave that URL, as the read's account.
+    for argv, env in github.calls:
+        if "--include" not in argv:
+            continue
+        endpoint = next(word for word in argv if word.startswith("repos/"))
+        assert [argv[i + 1] for i, word in enumerate(argv) if word == "-H"] == [
+            f"If-None-Match: {github.etag(endpoint)}"
+        ]
+        assert env is not None and env["GH_TOKEN"] == "active-token"
+
+    # A thread resolved by someone else moves no ETag, so a kept page is at most 60 s old.
+    _NOW[0] += github_review_threads.REUSE_SECONDS
+    assert _thread_read(_threads()) == "PRRT_2"
+    assert _thread_read(_threads()) == "PRRT_2"
+
+
+@pytest.mark.parametrize("changed", [_ISSUE, _COMMENTS], ids=["push-or-review", "comment"])
+def test_a_changed_probe_reads_the_review_threads_again(github: FakeGitHub, changed: str) -> None:
+    _threads()
+    github.change(changed)
+
+    assert _thread_read(_threads()) == "PRRT_2"
+    assert _thread_read(_threads()) == "PRRT_2"
+
+
+def test_review_threads_and_the_info_read_are_kept_apart(github: FakeGitHub) -> None:
+    _warm(github)
+    # The info read kept from before can't stand in for the threads, or the other way round.
+    assert _thread_read(_threads()) == "PRRT_1"
+    assert _read()["read"] == 2
+    assert _thread_read(_threads()) == "PRRT_1"
+    assert {key[2] for key in github_etag_reads._kept if len(key) == 3} == {"review_threads"}
+
+
+def test_a_later_page_always_reads_and_a_moved_revision_reads_the_first_again(
+    github: FakeGitHub,
+) -> None:
+    first = _threads()
+    pinned = {"after": "next", "head_sha": first["head_sha"], "base_sha": first["base_sha"]}
+    github.calls.clear()
+    assert _thread_read(_threads(**pinned)) == "PRRT_2"
+    assert github.probes() == []
+
+    # The base moved, which no probe sees: the page asked for is refused, and the refresh
+    # it asks for reads the first page again rather than the kept one.
+    github.base = "c" * 40
+    with pytest.raises(ValueError, match="refresh"):
+        _threads(**pinned)
+    assert _thread_read(_threads()) == "PRRT_4"
+
+
+def test_a_partly_answered_first_page_isnt_kept(github: FakeGitHub) -> None:
+    github.thread_errors = True
+    assert [_thread_read(_threads()) for _ in range(3)] == ["PRRT_1", "PRRT_2", "PRRT_3"]
+    github.thread_errors = False
+    # A whole page is kept, with the ETags its probes got before it.
+    assert [_thread_read(_threads()) for _ in range(3)] == ["PRRT_4", "PRRT_4", "PRRT_4"]
+
+
+def test_a_rate_limited_review_comments_probe_reads_the_threads(github: FakeGitHub) -> None:
+    # Other probe failures fall back the same way; see test_a_failed_probe_reads_as_before.
+    _threads()
+    github.failures[_COMMENTS] = (1, "", "gh: API rate limit exceeded for user ID 1. (HTTP 403)")
+    # The read answers, though the probe didn't: the read's own rate-limit watch covers only it.
+    assert _thread_read(_threads()) == "PRRT_2"
+    del github.failures[_COMMENTS]
+    # The ETag kept from before the failure still describes a state no newer than the read.
+    assert _thread_read(_threads()) == "PRRT_2"
+
+
+def test_review_threads_send_no_probe_with_the_flag_off(github: FakeGitHub) -> None:
+    assert _thread_read(_threads()) == "PRRT_1"
+    for stamp, fresh in ((False, "PRRT_2"), (None, "PRRT_3")):
+        with github_resource._gh_call_count_scope() as count:
+            # Off, or unstamped by an older server: each page is GitHub's answer now.
+            assert _thread_read(_threads(stamp)) == fresh
+        assert Counter(command for command, _ in count.by_command.elements()) == {"api graphql": 1}
+
+
+def test_the_hosts_own_change_reads_the_review_threads_again(github: FakeGitHub) -> None:
+    _threads()
+    # e.g. a reply or a resolve through the host, which forgets every kept read when it ends.
+    with github_etag_reads.forgetting_after():
+        pass
+    assert _thread_read(_threads()) == "PRRT_2"

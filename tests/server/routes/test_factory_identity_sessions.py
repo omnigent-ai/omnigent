@@ -150,6 +150,7 @@ async def client_for(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIt
         authenticated: bool = True,
         auth_provider: UnifiedAuthProvider | None = None,
         account_store: Any = None,
+        mount_factory_gateway: bool = False,
     ) -> httpx.AsyncClient:
         """A server with *features*. Without *authenticated*, it has no sign-in, like a
         local server for one person."""
@@ -181,6 +182,7 @@ async def client_for(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIt
             account_store=account_store,
             feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}),
             plane=plane,
+            mount_factory_gateway=mount_factory_gateway,
         )
         client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
         clients.append(client)

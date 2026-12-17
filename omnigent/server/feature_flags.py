@@ -61,6 +61,7 @@ class Feature(StrEnum):
     SESSION_LOOPS = "session_loops"
     SPLITTABLE_TERMINAL_VIEW_UI = "splittable_terminal_view_ui"
     SIDEBAR_WINDOWED_ROWS = "sidebar_windowed_rows"
+    SIDEBAR_OWNER_FILTER_ALL_DEFAULT = "sidebar_owner_filter_all_default"
     CHAT_COMPOSER_CODEMIRROR = "chat_composer_codemirror"
     WORKFLOWS = "workflows"
     SESSION_OVERVIEW = "session_overview"
@@ -100,6 +101,8 @@ class Feature(StrEnum):
     SERVING_CAPACITY = "serving_capacity"
     SAVED_MESSAGE_DELIVERY = "saved_message_delivery"
     TRANSIENT_ERROR_RETRIES = "transient_error_retries"
+    SCHEDULED_RUN_SANDBOX_CLEANUP = "scheduled_run_sandbox_cleanup"
+    INBOX_SUBAGENT_READ_ONLY = "inbox_subagent_read_only"
 
 
 class FeatureIntent(StrEnum):
@@ -455,6 +458,12 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.24.0",
     ),
     FeatureDefinition(
+        feature=Feature.SIDEBAR_OWNER_FILTER_ALL_DEFAULT,
+        description="Default the sidebar owner filter to All when no choice is saved",
+        owner="web",
+        review_by_release="0.33.0",
+    ),
+    FeatureDefinition(
         feature=Feature.CHAT_COMPOSER_CODEMIRROR,
         description="Write chat messages in a CodeMirror editor instead of the plain text box",
         owner="web",
@@ -684,6 +693,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         frontend_visible=False,
     ),
     FeatureDefinition(
+        feature=Feature.SCHEDULED_RUN_SANDBOX_CLEANUP,
+        description=(
+            "Before a new-session managed scheduled run provisions its sandbox, tear down the "
+            "sandboxes of the task's earlier idle runs, within a bounded per-fire budget"
+        ),
+        owner="server",
+        review_by_release="0.28.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
+    FeatureDefinition(
         feature=Feature.TRANSIENT_ERROR_RETRIES,
         description=(
             "In the CLI's and host's SDK client, also ride out 502, 503, 504, a reset or a read "
@@ -722,6 +742,15 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="server",
         review_by_release="0.34.0",
         frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.INBOX_SUBAGENT_READ_ONLY,
+        description=(
+            "Read each mirrored sub-agent's session in the Inbox, so its approvals can't be "
+            "answered there while the sub-agent is read-only"
+        ),
+        owner="web",
+        review_by_release="0.33.0",
     ),
 )
 

@@ -1,4 +1,4 @@
-// Guards read-only project viewing, comment permissions and HTTP lifecycle contracts.
+// Guards project document viewing and editing, comment permissions and HTTP lifecycle contracts.
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { useState } from "react";
 import { useLocation } from "react-router-dom";
@@ -39,7 +39,10 @@ function URLState() {
   return <output data-testid="url">{useLocation().search}</output>;
 }
 
-afterEach(() => onlineManager.setOnline(true));
+afterEach(() => {
+  onlineManager.setOnline(true);
+  vi.unstubAllGlobals();
+});
 
 const paths: string[] = [];
 const navigation = {
@@ -51,7 +54,214 @@ const navigation = {
   workspaceHome: null,
 };
 
+function stubIntersectionObservers() {
+  const observers: {
+    active: boolean;
+    callback: IntersectionObserverCallback;
+    root: Element | Document | null;
+  }[] = [];
+  vi.stubGlobal(
+    "IntersectionObserver",
+    class {
+      private record: (typeof observers)[number];
+      constructor(callback: IntersectionObserverCallback, options?: IntersectionObserverInit) {
+        this.record = { active: true, callback, root: options?.root ?? null };
+        observers.push(this.record);
+      }
+      observe() {}
+      disconnect() {
+        this.record.active = false;
+      }
+    },
+  );
+  const active = () => observers.findLast((observer) => observer.active);
+  return {
+    active,
+    intersect: () =>
+      active()?.callback(
+        [{ isIntersecting: true } as IntersectionObserverEntry],
+        {} as IntersectionObserver,
+      ),
+  };
+}
+
 describe("Factory files", () => {
+  it("bounds automatic loading and preserves a fallback after a sparse page", async () => {
+    const observer = stubIntersectionObservers();
+    const state = await serve();
+    let releaseFailedPage!: () => void;
+    const failedPageHeld = new Promise<void>((resolve) => {
+      releaseFailedPage = resolve;
+    });
+    let secondPageRequests = 0;
+    state.onRequest = async (request) => {
+      if (!request.url.pathname.endsWith("/files")) return undefined;
+      const after = request.url.searchParams.get("after");
+      if (!after) return json(page([state.file], "second"));
+      if (after === "second") {
+        secondPageRequests += 1;
+        if (secondPageRequests === 1) {
+          await failedPageHeld;
+          return json({ error: { code: "unavailable", message: "Page unavailable" } }, 500);
+        }
+        return json(page([{ ...state.file, id: "second", title: "Second file" }], "third"));
+      }
+      if (after === "third")
+        return json(
+          page([{ ...state.file, id: "sparse", title: "Other folder", folder: "other" }], "fourth"),
+        );
+      return json(page([{ ...state.file, id: "third", title: "Third file" }]));
+    };
+    mount(<ProjectFilesView projectId="project" projectName="Example" canEdit={false} level={2} />);
+    await screen.findByRole("button", { name: /Design notes/ });
+    expect(screen.getByRole("button", { name: "Load more files" })).toHaveClass("sr-only");
+    await waitFor(() => expect(observer.active()).toBeDefined());
+    const filesRegion = screen.getByRole("region", { name: "Project files" });
+    const scrollRoot = within(filesRegion).getByRole("navigation", {
+      name: "Folder path",
+    }).parentElement;
+    expect(scrollRoot).toHaveClass("overflow-auto");
+    expect(observer.active()!.root).toBe(scrollRoot);
+
+    act(observer.intersect);
+    await waitFor(() => expect(secondPageRequests).toBe(1));
+    await act(async () => {
+      observer.intersect();
+      await Promise.resolve();
+    });
+    expect(secondPageRequests).toBe(1);
+    await act(async () => releaseFailedPage());
+    await screen.findByRole("button", { name: "Retry files" });
+
+    scrollRoot!.scrollTop = 20;
+    await act(async () => {
+      fireEvent.scroll(scrollRoot!);
+      observer.intersect();
+      await Promise.resolve();
+    });
+    expect(secondPageRequests).toBe(1);
+    click("Retry files");
+    await screen.findByRole("button", { name: /Second file/ });
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Load more files" })).not.toHaveClass("sr-only"),
+    );
+    expect(secondPageRequests).toBe(2);
+
+    Object.defineProperties(scrollRoot!, {
+      clientHeight: { configurable: true, value: 100 },
+      scrollHeight: { configurable: true, value: 200 },
+    });
+    expect(screen.getByRole("button", { name: "Load more files" })).not.toHaveClass("sr-only");
+    Object.defineProperty(scrollRoot!, "clientHeight", { configurable: true, value: 300 });
+    expect(screen.getByRole("button", { name: "Load more files" })).not.toHaveClass("sr-only");
+
+    const observerBeforeUpwardScroll = observer.active();
+    scrollRoot!.scrollTop = 10;
+    fireEvent.scroll(scrollRoot!);
+    expect(observer.active()).toBe(observerBeforeUpwardScroll);
+
+    scrollRoot!.scrollTop = 30;
+    fireEvent.scroll(scrollRoot!);
+    await waitFor(() => expect(observer.active()).not.toBe(observerBeforeUpwardScroll));
+    act(observer.intersect);
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Load more files" })).not.toHaveClass("sr-only"),
+    );
+    expect(screen.queryByRole("button", { name: /Other folder/ })).toBeNull();
+
+    click("Load more files");
+    await screen.findByRole("button", { name: /Third file/ });
+    const fileRequests = () =>
+      state.requests.filter((request) => request.url.pathname.endsWith("/files"));
+    expect(fileRequests()).toHaveLength(5);
+    await act(async () => {
+      observer.intersect();
+      await Promise.resolve();
+    });
+    expect(fileRequests()).toHaveLength(5);
+    expect(screen.queryByRole("button", { name: "Load more files" })).toBeNull();
+  });
+
+  it("keeps access-loss paging errors explicitly retryable without automatic retry", async () => {
+    const observer = stubIntersectionObservers();
+    const state = await serve();
+    let pageStatus = 403;
+    let pageRequests = 0;
+    state.onRequest = (request) => {
+      if (!request.url.pathname.endsWith("/files")) return undefined;
+      if (!request.url.searchParams.has("after")) return json(page([state.file], "next"));
+      pageRequests += 1;
+      return pageStatus === 200
+        ? json(page([{ ...state.file, id: "recovered", title: "Recovered file" }]))
+        : json({ error: { code: "forbidden", message: "Access refused" } }, pageStatus);
+    };
+    mount(<ProjectFilesView projectId="project" projectName="Example" canEdit={false} level={2} />);
+    await screen.findByRole("button", { name: /Design notes/ });
+    await waitFor(() => expect(observer.active()).toBeDefined());
+
+    act(observer.intersect);
+    expect(await screen.findByRole("button", { name: "Retry files" })).not.toHaveClass("sr-only");
+    expect(pageRequests).toBe(1);
+    await act(async () => {
+      observer.intersect();
+      await Promise.resolve();
+    });
+    expect(pageRequests).toBe(1);
+
+    click("Retry files");
+    await waitFor(() => expect(pageRequests).toBe(2));
+    expect(await screen.findByRole("button", { name: "Retry files" })).not.toHaveClass("sr-only");
+    pageStatus = 200;
+    click("Retry files");
+    await screen.findByRole("button", { name: /Recovered file/ });
+    expect(pageRequests).toBe(3);
+  });
+
+  it("resets rows, cursors and observer scope when the project changes", async () => {
+    const observer = stubIntersectionObservers();
+    const state = await serve();
+    state.onRequest = (request) => {
+      if (!request.url.pathname.endsWith("/files")) return undefined;
+      const projectId = request.url.pathname.split("/")[3];
+      const after = request.url.searchParams.get("after");
+      const title = projectId === "project-a" ? "Project A file" : "Project B file";
+      if (!after)
+        return json(
+          page([{ ...state.file, id: `${projectId}-first`, title }], `${projectId}-next`),
+        );
+      return json(page([{ ...state.file, id: `${projectId}-second`, title: `${title} 2` }]));
+    };
+    let selectProject!: (projectId: string) => void;
+    function Surface() {
+      const [projectId, setProjectId] = useState("project-a");
+      selectProject = setProjectId;
+      return (
+        <ProjectFilesView projectId={projectId} projectName={projectId} canEdit={false} level={2} />
+      );
+    }
+    mount(<Surface />);
+    await screen.findByRole("button", { name: /Project A file/ });
+    await waitFor(() => expect(observer.active()).toBeDefined());
+    act(observer.intersect);
+    await screen.findByRole("button", { name: /Project A file 2/ });
+
+    act(() => selectProject("project-b"));
+    await screen.findByRole("button", { name: /Project B file/ });
+    expect(screen.queryByRole("button", { name: /Project A file/ })).toBeNull();
+    await waitFor(() => expect(observer.active()).toBeDefined());
+    act(observer.intersect);
+    await screen.findByRole("button", { name: /Project B file 2/ });
+
+    const projectBRequests = state.requests.filter(
+      (request) =>
+        request.url.pathname === "/v1/projects/project-b/files" && request.method === "GET",
+    );
+    expect(projectBRequests.map((request) => request.url.searchParams.get("after"))).toEqual([
+      null,
+      "project-b-next",
+    ]);
+  });
+
   // Persisted Edit preferences must never enable document writes or suppress comment permissions.
   // Held HTTP reads expose link effects that otherwise miss readiness or outlive a refusal.
   it.each(["content", "refusal"] as const)(
@@ -109,15 +319,17 @@ describe("Factory files", () => {
   );
 
   it.each([
-    ["notes.md", "text/markdown", false, 1],
-    ["notes.md", "text/markdown", false, 2],
-    ["notes.txt", "text/plain", false, 2],
-    ["notes.md", "text/markdown", true, 2],
+    ["notes.md", "text/markdown", false, 1, "upload"],
+    ["notes.md", "text/markdown", false, 2, "artifact"],
+    ["notes.md", "text/markdown", false, 2, "upload"],
+    ["notes.txt", "text/plain", false, 2, "upload"],
+    ["example.ts", "application/octet-stream", false, 2, "upload"],
+    ["notes.md", "text/markdown", true, 2, "upload"],
   ] as const)(
-    "keeps project content read-only: %s (%s), large=%s, level=%s",
-    async (filename, mime, large, level) => {
+    "opens project content read-only until an explicit Edit: %s (%s), large=%s, level=%s, kind=%s",
+    async (filename, mime, large, level, kind) => {
       const state = await serve();
-      Object.assign(state.file, { filename, content_type: mime });
+      Object.assign(state.file, { filename, content_type: mime, kind });
       if (large) state.content = "Release checklist. ".repeat(15000);
       window.localStorage.setItem(
         "omnigent:file-view-preferences",
@@ -135,6 +347,9 @@ describe("Factory files", () => {
       await waitFor(() =>
         expect(screen.getByRole("dialog").querySelector("[data-line]")).not.toBeNull(),
       );
+      expect(!!screen.queryByRole("button", { name: "Edit" })).toBe(
+        level >= 2 && state.file.kind === "upload",
+      );
       expect(document.querySelector(".tiptap,.monaco-editor,[contenteditable=true]")).toBeNull();
       fireEvent.keyDown(screen.getByRole("dialog"), { key: "s", ctrlKey: true });
       expect(!!screen.queryByLabelText("File comment")).toBe(level >= 2);
@@ -148,6 +363,85 @@ describe("Factory files", () => {
       ).toEqual([]);
     },
   );
+
+  it.each([
+    ["UTF-8 BOM", "\ufeffAlpha\nBeta\n", true],
+    ["CRLF", "Alpha\r\nBeta\r\n", true],
+    ["mixed CRLF and LF", "Alpha\r\nBeta\n", false],
+  ] as const)("preserves %s in project files", async (_format, original, canEdit) => {
+    const state = await serve();
+    const encoder = new TextEncoder();
+    state.content = encoder.encode(original);
+    state.onRequest = ({ method }) =>
+      method === "PUT" ? json({ ...state.file, revision: "second" }) : undefined;
+    mount();
+    if (!canEdit) {
+      expect(await screen.findByText(/Alpha/)).toBeVisible();
+      expect(screen.queryByRole("button", { name: "Edit" })).toBeNull();
+      return;
+    }
+    fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
+    expect(screen.getByLabelText("Document text")).toHaveValue("Alpha\nBeta\n");
+    fill("Document text", "Alpha\nZeta\n");
+    expect(button("Save")).toBeEnabled();
+    fill("Document text", "Alpha\nBeta\n");
+    expect(button("Save")).toBeDisabled();
+
+    fill("Document text", "Alpha\nZeta\n");
+    click("Save");
+    await screen.findByRole("button", { name: "Edit" });
+    const saved = await new Response(writes(state)[0].body).arrayBuffer();
+    expect([...new Uint8Array(saved)]).toEqual([...encoder.encode(original.replace("B", "Z"))]);
+  });
+
+  it("saves raw Markdown against the opened revision and keeps a conflicting draft", async () => {
+    const state = await serve();
+    state.content = "# Original notes";
+    state.onRequest = ({ method }) => {
+      if (method !== "PUT") return;
+      if (writes(state).length === 1) return json({ ...state.file, revision: "second" });
+      return json(
+        { error: { message: "The file changed; reload it before saving", revision: "third" } },
+        409,
+      );
+    };
+    const client = mount();
+    fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
+    expect(screen.getByLabelText("Document text")).toHaveValue(state.content);
+    fill("Document text", "# Revised notes");
+    click("Close");
+    fireEvent.click(await screen.findByRole("button", { name: "Keep editing" }));
+    click("Save");
+    expect(await screen.findByRole("heading", { name: "Revised notes" })).toBeVisible();
+    expect(writes(state)[0]).toMatchObject({
+      method: "PUT",
+      url: { pathname: state.file.url },
+      body: "# Revised notes",
+    });
+    expect(writes(state)[0].headers.get("If-Match")).toBe('"first"');
+    expect(client.getQueryData(key)).toMatchObject({ revision: "second" });
+
+    click("Edit");
+    fill("Document text", "My draft");
+    state.file.revision = "third";
+    state.content = "Latest version";
+    await client.invalidateQueries({ queryKey: key, exact: true });
+    click("Save");
+    await screen.findByText(/changed since you opened it/i);
+    expect(writes(state)[1].headers.get("If-Match")).toBe('"second"');
+    expect(screen.getByLabelText("Document text")).toHaveValue("My draft");
+    expect(button("Save")).toBeDisabled();
+    userEvent.setup();
+    click("Copy my text");
+    await waitFor(async () => expect(await navigator.clipboard.readText()).toBe("My draft"));
+    click("Reload latest");
+    expect(await screen.findByText("Latest version")).toBeVisible();
+    click("Edit");
+    fill("Document text", "Discard this");
+    click("Cancel");
+    expect(await screen.findByText("Latest version")).toBeVisible();
+    expect(writes(state)).toHaveLength(2);
+  });
 
   it.each(["files", "folders", "attachments", "text", "video", "move", "delete", "factory-off"])(
     "enforces the hosted permission boundary: %s",
@@ -326,11 +620,13 @@ describe("Factory files", () => {
     async (mime) => {
       const state = await serve();
       state.file.content_type = mime;
+      if (mime === "application/octet-stream") state.file.filename = "data.bin";
       state.content = "<script>unsafe()</script>";
       mount();
       expect(
         await screen.findByText("Preview unavailable for this file type. Download to open it."),
       ).toBeVisible();
+      expect(screen.queryByRole("button", { name: "Edit" })).toBeNull();
       expect(document.querySelector("script,iframe[srcdoc],svg script")).toBeNull();
       expect(state.requests.some((r) => r.url.pathname.endsWith("/content"))).toBe(false);
       const downloads = captureDownloads();
@@ -375,6 +671,7 @@ describe("Factory files", () => {
           client.getQueryData<{ content: string }>([...key, "content", "viewer"])?.content,
         ).toBe(new TextDecoder().decode(state.content as Uint8Array)),
       );
+      expect(screen.queryByRole("button", { name: "Edit" })).toBeNull();
       if (filename !== "notes.txt") {
         // Source must replace the table, and Preview must bring it back.
         await waitFor(() => expect(screen.queryByRole("cell", { name: "café" })).toBeNull());
@@ -656,6 +953,8 @@ describe("Factory files", () => {
         return undefined;
       };
       mount();
+      await screen.findByRole("button", { name: "Edit link" });
+      expect(screen.queryByRole("button", { name: "Edit" })).toBeNull();
       if (refusal === "move") {
         fireEvent.pointerDown(
           await screen.findByRole("button", { name: "Actions for Design notes" }),
@@ -665,7 +964,7 @@ describe("Factory files", () => {
         fill("Move to folder", "archive");
         click("Move");
       } else {
-        fireEvent.click(await screen.findByRole("button", { name: "Edit link" }));
+        click("Edit link");
         fill("Name", "Pending edit");
         click("Save changes");
       }

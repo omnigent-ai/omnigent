@@ -3694,20 +3694,30 @@ def move_locked_ticket(
     payload: dict[str, Any],
     actor: EventActor,
     session_ids: SessionIdCodec,
-) -> bool:
+) -> SqlProjectTicketEvent | None:
     """Move a ticket that *session* has locked to *stage_id*, recording an ``updated`` event.
 
     It may use the events :data:`STAGE_MOVE_RESERVE` keeps. A ticket with no room
     left still moves, without the event, so a stage edit is never blocked by one
     ticket's history.
 
-    :returns: Whether the event was recorded.
+    :returns: The event's row, or ``None`` when the ticket had no room for one. The row
+        gets its workspace when the session flushes, so build its public event with
+        :func:`flushed_event` after the flush.
     """
     ticket.stage_id = stage_id
     ticket.latest_update = latest_update
     _keep_filter_columns(session, ticket)
     if not _has_room(ticket, stage_move=True):
         ticket.updated_at = now_epoch()
-        return False
-    _append(session, ticket, "updated", payload, actor, stage_move=True, session_ids=session_ids)
-    return True
+        return None
+    return _append(
+        session, ticket, "updated", payload, actor, stage_move=True, session_ids=session_ids
+    )
+
+
+def flushed_event(row: SqlProjectTicketEvent, session_ids: SessionIdCodec) -> TicketEvent:
+    """The public event for *row*, a ticket event its session has already flushed."""
+    if row.workspace_id is None:
+        raise TicketStoreError("a ticket event has no workspace until its session flushes")
+    return _event(row, session_ids)

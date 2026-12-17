@@ -284,6 +284,7 @@ class McpPolicyAdapter:
                 "link_update",
                 "file_comments",
                 "session_interrupt",
+                "reviewer_set",
                 "slack_thread_reply_slot",
                 "slack_thread_reply_record",
                 "line_stats_record",
@@ -301,7 +302,10 @@ class McpPolicyAdapter:
             and _session_response_opener_cache.get(context.conversation.id) == (turn_id, item_id)
         ):
             item = await asyncio.to_thread(
-                self.conversation_store.get_item, context.conversation.id, item_id
+                self.conversation_store.get_item,
+                context.conversation.id,
+                item_id,
+                reject_ambiguous=True,
             )
             if (
                 item is not None

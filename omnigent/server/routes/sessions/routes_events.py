@@ -217,6 +217,7 @@ from omnigent.server.routes._sessions.common import (
 )
 from omnigent.server.routes._sessions.helpers import (
     _TUI_INJECT_FORWARD_TIMEOUT_S,
+    ManagedLaunchWaitTimeoutError,
     SessionLiveness,
     _apply_pending_policy_ask_writes,
     _await_settled_managed_launch,
@@ -875,19 +876,56 @@ async def _unrecoverable_side_chat_source(
     return source
 
 
-# A client that keeps an unsent message and resends it when the host is back
-# sets this header; the server then refuses instead of recording a failed turn.
+# A client that keeps a refused message and resends it later (host offline, sandbox
+# starting) sets this header; the server then refuses instead of recording a failed turn.
 HOST_OFFLINE_HOLD_HEADER = "x-omnigent-hold-when-host-offline"
 
 
 def _client_holds_host_offline_sends(headers: Mapping[str, str]) -> bool:
-    """Report whether the posting client resends a message after its host reconnects."""
+    """Report whether the posting client keeps a refused message and resends it later."""
     return headers.get(HOST_OFFLINE_HOLD_HEADER, "").lower() == "on"
 
 
 def _host_offline_hold_message() -> str:
     """Return the refusal text for a send the client holds until the host reconnects."""
     return "The host for this session is offline. Your message will be sent when it reconnects."
+
+
+def _sandbox_starting_message(provider_hint: str | None) -> str:
+    """Return the refusal text for a held send whose sandbox is still starting.
+
+    It promises no resend: not every client that sends the hold header resends.
+    """
+    if provider_hint:
+        return (
+            "The session's sandbox is still starting; its host has not connected to the "
+            f"server — {provider_hint}"
+        )
+    return "The session's sandbox is still starting; try again shortly."
+
+
+async def _await_managed_launch_for_send[LaunchResult](
+    launch_wait: Awaitable[LaunchResult], *, headers: Mapping[str, str]
+) -> LaunchResult:
+    """
+    Await a managed-launch rendezvous; for a client that holds sends, map a wait that
+    ran out on a launch still running to ``sandbox_starting``.
+
+    :param launch_wait: The rendezvous to await.
+    :param headers: The message POST's headers, which say whether the client holds sends.
+    :returns: The rendezvous result.
+    :raises OmnigentError: 503 ``sandbox_starting`` when the client holds sends and the
+        rendezvous timed out; otherwise the rendezvous error, unchanged.
+    """
+    try:
+        return await launch_wait
+    except ManagedLaunchWaitTimeoutError as timeout:
+        # Only the timeout converts: a launch that failed keeps its own error.
+        if not _client_holds_host_offline_sends(headers):
+            raise
+        raise OmnigentError(
+            _sandbox_starting_message(timeout.provider_hint), code=ErrorCode.SANDBOX_STARTING
+        ) from None
 
 
 def _refuse_offline_host_send(
@@ -3349,6 +3387,8 @@ def register_events_routes(
                     "external_session_interrupted data.response_id must be a string",
                     code=ErrorCode.INVALID_INPUT,
                 )
+            # The native turn ended interrupted, so input it had taken was cancelled with it.
+            pending_inputs.mark_handed_off_interrupted(session_id)
             _publish_interrupted(session_id, response_id=response_id)
             return {"queued": False}
         if body.type == _EXTERNAL_SESSION_SUPERSEDED_TYPE:
@@ -4102,12 +4142,15 @@ def register_events_routes(
         if (
             forwarding_source_id is None
             and conv.host_id is not None
-            and await _maybe_wake_stale_resumable_managed_sandbox(
-                session_id=session_id,
-                conv=conv,
-                app_state=request.app.state,
-                conversation_store=conversation_store,
-                request=request,
+            and await _await_managed_launch_for_send(
+                _maybe_wake_stale_resumable_managed_sandbox(
+                    session_id=session_id,
+                    conv=conv,
+                    app_state=request.app.state,
+                    conversation_store=conversation_store,
+                    request=request,
+                ),
+                headers=request.headers,
             )
         ):
             # A resumable managed wake may have re-launched the runner and
@@ -4138,7 +4181,10 @@ def register_events_routes(
                 _managed_tracker.get(session_id) if _managed_tracker is not None else None
             )
             if _managed_launch is not None:
-                await _await_settled_managed_launch(_managed_launch)
+                await _await_managed_launch_for_send(
+                    _await_settled_managed_launch(_managed_launch),
+                    headers=request.headers,
+                )
                 # The launch bound host_id / workspace / runner_id to
                 # the row after this handler's fetch — re-read so the
                 # resolution below sees the bound runner.
@@ -4313,12 +4359,15 @@ def register_events_routes(
             if runner_client is None and _host_reg is not None:
                 _host_conn = _host_reg.get(conv.host_id)
                 if _host_conn is None:
-                    if await _maybe_relaunch_managed_sandbox(
-                        session_id=session_id,
-                        conv=conv,
-                        app_state=request.app.state,
-                        conversation_store=conversation_store,
-                        request=request,
+                    if await _await_managed_launch_for_send(
+                        _maybe_relaunch_managed_sandbox(
+                            session_id=session_id,
+                            conv=conv,
+                            app_state=request.app.state,
+                            conversation_store=conversation_store,
+                            request=request,
+                        ),
+                        headers=request.headers,
                     ):
                         conv_after_relaunch = await asyncio.to_thread(
                             conversation_store.get_conversation, session_id

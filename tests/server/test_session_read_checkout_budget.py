@@ -25,6 +25,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.session_journal_store import SessionJournalStore
 from tests._helpers.session import post_session_bundle
+from tests._helpers.statements import recorded_statements
 from tests.server.helpers import build_agent_bundle
 
 OWNER = {"X-Forwarded-Email": "owner@example.test"}
@@ -153,17 +154,23 @@ async def test_session_items_read_costs_one_checkout(
     monkeypatch: pytest.MonkeyPatch,
     caller: dict[str, str],
 ) -> None:
-    """The access check, the session row and the page share one worker hop."""
+    """The access check and transcript page share a checkout and need no session labels."""
     session_id = await _create_session(auth_client)
+    SqlAlchemyConversationStore(db_uri).set_labels(session_id, {"topic": "review"})
     SqlAlchemyPermissionStore(db_uri).ensure_user(ADMIN["X-Forwarded-Email"], is_admin=True)
     request = f"/v1/sessions/{session_id}/items?limit=100&order=desc"
 
-    with meter_engine(get_or_create_engine(db_uri), monkeypatch) as meter:
+    with (
+        meter_engine(get_or_create_engine(db_uri), monkeypatch) as meter,
+        recorded_statements(db_uri, own_work_only=True) as statements,
+    ):
         response = await auth_client.get(request, headers=caller)
 
     assert response.status_code == 200, response.text
     assert response.json()["object"] == "list"
     _assert_one_checkout(meter, f"GET {request}")
+    assert any("conversation_items" in sql for sql in statements)
+    assert not any("conversation_labels" in sql for sql in statements)
 
 
 @pytest.mark.asyncio

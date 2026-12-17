@@ -76,6 +76,7 @@ export type FeatureKey =
   | "automation_run_history_chart"
   | "splittable_terminal_view_ui"
   | "sidebar_windowed_rows"
+  | "sidebar_owner_filter_all_default"
   | "chat_composer_codemirror"
   | "session_orchestration"
   | "workflows"
@@ -99,7 +100,8 @@ export type FeatureKey =
   | "terminal_theme_colors"
   | "terminal_file_upload"
   | "comparison_patch_diffs"
-  | "github_read_budget";
+  | "github_read_budget"
+  | "inbox_subagent_read_only";
 
 /** Deployment-wide release-feature values advertised by the server. */
 export type FeatureValues = Record<string, boolean>;
@@ -114,6 +116,10 @@ export function parseSiblingSessionDestinations(value: unknown): SiblingSessionD
 
 /** Shape of the response from ``GET /v1/info``. */
 export interface ServerInfo {
+  /** Memory is available to the current user. */
+  memory?: boolean;
+  /** The memory backend supports ranked search. */
+  memory_search?: boolean;
   /** Ticket routes may serve an enabled project owner, independent of the viewer’s flag. */
   factory_available?: boolean;
   ticket_activity_push?: boolean;
@@ -886,6 +892,8 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
       const smartRoutingEnabled = data.smart_routing_enabled === true;
       const harnessInstallEnabled = data.harness_install_enabled === true;
       cachedServerInfo = {
+        memory: data.memory === true,
+        memory_search: data.memory_search === true,
         factory_available: data.factory_available === true,
         sibling_sessions: data.sibling_sessions === true,
         session_nest_moves: data.session_nest_moves === true,

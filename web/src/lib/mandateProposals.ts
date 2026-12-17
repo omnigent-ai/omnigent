@@ -1,5 +1,5 @@
-// Whether a waiting mandate proposal was replaced by a newer one from its session: the one
-// rule the chat card and the Mandate dialog share. The server refuses to accept one.
+// Which proposals an older server lists as waiting were replaced by a newer one from their
+// session. The server resolves those itself, and refuses to accept one still stored.
 
 import type { MandateProposal } from "@/lib/factoryApi";
 
@@ -20,10 +20,10 @@ function proposedAt(item: MandateProposal & StoredProposalFields): number {
 }
 
 /**
- * Whether *proposal* was replaced, so it can be dismissed but not accepted: the server says so,
- * an older server's stored mark does, or a newer proposal from its session is among *waiting*.
- * The server can't always say (an older one doesn't, and a mark can fail to save), so the
- * comparison runs whenever it doesn't say yes.
+ * Whether *proposal* was replaced, so it isn't waiting: the server says so, an older server's
+ * stored mark does, or a newer proposal from its session is among *waiting*. An older server
+ * can't always say (the oldest doesn't, and a mark can fail to save), so the comparison runs
+ * whenever it doesn't say yes.
  */
 export function isReplacedProposal(
   proposal: MandateProposal,
@@ -31,9 +31,10 @@ export function isReplacedProposal(
 ): boolean {
   if (proposal.replaced === true) return true;
   if (typeof (proposal as StoredProposalFields).replaced_by === "string") return true;
+  // As on the server: only a session id groups proposals; a person's has none.
   const session = proposal.source_session_id;
   return (
-    session !== null &&
+    typeof session === "string" &&
     waiting.some(
       (item) =>
         item.id !== proposal.id &&
@@ -41,4 +42,16 @@ export function isReplacedProposal(
         proposedAt(item) > proposedAt(proposal),
     )
   );
+}
+
+/** *listed* split into the proposals that still wait and those an older server lists replaced. */
+export function partitionProposals(listed: MandateProposal[]): {
+  waiting: MandateProposal[];
+  replaced: MandateProposal[];
+} {
+  const waiting: MandateProposal[] = [];
+  const replaced: MandateProposal[] = [];
+  for (const proposal of listed)
+    (isReplacedProposal(proposal, listed) ? replaced : waiting).push(proposal);
+  return { waiting, replaced };
 }
