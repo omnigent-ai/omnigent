@@ -903,6 +903,128 @@ async def test_saved_inputs_are_delivered_with_the_access_projects_confer(
 
 
 @pytest.mark.asyncio
+async def test_dispatched_ticket_digest_can_attribute_a_follow_up(
+    db_uri: str, client_for: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.factory import tickets
+    from omnigent.factory.access import agent_caller
+    from omnigent.factory.notifications import FactoryNotifications
+    from omnigent.factory.responder import ticket_batch_turn
+    from omnigent.factory.share_provider import SqlProjectShareProvider
+    from omnigent.factory.ticket_store import (
+        NOTIFICATION_DIGEST_PENDING,
+        EventActor,
+        TicketChange,
+    )
+    from omnigent.planes.api import TurnDeliveryRequest
+
+    app, client = client_for("factory")
+    factory = app.state.factory
+    store = SqlAlchemyConversationStore(db_uri)
+    agent = await create_test_agent(client)
+    project_id = (await client.post("/v1/projects", json={"name": "Follow-up board"})).json()["id"]
+    project = factory.settings.update(project_id, actor_user_id=None, changes={"enabled": True})
+    author = "editor@example.test"
+    SqlProjectShareProvider(db_uri).grant(project, author, LEVEL_EDIT, actor=None)
+    session = store.create_conversation(
+        agent_id=agent["id"], runner_id=RUNNER, project_id=project_id
+    )
+    app.state.tunnel_registry = {RUNNER: object()}
+    source = (
+        await client.post(f"/v1/projects/{project_id}/tickets", json={"title": "Source work"})
+    ).json()
+    factory.tickets.edit_ticket(
+        project_id,
+        source["id"],
+        actor=EventActor(),
+        edit=lambda _project, _ticket, _ask: TicketChange(owner_id="source-owner@example.test"),
+    )
+    event = factory.tickets.append_event(
+        project_id,
+        source["id"],
+        kind="comment",
+        payload={"text": "Automatic follow-up"},
+        actor=EventActor(user_id=author, session_id=uuid.uuid4().hex),
+        notification_state=NOTIFICATION_DIGEST_PENDING,
+    )
+    assert event is not None
+    batch = factory.tickets.reserve_notification_batch(
+        [event], session_id=session.id, text=ticket_batch_turn([event])
+    )
+    assert batch is not None
+    forwarded: list[dict[str, Any]] = []
+
+    class Heartbeats(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b'data: {"type": "session.heartbeat"}\n\n'
+            await asyncio.Future()
+
+    async def answer(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, stream=Heartbeats())
+        forwarded.append(json.loads(request.content))
+        return httpx.Response(202, json={"queued": True})
+
+    runner = install_recording_runner(monkeypatch, answer)
+    inputs = app.state.session_inputs
+    dispatch = inputs.dispatch
+    release = asyncio.Event()
+
+    async def delayed_dispatch(*args):
+        await release.wait()
+        return await dispatch(*args)
+
+    inputs.dispatch = delayed_dispatch
+
+    async def deliver(target, text, *, actor, stable_id, automatic):
+        return await app.state.turn_delivery.deliver(
+            target.id,
+            TurnDeliveryRequest(
+                workspace_id=current_workspace_id(),
+                project_id=project_id,
+                text=text,
+                user_id=actor.user_id,
+                stable_id=stable_id,
+                automatic=automatic,
+            ),
+        )
+
+    worker = FactoryNotifications(factory, deliver)
+    try:
+        assert not await worker._deliver_batch(project, batch)
+        saved = store.get_item(session.id, batch.input_id)
+        assert saved is not None and saved.response_id == PENDING_INPUT_RESPONSE_ID
+        caller = agent_caller(factory, project, session.id, author)
+        pending = tickets.create_ticket(
+            factory,
+            caller,
+            title="Pending delivery follow-up",
+            source_ticket_id=source["id"],
+            source_event_id=event.id,
+        )
+        assert pending["requested_by"] == pending["owner_id"] == author
+        release.set()
+        await _settled(inputs, session.id)
+        saved = store.get_item(session.id, batch.input_id)
+        assert saved is not None and saved.created_by == event.actor.user_id
+        assert saved.response_id != PENDING_INPUT_RESPONSE_ID
+        assert any(item.get("type") == "message" for item in forwarded)
+        caller = agent_caller(factory, project, session.id, saved.created_by)
+        follow_up = tickets.create_ticket(
+            factory,
+            caller,
+            title="Follow-up",
+            source_ticket_id=source["id"],
+            source_event_id=event.id,
+        )
+        assert follow_up["requested_by"] == follow_up["owner_id"] == "source-owner@example.test"
+    finally:
+        release.set()
+        await inputs.shutdown()
+        await runner.client.aclose()
+
+
+@pytest.mark.asyncio
 async def test_a_full_queue_retries_new_inputs_and_accepts_saved_duplicates(db_uri: str) -> None:
     conversations = SqlAlchemyConversationStore(db_uri)
     session = conversations.create_conversation(agent_id=uuid.uuid4().hex, runner_id=RUNNER)

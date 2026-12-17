@@ -37,7 +37,7 @@ def verified_source_event(
 ) -> bool:
     """Require a recent, settled digest for this session and the current audit actor.
 
-    Direct/legacy deliveries without a server-owned recipient reservation fail closed.
+    Direct/legacy deliveries without a recipient reservation use caller attribution.
     A later human turn by the same actor remains indistinguishable within the age bound.
     """
     recipient = caller.source_session_id

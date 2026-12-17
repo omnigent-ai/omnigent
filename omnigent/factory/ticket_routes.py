@@ -121,8 +121,9 @@ class TicketCreate(BaseModel):
         description=(
             "For automatic follow-ups, the triggering source ticket event ID from ticket_events. "
             "The server requires a settled digest reserved for this session, matching audit "
-            "actor, eligible event author, event age at most 15 minutes and delivered input "
-            "age at most 5 minutes. Missing/unverified evidence uses caller attribution. "
+            "actor, eligible event author, event age at most 15 minutes and input saved "
+            "within 5 minutes, no longer pending. Long queue/turn delays use caller attribution. "
+            "Missing/unverified evidence uses caller attribution. "
             "Direct or legacy deliveries without a digest reservation also use caller."
         ),
     )

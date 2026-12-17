@@ -943,7 +943,7 @@ class SqlAlchemyProjectTicketStore:
         related_ids: Sequence[str] = (),
         requested_by: str | None = None,
         choose_requester: Callable[
-            [Session], tuple[str | None, Sequence[tuple[str, dict[str, Any]]]]
+            [Session], tuple[str | None, Sequence[tuple[str, dict[str, Any]]], dict[str, Any]]
         ]
         | None = None,
         payload: dict[str, Any] | None = None,
@@ -959,8 +959,8 @@ class SqlAlchemyProjectTicketStore:
         before the ticket commits. *events* are ``(kind, payload)`` pairs recorded
         after the ``created`` event. *check_project* runs under the project lock
         using the write session, before the ticket is created.
-        *choose_requester* resolves attribution and its events in that session after
-        the project check, replacing *requested_by* and *events*.
+        *choose_requester* returns attribution, its events and creation audit fields in
+        that session after the project check, replacing *requested_by* and *events*.
         """
         project_id = _require_id(project_id, "project")
         if (stage_id is None) == (choose_stage is None):
@@ -978,8 +978,8 @@ class SqlAlchemyProjectTicketStore:
                 raise TicketProjectNotFoundError("project not found")
             if check_project is not None:
                 check_project(session, project)
-            requester, recorded_events = (
-                choose_requester(session) if choose_requester else (requested_by, events)
+            requester, recorded_events, attribution = (
+                choose_requester(session) if choose_requester else (requested_by, events, {})
             )
             _check_kinds(kind for kind, _ in recorded_events)
             stage, recorded = (
@@ -1016,7 +1016,7 @@ class SqlAlchemyProjectTicketStore:
             _keep_filter_columns(session, row)
             if numbers_ready:
                 session.add(row)
-            created = {**(payload or {}), **recorded}
+            created = {**(payload or {}), **attribution, **recorded}
             event_rows = [_event_row(row, 0, "created", created, actor, now, self._session_ids)]
             session.add(event_rows[0])
             for kind, event_payload in recorded_events:

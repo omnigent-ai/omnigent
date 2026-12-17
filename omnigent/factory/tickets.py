@@ -969,7 +969,7 @@ def create_ticket(
 
     def choose_requester(
         session: Session,
-    ) -> tuple[str | None, Sequence[tuple[str, dict[str, Any]]]]:
+    ) -> tuple[str | None, Sequence[tuple[str, dict[str, Any]]], dict[str, Any]]:
         assert source_id is not None and current_reads is not None
         source = factory.tickets.get_ticket(caller.project.id, source_id, session=session)
         if source is None:
@@ -981,12 +981,12 @@ def create_ticket(
             and event_id is not None
             and verified_source_event(factory, current, source, event_id, session)
         )
-        created["follow_up_for"] = "source_owner" if automatic else "caller"
-        created.pop("source_event_id", None)
+        audit = {"follow_up_for": "source_owner" if automatic else "caller"}
         if automatic:
-            created["source_event_id"] = event_id
+            assert event_id is not None
+            audit["source_event_id"] = event_id
         requester = source.owner_id if automatic else caller.user_id
-        return requester, settle_creation(requester, current_reads)
+        return requester, settle_creation(requester, current_reads), audit
 
     def choose(project: Project | None) -> tuple[str, dict[str, Any]]:
         stages = _stages(project)

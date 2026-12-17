@@ -91,7 +91,7 @@ async def test_create_can_attach_an_external_link_without_changing_ordinary_tick
     created = await call("POST", title="Linked work", external_ref=url, user=agent)
     events = (await call("GET", f"/{created['id']}/events"))["data"]
     assert [event["kind"] for event in events] == ["created", "output"]
-    assert events[1]["payload"] == {"type": "link", "url": url}
+    assert events[1]["payload"] == {"type": "link", "url": url, "ticket_owner_id": ALICE}
     repeated = await call("POST", title="Linked work", external_ref=url)
     assert repeated["id"] != created["id"]
 
