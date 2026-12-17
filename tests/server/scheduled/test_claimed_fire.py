@@ -1044,6 +1044,8 @@ async def test_an_uncertain_first_session_record_is_not_deferred(store) -> None:
         ("not_a_throttle", False),
         # Throttled at the client lookup, but the host doesn't confirm the stop.
         ("stop_unconfirmed", False),
+        # Throttled at the client lookup with the flag off; it turns on before the outcome.
+        ("flag_turns_on", False),
     ],
 )
 async def test_a_throttle_after_the_runner_connects_stops_it_before_deferring(
@@ -1071,7 +1073,7 @@ async def test_a_throttle_after_the_runner_connects_stops_it_before_deferring(
     async def wait_for_runner(*_: Any, runner_id: str, **__: Any) -> Any:
         if runner_id == "runner_1":
             # Connected; resolving its client, or the session re-read after it, fails once.
-            if where in ("client_lookup", "stop_unconfirmed"):
+            if where in ("client_lookup", "stop_unconfirmed", "flag_turns_on"):
                 raise throttle
             if where in ("session_reread", "not_a_throttle"):
                 _throttle_once(
@@ -1109,6 +1111,16 @@ async def test_a_throttle_after_the_runner_connects_stops_it_before_deferring(
             raise throttle
 
     monkeypatch.setattr(fire_mod, "_agent_revision", revision)
+    if where == "flag_turns_on":
+        flag = {"on": False}
+        real_stop_check = fire_mod._stop_runner_if_deferred
+
+        async def stop_check(*args: Any) -> None:
+            await real_stop_check(*args)
+            flag["on"] = True  # a live flag change lands before the outcome is chosen
+
+        monkeypatch.setattr(fire_mod, "_deferred_starts_enabled", lambda _deps: flag["on"])
+        monkeypatch.setattr(fire_mod, "_stop_runner_if_deferred", stop_check)
     deps = replace(
         _deps(store, conversation_store=conversations, app_state=_deferred_starts_on()),
         host_registry=SimpleNamespace(get=lambda host_id: object()),

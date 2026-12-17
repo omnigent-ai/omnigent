@@ -251,7 +251,8 @@ class _PromptSendProgress:
     started: bool = False
     # A failure a retry would only repeat, such as a wake the server is backing off from.
     retry_would_repeat: bool = False
-    # A runner this try launched may still be running, since stopping it wasn't confirmed.
+    # A runner this try launched may still be running: it wasn't stopped, or the stop wasn't
+    # confirmed.
     runner_left: bool = False
 
     async def begin(self) -> None:
@@ -3782,10 +3783,11 @@ async def _stop_runner_if_deferred(
 
     The deferred try launches its own runner, as for one a rate limit kept from connecting.
     """
-    if await _throttled_start(deps, exc) is not None and not await _stop_unused_runner(
+    if await _throttled_start(deps, exc) is None or not await _stop_unused_runner(
         deps, session_id, host_id, runner_id
     ):
-        # A deferred try would launch another runner beside this one, so it fails as before.
+        # A deferred try would launch another runner beside this one, so it fails as before,
+        # even if the flag turns on before the failure is recorded.
         progress = _PROMPT_SEND_PROGRESS.get()
         if progress is not None:
             progress.runner_left = True
