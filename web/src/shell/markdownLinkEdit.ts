@@ -111,10 +111,10 @@ export function linkTargetAt(editor: Editor): LinkTarget {
   const linkType = state.schema.marks.link;
   if (!linkType) return { mode: empty ? "insert" : "selection", from, to, href: "", doc };
   const isLink = (candidate: { type: unknown }) => candidate.type === linkType;
-  const before = empty ? $from.nodeBefore?.marks.find(isLink) : undefined;
-  const mark = before ?? $from.nodeAfter?.marks.find(isLink);
+  // A caret edits the link it follows; a caret at a link's start inserts before it.
+  const mark = (empty ? $from.nodeBefore : $from.nodeAfter)?.marks.find(isLink);
   // getMarkRange looks after its position first, so look up a preceding link inside it.
-  const $link = before ? doc.resolve(from - 1) : $from;
+  const $link = empty && mark ? doc.resolve(from - 1) : $from;
   const range = mark ? getMarkRange($link, linkType, mark.attrs) : undefined;
   if (mark && range && range.from <= from && to <= range.to) {
     return {
@@ -132,11 +132,6 @@ export function linkTargetAt(editor: Editor): LinkTarget {
 /** Whether the document still is the one the target's positions refer to. */
 export function isLinkTargetCurrent(editor: Editor, target: LinkTarget): boolean {
   return editor.state.doc === target.doc;
-}
-
-/** Whether the editor's Link extension accepts `href`, which rejects `javascript:` and similar. */
-export function isAllowedLinkHref(editor: Editor, href: string): boolean {
-  return href !== "" && editor.can().setLink({ href });
 }
 
 /**

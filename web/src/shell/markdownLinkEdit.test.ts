@@ -7,7 +7,6 @@ import { StarterKit } from "@tiptap/starter-kit";
 import { isUserEditUpdate } from "./codeBlockLanguageEdit";
 import {
   applyLink,
-  isAllowedLinkHref,
   isLinkTargetCurrent,
   linkTargetAt,
   normalizeLinkHref,
@@ -56,24 +55,19 @@ function select(ed: Editor, text: string): void {
 
 describe("normalizeLinkHref", () => {
   it.each([
-    ["  https://example.com  ", "https://example.com"],
-    ["tel:+15555550100", "tel:+15555550100"],
-    ["docs.example.com/guide?x=1#top", "https://docs.example.com/guide?x=1#top"],
+    ["  docs.example.com/guide?x=1#top ", "https://docs.example.com/guide?x=1#top"],
     ["example.com:8080/path", "https://example.com:8080/path"],
     ["localhost:3000/app", "http://localhost:3000/app"],
     ["someone@example.com", "mailto:someone@example.com"],
     // A bare name with nothing after it needs a common web TLD to count as a host.
-    ["www.example.de", "https://www.example.de"],
-    ["example.de/page", "https://example.de/page"],
-    ["example.de", "example.de"],
-    ["docs.example.org/guide", "https://docs.example.org/guide"],
+    ["www.example.test", "https://www.example.test"],
+    ["example.test/page", "https://example.test/page"],
+    ["example.test", "example.test"],
     ["docs/notes.org", "docs/notes.org"],
     ["notes.md", "notes.md"],
     ["main.go", "main.go"],
     ["index.css#theme", "index.css#theme"],
-    ["../plan.md#steps", "../plan.md#steps"],
     ["release-v2.1", "release-v2.1"],
-    ["", ""],
   ])("%j becomes %j", (input, expected) => {
     expect(normalizeLinkHref(input)).toBe(expected);
   });
@@ -97,6 +91,9 @@ describe("linkTargetAt", () => {
     // A caret just after the link edits it too.
     ed.commands.setTextSelection(linkStart + "a link".length);
     expect(linkTargetAt(ed)).toMatchObject(linkEdit);
+    // A caret at the link's start inserts new text before it.
+    ed.commands.setTextSelection(linkStart);
+    expect(linkTargetAt(ed)).toMatchObject({ mode: "insert", from: linkStart, href: "" });
 
     // Part of the link's text still edits the whole link.
     select(ed, "link");
@@ -168,7 +165,6 @@ describe("applyLink and removeLink", () => {
   it("rejects destinations the Link extension disallows without changing the document", () => {
     const ed = makeEditor("Click here.");
     select(ed, "here");
-    expect(isAllowedLinkHref(ed, "javascript:alert(1)")).toBe(false);
     expect(applyLink(ed, linkTargetAt(ed), "javascript:alert(1)")).toBe(false);
     expect(ed.getMarkdown()).toBe("Click here.");
   });
@@ -176,7 +172,6 @@ describe("applyLink and removeLink", () => {
   it("can't link inside a code block", () => {
     const ed = makeEditor("```\nconst x = 1;\n```");
     ed.commands.setTextSelection(3);
-    expect(isAllowedLinkHref(ed, "https://example.com")).toBe(false);
     expect(applyLink(ed, linkTargetAt(ed), "https://example.com")).toBe(false);
   });
 

@@ -189,6 +189,30 @@ describe("LinkToolbarButton", () => {
     elsewhere.remove();
   });
 
+  it("returns focus to the editor when the Link button closes the form", async () => {
+    // Focusing scrolls the caret into view, which measures a Range jsdom can't lay out.
+    const rect = { top: 0, bottom: 10, left: 0, right: 10, width: 10, height: 10 };
+    const { getClientRects } = Range.prototype;
+    Range.prototype.getClientRects = () => [rect] as unknown as DOMRectList;
+    Range.prototype.getBoundingClientRect = () => rect as DOMRect;
+    try {
+      const user = userEvent.setup();
+      const ed = renderButton("Click here.");
+      select(ed, "here");
+
+      await user.click(screen.getByRole("button", { name: "Link" }));
+      await user.type(urlField(), "https://example.com");
+      await user.click(screen.getByRole("button", { name: "Link" }));
+      expect(screen.queryByLabelText("URL")).toBeNull();
+      await flushFocusReturn();
+      expect(ed.view.dom.contains(document.activeElement)).toBe(true);
+      expect(ed.getMarkdown()).toBe("Click here.");
+    } finally {
+      Range.prototype.getClientRects = getClientRects;
+      Reflect.deleteProperty(Range.prototype, "getBoundingClientRect");
+    }
+  });
+
   it("leaves the document unchanged when cancelled", async () => {
     const user = userEvent.setup();
     const ed = renderButton("Click here.");

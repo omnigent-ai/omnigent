@@ -98,10 +98,9 @@ def _link_form(page: Page) -> Locator:
 def _select(page: Page, word: str) -> None:
     """Select ``word`` in the rollout paragraph by double-clicking it."""
     paragraph = _editor(page).locator("p", has_text="Read the rollout guide")
-    box = page.evaluate(
-        """([paragraphText, word]) => {
-          const p = [...document.querySelectorAll("[contenteditable='true'] p")]
-            .find((node) => node.textContent.includes(paragraphText));
+    expect(paragraph).to_be_visible()
+    box = paragraph.evaluate(
+        """(p, word) => {
           const text = p.firstChild;
           const start = text.textContent.indexOf(word);
           const range = document.createRange();
@@ -110,9 +109,8 @@ def _select(page: Page, word: str) -> None:
           const rect = range.getBoundingClientRect();
           return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
         }""",
-        ["Read the rollout guide", word],
+        word,
     )
-    expect(paragraph).to_be_visible()
     page.mouse.dblclick(box["x"], box["y"])
     assert page.evaluate("window.getSelection().toString()") == word
 

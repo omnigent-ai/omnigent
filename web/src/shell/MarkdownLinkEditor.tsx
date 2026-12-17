@@ -12,7 +12,6 @@ import { LINK_CHORD } from "@/lib/shortcuts/editorOwnedChords";
 import { cn } from "@/lib/utils";
 import {
   applyLink,
-  isAllowedLinkHref,
   isLinkTargetCurrent,
   linkTargetAt,
   type LinkTarget,
@@ -42,6 +41,7 @@ export function LinkToolbarButton({ editor }: { editor: Editor }) {
   const [text, setText] = useState("");
   const [error, setError] = useState<string | null>(null);
   const urlInputRef = useRef<HTMLInputElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
   // Whether closing should return focus to the editor; an applied edit has already.
   const refocusOnCloseRef = useRef(true);
   const fieldId = useId();
@@ -109,7 +109,7 @@ export function LinkToolbarButton({ editor }: { editor: Editor }) {
       setError("Enter a URL or file path.");
       return;
     }
-    if (!isAllowedLinkHref(editor, destination) || !applyLink(editor, target, destination, text)) {
+    if (!applyLink(editor, target, destination, text)) {
       setError("This kind of link isn't allowed.");
       return;
     }
@@ -134,21 +134,25 @@ export function LinkToolbarButton({ editor }: { editor: Editor }) {
         else close();
       }}
     >
-      <PopoverTrigger
-        title={title}
-        aria-label={isLink ? "Edit link" : "Link"}
-        aria-keyshortcuts={chordAriaShortcut(LINK_CHORD, mac)}
-        disabled={!enabled}
-        // Keep the editor's selection, which the form links.
-        onMouseDown={(event) => event.preventDefault()}
-        className={cn(
-          "min-w-[1.75rem] rounded px-1.5 py-0.5 text-sm transition-colors disabled:pointer-events-none disabled:opacity-40",
-          isLink
-            ? "bg-accent text-accent-foreground"
-            : "text-muted-foreground hover:bg-muted hover:text-foreground",
-        )}
-      >
-        <LinkIcon className="size-3.5" />
+      <PopoverTrigger asChild>
+        <button
+          ref={triggerRef}
+          type="button"
+          title={title}
+          aria-label={isLink ? "Edit link" : "Link"}
+          aria-keyshortcuts={chordAriaShortcut(LINK_CHORD, mac)}
+          disabled={!enabled}
+          // Keep the editor's selection, which the form links.
+          onMouseDown={(event) => event.preventDefault()}
+          className={cn(
+            "min-w-[1.75rem] rounded px-1.5 py-0.5 text-sm transition-colors disabled:pointer-events-none disabled:opacity-40",
+            isLink
+              ? "bg-accent text-accent-foreground"
+              : "text-muted-foreground hover:bg-muted hover:text-foreground",
+          )}
+        >
+          <LinkIcon className="size-3.5" />
+        </button>
       </PopoverTrigger>
       <PopoverContent
         align="start"
@@ -160,7 +164,10 @@ export function LinkToolbarButton({ editor }: { editor: Editor }) {
           urlInputRef.current?.select();
         }}
         // Clicking elsewhere hands focus to what was clicked, so don't take it back.
-        onInteractOutside={() => {
+        // The Link button doesn't take focus, so closing through it still refocuses.
+        onInteractOutside={(event) => {
+          const clicked = event.target;
+          if (clicked instanceof Node && triggerRef.current?.contains(clicked)) return;
           refocusOnCloseRef.current = false;
         }}
         onCloseAutoFocus={(event) => {
