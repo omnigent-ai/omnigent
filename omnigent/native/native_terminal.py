@@ -173,7 +173,11 @@ def resolve_launch_project_id(*, base_url: str, headers: dict[str, str], project
     from packaging.version import InvalidVersion, Version
 
     from omnigent.cli_auth import open_server_client
-    from omnigent.runner.session_projects import resolve_project_id
+    from omnigent.runner.session_projects import (
+        _MOVE_SOURCE_CHECKS,
+        _server_checks_source,
+        resolve_project_id,
+    )
 
     async def resolve() -> tuple[str, bool]:
         async with open_server_client(base_url, headers=headers, timeout=30.0) as client:
@@ -183,7 +187,8 @@ def resolve_launch_project_id(*, base_url: str, headers: dict[str, str], project
             try:
                 supported = Version(str(reported)) >= Version(PROJECT_FILING_MIN_SERVER_VERSION)
             except InvalidVersion:
-                supported = False
+                # Workspace builds report a placeholder; servers with this flag (0.22+) accept it.
+                supported = await _server_checks_source(client, _MOVE_SOURCE_CHECKS)
             if not supported:
                 raise click.ClickException(
                     f"This Omnigent server ({reported}) can't file new sessions in a project. "

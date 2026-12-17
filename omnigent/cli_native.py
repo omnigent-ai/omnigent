@@ -297,17 +297,10 @@ def register_native_commands(cli: click.Group) -> None:
                 "--session and --resume are mutually exclusive; "
                 "prefer --resume (--session is deprecated).",
             )
+        resuming = choice.picker or choice.conversation_id is not None or session_id is not None
         if smart_routing:
-            _reject_smart_routing_resume(
-                resuming=choice.picker
-                or choice.conversation_id is not None
-                or session_id is not None
-            )
-        _reject_project_with(
-            project_name,
-            resuming=choice.picker or choice.conversation_id is not None or session_id is not None,
-            smart_routing=smart_routing,
-        )
+            _reject_smart_routing_resume(resuming=resuming)
+        _reject_project_with(project_name, resuming=resuming, smart_routing=smart_routing)
         startup_profiler.mark("arguments validated")
 
         # Ensure the host daemon (local when ``--server`` is omitted/empty,
@@ -464,17 +457,10 @@ def register_native_commands(cli: click.Group) -> None:
                 "--session and --resume are mutually exclusive; "
                 "prefer --resume (--session is deprecated).",
             )
+        resuming = choice.picker or choice.conversation_id is not None or session_id is not None
         if smart_routing:
-            _reject_smart_routing_resume(
-                resuming=choice.picker
-                or choice.conversation_id is not None
-                or session_id is not None
-            )
-        _reject_project_with(
-            project_name,
-            resuming=choice.picker or choice.conversation_id is not None or session_id is not None,
-            smart_routing=smart_routing,
-        )
+            _reject_smart_routing_resume(resuming=resuming)
+        _reject_project_with(project_name, resuming=resuming, smart_routing=smart_routing)
         _reject_reserved_codex_transport_args(codex_args)
 
         from omnigent.harness_startup_config import resolve_harness_command

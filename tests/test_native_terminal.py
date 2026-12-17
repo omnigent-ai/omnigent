@@ -403,6 +403,7 @@ def _serve_projects(
     version: str,
     projects: list[dict[str, str]],
     list_status: int = 200,
+    info: dict[str, bool] | None = None,
 ) -> list[httpx.Request]:
     """Route ``open_server_client`` to a mock server that lists and creates projects."""
     requests: list[httpx.Request] = []
@@ -411,6 +412,8 @@ def _serve_projects(
         requests.append(request)
         if request.url.path == "/api/version":
             return httpx.Response(200, json={"version": version})
+        if request.url.path == "/v1/info" and info is not None:
+            return httpx.Response(200, json=info)
         if request.method == "GET" and request.url.path == "/v1/projects":
             return httpx.Response(list_status, json={"data": projects, "has_more": False})
         if request.method == "POST" and request.url.path == "/v1/projects":
@@ -426,19 +429,28 @@ def _serve_projects(
     return requests
 
 
+_EXISTING = [{"id": "proj_old", "name": "nightly triage"}]
+
+
 @pytest.mark.parametrize(
-    ("projects", "expected_id", "created"),
-    [([{"id": "proj_old", "name": "nightly triage"}], "proj_old", False), ([], "proj_new", True)],
+    ("version", "info", "projects", "expected_id", "created"),
+    [
+        ("0.12.0", None, _EXISTING, "proj_old", False),
+        ("0.12.0", None, [], "proj_new", True),
+        ("source", {"session_move_source_checks": True}, _EXISTING, "proj_old", False),
+    ],
 )
 def test_resolve_launch_project_id_reuses_or_creates_the_named_project(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    version: str,
+    info: dict[str, bool] | None,
     projects: list[dict[str, str]],
     expected_id: str,
     created: bool,
 ) -> None:
     """An existing project is reused; a missing one is created and the user is told."""
-    requests = _serve_projects(monkeypatch, version="0.12.0", projects=projects)
+    requests = _serve_projects(monkeypatch, version=version, projects=projects, info=info)
 
     project_id = native_terminal.resolve_launch_project_id(
         base_url="https://example.test", headers={}, project_name="nightly triage"
