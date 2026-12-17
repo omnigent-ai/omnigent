@@ -7641,6 +7641,7 @@ async def _run_managed_wake(
                 host_id,
                 host_store,
                 sandbox_config,
+                session_id=session_id,
                 repos=repos,
                 force=True,
                 on_stage=_on_stage,
