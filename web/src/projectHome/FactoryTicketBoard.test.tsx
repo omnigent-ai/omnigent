@@ -12910,7 +12910,13 @@ describe("Rules contents", () => {
       });
       expect(edits).toEqual(
         level >= LEVEL_MANAGE
-          ? ["Edit mandate", "Edit stages", "Edit team and routing", "Edit access"]
+          ? [
+              "Edit mandate",
+              "Edit stages",
+              "Edit team and routing",
+              "Edit access",
+              ...(owner ? ["Edit board readers"] : []),
+            ]
           : level >= LEVEL_EDIT
             ? ["Edit stages"]
             : [],

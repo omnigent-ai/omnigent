@@ -6,6 +6,7 @@ import { Toaster, toast } from "sonner";
 import { afterEach, expect, it, vi } from "vitest";
 import { factoryKeys, type FactorySettings } from "@/lib/factoryApi";
 import { LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
+import { editBoardReaders } from "./FactoryBoardReadersField";
 import { FactoryProjectRules } from "./FactoryProjectRules";
 
 const projectId = "project-rules";
@@ -76,6 +77,7 @@ function renderRules(
   search: string,
   permissionLevel = LEVEL_READ,
   extra: Partial<FactorySettings> = {},
+  owner = false,
 ) {
   const client = new QueryClient();
   client.setQueryData([...factoryKeys.identities(projectId), "rules"], {
@@ -89,18 +91,19 @@ function renderRules(
     reviewer_identity_id: "reviewer",
     reviewer_identity_ids: ["reviewer"],
   });
+  let currentProjectId = projectId;
   let currentSettings = extra;
   let visibility = { active: true, viewActive: true };
   const tree = () => (
     <QueryClientProvider client={client}>
       <MemoryRouter initialEntries={[`${projectPath}?tab=rules&${search}`]}>
         <FactoryProjectRules
-          projectId={projectId}
+          projectId={currentProjectId}
           projectName="Example"
           settings={{ ...settings, permission_level: permissionLevel, ...currentSettings }}
           active={visibility.active}
           viewActive={visibility.viewActive}
-          owner={false}
+          owner={owner}
           reviewWorkflow
           onMandate={() => undefined}
           onShare={() => undefined}
@@ -112,7 +115,8 @@ function renderRules(
   );
   const view = render(tree());
   // A settings refresh, as when another Manager saves; the page keeps its state.
-  const refreshSettings = (changed: Partial<FactorySettings>) => {
+  const refreshSettings = (changed: Partial<FactorySettings>, nextProjectId = currentProjectId) => {
+    currentProjectId = nextProjectId;
     currentSettings = { ...extra, ...changed };
     view.rerender(tree());
   };
@@ -138,14 +142,15 @@ const sessionDefaults = {
   unavailable: {},
 };
 
-/** The Rules page's other reads answer empty; helper-limit writes are recorded or refused. */
-function serveHelperLimit(refuseNextWrite: boolean) {
+/** The Rules page's other reads answer empty; settings writes are recorded or refused. */
+function serveSettings(refuseNextWrite: boolean, patchPaths?: string[]) {
   const writes: unknown[] = [];
   let refuse = refuseNextWrite;
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     if (url.endsWith("/factory/settings") && init?.method === "PATCH") {
       const written = JSON.parse(String(init.body));
+      patchPaths?.push(new URL(url, "http://localhost").pathname);
       writes.push(written);
       if (refuse) {
         refuse = false;
@@ -166,10 +171,88 @@ function serveHelperLimit(refuseNextWrite: boolean) {
   return writes;
 }
 
+const fullBoardReaders = Array.from({ length: 20 }, (_, index) => String(index));
+it.each([
+  [["unknown", "first"], "add", "next", ["unknown", "first", "next"]],
+  [["first"], "add", "first", ["first"]],
+  [["first", "unknown"], "remove", "first", ["unknown"]],
+  [[], "add", projectId, []],
+  [fullBoardReaders, "add", "extra", fullBoardReaders],
+] as const)("edits board readers in order: %j %s %s", (readers, action, id, expected) => {
+  expect(editBoardReaders([...readers], projectId, action, id)).toEqual(expected);
+});
+
+it("lets the owner pick a board reader by name and saves the full list", async () => {
+  const writes = serveSettings(false);
+  const { client } = renderRules(
+    "rules_section=people",
+    LEVEL_MANAGE,
+    {
+      board_readers: ["unknown", "old"],
+    },
+    true,
+  );
+  client.setQueryData(["projects"], [{ id: "new", name: "Design" }]);
+  fireEvent.click(await screen.findByRole("button", { name: "Edit board readers" }));
+  await pick("Add a project", "Design");
+  fireEvent.click(screen.getByRole("button", { name: "Remove old" }));
+  fireEvent.click(screen.getByRole("button", { name: "Save board readers" }));
+  await waitFor(() => expect(writes).toEqual([{ board_readers: ["unknown", "new"] }]));
+});
+
+it("drops the board reader draft when switching projects and saves only the new list", async () => {
+  const paths: string[] = [];
+  const writes = serveSettings(false, paths);
+  const { refreshSettings } = renderRules(
+    "rules_section=people",
+    LEVEL_MANAGE,
+    { board_readers: ["first", "old"] },
+    true,
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "Edit board readers" }));
+  fireEvent.click(screen.getByRole("button", { name: "Remove old" }));
+  refreshSettings({ board_readers: ["second", "other"] }, "next-project");
+  expect(screen.queryByRole("button", { name: "Save board readers" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Edit board readers" }));
+  fireEvent.click(screen.getByRole("button", { name: "Remove other" }));
+  fireEvent.click(screen.getByRole("button", { name: "Save board readers" }));
+  await waitFor(() => expect(writes).toEqual([{ board_readers: ["second"] }]));
+  expect(paths).toEqual(["/v1/projects/next-project/factory/settings"]);
+});
+
+it("keeps a refused board reader draft so the owner can retry clearing the list", async () => {
+  const writes = serveSettings(true);
+  const { client } = renderRules(
+    "rules_section=people",
+    LEVEL_MANAGE,
+    { board_readers: ["old"] },
+    true,
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "Edit board readers" }));
+  fireEvent.click(screen.getByRole("button", { name: "Remove old" }));
+  const save = screen.getByRole("button", { name: "Save board readers" });
+  fireEvent.click(save);
+  expect(await screen.findByRole("alert")).toHaveTextContent("Server is busy");
+  expect(screen.getByText("Board readers: 0 of 20")).toBeVisible();
+  fireEvent.click(save);
+  await screen.findByRole("button", { name: "Edit board readers" });
+  expect(writes).toEqual([{ board_readers: [] }, { board_readers: [] }]);
+  expect(client.getQueryData(factoryKeys.settings(projectId))).toMatchObject({ board_readers: [] });
+});
+
+it.each([false, true])("requires ownership and a board readers list (owner %s)", async (owner) => {
+  serveSettings(false);
+  renderRules("rules_section=people", LEVEL_MANAGE, owner ? {} : { board_readers: ["old"] }, owner);
+  await screen.findByRole("heading", { name: "Ownership & access" });
+  expect(screen.queryByRole("button", { name: "Edit board readers" })).toBeNull();
+  if (owner) expect(screen.getByText("Board readers: Not available yet")).toBeVisible();
+  else expect(screen.queryByText(/Board readers:/)).toBeNull();
+});
+
 // The helper limit saves only its own value: Enter and Save each send one write, a refused write
 // keeps the draft, and nothing is saved while the draft is invalid.
 it("saves a Manager's helper limit alone and keeps the draft when a write is refused", async () => {
-  const writes = serveHelperLimit(true);
+  const writes = serveSettings(true);
   const { client, refreshSettings } = renderRules("rules_section=advanced", LEVEL_MANAGE, {
     max_concurrent_helpers: 10,
   });
@@ -213,7 +296,7 @@ it("saves a Manager's helper limit alone and keeps the draft when a write is ref
 });
 
 it("hides a refused-write error once the server reports the draft's value", async () => {
-  serveHelperLimit(true);
+  serveSettings(true);
   const { refreshSettings } = renderRules("rules_section=advanced", LEVEL_MANAGE, {
     max_concurrent_helpers: 10,
   });
@@ -230,7 +313,7 @@ it("hides a refused-write error once the server reports the draft's value", asyn
 });
 
 it("follows another Manager's saved limit while the draft is untouched", async () => {
-  serveHelperLimit(false);
+  serveSettings(false);
   const { refreshSettings } = renderRules("rules_section=advanced", LEVEL_MANAGE, {
     max_concurrent_helpers: 10,
   });
@@ -244,7 +327,7 @@ it("follows another Manager's saved limit while the draft is untouched", async (
 });
 
 it("clears the notice once the draft it describes is saved", async () => {
-  const writes = serveHelperLimit(false);
+  const writes = serveSettings(false);
   const { refreshSettings } = renderRules("rules_section=advanced", LEVEL_MANAGE, {
     max_concurrent_helpers: 10,
   });
@@ -262,7 +345,7 @@ it("clears the notice once the draft it describes is saved", async () => {
 });
 
 it("shows a READ member the helper limit with no field to change it", async () => {
-  const writes = serveHelperLimit(false);
+  const writes = serveSettings(false);
   renderRules("rules_section=advanced", LEVEL_READ, { max_concurrent_helpers: 10 });
   expect(
     await screen.findByText(
@@ -275,7 +358,7 @@ it("shows a READ member the helper limit with no field to change it", async () =
 });
 
 it("shows no helper limit when the server omits it, so there is nothing to save", async () => {
-  const writes = serveHelperLimit(false);
+  const writes = serveSettings(false);
   renderRules("rules_section=advanced", LEVEL_MANAGE);
   await screen.findByRole("button", { name: "Save session defaults" });
   expect(screen.queryByRole("heading", { name: "Helpers per role" })).toBeNull();
