@@ -265,12 +265,11 @@ class CodexCliNotInstalledError(OmnigentError, ImportError):
     """
 
     def __init__(self) -> None:
+        # Kept under 208 characters so the persisted error label keeps the retry line and error ID.
         super().__init__(
-            "Native Codex needs the Codex CLI, but this host has no `codex` "
-            "executable on its PATH. Install the Codex CLI on the host, or, if "
-            "it is installed on a PATH the host daemon didn't inherit (e.g. an "
-            "nvm-managed bin dir), set OMNIGENT_CODEX_PATH=/path/to/codex. "
-            "Then send your message again.",
+            "Native Codex needs the Codex CLI, but no `codex` is on this host's PATH. "
+            "Install the Codex CLI, or set OMNIGENT_CODEX_PATH=/path/to/codex if it is "
+            "on another PATH. Then send your message again.",
             code=ErrorCode.HARNESS_NOT_CONFIGURED,
         )
 

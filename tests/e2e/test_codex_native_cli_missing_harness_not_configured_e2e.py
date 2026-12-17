@@ -116,7 +116,7 @@ def test_codex_terminal_without_codex_cli_reports_harness_not_configured(
             timeout=_ENSURE_TIMEOUT_S,
         )
 
-    assert ensure.status_code >= 400, ensure.text
+    assert ensure.status_code == 412, ensure.text
     error = ensure.json()["error"]
     assert error.get("code") == "harness_not_configured", error
     message = str(error.get("message", ""))
