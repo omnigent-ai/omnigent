@@ -227,14 +227,18 @@ function cookieScopeName(scope: string): string {
   return scope === CHROME_COOKIE_ALL_SITES_SCOPE ? "all websites" : scope;
 }
 
-/** Host of the site the tab was opened to, when a redirect left it. */
-function openedSiteHost(preview: ChromeCookiePreviewResult | null): string | null {
-  if (!preview?.openedUrl) return null;
+function urlHost(url: string | undefined): string | null {
+  if (!url) return null;
   try {
-    return new URL(preview.openedUrl).hostname || null;
+    return new URL(url).hostname || null;
   } catch {
     return null;
   }
+}
+
+/** Host of the site the tab was opened to, when a redirect left it. */
+function openedSiteHost(preview: ChromeCookiePreviewResult | null): string | null {
+  return urlHost(preview?.openedUrl);
 }
 
 export interface BrowserPaneProps {
@@ -278,6 +282,8 @@ export function BrowserPane({
   // The page the view has loaded, not what's typed in the address bar: the design tools'
   // requests name it.
   const [pageUrl, setPageUrl] = useState("");
+  const pageUrlRef = useRef(pageUrl);
+  pageUrlRef.current = pageUrl;
   // Ref (not state): read synchronously in the url-changed listener; a
   // stale-closure state read would race.
   const urlEditingRef = useRef(false);
@@ -425,8 +431,9 @@ export function BrowserPane({
 
   // Reuse the relay's own navigate path with force:true so it reloads even if
   // the URL matches the current one (explicit "go there" intent).
+  // A `viewLifetime` skips the navigation once that view has closed.
   const openUrl = useCallback(
-    (navUrl: string) => {
+    (navUrl: string, viewLifetime?: number) => {
       const bridge = getBridge();
       if (!bridge?.browserOpenOrNavigate) return;
       setNavigationError(null);
@@ -439,6 +446,9 @@ export function BrowserPane({
             hostId,
             async (retryOptions) => {
               if (sequence !== submitSequenceRef.current) return null;
+              if (viewLifetime !== undefined && viewLifetime !== viewLifetimeRef.current) {
+                return null;
+              }
               return bridge.browserOpenOrNavigate!(conversationId, navUrl, undefined, {
                 force: true,
                 ...options,
@@ -631,9 +641,11 @@ export function BrowserPane({
         `Imported ${imported} ${suffix} from Chrome${unusable > 0 ? ` (${unusable} couldn't be used)` : ""}.`,
       );
       if (viewLifetime !== viewLifetimeRef.current) return;
-      // Reloading a sign-in page only challenges again; the site it left can use the session.
+      // Reloading a sign-in page only challenges again; the site it left can use the session,
+      // unless the page moved to another site during the import.
       const openedUrl = openedSiteHost(preview) ? preview.openedUrl : undefined;
-      if (openSiteAfterImport && openedUrl) openUrl(openedUrl);
+      const unmoved = urlHost(pageUrlRef.current) === preview.host;
+      if (openSiteAfterImport && openedUrl && unmoved) openUrl(openedUrl, viewLifetime);
       else void bridge.browserReload?.(conversationId);
     } catch {
       toast.error("Couldn't import cookies from Chrome.");
