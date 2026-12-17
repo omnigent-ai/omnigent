@@ -79,6 +79,7 @@ from omnigent.inner.executor import (
 from omnigent.inner.executor import (
     TurnComplete as _RecoveryTurnComplete,
 )
+from omnigent.inner.native_attachments import framework_text_notice_block
 from omnigent.runner import create_runner_app, sign_in_watch, subagent_work
 from omnigent.runner.app import (
     _RUNNER_TURN_CONTEXT_DESYNC_CODE,
@@ -7252,6 +7253,271 @@ async def test_scaffold_subagent_defers_terminal_delivery_while_continuation_buf
 
 
 @pytest.mark.asyncio
+async def test_scaffold_subagent_withholds_result_while_its_own_subagents_run() -> None:
+    """A scaffold child waiting on its own sub-agents reports only its later merged result."""
+    parent_id = "conv_parent_nested_wait"
+    child_id = "conv_child_nested_wait"
+    grandchild_id = "conv_grandchild_nested_wait"
+    started = asyncio.Event()
+    release = asyncio.Event()
+    release.set()
+    turns = [_sse_text_turn("WAITING_FOR_HEADS"), _sse_text_turn("MERGED_RESULT")]
+
+    async def _spec_resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        del agent_id, session_id
+        return AgentSpec(
+            spec_version=1,
+            name="scaffold-nested-agent",
+            executor=ExecutorSpec(type="omnigent", config={"harness": _TEST_HARNESS_NAME}),
+        )
+
+    app = create_runner_app(
+        process_manager=cast(
+            HarnessProcessManager,
+            _FakeProcessManager(_GatedTwoTurnHarnessClient(turns, started, release)),
+        ),
+        spec_resolver=_spec_resolver,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+
+    def message(text: str) -> dict[str, Any]:
+        return {
+            "type": "message",
+            "role": "user",
+            "agent_id": "ag_scaffold",
+            "model": "x",
+            "content": [{"type": "input_text", "text": text}],
+        }
+
+    def drain(inbox: asyncio.Queue[dict[str, Any]]) -> list[Any]:
+        return [inbox.get_nowait().get("output") for _ in range(inbox.qsize())]
+
+    parent_inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    subagent_work._session_inboxes_ref[parent_id] = parent_inbox
+    subagent_work._session_inboxes_ref[child_id] = asyncio.Queue()
+    subagent_work.register_subagent_work(
+        parent_session_id=parent_id, child_session_id=child_id, agent="judge", title="review"
+    )
+    subagent_work.register_subagent_work(
+        parent_session_id=child_id, child_session_id=grandchild_id, agent="head", title="one"
+    )
+    try:
+        async with _runner_test_client(app) as http:
+            response = await http.post(f"/v1/sessions/{child_id}/events", json=message("send"))
+            assert response.status_code == 202
+            await asyncio.wait_for(started.wait(), timeout=10.0)
+            await _await_bg_turn_task(child_id)
+            while_head_runs = drain(parent_inbox)
+
+            subagent_work.mark_subagent_work_terminal(
+                grandchild_id, status="completed", output="head one approves"
+            )
+            response = await http.post(f"/v1/sessions/{child_id}/events", json=message("merge"))
+            assert response.status_code == 202
+            deadline = asyncio.get_running_loop().time() + 10.0
+            while asyncio.get_running_loop().time() < deadline:
+                entry = subagent_work.get_subagent_work(child_id)
+                if entry is None or entry.delivered:
+                    break
+                await asyncio.sleep(0.02)
+            await _await_bg_turn_task(child_id)
+            after_head_finished = drain(parent_inbox)
+    finally:
+        subagent_work.unregister_subagent_work(grandchild_id)
+        subagent_work.unregister_subagent_work(child_id)
+        subagent_work._session_inboxes_ref.pop(parent_id, None)
+        subagent_work._session_inboxes_ref.pop(child_id, None)
+
+    assert {"while head runs": while_head_runs, "after head finished": after_head_finished} == {
+        "while head runs": [],
+        "after head finished": ["MERGED_RESULT"],
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("wake", "result_unread", "expected"),
+    [
+        pytest.param("buffered", False, ["REPORT"], id="stale-buffered-wake"),
+        pytest.param("buffered", True, ["AFTER_WAKE"], id="buffered-wake-unread-result"),
+        pytest.param("in_flight", True, ["AFTER_WAKE"], id="in-flight-wake-unread-result"),
+    ],
+)
+async def test_scaffold_subagent_wake_defers_report_only_while_results_are_unread(
+    wake: str, result_unread: bool, expected: list[str]
+) -> None:
+    """A wake for its own sub-agent's result defers a scaffold child's report until it is read."""
+    parent_id = "conv_parent_wake_behind_report"
+    child_id = "conv_child_wake_behind_report"
+    grandchild_id = "conv_grandchild_wake_behind_report"
+    started = asyncio.Event()
+    release = asyncio.Event()
+    harness = _GatedTwoTurnHarnessClient(
+        [_sse_text_turn("REPORT"), _sse_text_turn("AFTER_WAKE")], started, release
+    )
+
+    async def _spec_resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        del agent_id, session_id
+        return AgentSpec(
+            spec_version=1,
+            name="scaffold-wake-agent",
+            executor=ExecutorSpec(type="omnigent", config={"harness": _TEST_HARNESS_NAME}),
+        )
+
+    app = create_runner_app(
+        process_manager=cast(HarnessProcessManager, _FakeProcessManager(harness)),
+        spec_resolver=_spec_resolver,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+
+    def message(text: str) -> dict[str, Any]:
+        return {
+            "type": "message",
+            "role": "user",
+            "agent_id": "ag_scaffold",
+            "model": "x",
+            "content": [{"type": "input_text", "text": text}],
+        }
+
+    def drain(inbox: asyncio.Queue[dict[str, Any]]) -> list[Any]:
+        return [inbox.get_nowait().get("output") for _ in range(inbox.qsize())]
+
+    async def await_wake_turn() -> None:
+        await poll_until_async(lambda: harness._call_index[0] >= 2, timeout_s=10.0)
+        names = {f"turn-{child_id}", f"turn-cont-{child_id}"}
+        for task in [t for t in asyncio.all_tasks() if t.get_name() in names]:
+            await asyncio.wait_for(task, timeout=10.0)
+
+    wake_notice = subagent_work._format_subagent_wake_notice(
+        agent="head", title="one", status="completed", pending=None
+    )
+    parent_inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    child_inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    subagent_work._session_inboxes_ref[parent_id] = parent_inbox
+    subagent_work._session_inboxes_ref[child_id] = child_inbox
+    subagent_work.register_subagent_work(
+        parent_session_id=parent_id, child_session_id=child_id, agent="judge", title="review"
+    )
+    subagent_work.register_subagent_work(
+        parent_session_id=child_id, child_session_id=grandchild_id, agent="head", title="one"
+    )
+    try:
+        async with _runner_test_client(app) as http:
+            response = await http.post(f"/v1/sessions/{child_id}/events", json=message("send"))
+            assert response.status_code == 202
+            await asyncio.wait_for(started.wait(), timeout=10.0)
+            if wake == "in_flight":
+                app.state.mark_subagent_terminal_and_wake(
+                    grandchild_id, status="completed", output="head one approves"
+                )
+            else:
+                subagent_work.mark_subagent_work_terminal(
+                    grandchild_id, status="completed", output="head one approves"
+                )
+                response = await http.post(
+                    f"/v1/sessions/{child_id}/events", json=message(wake_notice)
+                )
+                assert response.json()["status"] == "buffered"
+            if not result_unread:
+                drain(child_inbox)
+            release.set()
+            if wake == "in_flight":
+                await _await_bg_turn_task(child_id)
+                response = await http.post(
+                    f"/v1/sessions/{child_id}/events", json=message(wake_notice)
+                )
+                assert response.json()["status"] == "accepted"
+            await await_wake_turn()
+            # The first delivery is final, so one turn's text is the whole outcome.
+            deliveries = drain(parent_inbox)
+    finally:
+        release.set()
+        subagent_work.unregister_subagent_work(grandchild_id)
+        subagent_work.unregister_subagent_work(child_id)
+        subagent_work._session_inboxes_ref.pop(parent_id, None)
+        subagent_work._session_inboxes_ref.pop(child_id, None)
+
+    assert deliveries == expected
+
+
+@pytest.mark.parametrize(
+    ("content", "is_wake"),
+    [
+        pytest.param(
+            [
+                {
+                    "type": "input_text",
+                    "text": subagent_work._format_subagent_wake_notice(
+                        agent="researcher", title="auth review", status="completed", pending=None
+                    ),
+                }
+            ],
+            True,
+            id="subagent-notice",
+        ),
+        pytest.param(
+            [
+                {
+                    "type": "input_text",
+                    "text": subagent_work._format_subagent_wake_notice(
+                        agent="researcher", title="auth", status="failed", pending=2
+                    ),
+                },
+                framework_text_notice_block("Sent by a teammate."),
+            ],
+            True,
+            id="counted-notice-with-sender-context",
+        ),
+        pytest.param(
+            [
+                {
+                    "type": "input_text",
+                    "text": subagent_work._format_async_result_wake_notice(
+                        handle_id="handle_0123456789ab",
+                        tool_name="sys_os_shell",
+                        status="completed",
+                        pending=1,
+                    ),
+                }
+            ],
+            True,
+            id="background-task-notice",
+        ),
+        pytest.param([{"type": "input_text", "text": "now refine"}], False, id="user-text"),
+        pytest.param(
+            [
+                {
+                    "type": "input_text",
+                    "text": subagent_work._format_subagent_wake_notice(
+                        agent="researcher", title="auth", status="completed", pending=None
+                    )
+                    + " Also refine the summary.",
+                }
+            ],
+            False,
+            id="notice-with-user-text",
+        ),
+        pytest.param(
+            [
+                {
+                    "type": "input_text",
+                    "text": "[System: sub-agent researcher/auth is blocked awaiting human "
+                    "approval. It cannot continue until the request is resolved.]",
+                }
+            ],
+            False,
+            id="blocked-notice",
+        ),
+    ],
+)
+def test_is_inbox_wake_message_matches_only_runner_wake_notices(
+    content: list[dict[str, object]], is_wake: bool
+) -> None:
+    """Only a message whose sole text is a runner wake notice counts as an inbox wake."""
+    assert subagent_work.is_inbox_wake_message({"role": "user", "content": content}) is is_wake
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("status", "policy_response", "expected_output", "blocked_output"),
     [
@@ -13430,11 +13696,20 @@ async def test_interrupt_cleanup_is_scoped_to_turn_generation(replacement: str) 
 
 
 async def _stop_session_without_a_turn(
-    stop_type: str, setup: str
+    stop_type: str, setup: str, *, parent_inbox: asyncio.Queue[dict[str, Any]] | None = None
 ) -> tuple[httpx.Response, list[str]]:
-    """POST *stop_type* to a session with no turn after *setup*; return response and statuses."""
+    """POST *stop_type* to a session with no turn after *setup*; return response and statuses.
+
+    With *parent_inbox*, the session is itself a sub-agent reporting into that inbox.
+    """
     conv = f"conv_stop_{stop_type}_{setup}"
     child = f"{conv}_child"
+    parent = f"{conv}_parent"
+    if parent_inbox is not None:
+        subagent_work._session_inboxes_ref[parent] = parent_inbox
+        subagent_work.register_subagent_work(
+            parent_session_id=parent, child_session_id=conv, agent="judge", title="review"
+        )
     pm = _RecoveryFakeProcessManager(_RecoveryScriptedHarnessClient([]))
     app = create_runner_app(
         process_manager=pm,  # type: ignore[arg-type]
@@ -13474,6 +13749,8 @@ async def _stop_session_without_a_turn(
                 assert not pm.has_session(conv)
     finally:
         subagent_work.unregister_subagent_work(child)
+        subagent_work.unregister_subagent_work(conv)
+        subagent_work._session_inboxes_ref.pop(parent, None)
     events = _drain_recovery_status_events(app.state.session_event_queues, conv)
     return response, [event["status"] for event in events]
 
@@ -13502,6 +13779,24 @@ async def test_stop_without_a_turn_leaves_remaining_work_to_report(
     response, statuses = await _stop_session_without_a_turn(stop_type, setup)
     assert response.status_code == 204, response.text
     assert statuses == []
+
+
+@pytest.mark.parametrize("stop_type", ["interrupt", "stop_session"])
+@pytest.mark.parametrize(
+    ("setup", "reported"), [("subagent_running", ["cancelled"]), ("no_turn_slot", [])]
+)
+@pytest.mark.asyncio
+async def test_stop_without_a_turn_cancels_a_subagent_waiting_on_its_own_subagents(
+    stop_type: str, setup: str, reported: list[str]
+) -> None:
+    """A sub-agent stopped between turns while its own sub-agents run reports ``cancelled``."""
+    parent_inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    response, statuses = await _stop_session_without_a_turn(
+        stop_type, setup, parent_inbox=parent_inbox
+    )
+    assert response.status_code == 204, response.text
+    assert statuses == ["idle"]
+    assert [parent_inbox.get_nowait()["status"] for _ in range(parent_inbox.qsize())] == reported
 
 
 @pytest.mark.asyncio
