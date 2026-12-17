@@ -775,7 +775,12 @@ class SqlAlchemyProjectStore(ProjectStore):
                 .where(SqlProject.user_id == user_id)
             )
             if after_id is not None:
-                after = session.get(SqlProject, (current_workspace_id(), after_id))
+                after = session.execute(
+                    select(SqlProject.id, SqlProject.user_id, SqlProject.created_at).where(
+                        SqlProject.workspace_id == current_workspace_id(),
+                        SqlProject.id == after_id,
+                    )
+                ).one_or_none()
                 if after is None or after.user_id != user_id:
                     raise ValueError("after must be the id of one of your projects")
                 stmt = stmt.where(
