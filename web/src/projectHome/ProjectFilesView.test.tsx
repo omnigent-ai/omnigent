@@ -1898,6 +1898,20 @@ describe("project comment draft lifetimes", () => {
     return refreshed.readProjectFileDraft("project", "file", OWNER);
   }
 
+  it("keeps the saved edit when Escape dismisses an IME candidate", async () => {
+    const state = await serve();
+    state.comments = [{ ...comment }];
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: "Edit comment" }));
+    fill("Edit file comment", "漢字");
+    fireEvent.keyDown(screen.getByLabelText("Edit file comment"), {
+      key: "Escape",
+      isComposing: true,
+    });
+    cleanup();
+    expect((await readDraftAfterRefresh())?.edits[comment.id]).toBe("漢字");
+  });
+
   it.each([
     "panel",
     "closed",

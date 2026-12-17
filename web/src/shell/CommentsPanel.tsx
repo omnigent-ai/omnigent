@@ -112,6 +112,23 @@ export interface CommentsPanelProps {
 type Tab = "open" | "addressed";
 const TABS: Tab[] = ["open", "addressed"];
 
+function useCommentShortcuts(handleKey: React.KeyboardEventHandler<HTMLTextAreaElement>) {
+  // Safari can send the final key without isComposing before compositionend.
+  const isComposingRef = useRef(false);
+  return {
+    onCompositionStart() {
+      isComposingRef.current = true;
+    },
+    onCompositionEnd() {
+      isComposingRef.current = false;
+    },
+    onKeyDown(event: React.KeyboardEvent<HTMLTextAreaElement>) {
+      if (isImeCompositionKeyEvent(event, isComposingRef.current)) return;
+      handleKey(event);
+    },
+  };
+}
+
 export function CommentsPanel({
   projectOptions,
   comments,
@@ -143,9 +160,6 @@ export function CommentsPanel({
   const body = projectOptions?.draftBody ?? sessionBody;
   const [tab, setTab] = useState<Tab>("open");
   const addCommentTextareaRef = useRef<HTMLTextAreaElement>(null);
-  // Safari confirms an IME candidate with an Enter that isn't flagged as
-  // composing, so track composition like the chat composer does.
-  const isComposingRef = useRef(false);
   const selectedCardRef = useRef<HTMLDivElement>(null);
   const autoRouteRef = useRef<{ selection: ActiveSelection; tab: Tab } | null>(null);
   const forceReplyOpenRef = useRef(false);
@@ -236,6 +250,13 @@ export function CommentsPanel({
       clear();
     }
   };
+
+  const addShortcuts = useCommentShortcuts((event) => {
+    if (event.key === "Enter" && !event.shiftKey && body.trim() && !saving) {
+      event.preventDefault();
+      submitComment();
+    }
+  });
 
   // Auto-focus the textarea when a new pending selection appears (no existing
   // comment at that range) so the user can start typing immediately.
@@ -467,19 +488,7 @@ export function CommentsPanel({
                   projectOptions?.onDraftChange(e.target.value);
                   if (pendingBodyRef) pendingBodyRef.current = e.target.value;
                 }}
-                onCompositionStart={() => {
-                  isComposingRef.current = true;
-                }}
-                onCompositionEnd={() => {
-                  isComposingRef.current = false;
-                }}
-                onKeyDown={(e) => {
-                  if (isImeCompositionKeyEvent(e, isComposingRef.current)) return;
-                  if (e.key === "Enter" && !e.shiftKey && body.trim() && !saving) {
-                    e.preventDefault();
-                    submitComment();
-                  }
-                }}
+                {...addShortcuts}
               />
               <Button
                 type="button"
@@ -755,6 +764,11 @@ function CommentCard({
     } else setEditing(false);
   }
 
+  const editShortcuts = useCommentShortcuts((event) => {
+    if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) saveEdit();
+    if (event.key === "Escape") cancelEdit();
+  });
+
   return (
     <div
       ref={cardRef}
@@ -793,10 +807,7 @@ function CommentCard({
               setEditBody(e.target.value);
               onEditDraftChange?.(e.target.value);
             }}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) saveEdit();
-              if (e.key === "Escape") cancelEdit();
-            }}
+            {...editShortcuts}
           />
           <div className="flex gap-1.5">
             <Button
