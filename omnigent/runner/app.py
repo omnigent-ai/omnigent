@@ -419,6 +419,11 @@ class _SubAgentMetadataUnavailableError(OmnigentError):
             code=ErrorCode.INTERNAL_ERROR,
         )
 
+    @property
+    def http_status(self) -> int:
+        """503, so every route reports the failure as retryable."""
+        return 503
+
 
 def _refusal_checked_spec_resolver(
     fetch: SpecResolver,
@@ -451,11 +456,14 @@ class _SubAgentRefusal:
 
     :param sub_agent_name: The undeclared name, e.g. ``"renamed_worker"``.
     :param agent_id: The parent agent searched, e.g. ``"ag_parent"``.
+    :param agent_revision: The agent revision the refusal was decided on, if
+        known; a request carrying another revision decides again.
     :param message: The refusal's client-facing message.
     """
 
     sub_agent_name: str
     agent_id: str | None
+    agent_revision: str | None
     message: str
 
     def error(self) -> OmnigentError:
@@ -3141,6 +3149,7 @@ def create_runner_app(
         parent_entry: object,
         *,
         generation: int | None = None,
+        agent_revision: str | None = None,
     ) -> None:
         """
         Refuse a sub-agent name the parent spec does not declare.
@@ -3155,6 +3164,8 @@ def create_runner_app(
         :param parent_entry: The parent spec entry that was searched.
         :param generation: Session cache generation the lookup started under;
             a refusal is remembered only while it is current.
+        :param agent_revision: The revision the request carries; defaults to
+            the session's last known revision.
         :raises OmnigentError: ``SUB_AGENT_UNRESOLVED`` for a session the
             server reports is not a mirror; ``_SubAgentMetadataUnavailableError``
             (retryable) when its metadata cannot be read.
@@ -3174,7 +3185,10 @@ def create_runner_app(
         error = _sub_agent_unresolved_error(session_id, sub_agent_name, parent_entry)
         if _session_cache_generation_is_current(session_id, generation):
             _session_sub_agent_refusals[session_id] = _SubAgentRefusal(
-                sub_agent_name=sub_agent_name, agent_id=snapshot.agent_id, message=error.message
+                sub_agent_name=sub_agent_name,
+                agent_id=snapshot.agent_id,
+                agent_revision=agent_revision or _session_agent_revisions.get(session_id),
+                message=error.message,
             )
         raise error
 
@@ -3695,6 +3709,13 @@ def create_runner_app(
                 session_id=session_id,
                 agent_id=agent_id,
             )
+            init_revision = (
+                init_context.envelope.agent_revision if init_context.envelope is not None else None
+            )
+            refusal = _session_sub_agent_refusals.get(session_id)
+            if refusal is not None and init_revision and init_revision != refusal.agent_revision:
+                # The bundle changed since the refusal, e.g. the child was declared again.
+                _session_sub_agent_refusals.pop(session_id, None)
         except RunnerInferenceConfigMismatch:
             return JSONResponse(
                 status_code=409,
@@ -3793,6 +3814,7 @@ def create_runner_app(
                             _sa_name_assign,
                             spec_entry,
                             generation=spec_cache_generation,
+                            agent_revision=init_revision,
                         )
                     except OmnigentError as exc:
                         failure = _sub_agent_init_failure(session_id, _sa_name_assign, exc)
@@ -3900,11 +3922,6 @@ def create_runner_app(
                 _session_spec_start_harness[session_id] = (spec_entry, harness_name)
                 # The server read this revision before the runner fetched the spec,
                 # so the cached spec is at least as new as the revision recorded.
-                init_revision = (
-                    init_context.envelope.agent_revision
-                    if init_context.envelope is not None
-                    else None
-                )
                 if adopts_init_revision and init_revision:
                     _session_agent_revisions.setdefault(session_id, init_revision)
         else:
@@ -10674,7 +10691,10 @@ def create_runner_app(
                 prior_revision is not None
                 or session_id in _session_spec_cache
                 or session_id in _session_root_spec_cache
-                or session_id in _session_sub_agent_refusals
+                or (
+                    session_id in _session_sub_agent_refusals
+                    and _session_sub_agent_refusals[session_id].agent_revision != revision
+                )
             )
         ):
             _logger.info(

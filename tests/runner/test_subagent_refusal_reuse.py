@@ -11,8 +11,10 @@ from typing import Any
 import httpx
 import pytest
 
+from omnigent.entities import Conversation
 from omnigent.runner import create_runner_app
 from omnigent.runner._entry import _AgentSpecCache, _session_spec_resolver, _SessionSpecWorkdirs
+from omnigent.runner.session_init_protocol import build_runner_session_init_payload
 from omnigent.spec.types import AgentSpec, ExecutorSpec
 from tests._helpers.session import bundle_files
 from tests.runner.conftest import (
@@ -96,7 +98,7 @@ async def test_refused_child_is_not_refetched_and_leaves_no_extraction(
             assert requests["contents"] == 1
             assert _extractions(cache_root) == [], "the refused lookup kept its extraction"
             if second_read == "outage":
-                assert first.status_code == 500, first.text
+                assert first.status_code == 503, first.text
                 assert first.json()["error"]["code"] == "internal_error"
                 return
             assert first.status_code == 410, first.text
@@ -123,6 +125,7 @@ async def test_refused_child_is_not_refetched_and_leaves_no_extraction(
             assert init.status_code == 410, init.text
             assert init.json()["error"] == "sub_agent_unresolved"
             assert requests["contents"] == before["contents"], "init fetched the bundle again"
+            assert requests["session"] - before["session"] <= 1
             assert _extractions(cache_root) == []
 
             # Re-raising one stored exception would grow its traceback on every
@@ -169,7 +172,7 @@ class _MutableSnapshotServer(NullServerClient):
         return await super().get(url)
 
 
-def _parent(*, declares: str | None) -> AgentSpec:
+def _parent(*, declares: str | None, child_harness: str = "claude-native") -> AgentSpec:
     """The parent spec, declaring the child *declares* or no child at all."""
     return AgentSpec(
         spec_version=1,
@@ -180,7 +183,7 @@ def _parent(*, declares: str | None) -> AgentSpec:
                 AgentSpec(
                     spec_version=1,
                     name=declares,
-                    executor=ExecutorSpec(type="omnigent", config={"harness": "claude-native"}),
+                    executor=ExecutorSpec(type="omnigent", config={"harness": child_harness}),
                 )
             ]
             if declares
@@ -271,4 +274,57 @@ async def test_mirror_labelled_after_a_refusal_resolves_again() -> None:
         server.labels = dict(MIRROR_LABELS)
         resolved = await client.get(f"/v1/sessions/{SESSION_ID}/resources")
         assert resolved.status_code == 200, resolved.text
+    assert resolver_calls == 2
+
+
+def _init_body(revision: str) -> dict[str, Any]:
+    """The server's session-init request for the stale child at *revision*."""
+    child = Conversation(
+        id=SESSION_ID,
+        kind="sub_agent",
+        agent_id=PARENT_AGENT_ID,
+        sub_agent_name=STALE_NAME,
+        parent_conversation_id="conv_parent",
+        runner_id="runner_test",
+        created_at=0,
+        updated_at=0,
+        root_conversation_id="conv_parent",
+    )
+    return build_runner_session_init_payload(
+        child, server_version="0.0.0-test", agent_revision=revision
+    )
+
+
+@pytest.mark.asyncio
+async def test_redeclaring_the_child_lets_session_init_recover() -> None:
+    """A server that only retries session init sees the re-declared child, with no turn.
+
+    The same revision keeps refusing without fetching the bundle; the bundle
+    edit's new revision on init retires the refusal.
+    """
+    parent = {"spec": _parent(declares=None)}
+    resolver_calls = 0
+
+    async def resolve(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        nonlocal resolver_calls
+        del agent_id, session_id
+        resolver_calls += 1
+        return parent["spec"]
+
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),  # type: ignore[arg-type]
+        spec_resolver=resolve,
+        server_client=_MutableSnapshotServer(STALE_NAME),  # type: ignore[arg-type]
+    )
+    async with _runner_client(app) as client:
+        refused = await client.post("/v1/sessions", json=_init_body("rev-1"))
+        assert refused.status_code == 410, refused.text
+        parent["spec"] = _parent(declares=STALE_NAME, child_harness="hermes")
+
+        still_refused = await client.post("/v1/sessions", json=_init_body("rev-1"))
+        assert still_refused.status_code == 410, still_refused.text
+        assert resolver_calls == 1
+
+        recovered = await client.post("/v1/sessions", json=_init_body("rev-2"))
+        assert recovered.status_code == 201, recovered.text
     assert resolver_calls == 2
