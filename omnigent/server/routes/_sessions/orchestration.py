@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import hashlib
 import json
+import logging
 import math
 import re
 import secrets
@@ -18,6 +19,7 @@ import time
 import uuid
 from collections import deque
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping, Sequence
+from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import httpx
@@ -34,6 +36,7 @@ from omnigent.db.db_models import current_workspace_id
 from omnigent.db.utils import (
     generate_agent_id,
     generate_task_id,
+    now_epoch,
     rollback_shared_reads,
     shared_read_scope,
 )
@@ -189,6 +192,7 @@ from omnigent.server.launch_resolver import (
     _derive_terminal_launch_args_from_spec,
     resolve_launch_harness,
 )
+from omnigent.server.launcher_executor import run_launcher_call
 from omnigent.server.managed_hosts import (
     MANAGED_REPO_LABEL_KEY,
     REQUESTED_HOST_ID_LABEL_KEY,
@@ -196,6 +200,7 @@ from omnigent.server.managed_hosts import (
     ManagedLaunchTracker,
     ManagedSandboxDeployment,
     RepoWorkspace,
+    archive_stop_policy,
     host_resume_supported,
     host_sandbox_is_running,
     parse_repo_workspace,
@@ -455,6 +460,7 @@ from omnigent.server.sandbox_profile_launch import (
 )
 from omnigent.server.scheduled import session_triggers
 from omnigent.server.schemas import (
+    _MAX_MANAGED_WORKSPACES,
     AgentCost,
     BackgroundTaskInfo,
     ChildSessionSummary,
@@ -490,6 +496,7 @@ from omnigent.server.session_mcp_selection import (
 )
 from omnigent.server.session_provenance import with_execution_source
 from omnigent.server.startup_inputs import (
+    SENT_AT_LABEL,
     STARTUP_LABEL,
     StartupInputContext,
     awaits_saved_echo,
@@ -511,8 +518,11 @@ from omnigent.spec.types import (
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.conversation_store import (
+    ARCHIVED_AT_LABEL_KEY,
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
     CREATED_BY_SESSION_LABEL_KEY,
+    FAMILY_PIN_LABEL_PREFIX,
+    LOOP_TIMER_LABEL_PREFIX,
     MUTED_LABEL_KEY,
     PINNED_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
@@ -557,6 +567,7 @@ from omnigent.util.trailing_batch_throttle import TrailingBatchThrottle
 if TYPE_CHECKING:
     from omnigent.entities.workflow import Workflow
     from omnigent.factory.runtime import FactoryRuntime
+    from omnigent.factory.session_ids import SessionIdCodec
     from omnigent.server.host_session_recovery import HostSessionRecoverer
     from omnigent.session_recovery import SessionRecovery
 
@@ -1380,6 +1391,25 @@ def _cancel_pending_archive_stop(session_id: str) -> None:
         task.cancel()
 
 
+_VIEWER_FILTERED_LABEL_KEYS = frozenset(
+    {
+        PINNED_LABEL_KEY,
+        MUTED_LABEL_KEY,
+        MANAGED_REPO_LABEL_KEY,
+        # A native /clear snapshot must not carry the drain's send time into a create.
+        SENT_AT_LABEL,
+    }
+)
+_VIEWER_FILTERED_LABEL_PREFIXES = (
+    FAMILY_PIN_LABEL_PREFIX,
+    LOOP_TIMER_LABEL_PREFIX,  # Server-owned and per user; clients must not copy these.
+    PROFILE_LABEL_PREFIX,
+    f"{PINNED_LABEL_KEY}.",
+    f"{MUTED_LABEL_KEY}.",
+    f"{MANAGED_REPO_LABEL_KEY}.",
+)
+
+
 def _labels_for_viewer(labels: dict[str, str], user_id: str | None) -> dict[str, str]:
     """
     Collapse the dynamic-suffix label families to their canonical bare keys.
@@ -1404,32 +1434,19 @@ def _labels_for_viewer(labels: dict[str, str], user_id: str | None) -> dict[str,
     :returns: A copy with the pin and sandbox-repo families collapsed to their
         canonical bare keys.
     """
-    from omnigent.server.startup_inputs import SENT_AT_LABEL
-    from omnigent.stores.conversation_store import (
-        FAMILY_PIN_LABEL_PREFIX,
-        LOOP_TIMER_LABEL_PREFIX,
-    )
+    cleaned = {
+        key: value
+        for key, value in labels.items()
+        if key not in _VIEWER_FILTERED_LABEL_KEYS
+        and not key.startswith(_VIEWER_FILTERED_LABEL_PREFIXES)
+    }
+    # If nothing was filtered, there is no pin, mute or repository to restore.
+    if len(cleaned) == len(labels):
+        return cleaned
 
-    my_key = pinned_label_key(user_id)
-    my_pin = labels.get(my_key)
+    my_pin = labels.get(pinned_label_key(user_id))
     my_mute = labels.get(muted_label_key(user_id))
     repos = read_managed_repo_workspaces(labels)
-    cleaned = {
-        k: v
-        for k, v in labels.items()
-        if not k.startswith(FAMILY_PIN_LABEL_PREFIX)
-        # Server-owned and per user: a client copying its labels must never carry one.
-        and not k.startswith(LOOP_TIMER_LABEL_PREFIX)
-        # The drain's send time; a native /clear snapshot must not carry it into a create.
-        and k != SENT_AT_LABEL
-        and not k.startswith(PROFILE_LABEL_PREFIX)
-        and k != PINNED_LABEL_KEY
-        and not k.startswith(f"{PINNED_LABEL_KEY}.")
-        and k != MUTED_LABEL_KEY
-        and not k.startswith(f"{MUTED_LABEL_KEY}.")
-        and k != MANAGED_REPO_LABEL_KEY
-        and not k.startswith(f"{MANAGED_REPO_LABEL_KEY}.")
-    }
     if my_pin is not None:
         cleaned[PINNED_LABEL_KEY] = my_pin
     if my_mute is not None:
@@ -5829,6 +5846,105 @@ async def _wait_for_host_bound_runner_client(
             await asyncio.gather(*outstanding, return_exceptions=True)
 
 
+_ROLE_REPO_KEYS = tuple(f"{MANAGED_REPO_LABEL_KEY}.{i}" for i in range(_MAX_MANAGED_WORKSPACES))
+
+
+def _stopped_role_sandbox(
+    stopped_session_id: str,
+    successor: Conversation,
+    owner: str,
+    conversations: ConversationStore,
+    hosts: HostStore,
+) -> tuple[Conversation, Host] | None:
+    from omnigent.db.account_authority import account_generation
+    from omnigent.server.routes import sessions as _facade
+    from omnigent.stores.sandbox_profile_store import PROFILE_LABEL_KEYS
+
+    previous = conversations.get_conversation(
+        stopped_session_id,
+        label_keys=(
+            ARCHIVED_AT_LABEL_KEY,
+            PROJECT_IDENTITY_LABEL_KEY,
+            MANAGED_REPO_LABEL_KEY,
+            *_ROLE_REPO_KEYS,
+            *PROFILE_LABEL_KEYS,
+        ),
+    )
+    identity = successor.labels.get(PROJECT_IDENTITY_LABEL_KEY)
+    if (
+        previous is None
+        or not previous.archived
+        or not previous.host_id
+        or not previous.workspace
+        or not identity
+        or previous.labels.get(PROJECT_IDENTITY_LABEL_KEY) != identity
+        or not successor.project_id
+        or previous.project_id != successor.project_id
+    ):
+        return None
+    # Leave the binding intact for Undo and for self-archive's deferred runner stop.
+    archived_at = previous.labels.get(ARCHIVED_AT_LABEL_KEY, "")
+    if (
+        not archived_at.isdigit()
+        or now_epoch() - int(archived_at) <= _facade._ARCHIVE_STOP_UNDO_GRACE_S
+        or runner_seen_is_fresh(previous.runner_last_seen)
+        or previous.live_status in _MID_TURN_STATUSES
+        or (previous.live_status is None and previous.next_position != 0)
+    ):
+        return None
+    host = hosts.get_host(previous.host_id)
+    if (
+        host is None
+        or not host.sandbox_provider
+        or not host.sandbox_id
+        or host.user_id != owner
+        or host.account_generation != account_generation(owner)
+    ):
+        return None
+    return previous, host
+
+
+def _can_reuse_role_sandbox(
+    previous: Conversation,
+    host: Host,
+    successor: Conversation,
+    provider: str | None,
+    profile: dict[str, Any] | None,
+    repos: Sequence[RepoWorkspace],
+) -> bool:
+    from omnigent.stores.sandbox_profile_store import profile_from_labels, same_profile_identity
+
+    # A project selects at most one repo. Check both label formats against the validated request.
+    if len(repos) > 1:
+        return False
+    expected = None
+    if repos:
+        repo = repos[0]
+        expected = f"{repo.url}#{repo.branch}" if repo.branch else repo.url
+    for labels in (previous.labels, successor.labels):
+        legacy = labels.get(MANAGED_REPO_LABEL_KEY)
+        if (
+            labels.get(_ROLE_REPO_KEYS[0], legacy) != expected
+            or (legacy is not None and legacy != expected)
+            or any(key in labels for key in _ROLE_REPO_KEYS[1:])
+        ):
+            return False
+
+    saved = profile_from_labels(previous.labels)
+    return bool(
+        host_is_live(host)
+        and previous.agent_id == successor.agent_id
+        and host.sandbox_provider == provider
+        and previous.inference_snapshot == successor.inference_snapshot
+        and (
+            (saved is None and profile is None)
+            or (
+                saved is not None and profile is not None and same_profile_identity(saved, profile)
+            )
+        )
+    )
+
+
 async def _run_managed_launch(
     *,
     session_id: str,
@@ -5849,6 +5965,8 @@ async def _run_managed_launch(
     held_runner_id: str | None = None,
     adopt_default_profile: bool = False,
     keyed_wake: bool | None = None,
+    stopped_session_id: str | None = None,
+    role_session_ids: SessionIdCodec | None = None,
 ) -> None:
     """
     Provision a managed sandbox for a session in the background.
@@ -5920,6 +6038,8 @@ async def _run_managed_launch(
     :param adopt_default_profile: Whether a relaunch whose host has no
         recorded profile takes the provider's default, as a scheduled
         fire's session reset does.
+    :param stopped_session_id: The stopped Factory role session whose sandbox may be reused.
+    :param role_session_ids: Deployment codec for the role's session ids.
     :param keyed_wake: On a relaunch, whether the host routes by its own id (see
         :func:`_managed_wake_is_keyed`), or ``None`` to read it from the session's labels.
     """
@@ -6032,7 +6152,111 @@ async def _run_managed_launch(
             agent_id,
             session_id=session_id,
         )
+    reusable = None
+    release_candidate = None
+    if stopped_session_id is not None and saved_conversation is not None:
+
+        def locally_busy(source: Conversation) -> bool:
+            return _session_status_from_cache(source.id) == "running" or (
+                source.runner_id is not None
+                and tunnel_registry is not None
+                and tunnel_registry.get(source.runner_id) is not None
+            )
+
+        try:
+            from omnigent.factory.identity_sessions import wait_for_local_role_starts
+
+            # Create schedules this launch before Start can adopt the returned session.
+            identity_id = saved_conversation.labels.get(PROJECT_IDENTITY_LABEL_KEY)
+            if saved_conversation.project_id and identity_id:
+                await wait_for_local_role_starts(saved_conversation.project_id, identity_id)
+            candidate = await asyncio.to_thread(
+                _stopped_role_sandbox,
+                stopped_session_id,
+                saved_conversation,
+                owner,
+                conversation_store,
+                host_store,
+            )
+            if (
+                candidate is not None
+                and not locally_busy(candidate[0])
+                and await run_launcher_call(archive_stop_policy, candidate[1], sandbox_config)
+                is None
+            ):
+                previous, host = candidate
+                handoff = partial(
+                    conversation_store.handoff_archived_host,
+                    previous,
+                    saved_conversation,
+                    host,
+                    to_stored=role_session_ids.to_stored if role_session_ids else None,
+                    locally_busy=locally_busy,
+                )
+                if (
+                    _can_reuse_role_sandbox(
+                        previous,
+                        host,
+                        saved_conversation,
+                        provider or sandbox_config.default.provider,
+                        profile,
+                        repos,
+                    )
+                    and previous.workspace
+                ):
+                    reusable = (
+                        ManagedHostLaunch(
+                            host.host_id,
+                            previous.workspace,
+                            host.sandbox_id,
+                            host.sandbox_provider,
+                        ),
+                        handoff,
+                    )
+                # The locked handoff can still refuse reuse after the initial checks pass.
+                release_candidate = host, handoff
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "Failed to reuse stopped role sandbox for %s", session_id, exc_info=True
+            )
+
     with runner_log_scope(session_id, None):
+        bind_and_launch = partial(
+            _bind_and_launch_managed_runner,
+            session_id=session_id,
+            sandbox_config=sandbox_config,
+            tracker=tracker,
+            conversation_store=conversation_store,
+            host_store=host_store,
+            host_registry=host_registry,
+            tunnel_registry=tunnel_registry,
+            relaunch_host=relaunch_host,
+            sandbox_profiles=sandbox_profiles,
+            sandbox_profile=profile,
+            held_runner_id=held_runner_id,
+        )
+        if reusable is not None:
+            existing, transfer = reusable
+            launch_task = asyncio.current_task()
+
+            async def reuse_and_launch() -> bool:
+                try:
+                    if not await asyncio.to_thread(transfer, reuse=True):
+                        return False
+                except Exception:
+                    logging.getLogger(__name__).warning(
+                        "Failed to reuse stopped role sandbox for %s", session_id, exc_info=True
+                    )
+                    return False
+                if launch_task is not None:
+                    _unbound_managed_launch_tasks.discard(launch_task)
+                await bind_and_launch(managed=existing, reused_session=saved_conversation)
+                return True
+
+            # A committed transfer must settle the launch before shutdown sees cancellation.
+            if await await_joined(reuse_and_launch()):
+                return
+
         managed = await _provision_managed_sandbox(
             session_id=session_id,
             owner=owner,
@@ -6064,20 +6288,25 @@ async def _run_managed_launch(
         ):
             # Recovery shares compute, while the host restores each session's own cwd.
             managed.workspace = saved_conversation.workspace
-        await _bind_and_launch_managed_runner(
-            session_id=session_id,
-            managed=managed,
-            sandbox_config=sandbox_config,
-            tracker=tracker,
-            conversation_store=conversation_store,
-            host_store=host_store,
-            host_registry=host_registry,
-            tunnel_registry=tunnel_registry,
-            relaunch_host=relaunch_host,
-            sandbox_profiles=sandbox_profiles,
-            sandbox_profile=profile,
-            held_runner_id=held_runner_id,
-        )
+        await bind_and_launch(managed=managed)
+        if release_candidate is not None:
+            from omnigent.server.managed_hosts import terminate_managed_host
+
+            host, handoff = release_candidate
+
+            async def release_stopped_sandbox() -> None:
+                try:
+                    if await asyncio.to_thread(handoff, reuse=False):
+                        await terminate_managed_host(
+                            host, host_store, sandbox_config, keep_if_bound=True
+                        )
+                except Exception:
+                    logging.getLogger(__name__).warning(
+                        "Failed to release stopped role sandbox for %s", session_id, exc_info=True
+                    )
+
+            # Once detached, the old sandbox has no session left to trigger cleanup.
+            await await_joined(release_stopped_sandbox())
 
 
 _LAUNCH_SUPERSEDED_REASON = "sandbox launch was superseded during provisioning"
@@ -6171,6 +6400,7 @@ async def _bind_and_launch_managed_runner(
     sandbox_profiles: Any = None,
     sandbox_profile: dict[str, Any] | None = None,
     held_runner_id: str | None = None,
+    reused_session: Conversation | None = None,
 ) -> None:
     """
     Bind a provisioned managed host to its session and launch a runner.
@@ -6191,6 +6421,7 @@ async def _bind_and_launch_managed_runner(
 
     :param session_id: Session/conversation identifier.
     :param managed: The provision result (host id + workspace).
+    :param reused_session: Launch snapshot for a session that received the archived role host.
     :param sandbox_config: The deployment's sandbox config.
     :param tracker: The app's launch tracker.
     :param conversation_store: Store holding the session row.
@@ -6220,6 +6451,7 @@ async def _bind_and_launch_managed_runner(
             sandbox_profile=sandbox_profile,
             relaunch_host=relaunch_host,
             held_runner_id=held_runner_id,
+            reused_session=reused_session,
         )
     )
 
@@ -6344,7 +6576,7 @@ async def _bind_and_launch_managed_runner(
                         launch.bound.set()
                     return
                 try:
-                    if relaunch_host is None:
+                    if relaunch_host is None and reused_session is None:
                         await _rollback_fresh_managed_host(
                             session_id,
                             managed,

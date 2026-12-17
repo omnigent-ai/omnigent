@@ -1081,6 +1081,38 @@ describe("Composer sandbox prewarm", () => {
     expect(retry).toHaveBeenCalledTimes(1);
     expect(textarea()).toHaveValue("Hello! Pick up the");
   });
+
+  it("wakes for a typed command the runner handles, not one the browser answers", async () => {
+    const retry = vi.spyOn(sessionsApi, "retrySession").mockResolvedValue({ queued: false });
+    render(
+      <>
+        <PrewarmWakeListener sessionId="conv_prewarm" />
+        <Composer {...composerProps()} />
+      </>,
+    );
+    for (const value of ["/conte", "/context", "/context "]) {
+      fireEvent.change(textarea(), { target: { value } });
+    }
+    expect(retry).not.toHaveBeenCalled();
+
+    fireEvent.change(textarea(), { target: { value: "/compact the transcript" } });
+    expect(retry).toHaveBeenCalledExactlyOnceWith("conv_prewarm");
+  });
+
+  it("wakes for a browser-only command typed beside an attachment, which sends as a message", () => {
+    const retry = vi.spyOn(sessionsApi, "retrySession").mockResolvedValue({ queued: false });
+    render(
+      <>
+        <PrewarmWakeListener sessionId="conv_prewarm" />
+        <Composer {...composerProps()} />
+      </>,
+    );
+    fireEvent.change(document.querySelector('input[type="file"]') as HTMLInputElement, {
+      target: { files: [new File(["hello"], "notes.txt", { type: "text/plain" })] },
+    });
+    fireEvent.change(textarea(), { target: { value: "/context" } });
+    expect(retry).toHaveBeenCalledExactlyOnceWith("conv_prewarm");
+  });
 });
 
 describe("Composer starting-session cancellation", () => {

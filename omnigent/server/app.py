@@ -75,6 +75,7 @@ from omnigent.extensions.assets import (
 from omnigent.extensions.registry import plugin_state as load_extension_plugin_state
 from omnigent.factory import module as factory_module
 from omnigent.factory.access import FactoryAccess
+from omnigent.factory.background import OwnsProject
 from omnigent.factory.instructions import FactoryInstructionsProvider
 from omnigent.factory.notifications import FactoryNotifications, TurnActor
 from omnigent.factory.runtime import FactoryRuntime
@@ -579,6 +580,9 @@ class ServerInfoResponse(BaseModel):
     # Scheduled tasks accept ``max_retries`` above 0. Needs the database scheduler and
     # the ``automation_retries`` release feature; absent on older servers.
     scheduled_task_retries: bool = False
+    # Scheduled tasks accept ``policies``. Needs a policy store and the
+    # ``automation_policies`` release feature; absent on older servers.
+    scheduled_task_policies: bool = False
     # The ``overlap_mode`` values scheduled tasks accept; more than ``allow`` needs the
     # ``automation_overlap_mode`` release feature. Empty on older servers.
     scheduled_task_overlap_modes: list[str] = Field(default_factory=list)
@@ -2640,6 +2644,7 @@ def create_app(
     space_access: SpaceAccess | None = None,
     project_access_provider: ProjectAccessProvider | None = None,
     factory_sharing_allowed: Callable[[str | None], bool] | None = None,
+    factory_owns_project: OwnsProject | None = None,
     turn_delivery: "TurnDelivery | None" = None,
     session_events: "SessionEvents | None" = None,
     role_sessions: "RoleSessions | None" = None,
@@ -2705,6 +2710,9 @@ def create_app(
         and Slack channel links, called with the owner's id on each create. ``None`` allows
         every owner. A call that raises or doesn't return ``True`` refuses. Existing shares
         and links are not checked.
+    :param factory_owns_project: Nonblocking local project ownership check for the Factory
+        outbox. With it each replica polls every minute. Without it all projects are eligible
+        and the usual scanner election and local wakes apply.
     :param chrome_browser_profile_setup: Which pages mean a host's Chrome profile
         needs a managed sign-in, sent to capable hosts while the ``chrome_browser``
         feature is on. ``None`` reads ``OMNIGENT_CHROME_BROWSER_PROFILE_SETUP``
@@ -3313,6 +3321,7 @@ def create_app(
                 build_run_now,
                 build_session_awaits_answer,
                 build_session_busy,
+                cleanup_deleted_watcher,
             )
 
             fire_deps = FireDeps(
@@ -3359,6 +3368,7 @@ def create_app(
                     store=scheduled_task_store,
                     on_fire=dispatch_hooks.on_fire or executor.fire,
                     on_expired=dispatch_hooks.on_expired or executor.recover,
+                    on_purge=partial(cleanup_deleted_watcher, fire_deps),
                     owned_hosts=dispatch_hooks.owned_hosts,
                     dispatch_enabled=dispatch_hooks.dispatch_enabled,
                     poll_interval=dispatch_hooks.poll_interval,
@@ -3480,6 +3490,7 @@ def create_app(
                 app.state.factory,
                 deliver_factory_turn,
                 owner_scope=factory_owner_scope,
+                owns_project=factory_owns_project,
                 elect_scanner=lambda: (
                     host_sharded
                     and deployment_gate_enabled(
@@ -3997,6 +4008,8 @@ def create_app(
     )
 
     app.state.scheduled_task_store = scheduled_task_store
+    # Read when a run's session launches another, which gets the automation's policies.
+    app.state.policy_store = policy_store
     app.state.proactive_provisioner = ProactiveProvisioner()
 
     def reseed_proactive_agent(*, only_if_overridden: bool = False) -> None:
@@ -5377,6 +5390,9 @@ def create_app(
                 and bool(app.state.scheduled_task_dispatch_enabled),
                 "scheduled_task_retries": automations_enabled
                 and bool(app.state.automation_retries_enabled),
+                "scheduled_task_policies": automations_enabled
+                and policy_store is not None
+                and resolved_feature_flags.enabled(Feature.AUTOMATION_POLICIES),
                 "scheduled_task_overlap_modes": [
                     mode
                     for mode, enabled in (
@@ -5810,6 +5826,7 @@ def create_app(
                 artifact_store=artifact_store,
                 file_store=file_store,
                 project_store=project_store,
+                policy_store=policy_store,
                 automations=app.state.automations_available,
                 liveness_lookup=_bulk_session_liveness,
             ),

@@ -111,15 +111,17 @@ def test_a_breadcrumb_folder_becomes_the_tree_root_and_the_tree_returns(
     expect(_row(place, "widgets")).to_have_attribute("aria-level", "1")
     expect(_row(place, "README.md")).to_have_count(0)
 
-    # The path's leading / leaves the file for the Files tab's list of the working folder.
-    breadcrumbs = place.get_by_role("navigation", name="File path")
-    breadcrumbs.get_by_role("button", name="Show all files").click()
-    expect(sidebar.get_by_role("tab", name=re.compile(r"^Files"))).to_have_attribute(
-        "aria-selected", "true", timeout=15_000
-    )
-    files = sidebar.locator('[data-testid="workspace-files-place"]:visible')
-    expect(files.get_by_role("navigation", name="File path")).to_have_count(0)
-    expect(_row(files, "README.md")).to_be_visible(timeout=30_000)
+    # The path's root closes the file in the Files tab, for its list of the working folder.
+    selected = sidebar.locator('[data-workspace-tab-id][aria-selected="true"]')
+    files_tab = selected.get_attribute("data-workspace-tab-id") or ""
+    tabs = sidebar.locator("[data-workspace-tab-id]").count()
+    place.get_by_role("navigation", name="File path").get_by_role(
+        "button", name="Show all files"
+    ).click()
+    expect(place.get_by_role("navigation", name="File path")).to_have_count(0, timeout=15_000)
+    expect(_row(place, "README.md")).to_be_visible(timeout=30_000)
+    expect(selected).to_have_attribute("data-workspace-tab-id", files_tab)
+    expect(sidebar.locator("[data-workspace-tab-id]")).to_have_count(tabs)
 
 
 def test_a_breadcrumb_root_opens_the_hidden_tree_on_a_narrow_page(

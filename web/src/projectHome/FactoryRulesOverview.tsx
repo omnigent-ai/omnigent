@@ -20,19 +20,13 @@ import { StageIcon } from "./FactoryStageAppearance";
 import { useLocation, useRebasePath } from "@/lib/routing";
 import { getShareableAppLink } from "@/lib/shareLink";
 import { FactoryBoardReadersField } from "./FactoryBoardReadersField";
+import { FactoryWorkRulesEditor, workRuleSignOffs } from "./FactoryWorkRulesEditor";
 import { FactoryHelperLimitField } from "./FactoryHelperLimitField";
 import { FactorySessionDefaults } from "./FactorySessionDefaults";
 import { AttentionCount } from "./FactoryAttentionBadges";
 import { pendingProposalsLabel, usePendingMandateProposals } from "./usePendingMandateProposals";
 
 export type RulesSectionKey = "mandate" | "stages" | "approvals" | "team" | "people" | "advanced";
-
-const signOffs = [
-  { name: "Review", label: "approved" },
-  { name: "Product approval", label: "product-ok" },
-  { name: "Risk approval", label: "risk-ok" },
-  { name: "Owner approval", label: "owner-ok" },
-] as const;
 
 function denied(error: unknown) {
   return error instanceof ApiError && [401, 403, 404].includes(error.status);
@@ -279,7 +273,7 @@ export function FactoryRulesOverview({
           resolve the policy for an individual ticket.
         </p>
         <dl className="grid gap-4 @min-[36rem]/rules:grid-cols-2">
-          {signOffs.map(({ name: title, label }) => (
+          {workRuleSignOffs.map(({ name: title, label }) => (
             <div
               key={label}
               className="space-y-4 rounded-2xl border border-border/60 bg-background p-4 shadow-sm"
@@ -309,10 +303,20 @@ export function FactoryRulesOverview({
             Configured values only. This view does not calculate filing permissions, landing
             decisions or the effective sign-off policy for a ticket.
           </p>
+          {owner && work && !settings.work_rules_error && (
+            <FactoryWorkRulesEditor
+              key={projectId}
+              projectId={projectId}
+              rules={work}
+              active={active && selected === "approvals"}
+            />
+          )}
           {!work ? (
             <p>
               {settings.work_rules_error
-                ? "Stored work rules are invalid. Ask the project owner to repair them."
+                ? owner
+                  ? settings.work_rules_error
+                  : "Stored work rules are invalid. Ask the project owner to repair them."
                 : "Work rules are not available on this server."}
             </p>
           ) : (
@@ -339,7 +343,6 @@ export function FactoryRulesOverview({
               </div>
             ))
           )}
-          <p className="text-muted-foreground">Editing work rules is not available yet.</p>
         </Section>
         <Section
           title="Reviewers, roles and routing"

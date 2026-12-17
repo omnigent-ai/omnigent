@@ -65,6 +65,7 @@ from omnigent.server.session_instructions import register_session_instructions_p
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store import (
+    ARCHIVED_AT_LABEL_KEY,
     AUTO_COMPACT_WINDOW_LABEL_KEY,
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
     FACTORY_STARTED_BY_LABEL_KEY,
@@ -5790,6 +5791,457 @@ async def test_a_role_in_a_sandbox_project_launches_its_own_sandbox(
             assert launch["host_id"] is None
     else:
         assert launches == []
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        "healthy",
+        "stop_on_archive",
+        "stop_when_archived",
+        "factory-off",
+        "adoption-timeout",
+        "split-db",
+        "expired",
+        "offline",
+        "release-fails",
+        "release-raises",
+        "cancel-reuse",
+        "cancel-reuse-after-commit",
+        "cancel-release",
+        "agent-changed",
+        "concurrent",
+        "reuse-unarchive",
+        "undo-grace",
+        "undo",
+        "self-archive",
+        "live-runner",
+        "late-turn",
+        "withdrawn",
+        "missing-time",
+    ],
+)
+async def test_restart_stopped_role_sandbox(
+    client_for: Any,
+    db_uri: str,
+    tmp_path: Path,
+    state: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from unittest.mock import AsyncMock, Mock
+
+    from omnigent.server import managed_hosts
+    from omnigent.server.managed_hosts import ManagedSandboxConfig, ManagedSandboxDeployment
+    from omnigent.server.routes import sessions
+    from omnigent.server.routes._sessions import helpers, orchestration
+    from omnigent.server.routes.sessions import routes_core
+    from omnigent.stores.conversation_store import ROLE_LAUNCH_WITHDRAWN_LABEL_KEY, STARTUP_LABEL
+    from tests.server.helpers import FakeSandboxLauncher
+    from tests.server.test_managed_hosts import _registering_host
+
+    marker = managed_hosts.REQUESTED_HOST_ID_LABEL_KEY
+    if state == "split-db":
+        conversations = SqlAlchemyConversationStore(db_uri, f"sqlite:///{tmp_path}/sessions.db")
+        client = client_for("factory", conversations=conversations)
+    else:
+        client = client_for("" if state == "factory-off" else "factory")
+    app = client._transport.app
+    factory = app.state.factory
+    store = factory.conversation_store
+    hosts = app.state.host_store
+    launches = []
+    schedule = routes_core._start_managed_launch_task
+
+    def track(session_id, *args, **kwargs):
+        if state == "split-db" and launches:
+            store.set_labels(session_id, {marker: "another-host"})
+        task = schedule(session_id, *args, **kwargs)
+        launches.append(task)
+        return task
+
+    monkeypatch.setattr(routes_core, "_start_managed_launch_task", track)
+
+    def register(invocation):
+        if state == "late-turn" and len(launcher.provisioned_names) == 2:
+            monkeypatch.setitem(orchestration._session_status_cache, old.id, "running")
+        if state == "agent-changed" and len(launcher.provisioned_names) == 2:
+            heartbeat = hosts.get_host(old.host_id).updated_at + 30
+            hosts.heartbeat(old.host_id, observed_at=heartbeat)
+        _registering_host(hosts)(invocation)
+
+    class ArchiveStoppingLauncher(FakeSandboxLauncher):
+        def stop_when_archived(self, *, owner: str, configured: bool) -> bool:
+            return True
+
+    launcher_type = (
+        ArchiveStoppingLauncher if state == "stop_when_archived" else FakeSandboxLauncher
+    )
+    launcher = launcher_type(on_host_start=register, can_resume=True)
+    app.state.sandbox_config = ManagedSandboxDeployment.single(
+        ManagedSandboxConfig(
+            "https://sandbox.example.test",
+            lambda: launcher,
+            3600,
+            provider="modal",
+            stop_on_archive=state in {"stop_on_archive", "undo", "undo-grace"},
+        )
+    )
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    projects = SqlAlchemyProjectStore(db_uri)
+    projects.update(
+        project_id, config={"host_type": "managed", "agent_id": PROJECT_AGENT_ID}, user_id=ALICE
+    )
+
+    if state == "factory-off":
+        from omnigent.factory import identity_sessions
+
+        wait = AsyncMock(wraps=identity_sessions.wait_for_local_role_starts)
+        lookup = Mock(wraps=orchestration._stopped_role_sandbox)
+        monkeypatch.setattr(identity_sessions, "wait_for_local_role_starts", wait)
+        monkeypatch.setattr(orchestration, "_stopped_role_sandbox", lookup)
+        created = await client.post(
+            "/v1/sessions",
+            json={"project_id": project_id, "host_type": "managed"},
+            headers=HEADERS,
+        )
+        assert created.status_code == 201, created.text
+        await asyncio.gather(*launches)
+        assert len(launcher.provisioned_names) == 1
+        wait.assert_not_called()
+        lookup.assert_not_called()
+        return
+
+    async def start():
+        response = await _start(client, project_id, "orchestrator")
+        assert response.status_code == 200, response.text
+        await asyncio.gather(*launches)
+        session = store.get_conversation(response.json()["session_id"])
+        assert session.host_id and hosts.get_host(session.host_id)
+        return session
+
+    async def stop() -> None:
+        stopped = await client.post(
+            f"/v1/projects/{project_id}/identities/orchestrator/session/stop", headers=HEADERS
+        )
+        assert stopped.json()["stopped"]
+        store.set_labels(stopped.json()["session_id"], {ARCHIVED_AT_LABEL_KEY: archive_time})
+
+    old = await start()
+    archive_time = "1"
+    end_grace = asyncio.Event()
+    if state in {"undo-grace", "undo"}:
+        # Keep the restart one second into Undo and hold teardown until the test releases it.
+        archive_time = str(old.updated_at)
+        monkeypatch.setattr(orchestration, "now_epoch", lambda: old.updated_at + 1)
+        clock = SimpleNamespace(**vars(asyncio))
+        grace = sessions._ARCHIVE_STOP_UNDO_GRACE_S
+        clock.sleep = lambda delay: end_grace.wait() if delay == grace else asyncio.sleep(delay)
+        monkeypatch.setattr(orchestration, "asyncio", clock)
+    path = f"/v1/sessions/{old.id}"
+    runner = token_bound_runner_id("old-runner")
+    has_runner = state in {"reuse-unarchive", "undo-grace", "undo", "self-archive", "live-runner"}
+    if has_runner:
+        assert store.set_runner_id(old.id, runner)
+    if state == "live-runner":
+        store.touch_runner_liveness([runner], old.updated_at)
+    if state == "self-archive":
+        store.set_session_live_status(old.id, "running")
+        headers = {
+            **HEADERS,
+            ORCHESTRATION_SOURCE_HEADER: old.id,
+            RUNNER_TUNNEL_TOKEN_HEADER: "old-runner",
+        }
+        archived = await client.patch(path, headers=headers, json={"archived": True})
+        assert archived.status_code == 200, archived.text
+        store.set_labels(old.id, {ARCHIVED_AT_LABEL_KEY: "1"})
+    else:
+        await stop()
+    if state == "withdrawn":
+        # A late bind is still waiting for the withdrawn launch to roll it back.
+        store.set_labels(old.id, {ROLE_LAUNCH_WITHDRAWN_LABEL_KEY: "1"})
+    if state == "missing-time":
+        store.delete_label(old.id, ARCHIVED_AT_LABEL_KEY)
+    if state == "agent-changed":
+        projects.update(
+            project_id,
+            config={"host_type": "managed", "agent_id": IDENTITY_AGENT_ID},
+            user_id=ALICE,
+        )
+    if state == "release-raises":
+        app.state.startup_inputs = app.state.session_inputs
+        monkeypatch.setattr(
+            managed_hosts, "terminate_managed_host", AsyncMock(side_effect=RuntimeError)
+        )
+    if state in {
+        "offline",
+        "release-fails",
+        "release-raises",
+        "cancel-release",
+        "late-turn",
+    }:
+        hosts.set_offline(old.host_id)
+    handoff = Mock(wraps=store.handoff_archived_host)
+    monkeypatch.setattr(store, "handoff_archived_host", handoff)
+    if state == "split-db":
+        store.set_labels(old.id, {marker: old.host_id})
+    if state == "expired":
+        from omnigent.stores import host_store
+
+        heartbeat = hosts.get_host(old.host_id).updated_at
+        expired = heartbeat + host_store.HOST_LIVENESS_TTL_S + 1
+        monkeypatch.setattr(
+            host_store, "now_epoch", lambda: expired if handoff.called else heartbeat
+        )
+    released = []
+
+    def terminate(sandbox_id: str) -> None:
+        active = factory.identities.get_identity(project_id, "orchestrator").active_session_id
+        released.append((sandbox_id, active, store.get_conversation(active).host_id))
+        if state == "release-fails":
+            raise RuntimeError("provider unavailable")
+
+    monkeypatch.setattr(launcher, "terminate", terminate)
+    if state.startswith("cancel-reuse"):
+        from omnigent.host.frames import HostLaunchRunnerFrame, decode_host_frame
+        from tests.server.helpers import install_recording_runner, register_test_runner
+        from tests.server.integration.test_session_orchestration import (
+            _answer_workspace_and_launch,
+        )
+        from tests.server.integration.test_sessions_permissions import _register_online_host
+        from tests.server.routes.test_sessions_runner_relay import _HeartbeatStreamResponse
+
+        def answer(connection, payload):
+            frame = decode_host_frame(payload)
+            if isinstance(frame, HostLaunchRunnerFrame):
+                register_test_runner(app, token_bound_runner_id(frame.binding_token), owner=ALICE)
+            _answer_workspace_and_launch(connection, payload)
+
+        _register_online_host(app, old.host_id, ALICE)
+        monkeypatch.setattr(app.state.host_registry, "send_text", answer)
+    if state == "cancel-reuse-after-commit":
+        loop = asyncio.get_running_loop()
+        dispatch = loop.run_in_executor
+
+        def cancel_on_result(executor, func, *args):
+            future = dispatch(executor, func, *args)
+            if getattr(func, "keywords", {}).get("reuse"):
+                # Register before the launch task can resume from the completed worker.
+                future.add_done_callback(lambda _: launches[-1].cancel())
+            return future
+
+        monkeypatch.setattr(loop, "run_in_executor", cancel_on_result)
+    if state.startswith("cancel-"):
+        app.state.startup_inputs = app.state.session_inputs
+        entered, proceed, committed = threading.Event(), threading.Event(), threading.Event()
+
+        def paused_handoff(*args, **kwargs):
+            entered.set()
+            assert proceed.wait(timeout=budget(10))
+            result = handoff(*args, **kwargs)
+            committed.set()
+            return result
+
+        monkeypatch.setattr(store, "handoff_archived_host", paused_handoff)
+        response = await _start(client, project_id, "orchestrator")
+        assert response.status_code == 200, response.text
+        shutdown = None
+        try:
+            assert await asyncio.to_thread(entered.wait, budget(10))
+            task = launches[-1]
+            entry = app.state.managed_launches.get(response.json()["session_id"])
+            if state == "cancel-reuse":
+                monkeypatch.setattr(helpers, "_MANAGED_LAUNCH_FAILURE_RECORD_TIMEOUT_S", 0.05)
+                shutdown = asyncio.create_task(sessions.cancel_managed_launch_tasks())
+                await asyncio.wait_for(asyncio.shield(shutdown), timeout=budget(0.5))
+                assert any(
+                    record.levelname == "WARNING"
+                    and "1 managed launch task(s) still running" in record.getMessage()
+                    for record in caplog.records
+                )
+                assert task in helpers._managed_launch_tasks and not task.done()
+            elif state == "cancel-release":
+                task.cancel()
+                await asyncio.sleep(0)
+        finally:
+            proceed.set()
+            if shutdown is not None:
+                await shutdown
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert await asyncio.to_thread(committed.wait, budget(10))
+        new = store.get_conversation(response.json()["session_id"])
+        assert store.get_conversation(old.id).host_id is None
+        if state.startswith("cancel-reuse"):
+            assert new.host_id == old.host_id and not released
+            assert entry.settled.is_set() and entry.error is None
+            assert entry.bound.is_set() and entry.host_id == old.host_id
+            assert new.runner_id and app.state.tunnel_registry.get(new.runner_id)
+            connection = app.state.host_registry.get(new.host_id)
+            await app.state.startup_inputs._recover_session(app, new.id, connection)
+            assert STARTUP_LABEL not in store.get_conversation(new.id).labels
+            recording = install_recording_runner(monkeypatch)
+            done = asyncio.Event()
+            monkeypatch.setattr(
+                recording.client, "stream", Mock(return_value=_HeartbeatStreamResponse(done))
+            )
+            async with recording.client:
+                try:
+                    sent = await client.post(
+                        f"/v1/sessions/{new.id}/events", headers=HEADERS, json=_message("Resume")
+                    )
+                    assert sent.status_code == 202, sent.text
+                    assert ("POST", f"/v1/sessions/{new.id}/events") in recording.requests
+                finally:
+                    done.set()
+        else:
+            assert new.host_id and new.host_id != old.host_id
+            assert released == [("sb-fake-1", new.id, new.host_id)]
+        assert new.labels.get(STARTUP_LABEL) != "failed"
+        return
+    if state in {"healthy", "adoption-timeout"}:
+        from omnigent.factory import identity_sessions
+
+        reads = Mock(wraps=store.get_conversation)
+        monkeypatch.setattr(store, "get_conversation", reads)
+        if state == "adoption-timeout":
+            monkeypatch.setattr(identity_sessions, "_ROLE_START_WAIT", 0.05)
+            caplog.set_level("INFO", logger=identity_sessions.__name__)
+        lifecycle = identity_sessions._identity_lifecycle_lock(project_id, "orchestrator")
+        wait = lifecycle.wait_for_starts
+        reached = asyncio.Event()
+        create = app.state.role_sessions.create
+
+        async def waiting(timeout):
+            reached.set()
+            await wait(timeout)
+
+        async def delayed_reply(request):
+            reply = await create(request)
+            if state == "adoption-timeout":
+                # Adoption cannot finish until the background launch proceeds on its own.
+                await asyncio.wait_for(launches[-1], budget(5))
+            else:
+                launches[-1].add_done_callback(lambda _: reached.set())
+                await asyncio.wait_for(reached.wait(), budget(5))
+            return reply
+
+        monkeypatch.setattr(lifecycle, "wait_for_starts", waiting)
+        monkeypatch.setattr(app.state.role_sessions, "create", delayed_reply)
+    if state == "concurrent":
+        # Two independent creators. The HTTP loser stays unarchived and launches first.
+        _use_role_form(client, "http")
+        peer = client_for("factory")
+        peer._transport.app.state.sandbox_config = app.state.sandbox_config
+        create = app.state.role_sessions.create
+        launch = routes_core._run_managed_launch
+        winner = None
+
+        async def race(request):
+            nonlocal winner
+            winner = await _start(peer, project_id, "orchestrator")
+            return await create(request)
+
+        async def launch_loser_first(**kwargs):
+            if kwargs["host_store"] is not hosts:
+                await asyncio.wait_for(loser_done.wait(), timeout=5)
+            await launch(**kwargs)
+            loser_done.set()
+
+        loser_done = asyncio.Event()
+        monkeypatch.setattr(app.state.role_sessions, "create", race)
+        monkeypatch.setattr(routes_core, "_run_managed_launch", launch_loser_first)
+    factory_progress = []
+    if state == "stop_when_archived":
+        loop = asyncio.get_running_loop()
+        loop_thread = threading.get_ident()
+
+        def build_launcher():
+            if threading.get_ident() != loop_thread:
+                ready = threading.Event()
+                loop.call_soon_threadsafe(ready.set)
+                factory_progress.append(ready.wait(timeout=budget(5)))
+            return launcher
+
+        app.state.sandbox_config.default.launcher_factory = build_launcher
+    new = await start()
+    if state == "stop_when_archived":
+        assert factory_progress and all(factory_progress)
+    assert new.id != old.id
+    if state == "concurrent":
+        assert len(launcher.provisioned_names) == 2
+        assert new.id == winner.json()["session_id"]
+        assert new.host_id == old.host_id
+        assert released == []
+    elif state in {"healthy", "reuse-unarchive"}:
+        assert len(launcher.provisioned_names) == 1
+        assert (new.host_id, new.workspace) == (old.host_id, old.workspace)
+        if state == "reuse-unarchive":
+            restored = await client.patch(path, headers=HEADERS, json={"archived": False})
+            assert restored.status_code == 200, restored.text
+            assert not store.get_conversation(old.id).archived
+            # Resume on a new sandbox and replay the message as the resume picker does.
+            app.state.startup_inputs = app.state.session_inputs
+            attached = await client.post(f"{path}/managed-host", headers=HEADERS, json={})
+            assert attached.status_code == 202, attached.text
+            await asyncio.gather(*launches)
+            assert store.get_conversation(old.id).host_id not in (None, new.host_id)
+            message = _message("Resume")
+            sent = await client.post(f"{path}/events", headers=HEADERS, json=message)
+            assert sent.status_code == 202 and sent.json()["queued"], sent.text
+            [pending] = store.list_pending_inputs(old.id)
+            assert pending.data.content == message["data"]["content"]
+            assert pending.status == "in_progress"
+            return
+        reads.assert_any_call(new.id, label_keys=())
+        await stop()
+        _use_role_form(client, "http")
+        assert (await start()).host_id == old.host_id
+        assert len(launcher.provisioned_names) == 1
+        assert released == []
+    else:
+        assert len(launcher.provisioned_names) == 2
+        assert new.host_id != old.host_id
+        if state in {"offline", "expired", "release-fails", "agent-changed"}:
+            assert released == [("sb-fake-1", new.id, new.host_id)]
+            if state == "release-fails":
+                assert "Failed to terminate managed sandbox sb-fake-1" in caplog.text
+            return
+        if state == "release-raises":
+            assert "Failed to release stopped role sandbox" in caplog.text
+            assert store.get_conversation(old.id).host_id is None
+            assert new.labels.get(STARTUP_LABEL) != "failed"
+            return
+        if state in {"stop_on_archive", "stop_when_archived"}:
+            assert hosts.get_host(new.host_id).sandbox_id == "sb-fake-2"
+        if state == "missing-time":
+            assert not [record for record in caplog.records if record.exc_info]
+            store.set_labels(old.id, {ARCHIVED_AT_LABEL_KEY: "unknown"})
+            assert orchestration._stopped_role_sandbox(old.id, new, ALICE, store, hosts) is None
+        if state == "undo":
+            undone = await client.patch(path, headers=HEADERS, json={"archived": False})
+            assert undone.status_code == 200, undone.text
+        source = store.get_conversation(old.id)
+        assert (source.host_id, source.workspace) == (old.host_id, old.workspace)
+        if has_runner:
+            assert source.runner_id == runner
+        if state == "undo":
+            assert not source.archived and hosts.get_host(old.host_id)
+        if state == "undo-grace":
+            stop_runner = AsyncMock(return_value=True)
+            monkeypatch.setattr(sessions, "_stop_session_host_runner", stop_runner)
+            end_grace.set()
+            await orchestration._pending_archive_stops[old.id]
+            assert stop_runner.await_args.args[:3] == (old.id, old.host_id, runner)
+            assert launcher.stopped == ["sb-fake-1"]
+        assert released == []
+        if state == "split-db":
+            assert source.labels[marker] == old.host_id
+            assert new.labels[marker] == "another-host"
+            return
+        if state == "adoption-timeout":
+            assert "Timed out waiting for role starts" in caplog.text
+        assert handoff.call_count == {"late-turn": 1, "adoption-timeout": 2}.get(state, 0)
 
 
 async def _filed_session(client: httpx.AsyncClient, project_id: str, **fields: Any) -> str:

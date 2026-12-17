@@ -7853,8 +7853,27 @@ def _persist_managed_binding(
     sandbox_profile: dict[str, Any] | None = None,
     relaunch_host: Host | None = None,
     held_runner_id: str | None = None,
+    reused_session: Conversation | None = None,
 ) -> Conversation:
     """Bind and check withdrawal on the resulting row, including during shutdown."""
+    if reused_session is not None:
+        from dataclasses import replace
+
+        bound = conversation_store.get_conversation(session_id, label_keys=())
+        if bound is None:
+            raise ConversationNotFoundError(f"conversation {session_id!r} does not exist")
+        if bound.host_id != managed.host_id:
+            raise _ManagedLaunchSuperseded
+        conv = replace(
+            reused_session,
+            host_id=bound.host_id,
+            workspace=bound.workspace,
+            git_branch=bound.git_branch,
+            runner_id=bound.runner_id,
+            runner_last_seen=bound.runner_last_seen,
+        )
+        return _drop_claude_launch_args_from_another_host(conversation_store, conv)
+
     snapshot = sandbox_profile or (
         sandbox_profiles.get_session_snapshot(session_id) if sandbox_profiles is not None else None
     )
@@ -8174,7 +8193,6 @@ def _start_managed_launch_task(
     _unbound_managed_launch_tasks.add(launch_task)
     launch_task.add_done_callback(_managed_launch_tasks.discard)
     launch_task.add_done_callback(_unbound_managed_launch_tasks.discard)
-    launch_task.add_done_callback(_shutdown_cancelled_managed_launch_tasks.discard)
     return launch_task
 
 
@@ -8194,11 +8212,10 @@ async def cancel_managed_launch_tasks(drain_s: float = 0.0) -> None:
 
     :param drain_s: Longest wait for unbound launches, in seconds — the
         deployment's :attr:`ManagedSandboxDeployment.shutdown_drain_s`.
-    :returns: None once every task has settled (cancellations and any
-        in-flight failures are absorbed via ``return_exceptions``).
+    :returns: None once launches settle or the cancellation wait expires.
+        The launch registry keeps unfinished tasks alive until they complete.
     """
-    tasks = list(_managed_launch_tasks)
-    if not tasks:
+    if not _managed_launch_tasks:
         return
     loop = asyncio.get_running_loop()
     deadline = loop.time() + drain_s
@@ -8216,11 +8233,26 @@ async def cancel_managed_launch_tasks(drain_s: float = 0.0) -> None:
             len(_unbound_managed_launch_tasks),
             drain_s,
         )
+
+    def launch_done(task: asyncio.Task[None]) -> None:
+        _shutdown_cancelled_managed_launch_tasks.discard(task)
+        if not task.cancelled():
+            task.exception()  # Consume failures even if the launch outlives shutdown.
+
     tasks = list(_managed_launch_tasks)
+    if not tasks:
+        return
     for task in tasks:
         _shutdown_cancelled_managed_launch_tasks.add(task)
+        task.add_done_callback(launch_done)
         task.cancel()
-    await asyncio.gather(*tasks, return_exceptions=True)
+    _, pending = await asyncio.wait(tasks, timeout=_MANAGED_LAUNCH_FAILURE_RECORD_TIMEOUT_S)
+    if pending:
+        _logger.warning(
+            "%d managed launch task(s) still running %gs after shutdown cancellation",
+            len(pending),
+            _MANAGED_LAUNCH_FAILURE_RECORD_TIMEOUT_S,
+        )
 
 
 # The longest launcher refusal a session's sandbox status shows.
@@ -12519,6 +12551,7 @@ def _reject_server_reserved_label_seed(
         SCHEDULED_TASK_LAUNCH_LABEL_KEY,
         SCHEDULED_TASK_ORIGIN_LABEL_KEY,
         SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX,
+        SCHEDULED_TASK_POLICIES_LABEL_KEY,
         SCHEDULED_TASK_RUN_LABEL_KEY,
         SCHEDULED_TASK_SOURCE_LABEL_KEY,
         SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
@@ -12583,6 +12616,8 @@ def _reject_server_reserved_label_seed(
         SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
         # Launches from a session carrying it are shared with that automation's grantees.
         SCHEDULED_TASK_LAUNCH_LABEL_KEY,
+        # Clearing it would stop runs from removing policies the automation dropped.
+        SCHEDULED_TASK_POLICIES_LABEL_KEY,
         CREATED_BY_SESSION_LABEL_KEY,
     ):
         if key in labels:
