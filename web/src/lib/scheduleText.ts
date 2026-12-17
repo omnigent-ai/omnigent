@@ -295,6 +295,11 @@ const RUN_FAILURES: Readonly<Record<string, RunFailure>> = {
     stage: "Schedule",
     reason: "The session was waiting for an approval or an answer, so this run was skipped.",
   },
+  continued_session_failing: {
+    stage: "Session",
+    reason:
+      "The session's last runs kept failing, for example because it needs a new sign-in, so the automation was paused. Fix the session, then resume the automation.",
+  },
 };
 
 /**
