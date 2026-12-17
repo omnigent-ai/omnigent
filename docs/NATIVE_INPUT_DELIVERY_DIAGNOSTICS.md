@@ -86,7 +86,8 @@ emit these input-delivery events.
   transcript record belongs to; when a person resends a message the agent
   never recorded, the resend's record settles the older copy. Once that record
   is saved (not a deduplicated replay), the left-behind copy settles without
-  an error and its pending bubble is cleared; its `reason_code` is
+  an error, like other uncertain inputs (no consumed receipt, so a live client
+  keeps its pending bubble until it reloads); its `reason_code` is
   `same_text_recorded` unless a lifecycle reason was already recorded. A copy
   whose saved row still awaits its own echo stays queued instead.
 - `user_interrupted`: the person pressed Stop while this input was queued.

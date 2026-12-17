@@ -4219,10 +4219,6 @@ async def _persist_external_conversation_item_unlocked(
     _publish_persisted_external_item(
         session_id, body, persisted, cleared_pending_id=cleared_pending_id
     )
-    for uncertain in uncertain_pending:
-        if uncertain.text_matched_elsewhere and not uncertain.interrupted:
-            # Its text is already in the transcript under another entry; clear its bubble.
-            _publish_input_consumed(session_id, persisted, cleared_pending_id=uncertain.pending_id)
     await _drive_terminal_resolved_elicitation_from_store(
         session_id, persisted, conversation_store
     )

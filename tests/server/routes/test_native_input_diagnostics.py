@@ -654,11 +654,12 @@ def test_running_turn_heartbeats_keep_queued_input_alive_until_they_stop(
 async def test_resend_left_behind_by_its_twins_record_settles_without_an_error(
     db_uri: str, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A resend whose text was recorded under the older copy clears its bubble quietly.
+    """A resend whose text was recorded under the older copy settles quietly.
 
     The old copy is first in the queue, so the resend's transcript record
     settles it. When a later message is recorded, the left-behind resend is
-    neither saved as undelivered nor left pending in live clients.
+    drained like other uncertain inputs: no undelivered record and no consumed
+    receipt naming it, since an extra receipt can clear another queued bubble.
     """
     store = SqlAlchemyConversationStore(db_uri)
     conv = store.create_conversation(title="Test", labels={"omnigent.wrapper": "claude-native-ui"})
@@ -710,7 +711,7 @@ async def test_resend_left_behind_by_its_twins_record_settles_without_an_error(
         for call in published.call_args_list
         if call.args[1].get("type") == "session.input.consumed"
     ]
-    assert resend in cleared
+    assert resend not in cleared
     assert pending_inputs.pending_ids(conv.id) == []
 
 
