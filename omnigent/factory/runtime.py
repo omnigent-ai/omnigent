@@ -43,6 +43,7 @@ from omnigent.factory.agent_rules import (
     require_agent_keeps_approval,
     resolved_agent_id,
 )
+from omnigent.factory.background import OwnedProjects, ProjectFilter, ProjectOwnership
 from omnigent.factory.identity_store import (
     LEAD_IDENTITY_UUID,
     ROUTER_SETTING,
@@ -100,7 +101,6 @@ if TYPE_CHECKING:
     from fastapi import FastAPI, Request
     from sqlalchemy.orm import Session
 
-    from omnigent.factory.background import OwnsProject
     from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
     from omnigent.factory.file_lifecycle import FactoryFileLifecycle
     from omnigent.runtime.agent_cache import AgentCache
@@ -402,6 +402,7 @@ class FactoryRuntime:
         self._enabled_for = enabled_for
         self._may_be_enabled = may_be_enabled
         self._background_enabled = background_enabled
+        self.project_ownership = ProjectOwnership()
         self._access_provider = access_provider
         self._sessions = conversation_store
         self._session_owner = session_owner
@@ -2119,7 +2120,7 @@ class FactoryRuntime:
         self,
         *,
         enabled: Callable[[], bool],
-        owns_project: OwnsProject | None = None,
+        owned_projects: OwnedProjects | None = None,
         interval_seconds: float = BETA_RETENTION_INTERVAL_SECONDS,
     ) -> asyncio.Task[None]:
         """Start the idle retention loop even if the background gate is closed.
@@ -2128,7 +2129,7 @@ class FactoryRuntime:
         """
         return asyncio.create_task(
             self.run_beta_retention(
-                enabled=enabled, owns_project=owns_project, interval_seconds=interval_seconds
+                enabled=enabled, owned_projects=owned_projects, interval_seconds=interval_seconds
             )
         )
 
@@ -2136,7 +2137,7 @@ class FactoryRuntime:
         self,
         *,
         enabled: Callable[[], bool],
-        owns_project: OwnsProject | None = None,
+        owned_projects: OwnedProjects | None = None,
         interval_seconds: float = BETA_RETENTION_INTERVAL_SECONDS,
     ) -> None:
         """Every *interval_seconds*, run the beta purge and then the deleted-project sweep.
@@ -2152,8 +2153,13 @@ class FactoryRuntime:
             await asyncio.sleep(interval_seconds)
             if not enabled():
                 continue
+            filter_projects = (
+                self.project_ownership.for_sweep(owned_projects)
+                if owned_projects is not None
+                else None
+            )
             run = asyncio.ensure_future(
-                asyncio.to_thread(self._retention_run, holder, owns_project=owns_project)
+                asyncio.to_thread(self._retention_run, holder, filter_projects=filter_projects)
             )
             try:
                 await asyncio.shield(run)
@@ -2161,7 +2167,7 @@ class FactoryRuntime:
                 await asyncio.wait([run])
                 raise
 
-    def _retention_run(self, holder: str, *, owns_project: OwnsProject | None = None) -> None:
+    def _retention_run(self, holder: str, *, filter_projects: ProjectFilter | None = None) -> None:
         from omnigent.factory.beta.workers import run_purge, run_sweep
 
         try:
@@ -2171,7 +2177,7 @@ class FactoryRuntime:
             run_sweep(
                 self.beta,
                 holder=holder,
-                owns_project=owns_project,
+                filter_projects=filter_projects,
                 before_delete=lambda project: stop_deleted_project_managers(self, project),
             )
         except Exception:
