@@ -108,15 +108,16 @@ Three loops look for pending input:
   Only sessions with a move claim, a startup label, waiting items or an
   unreported catch-up count get `_recover_session`, which reads the
   conversation and its pending inputs. A pass over an idle host costs three
-  queries per 500 sessions. The delay between passes starts at 0.25 s and
+  SQL statements per 500 sessions. The delay between passes starts at 0.25 s and
   doubles to 30 s while idle. The first pass starts as soon as the host
   connects.
 - **Runner worker** (`runner_changed`, gated by `saved_message_delivery`):
   one pass per runner connection, started after a random 0 to 1 s delay.
-  Each page of 32 sessions costs three queries:
-  - `list_runner_session_statuses`
+  Each page of 32 sessions makes three store calls and five SQL statements:
+  - `list_runner_session_statuses` (one statement)
   - one batched `get_conversations` with the startup and catch-up labels
-  - one `sessions_with_pending_inputs` probe
+    (conversation rows, labels and metadata: three statements)
+  - one `sessions_with_pending_inputs` probe (one statement)
 
   Sessions with waiting inputs are restored and delivered. Sessions with a
   catch-up count are caught up. The pass ends after the last page.
@@ -288,14 +289,26 @@ The index answers only "which sessions might have work":
 | Caller | Today | With the index |
 | --- | --- | --- |
 | Host worker page (`list_host_startup_work_page`) | Pending-items probe on `conversation_items` for the window | Probe on `ix_pending_inputs_status_conversation` for the window, combined with the window's startup and catch-up labels as today |
-| `sessions_with_pending_inputs(ids)` (runner pass, factory idle drain) | Pending-items probe on `conversation_items` | Same probe on the index, combined with the startup-label sessions in `ids` |
 
-Every probe stays bounded. Either run one query per status with at most 500
-session ids, or one query for both statuses with at most 250 ids, because the
-status and id lists multiply. A host window of 500 sessions is probed in
-chunks.
+`sessions_with_pending_inputs` keeps reading items, so the runner pass and
+the factory idle drain are unchanged. The runner pass runs once per
+connection rather than on a timer, so it isn't the steady load. Keeping it on
+items also means sessions without a managed host keep today's coverage
+exactly, with no sweep. The host page already includes every session with a
+startup label, so the index adds no extra visits there.
 
-Combining the index with the startup label keeps today's coverage for every
+The index probe is bounded in three ways:
+- It filters on the status-leading index for `in_progress` and `incomplete`,
+  so it reads only waiting rows. `append` caps those at `MAX_PENDING_INPUTS`
+  per session.
+- It returns at most one row per session id.
+- It runs one query per status with at most 500 session ids, or one query
+  for both statuses with at most 250 ids, because the status and id lists
+  multiply.
+
+A host window of 500 sessions is probed in two chunks.
+
+On the host page, combining the index with the startup label keeps today's coverage for every
 input whose writer also wrote its label. That covers every input from a
 server that writes the index, and every input from an older server except
 one: an older server that crashes after committing the item and before
@@ -324,10 +337,12 @@ probe reads:
 
 - **Host worker.** The pending-items probe in `list_host_startup_work_page`
   reads the index instead of `conversation_items`. A pass over an idle host
-  still costs three queries per 500 sessions. The probe touches only pending
-  rows, never every partition of the item table.
-- **Runner worker and factory idle drain.** `sessions_with_pending_inputs`
-  reads the index the same way.
+  costs four SQL statements per 500 sessions instead of three, because of
+  the two probe chunks. The probe touches only waiting index rows, never
+  every partition of the item table.
+- **Runner worker and factory idle drain.** Unchanged (see "Reads after
+  cutover"). They could move to the index in a later step once the host
+  worker's switch has proved out.
 - **Status checks.** `pending_input_states` stops the request-path checks
   from decoding payloads. It is an item read and doesn't need the table (see
   Recommendation).
@@ -360,9 +375,10 @@ schema change:
 - **A per-server cap on concurrent recovery passes.** A semaphore shared by
   the host and runner workers on one server bounds how many full passes run
   at once, for example a few at a time. A worker waits for a slot before each
-  full pass, and wakes for a single session skip the cap. This bounds the
-  burst's database concurrency at the slot count, however many connections
-  arrive. A slow pass holds its slot longer, so the cap must stay well above
+  full pass, and wakes for a single session skip the cap. This bounds how
+  many discovery passes run at once, however many connections arrive. It
+  doesn't bound total recovery load: deliveries a pass starts run as their own
+  tasks, and single-session wakes skip the cap. A slow pass holds its slot longer, so the cap must stay well above
   one, and a worker whose connection is gone must give up its slot while
   waiting.
 
@@ -406,9 +422,9 @@ Schema and code ship separately, in this order:
    once writes are on, and again after any period with writes off or a
    rollback below step 2, before reads come back.
 4. **Discovery reads** behind `pending_input_index_reads` (default off). It
-   is honoured only while `pending_input_index_writes` is also on. The worker
-   page filter and `sessions_with_pending_inputs` use the index combined with
-   the startup label, as described in "Reads after cutover". While it is on,
+   is honoured only while `pending_input_index_writes` is also on. The host
+   worker's page uses the index combined with the startup label, as described
+   in "Reads after cutover". While it is on,
    each host worker also runs today's item-based page every 10 minutes,
    instead of on every pass. That sweep delivers anything the index and label
    missed, and logs a mismatch counter. It is the existing query at a lower
@@ -461,10 +477,11 @@ Feature-flag checks:
   status without touching the index. That is safe at every step:
   - Claims always check the item, so a stale index can't cause a second
     delivery.
-  - Discovery is the index combined with the startup label, which older
-    servers write. The only input it misses is an older server's input that
-    crashed between its item and its label (see "Reads after cutover").
-  - The step 4 sweep finds that input within its interval.
+  - The host worker's discovery is the index combined with the startup
+    label, which older servers write. The only input it misses is an older
+    server's input that crashed between its item and its label (see "Reads
+    after cutover"). The step 4 sweep finds that input within its interval.
+  - Runner and factory discovery stay on items, so they don't change.
 
   No step assumes the whole fleet is upgraded. Rolling code back below step 2
   leaves the index stale, and rolling forward again runs the reconcile before
@@ -518,8 +535,8 @@ The host worker now reads only sessions with startup work, and the runner
 worker makes one batched pass per connection. Idle passes no longer read
 pending rows session by session. What the table would still add:
 
-1. The discovery probe, one per 500-session host window per pass and one per
-   32-session runner page, would touch one small table. On a deployment that
+1. The host worker's discovery probe, which runs on every pass, would touch
+   one small table. On a deployment that
    partitions `conversation_items`, it would stop touching every partition.
 2. Status checks would stop decoding payloads.
 
