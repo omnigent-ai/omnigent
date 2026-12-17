@@ -709,6 +709,44 @@ def test_reply_blocks_style_markdown_and_send_interleaved(
     ]
 
 
+@pytest.mark.parametrize("width", [1280, 390], ids=["desktop", "phone"])
+def test_text_between_reply_quotes_adds_only_its_own_height(
+    page: Page,
+    seeded_session: tuple[str, str],
+    width: int,
+) -> None:
+    """Two quote cards sit one text line and the composer's 6px gaps apart, edited or compact."""
+    base_url, session_id = seeded_session
+    quotes = ("The first point.", "The second point.")
+    seed_committed_turn(session_id, prompt="Make two points.", reply="\n\n".join(quotes))
+    page.set_viewport_size({"width": width, "height": 844})
+    page.goto(f"{base_url}/c/{session_id}")
+    composer = page.get_by_role("textbox", name="Message the agent", exact=True)
+    for quote in quotes:
+        paragraph = page.locator('[data-role="assistant"]').get_by_text(quote, exact=True)
+        expect(paragraph).to_be_visible(timeout=30_000)
+        _reply_to(page, paragraph)
+    cards = page.get_by_test_id("composer-reply-quote").locator("blockquote")
+    expect(cards).to_have_count(2)
+    between = page.get_by_role("textbox", name="Reply text before quote 2", exact=True)
+
+    def assert_gap(state: str) -> None:
+        _settle_transitions(page)
+        first, text, second = (box.bounding_box() for box in (cards.first, between, cards.nth(1)))
+        assert first is not None and text is not None and second is not None
+        gap = second["y"] - first["y"] - first["height"]
+        assert gap == pytest.approx(text["height"] + 12, abs=0.5), (state, gap, text)
+
+    assert_gap("empty")
+    between.focus()
+    page.keyboard.insert_text("An answer with **bold** and `code`.")
+    expect(_compact_view(between)).to_have_count(0)
+    assert_gap("edited")
+    composer.focus()
+    expect(_compact_view(between)).to_have_text("An answer with bold and code.")
+    assert_gap("compact")
+
+
 def test_edited_markdown_repaints_cleanly_and_restores_with_the_draft(
     page: Page,
     seeded_session: tuple[str, str],

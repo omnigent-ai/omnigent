@@ -923,7 +923,7 @@ export const ComposerCompactView = memo(function ComposerCompactView({
   /** Draft ranges of tagged `@` mention tokens, each drawn as a pill. */
   mentionRanges?: readonly ComposerAccentRange[];
   disabled?: boolean;
-  /** The textarea it stands in for: its height caps the preview. */
+  /** The textarea it stands in for: its height caps the preview, its minimum is the preview's. */
   textareaRef: RefObject<HTMLTextAreaElement | null>;
   /** The draft line at the textarea's scroll position, which the preview opens at. */
   readAnchor: () => ScrollAnchor | null;
@@ -1004,6 +1004,8 @@ export const ComposerCompactView = memo(function ComposerCompactView({
     const fit = () => {
       const height = textarea.getBoundingClientRect().height;
       if (height > 0) view.style.maxHeight = `${height}px`;
+      // The text beside a reply quote has a lower minimum than the composer's.
+      view.style.minHeight = getComputedStyle(textarea).minHeight;
     };
     fit();
     // Open with the textarea's top line at the top, as far into it as it was.
@@ -1071,7 +1073,7 @@ export const ComposerCompactView = memo(function ComposerCompactView({
         // Its own 8px left gutter, like the layer's, for a quote's bar.
         // Scroll anchoring on: chunks rendered above in place of placeholders
         // keep what's in view where it is.
-        "composer-input-text composer-highlight-layer relative -ml-2 cursor-text overflow-y-auto pl-2 text-ui break-words whitespace-pre-wrap text-foreground select-none [scrollbar-width:none] md:min-h-[42px] [&::-webkit-scrollbar]:hidden",
+        "composer-input-text composer-highlight-layer relative -ml-2 cursor-text overflow-y-auto pl-2 text-ui break-words whitespace-pre-wrap text-foreground select-none [scrollbar-width:none] [&::-webkit-scrollbar]:hidden",
         disabled && "cursor-default opacity-60",
       )}
       onScroll={update}
