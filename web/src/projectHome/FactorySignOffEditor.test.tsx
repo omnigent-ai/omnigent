@@ -19,6 +19,7 @@ vi.mock("@/lib/identity", async (original) => ({
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+  vi.unstubAllGlobals();
 });
 
 const settings: FactorySettings = {
@@ -63,9 +64,14 @@ function setup(owner: boolean) {
   return client;
 }
 it("loads members only while editing and saves a Manager's selected named approver without work rules", async () => {
+  vi.stubGlobal("crypto", { getRandomValues: crypto.getRandomValues.bind(crypto) });
   setup(false);
   expect(listFactoryShares).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("button", { name: "Edit sign-offs" }));
+  expect(screen.getAllByRole("textbox", { name: "Label ID" })).toHaveLength(1);
+  fireEvent.click(screen.getByRole("button", { name: "Add sign-off" }));
+  expect(screen.getAllByRole("textbox", { name: "Label ID" })).toHaveLength(2);
+  fireEvent.click(screen.getAllByRole("button", { name: "Remove sign-off" })[1]);
   fireEvent.click(await screen.findByRole("checkbox", { name: "member@example.com" }));
   fireEvent.change(screen.getByRole("textbox", { name: "Display name" }), {
     target: { value: "Privacy accepted" },

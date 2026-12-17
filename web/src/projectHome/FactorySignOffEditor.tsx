@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { randomUUID } from "@/lib/randomUUID";
 import {
   factoryKeys,
   listFactoryShares,
@@ -66,7 +67,7 @@ export function FactorySignOffEditor({
           setEntries(
             structuredClone(settings.sign_offs ?? []).map((entry) => ({
               ...entry,
-              draftId: crypto.randomUUID(),
+              draftId: randomUUID(),
             })),
           );
           setWork(structuredClone(settings.work_rules));
@@ -210,7 +211,7 @@ export function FactorySignOffEditor({
           setEntries([
             ...entries,
             {
-              draftId: crypto.randomUUID(),
+              draftId: randomUUID(),
               id: "",
               name: "",
               givers: { managers: true, people: [] },
