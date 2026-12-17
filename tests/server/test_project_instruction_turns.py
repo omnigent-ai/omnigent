@@ -215,7 +215,10 @@ DEFUSED = notice.normalize_person_text(PERSON)
     ("capable", "duplicate", "echoed", "stored", "settled"),
     [
         pytest.param(True, None, BLOCK, "Ship it.", True, id="own-block"),
-        pytest.param(False, None, BLOCK, None, False, id="no-capability"),
+        # A live token's block is this server's own, even after a runner downgrade.
+        pytest.param(False, None, BLOCK, "Ship it.", True, id="no-capability"),
+        # A downgraded runner's block naming no live input stays raw and settles nothing.
+        pytest.param(False, None, "{dead}\n\nShip it.", None, False, id="no-capability-dead"),
         # The runner left this replica after dispatch (e.g. a direct echo after a reconnect).
         pytest.param(None, None, BLOCK, "Ship it.", True, id="capability-lost"),
         # A harness-changed echo stays unsettled, but its nonce never reaches the transcript.
@@ -242,7 +245,7 @@ async def test_echo_strips_only_its_inputs_block(
     if capable is False:
         app.state.tunnel_registry.get("runner").hello.capabilities = []
     # An unmatched echo may drain the oldest input by position instead.
-    pending_inputs.record(session_id, [{"type": "input_text", "text": "Older."}])
+    older = pending_inputs.record(session_id, [{"type": "input_text", "text": "Older."}])
     person = [{"type": "input_text", "text": PERSON if echoed == DEFUSED else "Ship it."}]
     twin = pending_inputs.record(session_id, person) if duplicate == "older" else None
     target = pending_inputs.record(session_id, person)
@@ -254,7 +257,8 @@ async def test_echo_strips_only_its_inputs_block(
         app.state.tunnel_registry.deregister("runner")
     token = pending_inputs.notice_token_for(session_id, target)
     block = notice.instructions_update_block("New mandate.", "d" * 32, token)
-    text = echoed.replace("{block}", block)
+    dead = notice.instructions_update_block("New mandate.", "d" * 32, "e" * 32)
+    text = echoed.replace("{block}", block).replace("{dead}", dead)
     item_id = await _persist_external_conversation_item(
         session_id, conversation, echo(text), store, enabled=False
     )
@@ -262,6 +266,7 @@ async def test_echo_strips_only_its_inputs_block(
     assert store.get_item(session_id, item_id).data.content[0]["text"] == expected
     remaining = pending_inputs.pending_ids(session_id)
     assert (target not in remaining) == settled
+    assert older in remaining
     if twin is not None:
         assert twin in remaining
 
@@ -273,13 +278,15 @@ async def test_echo_strips_only_its_inputs_block(
         pytest.param("expired", None, id="expired"),
         pytest.param("late-duplicate", None, id="late-duplicate"),
         pytest.param("unissued", None, id="unissued"),
+        # Fail closed: a runner not live on this replica may be capable elsewhere.
+        pytest.param("runner-gone", None, id="runner-gone"),
         # A dead token settles nothing, neither by queue position nor by text.
         pytest.param("rollback", "Older.", id="unrelated-queued"),
         pytest.param("rollback", "Ship it.", id="twin-queued"),
     ],
 )
 async def test_a_dead_tokens_block_is_still_stripped(
-    stack: Any, monkeypatch: Any, end: str, other: str | None
+    stack: Any, app: Any, monkeypatch: Any, end: str, other: str | None
 ) -> None:
     _, conversation, _, store = stack
     session_id = conversation.id
@@ -289,6 +296,9 @@ async def test_a_dead_tokens_block_is_still_stripped(
         pending_inputs.resolve(session_id, target)
     elif end == "expired":
         monkeypatch.setattr(pending_inputs, "_TTL_S", -1.0)
+    elif end == "runner-gone":
+        app.state.tunnel_registry.deregister("runner")
+        token = "e" * 32
     elif end == "unissued":
         # A direct echo (e.g. Pi's extension) of a block this server never issued.
         token = "e" * 32
@@ -301,5 +311,5 @@ async def test_a_dead_tokens_block_is_still_stripped(
             session_id, conversation, echo(text), store, enabled=False
         )
         assert store.get_item(session_id, item_id).data.content[0]["text"] == "Ship it."
-    kept = {target} if end == "unissued" else set()
+    kept = {target} if end in {"unissued", "runner-gone"} else set()
     assert set(pending_inputs.pending_ids(session_id)) == kept | ({other_id} if other else set())
