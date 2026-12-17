@@ -172,7 +172,9 @@ def _open_app(page: Page, sidebar: Locator, app: str) -> None:
     page.keyboard.press("ControlOrMeta+Alt+Shift+KeyN")
     picker = sidebar.get_by_role("combobox", name="Open an app in this tab")
     expect(picker).to_be_focused(timeout=10_000)
-    sidebar.get_by_role("option", name=re.compile(rf"^{re.escape(app)}", re.IGNORECASE)).click()
+    # Opening the rail through Files can also put a Files row under Recent.
+    label = "Files Browse" if app == "Files" else app
+    sidebar.get_by_role("option", name=re.compile(rf"^{re.escape(label)}", re.IGNORECASE)).click()
 
 
 def test_tabs_sidebar_files_history_and_pull_request(
