@@ -452,6 +452,9 @@ def test_each_test_path_belongs_to_one_pytest_group(scope_module):
     assert core["dist"] == integration["dist"]
     assert "workers" not in by_name["stores"] and "workers" not in by_name["stores-core"]
     assert by_name["stores-core"]["dist"] == by_name["stores"]["dist"]
+    for core_name, parent_name in (("server-rest-core", "server-rest"), ("misc-core", "misc")):
+        assert by_name[core_name].get("workers") == by_name[parent_name].get("workers")
+        assert by_name[core_name].get("dist") == by_name[parent_name].get("dist")
 
     selection = scope_module.select_scope(
         [{"filename": "omnigent/stores/host_store.py", "status": "modified"}]
@@ -462,6 +465,10 @@ def test_each_test_path_belongs_to_one_pytest_group(scope_module):
         "server-integration-core",
         "stores",
         "stores-core",
+        "server-rest",
+        "server-rest-core",
+        "misc",
+        "misc-core",
     } <= selected
 
     workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
