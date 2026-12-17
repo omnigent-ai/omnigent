@@ -543,10 +543,8 @@ def main() -> None:
             # SIGKILLs it. Matches `omnigent server`.
             timeout_graceful_shutdown=SERVER_GRACEFUL_SHUTDOWN_TIMEOUT_S,
         )
-        serve(
-            config,
-            default_executor_workers=server_threadpool_max_workers(resolved_config.database_url),
-        )
+        workers = server_threadpool_max_workers(resolved_config.database_url)
+        serve(config, default_executor_workers=workers)
     except Exception:  # noqa: BLE001 — startup catch-all so failures land in logs
         logger.error("FATAL: omnigent server failed to start:\n%s", traceback.format_exc())
         # Keep the process alive briefly so the container log capture has time

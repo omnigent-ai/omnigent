@@ -388,7 +388,8 @@ try:
             # Matches `omnigent server`.
             timeout_graceful_shutdown=SERVER_GRACEFUL_SHUTDOWN_TIMEOUT_S,
         )
-        serve(config, default_executor_workers=server_threadpool_max_workers(DB_URI))
+        workers = server_threadpool_max_workers(DB_URI)
+        serve(config, default_executor_workers=workers)
 
 except Exception:  # noqa: BLE001 — startup catch-all; we want every failure logged
     logger.error("FATAL: omnigent failed to start:\n%s", traceback.format_exc())
