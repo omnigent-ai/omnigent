@@ -313,18 +313,38 @@ async def test_list_sessions_pagination(
     client: httpx.AsyncClient,
     db_uri: str,
 ) -> None:
-    """Pagination with limit returns at most N sessions."""
+    """A page keeps its cursor and display fields without loading session detail payloads."""
     agent_store = SqlAlchemyAgentStore(db_uri)
     conv_store = SqlAlchemyConversationStore(db_uri)
     agent_id = generate_agent_id()
     agent_store.create(agent_id, name="pag-agent", bundle_location="test:///bundle")
-    conv_store.create_conversation(agent_id=agent_id)
-    conv_store.create_conversation(agent_id=agent_id)
+    for branch in ("main", "topic"):
+        conv = conv_store.create_conversation(
+            agent_id=agent_id,
+            git_branch=branch,
+            inference_snapshot={"models": ["example"]},
+            terminal_launch_args=["--verbose"],
+        )
+        conv_store.set_session_state(conv.id, {"turn": 2})
+        conv_store.set_session_usage(conv.id, {"input_tokens": 100})
 
-    resp = await client.get("/v1/sessions?limit=1")
+    with recorded_statements(db_uri, own_work_only=True) as statements:
+        resp = await client.get("/v1/sessions?limit=1")
     assert resp.status_code == 200
     body = resp.json()
     assert len(body["data"]) == 1
+    assert body["has_more"] is True
+    [full] = conv_store.list_conversations(limit=1).data
+    assert body["last_id"] == body["data"][0]["id"] == full.id
+    assert body["data"][0]["git_branch"] == full.git_branch
+    assert full.session_state == {"turn": 2}
+    assert full.session_usage == {"input_tokens": 100}
+    assert full.inference_snapshot == {"models": ["example"]}
+    assert full.terminal_launch_args == ["--verbose"]
+
+    assert any("omnigent_conversation_metadata.git_branch" in sql for sql in statements)
+    for column in ("session_state", "session_usage", "inference_snapshot", "terminal_launch_args"):
+        assert not any(f"omnigent_conversation_metadata.{column}" in sql for sql in statements)
 
 
 @pytest.mark.parametrize("count", [0, 30])

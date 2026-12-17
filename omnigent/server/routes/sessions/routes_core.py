@@ -3664,7 +3664,7 @@ def register_core_routes(
             archived_only_param = False
 
         def _list_store_page(page_limit: int) -> PagedList[Conversation]:
-            return conversation_store.list_conversations(
+            return conversation_store.list_session_summaries(
                 limit=page_limit,
                 after=after,
                 before=before,

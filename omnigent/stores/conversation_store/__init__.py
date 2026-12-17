@@ -1461,6 +1461,14 @@ class ConversationStore(ABC):
         """
         ...
 
+    def list_session_summaries(self, **filters: Any) -> PagedList[Conversation]:
+        """List rows for ``GET /v1/sessions`` using ``list_conversations`` filters and cursors.
+
+        Stores may omit policy state, todos, usage, inference snapshots and terminal
+        launch arguments. Call ``list_conversations`` for complete entities.
+        """
+        return self.list_conversations(**filters)
+
     @abstractmethod
     def list_conversations(
         self,

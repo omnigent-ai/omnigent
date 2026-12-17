@@ -29,6 +29,7 @@ from sqlalchemy import (
     inspect,
     literal,
     literal_column,
+    null,
     or_,
     select,
     text,
@@ -874,6 +875,17 @@ _SELECT_METADATA_ROW = select(*_row_columns(SqlConversationMetadata)).where(
 _SELECT_METADATA_ROWS = select(*_row_columns(SqlConversationMetadata)).where(
     _CONVERSATION_METADATA.c.workspace_id == bindparam("workspace_id"),
     _CONVERSATION_METADATA.c.id.in_(bindparam("conversation_ids", expanding=True)),
+)
+# Keep the row shape _to_conversation expects without transferring, decompressing
+# or parsing the per-session JSON payloads a list page never displays.
+_SESSION_DETAIL_COLUMNS = frozenset(
+    {"session_state", "session_usage", "inference_snapshot", "terminal_launch_args"}
+)
+_SELECT_SESSION_LIST_METADATA = _SELECT_METADATA_ROWS.with_only_columns(
+    *(
+        null().label(column.name) if column.name in _SESSION_DETAIL_COLUMNS else column
+        for column in _SELECT_METADATA_ROWS.selected_columns
+    )
 )
 # Policy and Plan writers share one state blob; unrelated metadata stays deferred.
 _SELECT_SESSION_STATE_ROW = (
@@ -5811,6 +5823,12 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         run_write_transaction(self._conv_session_immediate, "update_scheduled_run_label", write)
 
+    def list_session_summaries(self, **filters: Any) -> PagedList[Conversation]:
+        # Deployment adapters may translate ids or apply their own listing filters.
+        if type(self).list_conversations is not SqlAlchemyConversationStore.list_conversations:
+            return super().list_session_summaries(**filters)
+        return self.list_conversations(**filters, _summary_only=True)
+
     def list_conversations(
         self,
         limit: int = 20,
@@ -5835,6 +5853,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         pinned: bool = False,
         pinned_owner: str | None = None,
         title: str | None = None,
+        *,
+        _summary_only: bool = False,
     ) -> PagedList[Conversation]:
         """
         List conversations with cursor-based pagination.
@@ -5864,6 +5884,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             conversations whose ``agent_id`` column is not
             ``None``. Powers ``GET /v1/sessions`` — sessions
             always have an agent binding. ``None`` disables.
+        :param _summary_only: Internal to ``list_session_summaries``. Omit the
+            detail payloads that the session list does not consume.
         :param order: Sort direction, ``"desc"`` or ``"asc"``.
         :param sort_by: Column to sort on, ``"created_at"``,
             ``"updated_at"``, or ``"id"``.
@@ -6301,7 +6323,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         if row_ids:
             with self._session("list_conversations") as meta_sess:
                 meta_rows = meta_sess.execute(
-                    _SELECT_METADATA_ROWS,
+                    _SELECT_SESSION_LIST_METADATA if _summary_only else _SELECT_METADATA_ROWS,
                     {"workspace_id": current_workspace_id(), "conversation_ids": row_ids},
                 ).all()
                 meta_by_id = {m.id: cast(SqlConversationMetadata, m) for m in meta_rows}
