@@ -7,6 +7,11 @@ automatically inherit session-close and runner-shutdown cleanup. While the
 checked condition remains unchanged, zero messages are posted to the server
 and zero LLM turns run.
 
+Captured command output (stdout on trigger, stderr on failure) is never
+embedded verbatim in the hidden ``role="user"`` wake notice; it is delivered
+through the session's ``sys_read_inbox`` queue explicitly marked as untrusted
+command output, while the wake notice carries only generated metadata.
+
 Wake delivery is best-effort: ``_post_watch_wake`` waits out HTTP 429 rate
 limits up to ``_WATCH_WAKE_RATE_LIMIT_BUDGET_S`` and logs other delivery
 failures, while one-shot watchers still finish after firing.
@@ -35,6 +40,7 @@ from omnigent.inner._subprocess_lifecycle import (
     close_subprocess_transport,
     terminate_subprocess,
 )
+from omnigent.runner.bounded_queue import INBOX_CAP, bounded_put
 from omnigent.runner.identity import strip_runner_auth_secrets
 from omnigent.tools.builtins.watch import (
     MAX_WATCH_OUTPUT_CHARS,
@@ -52,6 +58,11 @@ _WATCH_WAKE_RATE_LIMIT_BUDGET_S = 120.0
 _REAP_SIGTERM_GRACE_S = 0.2
 _REAP_WAIT_TIMEOUT_S = 2.0
 _WATCH_ID_PREFIX = "watch_"
+
+# Module-level time/sleep hooks so tests can drive external clocks without
+# mutating global ``asyncio`` or ``time`` modules or lowering production bounds.
+_sleep = asyncio.sleep
+_monotonic = time.monotonic
 
 _NATIVE_HOST_HARNESSES: frozenset[str] = frozenset(
     {
@@ -123,7 +134,7 @@ async def _terminate_and_reap(proc: asyncio.subprocess.Process) -> None:
 
 
 async def _read_bounded_stream(
-    stream: asyncio.StreamReader | None,
+    stream: Any,
     *,
     max_preview_chars: int,
     max_bytes: int,
@@ -214,7 +225,6 @@ def _has_unsandboxed_host_command_authority(
     if agent_spec is None:
         return False
 
-    # Reject container-sandboxed agents.
     spec_sandbox = getattr(agent_spec, "sandbox", None)
     if spec_sandbox is not None and (
         getattr(spec_sandbox, "container_image", None)
@@ -224,16 +234,12 @@ def _has_unsandboxed_host_command_authority(
 
     os_env = getattr(agent_spec, "os_env", None)
     if os_env is not None:
-        # An OSEnvSpec with sandbox=None resolves to the default OS sandbox (e.g. linux_bwrap).
-        # Require an explicit opt-out (sandbox.type == "none").
         os_sandbox = getattr(os_env, "sandbox", None)
         return os_sandbox is not None and getattr(os_sandbox, "type", None) == "none"
 
-    # Without os_env, terminal-only confinement must not be bypassed by host shell execution.
     if getattr(agent_spec, "terminals", None):
         return False
 
-    # Native host CLI sessions (claude-native, codex-native, etc.) run directly on the host.
     effective_harness = harness
     if effective_harness is None:
         execution = getattr(agent_spec, "execution", None)
@@ -266,8 +272,9 @@ async def _run_check_command(
     """
     Run one check command in its own process group with scrubbed runner env.
 
-    Terminates and reaps the entire process tree on timeout, stream overflow,
-    or task cancellation, even if the shell leader already exited.
+    Terminates and reaps the entire process tree on normal completion (so
+    detached descendants cannot leak), timeout, stream overflow, or task
+    cancellation.
     """
     empty = _StreamCapture(preview="", digest=_digest(""), total_chars=0)
     child_env = strip_runner_auth_secrets(os.environ)
@@ -291,24 +298,58 @@ async def _run_check_command(
     remember_process_group(proc)
 
     async def _collect() -> tuple[_StreamCapture, _StreamCapture, int | None]:
-        out_cap, err_cap = await asyncio.gather(
+        out_task = asyncio.create_task(
             _read_bounded_stream(
                 proc.stdout,
                 max_preview_chars=MAX_WATCH_OUTPUT_CHARS,
                 max_bytes=MAX_WATCH_STREAM_BYTES,
-            ),
+            )
+        )
+        err_task = asyncio.create_task(
             _read_bounded_stream(
                 proc.stderr,
                 max_preview_chars=1024,
                 max_bytes=MAX_WATCH_STREAM_BYTES,
-            ),
+            )
         )
-        if out_cap.overflowed or err_cap.overflowed:
+        try:
+            done, pending = await asyncio.wait(
+                {out_task, err_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            # If the first stream to finish overflowed, stop the process and
+            # sibling reader immediately instead of waiting on the other pipe.
+            if any(t.result().overflowed for t in done):
+                for p in pending:
+                    p.cancel()
+                await _terminate_and_reap(proc)
+                for p in pending:
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await p
+                out_cap = out_task.result() if out_task in done else empty
+                err_cap = err_task.result() if err_task in done else empty
+                return out_cap, err_cap, None
+
+            if pending:
+                await asyncio.wait(pending)
+            out_cap = out_task.result()
+            err_cap = err_task.result()
+            if out_cap.overflowed or err_cap.overflowed:
+                await _terminate_and_reap(proc)
+                return out_cap, err_cap, None
+            rc = await proc.wait()
+            # Sweep the owned process group even on normal exit so detached
+            # descendants that redirected stdio cannot accumulate across ticks.
             await _terminate_and_reap(proc)
-            return out_cap, err_cap, None
-        rc = await proc.wait()
-        close_subprocess_transport(proc)
-        return out_cap, err_cap, rc
+            return out_cap, err_cap, rc
+        except asyncio.CancelledError:
+            for t in (out_task, err_task):
+                if not t.done():
+                    t.cancel()
+            for t in (out_task, err_task):
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await t
+            raise
 
     try:
         out_cap, err_cap, rc = await asyncio.wait_for(_collect(), timeout=timeout_seconds)
@@ -335,6 +376,48 @@ async def _run_check_command(
     return _CheckResult(returncode=rc, stdout=out_cap, stderr=err_cap)
 
 
+def _deliver_untrusted_output_to_inbox(
+    session_inbox: asyncio.Queue[dict[str, Any]] | None,
+    *,
+    conversation_id: str,
+    watch_id: str,
+    event: str,
+    exit_code: int | None,
+    untrusted_stdout: str | None = None,
+    untrusted_stderr: str | None = None,
+    error: str | None = None,
+) -> bool:
+    """Enqueue captured command output via ``sys_read_inbox`` marked as untrusted data."""
+    if session_inbox is None:
+        return False
+    payload: dict[str, Any] = {
+        "watch_id": watch_id,
+        "event": event,
+        "trust_level": "untrusted_command_output",
+        "exit_code": exit_code,
+    }
+    if untrusted_stdout is not None:
+        payload["untrusted_stdout"] = untrusted_stdout
+    if untrusted_stderr is not None:
+        payload["untrusted_stderr"] = untrusted_stderr
+    if error is not None:
+        payload["error"] = error
+    bounded_put(
+        session_inbox,
+        {
+            "handle_id": watch_id,
+            "tool_name": "sys_watch_set",
+            "status": event,
+            "untrusted_command_output": True,
+            "output": json.dumps(payload),
+        },
+        cap=INBOX_CAP,
+        what="watch inbox",
+        session_id=conversation_id,
+    )
+    return True
+
+
 async def _post_watch_wake(
     *,
     server_client: httpx.AsyncClient,
@@ -342,14 +425,14 @@ async def _post_watch_wake(
     watch_id: str,
     event: str,
     note: str | None,
-    detail: str | None = None,
+    metadata_lines: list[str] | None = None,
 ) -> None:
-    """Post a hidden meta wake message into the watched session (best-effort)."""
+    """Post a metadata-only hidden wake notice into the watched session (best-effort)."""
     lines = [f"[System: watch {watch_id} {event}]"]
     if note:
         lines.append(f"note: {note!r}")
-    if detail:
-        lines.append(detail)
+    if metadata_lines:
+        lines.extend(metadata_lines)
     wake = {
         "type": "message",
         "data": {
@@ -391,7 +474,7 @@ async def _notify_expired(
     watch_id: str,
     config: WatchConfig,
 ) -> None:
-    """Deliver an expiry wake if ``config.notify_on_timeout`` is enabled."""
+    """Deliver a metadata-only expiry wake if ``config.notify_on_timeout`` is enabled."""
     if config.notify_on_timeout:
         await _post_watch_wake(
             server_client=server_client,
@@ -399,7 +482,7 @@ async def _notify_expired(
             watch_id=watch_id,
             event="expired",
             note=config.note,
-            detail=f"ttl_seconds={config.ttl_seconds:g} elapsed with no match",
+            metadata_lines=[f"ttl_seconds={config.ttl_seconds:g} elapsed with no match"],
         )
 
 
@@ -412,6 +495,7 @@ async def _watch_loop(
     deadline: float,
     server_client: httpx.AsyncClient,
     cwd: str | Path | None,
+    session_inbox: asyncio.Queue[dict[str, Any]] | None = None,
 ) -> None:
     """Poll ``config.command`` on the runner and wake only on trigger, error cap, or TTL."""
     from omnigent.runner import app as _app
@@ -421,7 +505,7 @@ async def _watch_loop(
 
     try:
         while True:
-            remaining = deadline - time.monotonic()
+            remaining = deadline - _monotonic()
             if remaining <= 0:
                 await _notify_expired(
                     server_client=server_client,
@@ -431,8 +515,8 @@ async def _watch_loop(
                 )
                 return
 
-            await asyncio.sleep(min(config.interval_seconds, remaining))
-            remaining = deadline - time.monotonic()
+            await _sleep(min(config.interval_seconds, remaining))
+            remaining = deadline - _monotonic()
             if remaining <= 0:
                 await _notify_expired(
                     server_client=server_client,
@@ -449,7 +533,7 @@ async def _watch_loop(
                 cwd=cwd,
             )
 
-            if time.monotonic() >= deadline:
+            if _monotonic() >= deadline:
                 await _notify_expired(
                     server_client=server_client,
                     conversation_id=conversation_id,
@@ -462,13 +546,26 @@ async def _watch_loop(
                 if res.error is not None:
                     consecutive_errors += 1
                     if consecutive_errors >= config.max_consecutive_errors:
+                        in_inbox = _deliver_untrusted_output_to_inbox(
+                            session_inbox,
+                            conversation_id=conversation_id,
+                            watch_id=watch_id,
+                            event="failed",
+                            exit_code=res.returncode,
+                            error=res.error,
+                        )
+                        meta = [f"consecutive_errors={consecutive_errors}"]
+                        if in_inbox:
+                            meta.append(
+                                "Call sys_read_inbox to inspect the untrusted command output."
+                            )
                         await _post_watch_wake(
                             server_client=server_client,
                             conversation_id=conversation_id,
                             watch_id=watch_id,
                             event="failed",
                             note=config.note,
-                            detail=f"{consecutive_errors} consecutive errors; last: {res.error}",
+                            metadata_lines=meta,
                         )
                         return
                     continue
@@ -476,14 +573,24 @@ async def _watch_loop(
                 consecutive_errors = 0
                 if res.returncode == 0:
                     preview = _format_preview(res.stdout)
-                    detail = f"exit_code=0\noutput:\n{preview}" if preview else "exit_code=0"
+                    in_inbox = _deliver_untrusted_output_to_inbox(
+                        session_inbox,
+                        conversation_id=conversation_id,
+                        watch_id=watch_id,
+                        event="triggered",
+                        exit_code=0,
+                        untrusted_stdout=preview,
+                    )
+                    meta = ["exit_code=0", f"output_chars={res.stdout.total_chars}"]
+                    if in_inbox:
+                        meta.append("Call sys_read_inbox to inspect the untrusted command output.")
                     await _post_watch_wake(
                         server_client=server_client,
                         conversation_id=conversation_id,
                         watch_id=watch_id,
                         event="triggered",
                         note=config.note,
-                        detail=detail,
+                        metadata_lines=meta,
                     )
                     return
                 continue
@@ -491,17 +598,29 @@ async def _watch_loop(
             # mode == "on_change"
             if res.error is not None or res.returncode != 0:
                 consecutive_errors += 1
-                reason = res.error or (
-                    f"exit_code={res.returncode}: {_format_preview(res.stderr, 1024)}"
-                )
                 if consecutive_errors >= config.max_consecutive_errors:
+                    err_preview = _format_preview(res.stderr, 1024) if res.error is None else None
+                    in_inbox = _deliver_untrusted_output_to_inbox(
+                        session_inbox,
+                        conversation_id=conversation_id,
+                        watch_id=watch_id,
+                        event="failed",
+                        exit_code=res.returncode,
+                        untrusted_stderr=err_preview,
+                        error=res.error,
+                    )
+                    meta = [f"consecutive_errors={consecutive_errors}"]
+                    if res.returncode is not None:
+                        meta.append(f"exit_code={res.returncode}")
+                    if in_inbox:
+                        meta.append("Call sys_read_inbox to inspect the untrusted command output.")
                     await _post_watch_wake(
                         server_client=server_client,
                         conversation_id=conversation_id,
                         watch_id=watch_id,
                         event="failed",
                         note=config.note,
-                        detail=f"{consecutive_errors} consecutive errors; last: {reason}",
+                        metadata_lines=meta,
                     )
                     return
                 continue
@@ -509,13 +628,25 @@ async def _watch_loop(
             consecutive_errors = 0
             if res.stdout.digest != current_digest:
                 current_digest = res.stdout.digest
+                preview = _format_preview(res.stdout)
+                in_inbox = _deliver_untrusted_output_to_inbox(
+                    session_inbox,
+                    conversation_id=conversation_id,
+                    watch_id=watch_id,
+                    event="triggered",
+                    exit_code=0,
+                    untrusted_stdout=preview,
+                )
+                meta = [f"output_chars={res.stdout.total_chars}"]
+                if in_inbox:
+                    meta.append("Call sys_read_inbox to inspect the untrusted command output.")
                 await _post_watch_wake(
                     server_client=server_client,
                     conversation_id=conversation_id,
                     watch_id=watch_id,
                     event="triggered",
                     note=config.note,
-                    detail=f"output:\n{_format_preview(res.stdout)}",
+                    metadata_lines=meta,
                 )
                 if not config.repeat:
                     return
@@ -526,7 +657,7 @@ async def _watch_loop(
 
 
 def _active_watch_count(conversation_id: str) -> int:
-    """Count active watchers and in-flight baseline reservations for ``conversation_id``."""
+    """Count active watchers and in-flight registration reservations for ``conversation_id``."""
     from omnigent.runner import app as _app
 
     timers = _app._session_timers.get(conversation_id)
@@ -537,6 +668,56 @@ def _active_watch_count(conversation_id: str) -> int:
     )
 
 
+def _reservation_owned(conversation_id: str, watch_id: str, expected: asyncio.Task[Any]) -> bool:
+    """Return True if ``expected`` is still the live registry entry for ``watch_id``."""
+    from omnigent.runner import app as _app
+
+    session_map = _app._session_timers.get(conversation_id)
+    return session_map is not None and session_map.get(watch_id) is expected
+
+
+def _unregister_if_owned(conversation_id: str, watch_id: str, expected: asyncio.Task[Any]) -> None:
+    """Remove ``watch_id`` only if ``expected`` still owns the slot."""
+    from omnigent.runner import app as _app
+
+    if _reservation_owned(conversation_id, watch_id, expected):
+        _app.unregister_timer(conversation_id, watch_id)
+
+
+async def _await_owned_step(
+    conversation_id: str,
+    watch_id: str,
+    step_task: asyncio.Task[Any],
+    *,
+    cancel_error: str,
+) -> tuple[Any, str | None]:
+    """
+    Await a registered step task, propagating caller cancellation cleanly.
+
+    If the calling task itself is being cancelled (e.g. ``asyncio.wait_for``
+    or parent cancellation), cancels ``step_task``, cleans up the reservation,
+    and re-raises ``CancelledError``. If only ``step_task`` was cancelled
+    independently (e.g. session deletion or ``sys_watch_cancel``), returns an
+    error string instead.
+    """
+    try:
+        result = await step_task
+    except asyncio.CancelledError:
+        if not step_task.done():
+            step_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await step_task
+        _unregister_if_owned(conversation_id, watch_id, step_task)
+        current = asyncio.current_task()
+        if current is not None and current.cancelling() > 0:
+            raise
+        return None, cancel_error
+
+    if not _reservation_owned(conversation_id, watch_id, step_task):
+        return None, "session closed or watcher cancelled during registration"
+    return result, None
+
+
 async def execute_watch_set(
     args: dict[str, Any],
     *,
@@ -545,15 +726,15 @@ async def execute_watch_set(
     runner_workspace: str | Path | None = None,
     agent_spec: object = None,
     harness: str | None = None,
+    session_inbox: asyncio.Queue[dict[str, Any]] | None = None,
 ) -> str:
     """
     Register a runner-side watcher for ``conversation_id``.
 
-    Fails closed when the session lacks positively established unsandboxed
-    host-command authority or when the server does not advertise
-    ``session_watch_approval``. Establishes one TTL deadline covering both
-    automatic baseline capture and polling, and reserves the watcher slot in
-    ``_session_timers`` before awaiting baseline capture.
+    Reserves watcher capacity and session-teardown ownership BEFORE the first
+    ``await`` (including the ``/v1/info`` capability probe and any automatic
+    baseline capture), so session deletion during registration cannot recreate
+    the deleted session's timer map or leave an orphaned watcher running.
     """
     from omnigent.runner import app as _app
 
@@ -573,16 +754,6 @@ async def execute_watch_set(
             }
         )
 
-    if not await _server_supports_watch_approval(server_client):
-        return json.dumps(
-            {
-                "error": (
-                    "this server does not advertise session_watch_approval; upgrade the "
-                    "server before using sys_watch_set"
-                )
-            }
-        )
-
     if _active_watch_count(conversation_id) >= MAX_WATCHERS_PER_SESSION:
         return json.dumps(
             {
@@ -593,51 +764,83 @@ async def execute_watch_set(
             }
         )
 
-    deadline = time.monotonic() + validated.ttl_seconds
+    deadline = _monotonic() + validated.ttl_seconds
     watch_id = f"{_WATCH_ID_PREFIX}{uuid.uuid4().hex}"
-    baseline_digest: str | None = None
 
+    # Reserve ownership BEFORE the first await (the /v1/info capability probe).
+    probe_result: list[bool] = [False]
+
+    async def _run_probe() -> None:
+        probe_result[0] = await _server_supports_watch_approval(server_client)
+
+    probe_task: asyncio.Task[None] = asyncio.create_task(
+        _run_probe(),
+        name=f"watch-probe-{watch_id}",
+    )
+    _app.register_timer(conversation_id, watch_id, probe_task)
+    _, probe_err = await _await_owned_step(
+        conversation_id,
+        watch_id,
+        probe_task,
+        cancel_error="session closed or watcher cancelled during capability check",
+    )
+    if probe_err is not None:
+        return json.dumps({"error": probe_err})
+    if not probe_result[0]:
+        _unregister_if_owned(conversation_id, watch_id, probe_task)
+        return json.dumps(
+            {
+                "error": (
+                    "this server does not advertise session_watch_approval; upgrade the "
+                    "server before using sys_watch_set"
+                )
+            }
+        )
+
+    baseline_digest: str | None = None
     if validated.mode == "on_change":
         if validated.baseline is not None:
             baseline_digest = _digest(validated.baseline)
         else:
-            remaining = deadline - time.monotonic()
+            remaining = deadline - _monotonic()
             if remaining <= 0:
+                _unregister_if_owned(conversation_id, watch_id, probe_task)
                 return json.dumps({"error": "initial baseline check exceeded ttl_seconds"})
             baseline_timeout = min(validated.timeout_seconds, remaining)
-            baseline_task: asyncio.Task[Any] = asyncio.create_task(
-                _run_check_command(
+            baseline_result: list[_CheckResult | None] = [None]
+
+            async def _run_baseline() -> None:
+                baseline_result[0] = await _run_check_command(
                     validated.command,
                     timeout_seconds=baseline_timeout,
                     cwd=runner_workspace,
-                ),
+                )
+
+            baseline_task: asyncio.Task[None] = asyncio.create_task(
+                _run_baseline(),
                 name=f"watch-baseline-{watch_id}",
             )
             _app.register_timer(conversation_id, watch_id, baseline_task)
-            try:
-                res: _CheckResult = await baseline_task
-            except asyncio.CancelledError:
-                _app.unregister_timer(conversation_id, watch_id)
-                return json.dumps(
-                    {"error": "watcher registration cancelled before baseline completed"}
-                )
-
-            session_map = _app._session_timers.get(conversation_id)
-            if session_map is None or session_map.get(watch_id) is not baseline_task:
-                return json.dumps(
-                    {"error": "session closed or watcher cancelled during baseline check"}
-                )
-
+            _, base_err = await _await_owned_step(
+                conversation_id,
+                watch_id,
+                baseline_task,
+                cancel_error="watcher registration cancelled before baseline completed",
+            )
+            if base_err is not None:
+                return json.dumps({"error": base_err})
+            res = baseline_result[0]
+            assert isinstance(res, _CheckResult)
             if res.error is not None:
-                _app.unregister_timer(conversation_id, watch_id)
+                _unregister_if_owned(conversation_id, watch_id, baseline_task)
                 return json.dumps({"error": f"initial baseline check failed: {res.error}"})
             if res.returncode != 0:
-                _app.unregister_timer(conversation_id, watch_id)
+                _unregister_if_owned(conversation_id, watch_id, baseline_task)
                 detail = _format_preview(res.stderr, 1024) or _format_preview(res.stdout, 1024)
                 err_msg = f"initial baseline check exited with status {res.returncode}: {detail}"
                 return json.dumps({"error": err_msg})
-            if time.monotonic() >= deadline:
-                _app.unregister_timer(conversation_id, watch_id)
+            if _monotonic() >= deadline:
+                _unregister_if_owned(conversation_id, watch_id, baseline_task)
                 return json.dumps({"error": "initial baseline check exceeded ttl_seconds"})
             baseline_digest = res.stdout.digest
 
@@ -650,6 +853,7 @@ async def execute_watch_set(
             deadline=deadline,
             server_client=server_client,
             cwd=runner_workspace,
+            session_inbox=session_inbox,
         ),
         name=f"watch-{watch_id}",
     )
