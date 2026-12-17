@@ -5226,14 +5226,19 @@ def register_events_routes(
                 except Exception:
                     _logger.debug("snapshot: terminals failed for %s", session_id, exc_info=True)
             # Tell the client to (re)fetch the changed-files list rather
-            # than fetching it here (avoids a second runner round-trip).
-            events.append(
-                {
-                    "type": "session.changed_files.invalidated",
-                    "session_id": session_id,
-                    "environment_id": "default",
-                }
-            )
+            # than fetching it here (avoids a second runner round-trip). Only
+            # with a runner, like the terminals above: otherwise every stream
+            # reopen re-reads an offline runner's Files panel. A write served
+            # by the host announces itself, and the turn that brings a runner
+            # back refetches the panel when it ends.
+            if runner_client is not None:
+                events.append(
+                    {
+                        "type": "session.changed_files.invalidated",
+                        "session_id": session_id,
+                        "environment_id": "default",
+                    }
+                )
             # Current viewer list (full state, includes this stream's own
             # registration) so a joiner never waits for the next presence
             # edge to learn who's here. Scoped to the session tree's root

@@ -25,6 +25,7 @@ import {
   useWorkspaceAsleep,
   useWorkspaceEnvironment,
   useWorkspaceFileSearch,
+  useWorkspaceServeable,
 } from "@/hooks/useWorkspaceChangedFiles";
 import { cn } from "@/lib/utils";
 import { BrowseLocationBar } from "./BrowseLocationBar";
@@ -495,6 +496,8 @@ export const FilesPanel = memo(function FilesPanel({
   // say so instead of "No files in workspace"; an already-loaded list still renders.
   const sandboxStarting = useSandboxStarting(conversationId);
   const showSandboxHint = (sandboxAsleep || sandboxStarting) && !dataReady;
+  // Neither the runner nor a host can serve the lists, so their reads are off.
+  const workspaceOffline = useWorkspaceServeable(conversationId) === false;
 
   return (
     <div
@@ -697,6 +700,7 @@ export const FilesPanel = memo(function FilesPanel({
             sort={changedSort}
             conversationId={conversationId}
             runnerWentOffline={runnerWentOffline}
+            workspaceOffline={workspaceOffline}
             scrollParentRef={scrollRef}
           />
         )}
@@ -711,6 +715,7 @@ export const FilesPanel = memo(function FilesPanel({
             changedFiles={changedQuery.data?.data}
             sort={changedSort}
             runnerWentOffline={runnerWentOffline}
+            workspaceOffline={workspaceOffline}
             searchQuery={debouncedTreeSearch}
             // Suppress keep-previous placeholder data: while a new query is in
             // flight React Query returns the PRIOR term's results (isPlaceholderData),
