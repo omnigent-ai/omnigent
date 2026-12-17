@@ -22,7 +22,11 @@ from sqlalchemy.orm import Session
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server import session_sharing
-from omnigent.server.auth import LEVEL_READ, SharingMode, workspace_sharing_blocked
+from omnigent.server.auth import (
+    LEVEL_READ,
+    SharingMode,
+    workspace_sharing_blocked,
+)
 from omnigent.stores.conversation_store import ConversationStore
 from omnigent.stores.project_store.access import (
     GRANTABLE_LEVELS,
@@ -148,6 +152,40 @@ class SharingPolicyProvider:
         if project.user_id == user_id:
             return level
         return self._project_level(level, factory_sharing_mode(self._state))
+
+    def approval_signer_facts(self, project: Project, user_ids: list[str], *, session: Session):
+        """Preserve the inner provider's explicit lifecycle capability and live access caps."""
+        from dataclasses import replace
+
+        from omnigent.factory.approval_policy import SignerFacts
+
+        resolver = getattr(self.inner, "approval_signer_facts", None)
+        if resolver is None:
+            return {
+                user: SignerFacts(
+                    user,
+                    True,
+                    None,
+                    False,
+                    unavailable_reason="Access provider cannot verify approval lifecycle",
+                )
+                for user in user_ids
+            }
+        facts = resolver(project, user_ids, session=session)
+        mode = factory_sharing_mode(self._state)
+        return {
+            user: fact
+            if user == project.user_id
+            else replace(
+                fact,
+                level=self._project_level(fact.level, mode),
+                available=fact.available and self._project_level(fact.level, mode) == fact.level,
+                unavailable_reason="Project sharing is paused"
+                if self._project_level(fact.level, mode) != fact.level
+                else fact.unavailable_reason,
+            )
+            for user, fact in facts.items()
+        }
 
     def levels(self, project_ids: Sequence[str], user_id: str) -> dict[str, int]:
         mode = factory_sharing_mode(self._state)

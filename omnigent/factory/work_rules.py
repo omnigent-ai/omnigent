@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import lru_cache
@@ -26,6 +27,10 @@ from pydantic import (
 )
 
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.approval_policy import (
+    ApprovalDefinition,
+    ApprovalRequirement,
+)
 from omnigent.factory.ticket_kinds import (
     DEFAULT_KINDS,
     DEFAULT_LANDING_KINDS,
@@ -172,6 +177,158 @@ class WorkRules(_Rule):
         return self.model_dump(mode="json")
 
 
+class ApprovalLandingProfile(_Rule):
+    """Landing allowance, independent of owner-selected approval requirements."""
+
+    allowed: bool
+
+    @property
+    def requires(self) -> tuple[()]:
+        return ()
+
+
+class ApprovalLandingRules(_Rule):
+    owner: ApprovalLandingProfile
+    non_owner: ApprovalLandingProfile | None
+
+
+class ApprovalKind(_Rule):
+    id: str = Field(min_length=1, max_length=64)
+    name: str = Field(min_length=1, max_length=80)
+    file_by: Literal["existing_editors", "owner"] = "existing_editors"
+    start: StartRules = Field(default_factory=StartRules)
+    land: ApprovalLandingRules
+
+    _identifier = field_validator("id")(KindRule._identifier.__func__)
+    _name = field_validator("name")(KindRule._name.__func__)
+
+
+class ApprovalWorkRules(_Rule):
+    """The complete explicit approval policy; historic names have no built-in meaning."""
+
+    format: Literal[2]
+    kinds: list[ApprovalKind] = Field(min_length=1, max_length=WORK_RULES_MAX_KINDS)
+    approvals: list[ApprovalDefinition] = Field(max_length=16)
+    requirements: list[ApprovalRequirement] = Field(max_length=32)
+    retired_approval_ids: list[str] = Field(default_factory=list, max_length=32)
+    save_revision: int = Field(default=0, ge=0)
+    semantic_revision: int = Field(default=0, ge=0)
+    authority_generation: int = Field(default=0, ge=0)
+    policy_lineage: str = Field(default="", max_length=32)
+
+    @model_validator(mode="after")
+    def _references(self) -> ApprovalWorkRules:
+        kinds = {kind.id for kind in self.kinds}
+        approvals = {approval.id for approval in self.approvals}
+        if len(kinds) != len(self.kinds) or len(approvals) != len(self.approvals):
+            raise ValueError("kind and approval IDs must be unique")
+        if len({row.id for row in self.requirements}) != len(self.requirements):
+            raise ValueError("requirement IDs must be unique")
+        retired = set(self.retired_approval_ids)
+        if len(retired) != len(self.retired_approval_ids) or retired & approvals:
+            raise ValueError("retired approval IDs must be distinct and cannot be reused")
+        if any(not is_kind_id(identifier) for identifier in retired):
+            raise ValueError("retired approval IDs must be stable lowercase IDs")
+        for row in self.requirements:
+            if row.approval_id not in approvals or not set(row.when.kinds) <= kinds:
+                raise ValueError("every requirement must reference configured approvals and kinds")
+        return self
+
+    def kind(self, kind_id: str) -> ApprovalKind:
+        for kind in self.kinds:
+            if kind.id == normalize_kind(kind_id):
+                return kind
+        raise OmnigentError(f"Unknown work_rules kind {kind_id!r}", code=ErrorCode.INVALID_INPUT)
+
+    @property
+    def error(self) -> None:
+        return None
+
+    def document(self) -> dict[str, Any]:
+        return self.model_dump(mode="json")
+
+
+def work_rules_fingerprint(settings: Mapping[str, Any]) -> str:
+    """Include absence and exact stored revision in the policy compare-and-set token."""
+    stored = (
+        {WORK_RULES_SETTING: settings[WORK_RULES_SETTING]}
+        if WORK_RULES_SETTING in settings
+        else {}
+    )
+    return hashlib.sha256(
+        json.dumps(stored, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+def approval_semantics(rules: ApprovalWorkRules) -> dict[str, Any]:
+    document = rules.document()
+    for key in ("save_revision", "semantic_revision", "authority_generation", "policy_lineage"):
+        document.pop(key)
+    for item in document["approvals"]:
+        item.pop("name")
+    for kind in document["kinds"]:
+        kind.pop("name")
+        kind.pop("start")
+    return document
+
+
+def prepare_approval_work_rules(
+    settings: Mapping[str, Any], document: object
+) -> ApprovalWorkRules:
+    """Assign server-controlled monotonic revisions and preserve retired approval IDs."""
+    after = validate_work_rules(document)
+    if not isinstance(after, ApprovalWorkRules):
+        raise OmnigentError("Expected explicit approval work_rules", code=ErrorCode.INVALID_INPUT)
+    before = project_work_rules(settings)
+    stored = settings.get(WORK_RULES_SETTING)
+    if (
+        isinstance(stored, Mapping)
+        and type(stored.get("format")) is int
+        and stored["format"] >= 2
+        and not isinstance(before, ApprovalWorkRules)
+    ):
+        raise OmnigentError(
+            "Unsupported or damaged approval history cannot be reset; upgrade or repair it",
+            code=ErrorCode.CONFLICT,
+        )
+    if isinstance(before, ApprovalWorkRules):
+        if (
+            not before.policy_lineage
+            or min(before.semantic_revision, before.save_revision, before.authority_generation) < 1
+        ):
+            raise OmnigentError(
+                "Approval policy history is unavailable; it cannot be reset",
+                code=ErrorCode.CONFLICT,
+            )
+        old_ids = {item.id for item in before.approvals}
+        new_ids = {item.id for item in after.approvals}
+        retired = set(before.retired_approval_ids) | (old_ids - new_ids)
+        if new_ids & set(before.retired_approval_ids):
+            raise OmnigentError("Retired approval IDs cannot be reused", code=ErrorCode.CONFLICT)
+        values = after.document()
+        values["retired_approval_ids"] = sorted(retired)
+        normalized = ApprovalWorkRules.model_validate(values)
+        values.update(
+            retired_approval_ids=sorted(retired),
+            save_revision=before.save_revision + 1,
+            semantic_revision=before.semantic_revision
+            + (approval_semantics(before) != approval_semantics(normalized)),
+            authority_generation=before.authority_generation,
+            policy_lineage=before.policy_lineage,
+        )
+    else:
+        values = after.document()
+        values.update(
+            save_revision=1,
+            semantic_revision=1,
+            authority_generation=1,
+            policy_lineage=uuid.uuid4().hex,
+        )
+    prepared = validate_work_rules(values)
+    assert isinstance(prepared, ApprovalWorkRules)
+    return prepared
+
+
 def _profile_weakened(before: LandingProfile | None, after: LandingProfile | None) -> bool:
     if before is None:
         # Only an unconfigured custom kind permits a first profile selection.
@@ -189,10 +346,17 @@ def _landing_weakened(before: LandingRules, after: LandingRules) -> bool:
     )
 
 
-def validate_work_rules(document: object) -> WorkRules:
+def validate_work_rules(document: object) -> WorkRules | ApprovalWorkRules:
     """Validate a complete document, naming the field to repair on failure."""
     try:
-        rules = WorkRules.model_validate(document)
+        model = (
+            ApprovalWorkRules
+            if isinstance(document, Mapping)
+            and type(document.get("format")) is int
+            and document["format"] == 2
+            else WorkRules
+        )
+        rules = model.model_validate(document)
     except ValidationError as exc:
         error = exc.errors()[0]
         where = ".".join(str(part) for part in error["loc"])
@@ -232,6 +396,40 @@ class InvalidWorkRules:
         return None
 
 
+@dataclass(frozen=True)
+class WorkRulesState:
+    """Stored policy state, without treating missing or unreadable policy as empty."""
+
+    status: Literal[
+        "unconfigured", "legacy", "configured", "explicit_empty", "unsupported", "invalid"
+    ]
+    rules: WorkRules | ApprovalWorkRules | None = None
+    error: str | None = None
+
+
+def inspect_work_rules(settings: Mapping[str, Any]) -> WorkRulesState:
+    """Parse stored policy without selecting defaults or enabling a future format."""
+    if WORK_RULES_SETTING not in settings:
+        return WorkRulesState(status="unconfigured")
+    document = settings[WORK_RULES_SETTING]
+    version = document.get("format") if isinstance(document, Mapping) else None
+    if type(version) is int and version > 2:
+        return WorkRulesState(
+            status="unsupported",
+            error=f"Unsupported work_rules format {version}; policy evaluation is unavailable",
+        )
+    try:
+        rules = validate_work_rules(document)
+    except OmnigentError as exc:
+        return WorkRulesState(status="invalid", error=exc.message)
+    return WorkRulesState(
+        status=("configured" if rules.requirements else "explicit_empty")
+        if isinstance(rules, ApprovalWorkRules)
+        else "legacy",
+        rules=rules,
+    )
+
+
 @lru_cache(maxsize=128)
 def _log_invalid(fingerprint: str) -> None:
     _logger.warning(
@@ -239,13 +437,9 @@ def _log_invalid(fingerprint: str) -> None:
     )
 
 
-def work_rules_fingerprint(settings: Mapping[str, Any]) -> str:
-    """Identify the saved registry independently of JSON key order and other settings."""
-    document = settings.get(WORK_RULES_SETTING)
-    return hashlib.sha256(json.dumps(document, sort_keys=True).encode()).hexdigest()
-
-
-def project_work_rules(settings: Mapping[str, Any]) -> WorkRules | InvalidWorkRules:
+def project_work_rules(
+    settings: Mapping[str, Any],
+) -> WorkRules | ApprovalWorkRules | InvalidWorkRules:
     """Read versioned policy without breaking project reads or granting fallback authority."""
     if WORK_RULES_SETTING not in settings:
         return default_work_rules()
@@ -271,7 +465,24 @@ def check_work_rules_change(settings: Mapping[str, Any], document: object) -> No
             code=ErrorCode.CONFLICT,
         )
     before = project_work_rules(settings)
+    stored = settings.get(WORK_RULES_SETTING)
+    if (
+        isinstance(stored, Mapping)
+        and type(stored.get("format")) is int
+        and stored["format"] >= 2
+        and not isinstance(before, ApprovalWorkRules)
+    ):
+        raise OmnigentError(
+            "Unsupported approval history cannot be overwritten", code=ErrorCode.CONFLICT
+        )
     after = validate_work_rules(document)
+    if isinstance(after, ApprovalWorkRules):
+        return
+    if isinstance(before, ApprovalWorkRules):
+        raise OmnigentError(
+            "Explicit approval policy cannot be overwritten by legacy work_rules",
+            code=ErrorCode.CONFLICT,
+        )
     if isinstance(before, InvalidWorkRules):
         if any(
             kind.file_by != "owner"
@@ -301,12 +512,21 @@ def check_work_rules_change(settings: Mapping[str, Any], document: object) -> No
 
 def landing_policy(
     kind_id: str, requested_by: str | None, owner: str | None, settings: Mapping[str, Any]
-) -> tuple[LandingProfile, str | None]:
+) -> tuple[LandingProfile | ApprovalLandingProfile, str | None]:
     """The exact requester-class profile, with a blocking diagnostic for unusable policy."""
     rules = project_work_rules(settings)
     blocked = LandingProfile(allowed=False, requires=["approved"])
     if isinstance(rules, InvalidWorkRules):
         return blocked, rules.error
+    if isinstance(rules, ApprovalWorkRules):
+        try:
+            kind = rules.kind(kind_id)
+        except OmnigentError:
+            return blocked, "Choose a configured ticket kind"
+        profile = kind.land.owner if requested_by == owner else kind.land.non_owner
+        if profile is None or not profile.allowed:
+            return blocked, "Work rules block landing for this kind and requester"
+        return blocked, "Use the trusted ticket approval evaluation for configured requirements"
     explicit = WORK_RULES_SETTING in settings and not has_default_landing(settings)
     try:
         kind = rules.kind(kind_id)
@@ -331,7 +551,11 @@ def landing_policy(
 def has_default_landing(settings: Mapping[str, Any]) -> bool:
     """Whether the registry has the original profiles, independent of names and start text."""
     rules = project_work_rules(settings)
-    if rules.error or {kind.id for kind in rules.kinds} != set(V1_KINDS):
+    if (
+        isinstance(rules, ApprovalWorkRules)
+        or rules.error
+        or {kind.id for kind in rules.kinds} != set(V1_KINDS)
+    ):
         return False
     for kind in rules.kinds:
         default = _builtin_landing(kind.id)
