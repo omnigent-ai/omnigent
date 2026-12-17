@@ -319,9 +319,8 @@ def test_switch_app_puts_a_new_tab_in_the_tabs_place(
     expect(selected).to_have_attribute("data-workspace-tab-id", new_tab)
 
 
-# Counts what the tab just left still draws over the 300ms after `tab` is selected: its buttons
-# and badges ease their inherited `visibility` over 150ms, so they show on unless the panel itself
-# is transparent.
+# Counts what the tab just left still draws, or takes a click at, over the 300ms after `tab` is
+# selected: its buttons and badges ease their inherited `visibility` over 150ms, over the new tab.
 _COUNT_GHOSTS = """
 (tab) => {
   window.__ghosts = null;
@@ -340,12 +339,15 @@ _COUNT_GHOSTS = """
       await new Promise((frame) => requestAnimationFrame(frame));
       for (const panel of document.querySelectorAll("[data-workspace-tab-panel]")) {
         const style = getComputedStyle(panel);
-        if (style.visibility !== "hidden" || style.opacity === "0") continue;
-        const showing = [...panel.querySelectorAll("*")].filter(
-          (el) =>
-            getComputedStyle(el).visibility === "visible" && el.getBoundingClientRect().width > 0
-        );
-        worst = Math.max(worst, showing.length);
+        if (style.visibility !== "hidden") continue;
+        const left = [...panel.querySelectorAll("*")].filter((el) => {
+          const box = el.getBoundingClientRect();
+          if (box.width === 0) return false;
+          const at = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+          const drawn = style.opacity !== "0" && getComputedStyle(el).visibility === "visible";
+          return drawn || (at !== null && panel.contains(at));
+        });
+        worst = Math.max(worst, left.length);
       }
     }
     window.__ghosts = worst;
@@ -354,10 +356,10 @@ _COUNT_GHOSTS = """
 """
 
 
-def test_switching_tabs_leaves_nothing_of_the_old_tab_showing(
+def test_switching_tabs_leaves_nothing_of_the_old_tab_showing_or_taking_clicks(
     page: Page, workspace_session: tuple[str, str]
 ) -> None:
-    """Right after a switch, no button or badge of the tab just left is still drawn."""
+    """Right after a switch, nothing of the tab just left is still drawn or takes a click."""
     base_url, session_id = workspace_session
     _set_flag(page, True)
     _open_session(page, base_url, session_id, "desktop")
@@ -375,7 +377,8 @@ def test_switching_tabs_leaves_nothing_of_the_old_tab_showing(
         tab.evaluate(_COUNT_GHOSTS)
         tab.click()
         page.wait_for_function("window.__ghosts !== null")
-        assert page.evaluate("window.__ghosts") == 0, f"switching to {name} left ghosts"
+        left = page.evaluate("window.__ghosts")
+        assert left == 0, f"switching to {name} left {left} of its old tab drawn or clickable"
 
 
 def test_all_tabs_groups_the_tabs_and_closes_them_by_row_and_by_group(

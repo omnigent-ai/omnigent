@@ -277,14 +277,14 @@ export function SplitPanesLayout({
         const pane = placed.get(key);
         if (!pane) {
           return (
-            // Not display:none: a hidden terminal would measure 0px and lose its size. opacity-0 too: a
-            // child with `transition: all` keeps its inherited visibility for 150ms and ghosts.
+            // Not display:none: a terminal would lose its size. Its `transition-all` children stay
+            // visible 150ms over the shown panes: opacity hides them, and they take no clicks.
             <div
               key={`${conversationId}:${paneIdOf(key)}`}
               data-terminal-pane={key}
               data-pane-hidden=""
               aria-hidden
-              className="invisible absolute inset-0 flex flex-col opacity-0"
+              className="pointer-events-none invisible absolute inset-0 flex flex-col opacity-0"
               // Kept at the size it has when it shows alone: below its row.
               style={rowed ? { paddingTop: paneRowHeight(atWindowTop) } : undefined}
             >
@@ -324,7 +324,7 @@ export function SplitPanesLayout({
             }}
             className={cn(
               "absolute flex flex-col",
-              zoomedAway && "invisible opacity-0",
+              zoomedAway && "pointer-events-none invisible opacity-0",
               // Above its neighbours, so its lift's shadow falls over them.
               held && "z-[5]",
               !rowed && split && focused && !isZoomed && "ring-1 ring-ring ring-inset",

@@ -2011,7 +2011,8 @@ function WorkspaceTabsPanelImpl({
                   className={cn(
                     "absolute inset-0 flex min-h-0 flex-col",
                     "bg-card",
-                    selectedShellKey === null && "invisible opacity-0",
+                    // As a hidden tab: its children would show and take clicks as they ease out.
+                    selectedShellKey === null && "pointer-events-none invisible opacity-0",
                   )}
                 >
                   <SidebarTerminalPanes
