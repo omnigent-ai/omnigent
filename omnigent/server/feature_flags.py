@@ -21,10 +21,15 @@ FEATURES_ENV_VAR = "OMNIGENT_FEATURES"
 _REMOVED_HARNESS_INSTALL_ENV_VAR = "OMNIGENT_HARNESS_INSTALL_ENABLED"
 # Retired features; leftover names or ``-name`` kill switches are ignored with a warning.
 # ``gadgets`` was renamed to ``spaces``; the old name never enables anything. Panes always have
-# sharp corners, so ``floating_panes`` no longer does anything. ``sidebar_saved_views`` was
-# removed with its never-wired sidebar code.
+# sharp corners, so ``floating_panes`` no longer does anything.
 _RETIRED_FEATURES = frozenset(
-    {"custom_agents_settings_ui", "floating_panes", "gadgets", "sidebar_saved_views"}
+    {
+        "custom_agents_settings_ui",
+        "floating_panes",
+        "gadgets",
+        "sidebar_saved_views",
+        "sidebar_windowed_rows",
+    }
 )
 
 
@@ -64,7 +69,6 @@ class Feature(StrEnum):
     SESSION_TIMERS = "session_timers"
     SESSION_LOOPS = "session_loops"
     SPLITTABLE_TERMINAL_VIEW_UI = "splittable_terminal_view_ui"
-    SIDEBAR_WINDOWED_ROWS = "sidebar_windowed_rows"
     SIDEBAR_OWNER_FILTER_ALL_DEFAULT = "sidebar_owner_filter_all_default"
     CHAT_COMPOSER_CODEMIRROR = "chat_composer_codemirror"
     WORKFLOWS = "workflows"
@@ -472,12 +476,6 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         # On by default; remove the flag and its off path in 0.25.0.
         review_by_release="0.25.0",
         default_enabled=True,
-    ),
-    FeatureDefinition(
-        feature=Feature.SIDEBAR_WINDOWED_ROWS,
-        description="Mount only the sidebar session rows near the viewport",
-        owner="web",
-        review_by_release="0.24.0",
     ),
     FeatureDefinition(
         feature=Feature.SIDEBAR_OWNER_FILTER_ALL_DEFAULT,
