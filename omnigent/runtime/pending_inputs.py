@@ -243,7 +243,8 @@ class DrainedInput:
         this entry. Restore must preserve that evidence even after eviction.
     :param text_matched_elsewhere: Whether a transcript record with this
         entry's text settled another queued entry, so the agent did record the
-        text. A later drain clears its bubble instead of leaving it queued.
+        text. A later drain removes it from the queue without an error; it sends
+        no consumed receipt, so a live client shows its bubble until it reloads.
     """
 
     pending_id: str
