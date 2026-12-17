@@ -729,6 +729,17 @@ def test_get_conversations_bulk(
     assert EXPIRED_AUTOMATIC_LABEL not in explicit[b.id].labels
 
 
+def test_bulk_label_read_selects_conversation_ids_without_a_row_processor() -> None:
+    """The id is hex-encoded once per conversation, so no Python callback runs per label row."""
+    from sqlalchemy.dialects import mysql
+
+    from omnigent.stores.conversation_store.sqlalchemy_store import _SELECT_BULK_LABELS
+
+    dialect = mysql.dialect()
+    id_type = _SELECT_BULK_LABELS.selected_columns[0].type
+    assert id_type.dialect_impl(dialect).result_processor(dialect, None) is None
+
+
 def test_get_conversations_empty_input_skips_query(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
