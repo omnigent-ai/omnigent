@@ -1078,8 +1078,17 @@ def test_build_evaluation_context_tool_result_drops_other_flags(flag: object) ->
     assert ctx.content == {"result": "ok"}
 
 
-# Valid JSON under the decode size limit, nested deeper than the decoder's recursion limit.
+# Valid JSON nested deeper than the decoder's recursion limit.
 _DEEPLY_NESTED_ARGUMENTS = '{"path": ' + "[" * 10_000 + "]" * 10_000 + "}"
+# The server decodes argument strings up to this many characters.
+_DECODE_MAX_CHARS = 64 * 1024
+_COMMAND_JSON_OVERHEAD = len('{"command": ""}')
+_BOUND_COMMAND = "x" * (_DECODE_MAX_CHARS - _COMMAND_JSON_OVERHEAD)
+
+
+def _command_json(length: int) -> str:
+    """A JSON object string exactly ``length`` characters long, with a long command."""
+    return '{"command": "' + "x" * (length - _COMMAND_JSON_OVERHEAD) + '"}'
 
 
 @pytest.mark.parametrize(
@@ -1088,31 +1097,25 @@ _DEEPLY_NESTED_ARGUMENTS = '{"path": ' + "[" * 10_000 + "]" * 10_000 + "}"
         ('{"command": "ls"}', {"command": "ls"}),
         ("*** Begin Patch\n*** end", {"input": "*** Begin Patch\n*** end"}),
         (_DEEPLY_NESTED_ARGUMENTS, {"input": _DEEPLY_NESTED_ARGUMENTS}),
+        (_command_json(_DECODE_MAX_CHARS), {"command": _BOUND_COMMAND}),
+        (
+            _command_json(_DECODE_MAX_CHARS + 1),
+            {"input": _command_json(_DECODE_MAX_CHARS + 1)},
+        ),
     ],
     ids=[
         "small-json-decodes",
         "freeform-patch-text-rides-through",
         "nesting-past-the-decoder-limit-rides-through",
+        "json-at-the-bound-decodes",
+        "json-over-the-bound-rides-through",
     ],
 )
 def test_build_evaluation_context_decodes_small_string_arguments(
     arguments: str, expected: dict[str, object]
 ) -> None:
-    """A small JSON-object argument string decodes; free-form text rides as input."""
+    """A JSON-object argument string decodes up to the bound; longer text rides as input."""
     ctx = _build_evaluation_context(
         Phase.TOOL_CALL, {"name": "apply_patch", "arguments": arguments}, {}
     )
     assert ctx.content["arguments"] == expected
-
-
-def test_build_evaluation_context_leaves_an_oversized_argument_string_undecoded() -> None:
-    """A giant argument string is never parsed on the request path.
-
-    Decoding it would spend an unbounded C parse on the event loop; the
-    policies still see the whole text as ``{"input": ...}``.
-    """
-    oversized = '{"command": "' + "x" * 256 * 1024 + '"}'
-    ctx = _build_evaluation_context(
-        Phase.TOOL_CALL, {"name": "sys_os_shell", "arguments": oversized}, {}
-    )
-    assert ctx.content["arguments"] == {"input": oversized}

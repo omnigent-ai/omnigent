@@ -30,6 +30,7 @@ from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore
 from omnigent.factory.work_rules import default_work_rules
+from omnigent.planes.routes import iter_effective_routes, original_route
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
@@ -160,8 +161,9 @@ def _factory_routes(app: FastAPI) -> list[tuple[str, str]]:
     """Every route Factory mounts, as ``(method, path)``."""
     return sorted(
         (method, route.path)
-        for route in app.routes
-        if isinstance(route, APIRoute) and route.endpoint.__module__.startswith("omnigent.factory")
+        for route in iter_effective_routes(app.routes)
+        if isinstance(original_route(route), APIRoute)
+        and original_route(route).endpoint.__module__.startswith("omnigent.factory")
         for method in route.methods
     )
 

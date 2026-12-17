@@ -20,6 +20,7 @@ from fastapi.routing import APIRoute
 
 from omnigent.db.account_authority import account_authority_scope
 from omnigent.db.utils import builtin_agent_id
+from omnigent.planes.routes import iter_effective_routes, original_route
 from omnigent.runner.policy import RunnerToolPolicyGate
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import proactive_agent
@@ -434,8 +435,9 @@ async def test_no_scheduled_task_route_reveals_the_proactive_task(
 
     routes = [
         route
-        for route in app.routes
-        if isinstance(route, APIRoute) and route.path.startswith("/v1/scheduled-tasks")
+        for route in iter_effective_routes(app.routes)
+        if isinstance(original_route(route), APIRoute)
+        and route.path.startswith("/v1/scheduled-tasks")
     ]
     # Delete last, so a regression there cannot hide the other routes' results.
     probes = sorted(

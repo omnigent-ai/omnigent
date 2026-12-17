@@ -62,13 +62,10 @@ vi.mock("./FilesPageViewer", () => ({
     );
   },
 }));
-// The session's PR page route; null (classic) unless a test gives one.
-const pageRoute = vi.hoisted(() => ({
-  value: null as { route: "direct" | "server"; key: string } | null | "loading",
-  asked: 0,
-}));
+// Whether the session's PR tabs show the new page; classic unless a test says so.
+const pageRoute = vi.hoisted(() => ({ value: false as boolean | "loading", asked: 0 }));
 vi.mock("@/pullRequestPage/pullRequestPageRoute", () => ({
-  usePullRequestPageRoute: () => {
+  usePullRequestNewPage: () => {
     pageRoute.asked += 1;
     return pageRoute.value;
   },
@@ -234,7 +231,7 @@ const pressToggleChord = (target: Element | Window = window) =>
 
 beforeEach(() => {
   pageWidth.value = null;
-  pageRoute.value = null;
+  pageRoute.value = false;
   pageRoute.asked = 0;
   pullRequestsV2.on = false;
   sessionPrs.urls = undefined;
@@ -584,7 +581,7 @@ describe("which pull request page a tab shows", () => {
     ["the session's pull requests", { kind: "pulls" } as const],
     ["one pull request", PULL],
   ])("shows the new page for %s where the session's route serves it", async (_label, place) => {
-    pageRoute.value = { route: "server", key: "server:conv_1" };
+    pageRoute.value = true;
     renderView(place);
     expect(await screen.findByTestId("new-pull-request-place")).toBeInTheDocument();
     expect(newPage.props).toMatchObject({ conversationId: "conv_1", place, active: true });
@@ -608,11 +605,8 @@ describe("which pull request page a tab shows", () => {
     "shows the classic page for %s with Pull Requests v2 off, without asking for a route",
     (_label, place, classic) => {
       pullRequestsV2.on = false;
-      for (const route of [
-        { route: "server", key: "server:conv_1" } as const,
-        "loading" as const,
-      ]) {
-        pageRoute.value = route;
+      for (const decided of [true, "loading"] as const) {
+        pageRoute.value = decided;
         renderView(place);
         expect(screen.getByTestId(classic)).toBeInTheDocument();
         expect(screen.queryByTestId("new-pull-request-place")).toBeNull();
@@ -643,17 +637,20 @@ describe("the Pull Requests app with the session's only pull request", () => {
   });
 
   it.each([
-    ["the classic panel, without a route", null],
-    ["the new page, where the route serves it", { route: "server", key: "server:conv_1" } as const],
-  ])("opens its details in place, as the classic panel does, in %s", async (_label, route) => {
-    pageRoute.value = route;
-    sessionPrs.urls = [ONLY];
-    const { onNavigate } = renderView({ kind: "pulls" });
-    await waitFor(() => expect(onNavigate).toHaveBeenCalledWith(opened, { replace: true }));
-    expect(onNavigate).toHaveBeenCalledTimes(1);
-    // The list never showed before the move.
-    expect(screen.queryByTestId("pull-request-list")).toBeNull();
-  });
+    ["the classic panel, without a route", false],
+    ["the new page, where the route serves it", true],
+  ])(
+    "opens its details in place, as the classic panel does, in %s",
+    async (_label, showsNewPage) => {
+      pageRoute.value = showsNewPage;
+      sessionPrs.urls = [ONLY];
+      const { onNavigate } = renderView({ kind: "pulls" });
+      await waitFor(() => expect(onNavigate).toHaveBeenCalledWith(opened, { replace: true }));
+      expect(onNavigate).toHaveBeenCalledTimes(1);
+      // The list never showed before the move.
+      expect(screen.queryByTestId("pull-request-list")).toBeNull();
+    },
+  );
 
   it("holds the list until the session's PRs answer, then shows it for two", async () => {
     const { onNavigate } = renderView({ kind: "pulls" });
