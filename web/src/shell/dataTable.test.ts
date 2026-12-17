@@ -319,6 +319,22 @@ describe("inferColumnType and compareCells", () => {
     expect(inferColumnType([...values])).toBe(expected);
   });
 
+  it("reuses the text collator for natural sorting and keeps ties in file order", () => {
+    expect(compareCells("PART2", "part02", "text")).toBe(0);
+    const cells = ["part10", "PART2", "  ", "part02", "Part1", ""];
+    const localeCompare = vi.spyOn(String.prototype, "localeCompare");
+    const collator = vi.spyOn(Intl, "Collator");
+    try {
+      cells.sort((left, right) => compareCells(left, right, "text"));
+      expect(localeCompare).not.toHaveBeenCalled();
+      expect(collator).not.toHaveBeenCalled();
+    } finally {
+      localeCompare.mockRestore();
+      collator.mockRestore();
+    }
+    expect(cells).toEqual(["Part1", "PART2", "part02", "part10", "  ", ""]);
+  });
+
   it("orders numbers by value, text naturally, and empty cells last", () => {
     expect(["10", "", "2", "1,000"].sort((a, b) => compareCells(a, b, "number"))).toEqual([
       "2",

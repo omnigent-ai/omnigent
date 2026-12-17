@@ -387,6 +387,9 @@ function compareValues(a: number, b: number): number {
   return a === b ? 0 : a < b ? -1 : 1;
 }
 
+// A text sort can make thousands of comparisons, each costly to set up with localeCompare.
+let textCollator: Intl.Collator | undefined;
+
 export function compareCells(a: string, b: string, type: DataColumnType): number {
   const aEmpty = a.trim() === "";
   const bEmpty = b.trim() === "";
@@ -403,7 +406,8 @@ export function compareCells(a: string, b: string, type: DataColumnType): number
     const [right, rightTie] = dateSortKey(b);
     return compareValues(left, right) || compareValues(leftTie, rightTie);
   }
-  return a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" });
+  textCollator ??= new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+  return textCollator.compare(a, b);
 }
 
 function textLength(cells: string[]): number {
