@@ -19,6 +19,7 @@ def saved_ticket_digest(
     actor: EventActor,
     *,
     singleton: bool = False,
+    server_delivery: bool = True,
 ) -> tuple[TicketEvent, str]:
     event = factory.tickets.append_event(
         project_id,
@@ -47,7 +48,9 @@ def saved_ticket_digest(
                 type="message",
                 response_id="delivered-turn",
                 stable_id=input_id,
-                data=MessageData(role="user", content=[]),
+                data=MessageData(role="user", content=[]).model_copy(
+                    update={"ticket_delivery": recipient if server_delivery else None}
+                ),
                 created_by=actor.user_id,
             )
         ],

@@ -9398,6 +9398,7 @@ async def _forward_event_to_runner(
     agent_revision: str | None = None,
     startup_input_id: str | None = None,
     sender_context: bool = False,
+    ticket_delivery: str | None = None,
 ) -> str:
     """
     Persist a user event and forward it to the runner.
@@ -9435,10 +9436,17 @@ async def _forward_event_to_runner(
     """
     import uuid
 
+    if body.type == "message" and body.data.get("role") != "user":
+        raise OmnigentError(
+            "Only user messages can start an input turn", code=ErrorCode.INVALID_INPUT
+        )
+
     turn_id = f"turn_{uuid.uuid4().hex}"
     # A web send is persisted under its client stable id (see _web_send_stable_id).
     item = _build_new_item(body, turn_id, created_by=created_by, adopt_stable_id=True)
     item = item.model_copy(update={"replaces_pending_id": startup_input_id})
+    if ticket_delivery == session_id and isinstance(item.data, MessageData):
+        item.data = item.data.model_copy(update={"ticket_delivery": session_id})
 
     async def persist_input() -> list[ConversationItem]:
         persisted = await asyncio.to_thread(
@@ -10851,6 +10859,7 @@ async def _dispatch_session_event_to_runner_impl(
         agent_revision=agent_revision,
         startup_input_id=startup_input.input_id if startup_input is not None else None,
         sender_context=sender_context,
+        ticket_delivery=startup_input.ticket_delivery if startup_input is not None else None,
     )
     return _SessionEventDispatchResult(item_id=item_id, pending_id=None)
 

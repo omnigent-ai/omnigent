@@ -8,6 +8,7 @@ from omnigent.entities.conversation import (
     ConversationItem,
     MessageData,
     humanize_mention_markers,
+    parse_item_data,
     synthesize_conversation_title,
 )
 
@@ -38,6 +39,17 @@ def test_to_api_dict_omits_created_by_when_none() -> None:
     """Agent/system items omit ``created_by`` so they stay distinguishable."""
     api = _message_item(None).to_api_dict()
     assert "created_by" not in api
+
+
+def test_ticket_delivery_provenance_is_storage_only() -> None:
+    raw = {"role": "user", "content": [], "ticket_delivery": "recipient"}
+    assert MessageData.model_validate(raw).ticket_delivery is None
+    assert parse_item_data("message", raw).ticket_delivery is None
+    stored = parse_item_data("message", raw, from_storage=True)
+    assert stored.ticket_delivery == "recipient"
+    item = _message_item("author@example.test").model_copy(update={"data": stored})
+    assert "ticket_delivery" not in item.to_api_dict()
+    assert MessageData.model_validate(stored.model_dump()).ticket_delivery is None
 
 
 def test_to_api_dict_exposes_interrupted_assistant_marker() -> None:

@@ -12,6 +12,7 @@ from sqlalchemy import delete
 
 from omnigent.db.db_models import SqlConversationItem, current_workspace_id
 from omnigent.entities.conversation import MessageData, NewConversationItem
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.mcp_selection import FACTORY_MCP_SERVICE
 from omnigent.server.auth import LEVEL_EDIT
 from omnigent.server.routes._sessions.helpers import _publish_status
@@ -82,6 +83,36 @@ async def _deliver_runner_events(
         ),
     ) as runner:
         await _relay_runner_stream_once(session_id, runner, store)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("author", [None, "author@example.test"])
+async def test_execution_input_requires_a_user_message(db_uri: str, author: str | None) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    conversation = store.create_conversation()
+    sent: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(202, json={"queued": True})
+
+    async with httpx.AsyncClient(
+        base_url="http://runner", transport=httpx.MockTransport(answer)
+    ) as runner:
+        with pytest.raises(OmnigentError) as raised:
+            await _forward_event_to_runner(
+                conversation.id,
+                conversation,
+                SessionEventInput(
+                    type="message", data={"role": "assistant", "model": "agent", "content": []}
+                ),
+                store,
+                runner,
+                created_by=author,
+            )
+    assert raised.value.code == ErrorCode.INVALID_INPUT
+    assert not sent
+    assert not store.list_items(conversation.id).data
 
 
 @pytest.mark.asyncio

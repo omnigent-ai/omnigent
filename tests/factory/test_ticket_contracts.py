@@ -1189,6 +1189,8 @@ def test_follow_up_resolves_source_and_authority_in_write_transaction(
         "batch",
         "singleton",
         "system",
+        "unverified_batch",
+        "unverified_singleton",
         "owner",
         "human",
         "different_actor",
@@ -1210,6 +1212,7 @@ def test_follow_up_resolves_source_and_authority_in_write_transaction(
         "later_user",
         "later_pending_user",
         "later_assistant",
+        "later_authored_assistant",
         "window_boundary",
         "window_exhausted",
         "slash_input",
@@ -1263,7 +1266,8 @@ def test_follow_up_requires_reserved_recent_delivery(
         source["id"],
         recipient,
         actor,
-        singleton=case in ("singleton", "singleton_other_recipient"),
+        singleton=case in ("singleton", "singleton_other_recipient", "unverified_singleton"),
+        server_delivery=case not in ("unverified_batch", "unverified_singleton"),
     )
     if case in ("other_recipient", "singleton_other_recipient"):
         # Matching input content/id in another session cannot replace its reservation.
@@ -1275,7 +1279,9 @@ def test_follow_up_requires_reserved_recent_delivery(
                     type="message",
                     response_id="delivered-turn",
                     stable_id=input_id,
-                    data=MessageData(role="user", content=[]),
+                    data=MessageData(role="user", content=[]).model_copy(
+                        update={"ticket_delivery": caller.source_session_id}
+                    ),
                     created_by=actor.user_id,
                 )
             ],
@@ -1301,7 +1307,9 @@ def test_follow_up_requires_reserved_recent_delivery(
                         agent=None if case in ("later_user", "later_pending_user") else "agent",
                         content=[],
                     ),
-                    created_by=actor.user_id,
+                    created_by=actor.user_id
+                    if case in ("later_user", "later_pending_user", "later_authored_assistant")
+                    else None,
                 )
                 for _ in range(count)
             ],

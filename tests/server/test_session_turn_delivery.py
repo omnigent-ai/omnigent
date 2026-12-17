@@ -20,10 +20,12 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+from starlette.datastructures import Headers
 
 from omnigent.db.account_authority import account_authority_scope, current_account_user
 from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.entities import MessageData, NewConversationItem
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.server.accounts_store import SqlAlchemyAccountStore
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER
@@ -1047,6 +1049,7 @@ async def test_dispatched_ticket_digest_can_attribute_a_follow_up(
         assert not await worker._deliver_batch(project, batch)
         saved = store.get_item(session.id, batch.input_id)
         assert saved is not None and saved.response_id == PENDING_INPUT_RESPONSE_ID
+        assert saved.data.ticket_delivery == session.id
         caller = agent_caller(factory, project, session.id, author)
         pending = tickets.create_ticket(
             factory,
@@ -1060,6 +1063,7 @@ async def test_dispatched_ticket_digest_can_attribute_a_follow_up(
         await _settled(inputs, session.id)
         saved = store.get_item(session.id, batch.input_id)
         assert saved is not None and saved.created_by == event.actor.user_id
+        assert saved.data.ticket_delivery == session.id
         assert saved.response_id != PENDING_INPUT_RESPONSE_ID
         assert any(item.get("type") == "message" for item in forwarded)
         caller = agent_caller(factory, project, session.id, saved.created_by)
@@ -1098,6 +1102,33 @@ async def test_dispatched_ticket_digest_can_attribute_a_follow_up(
         release.set()
         await inputs.shutdown()
         await runner.client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_delivery_dedup_preserves_original_provenance(db_uri: str) -> None:
+    conversations = SqlAlchemyConversationStore(db_uri)
+    session = conversations.create_conversation()
+    inputs = ManagedStartupInputs(conversations, HostRegistry())
+    event = SessionEventInput(
+        type="message",
+        data={"role": "user", "content": [], "stable_id": "a" * 32},
+    )
+    original = await inputs.enqueue(
+        session.id, event, user_id="author@example.test", headers=Headers(), first=False
+    )
+    assert original.data.ticket_delivery is None
+    with pytest.raises(OmnigentError) as raised:
+        await inputs.enqueue(
+            session.id,
+            event,
+            user_id="author@example.test",
+            headers=Headers(),
+            first=False,
+            automatic="ticket_update",
+        )
+    assert raised.value.code == ErrorCode.CONFLICT
+    saved = conversations.get_item(session.id, original.id)
+    assert saved is not None and saved.data.ticket_delivery is None
 
 
 @pytest.mark.asyncio

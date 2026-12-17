@@ -171,10 +171,13 @@ def verified_source_event(
                 if item.data.role == "user":
                     return (
                         item.id == input_id
+                        and item.data.ticket_delivery == recipient
                         and item.response_id != PENDING_INPUT_RESPONSE_ID
                         and item.created_by == event.actor.user_id
                         and 0 <= now - item.created_at <= INPUT_MAX_AGE_SECONDS
                     )
+                if item.created_by is not None:
+                    return False
         return False
     except (EnvelopeDecodeError, ValueError):
         return False
