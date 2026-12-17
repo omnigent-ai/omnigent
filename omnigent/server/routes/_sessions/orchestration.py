@@ -199,6 +199,7 @@ from omnigent.server.managed_hosts import (
     ManagedLaunchTracker,
     ManagedSandboxDeployment,
     RepoWorkspace,
+    archive_stop_policy,
     host_resume_supported,
     host_sandbox_is_running,
     parse_repo_workspace,
@@ -6167,7 +6168,11 @@ async def _run_managed_launch(
                 conversation_store,
                 host_store,
             )
-            if candidate is not None and not locally_busy(candidate[0]):
+            if (
+                candidate is not None
+                and not locally_busy(candidate[0])
+                and archive_stop_policy(candidate[1], sandbox_config) is None
+            ):
                 previous, host = candidate
                 handoff = partial(
                     conversation_store.handoff_archived_host,

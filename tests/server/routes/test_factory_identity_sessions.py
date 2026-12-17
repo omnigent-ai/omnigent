@@ -5679,6 +5679,8 @@ async def test_a_role_in_a_sandbox_project_launches_its_own_sandbox(
     "state",
     [
         "healthy",
+        "stop_on_archive",
+        "stop_when_archived",
         "factory-off",
         "adoption-timeout",
         "split-db",
@@ -5751,13 +5753,15 @@ async def test_restart_stopped_role_sandbox(
         _registering_host(hosts)(invocation)
 
     launcher = FakeSandboxLauncher(on_host_start=register, can_resume=True)
+    if state != "stop_when_archived":
+        monkeypatch.setattr(launcher, "stop_when_archived", None)
     app.state.sandbox_config = ManagedSandboxDeployment.single(
         ManagedSandboxConfig(
             "https://sandbox.example.test",
             lambda: launcher,
             3600,
             provider="modal",
-            stop_on_archive=True,
+            stop_on_archive=state in {"stop_on_archive", "undo", "undo-grace"},
         )
     )
     project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
@@ -5846,7 +5850,14 @@ async def test_restart_stopped_role_sandbox(
         monkeypatch.setattr(
             managed_hosts, "terminate_managed_host", AsyncMock(side_effect=RuntimeError)
         )
-    if state in {"offline", "release-fails", "release-raises", "cancel-release", "late-turn"}:
+    if state in {
+        "offline",
+        "stop_when_archived",
+        "release-fails",
+        "release-raises",
+        "cancel-release",
+        "late-turn",
+    }:
         hosts.set_offline(old.host_id)
     handoff = Mock(wraps=store.handoff_archived_host)
     monkeypatch.setattr(store, "handoff_archived_host", handoff)
@@ -6064,6 +6075,8 @@ async def test_restart_stopped_role_sandbox(
             assert store.get_conversation(old.id).host_id is None
             assert new.labels.get(STARTUP_LABEL) != "failed"
             return
+        if state in {"stop_on_archive", "stop_when_archived"}:
+            assert hosts.get_host(new.host_id).sandbox_id == "sb-fake-2"
         if state == "missing-time":
             assert not [record for record in caplog.records if record.exc_info]
             store.set_labels(old.id, {ARCHIVED_AT_LABEL_KEY: "unknown"})

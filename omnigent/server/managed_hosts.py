@@ -5632,6 +5632,21 @@ async def _sandbox_has_other_users(
     return row is None or row.archived is not True
 
 
+def archive_stop_policy(
+    host: Host, config: ManagedSandboxDeployment
+) -> tuple[SandboxHostLauncher, bool, Callable[..., bool] | None] | None:
+    """Return the launcher, setting and optional hook when archive may stop this sandbox."""
+    launcher = _launcher_for_teardown(host, config)
+    if launcher is None or not launcher.capabilities.resume_stopped:
+        return None
+    configured = config.recorded(host.sandbox_provider).stop_on_archive
+    # Only archive runs the hook. A restart must allow for either outcome.
+    decide = getattr(launcher, "stop_when_archived", None)
+    if not configured and decide is None:
+        return None
+    return launcher, configured, decide
+
+
 async def stop_archived_session_sandbox(
     conv: Conversation,
     host_store: HostStore,
@@ -5682,15 +5697,13 @@ async def stop_archived_session_sandbox(
         host = await asyncio.to_thread(host_store.get_host, conv.host_id)
         if host is None or host.sandbox_id is None:
             return False
-        launcher = _launcher_for_teardown(host, config)
-        if launcher is None or not launcher.capabilities.resume_stopped:
+        policy = archive_stop_policy(host, config)
+        if policy is None:
             return False
+        launcher, configured, decide = policy
         set_session_id = getattr(launcher, "set_session_id", None)
         if set_session_id is not None:
             set_session_id(conv.id)
-        configured = config.recorded(host.sandbox_provider).stop_on_archive
-        # getattr: embedding deployments may inject duck-typed launchers.
-        decide = getattr(launcher, "stop_when_archived", None)
         wanted = (
             configured
             if decide is None
