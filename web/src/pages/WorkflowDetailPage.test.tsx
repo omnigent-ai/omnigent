@@ -29,7 +29,7 @@ import type * as IdentityModule from "@/lib/identity";
 import type * as RoutingModule from "@/lib/routing";
 import { sessionJournalKey, type JournalEntry, type StepProgress } from "@/lib/sessionJournal";
 import { ApiError, getSession, sendUserMessage } from "@/lib/sessionsApi";
-import { stopPlanMessage, taskActionMessage } from "@/lib/workflow";
+import { stepCommentMessage, stopPlanMessage, taskActionMessage } from "@/lib/workflow";
 import type * as SessionsApi from "@/lib/sessionsApi";
 import { useChatStore } from "@/store/chatStore";
 import { conversationRegistry } from "@/store/conversationRegistry";
@@ -79,16 +79,22 @@ vi.mock("@/lib/identity", async (importOriginal) => ({
 vi.mock("@/components/workflows/WorkflowPlanningChat", () => ({
   WorkflowPlanningChat: ({
     workflow,
+    comments = [],
     onClose,
     expanded,
     onExpandedChange,
   }: {
     workflow: WorkflowDetail;
+    comments?: readonly { text: string }[];
     onClose: () => void;
     expanded?: boolean;
     onExpandedChange?: (expanded: boolean) => void;
   }) => (
-    <div data-testid="planning-chat" data-session={workflow.planning_session_id}>
+    <div
+      data-testid="planning-chat"
+      data-session={workflow.planning_session_id}
+      data-comments={JSON.stringify(comments.map((comment) => comment.text))}
+    >
       {onExpandedChange && (
         <button type="button" onClick={() => onExpandedChange(!expanded)}>
           {expanded ? "Collapse planning chat" : "Expand planning chat"}
@@ -115,11 +121,25 @@ vi.mock("@/lib/sessionsApi", async (importOriginal) => {
 vi.mock("@/hooks/useNow", () => ({ useNow: () => new Date("2026-11-12T18:00:00Z") }));
 vi.mock("@/lib/CapabilitiesContext", () => ({ useServerInfo: vi.fn(() => "loading") }));
 vi.mock("@/components/ui/toast", () => ({ showToast: vi.fn() }));
-// The graph has its own tests; here it lists the steps it was given, and the
-// full-screen view where each stands.
+// The graph has its own tests; here it lists the steps it was given, a button
+// per step when they open, and the full-screen view where each stands.
 vi.mock("@/components/workflows/WorkflowStepsGraph", () => ({
-  WorkflowStepsGraph: ({ steps }: { steps: WorkflowStep[] }) => (
-    <div data-testid="workflow-steps-graph">{steps.map((step) => step.name).join(", ")}</div>
+  WorkflowStepsGraph: ({
+    steps,
+    onStepClick,
+  }: {
+    steps: WorkflowStep[];
+    onStepClick?: (stepId: string) => void;
+  }) => (
+    <>
+      <div data-testid="workflow-steps-graph">{steps.map((step) => step.name).join(", ")}</div>
+      {onStepClick &&
+        steps.map((step) => (
+          <button key={step.id} type="button" onClick={() => onStepClick(step.id)}>
+            {`Open step: ${step.name}`}
+          </button>
+        ))}
+    </>
   ),
   WorkflowGraphOverlay: (props: {
     title: string;
@@ -1267,6 +1287,419 @@ describe("WorkflowDetailPage", () => {
     });
   });
 
+  describe("a step opened from the graph", () => {
+    const PLANNER = "e".repeat(32);
+    const journalOf = (entries: JournalEntry[]) => ({
+      entries,
+      isLoading: false,
+      error: null,
+      hasOlder: false,
+      loadingOlder: false,
+      loadOlder: vi.fn(),
+      retry: vi.fn(),
+    });
+    const planEntry = (id: string, position: number, steps: WorkflowStep[]): JournalEntry => ({
+      id,
+      position,
+      created_at: 50,
+      scheduled_task_run_id: null,
+      step: null,
+      author: { type: "agent" },
+      kind: "plan",
+      content: { steps, description: WORKFLOW.description },
+    });
+    // Stands in for the server's PATCH. A stale expected_description keeps the description and
+    // its source, and a description written without a source clears it. Each entry of
+    // `elsewhere` is a write another client makes just before the next PATCH.
+    const serveWorkflow = (initial: WorkflowDetail, elsewhere: Partial<WorkflowDetail>[] = []) => {
+      let stored = initial;
+      const patches: unknown[] = [];
+      vi.mocked(authenticatedFetch).mockImplementation(async (_path, options) => {
+        if (options?.method === "PATCH") {
+          const body = JSON.parse(String(options.body));
+          patches.push(body);
+          const concurrent = elsewhere.shift();
+          if (concurrent?.description !== undefined) {
+            stored = { ...stored, description_source: null };
+          }
+          stored = { ...stored, ...concurrent };
+          const describes =
+            body.description !== undefined &&
+            (body.expected_description === undefined ||
+              body.expected_description === stored.description);
+          stored = {
+            ...stored,
+            steps: body.steps ?? stored.steps,
+            description: describes ? body.description : stored.description,
+            description_source: describes
+              ? (body.description_source ?? null)
+              : stored.description_source,
+            updated_at: stored.updated_at! + 100,
+          };
+        }
+        return new Response(JSON.stringify(stored));
+      });
+      return {
+        patches,
+        stored: () => stored,
+        writeElsewhere: (write: Partial<WorkflowDetail>) => {
+          stored = { ...stored, ...write };
+        },
+      };
+    };
+    const savedWithPlanner: WorkflowDetail = {
+      ...WORKFLOW,
+      planning_session_id: PLANNER,
+      description_source: null,
+      updated_at: 100,
+    };
+    const stepDialog = () => screen.getByTestId("workflow-step-dialog");
+    const editStepName = async (from: string, to: string) => {
+      fireEvent.click(await screen.findByRole("button", { name: `Open step: ${from}` }));
+      fireEvent.change(within(stepDialog()).getByLabelText("Name"), { target: { value: to } });
+      fireEvent.click(within(stepDialog()).getByRole("button", { name: "Save step" }));
+      await waitFor(() => expect(screen.queryByTestId("workflow-step-dialog")).toBeNull());
+    };
+    const commentOn = (name: string, comment: string) => {
+      fireEvent.click(screen.getByRole("button", { name: `Open step: ${name}` }));
+      fireEvent.mouseDown(within(stepDialog()).getByRole("tab", { name: "Comment" }));
+      fireEvent.change(within(stepDialog()).getByLabelText("What should change?"), {
+        target: { value: comment },
+      });
+      fireEvent.click(within(stepDialog()).getByRole("button", { name: "Send to planning chat" }));
+    };
+
+    it("saves one step's edit and sets the planning chat's matching proposal aside", async () => {
+      const actual = await vi.importActual<typeof WorkflowHooks>("@/hooks/useWorkflow");
+      vi.mocked(useWorkflow).mockImplementation(actual.useWorkflow);
+      mockRuns([]);
+      const { patches } = serveWorkflow(savedWithPlanner);
+      vi.mocked(useSessionJournal).mockReturnValue(
+        journalOf([planEntry("proposal", 1, WORKFLOW.steps)]),
+      );
+      renderPage();
+
+      fireEvent.click(await screen.findByRole("button", { name: "Open step: Fix the test" }));
+      expect(within(stepDialog()).getByText("Step 2 of 2")).toBeInTheDocument();
+      const save = within(stepDialog()).getByRole("button", { name: "Save step" });
+      expect(save).toBeDisabled();
+      fireEvent.change(within(stepDialog()).getByLabelText("Name"), {
+        target: { value: "  Fix the flaky test " },
+      });
+      fireEvent.change(within(stepDialog()).getByLabelText("Description"), {
+        target: { value: "Rerun it three times, then fix it." },
+      });
+      fireEvent.click(save);
+
+      await waitFor(() => expect(screen.queryByTestId("workflow-step-dialog")).toBeNull());
+      // Only that step changes; the description is kept over the proposal the edit replaces.
+      expect(patches).toEqual([
+        {
+          steps: [
+            WORKFLOW.steps[0],
+            {
+              id: "fix",
+              name: "Fix the flaky test",
+              goal: "Rerun it three times, then fix it.",
+              depends_on: ["explore"],
+            },
+          ],
+          description: WORKFLOW.description,
+          expected_description: WORKFLOW.description,
+          description_source: "proposal",
+        },
+      ]);
+      expect(showToast).toHaveBeenCalledWith("Step saved");
+      // The older proposal doesn't come back as unsaved changes that would undo the edit.
+      await waitFor(() =>
+        expect(screen.getByTestId("workflow-steps-graph")).toHaveTextContent(
+          "Explore the failures, Fix the flaky test",
+        ),
+      );
+      expect(screen.getByRole("status")).toHaveTextContent("Saved plan");
+      expect(screen.queryByRole("button", { name: "Save plan" })).toBeNull();
+      expect(screen.getByTestId("workflow-detail-run")).toBeEnabled();
+
+      // A hand edit of the description keeps the proposal set aside.
+      fireEvent.click(screen.getByRole("button", { name: "Edit description" }));
+      fireEvent.change(screen.getByRole("textbox", { name: "Workflow description" }), {
+        target: { value: "Rerun the suite, one test at a time" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await waitFor(() =>
+        expect(screen.getByTestId("workflow-detail-description")).toHaveTextContent(
+          "Rerun the suite, one test at a time",
+        ),
+      );
+      expect(patches.at(-1)).toEqual({
+        description: "Rerun the suite, one test at a time",
+        description_source: "proposal",
+      });
+      expect(screen.getByTestId("workflow-steps-graph")).toHaveTextContent("Fix the flaky test");
+      expect(screen.getByRole("status")).toHaveTextContent("Saved plan");
+    });
+
+    it.each([
+      { descriptions: ["Changed elsewhere"], setAside: true },
+      { descriptions: ["Changed elsewhere", "Changed again"], setAside: false },
+    ])(
+      "keeps edits made elsewhere meanwhile (proposal set aside: $setAside)",
+      async ({ descriptions, setAside }) => {
+        const actual = await vi.importActual<typeof WorkflowHooks>("@/hooks/useWorkflow");
+        vi.mocked(useWorkflow).mockImplementation(actual.useWorkflow);
+        mockRuns([]);
+        const renamed = { ...WORKFLOW.steps[0]!, name: "Explore the flakes" };
+        const server = serveWorkflow(
+          savedWithPlanner,
+          descriptions.map((description) => ({ description })),
+        );
+        vi.mocked(useSessionJournal).mockReturnValue(
+          journalOf([planEntry("proposal", 1, WORKFLOW.steps)]),
+        );
+        renderPage();
+        await screen.findByRole("button", { name: "Open step: Fix the test" });
+        // Another tab renames step 1 after this page loaded.
+        server.writeElsewhere({ steps: [renamed, WORKFLOW.steps[1]!] });
+        await editStepName("Fix the test", "Fix the flaky test");
+
+        const edited = [renamed, { ...WORKFLOW.steps[1]!, name: "Fix the flaky test" }];
+        expect(server.patches[0]).toMatchObject({ steps: edited });
+        // The proposal is then set aside over the newer description, without resending steps.
+        expect(server.patches[1]).toEqual({
+          description: "Changed elsewhere",
+          expected_description: "Changed elsewhere",
+          description_source: "proposal",
+        });
+        expect(server.patches).toHaveLength(2);
+        expect(server.stored().steps).toEqual(edited);
+        await waitFor(() =>
+          expect(screen.getByTestId("workflow-detail-description")).toHaveTextContent(
+            descriptions.at(-1)!,
+          ),
+        );
+        if (setAside) {
+          expect(showToast).toHaveBeenCalledWith("Step saved");
+          expect(screen.getByTestId("workflow-steps-graph")).toHaveTextContent(
+            "Explore the flakes, Fix the flaky test",
+          );
+          expect(screen.getByRole("status")).toHaveTextContent("Saved plan");
+        } else {
+          expect(showToast).toHaveBeenCalledWith(
+            expect.stringContaining("Saving it would undo this edit."),
+          );
+          expect(screen.getByRole("status")).toHaveTextContent("Unsaved changes");
+        }
+      },
+    );
+
+    it("refuses to save a step that was changed elsewhere since it opened", async () => {
+      const actual = await vi.importActual<typeof WorkflowHooks>("@/hooks/useWorkflow");
+      vi.mocked(useWorkflow).mockImplementation(actual.useWorkflow);
+      mockRuns([]);
+      const server = serveWorkflow({ ...WORKFLOW, description_source: null, updated_at: 100 });
+      renderPage();
+      fireEvent.click(await screen.findByRole("button", { name: "Open step: Fix the test" }));
+      server.writeElsewhere({
+        steps: [WORKFLOW.steps[0]!, { ...WORKFLOW.steps[1]!, goal: "Theirs" }],
+      });
+      fireEvent.change(within(stepDialog()).getByLabelText("Name"), {
+        target: { value: "Fix the flaky test" },
+      });
+      fireEvent.click(within(stepDialog()).getByRole("button", { name: "Save step" }));
+      expect(await within(stepDialog()).findByRole("alert")).toHaveTextContent(
+        "This step was changed elsewhere.",
+      );
+      expect(server.patches).toEqual([]);
+      expect(within(stepDialog()).getByLabelText("Name")).toHaveValue("Fix the flaky test");
+    });
+
+    it.each(["session", "journal"] as const)(
+      "keeps a step's edit off while the planning chat's %s can't be read",
+      (failing) => {
+        mockWorkflow({ data: savedWithPlanner });
+        mockRuns([]);
+        if (failing === "session") {
+          vi.mocked(useSession).mockReturnValue({
+            session: null,
+            isLoading: false,
+            error: new ApiError("Try again", 500, null),
+          });
+        } else {
+          vi.mocked(useSessionJournal).mockReturnValue({
+            ...journalOf([]),
+            error: new Error("Try again"),
+          });
+        }
+        const { rerender } = renderPage();
+        fireEvent.click(screen.getByRole("button", { name: "Open step: Fix the test" }));
+        fireEvent.mouseDown(within(stepDialog()).getByRole("tab", { name: "Edit" }));
+        expect(
+          within(stepDialog()).getByText(/Couldn’t load the planning chat’s proposal/),
+        ).toBeVisible();
+        expect(within(stepDialog()).getByLabelText("Name")).toBeDisabled();
+
+        // Once it's read, the step can be edited, and its save sets that proposal aside.
+        vi.mocked(useSession).mockImplementation((id) => ({
+          session: id ? ({ id, archived: false, labels: {} } as Session) : null,
+          isLoading: false,
+          error: null,
+        }));
+        vi.mocked(useSessionJournal).mockReturnValue(
+          journalOf([planEntry("proposal", 1, WORKFLOW.steps)]),
+        );
+        rerender(<WorkflowDetailPage />);
+        expect(within(stepDialog()).getByLabelText("Name")).toBeEnabled();
+      },
+    );
+
+    it("leaves a step's edit to the planning chat on a server that can't set its proposal aside", () => {
+      // Such a server omits description_source.
+      const { description_source: _omitted, ...older } = { ...WORKFLOW, description_source: null };
+      mockWorkflow({ data: { ...older, planning_session_id: PLANNER } });
+      mockRuns([]);
+      vi.mocked(useSessionJournal).mockReturnValue(
+        journalOf([planEntry("proposal", 1, WORKFLOW.steps)]),
+      );
+      renderPage();
+      fireEvent.click(screen.getByRole("button", { name: "Open step: Fix the test" }));
+      fireEvent.mouseDown(within(stepDialog()).getByRole("tab", { name: "Edit" }));
+      expect(within(stepDialog()).getByText(/needs a newer server/)).toBeVisible();
+      expect(within(stepDialog()).getByLabelText("Name")).toBeDisabled();
+    });
+
+    it("keeps the editor open with the error when a step's save fails", async () => {
+      const actual = await vi.importActual<typeof WorkflowHooks>("@/hooks/useWorkflow");
+      vi.mocked(useWorkflow).mockImplementation(actual.useWorkflow);
+      mockRuns([]);
+      vi.mocked(authenticatedFetch).mockImplementation(async (_path, options) =>
+        options?.method === "PATCH"
+          ? new Response(
+              JSON.stringify({ error: { message: "Try again", type: "server_error" } }),
+              { status: 500 },
+            )
+          : new Response(JSON.stringify(WORKFLOW)),
+      );
+      renderPage();
+
+      fireEvent.click(
+        await screen.findByRole("button", { name: "Open step: Explore the failures" }),
+      );
+      fireEvent.change(within(stepDialog()).getByLabelText("Name"), {
+        target: { value: "Explore" },
+      });
+      fireEvent.click(within(stepDialog()).getByRole("button", { name: "Save step" }));
+      expect(await within(stepDialog()).findByRole("alert")).toHaveTextContent(
+        "Couldn’t save the step.",
+      );
+      expect(within(stepDialog()).getByLabelText("Name")).toHaveValue("Explore");
+      expect(screen.queryByText(/Couldn’t save the plan/)).toBeNull();
+    });
+
+    it("queues step comments for the planning chat in order, until it closes", () => {
+      mockWorkflow({ data: { ...WORKFLOW, planning_session_id: PLANNER } });
+      mockRuns([]);
+      renderPage();
+      expect(screen.queryByTestId("planning-chat")).toBeNull();
+
+      fireEvent.click(screen.getByRole("button", { name: "Open step: Fix the test" }));
+      fireEvent.mouseDown(within(stepDialog()).getByRole("tab", { name: "Comment" }));
+      const send = within(stepDialog()).getByRole("button", { name: "Send to planning chat" });
+      expect(send).toBeDisabled();
+      fireEvent.change(within(stepDialog()).getByLabelText("What should change?"), {
+        target: { value: " Rerun the test three times first. " },
+      });
+      fireEvent.click(send);
+      expect(screen.queryByTestId("workflow-step-dialog")).toBeNull();
+      commentOn("Explore the failures", "Include last week's runs");
+
+      const chat = screen.getByTestId("planning-chat");
+      expect(chat).toHaveAttribute("data-session", PLANNER);
+      expect(JSON.parse(chat.dataset.comments!)).toEqual([
+        stepCommentMessage({
+          step: { id: "fix", name: "Fix the test" },
+          number: 2,
+          comment: "Rerun the test three times first.",
+          revises: "saved",
+        }),
+        stepCommentMessage({
+          step: { id: "explore", name: "Explore the failures" },
+          number: 1,
+          comment: "Include last week's runs",
+          revises: "saved",
+        }),
+      ]);
+      // Closing the chat drops them, so reopening it starts fresh.
+      fireEvent.click(screen.getByRole("button", { name: "Close planning chat" }));
+      fireEvent.click(screen.getByRole("button", { name: "Edit plan with agent" }));
+      expect(screen.getByTestId("planning-chat")).toHaveAttribute("data-comments", "[]");
+    });
+
+    it("only takes comments on an unsaved proposal's steps", () => {
+      const proposed = [
+        ...WORKFLOW.steps,
+        { id: "report", name: "Report", goal: null, depends_on: [] },
+      ];
+      mockWorkflow({ data: { ...WORKFLOW, planning_session_id: PLANNER } });
+      mockRuns([]);
+      vi.mocked(useSessionJournal).mockReturnValue(journalOf([planEntry("next", 2, proposed)]));
+      renderPage();
+      expect(screen.getByRole("status")).toHaveTextContent("Unsaved changes");
+
+      fireEvent.click(screen.getByRole("button", { name: "Open step: Report" }));
+      expect(within(stepDialog()).getByText("Step 3 of 3")).toBeInTheDocument();
+      expect(within(stepDialog()).getByRole("tab", { name: "Comment" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
+      fireEvent.change(within(stepDialog()).getByLabelText("What should change?"), {
+        target: { value: "Post it to the team channel" },
+      });
+      fireEvent.click(within(stepDialog()).getByRole("button", { name: "Send to planning chat" }));
+      expect(screen.getByTestId("planning-chat").dataset.comments).toContain(
+        "Start from your latest proposal.",
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: "Open step: Report" }));
+      fireEvent.mouseDown(within(stepDialog()).getByRole("tab", { name: "Edit" }));
+      expect(
+        within(stepDialog()).getByText(/Save the proposed plan before editing a step/),
+      ).toBeInTheDocument();
+      expect(within(stepDialog()).getByLabelText("Name")).toBeDisabled();
+      expect(within(stepDialog()).getByRole("button", { name: "Save step" })).toBeDisabled();
+    });
+
+    it("waits for the proposal before editing, and keeps a step a new proposal drops", () => {
+      mockWorkflow({ data: { ...WORKFLOW, planning_session_id: PLANNER } });
+      mockRuns([]);
+      vi.mocked(useSessionJournal).mockReturnValue({ ...journalOf([]), isLoading: true });
+      const { rerender } = renderPage();
+
+      fireEvent.click(screen.getByRole("button", { name: "Open step: Fix the test" }));
+      fireEvent.mouseDown(within(stepDialog()).getByRole("tab", { name: "Edit" }));
+      expect(within(stepDialog()).getByText("Loading the planning chat’s proposal…")).toBeVisible();
+      expect(within(stepDialog()).getByLabelText("Name")).toBeDisabled();
+      fireEvent.mouseDown(within(stepDialog()).getByRole("tab", { name: "Comment" }));
+      fireEvent.change(within(stepDialog()).getByLabelText("What should change?"), {
+        target: { value: "Rerun it first" },
+      });
+
+      vi.mocked(useSessionJournal).mockReturnValue(
+        journalOf([planEntry("next", 2, [WORKFLOW.steps[0]!])]),
+      );
+      rerender(<WorkflowDetailPage />);
+      expect(screen.getByTestId("workflow-steps-graph")).not.toHaveTextContent("Fix the test");
+      // It keeps its place as opened.
+      expect(within(stepDialog()).getByText("Step 2 of 2")).toBeInTheDocument();
+      expect(within(stepDialog()).getByLabelText("What should change?")).toHaveValue(
+        "Rerun it first",
+      );
+      fireEvent.click(within(stepDialog()).getByRole("button", { name: "Send to planning chat" }));
+      expect(screen.getByTestId("planning-chat").dataset.comments).toContain(
+        'Comment on step 2, \\"Fix the test\\" (ID fix):',
+      );
+    });
+  });
+
   it("shows the workflow, its steps, and the sessions that ran it", () => {
     mockWorkflow({});
     mockRuns([
@@ -2337,6 +2770,8 @@ describe("WorkflowDetailPage", () => {
       expect(screen.getByTestId("workflow-detail-owner")).toHaveTextContent("Shared by Alice");
       expect(screen.getByTestId("workflow-detail-clone")).toBeEnabled();
       expect(screen.queryByRole("button", { name: "Edit description" })).toBeNull();
+      expect(screen.getByTestId("workflow-steps-graph")).toHaveTextContent("Explore the failures");
+      expect(screen.queryByRole("button", { name: /^Open step/ })).toBeNull();
       expect(screen.queryByTestId("workflow-detail-create-automation")).toBeNull();
       expect(screen.queryByTestId("workflow-automations-section")).toBeNull();
       // The planning chat is the owner's: it isn't loaded or offered.

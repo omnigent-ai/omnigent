@@ -18,6 +18,7 @@ import {
   parseSavedWorkflowMessage,
   savedWorkflowMessage,
   saveWorkflowMessage,
+  stepCommentMessage,
   stopPlanMessage,
   taskActionMessage,
   workflowMessage,
@@ -217,6 +218,57 @@ describe("editWorkflowPlanPrompt", () => {
       expect(prompt).toContain("A run works from the same goal, so keep those details.");
     },
   );
+
+  it.each([
+    {
+      plan: "a saved plan",
+      steps: workflow.steps,
+      start:
+        "Preserve steps I haven't asked to change, and iterate with me on my requested edits, starting with this one.",
+    },
+    {
+      plan: "no saved plan",
+      steps: [],
+      start:
+        "Draft a first proposal from this request, explain assumptions briefly, and iterate with me here.",
+    },
+  ])("starts from the user's first request on $plan", ({ steps, start }) => {
+    const prompt = editWorkflowPlanPrompt({ ...workflow, steps }, "  Rerun step 1 twice.  ");
+    expect(prompt.endsWith(`${start}\n\nRerun step 1 twice.`)).toBe(true);
+    expect(prompt.includes("Read the saved plan")).toBe(steps.length > 0);
+    expect(prompt).not.toContain("wait for my answer");
+    expect(prompt).not.toContain("Draft a useful first proposal now");
+  });
+});
+
+describe("stepCommentMessage", () => {
+  const step = { id: "fix", name: "Fix the test" };
+
+  it("names the step and asks to revise it from a freshly loaded saved plan", () => {
+    const message = stepCommentMessage({
+      step,
+      number: 2,
+      comment: "  Rerun the test three times first.\nThen fix it.  ",
+      revises: "saved",
+    });
+    expect(message.split("\n\n")).toEqual([
+      'Comment on step 2, "Fix the test" (ID fix):',
+      "Rerun the test three times first.\nThen fix it.",
+      expect.stringContaining("load it again with sys_workflow_load"),
+    ]);
+    expect(message).toContain("publish the revised plan with sys_journal_write_plan");
+  });
+
+  it("revises the agent's unsaved proposal without reloading the saved plan", () => {
+    const message = stepCommentMessage({
+      step,
+      number: 1,
+      comment: "Shorter",
+      revises: "proposal",
+    });
+    expect(message).toContain("Start from your latest proposal.");
+    expect(message).not.toContain("sys_workflow_load");
+  });
 });
 
 describe("parseSavedWorkflowMessage", () => {

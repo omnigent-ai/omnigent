@@ -164,13 +164,19 @@ export function createWorkflowPrompt(name: string, description: string): string 
   return `Use the ${SAVE_WORKFLOW_SKILL} skill to create a workflow named "${name.trim()}" from this description, without doing the work:\n\n${description.trim()}`;
 }
 
-/** The planning chat proposes a graph and its description; Save plan in the editor applies them. */
-export function editWorkflowPlanPrompt(workflow: {
-  id: string;
-  name: string;
-  description: string;
-  steps: readonly WorkflowStep[];
-}): string {
+/**
+ * The planning chat proposes a graph and its description; Save plan in the editor applies them.
+ * `firstRequest`, e.g. a {@link stepCommentMessage}, is the first edit; without one the agent asks.
+ */
+export function editWorkflowPlanPrompt(
+  workflow: {
+    id: string;
+    name: string;
+    description: string;
+    steps: readonly WorkflowStep[];
+  },
+  firstRequest?: string,
+): string {
   const hasSavedPlan = workflow.steps.length > 0;
   return [
     `Help me ${hasSavedPlan ? "edit" : "design"} the reusable workflow "${workflow.name}" (ID ${workflow.id}).`,
@@ -180,9 +186,48 @@ export function editWorkflowPlanPrompt(workflow: {
     "Write each step's goal for me first, in plain language and short Markdown bullets, as the save-workflow skill's Step descriptions section shows: **Inputs:** (what it reads and from where, such as a Slack channel, a PR or another MCP server), **What it does:** (a few bullets) and **Outputs:** (what it produces, such as a PR link or a report). Put the exact commands, paths and flags a run needs after them, under **Details:**. A run works from the same goal, so keep those details.",
     "Set description on every plan you publish. Keep the current description's wording: change only what the proposed steps make inaccurate, add only what a run needs that it leaves out, and repeat it unchanged when it still fits. I review a changed description before Save plan applies it.",
     "The workflow already exists. Do not call sys_workflow_save or create another workflow. I will use Save plan on the workflow page to apply the proposal.",
-    hasSavedPlan
-      ? "Read the saved plan and use it as the starting point. Ask what edits I want and wait for my answer before proposing or publishing changes. Preserve steps I haven't asked to change, and iterate with me on my requested edits."
-      : "Draft a useful first proposal now, explain assumptions briefly, and iterate with me here.",
+    planStart(hasSavedPlan, firstRequest?.trim()),
+  ].join("\n\n");
+}
+
+/** How the planning chat starts: from the saved plan or from scratch, with the user's first request if any. */
+function planStart(hasSavedPlan: boolean, firstRequest: string | undefined): string {
+  const readSaved = "Read the saved plan and use it as the starting point.";
+  const preserve =
+    "Preserve steps I haven't asked to change, and iterate with me on my requested edits";
+  if (firstRequest) {
+    const start = hasSavedPlan
+      ? `${readSaved} ${preserve}, starting with this one.`
+      : "Draft a first proposal from this request, explain assumptions briefly, and iterate with me here.";
+    return `${start}\n\n${firstRequest}`;
+  }
+  if (hasSavedPlan) {
+    return `${readSaved} Ask what edits I want and wait for my answer before proposing or publishing changes. ${preserve}.`;
+  }
+  return "Draft a useful first proposal now, explain assumptions briefly, and iterate with me here.";
+}
+
+/**
+ * The planning chat message asking the agent to revise step `number` for the user's comment.
+ * A comment on the saved plan has the agent reload it, since the page may have edited its steps.
+ */
+export function stepCommentMessage({
+  step,
+  number,
+  comment,
+  revises,
+}: {
+  step: Pick<WorkflowStep, "id" | "name">;
+  number: number;
+  comment: string;
+  revises: "saved" | "proposal";
+}): string {
+  return [
+    `Comment on step ${number}, "${step.name}" (ID ${step.id}):`,
+    comment.trim(),
+    revises === "saved"
+      ? "Start from the saved plan: load it again with sys_workflow_load, since I may have edited its steps on the workflow page. Revise this step to address my comment, change other steps only where it needs them, and publish the revised plan with sys_journal_write_plan."
+      : "Start from your latest proposal. Revise this step to address my comment, change other steps only where it needs them, and publish the revised plan with sys_journal_write_plan.",
   ].join("\n\n");
 }
 

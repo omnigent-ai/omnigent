@@ -19,10 +19,12 @@ vi.mock("@xyflow/react", () => ({
   ReactFlow: ({
     nodes,
     nodeTypes,
+    nodesFocusable = true,
     children,
   }: {
     nodes: { id: string; type: string; data: unknown }[];
     nodeTypes: Record<string, ComponentType<{ id: string; data: unknown }>>;
+    nodesFocusable?: boolean;
     children: ReactNode;
   }) => (
     <div data-testid="react-flow">
@@ -30,7 +32,12 @@ vi.mock("@xyflow/react", () => ({
         const Node = nodeTypes[node.type]!;
         // React Flow disables pointer events on read-only node wrappers.
         return (
-          <div key={node.id} style={{ pointerEvents: "none" }}>
+          <div
+            key={node.id}
+            data-testid="react-flow-node"
+            tabIndex={nodesFocusable ? 0 : undefined}
+            style={{ pointerEvents: "none" }}
+          >
             <Node id={node.id} data={node.data} />
           </div>
         );
@@ -196,6 +203,62 @@ describe("WorkflowStepsGraph", () => {
     await userEvent.hover(fix);
     expectMarkdownGoal(await screen.findByTestId("workflow-step-card"));
   });
+
+  it("opens a step on click or Enter only when given a way to open it", async () => {
+    const { rerender } = render(<WorkflowStepsGraph steps={STEPS} title="Triage flaky tests" />);
+    expect(screen.queryByRole("button", { name: /^Open step/ })).toBeNull();
+
+    const onStepClick = vi.fn();
+    rerender(
+      <WorkflowStepsGraph steps={STEPS} title="Triage flaky tests" onStepClick={onStepClick} />,
+    );
+    // Only the step itself takes focus, not React Flow's wrapper too.
+    for (const wrapper of screen.getAllByTestId("react-flow-node")) {
+      expect(wrapper).not.toHaveAttribute("tabindex");
+    }
+    await userEvent.click(screen.getByRole("button", { name: "Open step 2: Fix the test" }));
+    expect(onStepClick).toHaveBeenLastCalledWith("fix");
+    screen.getByRole("button", { name: "Open step 1: Explore the failures" }).focus();
+    await userEvent.keyboard("{Enter}");
+    expect(onStepClick).toHaveBeenLastCalledWith("explore");
+    expect(onStepClick).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps a step's card closed once it is opened, until the pointer comes back", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+      renderWithQueries(
+        <WorkflowStepsGraph steps={STEPS} title="Triage flaky tests" onStepClick={vi.fn()} />,
+      );
+      const fix = screen.getByRole("button", { name: "Open step 2: Fix the test" });
+      await user.hover(fix);
+      await user.click(fix);
+      act(() => vi.advanceTimersByTime(HOVER_CARD_OPEN_DELAY_MS * 2));
+      expect(screen.queryByTestId("workflow-step-card")).toBeNull();
+
+      await user.unhover(fix);
+      await user.hover(fix);
+      act(() => vi.advanceTimersByTime(HOVER_CARD_OPEN_DELAY_MS * 2));
+      expect(screen.getByTestId("workflow-step-card")).toHaveTextContent("Fix the test");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("leaves full screen to open a step clicked there", async () => {
+    const onStepClick = vi.fn();
+    render(
+      <WorkflowStepsGraph steps={STEPS} title="Triage flaky tests" onStepClick={onStepClick} />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "View fullscreen" }));
+    const overlay = screen.getByRole("dialog", { name: "Triage flaky tests" });
+    await userEvent.click(
+      within(overlay).getByRole("button", { name: "Open step 2: Fix the test" }),
+    );
+    expect(onStepClick).toHaveBeenCalledExactlyOnceWith("fix");
+    expect(screen.queryByTestId("workflow-graph-overlay")).toBeNull();
+  });
 });
 
 describe("WorkflowGraphOverlay", () => {
@@ -293,21 +356,26 @@ describe("WorkflowGraphOverlay", () => {
   it("offers each step's action in its ⋯ menu, and an open menu takes the first Escape", async () => {
     const onTaskAction = vi.fn();
     const onClose = vi.fn();
+    const onStepClick = vi.fn();
     render(
       <WorkflowGraphOverlay
         title="Triage flaky tests"
         steps={STEPS}
         progress={progress("done", "failed")}
         menuActionFor={(item) => taskMenuAction(item, onTaskAction, undefined)}
+        onStepClick={onStepClick}
         onClose={onClose}
       />,
     );
     const [explore, fix] = screen.getAllByTestId("workflow-step-node");
     // A done step has nothing to offer.
     expect(within(explore!).queryByTestId("workflow-step-node-menu")).toBeNull();
+    fireEvent.click(within(fix!).getByTestId("workflow-step-node-menu"));
     fireEvent.pointerDown(within(fix!).getByTestId("workflow-step-node-menu"), { button: 0 });
     fireEvent.click(screen.getByTestId("workflow-step-node-retry"));
     expect(onTaskAction).toHaveBeenCalledWith("retry", "Fix the test");
+    // Neither the menu's button nor its items open the step.
+    expect(onStepClick).not.toHaveBeenCalled();
 
     fireEvent.pointerDown(within(fix!).getByTestId("workflow-step-node-menu"), { button: 0 });
     const retry = await screen.findByTestId("workflow-step-node-retry");

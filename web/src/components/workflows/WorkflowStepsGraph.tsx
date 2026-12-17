@@ -1,4 +1,14 @@
-import { createContext, type ReactNode, useContext, useEffect, useMemo, useState } from "react";
+import {
+  createContext,
+  type FocusEvent as ReactFocusEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
+  type ReactNode,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+} from "react";
 import { createPortal } from "react-dom";
 import {
   Background,
@@ -66,10 +76,14 @@ export const HOVER_CARD_OPEN_DELAY_MS = 300;
 const NODE_MENU_BUTTON =
   "nodrag nopan -my-0.5 -mr-1.5 shrink-0 cursor-pointer rounded-md p-0.5 text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50";
 
-/** What the nodes show beyond their layout: in a run, where each step stands and its ⋯ action. */
+/**
+ * What the nodes show beyond their layout: in a run, where each step stands and its ⋯
+ * action; for a saved workflow its owner can change, what a click on a step opens.
+ */
 interface StepsGraphContextValue {
   /** How many steps the graph has, e.g. for "Task 2 of 5". */
   total: number;
+  openStep?: (stepId: string) => void;
   run?: {
     /** Each step's progress, by step ID. */
     progress: ReadonlyMap<string, StepProgress>;
@@ -83,7 +97,8 @@ const StepsGraphContext = createContext<StepsGraphContextValue>({ total: 0 });
 
 /**
  * A step's box. Hovering it shows a card with all of the step, as a task's
- * timeline segment does; in a run, its ⋯ menu offers the task's action.
+ * timeline segment does; in a run, its ⋯ menu offers the task's action. Given
+ * `openStep`, clicking it or pressing Enter opens the step.
  */
 function StepNode({ id, data }: NodeProps<Node<StepNodeData>>) {
   const graph = useContext(StepsGraphContext);
@@ -92,13 +107,22 @@ function StepNode({ id, data }: NodeProps<Node<StepNodeData>>) {
   const [cardOpen, setCardOpen] = useState(false);
   // The card steps aside while the node's menu is open.
   const [menuOpen, setMenuOpen] = useState(false);
+  // Once the step is opened, the card stays closed, including when focus returns from its
+  // dialog, until the pointer comes back or focus moves on.
+  const [cardSuppressed, setCardSuppressed] = useState(false);
   const goalPreview = data.goal ? markdownPreviewText(data.goal) : "";
+  const openStep = graph.openStep;
+  const open = () => {
+    setCardOpen(false);
+    setCardSuppressed(true);
+    openStep?.(id);
+  };
   return (
     <>
       <Handle type="target" position={Position.Top} className={HANDLE_CLASS} />
       <HoverCard
         open={cardOpen && !menuOpen}
-        onOpenChange={setCardOpen}
+        onOpenChange={(next) => setCardOpen(next && !cardSuppressed)}
         openDelay={HOVER_CARD_OPEN_DELAY_MS}
         closeDelay={100}
       >
@@ -107,10 +131,39 @@ function StepNode({ id, data }: NodeProps<Node<StepNodeData>>) {
             className={cn(
               "flex items-start gap-2 rounded-lg border bg-card px-3 py-2 shadow-sm transition-colors",
               NODE_TINT[data.state ?? "waiting"],
+              openStep &&
+                "cursor-pointer hover:border-foreground/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
             )}
             style={{ width: STEP_NODE_WIDTH, pointerEvents: "auto" }}
             data-testid="workflow-step-node"
             data-state={data.state}
+            {...(openStep && {
+              role: "button",
+              tabIndex: 0,
+              "aria-haspopup": "dialog" as const,
+              "aria-label": `Open step ${data.number}: ${data.name}`,
+              onClick: (event: ReactMouseEvent) => {
+                // The ⋯ menu's button and its items, portaled out, bubble here too.
+                const target = event.target;
+                if (!(target instanceof Element) || !event.currentTarget.contains(target)) return;
+                if (target.closest("button")) return;
+                open();
+              },
+              onPointerEnter: () => setCardSuppressed(false),
+              onBlur: (event: ReactFocusEvent) => {
+                const next = event.relatedTarget;
+                if (!(next instanceof Element && next.closest('[role="dialog"]'))) {
+                  setCardSuppressed(false);
+                }
+              },
+              onKeyDown: (event: ReactKeyboardEvent) => {
+                if (event.target !== event.currentTarget) return;
+                if (event.key === "Enter" || event.key === " ") {
+                  event.preventDefault();
+                  open();
+                }
+              },
+            })}
           >
             <StepGlyph state={data.state ?? "waiting"} number={data.number} />
             <div className="min-w-0 flex-1 wrap-anywhere">
@@ -187,11 +240,13 @@ function StepsFlow({
   progress,
   full = false,
   menuActionFor,
+  onStepClick,
 }: {
   steps: readonly WorkflowStep[];
   progress?: readonly StepProgress[];
   full?: boolean;
   menuActionFor?: (item: StepProgress) => TaskMenuAction | undefined;
+  onStepClick?: (stepId: string) => void;
 }) {
   const { nodes, edges, pending } = useMemo(() => {
     if (!progress) return { ...layoutWorkflowSteps(steps), pending: undefined };
@@ -226,6 +281,7 @@ function StepsFlow({
   const graph = useMemo<StepsGraphContextValue>(
     () => ({
       total: steps.length,
+      openStep: onStepClick,
       run:
         progress && pending
           ? {
@@ -235,7 +291,7 @@ function StepsFlow({
             }
           : undefined,
     }),
-    [steps, progress, pending, menuActionFor],
+    [steps, progress, pending, menuActionFor, onStepClick],
   );
   return (
     <StepsGraphContext.Provider value={graph}>
@@ -253,6 +309,8 @@ function StepsFlow({
         nodesDraggable={false}
         nodesConnectable={false}
         elementsSelectable={false}
+        // Each step is its own tab stop when it opens; React Flow's wrapper would add a second.
+        nodesFocusable={!onStepClick}
         proOptions={{ hideAttribution: true }}
         minZoom={0.2}
         maxZoom={2}
@@ -276,6 +334,7 @@ export function WorkflowGraphOverlay({
   steps,
   progress,
   menuActionFor,
+  onStepClick,
   onClose,
 }: {
   title: string;
@@ -285,6 +344,8 @@ export function WorkflowGraphOverlay({
   progress?: readonly StepProgress[];
   /** What a step's ⋯ menu offers in the run, as its task's row does. */
   menuActionFor?: (item: StepProgress) => TaskMenuAction | undefined;
+  /** What a click on a step opens; steps aren't clickable without it. */
+  onStepClick?: (stepId: string) => void;
   onClose: () => void;
 }) {
   useMarkFullscreenOverlayOpen(true);
@@ -328,7 +389,13 @@ export function WorkflowGraphOverlay({
         </Button>
       </div>
       <div className="relative mx-6 mb-6 min-h-0 flex-1 overflow-hidden rounded-xl border border-border bg-card">
-        <StepsFlow steps={steps} progress={progress} menuActionFor={menuActionFor} full />
+        <StepsFlow
+          steps={steps}
+          progress={progress}
+          menuActionFor={menuActionFor}
+          onStepClick={onStepClick}
+          full
+        />
         {progress && (
           <div className="absolute bottom-3 left-3 z-10 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-md border bg-card/90 px-2.5 py-1.5 text-xs text-muted-foreground shadow-sm backdrop-blur">
             {LEGEND.map((state) => (
@@ -346,19 +413,29 @@ export function WorkflowGraphOverlay({
 }
 
 /**
- * A saved workflow's steps as a read-only graph, top to bottom by dependency.
- * Drag to pan; the corner buttons zoom, and "View fullscreen" opens it over
- * the whole window. Scrolling over it scrolls the page.
+ * A saved workflow's steps as a graph, top to bottom by dependency. Drag to
+ * pan; the corner buttons zoom, and "View fullscreen" opens it over the whole
+ * window. Scrolling over it scrolls the page. Given `onStepClick`, clicking a
+ * step opens it, leaving the full-screen view first.
  */
 export function WorkflowStepsGraph({
   steps,
   title,
+  onStepClick,
 }: {
   steps: readonly WorkflowStep[];
   /** The full-screen view's title, e.g. the workflow's name. */
   title: string;
+  /** What a click on a step opens, e.g. its editor; read-only without it. */
+  onStepClick?: (stepId: string) => void;
 }) {
   const [fullscreen, setFullscreen] = useState(false);
+  const openFromFullscreen =
+    onStepClick &&
+    ((stepId: string) => {
+      setFullscreen(false);
+      onStepClick(stepId);
+    });
   const { height: stepsHeight } = useMemo(() => layoutWorkflowSteps(steps), [steps]);
   // Full size when it fits, with room for fitView's margin; past the cap it zooms out.
   const height = Math.ceil(stepsHeight * (1 + FIT_PADDING)) + 32;
@@ -368,7 +445,7 @@ export function WorkflowStepsGraph({
       style={{ height, minHeight: MIN_HEIGHT, maxHeight: MAX_HEIGHT }}
       data-testid="workflow-steps-graph"
     >
-      <StepsFlow steps={steps} />
+      <StepsFlow steps={steps} onStepClick={onStepClick} />
       <div className="absolute top-2 right-2 z-10 flex items-center rounded-md border border-sidebar bg-sidebar/80 px-1.5 py-1 supports-[backdrop-filter]:bg-sidebar/70 supports-[backdrop-filter]:backdrop-blur">
         <Button
           aria-label="View fullscreen"
@@ -383,7 +460,12 @@ export function WorkflowStepsGraph({
         </Button>
       </div>
       {fullscreen && (
-        <WorkflowGraphOverlay title={title} steps={steps} onClose={() => setFullscreen(false)} />
+        <WorkflowGraphOverlay
+          title={title}
+          steps={steps}
+          onStepClick={openFromFullscreen}
+          onClose={() => setFullscreen(false)}
+        />
       )}
     </div>
   );

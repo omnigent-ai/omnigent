@@ -1,5 +1,7 @@
 """Workflow menu actions through the built SPA and real server."""
 
+import json
+from typing import Any
 from uuid import uuid4
 
 import httpx
@@ -10,6 +12,39 @@ from tests._helpers.polling import poll_until
 from tests.e2e_ui.conftest import configure_mock_llm
 
 pytestmark = pytest.mark.min_server_version("0.23.0")
+
+_STEPS = [
+    {"id": "review", "name": "Review changes", "goal": "Find bugs", "depends_on": []},
+    {
+        "id": "summarize",
+        "name": "Write summary",
+        "goal": "Summarize findings",
+        "depends_on": ["review"],
+    },
+]
+
+
+def _saved_workflow(client: httpx.Client, planning_session_id: str) -> dict[str, Any]:
+    """Save a two-step workflow whose planning chat is the runner-bound session."""
+    response = client.post(
+        "/v1/workflows",
+        json={
+            "name": f"Review changes {uuid4().hex[:8]}",
+            "description": "Review open changes and write a summary.",
+            "steps": _STEPS,
+        },
+    )
+    response.raise_for_status()
+    workflow_id = response.json()["id"]
+    response = client.patch(
+        f"/v1/workflows/{workflow_id}",
+        json={"planning_session_id": planning_session_id},
+    )
+    if response.is_error:
+        # The caller deletes only the workflow this returns.
+        client.delete(f"/v1/workflows/{workflow_id}")
+    response.raise_for_status()
+    return response.json()
 
 
 @pytest.mark.parametrize("draft", [False, True], ids=["saved-plan", "draft"])
@@ -198,3 +233,126 @@ def test_planning_chat_queues_follow_ups_while_running(
             httpx.post(f"{mock_llm_server_url}/gate/release", params={"gate": gate}, timeout=5.0)
             if workflow_id is not None:
                 client.delete(f"/v1/workflows/{workflow_id}")
+
+
+def test_edit_one_workflow_step(
+    request: pytest.FixtureRequest, seeded_session: tuple[str, str]
+) -> None:
+    """Clicking a step opens its editor, which saves that step alone."""
+    base_url, planning_session_id = seeded_session
+    with httpx.Client(base_url=base_url, timeout=10.0) as client:
+        workflow = _saved_workflow(client, planning_session_id)
+        try:
+            page: Page = request.getfixturevalue("page")
+            page.goto(f"{base_url}/workflows/{workflow['id']}")
+            step = page.get_by_role("button", name="Open step 2: Write summary", exact=True)
+            step.hover()
+            expect(page.get_by_test_id("workflow-step-card")).to_contain_text("Summarize findings")
+            step.click()
+
+            dialog = page.get_by_test_id("workflow-step-dialog")
+            expect(dialog.get_by_text("Step 2 of 2", exact=True)).to_be_visible()
+            dialog.get_by_label("Name", exact=True).fill("Write a short summary")
+            dialog.get_by_label("Description", exact=True).fill(
+                "Summarize the findings in five bullet points."
+            )
+            with page.expect_response(
+                lambda response: (
+                    response.url == f"{base_url}/v1/workflows/{workflow['id']}"
+                    and response.request.method == "PATCH"
+                )
+            ) as saved:
+                dialog.get_by_role("button", name="Save step", exact=True).click()
+            assert saved.value.ok, saved.value.text()
+            expect(dialog).to_be_hidden()
+            expect(page.get_by_text("Step saved", exact=True)).to_be_visible()
+            edited = page.get_by_test_id("workflow-step-node").nth(1)
+            expect(edited).to_contain_text("Write a short summary")
+            expect(page.get_by_text("Saved plan", exact=True)).to_be_visible()
+            edited.hover()
+            expect(page.get_by_test_id("workflow-step-card")).to_contain_text(
+                "Summarize the findings in five bullet points."
+            )
+
+            stored = client.get(f"/v1/workflows/{workflow['id']}").json()
+            assert stored["steps"] == [
+                _STEPS[0],
+                {
+                    **_STEPS[1],
+                    "name": "Write a short summary",
+                    "goal": "Summarize the findings in five bullet points.",
+                },
+            ]
+            assert stored["description"] == workflow["description"]
+        finally:
+            client.delete(f"/v1/workflows/{workflow['id']}")
+
+
+def test_comment_on_a_workflow_step(
+    request: pytest.FixtureRequest,
+    seeded_session: tuple[str, str],
+    mock_llm_server_url: str,
+) -> None:
+    """A step's comment goes to the planning chat, whose revision the user saves."""
+    base_url, planning_session_id = seeded_session
+    marker = f"step-comment-{uuid4().hex[:8]}"
+    revised = {
+        **_STEPS[0],
+        "name": "Review changes and their tests",
+        "goal": "Find bugs, and check that each change has a test",
+    }
+    reply = "I revised step 1 to also check each change's tests. Review it and save the plan."
+    plan = {"name": "Review changes", "steps": [revised, _STEPS[1]]}
+    configure_mock_llm(
+        mock_llm_server_url,
+        [
+            {
+                "tool_calls": [
+                    {
+                        "call_id": "call_step_comment_plan",
+                        "name": "sys_journal_write_plan",
+                        "arguments": json.dumps(plan),
+                    }
+                ]
+            },
+            {"text": reply},
+        ],
+        match=marker,
+    )
+    with httpx.Client(base_url=base_url, timeout=10.0) as client:
+        workflow = _saved_workflow(client, planning_session_id)
+        try:
+            page: Page = request.getfixturevalue("page")
+            page.add_init_script(
+                "localStorage.setItem('omnigent:background-session-titles', 'off');"
+            )
+            page.goto(f"{base_url}/workflows/{workflow['id']}")
+            page.get_by_role("button", name="Open step 1: Review changes", exact=True).click()
+
+            dialog = page.get_by_test_id("workflow-step-dialog")
+            dialog.get_by_role("tab", name="Comment", exact=True).click()
+            dialog.get_by_label("What should change?").fill(
+                f"Also check that each change has a test. ({marker})"
+            )
+            dialog.get_by_role("button", name="Send to planning chat", exact=True).click()
+            expect(dialog).to_be_hidden()
+
+            planner = page.get_by_test_id("workflow-planning-chat")
+            expect(
+                planner.locator('[data-testid="message-bubble"][data-role="user"]').filter(
+                    has_text='Comment on step 1, "Review changes" (ID review):'
+                )
+            ).to_contain_text(marker, timeout=30_000)
+            expect(planner.get_by_text(reply, exact=True)).to_be_visible(timeout=30_000)
+            proposed = page.get_by_test_id("workflow-step-node").first
+            expect(proposed).to_contain_text(revised["name"])
+            expect(page.get_by_text("Unsaved changes", exact=True)).to_be_visible()
+            proposed.hover()
+            expect(page.get_by_test_id("workflow-step-card")).to_contain_text(revised["goal"])
+            page.get_by_role("button", name="Save plan", exact=True).click()
+            expect(page.get_by_text("Saved plan", exact=True)).to_be_visible()
+
+            stored = client.get(f"/v1/workflows/{workflow['id']}").json()
+            assert stored["steps"] == [revised, _STEPS[1]]
+        finally:
+            client.delete(f"/v1/workflows/{workflow['id']}")
