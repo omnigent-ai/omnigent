@@ -22,10 +22,12 @@ import { revokePermission } from "@/lib/permissionsApi";
 // `ActiveChatOverride`) so sends don't reorder it.
 
 import {
+  hashKey,
   useInfiniteQuery,
   useMutation,
   useQuery,
   useQueryClient,
+  type Query,
   type QueryClient,
 } from "@tanstack/react-query";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -910,6 +912,9 @@ export async function timeInitialConversationLoad(
   }
 }
 
+// A streamed row can advance the cache timestamp without finishing an interrupted list refresh.
+const interruptedListRefreshes = new WeakSet<Query<ConversationsInfiniteData>>();
+
 export function useConversations(
   searchQuery = "",
   includeArchived = false,
@@ -927,6 +932,7 @@ export function useConversations(
   const streamConnected = useSessionUpdatesConnected();
   const queryClient = useQueryClient();
   const { sessionPageSize } = useContext(SidebarConfigContext);
+  const enabled = options.enabled ?? true;
   // Keep the base three-element key for the unfiltered callers (byte-for-byte
   // unchanged, so the sidebar / rename / push-delta paths are untouched); only
   // append `project` for a concrete name; append `visibility` only when set so
@@ -994,7 +1000,7 @@ export function useConversations(
     // Lets callers mount the hook unconditionally while suppressing the fetch
     // until it's actually needed (e.g. the sidebar's tab-scoped query is
     // disabled when the user is not on the "mine" or "shared" tab).
-    enabled: options.enabled ?? true,
+    enabled,
     // Coalesce the live-updates object churn for consumers that opt in (see
     // UseConversationsOptions.notifyOnChangeProps). Mutable copy — the query
     // options type wants a mutable array.
@@ -1002,6 +1008,30 @@ export function useConversations(
       ? { notifyOnChangeProps: [...options.notifyOnChangeProps] }
       : {}),
   });
+  const queryHash = hashKey(queryKey);
+  const activeList = useRef<Query<ConversationsInfiniteData> | undefined>(undefined);
+  useEffect(() => {
+    const list = queryClient.getQueryCache().get<ConversationsInfiniteData>(queryHash);
+    const closing = !enabled && activeList.current === list;
+    activeList.current = enabled ? list : undefined;
+    if (!list) return;
+    if (enabled && interruptedListRefreshes.delete(list) && list.state.fetchStatus === "idle") {
+      // No automatic refresh started. The query reports any error to its readers.
+      void list.fetch().catch(() => {});
+    }
+    // Closing the switcher or Archived keeps its observer mounted. Disabling it
+    // stops future polls but not a refresh walking every page already loaded.
+    if (
+      closing &&
+      !list.isActive() &&
+      list.state.fetchStatus === "fetching" &&
+      !list.state.fetchMeta?.fetchMore &&
+      (list.state.data?.pages.length ?? 0) > 1
+    ) {
+      interruptedListRefreshes.add(list);
+      void list.cancel({ revert: true });
+    }
+  }, [enabled, queryClient, queryHash]);
   // A session deleted between two scroll pages kills the cursor; reload the
   // list from page 1 rather than replacing the sidebar with the raw 400.
   useRestartOnStaleCursor(queryKey);
