@@ -362,7 +362,7 @@ describe("Files tab", () => {
     expect(fileTab.onOpen).toHaveBeenCalledWith({ place: { kind: "files" } }, { opener: "user" });
   });
 
-  it("shows every file from the path's /, rooting the tree back only once the list shows", async () => {
+  it("shows every file in the same tab from the path's root, once the tab leaves the file", async () => {
     rememberBrowseLocation("conv_1", "/work/repo/src");
     const files = renderView({ kind: "files", path: "src/a.ts" });
     // The reader keeps their unsaved edits: the file and the tree's folder stay.
@@ -374,16 +374,12 @@ describe("Files tab", () => {
     await act(() => captured.viewer!.onShowAllFiles!());
     expect(rememberedBrowseLocation("conv_1")).toBeNull();
     cleanup();
-    // A file tab opens the Files tab, whose own unsaved edits may keep it on its file.
-    rememberBrowseLocation("conv_1", "/work/repo/src");
+    // A file tab shows the list itself too, rather than opening the Files tab.
     const fileTab = renderView({ kind: "files", path: "b.ts" }, { filesTab: false });
-    fileTab.onOpen.mockResolvedValueOnce(false);
+    fileTab.onNavigate.mockResolvedValueOnce(true);
     await act(() => captured.viewer!.onShowAllFiles!());
-    expect(fileTab.onOpen).toHaveBeenCalledWith({ place: { kind: "files" } }, { opener: "user" });
-    expect(rememberedBrowseLocation("conv_1")).toBe("/work/repo/src");
-    fileTab.onOpen.mockResolvedValueOnce(true);
-    await act(() => captured.viewer!.onShowAllFiles!());
-    expect(rememberedBrowseLocation("conv_1")).toBeNull();
+    expect(fileTab.onNavigate).toHaveBeenCalledWith({ kind: "files" }, { replace: false });
+    expect(fileTab.onOpen).not.toHaveBeenCalled();
   });
 
   it("hides and shows the tree from the viewer's toolbar, and remembers it on this device", async () => {
