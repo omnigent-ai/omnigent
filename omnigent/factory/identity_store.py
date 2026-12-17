@@ -51,6 +51,7 @@ from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.redaction import log_stored_redactions, scan_text
 from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec, public_session_id
+from omnigent.factory.session_overlay import auto_compact_window_value
 from omnigent.factory.ticket_store import DELETE_BATCH, Page, parse_id
 from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
 from omnigent.stores.project_store import FACTORY_CONFIG_KEY
@@ -77,6 +78,11 @@ ROUTER_SETTING = "router_identity"
 REVIEWER_SETTING = "reviewer_identity"
 #: Other reviewers, bound to the first: {"first": identity_id, "ids": [identity_id, ...]}.
 EXTRA_REVIEWERS_SETTING = "extra_reviewer_identities"
+#: ``True`` from the moment Factory is first turned on, until anyone sets or clears the
+#: reviewers or deletes a reviewing role: the Lead's tool may choose them only while it's
+#: present. A project set up before it existed never has it, so its reviewers stay a
+#: person's to choose.
+REVIEWER_CHOICE_OPEN_SETTING = "reviewer_choice_open"
 #: Most identities a project may name as its reviewers.
 REVIEWER_IDENTITY_MAX = 5
 RETIRED_SETTING = "retired_roles"
@@ -95,6 +101,7 @@ _STRING_OVERRIDES = frozenset(
 #: ``mcp_services`` hold any JSON value; the rest are typed below.
 SESSION_OVERRIDE_KEYS = _STRING_OVERRIDES | {
     "use_worktree",
+    "auto_compact_window",
     "cost_control",
     "subagent_routing",
     "mcp_services",
@@ -230,6 +237,8 @@ def _overrides(overrides: Mapping[str, Any]) -> str | None:
                 raise _invalid(f"{key} must be a non-empty string")
         elif key == "use_worktree" and not isinstance(value, bool):
             raise _invalid("use_worktree must be true or false")
+        elif key == "auto_compact_window":
+            auto_compact_window_value(value)
         elif key == "terminal_launch_args" and not (
             isinstance(value, list) and all(isinstance(arg, str) for arg in value)
         ):
@@ -474,6 +483,8 @@ def _forget_identity(session: Session, project: SqlProject, identity_id: str) ->
                 settings.pop(key, None)
             else:
                 settings[key] = value
+        # Only a person deletes a role, so dropping a reviewer is a person's choice too.
+        settings.pop(REVIEWER_CHOICE_OPEN_SETTING, None)
         named = True
     if named or normalized:
         config[FACTORY_CONFIG_KEY] = settings

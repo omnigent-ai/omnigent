@@ -17,7 +17,12 @@ from omnigent.db.db_models import SqlProjectTicketEvent, current_workspace_id
 from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore, factory_settings
 from omnigent.factory.stages import project_stages
-from omnigent.factory.ticket_store import NOTIFICATION_PENDING, EventActor
+from omnigent.factory.ticket_store import (
+    NOTIFICATION_DIGEST_PENDING,
+    NOTIFICATION_PENDING,
+    NOTIFICATION_SKIPPED,
+    EventActor,
+)
 from omnigent.factory.tools import FactoryTools
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
@@ -222,10 +227,19 @@ async def test_cross_board_intake_contract(
     assert (ticket.requested_by, ticket.stage_id, ticket.labels) == (person, "in_progress", [])
     assert ticket.description.count("FOREIGN_TICKET>>>") == 1
     [event] = board.factory.tickets.list_events(board.target, ticket.id).items
+    # A request's filing is planned by its push before the response returns: the owner's
+    # joins the target's digest, and a delegate with no grant on the target is skipped, as
+    # the outbox would decide. A provider call has no request, so its event waits for the
+    # outbox.
+    planned = {
+        "owner": NOTIFICATION_DIGEST_PENDING,
+        "delegate": NOTIFICATION_SKIPPED,
+        "fallback": NOTIFICATION_PENDING,
+    }[actor]
     assert (event.kind, event.actor, event.notification_state) == (
         "created",
         EventActor(user_id=person),
-        NOTIFICATION_PENDING,
+        planned,
     )
     assert set(event.payload["source"]) == {"project_id", "request_id"}
     notice = notices.get_nowait()

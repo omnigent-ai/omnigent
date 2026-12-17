@@ -21,7 +21,8 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Collection, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from itertools import batched
@@ -59,7 +60,11 @@ from omnigent.factory.project_settings import (
 from omnigent.factory.role_launch import role_requires_approval
 from omnigent.factory.seen import SqlAlchemyFactorySeenStore
 from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec
-from omnigent.factory.session_overlay import identity_create_fields, with_project_defaults
+from omnigent.factory.session_overlay import (
+    identity_create_fields,
+    identity_launch_labels,
+    with_project_defaults,
+)
 from omnigent.factory.slack_trigger import ManagerPlacement, PreparedManagerSession
 from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore, Ticket, TicketEvent
 from omnigent.planes.api import CostEvent, SessionEvents, TurnEndedEvent
@@ -115,6 +120,12 @@ COORDINATION_LABEL_KEYS = (
     PROJECT_IDENTITY_LABEL_KEY,
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
 )
+#: The labels that say whether a session still works as its identity.
+LIVE_IDENTITY_LABEL_KEYS = (
+    PROJECT_IDENTITY_LABEL_KEY,
+    PROJECT_IDENTITY_PENDING_LABEL_KEY,
+    CLOSED_LABEL_KEY,
+)
 
 #: Most ticket batches one project delete removes, so a delete request stays bounded.
 PROJECT_DELETE_MAX_BATCHES = 50
@@ -165,14 +176,43 @@ class IdentitySessionLive(OmnigentError):
         self.session_id = session_id
 
 
+_TICKET_WRITE_CHANGES: contextvars.ContextVar[list[TicketActivityChange] | None] = (
+    contextvars.ContextVar("factory_ticket_write_changes", default=None)
+)
+
+
+@contextmanager
+def collect_ticket_writes() -> Iterator[list[TicketActivityChange]]:
+    """Collect the ticket writes this context records, for work to run after its response.
+
+    Worker threads started from this context share the list, so writes made in
+    ``asyncio.to_thread`` are collected too.
+    """
+    changes: list[TicketActivityChange] = []
+    token = _TICKET_WRITE_CHANGES.set(changes)
+    try:
+        yield changes
+    finally:
+        _TICKET_WRITE_CHANGES.reset(token)
+
+
 @dataclass(frozen=True)
 class TicketActivityChange:
-    """A committed ticket write; only a hint to recheck authorized state."""
+    """A committed ticket write; a hint to recheck authorized state.
+
+    :param events: The events the write recorded, when its writer has them. The
+        project plane plans these right after commit; other listeners ignore them.
+    :param push_only: Whether only the write's push delivers it. No ticket listener sees
+        such a change and it records no automation occurrence, so a write that moves many
+        tickets at once (a stage edit) adds no per-ticket automation matching.
+    """
 
     workspace_id: int
     project_id: str
     ticket_id: str
     position: int
+    events: tuple[TicketEvent, ...] = ()
+    push_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -662,8 +702,10 @@ class FactoryRuntime:
             if entry is not None:
                 self._gate_cache.move_to_end(key)
         if entry is None or self._monotonic() - entry[2] >= BETA_GATE_TTL_SECONDS:
-            project = self.project(scope_id)
+            project = self.project(scope_id, refresh_gate=False)
             active = project is not None and self.project_active(project)
+            # Records this check, so the Lead witness is queried once per read.
+            self._note_gate(scope_id, project, turned_on=active)
         else:
             owner_id, turned_on, _ = entry
             active = turned_on and self._enabled_for(owner_id)
@@ -671,11 +713,16 @@ class FactoryRuntime:
 
     def _remember(self, project_id: str, project: Project | None) -> None:
         """Note for the beta gate what a read found; ``None`` closes it until the next read."""
+        if parse_id(project_id) is not None:
+            turned_on = project is not None and self.project_active(project)
+            self._note_gate(project_id, project, turned_on=turned_on)
+
+    def _note_gate(self, project_id: str, project: Project | None, *, turned_on: bool) -> None:
+        """Cache a gate check of *project*, as read for *project_id*."""
         parsed = parse_id(project_id)
         if parsed is None:
             return
         owner_id = project.user_id if project is not None else None
-        turned_on = project is not None and self.project_active(project)
         key = (current_workspace_id(), parsed)
         with self._lock:
             self._gate_cache[key] = (owner_id, turned_on, self._monotonic())
@@ -1011,14 +1058,20 @@ class FactoryRuntime:
 
         return remove
 
-    def ticket_events_written(self, ticket: Ticket | TicketEvent) -> None:
-        """Tell the listeners a ticket write recorded activity. Runs no query."""
+    def ticket_events_written(
+        self, ticket: Ticket | TicketEvent, events: Sequence[TicketEvent] = ()
+    ) -> None:
+        """Tell the listeners a ticket write recorded activity, and its *events*. Runs no query."""
         change = TicketActivityChange(
             current_workspace_id(),
             ticket.project_id,
             ticket.ticket_id if isinstance(ticket, TicketEvent) else ticket.id,
             ticket.position if isinstance(ticket, TicketEvent) else ticket.next_event_position - 1,
+            tuple(events),
         )
+        collected = _TICKET_WRITE_CHANGES.get()
+        if collected is not None and change.events:
+            collected.append(change)
         with self._lock:
             listeners = tuple(self._ticket_listeners)
         for listener in listeners:
@@ -1026,6 +1079,26 @@ class FactoryRuntime:
                 listener(change)
             except Exception:
                 _logger.exception("A Factory ticket listener failed")
+
+    def ticket_events_pushed(self, event: TicketEvent, events: Sequence[TicketEvent]) -> None:
+        """Hand a ticket write's *events* to the write's push only.
+
+        Unlike :meth:`ticket_events_written`, no ticket listener is told and no automation
+        occurrence is recorded; outside a collecting write this does nothing.
+        """
+        collected = _TICKET_WRITE_CHANGES.get()
+        if collected is None or not events:
+            return
+        collected.append(
+            TicketActivityChange(
+                current_workspace_id(),
+                event.project_id,
+                event.ticket_id,
+                event.position,
+                tuple(events),
+                push_only=True,
+            )
+        )
 
     @staticmethod
     def _has_eligible_hooks(callbacks: list[_SessionCallback[_EventT]]) -> bool:
@@ -1040,8 +1113,14 @@ class FactoryRuntime:
             except Exception:
                 _logger.exception("A Factory session hook failed")
 
-    def live_router_session(self, project: Project) -> Conversation | None:
-        """Resolve manager placement through keyed identity/session reads, without writes."""
+    def live_router_session(
+        self, project: Project, *, conversation: Conversation | None = None
+    ) -> Conversation | None:
+        """Resolve manager placement through keyed identity/session reads, without writes.
+
+        A *conversation* already read, with :data:`LIVE_IDENTITY_LABEL_KEYS`, stands in for
+        the router's session read when it's that session.
+        """
         lead = self.identities.get_identity(project.id, LEAD_IDENTITY_UUID)
         if lead is None:
             return None
@@ -1055,7 +1134,10 @@ class FactoryRuntime:
                 router = found
         if router.id in retired:
             return None
-        return self.live_identity_session(project, router, read_only=True)
+        known = (
+            conversation if conversation and conversation.id == router.active_session_id else None
+        )
+        return self.live_identity_session(project, router, read_only=True, conversation=known)
 
     def live_identity_session(
         self,
@@ -1068,18 +1150,13 @@ class FactoryRuntime:
         """The identity's active session while it still works as the identity: not
         deleted, archived or closed, and still in the project under its label.
 
-        A supplied conversation must include all its labels. Otherwise, read only
-        the labels these checks need; other labels need a separate read.
+        A supplied conversation must include at least :data:`LIVE_IDENTITY_LABEL_KEYS`.
+        Otherwise, read only those labels; other labels need a separate read.
         """
         if identity.active_session_id is None or self._sessions is None:
             return None
         session = conversation or self._sessions.get_conversation(
-            identity.active_session_id,
-            label_keys=(
-                PROJECT_IDENTITY_LABEL_KEY,
-                PROJECT_IDENTITY_PENDING_LABEL_KEY,
-                CLOSED_LABEL_KEY,
-            ),
+            identity.active_session_id, label_keys=LIVE_IDENTITY_LABEL_KEYS
         )
         if session is None or session.id != identity.active_session_id:
             return None
@@ -1423,10 +1500,11 @@ class FactoryRuntime:
             raise OmnigentError(
                 "This server can't check the agents identities run", code=ErrorCode.INVALID_INPUT
             )
-        fields = identity_create_fields(
-            with_project_defaults(identity.session_overrides, project.config, managed=managed),
-            explicit=explicit,
+        launch_settings = with_project_defaults(
+            identity.session_overrides, project.config, managed=managed
         )
+        fields = identity_create_fields(launch_settings, explicit=explicit)
+        fields["labels"] = identity_launch_labels(launch_settings)
         agent_id = None
         if "agent_id" not in explicit:
             agent_id = resolved_agent_id(self, project, identity.agent_id)

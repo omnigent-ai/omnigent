@@ -22,6 +22,7 @@ from fastapi import FastAPI
 from pydantic import ValidationError
 
 from omnigent.errors import OmnigentError
+from omnigent.planes.routes import iter_effective_routes
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.artifact_store.s3 import S3ArtifactStore
 from omnigent.stores.memory_store.hindsight_store import HindsightMemoryStore
@@ -242,7 +243,9 @@ def test_build_app_passes_configured_policy_and_debug_router_modules(
     assert create_app_kwargs["policy_modules"] == ["acme.policies"]
     cache_seconds = get_caps().native_hook_allow_cache_seconds
     assert cache_seconds is not None and cache_seconds() == 45.0
-    assert "/__runner_lifecycle/state/{runner_id}" in {route.path for route in app.routes}
+    assert "/__runner_lifecycle/state/{runner_id}" in {
+        route.path for route in iter_effective_routes(app.routes)
+    }
 
 
 def test_build_app_wires_both_routing_backends(
@@ -338,7 +341,9 @@ def test_build_app_mounts_mcp_registry_from_env(
     app = _build_app_from_config(monkeypatch, tmp_path, "{}\n")
 
     assert list(app.state.mcp_registry.services) == ["tracker"]
-    assert "/v1/mcp-registry/services" in {route.path for route in app.routes}
+    assert "/v1/mcp-registry/services" in {
+        route.path for route in iter_effective_routes(app.routes)
+    }
 
 
 # ── memory store wiring ──────────────────────────────────────────────────

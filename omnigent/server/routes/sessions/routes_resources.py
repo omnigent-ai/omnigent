@@ -50,7 +50,12 @@ from omnigent.native.native_coding_agents import (
     native_coding_agent_for_terminal_name,
 )
 from omnigent.runner.routing import RunnerRouter, routing_host_id, routing_host_session
+from omnigent.runner.session_init_protocol import LaunchWindowState
 from omnigent.runner.session_prs import ASSOCIATION_REPLY
+from omnigent.runner.transports.ws_tunnel.frames import (
+    BODY_CHUNK_MAX_BYTES,
+    CAP_REQUEST_BODY_CHUNKS,
+)
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
 from omnigent.server import session_pull_requests as server_prs
 from omnigent.server._elicitation_registry import (
@@ -68,7 +73,12 @@ from omnigent.server.auth import (
     LEVEL_READ,
     AuthProvider,
 )
-from omnigent.server.feature_flags import Feature, FeatureFlags, github_read_budget_stamp
+from omnigent.server.feature_flags import (
+    Feature,
+    FeatureFlags,
+    github_etag_reads_stamp,
+    github_read_budget_stamp,
+)
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.permissions import check_session_access
 from omnigent.server.pull_request_viewers import (
@@ -150,8 +160,13 @@ from omnigent.server.schemas import (
     SessionResourcePaginatedList,
     TerminalShellState,
 )
+from omnigent.server.session_instructions import session_init_launch_window
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
+from omnigent.stores.conversation_store import (
+    AUTO_COMPACT_WINDOW_REQUEST_KEY,
+    PROJECT_IDENTITY_LABEL_KEY,
+)
 from omnigent.stores.file_store import FileStore
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.session_pull_request_store import SessionPullRequestLimitError
@@ -527,8 +542,18 @@ async def _json_object_body(request: Request) -> dict[str, Any]:
     :returns: The parsed object.
     :raises HTTPException: 400 when the body is empty, isn't valid JSON or isn't an object.
     """
+    return _parse_json_object(await request.body())
+
+
+def _parse_json_object(raw_body: bytes) -> dict[str, Any]:
+    """Parse a request body that must be a JSON object, refusing anything else.
+
+    :param raw_body: The body as received.
+    :returns: The parsed object.
+    :raises HTTPException: 400 when the body is empty, isn't valid JSON or isn't an object.
+    """
     try:
-        body = await request.json()
+        body = json.loads(raw_body)
     except (ValueError, RecursionError) as exc:  # ValueError: invalid JSON or text encoding
         raise HTTPException(
             status_code=400, detail=f"Request body must be a JSON object: {exc}"
@@ -536,6 +561,25 @@ async def _json_object_body(request: Request) -> dict[str, Any]:
     if not isinstance(body, dict):
         raise HTTPException(status_code=400, detail="Request body must be a JSON object.")
     return body
+
+
+def _runner_takes_chunked_bodies(conversation: Conversation) -> bool:
+    """Whether the session's runner reads large request bodies as raw chunks.
+
+    Asks the router that resource requests go through, so the answer is about the
+    runner the request will reach.
+
+    :param conversation: The session, bound to its runner.
+    :returns: ``False`` for an older runner, or with no router or runner.
+    """
+    from omnigent.runtime import get_runner_router
+
+    router = get_runner_router()
+    return bool(
+        router is not None
+        and conversation.runner_id
+        and router.runner_has_capability(conversation.runner_id, CAP_REQUEST_BODY_CHUNKS)
+    )
 
 
 def register_resources_routes(
@@ -1728,10 +1772,14 @@ def register_resources_routes(
                 status_code=502,
                 detail="no runner available for resource access",
             )
-        # The runner reads a GitHub request's read-budget stamp from its query, for every method.
-        stamp = Feature.GITHUB_READ_BUDGET.value
-        if isinstance(body.get(stamp), bool):
-            path = f"{path}?{stamp}={'true' if body[stamp] else 'false'}"
+        # The runner reads a GitHub request's stamps from its query, for every method.
+        stamps = [
+            f"{name}={'true' if body[name] else 'false'}"
+            for name in (Feature.GITHUB_READ_BUDGET.value, Feature.GITHUB_ETAG_READS.value)
+            if isinstance(body.get(name), bool)
+        ]
+        if stamps:
+            path = f"{path}?{'&'.join(stamps)}"
         try:
             resp = await runner_client.post(
                 path,
@@ -1791,6 +1839,8 @@ def register_resources_routes(
         path: str,
         body: dict[str, Any],
         conversation: Conversation,
+        *,
+        raw_body: bytes | None = None,
     ) -> tuple[int, dict[str, Any]]:
         """Proxy a PUT request to the runner.
 
@@ -1798,8 +1848,12 @@ def register_resources_routes(
         :param path: Runner-relative URL path.
         :param body: JSON body to forward.
         :param conversation: Conversation loaded during authorization.
+        :param raw_body: An unparsed JSON body to forward instead of *body*. A runner
+            that takes chunked bodies gets it as is and refuses a bad one itself; any
+            other runner gets it parsed and re-encoded here, as a small body is.
         :returns: Tuple of (status_code, parsed_json_body).
-        :raises HTTPException: On transport failure or an unreadable runner reply.
+        :raises HTTPException: On transport failure or an unreadable runner reply, or
+            400 when another runner's *raw_body* isn't a JSON object.
         """
         runner_client = await _get_runner_client_for_resource_access(
             session_id,
@@ -1810,12 +1864,26 @@ def register_resources_routes(
                 status_code=502,
                 detail="no runner available for resource access",
             )
+        content: bytes | None = None
+        if raw_body is not None:
+            if _runner_takes_chunked_bodies(conversation):
+                content = raw_body
+            else:
+                body = _parse_json_object(raw_body)
         try:
-            resp = await runner_client.put(
-                path,
-                json=body,
-                timeout=10.0,
-            )
+            if content is not None:
+                resp = await runner_client.put(
+                    path,
+                    content=content,
+                    headers={"content-type": "application/json"},
+                    timeout=10.0,
+                )
+            else:
+                resp = await runner_client.put(
+                    path,
+                    json=body,
+                    timeout=10.0,
+                )
         except (httpx.HTTPError, ConnectionError) as exc:
             raise HTTPException(
                 status_code=502,
@@ -2183,10 +2251,25 @@ def register_resources_routes(
         router = runner_router or get_server_runner_router()
         if router is not None:
             await asyncio.to_thread(router.require_runtime_support, conv)
+        # The window comes from the server's own read, so a client's value never reaches the runner.
+        # Only an identity session has a window, so other sessions skip the read.
+        launch = (
+            await session_init_launch_window(conv)
+            if PROJECT_IDENTITY_LABEL_KEY in (conv.labels or {})
+            else None
+        )
+        forwarded = {
+            key: value for key, value in body.items() if key != AUTO_COMPACT_WINDOW_REQUEST_KEY
+        }
+        if launch is not None and launch.state is LaunchWindowState.DISABLED:
+            # An explicit null tells the runner the window is off, not merely unknown.
+            forwarded[AUTO_COMPACT_WINDOW_REQUEST_KEY] = None
+        elif launch is not None and launch.auto_compact_window is not None:
+            forwarded[AUTO_COMPACT_WINDOW_REQUEST_KEY] = launch.auto_compact_window
         status, payload = await _proxy_post_to_runner(
             session_id,
             path,
-            body,
+            forwarded,
             conv,
         )
         if is_native_bootstrap and status < 400:
@@ -3101,6 +3184,7 @@ def register_resources_routes(
         required_level: int = LEVEL_EDIT,
         environment_id: str = "default",
         publish_invalidation: bool = True,
+        raw_body: bytes | None = None,
     ) -> Any:
         """Proxy a filesystem request to the runner.
 
@@ -3120,6 +3204,7 @@ def register_resources_routes(
             mutation should publish ``session.changed_files.invalidated``.
             False for generic shell commands because read-only commands
             are common and cannot be distinguished cheaply here.
+        :param raw_body: A PUT's unparsed body, sent instead of *body*.
         :returns: Parsed JSON response.
         """
         conv = await _validate_session(session_id, request, required_level)
@@ -3144,6 +3229,7 @@ def register_resources_routes(
                 path,
                 body or {},
                 conv,
+                raw_body=raw_body,
             )
         elif method == "PATCH":
             status, payload = await _proxy_patch_to_runner(
@@ -4058,7 +4144,11 @@ def register_resources_routes(
         :param request: JSON body with ``content``.
         :returns: Write result.
         """
-        body = await _json_object_body(request)
+        raw_body = await request.body()
+        # A large file isn't parsed here: a runner that takes chunked bodies gets the
+        # bytes as received and checks them itself (see _proxy_put_to_runner).
+        large = len(raw_body) > BODY_CHUNK_MAX_BYTES
+        body = None if large else _parse_json_object(raw_body)
         _, relative_path = _resolve_browse_path(request, relative_path)
         path = _mutating_runner_path(session_id, environment_id, relative_path)
         return await _proxy_fs_response(
@@ -4069,6 +4159,7 @@ def register_resources_routes(
             request=request,
             environment_id=environment_id,
             required_level=_browse_level(relative_path, within_workspace=LEVEL_EDIT),
+            raw_body=raw_body if large else None,
         )
 
     @router.patch(
@@ -4187,13 +4278,17 @@ def register_resources_routes(
 
     async def _github_params(session_id: str, params: dict[str, Any]) -> dict[str, Any]:
         """Vouch for the PR a GitHub request targets, so the runner or host serves it, and
-        stamp whether ``github_read_budget`` is on, so it reads GitHub sparingly.
+        stamp whether ``github_read_budget`` and ``github_etag_reads`` are on, so it reads
+        GitHub sparingly.
 
         :raises HTTPException: 400 when the request names a PR the session doesn't link.
         """
         vouched = await _vouched_github_params(session_id, params)
-        budget = github_read_budget_stamp()
-        return vouched if budget is None else {**vouched, Feature.GITHUB_READ_BUDGET.value: budget}
+        stamps = {
+            Feature.GITHUB_READ_BUDGET.value: github_read_budget_stamp(),
+            Feature.GITHUB_ETAG_READS.value: github_etag_reads_stamp(),
+        }
+        return {**vouched, **{name: on for name, on in stamps.items() if on is not None}}
 
     async def _vouched_github_params(session_id: str, params: dict[str, Any]) -> dict[str, Any]:
         if pull_request_store is None:

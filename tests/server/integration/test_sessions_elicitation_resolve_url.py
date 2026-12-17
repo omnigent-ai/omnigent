@@ -32,6 +32,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -39,6 +40,7 @@ import pytest
 
 from omnigent.runtime import get_caps, session_stream
 from omnigent.runtime.caps import RuntimeCaps
+from omnigent.server.routes._sessions.helpers import _untargeted_elicitation_event
 from omnigent.spec.types import FunctionPolicySpec, FunctionRef
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
@@ -1642,3 +1644,103 @@ async def test_two_claude_mcp_forms_keep_verdicts_separate(client: httpx.AsyncCl
             if not task.done():
                 task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def test_untargeted_event_drops_an_externally_supplied_target() -> None:
+    """
+    A runner-supplied ``target_session_id`` is removed; other params survive.
+
+    Only the server's ancestor mirror may name the session whose resolve URL
+    receives a verdict.
+    """
+    event = {
+        "type": "response.elicitation_request",
+        "elicitation_id": "elicit_1",
+        "params": {"message": "Approve?", "target_session_id": "conv_" + "2" * 32},
+    }
+
+    untargeted = _untargeted_elicitation_event(event)
+
+    assert untargeted["params"] == {"message": "Approve?"}
+    assert event["params"]["target_session_id"] == "conv_" + "2" * 32
+
+
+def test_untargeted_event_returns_an_event_without_a_target_unchanged() -> None:
+    """An event that names no target is passed through as the same object."""
+    event = {
+        "type": "response.elicitation_request",
+        "elicitation_id": "elicit_1",
+        "params": {"message": "Approve?"},
+    }
+
+    assert _untargeted_elicitation_event(event) is event
+
+
+class _RecordingStream:
+    """Stand-in for ``session_stream`` that records every published event."""
+
+    def __init__(self) -> None:
+        self.published: list[dict[str, Any]] = []
+
+    def publish(self, session_id: str, event: dict[str, Any]) -> None:
+        self.published.append(event)
+
+    def elicitation_requests(self) -> list[dict[str, Any]]:
+        return [e for e in self.published if e.get("type") == "response.elicitation_request"]
+
+
+def test_the_runner_relay_publishes_no_external_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A runner-supplied resolve target is dropped before the event is published."""
+    from omnigent.server.routes._sessions import orchestration
+
+    event = {
+        "type": "response.elicitation_request",
+        "elicitation_id": "elicit_1",
+        "params": {"message": "Approve?", "target_session_id": "conv_" + "2" * 32},
+    }
+    body = f"data: {json.dumps(event)}\n\n" + "data: [DONE]\n\n"
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, text=body))
+    store = SqlAlchemyConversationStore(f"sqlite:///{tmp_path / 'conversations.db'}")
+    stream = _RecordingStream()
+    monkeypatch.setattr(orchestration, "session_stream", stream)
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=transport, base_url="http://runner") as client:
+            await orchestration._relay_runner_stream_once("conv_" + "1" * 32, client, store)
+
+    asyncio.run(run())
+
+    published = stream.elicitation_requests()
+    assert len(published) == 1
+    assert "target_session_id" not in published[0]["params"]
+
+
+def test_a_hook_body_publishes_no_external_target(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A hook-supplied resolve target is dropped before the elicitation is published."""
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.schemas import ElicitationRequestParams
+
+    async def disconnected(request: object) -> None:
+        return None
+
+    monkeypatch.setattr(orchestration, "_poll_request_disconnect", disconnected)
+    stream = _RecordingStream()
+    monkeypatch.setattr(orchestration, "session_stream", stream)
+    params = ElicitationRequestParams(message="Approve?", target_session_id="conv_" + "2" * 32)
+
+    result = asyncio.run(
+        orchestration._publish_and_wait_for_harness_elicitation(
+            object(),
+            session_id="conv_" + "1" * 32,
+            params=params,
+            timeout_s=5.0,
+            elicitation_id="elicit_hook_1",
+        )
+    )
+
+    assert result is None
+    published = stream.elicitation_requests()
+    assert len(published) == 1
+    assert published[0]["params"].get("target_session_id") is None

@@ -27,7 +27,7 @@ from fastapi import (
     WebSocketException,
     status,
 )
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 from pydantic import ValidationError
 from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.requests import HTTPConnection
@@ -121,7 +121,12 @@ from omnigent.server.background_session_titles import (
     BackgroundSessionTitleCoordinator,
     BackgroundTitleRequest,
 )
-from omnigent.server.bundles import agent_needs_own_copy, copy_agent_bundle, validate_agent_bundle
+from omnigent.server.bundles import (
+    agent_needs_own_copy,
+    copy_agent_bundle,
+    validate_agent_bundle,
+    validate_cross_user_agent,
+)
 from omnigent.server.creation_logging import creation_metadata, creation_stage, session_created
 from omnigent.server.failed_status_diagnostics import bound_runner_connection
 from omnigent.server.feature_flags import Feature
@@ -310,7 +315,7 @@ from omnigent.server.schemas import (
     SupersessionReason,
     UpdateSessionRequest,
 )
-from omnigent.server.session_instructions import with_session_instructions
+from omnigent.server.session_instructions import session_init_payload_with_window
 from omnigent.server.session_journal import titled_for_workflow_run
 from omnigent.server.session_level_cap import continuation_level_cap, has_level_cap
 from omnigent.server.session_orchestration import (
@@ -894,6 +899,9 @@ class _SessionBatchReads:
     comments_fingerprints: dict[str, CommentsFingerprint]
     pull_request_summaries: dict[str, SessionSummary]
     project_levels: dict[str, int] = dataclasses.field(default_factory=dict)
+    # Resolved after the read scope closes: a harness lookup may fetch a bundle.
+    agent_names_by_id: dict[str, str] = dataclasses.field(default_factory=dict)
+    harnesses_by_id: dict[str, str | None] = dataclasses.field(default_factory=dict)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1306,6 +1314,7 @@ def register_core_routes(
         sandbox_provider: str | None,
         workspaces: list[str],
         requested_host_id: str | None = None,
+        caller_slice_keyed: bool = False,
         held_runner_id: str | None = None,
         before_start: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
@@ -1344,8 +1353,10 @@ def register_core_routes(
             and the working directory is the parent that holds them.
         :param requested_host_id: Host id the caller chose for the sandbox
             host (already checked against existing hosts),
-            or ``None`` to mint one: here when *request* is keyed on a
+            or ``None`` to mint one: here when the caller is keyed on a
             host-sharded deployment, so the host keys by it, else in the launch.
+        :param caller_slice_keyed: Whether the original role start was keyed
+            before the session plane rebuilt the request.
         :param held_runner_id: The claim a move holds on the session's runner
             until the sandbox binds; see :func:`_run_managed_launch`.
         :param before_start: Run once the launch is visible to message
@@ -1415,7 +1426,11 @@ def register_core_routes(
         # launch clones inside the sandbox; parse each now so a malformed
         # URL is a synchronous 4xx, not a background failure.
         repos = [parse_repo_workspace(w) for w in workspaces]
-        if requested_host_id is None and _deployment_is_sharded() and routed_slice_key(request):
+        if (
+            requested_host_id is None
+            and _deployment_is_sharded()
+            and (caller_slice_keyed or routed_slice_key(request))
+        ):
             # Keyed callers re-address via wrong_replica by host id, so mint one to key
             # the host; keyless callers only reach the default replica, so stay unkeyed.
             requested_host_id = uuid.uuid4().hex
@@ -1474,6 +1489,8 @@ def register_core_routes(
             session_id,
             launch,
             conversation_store=conversation_store,
+            host_store=host_store_for_managed,
+            sandbox_config=sandbox_config,
             tracker=managed_launches,
             startup=getattr(request.app.state, "startup_inputs", None),
             held_runner_id=held_runner_id,
@@ -2443,7 +2460,7 @@ def register_core_routes(
                             # now, so suppress the runner's recovery turn or they run
                             # twice.
                             init_body = await with_execution_source(
-                                await with_session_instructions(
+                                await session_init_payload_with_window(
                                     build_runner_session_init_payload(
                                         conv,
                                         server_version=VERSION,
@@ -2543,6 +2560,9 @@ def register_core_routes(
                         sandbox_provider=resolved_body.sandbox_provider,
                         workspaces=resolved_body.managed_repo_workspaces(),
                         requested_host_id=resolved_body.requested_host_id,
+                        caller_slice_keyed=(
+                            role_session is not None and role_session.caller_slice_keyed
+                        ),
                     )
             finally:
                 # Push the new session to this user's other open tabs (see the
@@ -2790,6 +2810,11 @@ def register_core_routes(
         )
         _reject_reserved_cost_control_label_seed(parsed_metadata.labels)
         _reject_server_reserved_label_seed(parsed_metadata.labels, at_creation=True)
+        if project_resolution.launch_labels:
+            parsed_metadata.labels = {
+                **(parsed_metadata.labels or {}),
+                **project_resolution.launch_labels,
+            }
         _scope_muted_label_seed(parsed_metadata.labels, user_id)
         from omnigent.tools.browser_agent_tools import apply_browser_agent_tools_creation_labels
 
@@ -3242,6 +3267,16 @@ def register_core_routes(
     @router.put(
         "/sessions/{session_id}/read-state",
         status_code=204,
+        responses={
+            204: {
+                "headers": {
+                    "X-Omnigent-Read-State-Revision": {
+                        "description": "Revision of this write, also reported as viewer_read_state_revision in session lists.",
+                        "schema": {"type": "integer", "format": "int64"},
+                    }
+                }
+            }
+        },
     )
     async def put_read_state(
         request: Request,
@@ -3255,22 +3290,27 @@ def register_core_routes(
         only track read-state for sessions you can see. Stores the values
         verbatim (the client enforces the baseline's monotonicity and the
         unread semantics); the server does not interpret them against
-        session status. Returns ``204`` — the client already has the
-        optimistic state and re-reads the authoritative value on the next
-        ``GET /v1/sessions`` poll.
+        session status. The client already has the optimistic state; the
+        revision response header lets it ignore list values older than this write.
 
         :param request: The incoming FastAPI request (for auth).
         :param session_id: Session/conversation identifier.
         :param body: The validated :class:`ReadStatePutRequest`.
-        :returns: An empty ``204 No Content`` response.
+        :returns: An empty 204 response with the write's revision in a CORS-exposed header.
         :raises OmnigentError: 403 if the caller lacks read access.
         """
         user_id = _require_user(request, auth_provider)
         await _require_access_and_level(
             user_id, session_id, LEVEL_READ, permission_store, conversation_store
         )
-        _set_read_state(user_id, session_id, body.last_seen, body.unread)
-        return Response(status_code=204)
+        revision = _set_read_state(user_id, session_id, body.last_seen, body.unread)
+        return Response(
+            status_code=204,
+            headers={
+                "X-Omnigent-Read-State-Revision": str(revision),
+                "Access-Control-Expose-Headers": "X-Omnigent-Read-State-Revision",
+            },
+        )
 
     # ── GET /sessions/{session_id} ───────────────────────────────
 
@@ -3502,7 +3542,7 @@ def register_core_routes(
         pinned: bool = Query(default=False),
         expand_families: bool = Query(default=False),
         visibility: str = Query(default="all", pattern="^(all|mine|shared|archived)$"),
-    ) -> dict[str, Any]:
+    ) -> Response:
         """
         List sessions with cursor-based pagination.
 
@@ -3727,13 +3767,20 @@ def register_core_routes(
                             pull_request_summaries=_pull_request_summaries_sync(conv_ids),
                         )
                     )
-                return _SessionPageReads(
-                    page=page,
-                    page_boundary=page_boundary,
-                    family_info=family_info,
-                    user_is_admin=user_is_admin,
-                    batches=batches,
+            # Harness resolution may load agent bundles, so it runs after the
+            # scope closes, still in this worker hop.
+            for index, batch in enumerate(batches):
+                names, harnesses = _session_agent_metadata(batch.conversations, batch.agents_by_id)
+                batches[index] = dataclasses.replace(
+                    batch, agent_names_by_id=names, harnesses_by_id=harnesses
                 )
+            return _SessionPageReads(
+                page=page,
+                page_boundary=page_boundary,
+                family_info=family_info,
+                user_is_admin=user_is_admin,
+                batches=batches,
+            )
 
         reads = await asyncio.to_thread(_read_page)
         page = reads.page
@@ -3746,10 +3793,6 @@ def register_core_routes(
             perms_by_conv = batch.perms_by_conv
             child_ids_by_parent = batch.child_ids_by_parent
             comments_fingerprints = batch.comments_fingerprints
-            # Harness resolution may load agent bundles, so it runs after the scope closes.
-            agent_names_by_id, harnesses_by_id = await asyncio.to_thread(
-                _session_agent_metadata, list_batch, batch.agents_by_id
-            )
             # In-memory lookup — no I/O, so batching avoids re-acquiring
             # the index's lock per row but otherwise has no DB cost.
             pending_counts, pending_revisions = pending_elicitations.counts_and_revisions_for(
@@ -3782,8 +3825,8 @@ def register_core_routes(
                 [
                     _build_session_list_item(
                         conv,
-                        agent_names_by_id=agent_names_by_id,
-                        harness=harnesses_by_id.get(conv.id),
+                        agent_names_by_id=batch.agent_names_by_id,
+                        harness=batch.harnesses_by_id.get(conv.id),
                         grants=perms_by_conv.get(conv.id, []),
                         user_id=user_id,
                         user_is_admin=user_is_admin,
@@ -3820,13 +3863,21 @@ def register_core_routes(
             )
             items = [item for item in items if item.id not in hidden]
         result = PaginatedList(
-            data=[item.model_dump(exclude_none=True) for item in items],
+            # Preserve FastAPI's SQLAlchemy-prefix label filtering without
+            # recursively re-encoding every field of these JSON-ready rows.
+            data=[
+                item.model_dump(
+                    exclude_none=True,
+                    exclude={"labels": {key for key in item.labels if key.startswith("_sa")}},
+                )
+                for item in items
+            ],
             first_id=page.first_id,
             last_id=page.last_id,
             has_more=page.has_more,
         ).model_dump()
         result["page_boundary"] = reads.page_boundary
-        return result
+        return JSONResponse(content=result)
 
     def _comments_fingerprints_sync(
         conv_ids: list[str],
@@ -4643,6 +4694,7 @@ def register_core_routes(
         expected_runner: Conversation | None = None,
         expected_identity: tuple[str, str] | None = None,
         stopped_by: str | None = None,
+        withdraw_startup: bool = False,
     ) -> bool:
         """Persist archive state and schedule teardown only after a successful write."""
         if expected_runner is not None:
@@ -4651,6 +4703,8 @@ def register_core_routes(
                 if expected_identity is not None
                 else {}
             )
+            if withdraw_startup:
+                archive_options["withdraw_startup"] = True
             updated = await asyncio.to_thread(
                 conversation_store.archive_conversation_if_runner,
                 session_id,
@@ -4704,6 +4758,7 @@ def register_core_routes(
         expected_runner: Conversation | None = None,
         expected_identity: tuple[str, str] | None = None,
         stopped_by: str | None = None,
+        withdraw_startup: bool = False,
     ) -> bool:
         """Archive a session for a verified owner through the normal lifecycle path."""
         await _require_access(
@@ -4717,6 +4772,7 @@ def register_core_routes(
             expected_runner=expected_runner,
             expected_identity=expected_identity,
             stopped_by=stopped_by,
+            withdraw_startup=withdraw_startup,
         ):
             return False
         await asyncio.to_thread(
@@ -5363,7 +5419,7 @@ def register_core_routes(
                         runner_init_resp = await _runner_client.post(
                             "/v1/sessions",
                             json=await with_execution_source(
-                                await with_session_instructions(
+                                await session_init_payload_with_window(
                                     build_runner_session_init_payload(
                                         conv,
                                         server_version=VERSION,
@@ -6342,7 +6398,10 @@ def register_core_routes(
                 conversation=source,
             )
         )
-        needs_own_copy = redacted_fork or agent_needs_own_copy(base_agent, user_id)
+        cross_user = agent_needs_own_copy(base_agent, user_id)
+        if not redacted_fork:
+            await asyncio.to_thread(validate_cross_user_agent, base_agent, user_id, artifact_store)
+        needs_own_copy = redacted_fork or cross_user
         if needs_own_copy and artifact_store is None:
             raise OmnigentError("artifact store is not configured", code=ErrorCode.INTERNAL_ERROR)
 
@@ -6792,6 +6851,7 @@ def register_core_routes(
                 fork_agent_id,
                 redacted_name=base_agent.name if redacted_fork else None,
                 operator_authored=base_agent.operator_authored,
+                cross_user=cross_user,
             )
 
         async def drop_unused_copy() -> None:

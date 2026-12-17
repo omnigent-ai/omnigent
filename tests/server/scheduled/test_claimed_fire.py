@@ -1785,7 +1785,9 @@ async def test_sandbox_that_never_registers_is_abandoned_and_torn_down(
     release_hint = threading.Event()
     event_loop_thread = threading.get_ident()
     hint_threads: list[int] = []
-    monkeypatch.setattr(managed_hosts, "PROVIDER_RECOVERY_HINT_TIMEOUT_S", 0.01)
+    # Only the deliberately blocked provider needs a shortened hint deadline.
+    if hint_outcome == "blocked":
+        monkeypatch.setattr(managed_hosts, "PROVIDER_RECOVERY_HINT_TIMEOUT_S", 0.01)
 
     def hint() -> str | None:
         hint_threads.append(threading.get_ident())
@@ -2284,9 +2286,12 @@ class _RecoveryConversationStore:
             live_status=self.live_status,
         )
 
-    def clear_host_binding(self, conversation_id: str, **kwargs: Any) -> None:
+    def clear_host_binding(
+        self, conversation_id: str, *, return_conversation: bool = True, **kwargs: Any
+    ) -> _FakeConversation | None:
         if self.conversation and self.conversation.host_id == kwargs["expected_host_id"]:
             self.conversation.host_id = None
+        return self.conversation if return_conversation else None
 
     def list_items(
         self, conversation_id: str, limit: int = 100, order: str = "asc", **_: Any

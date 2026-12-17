@@ -11,6 +11,7 @@ import {
 } from "@/lib/factoryApi";
 import { useSearchParams } from "@/lib/routing";
 import { PROJECT_ID_PARAM } from "./projectHomeNavigation";
+import { isLastingRefusal } from "@/lib/queryRetry";
 import { ApiError } from "@/lib/sessionsApi";
 import { dropDraftsOnRefusal, factoryDraftSender } from "./factoryTicketDrafts";
 
@@ -144,8 +145,7 @@ export function useFactoryProject(projectName: string): {
     staleTime: 30_000,
   });
   const unavailable = settings.error instanceof ApiError && settings.error.status === 404;
-  const denied =
-    settings.error instanceof ApiError && [401, 403, 404].includes(settings.error.status);
+  const denied = isLastingRefusal(settings.error);
   return {
     owner: ownProject !== undefined,
     betaAvailable: featureOn && !denied && settings.data?.beta_available === true,

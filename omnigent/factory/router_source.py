@@ -1,0 +1,71 @@
+"""Check that a Factory tool call comes from its project's own router session."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+from omnigent.errors import OmnigentError
+from omnigent.factory.access import FactoryCaller
+from omnigent.factory.runtime import (
+    COORDINATION_LABEL_KEYS,
+    LIVE_IDENTITY_LABEL_KEYS,
+    FactoryRuntime,
+)
+from omnigent.runner.identity import (
+    ORCHESTRATION_SOURCE_HEADER,
+    RUNNER_TUNNEL_TOKEN_HEADER,
+    token_bound_runner_id,
+)
+from omnigent.util.uuid import normalize_uuid
+
+if TYPE_CHECKING:
+    from fastapi import Request
+
+    from omnigent.entities import Conversation, Project
+
+
+def require_router_source(
+    request: Request,
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    *,
+    action: str,
+    refusal: OmnigentError,
+) -> tuple[Conversation, Project]:
+    """The session *request* verifiably comes from, and its project, when that session is
+    the project's live router and not a side chat of it. Raises *refusal* otherwise, or
+    ``require_coordination``'s refusal for a side chat.
+
+    The session header must name the caller's verified session, and the runner token
+    must be bound to that session's runner.
+    """
+    source_id = normalize_uuid(request.headers.get("X-Omnigent-Session-Id", ""))
+    token = (request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip()
+    sessions = factory.conversation_store
+    if not source_id or source_id != caller.source_session_id or sessions is None:
+        raise refusal
+    # One read serves the runner, live-role and ancestry checks.
+    source = sessions.get_conversation(
+        source_id,
+        label_keys=tuple(dict.fromkeys((*COORDINATION_LABEL_KEYS, *LIVE_IDENTITY_LABEL_KEYS))),
+    )
+    if (
+        source is None
+        or not token
+        or source.runner_id != token_bound_runner_id(token)
+        or (
+            ORCHESTRATION_SOURCE_HEADER in request.headers
+            and normalize_uuid(request.headers[ORCHESTRATION_SOURCE_HEADER]) != source_id
+        )
+    ):
+        raise refusal
+    project = factory.project(caller.project.id)
+    if project is None or not factory.project_active(project):
+        raise refusal
+    router = factory.live_router_session(project, conversation=source)
+    if router is None or router.id != source_id:
+        raise refusal
+    factory.require_coordination(
+        source_id, action, label_keys=COORDINATION_LABEL_KEYS, conversation=source
+    )
+    return source, project
