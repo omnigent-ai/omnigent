@@ -1638,7 +1638,7 @@ def insert_fts(
 def insert_fts_bulk(
     session: Session,
     rows: list[tuple[str, str, str]],
-) -> None:
+) -> list[tuple[int, int]]:
     """
     Dual-write multiple rows into the FTS5 table in a single INSERT.
 
@@ -1647,11 +1647,14 @@ def insert_fts_bulk(
 
     :param session: An active SQLAlchemy session.
     :param rows: Each tuple is ``(item_id, conversation_id, search_text)``.
+    :returns: The ``(first, last)`` rowid range of each statement's rows, for
+        :func:`delete_fts_rowid_range`; empty when the driver reports no rowid.
     """
     if not rows:
-        return
+        return []
     if not (session.bind and _supports_fts5(session.bind.dialect.name)):
-        return
+        return []
+    rowid_ranges: list[tuple[int, int]] = []
     # 3 params per row; keep total < 999 (SQLite's safe SQLITE_MAX_VARIABLE_NUMBER
     # on pre-3.32 builds). Newer SQLite raised the limit to 32766, but chunking at
     # 300 is safe on all versions.
@@ -1664,13 +1667,40 @@ def insert_fts_bulk(
             params[f"item_id_{i}"] = item_id
             params[f"cid_{i}"] = conversation_id
             params[f"st_{i}"] = search_text
-        session.execute(
+        result = session.execute(
             text(
                 f"INSERT INTO {_FTS_TABLE}"
                 f"(item_id, conversation_id, search_text) "
                 f"VALUES {placeholders}"
             ),
             params,
+        )
+        # One statement's rows take consecutive rowids under SQLite's write lock.
+        last_rowid = getattr(result, "lastrowid", None)
+        if last_rowid:
+            rowid_ranges.append((last_rowid - len(chunk) + 1, last_rowid))
+    return rowid_ranges
+
+
+def delete_fts_rowid_range(
+    session: Session, conversation_id: str, rowid_range: tuple[int, int]
+) -> None:
+    """
+    Remove one conversation's FTS rows within a rowid range, seeking on rowid.
+
+    The conversation check keeps a wrong range from touching other rows.
+
+    :param session: An active SQLAlchemy session.
+    :param conversation_id: The conversation that owns the rows.
+    :param rowid_range: A ``(first, last)`` range from :func:`insert_fts_bulk`.
+    """
+    if session.bind and _supports_fts5(session.bind.dialect.name):
+        session.execute(
+            text(
+                f"DELETE FROM {_FTS_TABLE} WHERE rowid BETWEEN :first AND :last "
+                "AND conversation_id = :cid"
+            ),
+            {"first": rowid_range[0], "last": rowid_range[1], "cid": conversation_id},
         )
 
 

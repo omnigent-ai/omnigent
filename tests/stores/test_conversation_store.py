@@ -17,7 +17,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from sqlalchemy import event, text
 from sqlalchemy.dialects import mysql, postgresql, sqlite
-from sqlalchemy.exc import DBAPIError, OperationalError
+from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from omnigent.db.utils import get_or_create_engine
@@ -4582,21 +4582,23 @@ def test_subtree_delete_bounds_the_rows_of_every_transaction(
     tree_ids = _conversation_tree(conversation_store)
     engine = conversation_store._conv_engine
     transactions: list[dict[str, int]] = [{}]
-    drain_items = conversation_store._delete_conversation_items_in_chunks
     late_appends: list[str] = []
+    drained: list[bool] = []
 
-    def drain_then_append_late(conversation_id: str, operation_name: str) -> None:
-        drain_items(conversation_id, operation_name)
-        if not late_appends:
-            # Five appends land after the first drain, before the row is deleted.
-            late_appends.append(conversation_id)
+    def note_item_delete(conn, cursor, statement, parameters, context, executemany) -> None:
+        if re.match(r"\s*DELETE FROM conversation_items\b", statement, re.IGNORECASE):
+            drained.append(True)
+
+    def append_after_first_drain(session: Session) -> None:
+        if drained and not late_appends:
+            # Five items land once the first conversation's items drained, before its row goes.
+            late_appends.append(tree_ids[3])
             conversation_store.append(
-                conversation_id, [_user_message(f"late {index}") for index in range(5)]
+                tree_ids[3], [_user_message(f"late {index}") for index in range(5)]
             )
 
-    monkeypatch.setattr(
-        conversation_store, "_delete_conversation_items_in_chunks", drain_then_append_late
-    )
+    event.listen(engine, "after_cursor_execute", note_item_delete)
+    event.listen(Session, "after_commit", append_after_first_drain)
 
     def count_deleted(conn, cursor, statement, parameters, context, executemany) -> None:
         match = re.match(r"\s*DELETE FROM (\w+)", statement, re.IGNORECASE)
@@ -4615,6 +4617,8 @@ def test_subtree_delete_bounds_the_rows_of_every_transaction(
     finally:
         event.remove(engine, "after_cursor_execute", count_deleted)
         event.remove(engine, "commit", next_transaction)
+        event.remove(engine, "after_cursor_execute", note_item_delete)
+        event.remove(Session, "after_commit", append_after_first_drain)
 
     assert late_appends
     assert max(tx.get("conversation_items", 0) for tx in transactions) == 2
@@ -4634,6 +4638,101 @@ def test_subtree_delete_bounds_the_rows_of_every_transaction(
         "metadata": 0,
     }
     assert _search_rows(conversation_store, tree_ids) in (0, None)
+
+
+def _orphan_count(store: SqlAlchemyConversationStore) -> int:
+    """Count conversations whose parent row no longer exists."""
+    with store._conv_engine.connect() as conn:
+        return conn.execute(
+            text(
+                "SELECT COUNT(*) FROM conversations child WHERE child.parent_conversation_id "
+                "IS NOT NULL AND NOT EXISTS (SELECT 1 FROM conversations parent WHERE "
+                "parent.workspace_id = child.workspace_id "
+                "AND parent.id = child.parent_conversation_id)"
+            )
+        ).scalar_one()
+
+
+def test_subtree_delete_finds_a_child_created_under_a_collected_parent(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A sub-agent committed under a parent the delete already collected is deleted too."""
+    _small_subtree_delete_batches(monkeypatch)
+    root_id, child_a_id, _child_b_id, _grandchild_id = _conversation_tree(conversation_store)
+    late_children: list[str] = []
+
+    def create_child_after_first_commit(session: Session) -> None:
+        if (
+            not late_children
+            and _remaining_rows(conversation_store, [_grandchild_id])["items"] < 3
+        ):
+            late_children.append("pending")
+            late = conversation_store.create_conversation(
+                kind="sub_agent", title="worker:late", parent_conversation_id=child_a_id
+            )
+            conversation_store.append(late.id, [_user_message("late child")])
+            late_children[0] = late.id
+
+    event.listen(Session, "after_commit", create_child_after_first_commit)
+    try:
+        assert asyncio.run(conversation_store.delete_conversation(root_id)) is True
+    finally:
+        event.remove(Session, "after_commit", create_child_after_first_commit)
+
+    assert late_children and late_children[0] != "pending"
+    assert _orphan_count(conversation_store) == 0
+    assert _remaining_rows(conversation_store, [late_children[0], root_id, child_a_id]) == {
+        "conversations": 0,
+        "items": 0,
+        "labels": 0,
+        "metadata": 0,
+    }
+
+
+def test_subtree_delete_keeps_the_root_while_children_keep_appearing(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Running out of passes fails with the root in place, never deleting it over a child."""
+    from omnigent.errors import ErrorCode, OmnigentError
+
+    root = conversation_store.create_conversation()
+    created: list[str] = []
+    journal_deleted: list[bool] = []
+
+    def note_journal_delete(conn, cursor, statement, parameters, context, executemany):
+        if statement.lstrip().startswith("DELETE FROM session_journal_heads"):
+            journal_deleted.append(True)
+
+    def create_child_after_journal_delete(session: Session) -> None:
+        # Each batch's journals commit just before its rows; a child appears then.
+        if journal_deleted and len(created) < 20:
+            journal_deleted.clear()
+            created.append(
+                conversation_store.create_conversation(
+                    kind="sub_agent",
+                    title=f"worker:{len(created)}",
+                    parent_conversation_id=root.id,
+                ).id
+            )
+
+    event.listen(conversation_store._engine, "after_cursor_execute", note_journal_delete)
+    event.listen(Session, "after_commit", create_child_after_journal_delete)
+    try:
+        with pytest.raises(OmnigentError) as raised:
+            asyncio.run(conversation_store.delete_conversation(root.id))
+    finally:
+        event.remove(conversation_store._engine, "after_cursor_execute", note_journal_delete)
+        event.remove(Session, "after_commit", create_child_after_journal_delete)
+
+    assert raised.value.code == ErrorCode.CONFLICT
+    assert created
+    assert conversation_store.get_conversation(root.id) is not None
+    assert _orphan_count(conversation_store) == 0
+
+    assert asyncio.run(conversation_store.delete_conversation(root.id)) is True
+    assert _remaining_rows(conversation_store, [root.id, *created])["conversations"] == 0
+    assert _orphan_count(conversation_store) == 0
 
 
 def _search_rows(store: SqlAlchemyConversationStore, conversation_ids: list[str]) -> int | None:
@@ -7149,24 +7248,30 @@ def test_fork_chunk_failure_rolls_back_partial_copy(
             if item_inserts == 2:
                 raise RuntimeError("second chunk fails")
 
+    fork_id = "ef" * 16
     event.listen(conversation_store._conv_engine, "before_cursor_execute", fail_second_chunk)
     try:
-        with pytest.raises(RuntimeError, match="second chunk fails"):
-            conversation_store.fork_conversation(source.id)
+        with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
+            with pytest.raises(RuntimeError, match="second chunk fails"):
+                conversation_store.fork_conversation(source.id, conversation_id=fork_id)
     finally:
         event.remove(conversation_store._conv_engine, "before_cursor_execute", fail_second_chunk)
 
     assert item_inserts == 2
     # Neither the destination conversation nor any partial items survive.
     assert count_rows() == before
+    assert _search_rows(conversation_store, [fork_id]) in (0, None)
+    search_deletes = [s for s in statements if "DELETE FROM conversation_items_fts" in s]
+    # The staged search rows go by rowid; nothing scans the index by conversation.
+    assert all("rowid BETWEEN" in statement for statement in search_deletes)
     assert conversation_store.list_items(source.id, limit=1000).data == source_items
 
 
-def test_fork_interrupted_before_cleanup_stays_hidden_and_retries_cleanly(
+def test_fork_whose_cleanup_fails_stays_hidden_and_keeps_its_id(
     conversation_store: SqlAlchemyConversationStore,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Staged items without a conversation row are invisible, and a retry replaces them."""
+    """Rows a failed cleanup leaves are invisible, and no later fork adopts them."""
     import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
 
     monkeypatch.setattr(store_mod, "_FORK_COPY_CHUNK_SIZE", 2)
@@ -7180,14 +7285,13 @@ def test_fork_interrupted_before_cleanup_stays_hidden_and_retries_cleanly(
         if statement.lstrip().startswith("INSERT INTO conversation_items "):
             item_inserts += 1
             if item_inserts == 2:
-                raise RuntimeError("process stops")
-        # The cleanup never reaches the database either, as when the process stops.
+                raise RuntimeError("copy fails")
         if statement.lstrip().startswith("DELETE FROM conversation_items"):
-            raise RuntimeError("cleanup unreachable")
+            raise RuntimeError("cleanup fails")
 
     event.listen(conversation_store._conv_engine, "before_cursor_execute", fail_copy_and_cleanup)
     try:
-        with pytest.raises(RuntimeError, match="process stops"):
+        with pytest.raises(RuntimeError, match="copy fails"):
             conversation_store.fork_conversation(source.id, conversation_id=fork_id)
     finally:
         event.remove(
@@ -7195,18 +7299,48 @@ def test_fork_interrupted_before_cleanup_stays_hidden_and_retries_cleanly(
         )
 
     assert _stored_positions(conversation_store, fork_id) == [0, 1]
-    assert _search_rows(conversation_store, [fork_id]) in (2, None)
     assert conversation_store.get_conversation(fork_id) is None
     assert fork_id not in {conv.id for conv in conversation_store.list_conversations().data}
+    # The journal reservation stays, so the id is never published with these rows.
+    with pytest.raises(IntegrityError):
+        conversation_store.fork_conversation(source.id, conversation_id=fork_id)
+    assert _stored_positions(conversation_store, fork_id) == [0, 1]
+    fork = conversation_store.fork_conversation(source.id)
+    assert len(conversation_store.list_items(fork.id).data) == 5
 
-    fork = conversation_store.fork_conversation(source.id, conversation_id=fork_id)
 
-    assert fork.id == fork_id
-    assert _stored_positions(conversation_store, fork_id) == list(range(5))
-    assert _search_rows(conversation_store, [fork_id]) in (5, None)
-    assert [item.data for item in conversation_store.list_items(fork_id).data] == [
-        item.data for item in conversation_store.list_items(source.id).data
-    ]
+def test_fork_cleanup_keeps_a_conversation_created_under_its_id(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Another create taking the fork's id mid-copy keeps only its own items."""
+    import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
+
+    monkeypatch.setattr(store_mod, "_FORK_COPY_CHUNK_SIZE", 2)
+    source = conversation_store.create_conversation()
+    conversation_store.append(source.id, [_user_message(f"item {index}") for index in range(5)])
+    fork_id = "ab" * 16
+    created: list[str] = []
+
+    def create_after_first_chunk(session: Session) -> None:
+        if created or not _stored_positions(conversation_store, fork_id):
+            return
+        created.append(fork_id)
+        conversation_store.create_conversation(conversation_id=fork_id)
+        conversation_store.append(fork_id, [_user_message("its own")])
+
+    event.listen(Session, "after_commit", create_after_first_chunk)
+    try:
+        with pytest.raises(Exception):  # noqa: B017 - the publish loses the id race
+            conversation_store.fork_conversation(source.id, conversation_id=fork_id)
+    finally:
+        event.remove(Session, "after_commit", create_after_first_chunk)
+
+    assert created == [fork_id]
+    assert conversation_store.get_conversation(fork_id) is not None
+    items = conversation_store.list_items(fork_id).data
+    assert [part["text"] for item in items for part in item.data.content] == ["its own"]  # type: ignore[union-attr]
+    assert _search_rows(conversation_store, [fork_id]) in (1, None)
 
 
 def test_fork_copies_history_in_bounded_chunks(

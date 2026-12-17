@@ -365,7 +365,8 @@ def test_last_session_delete_races_new_binding(
         removed = pool.submit(remove)
         survivor = admitted.result(timeout=15)
         removed.result(timeout=15)
-    assert batches == 2
+    # Children go first, two then one, and the root last.
+    assert batches == 3
     remaining = conversations.list_conversations(limit=10).data
     assert [row.id for row in remaining] == ([survivor] if survivor else [])
     if survivor:

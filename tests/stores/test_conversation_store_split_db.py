@@ -481,12 +481,11 @@ def test_delete_conversation_error_leaves_everything_for_a_retry(
     assert _count(omnigent_db, "omnigent_conversation_metadata") == 0
 
 
-def test_delete_conversation_logs_cleanup_failure_after_its_rows_are_gone(
+def test_delete_conversation_cleanup_failure_keeps_the_root_for_a_retry(
     omnigent_db: Path,
     conv_db: Path,
     store: SqlAlchemyConversationStore,
     monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
 ) -> None:
     from sqlalchemy import event
     from sqlalchemy.exc import OperationalError
@@ -512,13 +511,20 @@ def test_delete_conversation_logs_cleanup_failure_after_its_rows_are_gone(
 
     event.listen(store._engine, "before_cursor_execute", fail_second_cleanup_batch)
     try:
-        assert asyncio.run(store.delete_conversation(parent.id)) is True
+        # The child's batch completes; the parent's metadata cleanup fails before its
+        # rows go, so the parent stays in place with its metadata.
+        with pytest.raises(OperationalError):
+            asyncio.run(store.delete_conversation(parent.id))
     finally:
         event.remove(store._engine, "before_cursor_execute", fail_second_cleanup_batch)
+    assert _col(conv_db, "conversations", "id") == [parent.id]
+    assert _col(omnigent_db, "omnigent_conversation_metadata", "id") == [parent.id]
+    assert [deleted.id for deleted in notified] == [child.id]
+
+    assert asyncio.run(store.delete_conversation(parent.id)) is True
     assert _count(conv_db, "conversations") == 0
-    assert _col(omnigent_db, "omnigent_conversation_metadata", "id") == [child.id]
-    assert [deleted.id for deleted in notified] == [parent.id]
-    assert f"Deleted conversation {parent.id} but failed to clean up" in caplog.text
+    assert _count(omnigent_db, "omnigent_conversation_metadata") == 0
+    assert [deleted.id for deleted in notified] == [child.id, parent.id]
 
 
 # ── get_runner_ids / get_session_connectivity ──────────
