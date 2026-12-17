@@ -9125,6 +9125,8 @@ def _measured_prefix_bytes(transcript_path: Path) -> int | None:
 
 
 _ERRNO_CHAIN_MAX_DEPTH = 3
+# EDQUOT is absent on some platforms; fall back to ENOSPC so the set stays valid.
+_DISK_FULL_ERRNOS = frozenset({errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)})
 
 
 def _os_error_with_errno(exc: BaseException) -> OSError | None:
@@ -9400,6 +9402,14 @@ def _native_terminal_start_error_payload(
             "Windows. Use an SDK-based harness (e.g. claude-sdk, cursor, "
             "copilot, or codex) for this agent, or run it on Linux/macOS."
         )
+    elif os_error is not None and os_error.errno in _DISK_FULL_ERRNOS:
+        # The log pointer is dropped here: with it the message overflows the
+        # persisted error label and the trailing Error ID is cut off.
+        cause = _native_terminal_start_failure_cause(exc)
+        message = (
+            f"Native {runtime_name} terminal failed to start ({cause}): "
+            "host disk is full; free disk space and try again."
+        )
     else:
         log_reference = process_log_reference("runner")
         cause = _native_terminal_start_failure_cause(exc)
@@ -9407,13 +9417,6 @@ def _native_terminal_start_error_payload(
             f"Native {runtime_name} terminal failed to start ({cause}); "
             f"see the runner log for details: {log_reference}"
         )
-        if os_error is not None and os_error.errno in (
-            errno.ENOSPC,
-            getattr(errno, "EDQUOT", errno.ENOSPC),
-        ):
-            message = (
-                f"{message} The host's disk is full; free disk space on the host and try again."
-            )
     return {
         "code": _NATIVE_TERMINAL_START_FAILED_CODE,
         "error_id": error_id,
