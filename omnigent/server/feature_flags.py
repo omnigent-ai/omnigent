@@ -744,8 +744,8 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
     FeatureDefinition(
         feature=Feature.CANCEL_ABANDONED_READS,
         description=(
-            "Stop a read request's handler when its client disconnects before a response "
-            "starts, so its queued thread work never runs"
+            "Stop a session read's handler (list, one session, stream setup) when its "
+            "client disconnects before a response starts, so its queued thread work never runs"
         ),
         owner="server",
         review_by_release="0.33.0",

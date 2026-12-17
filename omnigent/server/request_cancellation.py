@@ -1,4 +1,4 @@
-"""Stop a read request's handler once its client has gone.
+"""Stop a session read's handler once its client has gone.
 
 Under uvicorn an HTTP handler keeps running after its client disconnects: only a
 streaming response's body loop listens for ``http.disconnect``. A read that is
@@ -13,13 +13,22 @@ disconnect and cancels the request's task while no response has started.
 Cancelling the task cancels the executor job it awaits, so a queued read never
 starts. Scope:
 
-* Read methods only (GET, HEAD, OPTIONS). A write keeps finishing after its
-  client leaves, as before, so a disconnect never leaves one half-applied.
-* Before ``http.response.start`` only: a non-streaming response's whole handler,
-  and a stream's setup reads. Once a response has started, the disconnect is
-  passed to the app, and a streaming response ends itself as it always has.
+* Only ``GET`` on :data:`CANCELLABLE_READ_ROUTES`: the session list, one
+  session, and a session's event stream. Their handlers only read (the stream's
+  runner relay is a task of its own), and the managed deployment already cancels
+  them on disconnect. Every other request, including GETs that write (an OAuth
+  callback, a credential refresh), keeps finishing after its client leaves, as
+  before. A route joins the list only once its handler is known to be safe to
+  stop at any await.
+* Before ``http.response.start`` only: the session reads, and the stream's setup
+  reads. Once a response has started, the disconnect is passed to the app, and a
+  streaming response ends itself as it always has.
 * Work that must outlive the request (``await_joined`` / ``to_thread_joined``,
   ``asyncio.shield``, tasks it spawned) keeps its own semantics.
+
+These routes take no request body. If a GET did send a body the app never reads,
+its second frame would wait in the one-slot handoff and the disconnect behind it
+would go unseen: that request simply runs on, as without this middleware.
 
 The handler keeps running in the request's own task, so context variables and
 the outer error handling behave exactly as without this middleware. A
@@ -35,13 +44,22 @@ already in flight: their disconnect is handed to the app, as with the gate off.
 from __future__ import annotations
 
 import asyncio
+import re
 
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from omnigent.server.feature_flags import DeploymentGate, deployment_gate_enabled
 
 _GATE_NAME = "cancel_abandoned_reads"
-_READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+# GET routes whose handlers only read, so stopping one at any await loses nothing.
+CANCELLABLE_READ_ROUTES: tuple[re.Pattern[str], ...] = tuple(
+    re.compile(pattern)
+    for pattern in (
+        r"^/v1/sessions$",
+        r"^/v1/sessions/[^/]+$",
+        r"^/v1/sessions/[^/]+/stream$",
+    )
+)
 _DISCONNECT: Message = {"type": "http.disconnect"}
 
 
@@ -54,19 +72,28 @@ class ClientDisconnectCancellationMiddleware:
     """Cancel a read request's handler when its client disconnects first.
 
     :param app: Downstream ASGI app.
+    :param routes: Paths of the GET routes it may cancel, e.g. ``/v1/sessions/{id}``.
     :param enabled: The gate, read per request and again at the disconnect. While
         it is off, requests pass straight through.
     """
 
-    def __init__(self, app: ASGIApp, *, enabled: DeploymentGate = True) -> None:
+    def __init__(
+        self,
+        app: ASGIApp,
+        *,
+        enabled: DeploymentGate = True,
+        routes: tuple[re.Pattern[str], ...] = CANCELLABLE_READ_ROUTES,
+    ) -> None:
         self.app = app
         self._enabled = enabled
+        self._routes = routes
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         request_task = asyncio.current_task()
         if (
             scope["type"] != "http"
-            or scope.get("method") not in _READ_METHODS
+            or scope.get("method") != "GET"
+            or not any(route.match(scope.get("path", "")) for route in self._routes)
             or request_task is None
             or not deployment_gate_enabled(self._enabled, _GATE_NAME)
         ):

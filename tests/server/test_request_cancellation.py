@@ -44,8 +44,8 @@ class _Client:
         await self.delivered.wait()
 
 
-def _scope(method: str = "GET") -> Scope:
-    return {"type": "http", "method": method, "path": "/v1/sessions/s1", "headers": []}
+def _scope(method: str = "GET", path: str = "/v1/sessions/s1") -> Scope:
+    return {"type": "http", "method": method, "path": path, "headers": []}
 
 
 async def _respond(send: Send) -> None:
@@ -54,10 +54,15 @@ async def _respond(send: Send) -> None:
 
 
 def _serve(
-    app: App, client: _Client, *, method: str = "GET", enabled: DeploymentGate = True
+    app: App,
+    client: _Client,
+    *,
+    method: str = "GET",
+    path: str = "/v1/sessions/s1",
+    enabled: DeploymentGate = True,
 ) -> asyncio.Task[None]:
     middleware = ClientDisconnectCancellationMiddleware(app, enabled=enabled)
-    return asyncio.create_task(middleware(_scope(method), client.receive, client.send))
+    return asyncio.create_task(middleware(_scope(method, path), client.receive, client.send))
 
 
 async def test_disconnect_cancels_a_read_and_its_queued_thread_job() -> None:
@@ -85,22 +90,56 @@ async def test_disconnect_cancels_a_read_and_its_queued_thread_job() -> None:
     assert task.cancelling() == 0
 
 
-@pytest.mark.parametrize("method", ["POST", "PUT", "PATCH", "DELETE"])
-async def test_a_write_keeps_running_after_its_client_leaves(method: str) -> None:
-    release = asyncio.Event()
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("POST", "/v1/sessions/s1"),
+        ("PATCH", "/v1/sessions/s1"),
+        ("DELETE", "/v1/sessions/s1"),
+        ("PUT", "/v1/sessions/s1/labels"),
+        # GETs that write: an OAuth callback stores credentials, a repo list may
+        # refresh them.
+        ("GET", "/v1/connections/github/callback"),
+        ("GET", "/v1/connections/github/repos"),
+        ("GET", "/v1/sessions/s1/labels"),
+    ],
+)
+async def test_other_requests_keep_running_after_their_client_leaves(
+    method: str, path: str
+) -> None:
+    entered = asyncio.Event()
+    seen: list[str] = []
 
     async def app(scope: Scope, receive: Receive, send: Send) -> None:
-        # A write handler never reads past its body, so the disconnect stays unread.
-        await release.wait()
+        seen.append((await receive())["type"])
+        entered.set()
+        # Still running once the client is gone, and told so by the server.
+        seen.append((await receive())["type"])
         await _respond(send)
 
     client = _Client()
-    task = _serve(app, client, method=method)
+    task = _serve(app, client, method=method, path=path)
+    await entered.wait()
     client.gone.set()
-    release.set()
     await asyncio.wait_for(task, 5)
-    assert not client.delivered.is_set()
+    assert seen == ["http.request", "http.disconnect"]
     assert [m["type"] for m in client.sent] == ["http.response.start", "http.response.body"]
+
+
+@pytest.mark.parametrize("path", ["/v1/sessions", "/v1/sessions/s1", "/v1/sessions/s1/stream"])
+async def test_each_session_read_route_is_cancelled(path: str) -> None:
+    entered = asyncio.Event()
+
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        entered.set()
+        await asyncio.Event().wait()
+
+    client = _Client()
+    task = _serve(app, client, path=path)
+    await entered.wait()
+    await client.leave()
+    await asyncio.wait_for(task, 5)
+    assert client.sent == []
 
 
 async def test_turning_the_gate_off_applies_to_new_and_in_flight_reads() -> None:
@@ -234,6 +273,31 @@ async def test_an_outer_cancellation_still_propagates() -> None:
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
+
+
+async def test_an_outer_cancellation_alongside_ours_still_propagates() -> None:
+    entered = asyncio.Event()
+    cancels = 0
+
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        nonlocal cancels
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancels += 1
+            raise
+
+    client = _Client()
+    task = _serve(app, client)
+    await entered.wait()
+    # The client leaves and the server tears the request down in the same moment:
+    # ours is swallowed, the outer one is not.
+    client.gone.set()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert cancels == 1
 
 
 async def test_an_outer_layer_that_already_cancels_on_disconnect_wraps_it_cleanly() -> None:
