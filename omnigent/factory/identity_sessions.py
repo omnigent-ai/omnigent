@@ -590,6 +590,7 @@ async def _start_identity_session(
         return identity
 
     snapshot = await asyncio.to_thread(check_existing_start)
+    from omnigent.server.routes._host_launch import routed_slice_key
     from omnigent.server.routes._session_create_validation import (
         saved_managed_repository,
         server_sandbox_providers,
@@ -743,7 +744,8 @@ async def _start_identity_session(
         ):
             raise OmnigentError("The role settings changed; retry", code=ErrorCode.CONFLICT)
         fields = dict(validated[0].fields)
-        placement = () if fields.get("host_type") == "managed" else ("workspace", "git")
+        managed = fields.get("host_type") == "managed"
+        placement = () if managed else ("workspace", "git")
         for field in ("agent_id", *placement):
             if field not in fields and field in project.config:
                 fields[field] = project.config[field]
@@ -778,6 +780,7 @@ async def _start_identity_session(
             fields=fields,
             identity_source=caller.source_session_id,
             authority=RoleSessionAuthority.capture(),
+            caller_slice_keyed=managed and routed_slice_key(request) is not None,
             client_surface=client_surface,
             browser_agent_tools=browser_labels.get(BROWSER_AGENT_TOOLS_LABEL),
             started_by=started_by,
