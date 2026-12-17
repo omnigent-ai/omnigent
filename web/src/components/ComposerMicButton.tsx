@@ -148,8 +148,7 @@ export const ComposerMicButton = memo(function ComposerMicButton({
   const [Ctor] = useState(getRecognitionCtor);
   const [nativeDictation] = useState(() => nativeDictationBridge() !== undefined);
   // Set once the device can't transcribe a take (its language), so later takes skip it.
-  const nativeUnavailableLangRef = useRef<string | null>(null);
-  const unmountedRef = useRef(false);
+  const nativeUnavailableRef = useRef(false);
   const electron = isElectronShell();
   const [systemDictationBridge] = useState(supportsSystemDictation);
   const serverInfo = useServerInfo();
@@ -393,21 +392,20 @@ export const ComposerMicButton = memo(function ComposerMicButton({
 
   // Release the mic if the component unmounts mid-take (e.g. the
   // new-chat dialog closes while dictating).
-  useEffect(() => {
-    unmountedRef.current = false;
-    return () => {
-      unmountedRef.current = true;
+  useEffect(
+    () => () => {
       sessionRef.current?.cancel();
       sessionRef.current = null;
-    };
-  }, []);
+    },
+    [],
+  );
 
   // Second getUserMedia stream just for visualization — Web Speech API
   // hides its audio buffer. Chrome batches the permission to one prompt.
   useEffect(() => {
     if (!isListening) return;
     // The iOS transcriber holds the microphone; a second capture would contend for it.
-    if (nativeDictation && nativeUnavailableLangRef.current !== lang) return;
+    if (nativeDictation && !nativeUnavailableRef.current) return;
     let cancelled = false;
     let stream: MediaStream | null = null;
     let audioCtx: AudioContext | null = null;
@@ -470,7 +468,7 @@ export const ComposerMicButton = memo(function ComposerMicButton({
         if (el) el.style.transform = `scaleY(${BAR_BASELINE})`;
       }
     };
-  }, [isListening, nativeDictation, lang]);
+  }, [isListening, nativeDictation]);
 
   // Server or on-device dictation toggle. Start resolves only once audio
   // flows, so isListening flips exactly then.
@@ -536,18 +534,15 @@ export const ComposerMicButton = memo(function ComposerMicButton({
             setIsListening(false);
           },
         });
-        if (unmountedRef.current) {
-          next.cancel();
-          return;
-        }
         sessionRef.current = next;
         setError(null);
         setIsListening(true);
       } catch (startError) {
         if (startError instanceof NativeDictationUnavailableError) {
+          nativeUnavailableRef.current = true;
           setConnecting(false);
           serverBusyRef.current = false;
-          if (!unmountedRef.current && !disabledRef.current) toggleRef.current();
+          toggleRef.current();
           return;
         }
         reportError(
@@ -571,15 +566,7 @@ export const ComposerMicButton = memo(function ComposerMicButton({
     [toggleStreaming],
   );
   const toggleNative = useCallback(
-    () =>
-      toggleStreaming((events) =>
-        NativeDictationSession.start(events, lang).catch((startError: unknown) => {
-          if (startError instanceof NativeDictationUnavailableError) {
-            nativeUnavailableLangRef.current = lang;
-          }
-          throw startError;
-        }),
-      ),
+    () => toggleStreaming((events) => NativeDictationSession.start(events, lang)),
     [toggleStreaming, lang],
   );
   toggleServerRef.current = toggleServer;
@@ -603,8 +590,7 @@ export const ComposerMicButton = memo(function ComposerMicButton({
       void toggleServer();
       return;
     }
-    // Read from the ref: a failed native start retries this same tap before a re-render.
-    if (nativeDictation && nativeUnavailableLangRef.current !== lang) {
+    if (nativeDictation && !nativeUnavailableRef.current) {
       void toggleNative();
       return;
     }
@@ -645,7 +631,6 @@ export const ComposerMicButton = memo(function ComposerMicButton({
     isListening,
     Ctor,
     electron,
-    lang,
     nativeDictation,
     serverAvailable,
     systemDictation,
