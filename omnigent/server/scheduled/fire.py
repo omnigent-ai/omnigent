@@ -1161,6 +1161,8 @@ async def _run_fire_for_task(
             hand_off = False
 
     await recorder.check()
+    # Before this run provisions its sandbox, so the new sandbox gets quota an earlier one freed.
+    await _free_earlier_run_sandboxes(deps, task, recorder.run_id)
     try:
         start_fire_stage("session_create")
         effective = await _own_task_agent(deps, effective)
@@ -4604,3 +4606,136 @@ async def _terminate_run_sandbox(
                 clear_profile=True,
             )
     await terminate_managed_host(host, deps.host_store, deps.sandbox_config, keep_if_bound=True)
+
+
+# A new-session managed fire frees its task's earlier sandboxes before it provisions its own.
+# A sandbox is retired only once its host has been offline for SANDBOX_CLEANUP_OFFLINE_S.
+SANDBOX_CLEANUP_MAX_TEARDOWNS = 10
+SANDBOX_CLEANUP_SCAN_RUNS = 100
+# Bounds when a new retirement may start. A started retirement is never interrupted.
+SANDBOX_CLEANUP_BUDGET_S = 5.0
+SANDBOX_CLEANUP_OFFLINE_S = 30 * 60
+# Read through a module attribute so tests can drive the budget boundary.
+_budget_clock: Callable[[], float] = time.monotonic
+_FINISHED_RUN_STATUSES = frozenset({"succeeded", "failed"})
+
+
+async def _free_earlier_run_sandboxes(
+    deps: FireDeps, task: ScheduledTask, current_run_id: str
+) -> None:
+    """Retire the sandboxes of a new-session managed task's earlier finished runs.
+
+    Runs are freed newest first, before this fire provisions its own sandbox, so the
+    provider's quota is available to the new launch. Does nothing unless the
+    ``scheduled_run_sandbox_cleanup`` feature is enabled, which is checked before any
+    read. Errors are logged and never fail the fire.
+    """
+    if task.session_mode != "new" or task.execution_target != "managed_sandbox":
+        return
+    try:
+        # A failing flag provider is logged and disables cleanup for this fire only.
+        if not deployment_gate_enabled(
+            lambda: _cleanup_flag_on(deps), "scheduled_run_sandbox_cleanup"
+        ):
+            return
+        if (
+            deps.host_store is None
+            or deps.conversation_store is None
+            or deps.sandbox_config is None
+        ):
+            return
+        await _free_earlier_run_sandboxes_now(deps, task, current_run_id)
+    except Exception:
+        _logger.exception("scheduled fire: task %s could not free earlier sandboxes", task.id)
+
+
+def _cleanup_flag_on(deps: FireDeps) -> bool:
+    """Whether the cleanup feature is enabled in this server's feature snapshot."""
+    flags = getattr(deps.app_state, "feature_flags", None)
+    return flags is not None and flags.enabled(Feature.SCHEDULED_RUN_SANDBOX_CLEANUP)
+
+
+async def _free_earlier_run_sandboxes_now(
+    deps: FireDeps, task: ScheduledTask, current_run_id: str
+) -> None:
+    host_store, conversation_store = deps.host_store, deps.conversation_store
+    if host_store is None or conversation_store is None:
+        return
+    # Read one extra run: the current run is excluded before the window applies.
+    listed, _ = await asyncio.to_thread(
+        deps.scheduled_task_store.list_runs, task.id, limit=SANDBOX_CLEANUP_SCAN_RUNS + 1
+    )
+    earlier = [run for run in listed if run.id != current_run_id][:SANDBOX_CLEANUP_SCAN_RUNS]
+    deadline = _budget_clock() + SANDBOX_CLEANUP_BUDGET_S
+    offline_before = int(time.time()) - SANDBOX_CLEANUP_OFFLINE_S
+    torn_down = 0
+    for run in earlier:
+        if torn_down >= SANDBOX_CLEANUP_MAX_TEARDOWNS:
+            break
+        if _budget_clock() >= deadline:
+            _logger.warning(
+                "scheduled fire: task %s reached its sandbox cleanup budget; the rest waits "
+                "for a later fire",
+                task.id,
+            )
+            break
+        if run.status not in _FINISHED_RUN_STATUSES:
+            continue
+        try:
+            # A recorded host is used as is. A legacy run records none, so its session's
+            # current binding names the sandbox.
+            host_id = run.host_id
+            if host_id is None and run.conversation_id is not None:
+                conv = await asyncio.to_thread(
+                    conversation_store.get_conversation, run.conversation_id, label_keys=()
+                )
+                host_id = conv.host_id if conv is not None else None
+            if host_id is None or host_id == continued_sandbox_host_id(
+                run.scheduled_task_id, run.workspace_id
+            ):
+                continue
+            host = await asyncio.to_thread(host_store.get_host, host_id)
+            # Users' own hosts have no sandbox provider and are never torn down here.
+            if host is None or host.sandbox_provider is None or not _task_owns_host(task, host):
+                continue
+            if await _retire_idle_run_sandbox(
+                deps, host, run.conversation_id, offline_before, deadline
+            ):
+                torn_down += 1
+        except Exception:
+            _logger.exception(
+                "scheduled fire: task %s could not free the sandbox of run %s",
+                task.id,
+                run.id,
+            )
+
+
+async def _retire_idle_run_sandbox(
+    deps: FireDeps,
+    host: Any,
+    conversation_id: str | None,
+    offline_before: int,
+    deadline: float,
+) -> bool:
+    """Retire one run's sandbox if its host is offline, then terminate it.
+
+    The store checks liveness under the host lock and tombstones the host, unbinding the
+    session, in one transaction; termination starts only after that commit.
+    """
+    from omnigent.server.managed_hosts import terminate_managed_host
+
+    tombstone = await asyncio.to_thread(
+        deps.conversation_store.retire_idle_run_sandbox,
+        host.host_id,
+        expected_host=host,
+        conversation_id=conversation_id,
+        offline_before=offline_before,
+        # Rechecked after the locks are taken, immediately before the commit.
+        within_budget=lambda: _budget_clock() < deadline,
+    )
+    if tombstone is None or deps.host_store is None:
+        return False
+    await terminate_managed_host(
+        tombstone, deps.host_store, deps.sandbox_config, keep_if_bound=True
+    )
+    return True
