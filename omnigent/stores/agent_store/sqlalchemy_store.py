@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import builtins
+from collections.abc import Callable
 from typing import cast
 
 from sqlalchemy import CursorResult, and_, asc, case, desc, select, update
@@ -39,17 +40,6 @@ _USER_AGENT_READ_CAP = 50
 def _is_original(row: SqlAgent) -> bool:
     """Whether the row's bundle is stored under its own id (not a fork/switch copy)."""
     return is_original_agent(row.id, row.bundle_location)
-
-
-def _minted_for_role(row: SqlAgent) -> bool:
-    """Whether Factory minted this row for one project role (see factory.role_agents).
-
-    Read lazily: importing the Factory module here would cycle through the store
-    package while it loads.
-    """
-    from omnigent.factory.role_agents import MINTED_AGENT_MARKER
-
-    return isinstance(row.description, str) and row.description.startswith(MINTED_AGENT_MARKER)
 
 
 class SqlAlchemyAgentStore(AgentStore):
@@ -103,6 +93,22 @@ class SqlAlchemyAgentStore(AgentStore):
             self._conv_engine,
             query_name_prefix="omnigent.agent_store",
         )
+        # The Factory gate, unset until the server registers it: while Factory
+        # can run, its additive ``agents.project_id`` column exists, so the
+        # personal listing can filter project agents in SQL.
+        self._factory_available: Callable[[], bool] | None = None
+
+    def set_factory_available(self, available: Callable[[], bool]) -> None:
+        """Note when Factory can run on this server — the gate its runtime uses.
+
+        A project agent exists for its project's roles and forks, not for the
+        owner's own chats, so while Factory is available the personal listing
+        filters them out in SQL, where ``ix_agents_owner_project_created`` leads
+        with the owner's own agents (``project_id IS NULL``). Without Factory
+        none can exist, and the listing stays as it was — naming no column a
+        database that hasn't applied Factory's revision may not have.
+        """
+        self._factory_available = available
 
     def _session_id_for_agent(self, agent_id: str) -> str | None:
         """
@@ -601,11 +607,8 @@ class SqlAlchemyAgentStore(AgentStore):
                 or row.project_id != project_id
             ):
                 return None
+            # A personal agent shows in the owner's own lists again.
             row.project_id = None
-            # A personal agent shows in the owner's own lists, so it stops being one
-            # Factory minted for a role.
-            if _minted_for_role(row):
-                row.description = None
             row.updated_at = now_epoch()
             return sql_agent_to_entity(row)
 
@@ -641,11 +644,14 @@ class SqlAlchemyAgentStore(AgentStore):
         limit: int,
         after: str | None,
     ) -> PagedList[Agent]:
-        """List owned originals; only a gated project listing reads the project column.
+        """List owned originals; only a gated listing names the project column.
 
-        A personal listing skips the agents Factory minted for project roles; the
-        query can't filter them by ``project_id``, which ordinary agent queries
-        never name, so their description marker tells them apart in Python.
+        A personal listing filters project agents out in SQL — they exist for
+        their project, not for the owner's own chats, and filtering after the
+        page would let enough of them spend the listing's pages — but only
+        while Factory is available, since its additive ``project_id`` column
+        exists only where Factory is. Without Factory no project agent can
+        exist, and the listing stays as it was.
         """
         mine = (
             SqlAgent.workspace_id == current_workspace_id(),
@@ -656,6 +662,8 @@ class SqlAlchemyAgentStore(AgentStore):
 
         if project_id is not None:
             mine = (*mine, SqlAgent.project_id == project_id)
+        elif self._factory_available is not None and self._factory_available():
+            mine = (*mine, SqlAgent.project_id.is_(None))
         session_context = (
             self._session("list_user_agents")
             if project_id is None
@@ -688,9 +696,7 @@ class SqlAlchemyAgentStore(AgentStore):
                 if len(kept) >= limit:
                     break
                 consumed += 1
-                # A role's own agent exists for that role, not for the owner's chats,
-                # so only a project listing shows it.
-                if _is_original(row) and (project_id is not None or not _minted_for_role(row)):
+                if _is_original(row):
                     kept.append(sql_agent_to_entity(row))
             last_read = read[consumed - 1].id if consumed else None
         return PagedList(

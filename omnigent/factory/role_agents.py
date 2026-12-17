@@ -13,7 +13,9 @@ A minted agent is never deleted on the role's behalf: the role's sessions stay
 in the project after it is gone, so its agent must outlive it. A retained
 minted agent is an ordinary project agent — listed with the project's agents,
 promotable, removable through the agent routes that already protect sessions
-— only the owner's personal lists keep it out.
+— and out of the owner's personal lists, which exclude project agents by
+scope, not by any marker on the row: nothing the owner can edit moves an
+agent between lists.
 
 A role's agent is prepared before its create runs — the default's bundle read
 once, checked, copied — and its row lands inside the create's own write
@@ -46,14 +48,6 @@ from omnigent.spec.tar_utils import ExtractionError
 
 _logger = logging.getLogger(__name__)
 
-# Minted role agents carry this marker, and only this marker, as their
-# description: it tells them apart from agents the owner forked into the
-# project without reading the deferred ``project_id`` column outside Factory.
-# No identity text is copied into the agent row — a different storage domain,
-# with no Factory encryption and reads by every project reader — so a name the
-# identity store redacts stays redacted everywhere.
-MINTED_AGENT_MARKER = "Factory role agent"
-
 
 class RoleAgentSource(Protocol):
     """Where role agents are minted: the Factory runtime."""
@@ -74,18 +68,17 @@ class RoleAgentSource(Protocol):
 @dataclass(frozen=True)
 class PreparedAgent:
     """A minted agent with everything but its row: its bundle copy is already
-    stored, and the role's own create transaction inserts the row."""
+    stored, and the role's own create transaction inserts the row.
+
+    Its description is the source agent's own, copied like a fork's — never
+    identity text, which the agent row (a different storage domain, with no
+    Factory encryption and reads by every project reader) must not carry."""
 
     agent_id: str
     name: str
     bundle_location: str
     owner: str | None
-    description: str
-
-
-def is_minted_role_agent(agent: Agent) -> bool:
-    """Whether *agent* is one Factory minted for a role, not one the owner added."""
-    return isinstance(agent.description, str) and agent.description.startswith(MINTED_AGENT_MARKER)
+    description: str | None
 
 
 def default_role_agent(factory: RoleAgentSource, project: Project) -> Agent | None:
@@ -179,7 +172,7 @@ def _prepare(factory: RoleAgentSource, project: Project) -> PreparedAgent | None
         name=source.name,
         bundle_location=location,
         owner=agent_owner(project),
-        description=MINTED_AGENT_MARKER,
+        description=source.description,
     )
 
 

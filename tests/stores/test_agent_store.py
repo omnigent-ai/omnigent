@@ -1028,32 +1028,30 @@ def test_agent_updates_are_workspace_scoped(agent_store: SqlAlchemyAgentStore) -
         assert agent_store.get(agent.id) == other
 
 
-def test_project_agent_pages_and_promotions_keep_ordinary_reads_unchanged(
+def _in_project(
+    store: SqlAlchemyAgentStore, name: str, project_id: str, owner: str = _OWNER
+) -> Agent:
+    """Insert one of *owner*'s agents in *project_id*, with its own bundle."""
+    agent_id = uuid.uuid4().hex
+    return store.create_project_agent(
+        agent_id, name, f"{agent_id}/{_SHA}", owner=owner, project_id=project_id
+    )
+
+
+def test_without_factory_a_personal_listing_reads_unchanged(
     agent_store: SqlAlchemyAgentStore, clock: None
 ) -> None:
+    """Without Factory no project agent can exist, so its listing never names the
+    project column and reads every original the owner owns, as it always did."""
     project, other_project = uuid.uuid4().hex, uuid.uuid4().hex
     personal = _user_agent(agent_store, "personal")
-
-    def in_project(
-        name: str,
-        project_id: str = project,
-        owner: str = _OWNER,
-        description: str | None = None,
-    ) -> Agent:
-        agent_id = uuid.uuid4().hex
-        return agent_store.create_project_agent(
-            agent_id,
-            name,
-            f"{agent_id}/{_SHA}",
-            owner=owner,
-            project_id=project_id,
-            description=description,
-        )
-
-    first, second = in_project("first"), in_project("second")
-    in_project("elsewhere", other_project)
-    in_project("bobs", owner="bob@example.com")
-    role_agent = in_project("role-agent", description="Factory role agent")
+    first, second = (
+        _in_project(agent_store, "first", project),
+        _in_project(agent_store, "second", project),
+    )
+    _in_project(agent_store, "elsewhere", other_project)
+    _in_project(agent_store, "bobs", project, owner="bob@example.com")
+    _in_project(agent_store, "role-agent", project)
     assert (first.project_id, personal.project_id) == (project, None)
 
     page = agent_store.list_project_agents(_OWNER, project, limit=1)
@@ -1062,20 +1060,56 @@ def test_project_agent_pages_and_promotions_keep_ordinary_reads_unchanged(
     assert _names(rest) == ["second"] and rest.has_more
     tail = agent_store.list_project_agents(_OWNER, project, limit=1, after=rest.last_id)
     assert _names(tail) == ["first"] and not tail.has_more
-    # Agents the owner forked into the project stay in the personal list; the ones
-    # Factory minted for a role don't, since each exists for one role.
+    # No Factory gate, so no filter: every original the owner owns lists,
+    # wherever it lives, as before Factory existed.
     assert _names(agent_store.list_user_agents(_OWNER)) == [
+        "role-agent",
         "elsewhere",
         "second",
         "first",
         "personal",
     ]
-    ordinary = agent_store.get(first.id)
-    scoped = agent_store.get_for_factory(first.id)
-    assert ordinary is not None and ordinary.project_id is None
-    assert scoped is not None and scoped.project_id == project
+    # Promotion still makes a project agent personal, wherever it lists today.
+    promoted = agent_store.promote_project_agent(second.id, owner=_OWNER, project_id=project)
+    assert promoted is not None and promoted.project_id is None
+    assert _names(agent_store.list_project_agents(_OWNER, project)) == ["role-agent", "first"]
 
-    # Only the owner promotes, only from the agent's own project.
+
+def test_with_factory_a_personal_listing_keeps_project_agents_out_by_scope(
+    agent_store: SqlAlchemyAgentStore, clock: None
+) -> None:
+    """With Factory available, a project agent — a role's own, or one the owner
+    forked in — stays out of the personal listing until promoted, whatever its
+    description says, and no edit moves it between lists."""
+    agent_store.set_factory_available(lambda: True)  # as the server registers it
+    project, other_project = uuid.uuid4().hex, uuid.uuid4().hex
+    personal = _user_agent(agent_store, "personal")
+    _in_project(agent_store, "first", project)
+    second = _in_project(agent_store, "second", project)
+    _in_project(agent_store, "elsewhere", other_project)
+    role_agent = _in_project(agent_store, "role-agent", project)
+
+    # The project listing pages as before; the personal one holds only the
+    # owner's own agents.
+    page = agent_store.list_project_agents(_OWNER, project, limit=1)
+    assert _names(page) == ["role-agent"] and page.has_more
+    rest = agent_store.list_project_agents(_OWNER, project, limit=1, after=page.last_id)
+    assert _names(rest) == ["second"] and rest.has_more
+    tail = agent_store.list_project_agents(_OWNER, project, limit=1, after=rest.last_id)
+    assert _names(tail) == ["first"] and not tail.has_more
+    assert _names(agent_store.list_user_agents(_OWNER)) == ["personal"]
+    assert _names(agent_store.list_project_agents(_OWNER, other_project)) == ["elsewhere"]
+
+    # Editing a role agent's description, as the agents route does, changes
+    # nothing about its scope: it stays out of the personal listing.
+    edited = agent_store.update_configuration(
+        role_agent, role_agent.bundle_location, description="the owner's own text"
+    )
+    assert edited is not None and edited.description == "the owner's own text"
+    assert _names(agent_store.list_user_agents(_OWNER)) == ["personal"]
+
+    # Only the owner promotes, only from the agent's own project, and
+    # promotion returns the agent to the personal listing.
     assert (
         agent_store.promote_project_agent(second.id, owner=_OWNER, project_id=other_project)
         is None
@@ -1087,19 +1121,26 @@ def test_project_agent_pages_and_promotions_keep_ordinary_reads_unchanged(
     assert agent_store.promote_project_agent(personal.id, owner=_OWNER, project_id=project) is None
     promoted = agent_store.promote_project_agent(second.id, owner=_OWNER, project_id=project)
     assert promoted is not None and promoted.project_id is None
-    assert _names(agent_store.list_user_agents(_OWNER)) == [
-        "elsewhere",
-        "second",
-        "first",
-        "personal",
-    ]
+    assert _names(agent_store.list_user_agents(_OWNER)) == ["second", "personal"]
     assert _names(agent_store.list_project_agents(_OWNER, project)) == ["role-agent", "first"]
-    unmarked = agent_store.promote_project_agent(role_agent.id, owner=_OWNER, project_id=project)
-    assert unmarked is not None and unmarked.project_id is None
-    assert _names(agent_store.list_user_agents(_OWNER)) == [
-        "role-agent",
-        "elsewhere",
-        "second",
-        "first",
-        "personal",
+
+
+def test_a_flood_of_project_agents_spends_no_personal_page(
+    agent_store: SqlAlchemyAgentStore, clock: None
+) -> None:
+    """Project agents excluded in SQL can't exhaust the personal listing's pages:
+    a picker that reads five pages of fifty still reaches an ordinary agent."""
+    agent_store.set_factory_available(lambda: True)  # as the server registers it
+    project = uuid.uuid4().hex
+    ordinary = _user_agent(agent_store, "ordinary")
+    # Newer than the ordinary agent: enough project agents to fill every page a
+    # client reads — retained role agents accumulate as roles come and go.
+    for i in range(300):
+        _in_project(agent_store, f"role {i}", project)
+
+    page = agent_store.list_user_agents(_OWNER, limit=50)
+    assert [agent.id for agent in page.data] == [ordinary.id] and not page.has_more
+    assert _names(agent_store.list_project_agents(_OWNER, project, limit=2)) == [
+        "role 299",
+        "role 298",
     ]

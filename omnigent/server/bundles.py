@@ -555,9 +555,6 @@ def agent_for_user(
         or not agent_needs_own_copy(agent, user_id)
     ):
         return agent
-    # Imported here: the Factory module that knows the marker imports this one.
-    from omnigent.factory.role_agents import is_minted_role_agent
-
     copy_id = generate_agent_id()
     location = copy_agent_bundle(artifact_store, agent.bundle_location, copy_id, cross_user=True)
     return agent_store.create_user_agent(
@@ -565,9 +562,8 @@ def agent_for_user(
         agent.name,
         location,
         owner=user_id,
-        # The copy is its new owner's own agent, so it stops reading as one
-        # Factory minted for a role.
-        description=None if is_minted_role_agent(agent) else agent.description,
+        # The copy is its new owner's own personal agent, out of every project.
+        description=agent.description,
     )
 
 

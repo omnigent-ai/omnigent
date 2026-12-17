@@ -11,7 +11,6 @@ import pytest
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
-from omnigent.factory.role_agents import MINTED_AGENT_MARKER
 from omnigent.server.auth import LEVEL_MANAGE, LEVEL_READ
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
@@ -215,12 +214,13 @@ async def test_a_scanner_sensitive_role_name_never_reaches_the_projects_agents(
     # The role row itself stores the redacted name, never the source value.
     stored = SqlAlchemyProjectIdentityStore(db_uri).get_identity(project_id, role["id"])
     assert stored is not None and "[REDACTED]" in stored.name and sensitive not in stored.name
-    # The agent row its create minted holds the fixed marker, and every persisted
-    # description of the project's agents is free of the value.
+    # The agent row its create minted carries the source's own description — a
+    # copy like a fork's, never role text — and every persisted description of
+    # the project's agents is free of the value.
     agents = SqlAlchemyAgentStore(db_uri)
     minted = agents.get_for_factory(role["agent_id"])
     assert minted is not None and minted.project_id == project_id
-    assert minted.description == MINTED_AGENT_MARKER
+    assert sensitive not in (minted.description or "")
     for agent in agents.list_project_agents(ALICE, project_id).data:
         assert sensitive not in (agent.description or "")
     # So does the listing a project reader reads.
@@ -228,6 +228,39 @@ async def test_a_scanner_sensitive_role_name_never_reaches_the_projects_agents(
     listed = await client.get(f"/v1/projects/{project_id}/agents", headers=AS_BOB)
     assert listed.status_code == 200, listed.text
     assert sensitive not in listed.text
+
+
+async def test_an_edited_role_agent_stays_out_of_the_owners_own_list(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+) -> None:
+    """Editing a role's agent through the agents route changes its description,
+    never its project: the personal listing keeps it out."""
+    client = client_for("factory")
+    project_id, _identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    made = await client.post(
+        f"/v1/projects/{project_id}/identities",
+        json={"name": "PM"},
+        headers=HEADERS,
+    )
+    assert made.status_code == 200, made.text
+    agent_id = made.json()["agent_id"]
+    assert agent_id is not None
+    patched = await client.patch(
+        f"/v1/agents/{agent_id}",
+        json={"description": "the owner's own text"},
+        headers=HEADERS,
+    )
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["description"] == "the owner's own text"
+    # The edit left the agent in its project, so the owner's own list keeps
+    # it out and the project's list keeps showing it.
+    mine = await client.get("/v1/agents", params={"scope": "user"}, headers=HEADERS)
+    assert mine.status_code == 200, mine.text
+    assert agent_id not in [agent["id"] for agent in mine.json()["data"]]
+    project = await client.get(f"/v1/projects/{project_id}/agents", headers=HEADERS)
+    assert project.status_code == 200, project.text
+    assert agent_id in [agent["id"] for agent in project.json()["data"]]
 
 
 async def test_the_owner_forks_agents_in_and_promotes_them_out_in_person(
@@ -256,8 +289,11 @@ async def test_the_owner_forks_agents_in_and_promotes_them_out_in_person(
     assert [
         agent["id"] for agent in (await client.get(agents_url, headers=HEADERS)).json()["data"]
     ] == [copy["id"]]
-    personal_list = SqlAlchemyAgentStore(db_uri).list_user_agents(ALICE).data
-    assert {agent.id for agent in personal_list} == {personal, copy["id"]}
+    # The fork is a project agent, out of the owner's personal list until
+    # promoted, whatever its description says.
+    store = SqlAlchemyAgentStore(db_uri)
+    store.set_factory_available(lambda: True)  # as the server registers it
+    assert {agent.id for agent in store.list_user_agents(ALICE).data} == {personal}
     used = await client.patch(
         f"/v1/projects/{project_id}/identities/{identity_id}",
         json={"agent_id": copy["id"]},
@@ -301,7 +337,7 @@ async def test_the_owner_forks_agents_in_and_promotes_them_out_in_person(
     assert (await client.get(agents_url, headers=HEADERS)).json()["data"] == []
     again = await client.post(f"{agents_url}/{copy['id']}/promote", headers=HEADERS)
     assert again.status_code == 404
-    assert {agent.id for agent in SqlAlchemyAgentStore(db_uri).list_user_agents(ALICE).data} == {
+    assert {agent.id for agent in store.list_user_agents(ALICE).data} == {
         personal,
         copy["id"],
     }

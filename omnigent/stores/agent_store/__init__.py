@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import builtins
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from typing import Any
 
 from omnigent.entities import Agent, PagedList
@@ -284,12 +285,16 @@ class AgentStore(ABC):
     ) -> Agent | None:
         """Make *owner*'s agent in *project_id* a personal agent, so any project can use it.
 
-        One Factory minted for a role also stops reading as that role's agent.
-
         :returns: The agent, or ``None`` when *owner* has no such agent in the project.
         :raises NotImplementedError: When the store doesn't support user agents.
         """
         raise NotImplementedError("this agent store does not support user agents")
+
+    def set_factory_available(self, available: Callable[[], bool]) -> None:
+        """Note when Factory can run on this server, so a personal listing that
+        can hold project agents keeps them out of it. Stores that never hold
+        project agents ignore it."""
+        del available
 
     def list_user_agents(
         self,
@@ -300,9 +305,10 @@ class AgentStore(ABC):
         """
         List *owner*'s own agents, newest first, each by its own id.
 
-        Returns originals, including project agents the owner added, but not the
-        ones Factory minted for project roles, which exist for one role, not for
-        the owner's chats. Legacy fork and switch copies
+        Returns originals; while Factory is available on this server, project
+        agents — a role's own, or one the owner forked into a project — stay
+        out until promoted, since they exist for their project, not for the
+        owner's chats. Legacy fork and switch copies
         (a bundle stored under another id) are skipped. Names may repeat: callers
         address an agent by id. Reads a bounded number of rows per call, so a page may
         hold fewer than ``limit`` agents; ``last_id`` is the last row read and

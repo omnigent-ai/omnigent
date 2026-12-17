@@ -20,7 +20,6 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for
 from omnigent.factory.agent_rules import agent_owner, is_owner_agent
 from omnigent.factory.module import gate
-from omnigent.factory.role_agents import is_minted_role_agent
 from omnigent.server.bundles import copy_agent_bundle
 
 PROJECT_AGENT_PAGE_MAX = 50
@@ -79,9 +78,10 @@ def fork_agent(
         location,
         owner=agent_owner(project),
         project_id=project.id,
-        # A fork is the owner's own addition, so it stops reading as one Factory
-        # minted for a role.
-        description=None if is_minted_role_agent(source) else source.description,
+        # A fork copies its source's description, as it copies its bundle: the
+        # copy is a project agent, out of the owner's personal list until
+        # promoted, with no marker to strip or keep.
+        description=source.description,
     )
     return _agent_view(agent)
 

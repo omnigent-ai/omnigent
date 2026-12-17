@@ -15,7 +15,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import identities, project_agents
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.identity_store import IDENTITY_MAX_COUNT, LEAD_IDENTITY_UUID
-from omnigent.factory.role_agents import MINTED_AGENT_MARKER, is_minted_role_agent, mint_lead_agent
+from omnigent.factory.role_agents import mint_lead_agent
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.runtime.agent_cache import AgentCache
@@ -49,6 +49,9 @@ def board(
     project = SqlAlchemyProjectStore(db_uri).create(uuid.uuid4().hex, "Board", OWNER)
     artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
     agents = SqlAlchemyAgentStore(db_uri)
+    # Factory can run here, so the owner's personal listing filters project
+    # agents by scope, as the server's does.
+    agents.set_factory_available(lambda: True)
     default = _agent(agents, artifacts, "default-agent")
     factory = FactoryRuntime(
         db_uri,
@@ -84,8 +87,7 @@ def _role(
 def _minted(factory: FactoryRuntime, project_id: str, agent_id: str) -> Any:
     agent = factory.agent_store.get_for_factory(agent_id)
     assert agent is not None
-    assert agent.project_id == project_id and agent.description is not None
-    assert agent.description.startswith(MINTED_AGENT_MARKER)
+    assert agent.project_id == project_id
     return agent
 
 
@@ -320,18 +322,22 @@ def test_an_operator_default_with_settings_of_its_own_is_not_copied(
         assert agent is not None and agent.id == default
 
 
-def test_a_fork_of_a_minted_agent_is_the_owners_own(board: Any) -> None:
-    """Forking a role's agent makes an ordinary project agent of it."""
+def test_a_fork_of_a_role_agent_is_the_owners_own_once_promoted(board: Any) -> None:
+    """Forking a role's agent makes a project agent of it, ordinary in every way:
+    out of the owner's personal list while it stays in the project, back in once
+    promoted, and copied with its source's description, like any fork."""
     factory, project_id, agents, _artifacts, _default = board
     owner = _caller(factory, project_id)
     pm = _role(factory, owner, "PM")
+    minted = agents.get_for_factory(pm["agent_id"])
+    assert minted is not None
     view = project_agents.fork_agent(factory, owner, pm["agent_id"], name=None)
     forked = agents.get_for_factory(view["id"])
     assert forked is not None
-    assert forked.project_id == project_id and forked.description is None
-    # The fork lists with the owner's own agents; the minted original doesn't.
+    assert forked.project_id == project_id and forked.description == minted.description
+    # Both stay out of the owner's own list while they belong to the project.
     personal = {item.id for item in agents.list_user_agents(OWNER).data}
-    assert forked.id in personal and pm["agent_id"] not in personal
+    assert forked.id not in personal and pm["agent_id"] not in personal
 
     # A role may run the fork, and releasing it, or deleting the role, keeps it.
     other = _role(factory, owner, "QA")
@@ -342,6 +348,12 @@ def test_a_fork_of_a_minted_agent_is_the_owners_own(board: Any) -> None:
     identities.delete_identity(factory, owner, other["id"])
     identities.delete_identity(factory, owner, pm["id"])
     assert agents.get(forked.id) is not None
+    # Promoting returns the fork to the owner's own list; it stays usable by any
+    # project.
+    promoted = project_agents.promote_agent(factory, owner, forked.id)
+    assert promoted["project_id"] is None
+    personal = {item.id for item in agents.list_user_agents(OWNER).data}
+    assert forked.id in personal
 
 
 class _PausableArtifacts:
@@ -392,7 +404,7 @@ def test_a_lead_claim_yields_to_a_concurrent_choice(board: Any) -> None:
     retained = {
         agent.id
         for agent in agents.list_project_agents(OWNER, project_id).data
-        if agent.id != chosen and is_minted_role_agent(agent)
+        if agent.id != chosen
     }
     assert len(retained) == 1
     personal = {agent.id for agent in agents.list_user_agents(OWNER).data}

@@ -3784,6 +3784,13 @@ def create_app(
     app.state.factory_forwarded_caps_enabled = lambda: app.state.feature_flags.enabled_for(
         Feature.FACTORY_FORWARDED_TURN_CAPS, None
     )
+    # The personal agent listing filters project agents out in SQL, but only
+    # while Factory is available: its additive ``agents.project_id`` column
+    # exists only there, and without Factory no project agent can exist. This
+    # is the same gate Factory's own runtime reads.
+    agent_store.set_factory_available(
+        lambda: app.state.feature_flags.may_be_enabled(Feature.FACTORY)
+    )
     # Factory's stores open lazily, only once a gated path asks for them.
     app.state.factory = (
         FactoryRuntime(
