@@ -222,6 +222,8 @@ if not math.isfinite(_PROMPT_TIMEOUT_SECONDS) or _PROMPT_TIMEOUT_SECONDS <= 0:
 
 # How much of a reply's opening text is checked for an agent's error shape.
 _TURN_ERROR_PROBE_CHARS = 200
+# Queued by the reader when one of the open turn's prompts answers.
+_PROMPT_ANSWERED_KEY = "_omnigent_prompt_answered"
 
 # Idle timeout for the initial ACP handshake (initialize / session setup).
 _INIT_TIMEOUT_SECONDS = 30.0
@@ -929,6 +931,10 @@ class AcpExecutor(Executor):
                             )
                     if not fut.done():
                         fut.set_result(msg)
+                    # Marks the answer in stream order: later text replies to a later prompt.
+                    turns = self._turn_prompts
+                    if turns is not None and msg_id in turns:
+                        await self._queue.put({_PROMPT_ANSWERED_KEY: msg_id})
                 else:
                     await self._queue.put(msg)
         except (asyncio.CancelledError, EOFError):
@@ -2405,8 +2411,6 @@ class AcpExecutor(Executor):
         # Steers are accepted only once the first prompt is on the wire, so they follow it.
         queue_get: asyncio.Task[_AcpJsonObject] | None = None
         error_probe = ""
-        # The newest prompt when the probed reply segment began.
-        probe_prompt_id = first.request_id
 
         def close_turn() -> None:
             """Refuse further steers and drop the queue wait, before the turn's last event."""
@@ -2532,16 +2536,15 @@ class AcpExecutor(Executor):
                 method = notification.get("method", "")
                 params = notification.get("params", {})
 
-                if method == _CLIENT_NOTIFICATION_SESSION_UPDATE:
+                if _PROMPT_ANSWERED_KEY in notification:
+                    # A steered prompt's reply starts a new segment.
+                    error_probe = ""
+                elif method == _CLIENT_NOTIFICATION_SESSION_UPDATE:
                     update = params.get("update", {})
                     for event in self._handle_session_update(update):
                         if isinstance(event, (ToolCallRequest, ToolCallComplete)):
                             error_probe = ""
                         if isinstance(event, TextChunk):
-                            # A steered prompt's reply starts a new segment too.
-                            if max(turns) != probe_prompt_id:
-                                probe_prompt_id = max(turns)
-                                error_probe = ""
                             # Classify each segment's opening text only: an error line can
                             # span chunks, and a ⚠ line later in a segment is ordinary text.
                             if turn_error is None and len(error_probe) < _TURN_ERROR_PROBE_CHARS:
