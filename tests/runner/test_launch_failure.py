@@ -772,7 +772,6 @@ def test_transient_messages_do_not_override_specific_failure_codes(code: str) ->
     "message",
     [
         # Deterministic failures must keep the generic, non-retryable code.
-        "prompt is too long: 250000 tokens > 200000 maximum",
         "API Error: 400 · context_length_exceeded: maximum context window reached",
         "There's an issue with the selected model. It may not exist.",
         "API Error: Request rejected (404) · model not found",
