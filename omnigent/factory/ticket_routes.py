@@ -16,7 +16,7 @@ from collections.abc import Callable
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Path, Query, Request
-from pydantic import BaseModel, ConfigDict, Field, StrictBool
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
 from omnigent.factory import gitlab_status, inbox, sign_off_actions, tickets
 from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for, require_project
@@ -140,8 +140,25 @@ class TicketSignOff(BaseModel):
     """A human signs off on one requirement from the view they read."""
 
     model_config = ConfigDict(extra="forbid")
-    key: Literal["product-ok", "risk-ok"]
+    key: str | None = Field(default=None, min_length=1, max_length=64)
     snapshot: str = Field(pattern=r"^[0-9a-f]{64}$")
+    action: Literal["approve", "revoke", "register_target"] = "approve"
+    target_id: str | None = Field(default=None, min_length=1, max_length=64)
+    grant_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
+    target_name: str | None = Field(default=None, min_length=1, max_length=80)
+    revision: str | None = Field(default=None, min_length=1, max_length=256)
+
+    @model_validator(mode="after")
+    def _action_fields(self) -> "TicketSignOff":
+        if self.action == "approve" and self.key is None:
+            raise ValueError("Choose an approval type")
+        if self.action == "revoke" and self.grant_id is None:
+            raise ValueError("Choose a grant to withdraw")
+        if self.action == "register_target" and any(
+            value is None for value in (self.target_id, self.target_name, self.revision)
+        ):
+            raise ValueError("A deliverable needs an ID, name and revision")
+        return self
 
 
 class CommentCreate(BaseModel):
@@ -232,7 +249,7 @@ async def run_write(
     background: BackgroundTasks,
     request: Request,
     caller: FactoryCaller,
-    action: Callable[..., Any],
+    operation: Callable[..., Any],
     *args: Any,
     **kwargs: Any,
 ) -> Any:
@@ -247,7 +264,7 @@ async def run_write(
     push = request.app.state.factory_push
     with collect_ticket_writes() as changes:
         try:
-            result = await to_thread_joined(action, factory, caller, *args, **kwargs)
+            result = await to_thread_joined(operation, factory, caller, *args, **kwargs)
         except BaseException:
             # The write may have committed before the failure. An error response carries no
             # background tasks, so its triggers and push run now, bounded, before it goes out.
@@ -619,6 +636,11 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         caller: person,
     ) -> dict[str, Any]:
         """Give a ticket-wide sign-off under the existing label policy; stale views get 409."""
+        if (
+            not sign_off_actions._uses_approval_policy(caller)
+            and body.key not in sign_off_actions.TICKET_ACTIONS
+        ):
+            raise HTTPException(status_code=422, detail="Choose an available legacy sign-off")
         return await run_write(
             background,
             request,

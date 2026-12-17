@@ -78,6 +78,19 @@ def _refused(code: str, call: Any, *args: Any, **kwargs: Any) -> None:
     assert caught.value.code == code
 
 
+def test_external_approval_lifecycle_is_unavailable_without_membership_queries(
+    provider: SqlProjectShareProvider, make_project: Any
+) -> None:
+    from omnigent.db.account_authority import account_checks_scope
+
+    project = make_project()
+    session = Mock()
+    with account_checks_scope(False):
+        facts = provider.approval_signer_facts(project, [OWNER], session=session)
+    assert not facts[OWNER].available and facts[OWNER].identity_lineage is None
+    session.get.assert_not_called()
+
+
 def _store_share(
     provider: SqlProjectShareProvider, project: Project, user_id: str, level: int
 ) -> None:

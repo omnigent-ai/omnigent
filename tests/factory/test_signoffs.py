@@ -69,6 +69,220 @@ def _working_as(db_uri: str, project: str, identity: str, *, active: bool = True
     return session.id
 
 
+def _explicit_approval_policy(board: tuple[FactoryRuntime, str], *, scoped: bool = False) -> None:
+    from omnigent.db.db_models import SqlUser
+    from omnigent.factory.project_settings import factory_settings
+    from omnigent.factory.work_rules import work_rules_fingerprint
+
+    factory, project_id = board
+    with factory.tickets._session_immediate("seed_approval_accounts") as session:
+        for index, person in enumerate((OWNER, EDITOR, MANAGER)):
+            session.add(
+                SqlUser(id=person, created_at=100 + index, account_generation=uuid.uuid4().hex)
+            )
+    project = factory.project(project_id)
+    document = {
+        "format": 2,
+        "kinds": [
+            {
+                "id": "docs",
+                "name": "Docs",
+                "land": {"owner": {"allowed": True}, "non_owner": {"allowed": True}},
+            }
+        ],
+        "approvals": [
+            {
+                "id": "legal-review",
+                "name": "Legal review",
+                "scope": "deliverable_revision" if scoped else "ticket",
+                "authority": {
+                    "owner_included": False,
+                    "member_ids": [EDITOR],
+                    "project_roles": [],
+                    "actor_kind": "human",
+                },
+            }
+        ],
+        "requirements": [{"id": "legal", "approval_id": "legal-review"}],
+    }
+    factory.settings.update(
+        project_id,
+        actor_user_id=OWNER,
+        changes={"work_rules": document},
+        expected_work_rules=work_rules_fingerprint(factory_settings(project.config)),
+        confirm_approval_conversion=True,
+    )
+
+
+def test_configured_grants_require_real_humans_and_survive_only_current_generations(
+    board: tuple[FactoryRuntime, str],
+) -> None:
+    from omnigent.db.db_models import SqlUser
+    from omnigent.errors import ErrorCode
+    from omnigent.factory.approval_actions import ticket_approval_action
+
+    _explicit_approval_policy(board)
+    factory, project = board
+    owner, editor = _caller(board, OWNER), _caller(board, EDITOR)
+    ticket = tickets.create_ticket(factory, owner, title="Document")["id"]
+    # An ordinary matching label carries no grant provenance.
+    factory.tickets.update_ticket(
+        project, ticket, actor=owner.actor, labels=[{"key": "legal-review", "value": EDITOR}]
+    )
+    view = ticket_approval_action(factory, editor, ticket)
+    assert view["requirements"][0]["status"] == "pending"
+    assert not ticket_approval_action(factory, owner, ticket)["requirements"][0]["eligible"]
+    agent = _caller(board, EDITOR, uuid.uuid4().hex)
+    with pytest.raises(OmnigentError) as refused:
+        ticket_approval_action(
+            factory, agent, ticket, action="approve", key="legal-review", snapshot=view["snapshot"]
+        )
+    assert refused.value.code == ErrorCode.FORBIDDEN
+    granted = ticket_approval_action(
+        factory, editor, ticket, action="approve", key="legal-review", snapshot=view["snapshot"]
+    )
+    assert granted["satisfied"] and granted["requirements"][0]["giver"] == EDITOR
+    with factory.tickets._session_immediate("rotate_approval_credential") as session:
+        session.get(SqlUser, (0, EDITOR)).account_generation = uuid.uuid4().hex
+    assert ticket_approval_action(factory, editor, ticket)["satisfied"]
+    factory.access_provider.revoke(owner.project, EDITOR, actor=OWNER)
+    factory.access_provider.grant(owner.project, EDITOR, LEVEL_EDIT, actor=OWNER)
+    current = ticket_approval_action(factory, _caller(board, EDITOR), ticket)
+    assert not current["satisfied"] and current["requirements"][0]["status"] == "stale"
+    with pytest.raises(OmnigentError) as conflict:
+        ticket_approval_action(
+            factory,
+            _caller(board, EDITOR),
+            ticket,
+            action="approve",
+            key="legal-review",
+            snapshot=view["snapshot"],
+        )
+    assert conflict.value.code == ErrorCode.CONFLICT
+    fresh = ticket_approval_action(
+        factory,
+        _caller(board, EDITOR),
+        ticket,
+        action="approve",
+        key="legal-review",
+        snapshot=current["snapshot"],
+    )
+    withdrawn = ticket_approval_action(
+        factory,
+        _caller(board, OWNER),
+        ticket,
+        action="revoke",
+        grant_id=fresh["grants"][0]["id"],
+        snapshot=ticket_approval_action(factory, _caller(board, OWNER), ticket)["snapshot"],
+    )
+    assert withdrawn["requirements"][0]["status"] == "revoked"
+
+
+def test_registered_non_git_revisions_cannot_revive_old_grants(
+    board: tuple[FactoryRuntime, str],
+) -> None:
+    from omnigent.factory.approval_actions import ticket_approval_action
+
+    _explicit_approval_policy(board, scoped=True)
+    factory, _project = board
+    owner, editor = _caller(board, OWNER), _caller(board, EDITOR)
+    ticket = tickets.create_ticket(factory, owner, title="Plan")["id"]
+
+    def register(revision: str) -> dict:
+        view = ticket_approval_action(factory, owner, ticket)
+        return ticket_approval_action(
+            factory,
+            owner,
+            ticket,
+            action="register_target",
+            target_id="plan",
+            target_name="Plan",
+            revision=revision,
+            snapshot=view["snapshot"],
+        )
+
+    assert not ticket_approval_action(factory, editor, ticket)["requirements"][0]["eligible"]
+    register("version-a")
+    view = ticket_approval_action(factory, editor, ticket)
+    signed = ticket_approval_action(
+        factory,
+        editor,
+        ticket,
+        action="approve",
+        key="legal-review",
+        target_id="plan",
+        snapshot=view["snapshot"],
+    )
+    assert signed["satisfied"]
+    register("version-b")
+    restored = register("version-a")
+    assert restored["targets"][0]["generation"] == 3
+    assert restored["requirements"][0]["status"] == "stale"
+    for index in range(7):
+        current = ticket_approval_action(factory, owner, ticket)
+        ticket_approval_action(
+            factory,
+            owner,
+            ticket,
+            action="register_target",
+            target_id=f"plan-{index}",
+            target_name="Plan",
+            revision="first",
+            snapshot=current["snapshot"],
+        )
+    before = factory.tickets.get_ticket(owner.project.id, ticket)
+    current = ticket_approval_action(factory, owner, ticket)
+    with pytest.raises(OmnigentError):
+        ticket_approval_action(
+            factory,
+            owner,
+            ticket,
+            action="register_target",
+            target_id="overflow",
+            target_name="Plan",
+            revision="first",
+            snapshot=current["snapshot"],
+        )
+    assert factory.tickets.get_ticket(owner.project.id, ticket) == before
+
+
+@pytest.mark.parametrize("operation", ["revoke", "leave", "downgrade"])
+def test_access_removal_survives_a_damaged_approval_policy(
+    board: tuple[FactoryRuntime, str], operation: str
+) -> None:
+    from omnigent.db.db_models import SqlProject
+    from omnigent.factory.project_settings import factory_settings
+    from omnigent.stores.project_store.sqlalchemy_store import encode_config
+
+    _explicit_approval_policy(board)
+    factory, project_id = board
+    owner = _caller(board, OWNER)
+    settings = factory_settings(owner.project.config)
+    original = settings["work_rules"]
+    settings["work_rules"] = {**original, "approvals": None}
+    with factory.tickets._session_immediate("damage_test_approval_policy") as session:
+        row = session.get(SqlProject, (0, project_id))
+        row.config = encode_config({**owner.project.config, "factory": settings})
+    # Exact Editor selectors can gain a signer on Manager -> Editor, despite
+    # the lower numeric access level. It must not use the removal fallback.
+    with pytest.raises(OmnigentError):
+        factory.access_provider.grant(owner.project, MANAGER, LEVEL_EDIT, actor=OWNER)
+    if operation == "downgrade":
+        factory.access_provider.grant(owner.project, EDITOR, LEVEL_READ, actor=OWNER)
+    else:
+        factory.access_provider.revoke(
+            owner.project, EDITOR, actor=EDITOR if operation == "leave" else OWNER
+        )
+    current = factory.project(project_id)
+    assert factory.project_level(current, EDITOR) == (
+        LEVEL_READ if operation == "downgrade" else None
+    )
+    assert (
+        factory_settings(current.config)["work_rules"]["policy_lineage"]
+        != original["policy_lineage"]
+    )
+
+
 def test_explicit_sign_off_journey(board: tuple[FactoryRuntime, str]) -> None:
     """Snapshot signing preserves existing authority, ask semantics and human audit attribution."""
     from omnigent.errors import ErrorCode

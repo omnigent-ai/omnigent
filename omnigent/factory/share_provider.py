@@ -25,6 +25,7 @@ from omnigent.db.db_models import (
     SqlProject,
     SqlProjectIdentity,
     SqlProjectShare,
+    SqlUser,
     current_workspace_id,
 )
 from omnigent.db.keyset import keyset_after
@@ -45,6 +46,7 @@ from omnigent.factory.seen import seen_key
 from omnigent.factory.ticket_store import DELETE_BATCH
 from omnigent.stores.project_store.access import (
     GRANTABLE_LEVELS,
+    LEVEL_EDIT,
     LEVEL_MANAGE,
     MAX_LEVELS_BATCH,
     Grant,
@@ -193,6 +195,51 @@ class SqlProjectShareProvider:
         ):
             return None
         return self._stored_level(session, project, user_id)
+
+    def approval_signer_facts(
+        self, project: Project, user_ids: Sequence[str], *, session: Session
+    ) -> dict[str, Any]:
+        """Resolve bounded SQL membership and durable account registration lineage."""
+        from omnigent.db.account_authority import account_checks_enabled, account_registration
+        from omnigent.factory.approval_policy import SignerFacts
+
+        if len(user_ids) > 33:
+            raise ValueError("At most 32 grant signers and one caller may be resolved")
+        if not account_checks_enabled():
+            return {
+                user_id: SignerFacts(
+                    user_id,
+                    True,
+                    None,
+                    False,
+                    unavailable_reason="This identity provider cannot verify approval history",
+                )
+                for user_id in sorted(set(user_ids))
+            }
+        result = {}
+        for user_id in sorted(set(user_ids)):
+            user = session.get(SqlUser, (current_workspace_id(), user_id))
+            lineage = account_registration(user.created_at) if user is not None else None
+            level = self.level_in_transaction(project, user_id, session=session)
+            available = (
+                user is not None
+                and user.id == user_id
+                and user.deleted_at is None
+                and user.account_generation is not None
+                and lineage is not None
+                and level is not None
+            )
+            result[user_id] = SignerFacts(
+                principal_id=user_id,
+                is_human=True,
+                level=level,
+                available=available,
+                identity_lineage=lineage if available else None,
+                unavailable_reason=None
+                if available
+                else "Account registration or current project access is unavailable",
+            )
+        return result
 
     @staticmethod
     def _stored_level(session: Session, project: Project, user_id: str) -> int | None:
@@ -347,6 +394,9 @@ class SqlProjectShareProvider:
                     "A different user ID already uses this share key", code=ErrorCode.CONFLICT
                 )
             if share is None:
+                from omnigent.factory.project_settings import advance_approval_authority_generation
+
+                advance_approval_authority_generation(row)
                 session.add(
                     SqlProjectShare(
                         project_id=row.id,
@@ -357,6 +407,14 @@ class SqlProjectShareProvider:
                     )
                 )
             elif share.level != level:
+                from omnigent.factory.project_settings import advance_approval_authority_generation
+
+                advance_approval_authority_generation(
+                    row,
+                    removing_access=share.level in GRANTABLE_LEVELS
+                    and share.level > level
+                    and level < LEVEL_EDIT,
+                )
                 share.level, share.created_by = level, actor
 
         run_write_transaction(self._session_immediate, "grant_project_share", write)
@@ -378,6 +436,10 @@ class SqlProjectShareProvider:
                 SqlProjectShare, (current_workspace_id(), row.id, user_id), with_for_update=True
             )
             if share is not None and share.user_id == user_id:
+                from omnigent.factory.project_settings import advance_approval_authority_generation
+
+                if share.level in GRANTABLE_LEVELS:
+                    advance_approval_authority_generation(row, removing_access=True)
                 session.delete(share)
             key = seen_key(row.id)
             preference = session.get(
