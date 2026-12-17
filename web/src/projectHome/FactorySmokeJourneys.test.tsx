@@ -1667,6 +1667,22 @@ it("folds a long ask on its card, then jumps to and expands the whole comment", 
   expect(card).not.toHaveTextContent("Reply by Friday.");
 });
 
+it("keeps a recorded wait visible beside the ticket's open question", async () => {
+  const server = serve();
+  server.ticket = {
+    ...server.ticket,
+    labels: [{ key: "waiting", value: "until T-55 and T-46 merge" }],
+    ask: { reason: "question", question: "Start now?", responders: [OWNER], position: 1 },
+  };
+  await resolveIdentity();
+  mount(<TicketView />);
+
+  expect(await screen.findByRole("region", { name: "Recorded wait" })).toHaveTextContent(
+    "until T-55 and T-46 merge",
+  );
+  expect(screen.getByRole("region", { name: "Question for you" })).toHaveTextContent("Start now?");
+});
+
 // The comment and its ask show as one entry, so relinking from one to the other changes nothing
 // the timeline watches; and from any other link, the old entry must not take the click's scroll.
 it.each([

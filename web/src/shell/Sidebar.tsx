@@ -390,7 +390,7 @@ import { PrimaryNavLink } from "@/shell/PrimaryNavLink";
 import { SpaceSidebarNav, useFullScreenSpaceId } from "@/spaces/ui/SpaceSidebarNav";
 import { useExtensions } from "@/extensions/ExtensionProvider";
 import { extensionPathParts, resolveExtensionPageFromPath } from "@/extensions/catalog";
-import { NewProjectButton } from "./NewProjectButton";
+import { type CreatedProject, NewProjectButton } from "./NewProjectButton";
 import { SessionImportStatus } from "./SessionImportStatus";
 import { useSessionImportStore } from "@/store/sessionImport";
 import { useSettingsRoute, useTrackSettingsReturn } from "./settingsNav";
@@ -476,7 +476,7 @@ import { isCanvasPathname } from "@/canvas/canvasNavigation";
 import {
   PROJECT_ID_PARAM,
   projectHomePath,
-  projectLeadHomePath,
+  projectLeadLandingPath,
   projectNameFromHomePath,
 } from "@/projectHome/projectHomeNavigation";
 import {
@@ -1303,12 +1303,17 @@ function SidebarImpl({
     }
     setTemporaryMine(false);
   }, [location.pathname, navigationType, rebasePath, temporaryMine]);
-  const openProjectHome = useStableCallback(
-    (projectName: string, projectId?: string, { openLead = false } = {}) => {
-      const currentId = new URLSearchParams(location.search).get(PROJECT_ID_PARAM);
-      if (openLead) navigate(projectLeadHomePath(projectName, projectId));
-      else if (projectName !== projectHomeName || currentId !== (projectId ?? null))
-        navigate(projectHomePath(projectName, projectId));
+  const openProjectHome = useStableCallback((projectName: string, projectId?: string) => {
+    const currentId = new URLSearchParams(location.search).get(PROJECT_ID_PARAM);
+    if (projectName !== projectHomeName || currentId !== (projectId ?? null))
+      navigate(projectHomePath(projectName, projectId));
+    if (isMobileViewport() && !isSideBySideSidebarViewport()) onClose();
+  });
+  const openCreatedLead = useStableCallback(
+    (name: string, { id, leadSessionId }: CreatedProject) => {
+      const path = projectLeadLandingPath(name, id, leadSessionId, projectKanban);
+      if (!path) return;
+      navigate(path);
       if (isMobileViewport() && !isSideBySideSidebarViewport()) onClose();
     },
   );
@@ -2128,6 +2133,7 @@ function SidebarImpl({
                       newSessionProjectName={newSessionProjectName}
                       projectHomeName={projectHomeName}
                       onOpenProjectHome={projectKanban ? openProjectHome : undefined}
+                      onOpenCreatedLead={openCreatedLead}
                       activeTab={availableTab}
                       onShowMine={showMine}
                       ownerFilter={ownerFilter}
@@ -2200,7 +2206,7 @@ function ProjectFolder({
   onActivate,
   collapsedFamilies,
   onToggleFamily,
-  pinnedConversationIds,
+  pinnedSet,
   sessionShortcutSlots,
   activeOverride,
   frozenSortKeys,
@@ -2261,7 +2267,7 @@ function ProjectFolder({
   onActivate?: () => void;
   collapsedFamilies: CollapsedSessionFamilies;
   onToggleFamily: (familyId: string) => void;
-  pinnedConversationIds: string[];
+  pinnedSet: ReadonlySet<string>;
   /** Jump slot per numbered row (the first ten the sidebar lists). */
   sessionShortcutSlots: ReadonlyMap<string, number>;
   activeOverride: ActiveChatOverride | null;
@@ -2296,7 +2302,6 @@ function ProjectFolder({
     if (expanded) registerFolder(name, watchedRows);
   }, [expanded, name, watchedRows, registerFolder]);
   useEffect(() => () => registerFolder(name, null), [expanded, name, registerFolder]);
-  const pinnedSet = useMemo(() => new Set(pinnedConversationIds), [pinnedConversationIds]);
   const conversations = useMemo(() => {
     // Union the folder's own pages with its members from the globally-loaded
     // window, window rows winning: those carry the move overlay
@@ -2608,7 +2613,7 @@ function ProjectFolder({
           heldConversations={expanded ? undefined : [...(draftRow ? [draftRow] : []), ...heldRows]}
           listRef={listRef}
           activeConversationId={activeConversationId}
-          pinnedConversationIds={pinnedConversationIds}
+          pinnedSet={pinnedSet}
           sessionShortcutSlots={sessionShortcutSlots}
           // Projects default collapsed: shown only when explicitly expanded.
           collapsed={!expanded}
@@ -2772,11 +2777,8 @@ interface ConversationListProps {
   /** Project whose home page is open, if any. */
   projectHomeName: string | null;
   /** Opens a project's home; when set, clicking a project row opens it instead of toggling. */
-  onOpenProjectHome?: (
-    projectName: string,
-    projectId?: string,
-    options?: { openLead?: boolean },
-  ) => void;
+  onOpenProjectHome?: (projectName: string, projectId?: string) => void;
+  onOpenCreatedLead: (name: string, created: CreatedProject) => void;
   activeTab: SidebarTab;
   onShowMine: () => void;
   ownerFilter: SidebarOwnerFilter;
@@ -2828,6 +2830,7 @@ function ConversationList({
   newSessionProjectName,
   projectHomeName,
   onOpenProjectHome,
+  onOpenCreatedLead,
   activeTab,
   onShowMine,
   ownerFilter,
@@ -3543,15 +3546,12 @@ function ConversationList({
       return next;
     });
   }, []);
-  // A new Factory project also opens its page, with its Lead's chat beside the board. Its id
-  // pins the Lead request to it while the project list catches up, so a shared namesake can't
-  // take the request.
   const openCreatedProject = useCallback(
-    (projectName: string, { id, factory }: { id: string; factory: boolean }) => {
+    (projectName: string, created: CreatedProject) => {
       expandProject(projectName);
-      if (factory) onOpenProjectHome?.(projectName, id, { openLead: true });
+      if (created.factory) onOpenCreatedLead(projectName, created);
     },
-    [expandProject, onOpenProjectHome],
+    [expandProject, onOpenCreatedLead],
   );
   // Expansion is keyed by name, so carry it over a rename; otherwise the
   // renamed folder reopens collapsed, listing only the open session.
@@ -4211,7 +4211,7 @@ function ConversationList({
     collapsedFamilies,
     onToggleFamily: toggleFamily,
     activeConversationId: displayedActiveId,
-    pinnedConversationIds,
+    pinnedSet,
     sessionShortcutSlots,
     onRowClick,
     onTogglePinned,
@@ -4610,7 +4610,7 @@ function ConversationList({
                           conversations={sections.pinned}
                           familyConversations={loadedSections.pinned}
                           activeConversationId={displayedActiveId}
-                          pinnedConversationIds={pinnedConversationIds}
+                          pinnedSet={pinnedSet}
                           sessionShortcutSlots={sessionShortcutSlots}
                           collapsed={effectiveCollapsedSections.includes("Pinned")}
                           onToggleCollapsed={() => effectiveToggleSectionCollapsed("Pinned")}
@@ -4719,7 +4719,7 @@ function ConversationList({
                               }
                               collapsedFamilies={collapsedFamilies}
                               onToggleFamily={toggleFamily}
-                              pinnedConversationIds={pinnedConversationIds}
+                              pinnedSet={pinnedSet}
                               sessionShortcutSlots={sessionShortcutSlots}
                               activeOverride={activeOverride}
                               frozenSortKeys={frozenKeys}
@@ -5604,7 +5604,7 @@ function ProjectHeaderActions({
   onExpansion: (id: ProjectExpansionId) => void;
   /** Whether the menu's Select sessions item shows, as `selectSessionsEntry` decides. */
   selectProjectSessions: boolean;
-  onProjectCreated: (projectName: string, created: { id: string; factory: boolean }) => void;
+  onProjectCreated: (projectName: string, created: CreatedProject) => void;
   onEnterSelectionMode: () => void;
 }) {
   const sortReason = sortChoices.find((choice) => !choice.availability.available)?.availability;
@@ -5765,7 +5765,7 @@ function ConversationSection({
   familyConversations,
   heldConversations,
   activeConversationId,
-  pinnedConversationIds,
+  pinnedSet,
   collapsed,
   onToggleCollapsed,
   onActivate,
@@ -5810,7 +5810,7 @@ function ConversationSection({
       derives its own `isActive` by comparing against this. Resolved once by the
       list owner so a row never runs the (multi-step) active-root query itself. */
   activeConversationId: string | null;
-  pinnedConversationIds: string[];
+  pinnedSet: ReadonlySet<string>;
   /** Jump slot per numbered row (the first ten the sidebar lists). */
   sessionShortcutSlots?: ReadonlyMap<string, number>;
   /** Whether this section is currently collapsed. */
@@ -5914,14 +5914,28 @@ function ConversationSection({
       ? !collapsedFamilies.has(row.family.id)
       : undefined;
   const visibleFamilyRows = orderSessionFamilies(rows, collapsedFamilies);
-  const reorderRows = visibleFamilyRows.filter((row) => !isNestedFamilyRow(row));
+  // Nested sessions move with their head, so only top-level rows occupy order slots.
+  const reorderRows = reorderGroup
+    ? visibleFamilyRows.filter((row) => !isNestedFamilyRow(row))
+    : [];
+  // A provisional row has no server id yet, so it can't be a Move up/down target.
+  const reorderNeighbour = (row: Conversation | undefined) =>
+    row?.provisional ? undefined : row?.id;
+  const reorderByRow = new Map(
+    reorderRows.map((row, index) => [
+      row,
+      {
+        reorderGroup,
+        reorderIndex: index,
+        previousId: reorderNeighbour(reorderRows[index - 1]),
+        nextId: reorderNeighbour(reorderRows[index + 1]),
+      },
+    ]),
+  );
 
   const groupingEmptyState = isFeatureEnabled(useContext(ServerInfoContext), "sidebar_grouping_ui");
   const grids = useGridSessions();
   const gridMembers = new Set(grids?.activeGrid ? gridSessionIds(grids.activeGrid.layout) : []);
-  // A provisional row has no server id yet, so it can't be a Move up/down target.
-  const reorderNeighbour = (row: Conversation | undefined) =>
-    reorderGroup && row && !row.provisional ? row.id : undefined;
   // Collapsed badges and the muted bell share the header's right edge with the
   // absolutely-positioned controls, so both need the same click-through gate.
   const protectsTrailingBadge = (isCollapsed && marker != null) || muted;
@@ -6054,7 +6068,7 @@ function ConversationSection({
                   inActiveGrid={gridMembers.has(conv.id)}
                   gridSelected={conv.id === grids?.selectedSessionId}
                   gridsEnabled={grids?.enabled ?? false}
-                  isPinned={isSessionPinned(conv, new Set(pinnedConversationIds))}
+                  isPinned={isSessionPinned(conv, pinnedSet)}
                   shortcutSlot={sessionShortcutSlots?.get(conv.id)}
                   onClick={onRowClick}
                   onTogglePinned={onTogglePinned}
@@ -6062,10 +6076,7 @@ function ConversationSection({
                   isSelected={selectedIds.has(conv.id)}
                   onToggleSelected={onToggleSelected}
                   onProjectAssigned={onProjectAssigned}
-                  reorderGroup={isNestedFamilyRow(conv) ? undefined : reorderGroup}
-                  previousId={reorderNeighbour(reorderRows[reorderRows.indexOf(conv) - 1])}
-                  nextId={reorderNeighbour(reorderRows[reorderRows.indexOf(conv) + 1])}
-                  reorderIndex={reorderGroup ? reorderRows.indexOf(conv) : undefined}
+                  {...reorderByRow.get(conv)}
                 />
               ))}
             </ul>
@@ -7524,10 +7535,8 @@ function ConversationRowImpl({
   const isProvisionalLabel =
     pendingTitle === null && conversation.title == null && optimisticTitle !== undefined;
   const hasDraft = useHasSessionDraft(conversation.id);
-  const { sessionState, unread, hasUnseenMessages, isMuted } = useSessionIndicatorState(
-    conversation,
-    isActive,
-  );
+  const { sessionState, unread, hasUnseenMessages, isMuted, isIdleStopped } =
+    useSessionIndicatorState(conversation, isActive);
   const canMarkUnread = !unread;
   // Drafts share the row's trailing indicator slot, but the active session's
   // composer already makes its draft visible. Live session state wins while
@@ -7783,11 +7792,12 @@ function ConversationRowImpl({
             (conversation.nested_draft_source_id ||
               conversation.project_draft_name !== undefined) &&
               "italic",
-            isMuted && "text-muted-foreground",
+            (isMuted || isIdleStopped) && "text-muted-foreground",
           )}
         >
           {label}
           {hasUnseenMessages && <span className="sr-only"> (unread)</span>}
+          {isIdleStopped && <span className="sr-only">Agent stopped after being idle</span>}
         </span>
         {familyMenuCount !== undefined && (
           <span
@@ -8513,7 +8523,10 @@ function ConversationRowImpl({
 // these (not object identity), so a live-updates merge that only touches an
 // unrendered field (e.g. an updated_at bump) doesn't re-render the row.
 // Keep in sync with the row + its helpers (conversationDisplayLabel,
-// getSessionState, isOwnedByViewer, isSessionStoppable).
+// getSessionState, isOwnedByViewer, isSessionStoppable, isSessionIdleStopped).
+// Liveness and `created_at` are rendered indirectly — the idle-stopped
+// dimming reads them — and a runner's idle shutdown changes them without any
+// other field moving.
 const RENDERED_CONVERSATION_FIELDS: readonly (keyof Conversation)[] = [
   "id",
   "title",
@@ -8533,6 +8546,9 @@ const RENDERED_CONVERSATION_FIELDS: readonly (keyof Conversation)[] = [
   "project_draft_name",
   "shared_with_others",
   "family",
+  "runner_online",
+  "host_online",
+  "created_at",
 ];
 
 function conversationRenderEqual(a: Conversation, b: Conversation): boolean {

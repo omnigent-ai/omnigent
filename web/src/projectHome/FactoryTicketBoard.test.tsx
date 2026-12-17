@@ -30,6 +30,7 @@ import {
   factorySharesKey,
   type FactorySettings,
   type FactorySpend,
+  type FactoryWorkRules,
   type TicketGroupLane,
 } from "@/lib/factoryApi";
 import { useProjectFolderMenu } from "@/shell/Sidebar";
@@ -58,8 +59,9 @@ import { useProjectToolsColumnStore } from "./FactoryProjectToolsRail";
 import { resetSharedWidthStoreForTesting } from "@/hooks/useResizablePanel";
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
 import { readPanelSizePreference } from "@/lib/panelSizePreferences";
-import { projectTicketChatSearch } from "./projectHomeNavigation";
+import { projectLeadLandingPath, projectTicketChatSearch } from "./projectHomeNavigation";
 import { useStartFactoryLead } from "./useFactoryLead";
+import { FactorySessionIdentity } from "./FactorySessionIdentity";
 import { resetSetupRunsForTesting } from "./FactorySetupProject";
 import { conversationRegistry } from "@/store/conversationRegistry";
 import { useChatStore } from "@/store/chatStore";
@@ -215,6 +217,7 @@ function serve({
     path: string,
     body: unknown,
     url: URL,
+    headers: Headers,
   ) => Reply | undefined | Promise<Reply | undefined>;
 }): Recorded[] {
   const recorded: Recorded[] = [];
@@ -234,9 +237,14 @@ function serve({
     max_concurrent_helpers: 10,
   };
   const list = (data: unknown[]) => ({ object: "list", data, next_cursor: null });
-  async function answer(method: string, url: URL, body: unknown): Promise<Reply> {
+  async function answer(
+    method: string,
+    url: URL,
+    body: unknown,
+    headers?: HeadersInit,
+  ): Promise<Reply> {
     const path = url.pathname;
-    const fromOverride = await override?.(method, path, body, url);
+    const fromOverride = await override?.(method, path, body, url, new Headers(headers));
     if (fromOverride) return fromOverride;
     if (path === "/v1/me") return [200, { user_id: "owner@example.com" }];
     const project = `/v1/projects/${PROJECT_ID}`;
@@ -327,7 +335,7 @@ function serve({
             ? init.body
             : undefined;
       recorded.push({ method, path: `${url.pathname}${url.search}`, body });
-      const [status, reply, headers] = await answer(method, url, body);
+      const [status, reply, headers] = await answer(method, url, body, init?.headers);
       if (reply instanceof Response) return reply;
       return new Response(JSON.stringify(reply), {
         status,
@@ -422,6 +430,7 @@ function renderHome(
     serverInfo?: Partial<ServerInfo>;
     basename?: string;
     sideChat?: boolean;
+    fullSession?: ReactNode;
     reactStrictMode?: boolean;
   } = {},
 ) {
@@ -460,7 +469,10 @@ function renderHome(
                 }
               />
               <Route path="/elsewhere" element={<p>Elsewhere</p>} />
-              <Route path="/c/:sessionId" element={<p>Full session page</p>} />
+              <Route
+                path="/c/:sessionId"
+                element={options.fullSession ?? <p>Full session page</p>}
+              />
             </Routes>
             <LocationProbe sideChat={options.sideChat} />
           </MemoryRouter>
@@ -5812,7 +5824,8 @@ describe("Set up my project", () => {
             host_id: "host-1",
             workspace: "/work/payments",
             harness,
-            labels: {},
+            project_id: PROJECT_ID,
+            labels: { "omnigent.project_identity_id": "orchestrator" },
             created_at: 1,
           },
         ];
@@ -5821,6 +5834,47 @@ describe("Set up my project", () => {
       return undefined;
     };
   }
+
+  it("lets the owner ask the Lead for an explanation or, with beta, team setup in the empty chat", async () => {
+    const roster = serveRoster();
+    const leadChat = serveLeadChat(["setup-project"]);
+    serve({
+      owned: true,
+      level: LEVEL_MANAGE,
+      betaAvailable: false,
+      override: (method, path) => roster(method, path) ?? leadChat(method, path),
+    });
+    conversationRegistry.acquire("lead-1");
+    const client = renderHome(true, "/c/lead-1", {
+      fullSession: (
+        <FactorySessionIdentity sessionId="lead-1" canGreetOwner>
+          Empty chat
+        </FactorySessionIdentity>
+      ),
+    });
+    const explain = "Explain how Factories work";
+    const setup = "Help me set up my team";
+    const button = await screen.findByRole("button", { name: explain });
+    expect(screen.queryByText(setup)).toBeNull();
+    expect(send).not.toHaveBeenCalled();
+    expect(sendSlashCommand).not.toHaveBeenCalled();
+    fireEvent.click(button);
+    expect(button).toBeDisabled();
+    expect(send).toHaveBeenCalledExactlyOnceWith(explain, "agent-lead", undefined, {
+      pinnedConversationId: "lead-1",
+      external: true,
+    });
+    client.setQueryData<FactorySettings>(
+      factoryKeys.settings(PROJECT_ID),
+      (settings) => settings && { ...settings, beta_available: true },
+    );
+    fireEvent.click(await screen.findByRole("button", { name: setup }));
+    await waitFor(() =>
+      expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith("setup-project", "", "agent-lead", {
+        pinnedConversationId: "lead-1",
+      }),
+    );
+  });
 
   it.each([
     ["the owner", true, LEVEL_EDIT, true, "", [], true],
@@ -6382,36 +6436,53 @@ describe("Factory team session panel", () => {
     expect(info).toHaveBeenCalledWith("Lead has no session", expect.anything());
   });
 
-  it("says why the Lead couldn't start when it opens the Team tool instead", async () => {
-    const error = vi.spyOn(toast, "error");
-    serve({
-      owned: true,
-      level: LEVEL_EDIT,
-      override: (method, path) =>
-        method === "POST" && path === `/v1/projects/${PROJECT_ID}/identities/orchestrator/session`
-          ? [
-              409,
-              {
-                error: {
-                  code: "factory_role_agent_required",
-                  message: "Connect a host to start the Lead",
-                },
-              },
-            ]
-          : serveLeadSession(null)(method, path),
-    });
-    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    const start = renderHook(() => useStartFactoryLead(), {
-      wrapper: ({ children }) => (
-        <QueryClientProvider client={client}>{children}</QueryClientProvider>
-      ),
-    });
-    act(() => start.result.current.mutate(PROJECT_ID));
-    renderHome(true, "/projects/Payments?lead=open", { client });
-
-    expect(await screen.findByRole("tabpanel", { name: "Team" })).toBeVisible();
-    expect(error).toHaveBeenCalledWith("Connect a host to start the Lead", expect.anything());
-  });
+  it.each([
+    [503, "runner_unavailable", "The role session is still starting, retry the request", 2],
+    [503, "runner_unavailable", "No session plane is available", 1],
+    [400, "factory_role_agent_required", "Connect a host to start the Lead", 1],
+  ] as const)(
+    "handles a Lead start response of %s %s (%s)",
+    async (status, code, message, attempts) => {
+      const error = vi.spyOn(toast, "error");
+      const info = vi.spyOn(toast, "info");
+      const startPath = `/v1/projects/${PROJECT_ID}/identities/orchestrator/session`;
+      let roster = serveLeadSession(null);
+      const requests = serve({
+        owned: true,
+        level: LEVEL_EDIT,
+        override: (method, path) =>
+          method === "POST" && path === startPath
+            ? [status, { error: { code, message } }]
+            : roster(method, path),
+      });
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const start = renderHook(() => useStartFactoryLead(), {
+        wrapper: ({ children }) => (
+          <QueryClientProvider client={client}>{children}</QueryClientProvider>
+        ),
+      });
+      const session = await act(() =>
+        start.result.current.mutateAsync(PROJECT_ID).catch(() => undefined),
+      );
+      const path = projectLeadLandingPath("Payments", PROJECT_ID, session, true)!;
+      renderHome(true, path, { client });
+      expect(requests.filter((request) => request.path === startPath)).toHaveLength(attempts);
+      if (attempts === 2) {
+        await waitFor(() =>
+          expect(info).toHaveBeenCalledWith("The Lead is still starting", expect.anything()),
+        );
+        expect(screen.getByTestId("location")).toHaveTextContent("lead=open");
+        expect(error).not.toHaveBeenCalled();
+        roster = serveLeadSession("lead-1");
+        const ready = roster("GET", `/v1/projects/${PROJECT_ID}/identities`)!;
+        client.setQueryData(factoryKeys.identities(PROJECT_ID), ready[1]);
+        expect(await screen.findByRole("complementary", { name: "Lead chat" })).toBeVisible();
+      } else {
+        expect(await screen.findByRole("tabpanel", { name: "Team" })).toBeVisible();
+        expect(error).toHaveBeenCalledWith(message, expect.anything());
+      }
+    },
+  );
 
   it("keeps a panel the viewer opens while the Lead's session starts", async () => {
     let finishStart: (() => void) | undefined;
@@ -12692,6 +12763,79 @@ it.each([
   expect(activity?.lines.map((line) => line.title) ?? []).toEqual(titles);
 });
 
+describe("Rules sharing", () => {
+  it.each([
+    { owner: true, level: LEVEL_MANAGE, label: "Owner", shares: "empty" },
+    { owner: false, level: LEVEL_MANAGE, label: "Manager", shares: "empty" },
+    { owner: false, level: LEVEL_MANAGE, label: "Manager", shares: "populated" },
+    { owner: false, level: LEVEL_MANAGE, label: "Manager", shares: "continuation" },
+    { owner: false, level: LEVEL_READ, label: "Viewer", shares: "denied" },
+    { owner: false, level: LEVEL_EDIT, label: "Editor", shares: "denied" },
+  ])(
+    "shows caller identity and explicit grants: $label, $shares",
+    async ({ owner, level, label, shares }) => {
+      const recorded = serve({
+        owned: owner,
+        level,
+        betaAvailable: true,
+        override: (_method, path, _body, url) => {
+          if (path !== `/v1/projects/${PROJECT_ID}/factory/shares`) return undefined;
+          return [
+            200,
+            {
+              data:
+                shares === "populated" || url.searchParams.has("after")
+                  ? [{ user_id: "viewer@example.test", level: "viewer", factory_enabled: true }]
+                  : [],
+              next_cursor:
+                shares === "continuation" && !url.searchParams.has("after") ? "access-next" : null,
+            },
+          ];
+        },
+      });
+      const client = renderHome(true, "/projects/Payments?tab=rules&rules_section=people", {
+        sidebar: owner,
+      });
+      const section = within(await screen.findByRole("region", { name: "Ownership & access" }));
+      expect(
+        section.getByText(
+          `${owner ? "You own this project." : "You do not own this project."} Your access: ${label}.`,
+        ),
+      ).toBeVisible();
+      if (shares === "denied") {
+        expect(
+          section.getByText("Only a Manager or the owner can view shared access."),
+        ).toBeVisible();
+        expect(recorded.filter(({ path }) => path.includes("/factory/shares"))).toEqual([]);
+      } else {
+        await section.findByText("The owner has implicit access and is not listed here.");
+        expect(section.queryByText(/Loaded shares/)).toBeNull();
+        if (shares !== "populated") {
+          expect(
+            section.getByText(
+              shares === "continuation" ? "No explicit shares loaded yet." : "No explicit shares.",
+            ),
+          ).toBeVisible();
+          expect(section.queryByRole("list")).toBeNull();
+          expect(section.queryByText("Explicit shared-access grants:")).toBeNull();
+        }
+        if (shares === "continuation") {
+          expect(section.queryByText("No explicit shares.")).toBeNull();
+          fireEvent.click(section.getByRole("button", { name: "Load more access" }));
+        }
+        if (shares !== "empty") {
+          expect(await section.findByText("viewer@example.test · viewer")).toBeVisible();
+          expect(section.getByText("Explicit shared-access grants:")).toBeVisible();
+          expect(section.getAllByRole("listitem")).toHaveLength(1);
+          expect(section.queryByText(/No explicit shares/)).toBeNull();
+        }
+        expect(section.queryByRole("button", { name: "Load more access" })).toBeNull();
+      }
+      client.clear();
+    },
+  );
+});
+
 describe("Rules contents", () => {
   const rows = [
     { level: LEVEL_READ, owner: false },
@@ -12846,7 +12990,14 @@ describe("Rules contents", () => {
       });
       expect(edits).toEqual(
         level >= LEVEL_MANAGE
-          ? ["Edit mandate", "Edit stages", "Edit team and routing", "Edit access"]
+          ? [
+              "Edit mandate",
+              "Edit stages",
+              ...(owner ? ["Edit work rules"] : []),
+              "Edit team and routing",
+              "Edit access",
+              ...(owner ? ["Edit board readers"] : []),
+            ]
           : level >= LEVEL_EDIT
             ? ["Edit stages"]
             : [],
@@ -13040,6 +13191,203 @@ describe("Rules contents", () => {
     }
     client.clear();
   }
+
+  it("saves only the owner's work rules, retaining refused drafts and the full registry across reload", async () => {
+    const project = `/v1/projects/${PROJECT_ID}`;
+    const entry = "/projects/Payments?tab=rules&rules_section=approvals";
+    const owner = { allowed: true, requires: ["approved"] };
+    const feature = {
+      id: "feature",
+      name: "Feature",
+      file_by: "existing_editors",
+      start: { instructions: "", extra: true },
+      land: { owner, non_owner: { allowed: true, requires: ["approved", "product-ok"] } },
+    };
+    const bug = { id: "bug", name: "Bug" };
+    const defaults = { format: 1, kinds: [feature, bug], extra: "keep" };
+    let saved: FactoryWorkRules | undefined;
+    let revision = 0;
+    const preconditions: (string | null)[] = [];
+    let refuse = true;
+    const recorded = serve({
+      owned: true,
+      level: LEVEL_MANAGE,
+      betaAvailable: true,
+      extraSettings: () => ({
+        work_rules: saved ?? defaults,
+        work_rules_fingerprint: String(revision),
+      }),
+      override(method, path, body, _url, headers) {
+        if (path === project)
+          return [200, { config: { factory: { enabled: true, work_rules: saved } } }];
+        if (method === "PATCH" && path === `${project}/factory/settings`) {
+          const ifMatch = headers.get("If-Match");
+          preconditions.push(ifMatch);
+          if (refuse) return [422, { detail: [{ msg: "Shorten the instructions" }] }];
+          if (ifMatch !== null && ifMatch !== `"${revision}"`)
+            return [
+              409,
+              {
+                error: {
+                  code: "conflict",
+                  message: "Work rules changed elsewhere. Reload before saving.",
+                },
+              },
+            ];
+          saved = (body as { work_rules: FactoryWorkRules }).work_rules;
+          revision++;
+          return [
+            200,
+            {
+              enabled: true,
+              beta_available: true,
+              permission_level: LEVEL_MANAGE,
+              stages: { stages: [] },
+              mandate: "",
+              work_rules: saved,
+              work_rules_fingerprint: String(revision),
+            },
+          ];
+        }
+        return serveLead(method, path);
+      },
+    });
+    const writes = () =>
+      recorded.filter(({ method }) => method === "PATCH").map(({ body }) => body);
+    const regions = () =>
+      screen.getAllByRole("region", { name: "Ticket kinds and configured work rules" });
+    const rules = () => within(regions()[0]);
+    const click = (name: string) => fireEvent.click(rules().getByRole("button", { name }));
+    const change = (name: string, value: string) =>
+      fireEvent.change(rules().getByLabelText(name), { target: { value } });
+    const client = renderHome(true, entry);
+    await screen.findByText(/Backend defaults/);
+    click("Edit work rules");
+    expect(await rules().findByRole("button", { name: "Save work rules" })).toBeDisabled();
+    change("Kind name", "Discard");
+    click("Cancel");
+    expect(writes()).toEqual([]);
+    click("Edit work rules");
+    expect(await rules().findByLabelText("Kind name")).toHaveValue("Feature");
+    const landing = within(rules().getByRole("group", { name: "Non-owner landing" }));
+    expect(landing.getByRole("checkbox", { name: "Review" })).toBeDisabled();
+    expect(landing.getByRole("checkbox", { name: "Product approval" })).toBeDisabled();
+    fireEvent.click(landing.getByRole("checkbox", { name: "Risk approval" }));
+    change("Non-owner landing", "blocked");
+    fireEvent.click(rules().getByRole("checkbox", { name: "Owner-only filing" }));
+    change("Kind name", "Enhancement");
+    change("Start guidance", "Plan first");
+    const otherClient = renderHome(true, entry);
+    await waitFor(() => expect(regions()).toHaveLength(2));
+    const otherTab = within(regions()[1]);
+    fireEvent.click(otherTab.getByRole("button", { name: "Edit work rules" }));
+    fireEvent.change(await otherTab.findByLabelText("Ticket kind"), { target: { value: "1" } });
+    click("Save work rules");
+    expect(await rules().findByRole("alert")).toHaveTextContent("Shorten the instructions");
+    expect(rules().getByLabelText("Start guidance")).toHaveValue("Plan first");
+    refuse = false;
+    change("Start guidance", "Plan");
+    click("Save work rules");
+    await rules().findByText("Saved project rules");
+    const updated = {
+      ...feature,
+      name: "Enhancement",
+      file_by: "owner",
+      start: { ...feature.start, instructions: "Plan" },
+      land: {
+        owner,
+        non_owner: { allowed: false, requires: ["approved", "product-ok", "risk-ok"] },
+      },
+    };
+    expect(writes()[1]).toEqual({ work_rules: { ...defaults, kinds: [updated, bug] } });
+    expect(otherClient.getQueryData(factoryKeys.settings(PROJECT_ID))).toMatchObject({
+      work_rules: defaults,
+    });
+    fireEvent.change(otherTab.getByLabelText("Kind name"), { target: { value: "Defect" } });
+    fireEvent.click(otherTab.getByRole("button", { name: "Save work rules" }));
+    expect(await otherTab.findByRole("alert")).toHaveTextContent(
+      "Not saved: Work rules changed elsewhere. Reload before saving.",
+    );
+    expect(otherTab.getByLabelText("Kind name")).toHaveValue("Defect");
+    expect(saved).toEqual({ ...defaults, kinds: [updated, bug] });
+    fireEvent.click(otherTab.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(otherTab.getByRole("button", { name: "Edit work rules" }));
+    fireEvent.change(await otherTab.findByLabelText("Ticket kind"), { target: { value: "1" } });
+    fireEvent.change(otherTab.getByLabelText("Start guidance"), { target: { value: "Reproduce" } });
+    fireEvent.click(otherTab.getByRole("button", { name: "Save work rules" }));
+    await otherTab.findByRole("button", { name: "Edit work rules" });
+    const updatedBug = { ...bug, start: { instructions: "Reproduce" } };
+    expect(saved).toEqual({ ...defaults, kinds: [updated, updatedBug] });
+    cleanup();
+    client.clear();
+    otherClient.clear();
+    renderHome(true, entry);
+    await screen.findByText("Saved project rules");
+    click("Edit work rules");
+    expect(await rules().findByLabelText("Kind name")).toHaveValue("Enhancement");
+    expect(rules().getByLabelText("Non-owner landing")).toBeDisabled();
+    expect(rules().getByRole("checkbox", { name: "Owner-only filing" })).toBeDisabled();
+    change("Ticket kind", "2");
+    change("Kind ID", "feature");
+    expect(rules().getByRole("alert")).toHaveTextContent("already registered");
+    expect(rules().getByRole("button", { name: "Save work rules" })).toBeDisabled();
+    change("Kind ID", "incident");
+    change("Kind name", "Incident");
+    change("Owner landing", "blocked");
+    change("Non-owner landing", "allowed");
+    click("Save work rules");
+    await rules().findByRole("heading", { name: /Incident/ });
+    expect(preconditions).toEqual(['"0"', '"0"', '"0"', '"1"', '"2"']);
+    expect(writes()[4]).toEqual({
+      work_rules: {
+        ...defaults,
+        kinds: [
+          updated,
+          updatedBug,
+          {
+            id: "incident",
+            name: "Incident",
+            land: { owner: { ...owner, allowed: false }, non_owner: owner },
+          },
+        ],
+      },
+    });
+  });
+
+  it("requires a fresh work rules read on reopen and lets the owner retry a failure", async () => {
+    const settingsPath = `/v1/projects/${PROJECT_ID}/factory`;
+    let fail = false;
+    const recorded = serve({
+      owned: true,
+      level: LEVEL_MANAGE,
+      betaAvailable: true,
+      extraSettings: () => ({ work_rules: { format: 1, kinds: [{ id: "bug", name: "Bug" }] } }),
+      override(method, path) {
+        if (fail && method === "GET" && path === settingsPath) return [503, {}];
+        return serveLead(method, path);
+      },
+    });
+    renderHome(true, "/projects/Payments?tab=rules&rules_section=approvals");
+    const rules = within(
+      await screen.findByRole("region", { name: "Ticket kinds and configured work rules" }),
+    );
+    const reads = () =>
+      recorded.filter(({ method, path }) => method === "GET" && path === settingsPath);
+    const initialReads = reads().length;
+    fireEvent.click(rules.getByRole("button", { name: "Edit work rules" }));
+    expect(rules.getByText("Loading work rules…")).toBeVisible();
+    fireEvent.click(await rules.findByRole("button", { name: "Cancel" }));
+    expect(reads()).toHaveLength(initialReads + 1);
+    fail = true;
+    fireEvent.click(rules.getByRole("button", { name: "Edit work rules" }));
+    expect(await rules.findByRole("alert")).toHaveTextContent("Couldn’t load work rules");
+    expect(rules.queryByLabelText("Kind name")).toBeNull();
+    expect(reads()).toHaveLength(initialReads + 2);
+    fail = false;
+    fireEvent.click(rules.getByRole("button", { name: "Try again" }));
+    expect(await rules.findByLabelText("Kind name")).toHaveValue("Bug");
+    expect(reads()).toHaveLength(initialReads + 3);
+  });
 
   it.each(rows)("keeps Rules truthful and edits permission-gated: %j", (row) => checkRules(row));
 
