@@ -53,6 +53,7 @@ from omnigent.factory.identity_store import (
     retired_identities,
 )
 from omnigent.factory.project_settings import (
+    ProjectLeadWitness,
     SqlAlchemyFactorySettingsStore,
     factory_enabled,
     factory_settings,
@@ -648,12 +649,16 @@ class FactoryRuntime:
             else self._background_enabled()
         )
 
-    def project_active(self, project: Project) -> bool:
+    def project_active(self, project: Project, *, session: Session | None = None) -> bool:
         """Whether Factory is enabled for the owner and project, with a Lead witness."""
         return (
             self._enabled_for(project.user_id)
             and factory_enabled(project.config)
-            and self.settings.lead_exists(project.id)
+            and (
+                self.settings.lead_exists(project.id, session=session)
+                if session is not None
+                else self.settings.lead_exists(project.id)
+            )
         )
 
     def session_active(self, conversation: Conversation, owner_id: str | None) -> bool:
@@ -1637,7 +1642,12 @@ class FactoryRuntime:
         return level if level in GRANTABLE_LEVELS else None
 
     def project_member_levels(
-        self, project: Project, user_ids: Sequence[str], *, session: Session | None = None
+        self,
+        project: Project,
+        user_ids: Sequence[str],
+        *,
+        session: Session | None = None,
+        lead_witness: ProjectLeadWitness | None = None,
     ) -> dict[str, int]:
         """Resolve bounded named members while reusing provider authorization witnesses."""
         if len(user_ids) > MAX_LEVELS_BATCH:
@@ -1650,12 +1660,14 @@ class FactoryRuntime:
         )
         if not wanted:
             return owners
+        witnessed_reader = getattr(self._access_provider, "member_levels_with_witness", None)
         reader = getattr(self._access_provider, "member_levels", None)
-        levels = (
-            reader(project, wanted, session=session)
-            if reader is not None
-            else {user: self.project_level(project, user, session=session) for user in wanted}
-        )
+        if lead_witness is not None and witnessed_reader is not None:
+            levels = witnessed_reader(project, wanted, session=session, lead_witness=lead_witness)
+        elif reader is not None:
+            levels = reader(project, wanted, session=session)
+        else:
+            levels = {user: self.project_level(project, user, session=session) for user in wanted}
         return {
             **owners,
             **{

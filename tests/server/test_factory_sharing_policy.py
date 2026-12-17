@@ -111,6 +111,33 @@ def test_a_deployment_s_wider_read_only_set_is_the_cap(
     with shares._session_immediate("check_locked_project_access") as session:
         assert policy.level_in_transaction(project, BOB, session=session) == LEVEL_EDIT
         assert policy.member_levels(project, [BOB], session=session) == {BOB: LEVEL_EDIT}
+        from omnigent.factory.project_settings import ProjectLeadWitness
+
+        assert SqlAlchemyFactorySettingsStore(db_uri).lead_exists(project.id, session=session)
+        witness = ProjectLeadWitness(project, session, session.get_transaction())
+        with recorded_statements(db_uri) as statements:
+            assert policy.member_levels_with_witness(
+                project, [BOB], session=session, lead_witness=witness
+            ) == {BOB: LEVEL_EDIT}
+        assert not any("FROM project_identities" in sql for sql in statements)
+        assert sum("FROM project_shares" in sql for sql in statements) == 1
+    # An independent request cannot reuse the previous transaction's witness.
+    with shares._session_immediate("check_fresh_project_access") as session:
+        with recorded_statements(db_uri) as statements:
+            assert policy.member_levels_with_witness(
+                project, [BOB], session=session, lead_witness=witness
+            ) == {BOB: LEVEL_EDIT}
+        assert sum("FROM project_identities" in sql for sql in statements) == 1
+        session.commit()
+        # Nor can a later transaction on the original Session skip its fresh witness.
+        assert SqlAlchemyFactorySettingsStore(db_uri).lead_exists(project.id, session=session)
+        current = ProjectLeadWitness(project, session, session.get_transaction())
+        session.commit()
+        with recorded_statements(db_uri) as statements:
+            assert policy.member_levels_with_witness(
+                project, [BOB], session=session, lead_witness=current
+            ) == {BOB: LEVEL_EDIT}
+        assert sum("FROM project_identities" in sql for sql in statements) == 1
     assert _granted(policy, project, LEVEL_EDIT) and not _granted(policy, project, LEVEL_MANAGE)
 
 

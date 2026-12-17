@@ -186,7 +186,11 @@ def _landing_weakened(before: LandingRules, after: LandingRules) -> bool:
     )
 
 
-class BuiltinLandingFloorError(OmnigentError):
+class WorkRulesValidationError(OmnigentError):
+    """A semantic work-rule failure reported as request validation by HTTP routes."""
+
+
+class BuiltinLandingFloorError(WorkRulesValidationError):
     """A legacy work-rule document removes a built-in landing requirement."""
 
 

@@ -21,7 +21,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
@@ -102,6 +102,7 @@ from omnigent.factory.ticket_store import (
 )
 from omnigent.factory.work_rules import (
     WORK_RULES_SETTING,
+    WorkRulesValidationError,
     check_work_rules_change,
     validate_work_rules,
 )
@@ -122,6 +123,27 @@ from omnigent.stores.project_store.sqlalchemy_store import (
 
 # The Lead check reads only the supplied projects' primary keys.
 LEAD_LOOKUP_MAX_EXECUTION_MS = 1000
+
+
+@dataclass(frozen=True)
+class ProjectLeadWitness:
+    """A Lead check that belongs to one project and locked write transaction."""
+
+    project: Project
+    session: Session
+    transaction: object
+    workspace_id: int = field(default_factory=current_workspace_id)
+
+    def matches(self, project: Project, session: Session | None) -> bool:
+        return (
+            project is self.project
+            and session is not None
+            and session is self.session
+            and self.transaction is not None
+            and self.workspace_id == current_workspace_id()
+            and session.get_transaction() is self.transaction
+        )
+
 
 #: Settings someone other than the owner may change, with the project level each needs:
 #: EDIT or MANAGE, never more, so a Manager can change every one of them.
@@ -488,8 +510,19 @@ class SqlAlchemyFactorySettingsStore:
             query_name_prefix="omnigent.factory.project_settings",
         )
 
-    def lead_exists(self, project_id: str) -> bool:
+    def lead_exists(self, project_id: str, *, session: Session | None = None) -> bool:
         """Whether the project has its Lead. Opens no Factory settings."""
+        if session is not None:
+            return (
+                session.scalar(
+                    select(SqlProjectIdentity.id).where(
+                        SqlProjectIdentity.workspace_id == current_workspace_id(),
+                        SqlProjectIdentity.project_id == project_id,
+                        SqlProjectIdentity.id == LEAD_IDENTITY_UUID,
+                    )
+                )
+                is not None
+            )
         return self._identities.identity_exists(project_id, LEAD_IDENTITY_UUID)
 
     def snapshot(self, project: Project) -> FactorySettingsSnapshot:
@@ -680,6 +713,8 @@ class SqlAlchemyFactorySettingsStore:
                 entries = sign_off_list(settings)
                 rules = project_work_rules(settings)
                 if rules.error:
+                    if WORK_RULES_SETTING in checked:
+                        raise WorkRulesValidationError(rules.error, code=ErrorCode.INVALID_INPUT)
                     raise _invalid(rules.error)
                 if SIGN_OFFS_SETTING in checked:
                     for person in {person for entry in entries for person in entry.givers.people}:
@@ -697,6 +732,19 @@ class SqlAlchemyFactorySettingsStore:
                         if person != row.user_id and level not in GRANTABLE_LEVELS:
                             raise _invalid(
                                 f"Named approver {person} must be a current project member"
+                            )
+                        if (
+                            person != row.user_id
+                            and level is not None
+                            and level < LEVEL_EDIT
+                            and any(
+                                entry.commit_bound and person in entry.givers.people
+                                for entry in entries
+                            )
+                        ):
+                            raise _invalid(
+                                f"Named approver {person} needs Editor access "
+                                "for commit-bound sign-offs"
                             )
             if EXTRA_REVIEWERS_SETTING in checked and checked[EXTRA_REVIEWERS_SETTING] is not None:
                 proposed = checked[EXTRA_REVIEWERS_SETTING]

@@ -659,13 +659,13 @@ def test_configurable_sign_offs_journey(board: tuple[FactoryRuntime, str], db_ur
                 {"key": "needs-human", "value": "Privacy accepted?"},
             ],
         )["id"]
-    # One project-active witness, then one for each pre-lock and locked routing pass.
+    # One witness before the lock, then the locked project-active witness is reused.
     assert (
         sum(
             "FROM project_identities" in sql and "project_identities.id =" in sql
             for sql in statements
         )
-        == 3
+        == 2
     )
     assert (
         sum(
@@ -690,6 +690,66 @@ def test_configurable_sign_offs_journey(board: tuple[FactoryRuntime, str], db_ur
     # Named Viewers can use the dedicated action without gaining general label-edit rights.
     factory.access_provider.grant(owner.project, EDITOR, LEVEL_READ, actor=OWNER)
     viewer = _caller(board, EDITOR)
+    # Commit-bound grants use label writes, so named people must have Editor access.
+    commit_entry = {**custom, "commit_bound": True, "givers": {"people": [EDITOR]}}
+    with pytest.raises(OmnigentError, match="Editor access for commit-bound"):
+        factory.settings.update(
+            project_id, actor_user_id=OWNER, changes={"sign_offs": [*defaults, commit_entry]}
+        )
+    factory.access_provider.grant(owner.project, EDITOR, LEVEL_EDIT, actor=OWNER)
+    factory.settings.update(
+        project_id, actor_user_id=OWNER, changes={"sign_offs": [*defaults, commit_entry]}
+    )
+    bound = tickets.create_ticket(
+        factory,
+        _caller(board, OWNER, uuid.uuid4().hex),
+        title="Commit sign-off",
+        labels=[{"key": "privacy"}, {"key": "needs-human", "value": "Privacy accepted?"}],
+    )
+    sha = "b" * 40
+    tickets.update_ticket(
+        factory,
+        _caller(board, EDITOR),
+        bound["id"],
+        add_labels=[{"key": "privacy-ok", "value": sha}],
+    )
+    assert any(
+        item["key"] == "privacy-ok" and item["sha"] == sha
+        for item in sign_off_actions.get_sign_offs(factory, _caller(board, EDITOR), bound["id"])[
+            "stored_commits"
+        ]
+    )
+    tickets.update_ticket(
+        factory, _caller(board, OWNER), bound["id"], remove_labels=["privacy-ok"]
+    )
+    factory.access_provider.grant(owner.project, EDITOR, LEVEL_READ, actor=OWNER)
+    downgraded = tickets.create_ticket(
+        factory,
+        _caller(board, OWNER, uuid.uuid4().hex),
+        title="Downgraded commit approver",
+        labels=[{"key": "privacy"}, {"key": "needs-human", "value": "Privacy accepted?"}],
+    )
+    assert downgraded["ask"]["responders"] == [OWNER]
+    denied = sign_off_actions.get_sign_offs(factory, _caller(board, EDITOR), bound["id"])
+    assert denied["pending"][0]["eligible"] is False
+    with pytest.raises(OmnigentError):
+        sign_off_actions.approve_sign_off(
+            factory,
+            _caller(board, EDITOR),
+            bound["id"],
+            key="privacy-ok",
+            snapshot=denied["snapshot"],
+        )
+    with pytest.raises(OmnigentError):
+        tickets.update_ticket(
+            factory,
+            _caller(board, EDITOR),
+            bound["id"],
+            add_labels=[{"key": "privacy-ok", "value": sha}],
+        )
+    factory.settings.update(
+        project_id, actor_user_id=OWNER, changes={"sign_offs": [*defaults, custom]}
+    )
     view = sign_off_actions.get_sign_offs(factory, viewer, ticket)
     assert view["pending"][0]["name"] == "Privacy accepted"
     assert view["pending"][0]["action"] == "approve"

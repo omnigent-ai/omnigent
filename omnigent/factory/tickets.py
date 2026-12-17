@@ -77,7 +77,7 @@ from omnigent.factory.mentions import (
     person_mention_resolver,
     resolved_person_mentions,
 )
-from omnigent.factory.project_settings import factory_settings
+from omnigent.factory.project_settings import ProjectLeadWitness, factory_settings
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.sign_off_config import default_sign_offs, needs_provenance, sign_off_list
 from omnigent.factory.signoffs import (
@@ -705,6 +705,7 @@ def _reads(
     removed: Collection[str] = (),
     *,
     session: Session | None = None,
+    lead_witness: ProjectLeadWitness | None = None,
 ) -> _Reads:
     keys = {label["key"] for label in labels} | set(removed)
     members: Mapping[str, int] = {}
@@ -717,7 +718,9 @@ def _reads(
             for person in entry.givers.people
         } - members.keys()
         members.update(
-            factory.project_member_levels(caller.project, sorted(named), session=session)
+            factory.project_member_levels(
+                caller.project, sorted(named), session=session, lead_witness=lead_witness
+            )
         )
         role_names = tuple(project_roles(factory.identities, caller.project).names.values())
     acting_as = None
@@ -758,8 +761,9 @@ def _approval_context(
     removed: Collection[str] = (),
 ) -> tuple[FactoryCaller, _Reads]:
     """Recheck approval authority under the project's lock, retaining the turn cap."""
-    if not factory.project_active(project):
+    if not factory.project_active(project, session=session):
         raise _ticket_not_found()
+    witness = ProjectLeadWitness(project, session, session.get_transaction())
     if caller.source_session_id is not None:
         from omnigent.factory.access import agent_caller
 
@@ -777,7 +781,9 @@ def _approval_context(
             level = min(level, caller.level_cap)
         current = replace(caller, project=project, level=level)
     require_level(current, LEVEL_EDIT)
-    return current, _reads(factory, current, labels, removed, session=session)
+    return current, _reads(
+        factory, current, labels, removed, session=session, lead_witness=witness
+    )
 
 
 @dataclass(frozen=True)

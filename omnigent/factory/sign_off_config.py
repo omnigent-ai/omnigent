@@ -11,7 +11,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.server.auth import LEVEL_MANAGE, LEVEL_READ
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 
 SIGN_OFFS_SETTING = "sign_offs"
 _RESERVED = frozenset(
@@ -131,7 +131,7 @@ def configured_sign_offs(settings: Mapping[str, Any]) -> bool:
 def may_give(entry: SignOff, *, owner: bool, user_id: str | None, level: int) -> bool:
     """Authority for a person whose current project membership has been resolved."""
     return owner or (
-        level >= LEVEL_READ
+        level >= (LEVEL_EDIT if entry.commit_bound else LEVEL_READ)
         and (user_id in entry.givers.people or (entry.givers.managers and level >= LEVEL_MANAGE))
     )
 

@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.project_settings import ProjectLeadWitness
 from omnigent.server import session_sharing
 from omnigent.server.auth import LEVEL_READ, SharingMode, workspace_sharing_blocked
 from omnigent.stores.conversation_store import ConversationStore
@@ -129,7 +130,12 @@ class SharingPolicyProvider:
         return self._project_level(level, factory_sharing_mode(self._state))
 
     def member_levels(
-        self, project: Project, user_ids: Sequence[str], *, session: Session | None = None
+        self,
+        project: Project,
+        user_ids: Sequence[str],
+        *,
+        session: Session | None = None,
+        lead_witness: ProjectLeadWitness | None = None,
     ) -> dict[str, int]:
         """Preserve live deployment caps on bounded provider member lookups."""
         if len(user_ids) > MAX_LEVELS_BATCH:
@@ -142,18 +148,20 @@ class SharingPolicyProvider:
         )
         if not wanted:
             return {}
+        witnessed_reader = getattr(self.inner, "member_levels_with_witness", None)
         reader = getattr(self.inner, "member_levels", None)
         individual = getattr(self.inner, "level_in_transaction", None)
-        levels = (
-            reader(project, wanted, session=session)
-            if reader is not None
-            else {
+        if lead_witness is not None and witnessed_reader is not None:
+            levels = witnessed_reader(project, wanted, session=session, lead_witness=lead_witness)
+        elif reader is not None:
+            levels = reader(project, wanted, session=session)
+        else:
+            levels = {
                 user: individual(project, user, session=session)
                 if session is not None and individual is not None
                 else self.inner.level(project, user)
                 for user in wanted
             }
-        )
         return {
             user: capped
             for user, level in levels.items()
@@ -161,6 +169,8 @@ class SharingPolicyProvider:
             and (capped := level if user == project.user_id else self._project_level(level, mode))
             is not None
         }
+
+    member_levels_with_witness = member_levels
 
     def cleanup_level(self, project: Project, user_id: str | None) -> int | None:
         """Keep administrative sharing caps when cleanup ignores feature rollout flags."""

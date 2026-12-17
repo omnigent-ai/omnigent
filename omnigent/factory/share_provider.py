@@ -38,6 +38,7 @@ from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, parse_id
 from omnigent.factory.project_settings import (
+    ProjectLeadWitness,
     SqlAlchemyFactorySettingsStore,
     factory_enabled,
 )
@@ -169,7 +170,12 @@ class SqlProjectShareProvider:
         return self.cleanup_level(project, user_id)
 
     def member_levels(
-        self, project: Project, user_ids: Sequence[str], *, session: Session | None = None
+        self,
+        project: Project,
+        user_ids: Sequence[str],
+        *,
+        session: Session | None = None,
+        lead_witness: ProjectLeadWitness | None = None,
     ) -> dict[str, int]:
         """Resolve bounded people using one shared Lead witness and one grant read."""
         if len(user_ids) > MAX_LEVELS_BATCH:
@@ -180,15 +186,16 @@ class SqlProjectShareProvider:
             return result
 
         def read(connection: Session) -> dict[str, int]:
-            lead = connection.scalar(
-                select(SqlProjectIdentity.id).where(
-                    SqlProjectIdentity.workspace_id == current_workspace_id(),
-                    SqlProjectIdentity.project_id == project.id,
-                    SqlProjectIdentity.id == LEAD_IDENTITY_UUID,
+            if lead_witness is None or not lead_witness.matches(project, connection):
+                lead = connection.scalar(
+                    select(SqlProjectIdentity.id).where(
+                        SqlProjectIdentity.workspace_id == current_workspace_id(),
+                        SqlProjectIdentity.project_id == project.id,
+                        SqlProjectIdentity.id == LEAD_IDENTITY_UUID,
+                    )
                 )
-            )
-            if lead is None:
-                return result
+                if lead is None:
+                    return result
             rows = connection.scalars(
                 select(SqlProjectShare).where(
                     SqlProjectShare.workspace_id == current_workspace_id(),
@@ -209,6 +216,8 @@ class SqlProjectShareProvider:
             return read(session)
         with self._session("resolve_project_member_levels") as connection:
             return read(connection)
+
+    member_levels_with_witness = member_levels
 
     def cleanup_level(self, project: Project, user_id: str | None) -> int | None:
         """Read an existing grant for cleanup without opening encrypted role data."""

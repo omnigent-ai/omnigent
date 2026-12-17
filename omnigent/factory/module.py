@@ -43,7 +43,7 @@ from omnigent.factory.stages import (
     review_stage,
     stage_settings_fingerprint,
 )
-from omnigent.factory.work_rules import BuiltinLandingFloorError, WorkRules, project_work_rules
+from omnigent.factory.work_rules import WorkRules, WorkRulesValidationError, project_work_rules
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, canonical_grantee_id
 from omnigent.server.project_text_refresh import refresh_after_project_text_edit
 from omnigent.server.routes._auth_helpers import require_user
@@ -330,7 +330,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
                 expected_sign_offs=expected_sign_offs,
                 authorize=authorize_sign_offs if "sign_offs" in changes else None,
             )
-        except BuiltinLandingFloorError as exc:
+        except WorkRulesValidationError as exc:
             raise RequestValidationError(
                 [
                     {
