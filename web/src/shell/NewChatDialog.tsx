@@ -4461,8 +4461,8 @@ function NewChatLandingContent({
   const hostStillCheckingModels =
     pickerModelsError instanceof HostModelCatalogUnavailable &&
     pickerModelsError.status === "pending";
-  // Until the selected harness's check settles, its cached catalog and selection
-  // stand: don't cache an empty catalog or start a session without its model yet.
+  // Until the selected harness's check settles, don't replace its cached catalog;
+  // launches still go ahead with the cached pick, Default or routing.
   const hostModelCheckPending =
     !sandboxSelected &&
     (hostStillCheckingModels ||
@@ -6220,7 +6220,6 @@ function NewChatLandingContent({
     if (pickerLoading || workspaceStartLoading || worktreeRequestPending) {
       return { field: "other", message: "Loading session configuration…" };
     }
-    if (hostModelCheckPending) return { field: "other", message: "Loading models…" };
     if (
       pickerSelectionError !== null ||
       sandboxCatalogError !== null ||

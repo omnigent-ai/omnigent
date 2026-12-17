@@ -2731,7 +2731,7 @@ describe("NewChatLandingScreen cached picker preview", () => {
     expect(readNewChatPickerOptionsCache(snapshot.key)?.models.claude).toEqual(cachedModels);
   });
 
-  it("keeps the cached catalog and remembered model while the host is still checking", () => {
+  it("keeps the cached catalog and remembered model while the host is still checking", async () => {
     const snapshot = seedResolvedPicker();
     const cachedModels = readNewChatPickerOptionsCache(snapshot.key)?.models.claude;
     expect(cachedModels?.length).toBeGreaterThan(0);
@@ -2752,22 +2752,17 @@ describe("NewChatLandingScreen cached picker preview", () => {
           }
         : CLAUDE_MODEL_OPTIONS_RESULT,
     );
-    const { rerenderWith } = renderLanding();
-    fireEvent.change(screen.getByTestId("new-chat-landing-input"), { target: { value: "hi" } });
+    renderLanding();
 
-    const modelValue = () =>
+    expect(
       within(screen.getByTestId("new-chat-landing-agent-select")).getByTestId(
         "new-chat-landing-agent-model-value",
-      );
-    expect(modelValue()).toHaveTextContent(snapshot.model ?? "");
+      ),
+    ).toHaveTextContent(snapshot.model ?? "");
     expect(readNewChatPickerOptionsCache(snapshot.key)?.models.claude).toEqual(cachedModels);
-    expect(screen.getByTestId("new-chat-landing-submit")).toBeDisabled();
-
-    // The check settles with the catalog: the remembered model is still the pick.
-    mockModelQueries(() => CLAUDE_MODEL_OPTIONS_RESULT);
-    rerenderWith({});
-    expect(modelValue()).toHaveTextContent(snapshot.model ?? "");
-    expect(screen.getByTestId("new-chat-landing-submit")).toBeEnabled();
+    // A launch during the check keeps the remembered model.
+    const { body } = await submitAndReadBody();
+    expect(body.model_override).toBe("sonnet");
   });
 
   it("does not offer cached models after an unresponsive CLI's catalog request fails", () => {
@@ -6053,6 +6048,36 @@ describe("NewChatLandingScreen", () => {
       );
     },
   );
+
+  it("keeps Default launchable while Try again's check is running", async () => {
+    const claudeAnswer = (status: "unavailable" | "pending", message: string) => ({
+      ...SUCCESS_QUERY_STATE,
+      status: "error" as const,
+      isError: true as const,
+      isSuccess: false as const,
+      data: undefined,
+      error: new HostModelCatalogUnavailable(message, status, "probe_timeout", 5_000),
+    });
+    mockModelQueries((harness) =>
+      harness === "claude-native"
+        ? claudeAnswer("unavailable", "Couldn't load models.")
+        : CLAUDE_MODEL_OPTIONS_RESULT,
+    );
+    const { rerenderWith } = renderLanding();
+    fireEvent.change(screen.getByTestId("new-chat-landing-input"), { target: { value: "hi" } });
+    expect(screen.getByTestId("new-chat-landing-submit")).toBeEnabled();
+
+    // Try again: the host is checking once more.
+    mockModelQueries((harness) =>
+      harness === "claude-native"
+        ? claudeAnswer("pending", "Loading models…")
+        : CLAUDE_MODEL_OPTIONS_RESULT,
+    );
+    rerenderWith({});
+    const { body } = await submitAndReadBody();
+    expect(body.agent_id).toBe("a1");
+    expect(body.model_override).toBeUndefined();
+  });
 
   it.each([504, 502])(
     "reads the short failure with Try again when an older host's lookup returns %i",
@@ -12217,6 +12242,33 @@ describe("NewChatLandingScreen smart routing", () => {
     expect(body.cost_control_mode_override).toBe("on");
     expect(body.model_override).toBeUndefined();
     expect(body.reasoning_effort).toBeUndefined();
+  });
+
+  it("launches a routed session while the host is still checking its models", async () => {
+    localStorage.setItem(
+      HARNESS_OPTIONS_KEY,
+      JSON.stringify({ "claude-native": { routing: "on" } }),
+    );
+    useHostModelOptionsMock.mockReturnValue({
+      ...SUCCESS_QUERY_STATE,
+      status: "error",
+      isError: true,
+      isSuccess: false,
+      data: undefined,
+      error: new HostModelCatalogUnavailable("Loading models…", "pending", "probe_pending", 5_000),
+    } as unknown as ReturnType<typeof useHostModelOptions>);
+    authenticatedFetchMock.mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: "conv_routed_while_checking" }),
+    } as unknown as Response);
+    renderLanding({ smart_routing_enabled: true });
+    await waitFor(() =>
+      expect(screen.getByTestId("new-chat-landing-workspace-chip").textContent).toContain("repo"),
+    );
+
+    const { body } = await submitAndReadBody();
+    expect(body.agent_id).toBe("a1");
+    expect(body.cost_control_mode_override).toBe("on");
   });
 
   it("keeps a rehydrated routing pick when the model catalog resolves later", async () => {
