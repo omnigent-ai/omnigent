@@ -50,6 +50,7 @@ CONVERSATION_READS = frozenset(
         "get_session_owner",
         "get_session_owner_authority",
         "list_runner_session_statuses",
+        "sessions_with_pending_inputs",
         "can_bind_profile_host",
         "get_runner_host_ids",
         "get_profile_host_binding",
