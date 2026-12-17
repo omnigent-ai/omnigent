@@ -179,8 +179,12 @@ def test_no_alias_when_codex_lists_the_model_or_lists_no_catalog_entry_for_it(
 
 @pytest.mark.parametrize(
     "banner",
-    ["", "Connecting to the gateway\n\u2714 Starting Codex\n"],
-    ids=["catalog_only", "after_wrapper_banner"],
+    [
+        "",
+        "Connecting to the gateway\n\u2714 Starting Codex\n",
+        'Connecting\n{"status": "ready"}\n',
+    ],
+    ids=["catalog_only", "after_wrapper_banner", "after_json_banner_line"],
 )
 def test_the_launch_catalog_is_read_through_the_launch_command(
     tmp_path: Path,

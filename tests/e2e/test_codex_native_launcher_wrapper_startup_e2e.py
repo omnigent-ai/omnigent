@@ -1,15 +1,13 @@
 """E2E: a launcher wrapper starts once per launch step, and its banner keeps the catalog.
 
 Deployments can start the native app-server behind a wrapper that signs in to a
-gateway and injects its provider before exec-ing Codex. Each wrapper start costs
-the launch its sign-in time before the terminal can open, so gateway attribution
-must reuse the real app-server's ``config/read`` instead of a probe app-server.
+gateway and injects its provider before exec-ing Codex. Gateway attribution must
+reuse the real app-server's ``config/read`` rather than start the wrapper again.
 Wrappers also print a banner on stdout, ahead of ``codex debug models`` output.
 
-The production native app-server starts the installed ``codex`` behind a wrapper
-that records each start, waits a fixed sign-in delay, prints a banner and injects
-a provider served by a loopback recorder. Only the in-process gateway URL check
-is widened to the loopback URL; Codex itself sends the turn.
+The wrapper records each start, prints a banner and injects a provider served by
+a loopback recorder. Only the in-process gateway URL check is widened to the
+loopback URL; Codex itself sends the turn.
 """
 
 from __future__ import annotations
@@ -21,7 +19,6 @@ import shutil
 import subprocess
 import sys
 import threading
-import time
 from pathlib import Path
 from typing import Any
 
@@ -43,7 +40,6 @@ from tests.e2e._harness_probes import cli_unavailable_reason
 
 _LISTED_SLUG = "example_catalog.default.gpt-6-1-sol"
 _ROUTE_SLUG = "system.ai.gpt-6-1-sol"
-_SIGN_IN_SECONDS = 1.5
 _AGENT_HEADER = "databricks-custom-coding-agent"
 _SURFACES_HEADER = "databricks-custom-client-surfaces"
 
@@ -70,10 +66,9 @@ def _write_wrapper(path: Path, *, codex: str, base_url: str, starts: Path) -> No
     )
     path.write_text(
         f"#!{sys.executable}\n"
-        "import os, sys, time\n"
+        "import os, sys\n"
         f"with open({str(starts)!r}, 'a') as log:\n"
         "    log.write(' '.join(sys.argv[1:]) + '\\n')\n"
-        f"time.sleep({_SIGN_IN_SECONDS})\n"
         "print('Connecting to the gateway', flush=True)\n"
         "print('\\u2714 Starting Codex', flush=True)\n"
         f"os.execv({codex!r}, [{codex!r}, '-c', 'model_provider=\"wrapper\"', "
@@ -146,10 +141,8 @@ async def test_wrapper_launch_attributes_its_provider_without_a_second_wrapper_s
     app_server.listen_url = f"ws://127.0.0.1:{find_free_port()}"
     client: CodexAppServerClient | None = None
     turn: dict[str, Any] | None = None
-    started_at = time.monotonic()
     try:
         await app_server.start()
-        start_seconds = time.monotonic() - started_at
         client = client_for_transport(app_server.listen_url, client_name="omnigent-e2e")
         await client.connect()
         thread = await client.request("thread/start", {"cwd": str(workspace)})
@@ -172,7 +165,6 @@ async def test_wrapper_launch_attributes_its_provider_without_a_second_wrapper_s
         provider_thread.join(timeout=5)
 
     wrapper_starts = starts.read_text().splitlines()
-    print(f"start() took {start_seconds:.2f}s with {len(wrapper_starts)} wrapper starts")
     # One start reads the launch catalog, one serves the session.
     assert len(wrapper_starts) == 2, wrapper_starts
     assert any(

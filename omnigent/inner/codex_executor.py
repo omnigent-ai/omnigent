@@ -2357,10 +2357,14 @@ def _parse_debug_models_stdout(stdout: str) -> object:
     try:
         return json.loads(stdout)
     except ValueError:
-        start = stdout.find("\n{")
-        if start < 0:
-            raise
-        return json.loads(stdout[start + 1 :])
+        pass
+    # A banner line may itself start with "{", so take the first candidate that is a catalog.
+    for match in re.finditer(r"^\{", stdout, re.MULTILINE):
+        with suppress(ValueError):
+            candidate = json.loads(stdout[match.start() :])
+            if _valid_model_catalog(candidate):
+                return candidate
+    raise ValueError("no model catalog JSON in codex debug models output")
 
 
 def _run_codex_debug_models(
