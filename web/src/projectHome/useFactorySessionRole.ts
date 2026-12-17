@@ -16,7 +16,7 @@ export function useFactorySessionProjectFixed() {
   );
 }
 
-export function useFactorySessionRole({
+export function useFactorySessionTeam({
   sessionId,
   projectId,
   labels,
@@ -64,5 +64,12 @@ export function useFactorySessionRole({
     notifyOnChangeProps: ["data", "error", "fetchStatus", "failureCount"],
   });
   if (!projectEnabled || !identityId || identitiesRefused) return null;
-  return identities.data?.data.find((identity) => identity.id === apiRoleId(identityId)) ?? null;
+  const role = identities.data?.data.find((identity) => identity.id === apiRoleId(identityId));
+  return role && settings.data && identities.data
+    ? { role, settings: settings.data, identities: identities.data.data }
+    : null;
+}
+
+export function useFactorySessionRole(session: Parameters<typeof useFactorySessionTeam>[0]) {
+  return useFactorySessionTeam(session)?.role ?? null;
 }

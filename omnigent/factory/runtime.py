@@ -38,6 +38,7 @@ from omnigent.db.utils import get_or_create_engine, make_named_managed_session_m
 from omnigent.entities import Agent, Conversation, Project, ScheduledTask
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.agent_rules import (
+    agent_owner,
     find_agent,
     require_agent_keeps_approval,
     resolved_agent_id,
@@ -99,6 +100,7 @@ if TYPE_CHECKING:
     from fastapi import FastAPI, Request
     from sqlalchemy.orm import Session
 
+    from omnigent.factory.background import OwnsProject
     from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
     from omnigent.factory.file_lifecycle import FactoryFileLifecycle
     from omnigent.runtime.agent_cache import AgentCache
@@ -1929,8 +1931,8 @@ class FactoryRuntime:
             self._stop_beta_hooks = hooks.register(self)
 
     def prepare_project_deletion(self, project: Project) -> bool:
-        """Drain files, folders and file comments while the project still exists so
-        incomplete cleanup can retry."""
+        """Drain files, folders and file comments while the project still
+        exists so incomplete cleanup can retry."""
         if not self.tables_ready() or FACTORY_CONFIG_KEY not in project.config:
             return True
         if self.tickets.count_project_tickets(project.id, limit=1):
@@ -1938,6 +1940,33 @@ class FactoryRuntime:
         if not self._delete_project_files(project.id):
             return False
         return self._delete_project_file_review(project.id)
+
+    def detach_deleted_project_agents(self, project: Project) -> None:
+        """Return a committed deletion's agents to their owner, bounded and
+        best-effort — never inside the deletion's transaction.
+
+        Runs once the project's row is gone, so a deletion that failed before
+        it left its agents exactly where they were, project-scoped. One batch
+        per call: whatever it leaves is an orphan the personal listing's
+        recovery returns to the owner. Follows the deletion's own readiness —
+        a project whose Factory tables were not ready was deleted by the base
+        path, which did no Factory work — and the detach gates itself on top:
+        schema, and the owner's live Factory flag, so this spends nothing a
+        server with Factory off wouldn't. A failure is logged, never raised,
+        for the project is already deleted.
+        """
+        if self.agent_store is None or not self.tables_ready():
+            return
+        try:
+            self.agent_store.detach_project_agents(
+                project.id, owner=agent_owner(project), max_batches=1
+            )
+        except Exception:
+            _logger.warning(
+                "Could not return the deleted project %s's agents to their owner",
+                project.id,
+                exc_info=True,
+            )
 
     def delete_project_data(
         self, project: Project, *, user_ids: Sequence[str] | None = None
@@ -2090,6 +2119,7 @@ class FactoryRuntime:
         self,
         *,
         enabled: Callable[[], bool],
+        owns_project: OwnsProject | None = None,
         interval_seconds: float = BETA_RETENTION_INTERVAL_SECONDS,
     ) -> asyncio.Task[None]:
         """Start the idle retention loop even if the background gate is closed.
@@ -2097,35 +2127,41 @@ class FactoryRuntime:
         Each tick checks the gate before doing work; no user or workspace scope is needed.
         """
         return asyncio.create_task(
-            self.run_beta_retention(enabled=enabled, interval_seconds=interval_seconds)
+            self.run_beta_retention(
+                enabled=enabled, owns_project=owns_project, interval_seconds=interval_seconds
+            )
         )
 
     async def run_beta_retention(
         self,
         *,
         enabled: Callable[[], bool],
+        owns_project: OwnsProject | None = None,
         interval_seconds: float = BETA_RETENTION_INTERVAL_SECONDS,
     ) -> None:
         """Every *interval_seconds*, run the beta purge and then the deleted-project sweep.
 
         The loop always runs, but each tick does nothing while *enabled*, the server's
         background gate, is closed. The default interval is ten minutes.
-        Every process may run it: the workers' leases let one run at a time. When
-        cancelled mid-run, it lets that bounded run finish and release its lease.
+        Purge and claims always use global leases. Each pod with an ownership hook
+        walks its own project cursor. Cancellation waits for the bounded run to
+        finish and release its lease.
         """
         holder = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
         while True:
             await asyncio.sleep(interval_seconds)
             if not enabled():
                 continue
-            run = asyncio.ensure_future(asyncio.to_thread(self._retention_run, holder))
+            run = asyncio.ensure_future(
+                asyncio.to_thread(self._retention_run, holder, owns_project=owns_project)
+            )
             try:
                 await asyncio.shield(run)
             except asyncio.CancelledError:
                 await asyncio.wait([run])
                 raise
 
-    def _retention_run(self, holder: str) -> None:
+    def _retention_run(self, holder: str, *, owns_project: OwnsProject | None = None) -> None:
         from omnigent.factory.beta.workers import run_purge, run_sweep
 
         try:
@@ -2135,6 +2171,7 @@ class FactoryRuntime:
             run_sweep(
                 self.beta,
                 holder=holder,
+                owns_project=owns_project,
                 before_delete=lambda project: stop_deleted_project_managers(self, project),
             )
         except Exception:

@@ -3387,6 +3387,8 @@ def register_events_routes(
                     "external_session_interrupted data.response_id must be a string",
                     code=ErrorCode.INVALID_INPUT,
                 )
+            # The native turn ended interrupted, so input it had taken was cancelled with it.
+            pending_inputs.mark_handed_off_interrupted(session_id)
             _publish_interrupted(session_id, response_id=response_id)
             return {"queued": False}
         if body.type == _EXTERNAL_SESSION_SUPERSEDED_TYPE:

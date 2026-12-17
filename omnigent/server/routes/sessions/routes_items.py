@@ -229,13 +229,20 @@ def register_items_routes(
         user_id = _get_user_id(request, auth_provider)
 
         def _read_page() -> tuple[Conversation, PagedList[ConversationItem]]:
-            # One worker hop and one pool checkout: the access check, the
-            # session row and the page.
+            # Keep the access check and page on one checkout. Sender context
+            # uses project and harness metadata, not the session's labels.
             with shared_read_scope():
                 access = require_access_and_level_sync(
-                    user_id, session_id, LEVEL_READ, permission_store, conversation_store
+                    user_id,
+                    session_id,
+                    LEVEL_READ,
+                    permission_store,
+                    conversation_store,
+                    label_keys=(),
                 )
-                conv = access.conversation or conversation_store.get_conversation(session_id)
+                conv = access.conversation or conversation_store.get_conversation(
+                    session_id, label_keys=()
+                )
                 if conv is None:
                     raise _session_not_found()
                 return conv, conversation_store.list_items(
