@@ -283,6 +283,7 @@ function FactoryProjectHome({
   const replaceSearchParams = useReplaceSearchParams();
   const ticketId = searchParams.get(PROJECT_PANEL_TICKET_PARAM);
   const requestedSessionId = searchParams.get(PROJECT_PANEL_SESSION_PARAM);
+  // The rail’s Lead toggle loads the roster on a fresh board, even with Team closed.
   const identities = useFactoryLead(projectId, requestedSessionId !== null);
   const teamNeedsResponse = useTeamAttention(
     projectId,

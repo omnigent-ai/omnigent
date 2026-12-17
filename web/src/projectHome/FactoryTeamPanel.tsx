@@ -96,7 +96,10 @@ interface TeamCache {
 }
 
 /** One cache subscription per surface. Only the open panel requests missing rows. */
-function useTeamCache<T>(roles: ProjectIdentity[] | undefined, select: (cache: TeamCache) => T) {
+function useTeamCache<T>(
+  roles: ProjectIdentity[] | undefined,
+  select: (cache: TeamCache, previous?: T) => T,
+) {
   const client = useQueryClient();
   const store = useMemo(() => {
     const ids = new Set<string>();
@@ -121,17 +124,17 @@ function useTeamCache<T>(roles: ProjectIdentity[] | undefined, select: (cache: T
       return true;
     }
 
-    function read() {
+    function read(previous?: T) {
       lists.clear();
       details.clear();
       if (ids.size) for (const query of cache.getAll()) update(query);
-      return select(sources);
+      return select(sources, previous);
     }
     let snapshot = read();
     function subscribe(changed: () => void) {
       if (!ids.size) return () => undefined;
       // Catch writes between render and subscription, including Strict Mode remounts.
-      snapshot = read();
+      snapshot = read(snapshot);
       return cache.subscribe(({ query, type }) => {
         if (type === "observerResultsUpdated") return;
         if (
@@ -140,7 +143,9 @@ function useTeamCache<T>(roles: ProjectIdentity[] | undefined, select: (cache: T
         )
           return;
         if (!update(query, type === "removed")) return;
-        snapshot = select(sources);
+        const next = select(sources, snapshot);
+        if (next === snapshot) return;
+        snapshot = next;
         changed();
       });
     }
@@ -149,10 +154,29 @@ function useTeamCache<T>(roles: ProjectIdentity[] | undefined, select: (cache: T
   return useSyncExternalStore(store.subscribe, store.getSnapshot);
 }
 
-function panelRows({ ids, lists }: TeamCache) {
-  const rows = new Map<string, Conversation | null | undefined>();
-  for (const id of ids) rows.set(id, listedSession(lists, id));
-  return rows;
+type TeamRows = Map<string, Conversation | null | undefined>;
+
+function fresherRow(listed: Conversation, detail: Conversation | undefined) {
+  if (!detail) return listed;
+  if (detail.updated_at !== listed.updated_at)
+    return detail.updated_at > listed.updated_at ? detail : listed;
+  return detail.pending_elicitations_revision !== undefined &&
+    listed.pending_elicitations_revision !== undefined &&
+    detail.pending_elicitations_revision > listed.pending_elicitations_revision
+    ? detail
+    : listed;
+}
+
+function panelRows({ ids, lists, details }: TeamCache, previous?: TeamRows): TeamRows {
+  let changed: TeamRows | undefined;
+  for (const id of ids) {
+    const listed = listedSession(lists, id);
+    const row = listed ? fresherRow(listed, details.get(id) ?? undefined) : listed;
+    if (previous && previous.get(id) === row) continue;
+    changed ??= new Map(previous);
+    changed.set(id, row);
+  }
+  return changed ?? previous ?? new Map();
 }
 
 export function useTeamAttention(projectId: string, roles: ProjectIdentity[] | undefined) {
@@ -168,7 +192,7 @@ export function useTeamAttention(projectId: string, roles: ProjectIdentity[] | u
         const detail = details.get(id);
         if (detail === null) continue;
         const listed = listedSession(lists, id, true);
-        const row = listed === undefined ? detail : listed;
+        const row = listed === undefined ? detail : listed && fresherRow(listed, detail);
         if (
           row &&
           (!row.project_id || row.project_id === projectId) &&

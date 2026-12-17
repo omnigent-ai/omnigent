@@ -13,6 +13,7 @@ import {
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { chooseSummaryWindow } from "@/test/summaryWindow";
+import { fetchConversationById } from "@/hooks/useOpenSessionRow";
 import { sessionRowsPage } from "@/lib/sidebarData";
 import { wireListRow } from "@/test/sessionListWire";
 import { QueryClient, QueryClientProvider, QueryObserver } from "@tanstack/react-query";
@@ -7708,9 +7709,24 @@ describe("Factory project tools", () => {
 
   it("tracks prompts on current shared team sessions even with Team closed", async () => {
     const designer = { id: "designer", name: "Designer", active_session_id: "designer-1" };
-    const requests = serve({ owned: false, level: LEVEL_READ, override: serveRoster(designer) });
-    const client = renderHome(true);
-    const team = await screen.findByRole("tab", { name: "Team" });
+    const roster = serveRoster(designer);
+    const requests = serve({
+      owned: false,
+      level: LEVEL_READ,
+      override: (method, path) =>
+        path === "/v1/sessions/designer-1"
+          ? [
+              200,
+              {
+                id: "designer-1",
+                project_id: PROJECT_ID,
+                updated_at: 1_700_000_001,
+                pending_elicitations: [{}],
+              },
+            ]
+          : roster(method, path),
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const key = ["project-sessions", "Payments"];
     function update(lead: number, design: number) {
       client.setQueryData(key, {
@@ -7731,14 +7747,20 @@ describe("Factory project tools", () => {
         pageParams: [undefined],
       });
     }
+    // The session list arrives after a cold start without a session, ticket or open tool.
+    expect(client.getQueryCache().getAll()).toHaveLength(0);
+    renderHome(false, "/projects/Payments", { client, factoryAvailable: true });
     update(2, 1);
     const stop = new QueryObserver(client, { queryKey: key, staleTime: Infinity }).subscribe(
       () => {},
     );
+    const team = await screen.findByRole("tab", { name: "Team: Needs response" });
     const dot = () => within(team).queryByTestId("attention-dot");
-    await waitFor(() => expect(team).toHaveAccessibleName("Team: Needs response"));
+    expect(dot()).toBeVisible();
     expect(screen.queryByRole("tabpanel", { name: "Team" })).toBeNull();
-    expect(requests.some(({ path }) => path === "/v1/sessions/designer-1")).toBe(false);
+    expect(
+      requests.filter(({ path }) => path.startsWith(`/v1/projects/${PROJECT_ID}/identities`)),
+    ).toHaveLength(1);
     act(() => update(1, 0));
     await act(async () => {
       await client
@@ -7759,7 +7781,13 @@ describe("Factory project tools", () => {
     fireEvent.click(team);
     act(() => update(0, 0));
     expect(dot()).toBeNull();
-    act(() => update(0, 1));
+    // A newer authorized read reports a prompt before the list catches up.
+    await act(() =>
+      client.fetchQuery({
+        queryKey: ["conversation-backfill", "designer-1"],
+        queryFn: () => fetchConversationById("designer-1", client),
+      }),
+    );
     expect(dot()).toBeVisible();
     const replacement = serveRoster({ ...designer, active_session_id: "designer-2" });
     act(() => {
