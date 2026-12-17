@@ -48,7 +48,7 @@ const continuation = "Please continue from where you left off.";
 
 // A transcript journey guards compact counts, live ask ownership and lossless raw fallback.
 async function ticketUpdateJourney(
-  mode: "default" | "loading" | "history" | "polling" = "default",
+  mode: "default" | "loading" | "history" | "polling" | "digest" = "default",
 ) {
   const projectId = "a".repeat(32);
   const ticketIds = ["b", "c", "d"].map((letter) => letter.repeat(32));
@@ -201,6 +201,56 @@ async function ticketUpdateJourney(
       </CapabilitiesProvider>
     </QueryClientProvider>
   );
+  if (mode === "digest") {
+    const ids = Array.from({ length: 20 }, (_, index) => index.toString(16).padStart(32, "0"));
+    const asking = ids.at(-1)!;
+    const question = "Ship today?";
+    const updates = heading + ids.map((id) => event(id, "updated", {})).join("");
+    const digest = updates + event(asking, "ask", { question });
+    const reads: string[] = [];
+    let finishDetails!: () => void;
+    const detailsReady = new Promise<void>((resolve) => {
+      finishDetails = resolve;
+    });
+    fetchMock.mockImplementation(async (input) => {
+      const id = ids.find((candidate) => String(input).endsWith(`/tickets/${candidate}`));
+      if (!id) throw new Error(`Unexpected request: ${String(input)}`);
+      reads.push(id);
+      if (id !== asking) await detailsReady;
+      return jsonResponse({
+        id,
+        title: id === asking ? "Release" : "Routine change",
+        stage_id: "building",
+        ask: id === asking ? { question, responders: [viewer], raised_at: 100 } : null,
+      });
+    });
+    const view = render(renderMessages(digest));
+    const toggle = await screen.findByRole("button", { name: /21 background updates.*20 tickets/ });
+    expect(await screen.findByRole("link", { name: /Release\. Needs your answer/ })).toBeVisible();
+    expect(reads).toEqual([asking]);
+    const refresh = () => client.invalidateQueries({ queryKey: factoryKeys.tickets(projectId) });
+    await act(refresh);
+    expect(reads).toEqual([asking, asking]);
+
+    // Closing and reopening during the detail reads must keep the same queries and row identities.
+    fireEvent.click(toggle);
+    await waitFor(() => expect(reads).toHaveLength(21));
+    fireEvent.click(toggle);
+    expect(screen.getByRole("link", { name: /Release\. Needs your answer/ })).toBeVisible();
+    fireEvent.click(toggle);
+    await act(async () => finishDetails());
+    await waitFor(() => expect(screen.getAllByText("Routine change")).toHaveLength(19));
+    expect(reads.slice(2).sort()).toEqual(ids.slice(0, -1));
+    fireEvent.click(toggle);
+    await act(refresh);
+    expect(reads.slice(21)).toEqual([asking]);
+    view.rerender(renderMessages(updates));
+    await act(refresh);
+    expect(reads).toHaveLength(22);
+    view.unmount();
+    client.clear();
+    return;
+  }
   if (mode === "loading") {
     // Disabled observers can inherit a sibling's fetch; ordinary chats must keep their fallback.
     client.removeQueries({ queryKey: ["projects"], exact: true });
@@ -2267,6 +2317,7 @@ describe("withUncommittedUserBubbles with failed uploads", () => {
 
 it("shows Factory activity as untrusted cards without inventing current asks", () =>
   ticketUpdateJourney());
+it("only reads possible asks in a collapsed ticket digest", () => ticketUpdateJourney("digest"));
 it.each(["loading", "history", "polling"] as const)(
   "keeps ticket activity bounded during %s",
   (mode) => ticketUpdateJourney(mode),
