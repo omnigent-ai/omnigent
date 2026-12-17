@@ -1209,9 +1209,6 @@ class ManagedStartupInputs:
                             return
                         if not self.drains_here(app, conv):
                             continue
-                        if conv.host_id is not None and self._host_worker_runs_here(conv.host_id):
-                            # The host's worker on this server already recovers its sessions.
-                            continue
                         try:
                             await self._deliver_recovered_session(app, conv, pending)
                         except Exception:
@@ -1279,14 +1276,6 @@ class ManagedStartupInputs:
                 self._runner_workers.pop(key, None)
 
         task.add_done_callback(remove_worker)
-
-    def _host_worker_runs_here(self, host_id: str) -> bool:
-        existing = self._workers.get((current_workspace_id(), host_id))
-        return (
-            existing is not None
-            and existing[0] is self.hosts.get(host_id)
-            and not existing[1].done()
-        )
 
     async def _deliver_recovered_session(
         self, app: Any, conv: Conversation, pending: set[str]
@@ -1475,8 +1464,7 @@ class ManagedStartupInputs:
             return False
         if state != "cancelled":
             await self._housekeeping(app, session_id, enabled=housekeeping_enabled)
-        # The runner pass leaves this session to us, so restore receipt matching here.
-        items = await restore_pending_inputs(self.conversations, session_id)
+        items = await asyncio.to_thread(self.conversations.list_pending_inputs, session_id)
         if state == "cancelled":
             interrupted = [item for item in items if item.status == "incomplete"]
             if interrupted:
