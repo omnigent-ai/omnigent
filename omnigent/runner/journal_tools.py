@@ -185,16 +185,8 @@ _server_info_reads: WeakKeyDictionary[
 ] = WeakKeyDictionary()
 
 
-def _finish_server_info_read(
-    server_client: httpx.AsyncClient, timeout: float, read: asyncio.Future[httpx.Response]
-) -> None:
-    slots = _server_info_reads.get(server_client)
-    # A reconnect may have replaced this slot; only remove our own.
-    if slots is not None and slots.get(timeout) is read:
-        del slots[timeout]
-    # Every waiter may have been cancelled; a failure nobody awaits is still handled here.
-    if not read.cancelled():
-        read.exception()
+class _ReadAbandoned(Exception):
+    """The caller running a shared ``/v1/info`` read was cancelled; waiters read again."""
 
 
 async def read_server_info_response(
@@ -203,18 +195,39 @@ async def read_server_info_response(
     """
     Read ``/v1/info``, sharing the request with any read in flight with the same timeout.
 
+    The first caller runs the request itself, so an unshared read schedules exactly as a
+    direct ``get`` does; later callers wait on its outcome.
+
     :returns: The response, whatever its status.
     :raises httpx.HTTPError: When the request fails.
     """
-    slots = _server_info_reads.setdefault(server_client, {})
-    read = slots.get(timeout)
-    if read is None:
+    while True:
+        slots = _server_info_reads.setdefault(server_client, {})
+        shared = slots.get(timeout)
+        if shared is None:
+            break
+        try:
+            # Shielded: a waiter's cancellation must not cancel the read the others share.
+            return await asyncio.shield(shared)
+        except _ReadAbandoned:
+            continue
+    outcome: asyncio.Future[httpx.Response] = asyncio.get_running_loop().create_future()
+    slots[timeout] = outcome
+    try:
         # Capability discovery must not inherit a streaming client's unlimited read timeout.
-        read = asyncio.ensure_future(server_client.get("/v1/info", timeout=timeout))
-        slots[timeout] = read
-        read.add_done_callback(lambda done: _finish_server_info_read(server_client, timeout, done))
-    # Shielded: one waiter's cancellation must not cancel the read the others share.
-    return await asyncio.shield(read)
+        response = await server_client.get("/v1/info", timeout=timeout)
+    except BaseException as exc:
+        outcome.set_exception(_ReadAbandoned() if isinstance(exc, asyncio.CancelledError) else exc)
+        raise
+    else:
+        outcome.set_result(response)
+        return response
+    finally:
+        # A reconnect may have replaced this slot; only remove our own.
+        if slots.get(timeout) is outcome:
+            del slots[timeout]
+        if not outcome.cancelled():
+            outcome.exception()
 
 
 def _read_failed(

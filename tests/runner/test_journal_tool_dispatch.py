@@ -1224,8 +1224,9 @@ async def test_a_failed_shared_info_read_is_not_cached_for_later_callers() -> No
     answers = iter([500, 200])
     requests: list[httpx.Request] = []
 
-    def respond(request: httpx.Request) -> httpx.Response:
+    async def respond(request: httpx.Request) -> httpx.Response:
         requests.append(request)
+        await asyncio.sleep(0.01)
         if next(answers) == 500:
             return httpx.Response(500)
         return httpx.Response(
@@ -1238,19 +1239,20 @@ async def test_a_failed_shared_info_read_is_not_cached_for_later_callers() -> No
     assert len(requests) == 2
 
 
-async def test_a_shared_info_read_failing_after_all_waiters_cancel_is_handled() -> None:
-    """Cancelled waiters leave the request running; its later failure must be retrieved."""
-    import gc
+async def test_a_cancelled_reader_does_not_cancel_or_fail_the_reads_waiting_on_it() -> None:
+    """Waiters on a cancelled first reader read again; nothing is left unhandled."""
+    from omnigent.runner.journal_tools import read_server_info_response
 
-    from omnigent.runner.journal_tools import server_orchestrator_skills_enabled
-
-    release = asyncio.Event()
     started = asyncio.Event()
+    gate = asyncio.Event()
+    requests: list[httpx.Request] = []
 
     async def respond(request: httpx.Request) -> httpx.Response:
-        started.set()
-        await release.wait()
-        raise httpx.ReadTimeout("slow", request=request)
+        requests.append(request)
+        if len(requests) == 1:
+            started.set()
+            await gate.wait()
+        return httpx.Response(200, json={"n": len(requests)})
 
     loop = asyncio.get_running_loop()
     unhandled: list[dict[str, Any]] = []
@@ -1258,20 +1260,34 @@ async def test_a_shared_info_read_failing_after_all_waiters_cancel_is_handled() 
     loop.set_exception_handler(lambda _loop, context: unhandled.append(context))
     try:
         async with _client(respond) as client:
-            waiter = asyncio.create_task(server_orchestrator_skills_enabled(client))
+            first = asyncio.create_task(read_server_info_response(client))
             await started.wait()
-            waiter.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await waiter
-            release.set()
-            for _ in range(5):
-                await asyncio.sleep(0)
-            gc.collect()
+            waiter = asyncio.create_task(read_server_info_response(client))
             await asyncio.sleep(0)
-            assert not journal_tools._server_info_reads.get(client)
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            assert (await waiter).json() == {"n": 2}
+            assert not journal_tools._server_info_reads[client]
     finally:
         loop.set_exception_handler(previous)
     assert unhandled == []
+
+
+async def test_a_failed_read_reaches_every_waiter_and_is_not_left_unhandled() -> None:
+    from omnigent.runner.journal_tools import read_server_info_response
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(0.01)
+        raise httpx.ReadTimeout("slow", request=request)
+
+    async with _client(respond) as client:
+        results = await asyncio.gather(
+            read_server_info_response(client),
+            read_server_info_response(client),
+            return_exceptions=True,
+        )
+    assert all(isinstance(r, httpx.ReadTimeout) for r in results)
 
 
 async def test_info_reads_with_different_timeouts_are_not_shared() -> None:
@@ -1340,3 +1356,22 @@ async def test_a_null_info_body_after_reconnect_answers_off_and_replaces_the_cac
         assert await server_workflows_enabled(client) is False
         body = b'{"features": {"workflows": true}}'
         assert await server_workflows_enabled(client) is False
+
+
+async def test_an_unshared_info_read_does_not_yield_to_the_loop_before_the_request() -> None:
+    """A lone read must schedule like a direct ``get``: session launch ordering depends on it."""
+    from omnigent.runner.journal_tools import read_server_info_response
+
+    ran_elsewhere = False
+
+    def mark() -> None:
+        nonlocal ran_elsewhere
+        ran_elsewhere = True
+
+    class _Instant:
+        async def get(self, url: str, **kwargs: Any) -> httpx.Response:
+            return httpx.Response(200, json={})
+
+    asyncio.get_running_loop().call_soon(mark)
+    await read_server_info_response(cast(httpx.AsyncClient, _Instant()))
+    assert ran_elsewhere is False
