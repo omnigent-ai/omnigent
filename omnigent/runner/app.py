@@ -446,14 +446,21 @@ def _refusal_checked_spec_resolver(
 class _SubAgentRefusal:
     """A session already refused as ``SUB_AGENT_UNRESOLVED``, reused until invalidated.
 
+    Holds the message, not the exception: re-raising one stored exception
+    would grow its traceback, and pin each request's frames, on every reuse.
+
     :param sub_agent_name: The undeclared name, e.g. ``"renamed_worker"``.
     :param agent_id: The parent agent searched, e.g. ``"ag_parent"``.
-    :param error: The refusal to raise again.
+    :param message: The refusal's client-facing message.
     """
 
     sub_agent_name: str
     agent_id: str | None
-    error: OmnigentError
+    message: str
+
+    def error(self) -> OmnigentError:
+        """Build a fresh refusal to raise for one request."""
+        return OmnigentError(self.message, code=ErrorCode.SUB_AGENT_UNRESOLVED)
 
 
 def __getattr__(name: str) -> object:
@@ -2028,6 +2035,7 @@ def create_runner_app(
     _last_server_item_id: dict[str, str] = {}
     _session_event_queues = _session_event_queues_ref
     app.state.session_event_queues = _session_event_queues
+    app.state.session_sub_agent_refusals = _session_sub_agent_refusals
     from omnigent.runner.native_input_completion import NativeInputCompletions
 
     # The runner event loop owns these maps and the optional observer registry.
@@ -3166,7 +3174,7 @@ def create_runner_app(
         error = _sub_agent_unresolved_error(session_id, sub_agent_name, parent_entry)
         if _session_cache_generation_is_current(session_id, generation):
             _session_sub_agent_refusals[session_id] = _SubAgentRefusal(
-                sub_agent_name=sub_agent_name, agent_id=snapshot.agent_id, error=error
+                sub_agent_name=sub_agent_name, agent_id=snapshot.agent_id, message=error.message
             )
         raise error
 
@@ -3197,7 +3205,7 @@ def create_runner_app(
         ):
             _session_sub_agent_refusals.pop(session_id, None)
             return
-        raise refusal.error
+        raise refusal.error()
 
     def _sub_agent_init_failure(
         session_id: str, sub_agent_name: str | None, exc: OmnigentError

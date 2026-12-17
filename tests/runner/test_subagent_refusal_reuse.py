@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -109,6 +110,27 @@ async def test_refused_child_is_not_refetched_and_leaves_no_extraction(
                 assert requests["contents"] == before["contents"], "the bundle was fetched again"
                 assert requests["session"] - before["session"] <= 1
                 assert _extractions(cache_root) == []
+
+            before = requests.copy()
+            init = await client.post(
+                "/v1/sessions",
+                json={
+                    "session_id": SESSION_ID,
+                    "agent_id": PARENT_AGENT_ID,
+                    "sub_agent_name": STALE_NAME,
+                },
+            )
+            assert init.status_code == 410, init.text
+            assert init.json()["error"] == "sub_agent_unresolved"
+            assert requests["contents"] == before["contents"], "init fetched the bundle again"
+            assert _extractions(cache_root) == []
+
+            # Re-raising one stored exception would grow its traceback on every
+            # request; the remembered refusal must hold no exception at all.
+            refusal = app.state.session_sub_agent_refusals[SESSION_ID]
+            assert not any(
+                isinstance(value, BaseException) for value in dataclasses.astuple(refusal)
+            )
 
 
 class _MutableSnapshotServer(NullServerClient):
