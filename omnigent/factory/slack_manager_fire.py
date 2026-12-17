@@ -183,7 +183,10 @@ async def initializing_first_start_retry(
     if not marked:
         return False
     # A marker can outlive a start that bound; a session that ever ran is never discarded.
-    return task.session_id is None or not await asyncio.to_thread(_session_started, factory, task)
+    if task.session_id is not None and await asyncio.to_thread(_session_started, factory, task):
+        await clear_manager_initializing(app_state, task)
+        return False
+    return True
 
 
 def _session_started(factory: Any, task: ScheduledTask) -> bool:
@@ -211,7 +214,7 @@ async def record_first_start_failure(app_state: Any, task: ScheduledTask, reason
 
 
 async def clear_manager_initializing(app_state: Any, task: ScheduledTask) -> None:
-    """Drop the first-start marker once the first prompt is saved and bound; a record stays."""
+    """Drop the first-start marker once the first prompt is accepted; a record stays."""
     from omnigent.factory.beta.slack_manager import INITIALIZING_FIELD, START_FAILURE_FIELD
 
     target = factory_target(task.prompt)
@@ -222,5 +225,5 @@ async def clear_manager_initializing(app_state: Any, task: ScheduledTask) -> Non
     try:
         await asyncio.to_thread(factory.slack_manager_first_start, target, task.id, cleared)
     except Exception:
-        # The launch has bound; the next Repair finds the stale marker on a bound watcher.
+        # The next poll clears a stale marker once the session has run.
         _logger.warning("Could not clear Slack manager %s's start marker", task.id, exc_info=True)

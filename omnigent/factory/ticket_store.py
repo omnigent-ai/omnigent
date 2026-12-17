@@ -51,6 +51,7 @@ from omnigent.db.db_models import (
     SqlProjectTicketCounter,
     SqlProjectTicketEvent,
     SqlProjectTicketSession,
+    SqlUser,
     current_workspace_id,
 )
 from omnigent.db.envelope import (
@@ -2283,6 +2284,17 @@ class SqlAlchemyProjectTicketStore:
             [_pending_event(row, self._session_ids) for row in page],
             next_cursor,
         )
+
+    def notification_owner_generation(self, owner_id: str) -> str | None:
+        """Read the live owner's generation without a request-scoped identity lookup."""
+        with self._session("read_notification_owner_generation") as session:
+            return session.scalar(
+                select(SqlUser.account_generation).where(
+                    SqlUser.workspace_id == current_workspace_id(),
+                    SqlUser.id == owner_id,
+                    SqlUser.deleted_at.is_(None),
+                )
+            )
 
     def notification_event(self, event: PendingNotification | TicketEvent) -> TicketEvent | None:
         """Load an outbox event only after its workspace and project gates pass."""
