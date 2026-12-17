@@ -81,7 +81,6 @@ os.environ.setdefault("OMNIGENT_AUTH_PROVIDER", "header")
 os.environ.setdefault("OMNIGENT_LOCAL_SINGLE_USER", "1")
 
 from omnigent.db.utils import _engine_cache, _engine_lock, get_or_create_engine  # noqa: E402
-from omnigent.runtime.filesystem_registry import GitFilesystemRegistry  # noqa: E402
 from tests import _model_pools  # noqa: E402
 
 pytest_plugins = ["tests._token_usage"]
@@ -400,6 +399,9 @@ def _forget_gh_accounts_if_loaded() -> None:
     github_resource = sys.modules.get("omnigent.runner.github_resource")
     if github_resource is not None:
         github_resource._forget_gh_accounts()
+    pr_resource = sys.modules.get("omnigent.runner.pr_resource")
+    if pr_resource is not None:
+        pr_resource.forget_read_budget()
 
 
 @pytest.fixture(autouse=True)
@@ -417,6 +419,18 @@ def _no_workspace_probe(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _no_serving_feature_flags(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Start each test outside a server, whose flags would be stamped on runner messages.
+
+    A server app records where it reads its flags process-wide, so one built by an
+    earlier test would otherwise stamp the messages a later test builds.
+    """
+    from omnigent.server import feature_flags
+
+    monkeypatch.setattr(feature_flags, "_serving_feature_flags", None)
+
+
+@pytest.fixture(autouse=True)
 def _forget_space_grants() -> Generator[None, None, None]:
     """Forget the in-memory space grants after each test that used them.
 
@@ -429,9 +443,12 @@ def _forget_space_grants() -> Generator[None, None, None]:
         grant_store.reset_space_grants()
 
 
-@pytest.fixture
+@pytest.fixture(autouse=True)
 def restore_recursion_limit() -> Generator[None, None, None]:
-    """Undo CEL's process-wide recursion-limit change for tests that opt in."""
+    """Restore the recursion limit after every test, so CEL's process-wide raise cannot leak.
+
+    It runs for every test; tests that request it by name get this same fixture once.
+    """
     limit = sys.getrecursionlimit()
     yield
     sys.setrecursionlimit(limit)
@@ -667,42 +684,6 @@ def _isolate_pi_host_mcp_servers(
     if "pi_host_mcp_servers" in request.fixturenames:
         return
     monkeypatch.setattr("omnigent.inner.pi_mcp._host_mcp_servers", list)
-
-
-@pytest.fixture()
-def untracked_cache_start() -> None:
-    """Opt back in to the real :meth:`GitFilesystemRegistry.start`.
-
-    Request this alongside the tests that exercise the optimization
-    worker itself; :func:`_stub_untracked_cache_start` then leaves the
-    method alone.
-
-    :returns: None.
-    """
-
-
-@pytest.fixture(autouse=True)
-def _stub_untracked_cache_start(
-    request: pytest.FixtureRequest,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Keep the git untracked-cache worker out of unrelated tests.
-
-    :meth:`GitFilesystemRegistry.start` spawns a daemon thread that shells
-    out to git. It lands at an unpredictable moment, so a test that swaps
-    the process-global ``subprocess.run`` can record the worker's argv as
-    one of its own calls and fail on an assertion about a wholly unrelated
-    command. Stubbing the method by default removes the race for every
-    such test; the worker's own tests request ``untracked_cache_start``.
-
-    :param request: Pytest request, inspected for the opt-in fixture.
-    :param monkeypatch: Pytest monkeypatch fixture; restores the method
-        at teardown.
-    :returns: None.
-    """
-    if "untracked_cache_start" in request.fixturenames:
-        return
-    monkeypatch.setattr(GitFilesystemRegistry, "start", lambda self: None)
 
 
 @pytest.fixture(autouse=True)

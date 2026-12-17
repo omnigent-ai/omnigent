@@ -209,7 +209,7 @@ export async function* parseSseStream(
   result?: SseStreamResult,
 ): AsyncIterable<StreamEvent> {
   const decoder = new TextDecoder("utf-8");
-  let buf = "";
+  let lineFragments: string[] = [];
   let currentEvent: string | null = null;
   const reader = byteStream.getReader();
 
@@ -221,11 +221,20 @@ export async function* parseSseStream(
       // eslint-disable-next-line no-await-in-loop
       const { done, value } = await reader.read();
       if (done) break;
-      buf += decoder.decode(value, { stream: true });
-      while (buf.includes("\n")) {
-        const idx = buf.indexOf("\n");
-        let line = buf.slice(0, idx);
-        buf = buf.slice(idx + 1);
+      const chunk = decoder.decode(value, { stream: true });
+      let lineStart = 0;
+      for (
+        let newlineIndex = chunk.indexOf("\n");
+        newlineIndex !== -1;
+        newlineIndex = chunk.indexOf("\n", lineStart)
+      ) {
+        let line = chunk.slice(lineStart, newlineIndex);
+        lineStart = newlineIndex + 1;
+        if (lineFragments.length > 0) {
+          lineFragments.push(line);
+          line = lineFragments.join("");
+          lineFragments = [];
+        }
         if (line.endsWith("\r")) line = line.slice(0, -1);
 
         if (line.startsWith("event: ")) {
@@ -258,6 +267,7 @@ export async function* parseSseStream(
           currentEvent = null;
         }
       }
+      if (lineStart < chunk.length) lineFragments.push(chunk.slice(lineStart));
     }
   } finally {
     // Emulate the async-iterator protocol's auto-cancel on early
@@ -911,7 +921,7 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
       type: "session_superseded",
       conversationId,
       targetConversationId,
-      reason: data.reason === "rewind" ? "rewind" : "clear",
+      reason: data.reason === "rewind" || data.reason === "role_restart" ? data.reason : "clear",
     } satisfies SessionSupersededEvent;
   }
   if (eventType === "session.btw_sidechat") {

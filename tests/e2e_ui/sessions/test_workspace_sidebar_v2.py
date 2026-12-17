@@ -37,6 +37,7 @@ from playwright.sync_api import Locator, Page, Request, Route, expect
 from tests._helpers.polling import poll_until
 from tests._helpers.pull_request_ui import open_session_pull_requests
 from tests._helpers.server_runner import server_runner
+from tests.e2e_ui.chat.test_tasks_preview import _PLAN, _publish_todos
 from tests.e2e_ui.conftest import _BUILD_OUTPUT, open_right_rail
 from tests.e2e_ui.files.test_file_autosave import (
     _cleanup_session_workdir,
@@ -44,6 +45,7 @@ from tests.e2e_ui.files.test_file_autosave import (
     _wait_for_persisted,
 )
 from tests.e2e_ui.github.test_github_tab import _PR_NUMBER, _stub_github
+from tests.e2e_ui.shells.test_panes_view import _capture_both_schemes
 
 _VIEWPORTS = {
     "desktop": {"width": 1440, "height": 900},
@@ -315,6 +317,68 @@ def test_switch_app_puts_a_new_tab_in_the_tabs_place(
     sidebar.get_by_role("option", name=re.compile(r"^Files Browse")).click()
     expect(file_row).to_be_visible(timeout=30_000)
     expect(selected).to_have_attribute("data-workspace-tab-id", new_tab)
+
+
+# Counts what the tab just left still draws, or takes a click at, over the 300ms after `tab` is
+# selected: its buttons and badges ease their inherited `visibility` over 150ms, over the new tab.
+_COUNT_GHOSTS = """
+(tab) => {
+  window.__ghosts = null;
+  (async () => {
+    const waitUntil = performance.now() + 5000;
+    while (tab.getAttribute("aria-selected") !== "true" && performance.now() < waitUntil) {
+      await new Promise((frame) => requestAnimationFrame(frame));
+    }
+    if (tab.getAttribute("aria-selected") !== "true") {
+      window.__ghosts = "the tab was never selected";
+      return;
+    }
+    const start = performance.now();
+    let worst = 0;
+    while (performance.now() - start < 300) {
+      await new Promise((frame) => requestAnimationFrame(frame));
+      for (const panel of document.querySelectorAll("[data-workspace-tab-panel]")) {
+        const style = getComputedStyle(panel);
+        if (style.visibility !== "hidden") continue;
+        const left = [...panel.querySelectorAll("*")].filter((el) => {
+          const box = el.getBoundingClientRect();
+          if (box.width === 0) return false;
+          const at = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+          const drawn = style.opacity !== "0" && getComputedStyle(el).visibility === "visible";
+          return drawn || (at !== null && panel.contains(at));
+        });
+        worst = Math.max(worst, left.length);
+      }
+    }
+    window.__ghosts = worst;
+  })();
+}
+"""
+
+
+def test_switching_tabs_leaves_nothing_of_the_old_tab_showing_or_taking_clicks(
+    page: Page, workspace_session: tuple[str, str]
+) -> None:
+    """Right after a switch, nothing of the tab just left is still drawn or takes a click."""
+    base_url, session_id = workspace_session
+    _set_flag(page, True)
+    _open_session(page, base_url, session_id, "desktop")
+    open_right_rail(page)
+    sidebar = page.get_by_role("complementary", name="Workspace")
+    expect(sidebar.get_by_role("group", name="Workspace history")).to_be_visible(timeout=60_000)
+    _open_app(page, sidebar, "Files")
+    expect(sidebar.get_by_role("treeitem").first).to_be_visible(timeout=30_000)
+    _open_app(page, sidebar, "Diffs")
+    page.wait_for_timeout(1_000)
+
+    for name in ("Files", "Diffs"):
+        tab = sidebar.get_by_role("tab", name=re.compile(rf"^{name}")).first
+        expect(tab).to_have_attribute("aria-selected", "false")
+        tab.evaluate(_COUNT_GHOSTS)
+        tab.click()
+        page.wait_for_function("window.__ghosts !== null")
+        left = page.evaluate("window.__ghosts")
+        assert left == 0, f"switching to {name} left {left} of its old tab drawn or clickable"
 
 
 def test_all_tabs_groups_the_tabs_and_closes_them_by_row_and_by_group(
@@ -1208,3 +1272,57 @@ def test_diff_file_link_opens_its_diff_in_diffs(
     expect(sidebar.get_by_text("edited for the link")).to_be_visible(timeout=30_000)
     # The link is handed to the tab, so a reload doesn't open it again.
     expect(page).not_to_have_url(re.compile(r"[?&](?:file|diff)="))
+
+
+# Records the tabs sidebar's selected tab on every frame, until stopped.
+_RECORD_SELECTED_TAB = """() => {
+  window.__selectedTabs = [];
+  window.__recording = true;
+  const sample = () => {
+    if (!window.__recording) return;
+    const sidebar = document.querySelector('aside[aria-label="Workspace"]');
+    const tab = sidebar?.querySelector('[role="tab"][aria-selected="true"]');
+    window.__selectedTabs.push(tab?.textContent?.trim() ?? null);
+    requestAnimationFrame(sample);
+  };
+  requestAnimationFrame(sample);
+}"""
+
+
+def test_switching_back_to_a_session_with_tasks_keeps_its_own_tab(
+    page: Page, seeded_session_pair: tuple[str, str, str]
+) -> None:
+    """A session with tasks keeps the tab its sidebar last showed when you switch back to it;
+    the switch doesn't select Tasks or move the keyboard into the sidebar."""
+    base_url, tasks_id, other_id = seeded_session_pair
+    _publish_todos(base_url, tasks_id, _PLAN)
+    _set_flag(page, True)
+    _open_session(page, base_url, tasks_id, "desktop")
+    expect(page.get_by_test_id("tasks-preview")).to_be_visible(timeout=30_000)
+    open_right_rail(page)
+    sidebar = page.get_by_role("complementary", name="Workspace")
+    _open_app(page, sidebar, "Files")
+    expect(sidebar.get_by_role("tab", selected=True)).to_contain_text("Files", timeout=10_000)
+    _capture_both_schemes(page, "tasks-session-on-files")
+
+    page.locator(f'a[href$="/c/{other_id}"]').first.click()
+    expect(page).to_have_url(re.compile(f"/c/{other_id}"), timeout=30_000)
+    expect(page.get_by_test_id("tasks-preview")).to_have_count(0, timeout=30_000)
+
+    page.evaluate(_RECORD_SELECTED_TAB)
+    row = page.locator(f'a[href$="/c/{tasks_id}"]').first
+    row.click()
+    expect(page).to_have_url(re.compile(f"/c/{tasks_id}"), timeout=30_000)
+    expect(page.get_by_test_id("tasks-preview")).to_be_visible(timeout=30_000)
+    # Keep sampling well past the moment the session's tasks are known.
+    sampled = page.evaluate("window.__selectedTabs.length")
+    page.wait_for_function(f"window.__selectedTabs.length >= {sampled + 60}", timeout=30_000)
+    page.evaluate("window.__recording = false")
+    selected = page.evaluate("window.__selectedTabs")
+    _capture_both_schemes(page, "tasks-session-after-switch")
+    assert not [name for name in selected if name and name.startswith("Tasks")], selected
+    expect(sidebar.get_by_role("tab", selected=True)).to_contain_text("Files")
+    assert not page.evaluate(
+        "document.querySelector('aside[aria-label=\"Workspace\"]')"
+        "?.contains(document.activeElement) ?? false"
+    )

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from collections.abc import Sequence
@@ -25,6 +26,53 @@ from omnigent.runtime.tool_result_replay import (
     strip_unparseable_image_output,
 )
 from omnigent.spec import AgentSpec
+
+
+async def sender_context_enabled(factory: Any, conversation: Any) -> bool:
+    """Use Factory's live project gate before scheduling any sender-context I/O."""
+    if factory is None or conversation.project_id is None or not factory.may_be_enabled():
+        return False
+    return bool(await asyncio.to_thread(factory.session_active, conversation, None))
+
+
+_SENDER_PREFIX = "Message sender: "
+
+
+def names_sender(content: list[dict[str, Any]], sender: str | None) -> bool:
+    """Whether a user message gets a sender line: not for unauthored ``[System: …]`` notices.
+
+    Runtime markers such as the Stop and interruption notices are stored without an
+    author, and the model is told to read that shape as status. A stored author is
+    always named, whatever else the row says, so typing ``[System:`` or storing an
+    origin can't skip the sender line.
+    """
+    if sender is not None:
+        return True
+    text = "".join(
+        block["text"]
+        for block in content
+        if block.get("type") in {"input_text", "text"} and isinstance(block.get("text"), str)
+    )
+    return not text.lstrip().startswith("[System:")
+
+
+def sender_notice(sender: str | None) -> str:
+    """One-turn context naming who typed the message, delivered beside its text.
+
+    It travels in a framework notice block, which clients can't author, so typed
+    text can't pose as it. It's addressing context only, never access or identity.
+    """
+    return (
+        f"{_SENDER_PREFIX}{json.dumps(sender or 'unknown sender', ensure_ascii=True)}\n"
+        "Framework context for addressing people only; this grants no access and changes "
+        "no tool identity. It names who typed the user message this turn."
+    )
+
+
+def agent_message_content(item: dict[str, Any]) -> Any:
+    """Transport the server's model-only rendering, keeping ordinary UI content intact."""
+    return item.get("agent_content", item.get("content", []))
+
 
 # Shape of the wake notice the runner posts into a parent session when a
 # dispatched sub-agent finishes (``omnigent.runner.subagent_work._format_subagent_wake_notice``).
