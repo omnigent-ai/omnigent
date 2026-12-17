@@ -5513,17 +5513,27 @@ async def test_role_start_distinguishes_an_absent_agent_from_a_deleted_selection
 
 # Guards that a sandbox project's role launches its own sandbox; missed because role starts
 # build their create fields apart from the project create that already does this.
-@pytest.mark.parametrize("placement", ["sandbox", "sharded-sandbox", "connected-host"])
+@pytest.mark.parametrize(
+    "placement",
+    [
+        "sandbox",
+        "sharded-sandbox",
+        "sharded-keyed-sandbox",
+        "sharded-keyed-sandbox-http",
+        "connected-host",
+    ],
+)
 async def test_a_role_in_a_sandbox_project_launches_its_own_sandbox(
     client_for: Any, monkeypatch: pytest.MonkeyPatch, placement: str
 ) -> None:
+    from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
     from omnigent.server.managed_hosts import parse_sandbox_config
     from omnigent.server.routes import _host_launch
     from omnigent.server.routes.sessions import routes_core
 
     client = client_for("factory")
     app = client._transport.app
-    monkeypatch.setattr(_host_launch, "_host_sharded", placement == "sharded-sandbox")
+    monkeypatch.setattr(_host_launch, "_host_sharded", placement.startswith("sharded-"))
     app.state.sandbox_config = parse_sandbox_config(
         {
             "server_url": "https://managed-test.example.com",
@@ -5549,7 +5559,13 @@ async def test_a_role_in_a_sandbox_project_launches_its_own_sandbox(
         f"/v1/projects/{pid}/factory", json={"enabled": True}, headers=HEADERS
     )
     assert enabled.status_code == 200, enabled.text
-    started = await _start(client, pid, "orchestrator")
+    headers = HEADERS.copy()
+    if placement == "sharded-keyed-sandbox-http":
+        _use_role_form(client, "http")
+    slice_key = "a" * 32
+    if placement.startswith("sharded-keyed-"):
+        headers[OMNIGENT_SLICE_KEY_HEADER] = slice_key
+    started = await _start(client, pid, "orchestrator", headers)
     assert started.status_code == 200, started.text
     if placement != "connected-host":
         await poll_until_async(lambda: launches, timeout_s=5)
@@ -5558,7 +5574,11 @@ async def test_a_role_in_a_sandbox_project_launches_its_own_sandbox(
             tuple(repository.values())
         ]
         assert launch["provider"] == "daytona"
-        assert launch["host_id"] is None
+        if OMNIGENT_SLICE_KEY_HEADER in headers:
+            assert launch["host_id"]
+            assert launch["host_id"] != slice_key
+        else:
+            assert launch["host_id"] is None
     else:
         assert launches == []
 
