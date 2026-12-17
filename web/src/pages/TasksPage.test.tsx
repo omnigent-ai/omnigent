@@ -14,6 +14,24 @@ import { SERVER_INFO_OFFLINE_FALLBACK } from "@/lib/bootCapabilities";
 import { ScheduledTaskApiError, type ScheduledTask } from "@/lib/scheduledTasksApi";
 import { showToast } from "@/components/ui/toast";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import type * as AutomationListPaletteCommandsModule from "@/components/scheduled/automationListPaletteCommands";
+import { usePaletteCommandsStore } from "@/store/paletteCommands";
+import { markupWithoutReactIds as markup, registeredPaletteCommands } from "@/test/paletteCommands";
+
+// Counts renders of the list's ⌘K commands, which render nothing themselves.
+const listPaletteCommands = vi.hoisted(() => ({ renders: 0 }));
+vi.mock("@/components/scheduled/automationListPaletteCommands", async (importOriginal) => {
+  const original = await importOriginal<typeof AutomationListPaletteCommandsModule>();
+  return {
+    ...original,
+    AutomationListPaletteCommands: (
+      props: Parameters<typeof original.AutomationListPaletteCommands>[0],
+    ) => {
+      listPaletteCommands.renders += 1;
+      return original.AutomationListPaletteCommands(props);
+    },
+  };
+});
 
 vi.mock("@/components/ui/toast", () => ({ showToast: vi.fn() }));
 
@@ -39,6 +57,7 @@ vi.mock("@/components/scheduled/CreateScheduledTaskDialog", () => ({
     initialPrompt,
     initialTrigger,
     initialTemplateId,
+    initialSchedule,
     sessionLink,
     editingTask,
     onCreated,
@@ -50,6 +69,7 @@ vi.mock("@/components/scheduled/CreateScheduledTaskDialog", () => ({
     initialPrompt?: string;
     initialTrigger?: string | null;
     initialTemplateId?: string;
+    initialSchedule?: string;
     sessionLink?: string;
     editingTask?: ScheduledTask | null;
   }) =>
@@ -60,6 +80,7 @@ vi.mock("@/components/scheduled/CreateScheduledTaskDialog", () => ({
         data-initial-prompt={initialPrompt ?? ""}
         data-initial-trigger={initialTrigger ?? ""}
         data-initial-template={initialTemplateId ?? ""}
+        data-initial-schedule={initialSchedule ?? ""}
         data-session-link={sessionLink ?? ""}
         data-editing-task-id={editingTask?.id ?? ""}
         data-editing-task-name={editingTask?.name ?? ""}
@@ -321,7 +342,10 @@ describe("TasksPage list", () => {
     // Paused → the toggle item reads "Resume".
     expect(screen.getByTestId("task-pause-toggle")).toHaveTextContent("Resume");
     fireEvent.click(screen.getByTestId("task-pause-toggle"));
-    expect(mutate).toHaveBeenCalledWith({ id: "st_2", input: { state: "active" } });
+    expect(mutate).toHaveBeenCalledWith(
+      { id: "st_2", input: { state: "active" } },
+      expect.anything(),
+    );
   });
 
   it("shows the empty state when there are no tasks", () => {
@@ -346,19 +370,21 @@ describe("TasksPage list", () => {
     const suggestions = screen.getByTestId("tasks-suggestions");
     expect(within(suggestions).getByText("Suggested")).toBeInTheDocument();
     const cards = within(suggestions).getAllByTestId(/^suggestion-/);
-    expect(cards).toHaveLength(5);
+    expect(cards).toHaveLength(6);
     expect(cards.map((r) => r.getAttribute("data-testid"))).toEqual([
       "suggestion-trigger-jira",
       "suggestion-trigger-slack",
       "suggestion-trigger-github",
       "suggestion-trigger-linear",
       "suggestion-trigger-pagerduty",
+      "suggestion-trigger-google_calendar",
     ]);
     expect(within(suggestions).getByText("Jira tickets")).toBeInTheDocument();
     expect(within(suggestions).getByText("Slack messages")).toBeInTheDocument();
     expect(within(suggestions).getByText("GitHub")).toBeInTheDocument();
     expect(within(suggestions).getByText("Linear issues")).toBeInTheDocument();
     expect(within(suggestions).getByText("PagerDuty incidents")).toBeInTheDocument();
+    expect(within(suggestions).getByText("Google Calendar events")).toBeInTheDocument();
   });
 
   it("shows suggestions below populated lists and the full gallery on Templates", () => {
@@ -374,13 +400,14 @@ describe("TasksPage list", () => {
     const suggestions = screen.getByTestId("tasks-suggestions");
     expect(screen.getByRole("tab", { name: "Templates" })).toHaveAttribute("aria-selected", "true");
     const cards = within(suggestions).getAllByTestId(/^suggestion-/);
-    expect(cards).toHaveLength(5);
+    expect(cards).toHaveLength(6);
     expect(cards.map((c) => c.getAttribute("data-testid"))).toEqual([
       "suggestion-trigger-jira",
       "suggestion-trigger-slack",
       "suggestion-trigger-github",
       "suggestion-trigger-linear",
       "suggestion-trigger-pagerduty",
+      "suggestion-trigger-google_calendar",
     ]);
     const jiraCard = within(suggestions).getByTestId("suggestion-trigger-jira");
     expect(jiraCard).toHaveTextContent("Jira tickets");
@@ -503,6 +530,35 @@ describe("sort order", () => {
       vi.useRealTimers();
     }
   });
+
+  it("sorts every row by name when Name is picked, and back by next run", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+    try {
+      setTasks([
+        task({ id: "z", name: "Zulu", state: "active", rrule: "FREQ=DAILY;BYHOUR=6" }),
+        task({ id: "m", name: "Mike", state: "active", rrule: "FREQ=DAILY;BYHOUR=18" }),
+        task({ id: "a", name: "Alpha", state: "paused", rrule: "FREQ=DAILY;BYHOUR=1" }),
+      ]);
+      renderPage();
+      const names = () =>
+        screen
+          .getAllByTestId("scheduled-task-row")
+          .map((r) => r.querySelector(".font-semibold")?.textContent);
+      expect(screen.getByTestId("tasks-sort")).toHaveTextContent("Next run");
+      expect(names()).toEqual(["Zulu", "Mike", "Alpha"]);
+
+      fireEvent.click(screen.getByTestId("tasks-sort"));
+      fireEvent.click(screen.getByRole("option", { name: "Name" }));
+      expect(names()).toEqual(["Alpha", "Mike", "Zulu"]);
+
+      fireEvent.click(screen.getByTestId("tasks-sort"));
+      fireEvent.click(screen.getByRole("option", { name: "Next run" }));
+      expect(names()).toEqual(["Zulu", "Mike", "Alpha"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("filtering + search", () => {
@@ -621,6 +677,10 @@ describe("automation view navigation", () => {
   it("opens both creation paths from a directly linked Templates tab even when tasks fail to load", () => {
     setTasks(undefined, { isError: true });
     renderPage("/tasks?view=templates");
+    expect(hooks.useScheduledTasks).toHaveBeenLastCalledWith({
+      active: false,
+      loadIfMissing: false,
+    });
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     fireEvent.click(screen.getByTestId("suggestion-trigger-github"));
     expect(screen.getByTestId("manual-dialog-open")).toHaveAttribute(
@@ -649,6 +709,10 @@ describe("after creating an automation", () => {
       "aria-selected",
       "true",
     );
+    expect(hooks.useScheduledTasks).toHaveBeenLastCalledWith({
+      active: true,
+      loadIfMissing: false,
+    });
     expect(showToast).toHaveBeenCalledExactlyOnceWith("Automation created");
   });
 
@@ -780,7 +844,10 @@ describe("row actions", () => {
     // Active → the toggle item reads "Pause".
     expect(screen.getByTestId("task-pause-toggle")).toHaveTextContent("Pause");
     fireEvent.click(screen.getByTestId("task-pause-toggle"));
-    expect(mutate).toHaveBeenCalledWith({ id: "st_1", input: { state: "paused" } });
+    expect(mutate).toHaveBeenCalledWith(
+      { id: "st_1", input: { state: "paused" } },
+      expect.anything(),
+    );
   });
 
   it("deletes a task via the row menu", () => {
@@ -788,7 +855,7 @@ describe("row actions", () => {
     renderPage();
     fireEvent.pointerDown(screen.getByTestId("task-row-menu"), { button: 0 });
     fireEvent.click(screen.getByTestId("task-delete"));
-    expect(deleteMutate).toHaveBeenCalledWith("st_1");
+    expect(deleteMutate).toHaveBeenCalledWith("st_1", expect.anything());
   });
 });
 
@@ -945,6 +1012,10 @@ describe("automations shared with the viewer", () => {
   it("lists them on their own tab, naming each owner", () => {
     setSharedPages([{ tasks: [shared()], nextCursor: null }]);
     openSharedTab();
+    expect(hooks.useScheduledTasks).toHaveBeenLastCalledWith({
+      active: false,
+      loadIfMissing: false,
+    });
     expect(hooks.useSharedScheduledTasks).toHaveBeenLastCalledWith(true);
     expect(screen.getByRole("tab", { name: "Shared with me" })).toHaveAttribute(
       "aria-selected",
@@ -955,6 +1026,17 @@ describe("automations shared with the viewer", () => {
     expect(within(row).getByText("Team digest")).toBeInTheDocument();
     expect(within(row).getByTestId("task-owner")).toHaveTextContent("Shared by Alice");
     expect(within(list).queryByText("Mine")).toBeNull();
+  });
+
+  it("can still open About automations from the shared tab", () => {
+    setSharedPages([{ tasks: [], nextCursor: null }]);
+    openSharedTab();
+    fireEvent.click(screen.getByRole("button", { name: "About automations" }));
+    expect(hooks.useScheduledTasks).toHaveBeenLastCalledWith({
+      active: false,
+      loadIfMissing: true,
+    });
+    expect(screen.getByRole("dialog", { name: "Introducing Automations" })).toBeVisible();
   });
 
   it("shows every action disabled with why, and takes none", async () => {
@@ -1030,6 +1112,10 @@ describe("automations shared with the viewer", () => {
     openSharedTab(info);
     expect(screen.queryByRole("tab", { name: "Shared with me" })).toBeNull();
     expect(hooks.useSharedScheduledTasks).toHaveBeenLastCalledWith(false);
+    expect(hooks.useScheduledTasks).toHaveBeenLastCalledWith({
+      active: true,
+      loadIfMissing: false,
+    });
     expect(screen.getByRole("tab", { name: "Your automations" })).toHaveAttribute(
       "aria-selected",
       "true",
@@ -1055,7 +1141,7 @@ describe("trigger templates", () => {
     expect(screen.getByTestId("manual-dialog-open").getAttribute("data-initial-trigger")).toBe("");
   });
 
-  it.each(["jira", "slack", "github", "linear", "pagerduty"])(
+  it.each(["jira", "slack", "github", "linear", "pagerduty", "google_calendar"])(
     "opens the %s builder from its gallery card",
     (source) => {
       vi.mocked(useViewerId).mockReturnValue("alice");
@@ -1100,5 +1186,67 @@ describe("trigger templates", () => {
     selectView("Your automations");
     expect(screen.getByText("No automations yet")).toBeVisible();
     expect(screen.queryByTestId("tasks-suggestions")).not.toBeInTheDocument();
+  });
+});
+
+describe("a link that opens New automation", () => {
+  it("opens it filled in once, and New afterwards starts empty", async () => {
+    setTasks([]);
+    renderPage(
+      `/tasks?new=1&name=${encodeURIComponent("Weekly digest")}&prompt=${encodeURIComponent(
+        "Summarize the board",
+      )}&schedule=${encodeURIComponent("FREQ=WEEKLY;BYDAY=MO")}`,
+    );
+
+    const dialog = await screen.findByTestId("manual-dialog-open");
+    expect(dialog).toHaveAttribute("data-initial-name", "Weekly digest");
+    expect(dialog).toHaveAttribute("data-initial-prompt", "Summarize the board");
+    expect(dialog).toHaveAttribute("data-initial-schedule", "FREQ=WEEKLY;BYDAY=MO");
+
+    fireEvent.click(screen.getByRole("button", { name: "Close setup" }));
+    expect(screen.queryByTestId("manual-dialog-open")).toBeNull();
+    fireEvent.click(screen.getByTestId("new-task-button"));
+    expect(screen.getByTestId("manual-dialog-open")).toHaveAttribute("data-initial-name", "");
+  });
+});
+
+describe("the list's actions in ⌘K", () => {
+  const withQuickPick = (on: boolean) => ({
+    ...TRIGGER_INFO,
+    features: { ...TRIGGER_INFO.features, quick_pick_palette: on },
+  });
+  const command = (label: string) =>
+    registeredPaletteCommands().find((candidate) => candidate.label === label);
+
+  beforeEach(() => {
+    listPaletteCommands.renders = 0;
+  });
+  afterEach(() => usePaletteCommandsStore.setState({ groups: {} }));
+
+  it("mounts nothing with quick_pick_palette off, and the page renders the same", () => {
+    setTasks([task()]);
+    const { container, unmount } = renderPage("/tasks", "", withQuickPick(false));
+    const withoutCommands = markup(container);
+    expect(listPaletteCommands.renders).toBe(0);
+    expect(registeredPaletteCommands()).toEqual([]);
+    unmount();
+
+    // The commands render nothing themselves, so turning the flag on changes no markup.
+    const { container: withFlag } = renderPage("/tasks", "", withQuickPick(true));
+    expect(listPaletteCommands.renders).toBeGreaterThan(0);
+    expect(markup(withFlag)).toBe(withoutCommands);
+  });
+
+  it("runs the row menu's Pause and the New button's editor from ⌘K", () => {
+    setTasks([task()]);
+    renderPage("/tasks", "", withQuickPick(true));
+    act(() => command("Pause “Nightly triage”")!.run());
+    expect(mutate).toHaveBeenCalledWith(
+      { id: "st_1", input: { state: "paused" } },
+      expect.anything(),
+    );
+    expect(command("Delete “Nightly triage”")).toBeUndefined();
+    act(() => command("New automation…")!.run());
+    expect(screen.getByTestId("manual-dialog-open")).toBeInTheDocument();
   });
 });

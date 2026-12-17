@@ -31,14 +31,25 @@
     "workers": "4"
   },
   {
+    "group": "server-integration-core",
+    "paths": "tests/server/integration/test_host_session_binding.py tests/server/integration/test_sandbox_profile_launch.py tests/server/integration/test_scheduled_tasks_routes.py tests/server/integration/test_session_host_launch.py tests/server/integration/test_session_orchestration.py tests/server/integration/test_sessions_endpoints.py tests/server/integration/test_sessions_permissions.py tests/server/integration/test_sessions_tunnel_three_layer.py",
+    "workers": "4",
+    "dist": "worksteal"
+  },
+  {
     "group": "server-integration",
-    "paths": "tests/server/integration --ignore=tests/server/integration/test_sessions_permission_request_hook.py --ignore=tests/server/integration/test_sessions_elicitation_resolve_url.py --ignore=tests/server/integration/test_sessions_policy_evaluate.py",
+    "paths": "tests/server/integration --ignore=tests/server/integration/test_sessions_permission_request_hook.py --ignore=tests/server/integration/test_sessions_elicitation_resolve_url.py --ignore=tests/server/integration/test_sessions_policy_evaluate.py --ignore=tests/server/integration/test_host_session_binding.py --ignore=tests/server/integration/test_sandbox_profile_launch.py --ignore=tests/server/integration/test_scheduled_tasks_routes.py --ignore=tests/server/integration/test_session_host_launch.py --ignore=tests/server/integration/test_session_orchestration.py --ignore=tests/server/integration/test_sessions_endpoints.py --ignore=tests/server/integration/test_sessions_permissions.py --ignore=tests/server/integration/test_sessions_tunnel_three_layer.py",
     "workers": "4",
     "dist": "worksteal"
   },
   {
     "group": "server-rest",
-    "paths": "tests/server --ignore=tests/server/integration tests/onboarding",
+    "paths": "tests/server --ignore=tests/server/integration tests/onboarding --ignore=tests/server/routes/test_factory_board_reads.py --ignore=tests/server/routes/test_factory_identity_sessions.py --ignore=tests/server/routes/test_factory_routes.py --ignore=tests/server/routes/test_native_smart_routing_create.py --ignore=tests/server/routes/test_session_resources.py --ignore=tests/server/routes/test_sessions_crud.py --ignore=tests/server/routes/test_spaces_routes.py --ignore=tests/server/test_account_revocation.py --ignore=tests/server/test_accounts.py --ignore=tests/server/test_app.py --ignore=tests/server/test_device_auth.py --ignore=tests/server/test_factory_beta_slack_forwarding.py --ignore=tests/server/test_factory_beta_slack_link.py --ignore=tests/server/test_factory_tools.py --ignore=tests/server/test_manager_first_start.py --ignore=tests/server/test_plane_processes.py --ignore=tests/server/test_runner_query_budget.py --ignore=tests/server/test_sandbox_inference_routes.py --ignore=tests/server/test_session_turn_delivery.py",
+    "workers": "4"
+  },
+  {
+    "group": "server-rest-core",
+    "paths": "tests/server/routes/test_factory_board_reads.py tests/server/routes/test_factory_identity_sessions.py tests/server/routes/test_factory_routes.py tests/server/routes/test_native_smart_routing_create.py tests/server/routes/test_session_resources.py tests/server/routes/test_sessions_crud.py tests/server/routes/test_spaces_routes.py tests/server/test_account_revocation.py tests/server/test_accounts.py tests/server/test_app.py tests/server/test_device_auth.py tests/server/test_factory_beta_slack_forwarding.py tests/server/test_factory_beta_slack_link.py tests/server/test_factory_tools.py tests/server/test_manager_first_start.py tests/server/test_plane_processes.py tests/server/test_runner_query_budget.py tests/server/test_sandbox_inference_routes.py tests/server/test_session_turn_delivery.py",
     "workers": "4"
   },
   {
@@ -56,8 +67,13 @@
     "dist": "worksteal"
   },
   {
+    "group": "stores-core",
+    "paths": "tests/stores/test_conversation_store.py tests/stores/test_host_store.py tests/stores/test_scheduled_task_store.py",
+    "dist": "worksteal"
+  },
+  {
     "group": "stores",
-    "paths": "tests/stores",
+    "paths": "tests/stores --ignore=tests/stores/test_conversation_store.py --ignore=tests/stores/test_host_store.py --ignore=tests/stores/test_scheduled_task_store.py",
     "dist": "worksteal"
   },
   {
@@ -72,7 +88,12 @@
   },
   {
     "group": "misc",
-    "paths": "tests --ignore=tests/e2e --ignore=tests/integration --ignore=tests/runtime --ignore=tests/inner --ignore=tests/tools --ignore=tests/test_errors.py --ignore=tests/frontends --ignore=tests/repl --ignore=tests/terminals --ignore=tests/server --ignore=tests/onboarding --ignore=tests/spec --ignore=tests/llms --ignore=tests/codex_parity --ignore=tests/runner --ignore=tests/stores --ignore=tests/db --ignore=tests/harnesses --ignore=tests/scripts",
+    "paths": "tests --ignore=tests/e2e --ignore=tests/integration --ignore=tests/runtime --ignore=tests/inner --ignore=tests/tools --ignore=tests/test_errors.py --ignore=tests/frontends --ignore=tests/repl --ignore=tests/terminals --ignore=tests/server --ignore=tests/onboarding --ignore=tests/spec --ignore=tests/llms --ignore=tests/codex_parity --ignore=tests/runner --ignore=tests/stores --ignore=tests/db --ignore=tests/harnesses --ignore=tests/scripts --ignore=tests/benchmarks/test_benchmark_smoke.py --ignore=tests/cli/test_cli.py --ignore=tests/dev/lint/test_custom_lint.py --ignore=tests/factory/test_beta_kpi_values.py --ignore=tests/factory/test_board_scan.py --ignore=tests/factory/test_notifications.py --ignore=tests/factory/test_project_settings.py --ignore=tests/factory/test_ticket_journeys.py --ignore=tests/host/test_runner_zygote.py --ignore=tests/host/test_workspace_api_pull_requests.py --ignore=tests/planes/test_session_events.py --ignore=tests/planes/test_turn_delivery.py --ignore=tests/spaces/test_space_service.py",
+    "dist": "worksteal"
+  },
+  {
+    "group": "misc-core",
+    "paths": "tests/benchmarks/test_benchmark_smoke.py tests/cli/test_cli.py tests/dev/lint/test_custom_lint.py tests/factory/test_beta_kpi_values.py tests/factory/test_board_scan.py tests/factory/test_notifications.py tests/factory/test_project_settings.py tests/factory/test_ticket_journeys.py tests/host/test_runner_zygote.py tests/host/test_workspace_api_pull_requests.py tests/planes/test_session_events.py tests/planes/test_turn_delivery.py tests/spaces/test_space_service.py",
     "dist": "worksteal"
   },
   {

@@ -1,65 +1,85 @@
-// Persisted, per-device preference for which slice the sidebar's session list
-// shows ("All sessions" / "My sessions" / "Shared with me" / "Archived
-// sessions").
-//
-// The sidebar keeps its live React state as the source of truth; these helpers
-// only seed that state on mount and snapshot it when the visible tab changes,
-// so a reload lands on the slice the viewer was last looking at instead of
-// snapping back to the default. It's a device-local view preference — no
-// account or session state is changed — so it lives in localStorage like the
-// other `*Preferences` helpers.
+// Device-local owner and archived preferences seed the sidebar on mount.
 
-const STORAGE_KEY = "omnigent:session-filter";
+import { isFeatureEnabled, type ServerInfo } from "./capabilities";
+
+const OWNER_STORAGE_KEY = "omnigent:sidebar-owner:v2";
+const LEGACY_OWNER_STORAGE_KEY = "omnigent:sidebar-owner";
+const ARCHIVED_STORAGE_KEY = "omnigent:session-filter";
 
 /**
  * Which slice of sessions the sidebar shows. Mirrors the sidebar's tab
  * vocabulary; kept here so validation and the stored format live together.
  */
 export type SessionFilter = "all" | "mine" | "shared" | "archived";
+/** Owner selection is independent of whether archived sessions are shown. */
+export type SidebarOwnerFilter = Exclude<SessionFilter, "archived">;
 
-// A first-time viewer lands on their own sessions ("My sessions") rather than
-// the full list: on a shared server the account's own work is what they almost
-// always want first, and on a single-user server "mine" and "all" show the same
-// set, so this is a safe default there too. It's a device-local view
-// preference, so anyone can switch to "All sessions" and the pick persists.
-export const DEFAULT_SESSION_FILTER: SessionFilter = "mine";
+export const DEFAULT_SESSION_FILTER = "mine" as const satisfies SessionFilter;
 
-const SESSION_FILTERS = new Set<string>(["all", "mine", "shared", "archived"]);
-
-/**
- * Read the persisted session filter. Returns {@link DEFAULT_SESSION_FILTER}
- * when nothing is stored, on a server render (no `window`), when storage is
- * inaccessible, or when the stored value isn't a filter this build knows —
- * never throws, so a corrupt or stale entry can't strand the viewer on a slice
- * the menu can't show.
- *
- * `multiUser` mirrors the sidebar's own gate: a loopback-only server has one
- * user, so "Shared with me" is dropped from the menu there. A "shared" value
- * stored against a multi-user server therefore falls back to the default
- * rather than scoping the list to a slice with no menu entry to leave it by.
- */
-export function readSessionFilter(multiUser: boolean): SessionFilter {
-  if (typeof window === "undefined") return DEFAULT_SESSION_FILTER;
-  let raw: string | null;
+/** The combined key records Archived with either a saved or an automatic owner. */
+export function readSidebarArchived(): boolean {
   try {
-    raw = window.localStorage.getItem(STORAGE_KEY);
+    const value = window.localStorage.getItem(ARCHIVED_STORAGE_KEY);
+    return value === "archived" || value === "archived-auto";
   } catch {
-    return DEFAULT_SESSION_FILTER;
+    return false;
   }
-  if (raw === null || !SESSION_FILTERS.has(raw)) return DEFAULT_SESSION_FILTER;
-  if (raw === "shared" && !multiUser) return DEFAULT_SESSION_FILTER;
-  return raw as SessionFilter;
 }
 
-/**
- * Persist the session filter. Swallows quota/access errors so a failed write
- * can't break the sidebar.
- */
-export function writeSessionFilter(value: SessionFilter): void {
-  if (typeof window === "undefined") return;
+// Old builds saved automatic switches too. Carry over only unambiguous owner choices.
+function readLegacyOwner(): "all" | "shared" | null {
+  const owner = window.localStorage.getItem(LEGACY_OWNER_STORAGE_KEY);
+  if (owner === "none") return "all";
+  const value = owner ?? window.localStorage.getItem(ARCHIVED_STORAGE_KEY);
+  // Before the owner key existed, Archived showed sessions from every owner.
+  if (owner === null && value === "archived") return "all";
+  return value === "all" || value === "shared" ? value : null;
+}
+
+export function writeSidebarArchived(show: boolean): void {
   try {
-    window.localStorage.setItem(STORAGE_KEY, value);
+    let owner = window.localStorage.getItem(OWNER_STORAGE_KEY);
+    if (owner === null) {
+      owner = readLegacyOwner();
+      if (owner) {
+        // Let a failed write abort the toggle so the combined key stays intact.
+        window.localStorage.setItem(OWNER_STORAGE_KEY, owner);
+      }
+    }
+    if (show) {
+      const value = owner === null ? "archived-auto" : "archived";
+      window.localStorage.setItem(ARCHIVED_STORAGE_KEY, value);
+    } else window.localStorage.removeItem(ARCHIVED_STORAGE_KEY);
   } catch {
-    // The filter is a local view preference; losing it is harmless.
+    /* Local preference only. */
+  }
+}
+
+/** Keep an absent preference distinct so the default can follow server info updates. */
+export function readSidebarOwnerFilter(multiUser: boolean): SidebarOwnerFilter | null {
+  try {
+    const value = window.localStorage.getItem(OWNER_STORAGE_KEY) ?? readLegacyOwner();
+    if (value === "all" || value === "mine") return value;
+    return value === "shared" && multiUser ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+export function resolveSidebarOwnerFilter(
+  savedOwner: SidebarOwnerFilter | null,
+  info: ServerInfo | "loading",
+): SidebarOwnerFilter {
+  if (savedOwner !== null) return savedOwner;
+  return isFeatureEnabled(info, "sidebar_owner_filter_all_default")
+    ? "all"
+    : DEFAULT_SESSION_FILTER;
+}
+
+export function writeSidebarOwnerFilter(value: SidebarOwnerFilter): void {
+  try {
+    window.localStorage.setItem(OWNER_STORAGE_KEY, value);
+  } catch {
+    /* Local preference only. */
   }
 }

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import re
 import uuid
 
 import httpx
@@ -11,7 +10,10 @@ from playwright.sync_api import Page, expect
 
 from tests._helpers.session import post_session_bundle
 from tests.e2e_ui.conftest import _build_hello_world_bundle
-from tests.e2e_ui.sessions._sidebar_helpers import wait_for_sidebar_collapse
+from tests.e2e_ui.sessions._sidebar_helpers import (
+    wait_for_sidebar_collapse,
+    wait_for_sidebar_peek,
+)
 
 # A visible dot glued to the real pointer so recorded failure footage shows
 # the preview drifting away from the cursor. Inert for assertions.
@@ -117,9 +119,7 @@ def test_peek_drag_overlay_tracks_pointer(page: Page, seeded_session: tuple[str,
             toggle_box["x"] + toggle_box["width"] / 2,
             toggle_box["y"] + toggle_box["height"] / 2,
         )
-        page.wait_for_timeout(700)
-        aside = page.locator("aside.conversations-sidebar")
-        expect(aside).to_have_class(re.compile(r"is-peek"))
+        wait_for_sidebar_peek(page)
 
         dx, dy = _drag_and_measure_jump(page, titles[0])
         assert abs(dx) <= 2 and abs(dy) <= 2, (

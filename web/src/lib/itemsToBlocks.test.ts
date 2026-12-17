@@ -2,7 +2,7 @@
 // arrays matching the server's `ConversationItem` shape; assert on the
 // resulting `AnyBlock[]`.
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { castAskUserQuestionPayload, exitPlanModePlan } from "./askUserQuestion";
 import type {
   CompactionBlock,
@@ -207,6 +207,14 @@ describe("itemsToBlocks — flat shape", () => {
       ]);
       expect(itemsToBlocks([{ ...item, is_meta: true }])).toEqual([]);
     }
+  });
+
+  it("carries a message's origin onto its block, so a /loop run can be labelled", () => {
+    const typed = { ...userMessage("resp_user", "check CI"), user_authored: true };
+    expect(itemsToBlocks([{ ...typed, origin: "loop" }])).toMatchObject([
+      { type: "user_message", origin: "loop" },
+    ]);
+    expect(itemsToBlocks([typed])[0]).not.toHaveProperty("origin");
   });
 
   it("keeps legacy teammate handbacks out of the transcript while preserving user discussion", () => {
@@ -516,6 +524,24 @@ describe("itemsToBlocks — historical error attribution", () => {
 });
 
 describe("itemsToBlocks — tool calls", () => {
+  it.each([
+    ["Read", { file_path: "/notes.md" }, "Notes"],
+    ["ExitPlanMode", { plan: "Update notes" }, "User has approved your plan."],
+  ] as const)("parses the arguments of a persisted %s call only once", (name, args, output) => {
+    const items = [
+      functionCall("resp_1", "c1", name, args),
+      functionCallOutput("resp_1", "c1", output),
+    ];
+    const parse = vi.spyOn(JSON, "parse");
+    try {
+      itemsToBlocks(items);
+      const encoded = JSON.stringify(args);
+      expect(parse.mock.calls.filter(([input]) => input === encoded)).toHaveLength(1);
+    } finally {
+      parse.mockRestore();
+    }
+  });
+
   it("function_call + function_call_output produce a ToolGroup paired with a ToolResultBlock by call_id", () => {
     const items: ConversationItem[] = [
       userMessage("resp_1", "What's the time?"),
@@ -650,6 +676,45 @@ describe("itemsToBlocks — answered question and plan cards", () => {
     });
   });
 
+  it("keeps a tagged answer whole, including its session marker's quotes", () => {
+    const tagged =
+      'Base it on the fix from [Session: "Fix CI" id=s_ci subagent=no]\n\n' +
+      "[Tagged sessions: read with sys_session_get_history]";
+    const items: ConversationItem[] = [
+      userMessage("resp_1", "Pick for me"),
+      functionCall("resp_1", "c1", "AskUserQuestion", QUESTIONS, "fc_c1", "claude-native-ui"),
+      functionCallOutput(
+        "resp_1",
+        "c1",
+        `Your questions have been answered: "Which library should we use?"="${tagged}", ` +
+          '"Ship the "fast path" too?"="Yes". You can now continue with these answers in mind.',
+      ),
+    ];
+    const card = itemsToBlocks(items)[1] as ElicitationBlock;
+    expect(card.response?.content).toEqual({
+      "Which library should we use?": tagged,
+      'Ship the "fast path" too?': "Yes",
+    });
+  });
+
+  it("keeps an answer with several quotes, when it is the last one", () => {
+    const items: ConversationItem[] = [
+      userMessage("resp_1", "Pick for me"),
+      functionCall("resp_1", "c1", "AskUserQuestion", QUESTIONS, "fc_c1", "claude-native-ui"),
+      functionCallOutput(
+        "resp_1",
+        "c1",
+        'Your questions have been answered: "Which library should we use?"="date-fns", ' +
+          '"Ship the "fast path" too?"="Say "yes", then "ship" it". You can now continue.',
+      ),
+    ];
+    const card = itemsToBlocks(items)[1] as ElicitationBlock;
+    expect(card.response?.content).toEqual({
+      "Which library should we use?": "date-fns",
+      'Ship the "fast path" too?': 'Say "yes", then "ship" it',
+    });
+  });
+
   it("leaves an unanswered question as a plain tool row", () => {
     // No output yet (still parked, or the pair split across history pages):
     // the live snapshot owns the pending card, and a rebuilt one would have
@@ -677,6 +742,17 @@ describe("itemsToBlocks — answered question and plan cards", () => {
     expect(card.type).toBe("elicitation");
     expect(card.response).toEqual({ action: "accept" });
     expect(exitPlanModePlan(card.exitPlanMode)).toBe("## Steps\n1. Do it");
+  });
+
+  it("keeps the tool row but skips the plan card when the arguments are malformed", () => {
+    const blocks = itemsToBlocks([
+      { ...functionCall("resp_1", "c1", "ExitPlanMode", {}), arguments: "{" },
+      functionCallOutput("resp_1", "c1", "User has approved your plan."),
+    ]);
+    expect(blocks).toMatchObject([
+      { type: "tool_group", executions: [{ arguments: {}, argsSummary: "" }] },
+      { type: "tool_result", callId: "c1" },
+    ]);
   });
 
   it("carries the feedback a rejected plan came back with", () => {
@@ -961,5 +1037,35 @@ describe("task markers", () => {
     expect(itemsToBlocks([marker])).toMatchObject([
       { type: "native_tool", toolType: "subagent_activity", data: { resource_id: "deploy" } },
     ]);
+  });
+});
+
+describe("itemsToBlocks — Claude sub-agent handback", () => {
+  it("shows the handed-back report as the answer and hides the delivery receipt", () => {
+    const items: ConversationItem[] = [
+      userMessage("resp_1", "Audit the tests"),
+      functionCall("resp_1", "c1", "Bash", { command: "ls" }),
+      functionCallOutput("resp_1", "c1", "tests"),
+      functionCall("resp_1", "c2", "SubagentHandback", { message: "**Audit** done." }, "fc_c2"),
+      functionCallOutput("resp_1", "c2", '{"success":true,"message":"Report delivered."}'),
+    ];
+    const blocks = itemsToBlocks(items);
+    expect(blocks.map((b) => b.type)).toEqual([
+      "user_message",
+      "tool_group",
+      "tool_result",
+      "text_done",
+    ]);
+    const answer = blocks[3] as TextDone;
+    expect(answer.fullText).toBe("**Audit** done.");
+    expect(answer.ctx.itemId).toBe("fc_c2");
+  });
+
+  it("keeps a handback with no report as an ordinary tool row", () => {
+    const items: ConversationItem[] = [
+      functionCall("resp_1", "c1", "SubagentHandback", { message: "  " }),
+      functionCallOutput("resp_1", "c1", "ok"),
+    ];
+    expect(itemsToBlocks(items).map((b) => b.type)).toEqual(["tool_group", "tool_result"]);
   });
 });

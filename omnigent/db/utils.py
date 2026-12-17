@@ -16,7 +16,7 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, Protocol, TypedDict, TypeVar
 
 from sqlalchemy import Engine, create_engine, event, inspect, text
 from sqlalchemy.engine import Connection, make_url
@@ -262,7 +262,7 @@ _engine_cache: dict[str, Engine] = {}
 _engine_lock = threading.Lock()
 
 
-def _create_engine(db_uri: str) -> Engine:
+def _create_engine(db_uri: str, *, pool: dict[str, Any] | None = None) -> Engine:
     """
     Create a SQLAlchemy engine with connection pool configuration.
 
@@ -283,9 +283,11 @@ def _create_engine(db_uri: str) -> Engine:
     uses a shorter ``pool_recycle`` window; otherwise the static URI (and its
     baked-in password, if any) is used unchanged.
 
+    :param schema_policy: Create or migrate by default; verify requires a prepared schema.
     :param db_uri: SQLAlchemy database connection string, e.g.
         ``"sqlite:///mydb.db"`` or
         ``"postgresql://<user>:<password>@host/dbname"``.
+    :param pool: Pool settings that replace the defaults, e.g. ``{"pool_size": 2}``.
     :returns: A configured :class:`~sqlalchemy.engine.Engine`.
     """
     db_uri = normalize_database_url(db_uri)
@@ -309,9 +311,7 @@ def _create_engine(db_uri: str) -> Engine:
             # worker threads thrash SQLite's page-cache mutex and burn CPU
             # instead of queuing cheaply on the pool. ~40 total clears the
             # exhaustion without inviting lock contention.
-            pool_size=15,
-            max_overflow=25,
-            pool_timeout=10,
+            **{"pool_size": 15, "max_overflow": 25, "pool_timeout": 10, **(pool or {})},
         )
 
         # Apply WAL + busy_timeout on every fresh DBAPI connection
@@ -362,6 +362,7 @@ def _create_engine(db_uri: str) -> Engine:
         # blocking indefinitely; surfaces real saturation as an
         # error rather than a hang.
         "pool_timeout": _env_float("OMNIGENT_DB_POOL_TIMEOUT", 10.0, minimum=0.0),
+        **(pool or {}),
     }
     if is_crdb:
         engine_kwargs["isolation_level"] = "READ COMMITTED"
@@ -463,7 +464,21 @@ def _translate_missing_driver_error(db_uri: str, exc: ModuleNotFoundError) -> Mo
     return ModuleNotFoundError(message, name=exc.name)
 
 
-def get_or_create_engine(db_uri: str) -> Engine:
+SchemaPolicy = Literal["create", "verify"]
+
+
+class SchemaOptions(TypedDict, total=False):
+    """Explicit initialization policy for concrete store builders."""
+
+    schema_policy: SchemaPolicy
+
+
+def schema_options(schema_policy: SchemaPolicy) -> SchemaOptions:
+    """Forward only the verify policy."""
+    return {"schema_policy": "verify"} if schema_policy == "verify" else {}
+
+
+def get_or_create_engine(db_uri: str, *, schema_policy: SchemaPolicy = "create") -> Engine:
     """
     Return a cached engine for the given URI, creating one if needed.
 
@@ -482,15 +497,38 @@ def get_or_create_engine(db_uri: str) -> Engine:
         with _engine_lock:
             if db_uri not in _engine_cache:
                 engine = _create_engine(db_uri)
-                _initialize_or_verify_schema(engine, db_uri)
+                _initialize_or_verify_schema(engine, db_uri, **schema_options(schema_policy))
                 from omnigent.runtime.telemetry import instrument_sqlalchemy_engine
 
                 instrument_sqlalchemy_engine(engine)
                 _engine_cache[db_uri] = engine
+                return engine
+    if schema_policy == "verify":
+        _initialize_or_verify_schema(_engine_cache[db_uri], db_uri, schema_policy="verify")
     return _engine_cache[db_uri]
 
 
-def get_or_create_conversation_engine(conv_uri: str) -> Engine:
+def create_small_pool_engine(db_uri: str, *, pool_size: int, pool_timeout: float) -> Engine:
+    """Return a new, uncached engine with a small pool of its own, so its load can't
+    starve the shared engine's pool. The schema is migrated through the shared engine.
+    Each call opens another pool, so create it once per process and dispose it on shutdown.
+
+    :param pool_size: Connections in the pool; there is no overflow.
+    :param pool_timeout: Seconds a checkout waits for a free connection.
+    """
+    get_or_create_engine(db_uri)
+    engine = _create_engine(
+        db_uri, pool={"pool_size": pool_size, "max_overflow": 0, "pool_timeout": pool_timeout}
+    )
+    from omnigent.runtime.telemetry import instrument_sqlalchemy_engine
+
+    instrument_sqlalchemy_engine(engine)
+    return engine
+
+
+def get_or_create_conversation_engine(
+    conv_uri: str, *, schema_policy: SchemaPolicy = "create"
+) -> Engine:
     """
     Return a cached engine for the Agent Platform DB URI.
 
@@ -500,6 +538,7 @@ def get_or_create_conversation_engine(conv_uri: str) -> Engine:
     For the common case where AP DB == Omnigent DB, callers should
     use :func:`get_or_create_engine` directly and share the engine.
 
+    :param schema_policy: Create tables by default, or verify without schema writes.
     :param conv_uri: SQLAlchemy database URI for the AP DB.
     :returns: A :class:`~sqlalchemy.engine.Engine` for the given URI.
     """
@@ -508,16 +547,25 @@ def get_or_create_conversation_engine(conv_uri: str) -> Engine:
         with _engine_lock:
             if conv_uri not in _engine_cache:
                 engine = _create_engine(conv_uri)
-                _ensure_conversation_tables(engine)
+                _ensure_conversation_tables(engine, **schema_options(schema_policy))
                 from omnigent.runtime.telemetry import instrument_sqlalchemy_engine
 
                 instrument_sqlalchemy_engine(engine)
                 _engine_cache[conv_uri] = engine
+                return engine
+    if schema_policy == "verify":
+        _ensure_conversation_tables(_engine_cache[conv_uri], schema_policy="verify")
     return _engine_cache[conv_uri]
 
 
-def _ensure_conversation_tables(engine: Engine) -> None:
-    """Create AP tables (conversations, conversation_items, conversation_labels) if absent."""
+def _ensure_conversation_tables(engine: Engine, *, schema_policy: SchemaPolicy = "create") -> None:
+    """Prepare conversation tables, or verify an existing schema without writes."""
+    if schema_policy == "verify":
+        if is_cockroachdb(engine.dialect.name):
+            _verify_crdb_read_committed(engine, _crdb_server_version(engine))
+        _verify_conversation_schema(engine)
+        return  # Another server owns schema setup for this conversation database.
+
     from omnigent.db.db_models import ConversationBase
 
     with query_name_scope("omnigent.database.ensure_conversation_schema"):
@@ -625,6 +673,7 @@ def _run_migrations(engine: Engine, db_uri: str) -> None:
 def run_migrations_with_retry(
     db_uri: str,
     *,
+    schema_policy: SchemaPolicy = "create",
     max_attempts: int = 8,
     backoff_seconds: float = 3.0,
     engine_factory: Callable[[str], Engine] | None = None,
@@ -673,7 +722,10 @@ def run_migrations_with_retry(
     for attempt in range(1, max_attempts + 1):
         engine = engine_factory(db_uri)
         try:
-            _run_migrations(engine, db_uri)
+            if schema_policy == "verify":
+                _initialize_or_verify_schema(engine, db_uri, **schema_options(schema_policy))
+            else:
+                _run_migrations(engine, db_uri)
             return
         except OperationalError as exc:
             if attempt == max_attempts:
@@ -696,18 +748,19 @@ def run_migrations_with_retry(
             engine.dispose()
 
 
-def _get_current_db_revision(engine: Engine) -> str | None:
+def _get_current_db_revision(engine: Engine) -> str | tuple[str, ...] | None:
     """
-    Return the database's current Alembic revision, or ``None``.
+    Return the database's current Alembic revision or branch revisions.
 
     ``None`` means the database has no ``alembic_version`` table at
     all — i.e. nothing has ever been migrated against this database.
-    A database that exists at some revision (even if not head) returns
-    that revision string.
+    A single revision returns its string. An interrupted merge can leave
+    multiple branch heads; return those together so startup can verify every
+    revision before attempting recovery.
 
     :param engine: SQLAlchemy engine bound to the target database.
     :returns: The current revision hash (e.g. ``"c9d3a1f2e4b5"``) or
-        ``None`` if the ``alembic_version`` table is absent.
+        a tuple of branch heads, or ``None`` when no revision is recorded.
     """
     from alembic.runtime.migration import MigrationContext
 
@@ -717,7 +770,14 @@ def _get_current_db_revision(engine: Engine) -> str | None:
             return None
         with engine.connect() as connection:
             ctx = MigrationContext.configure(connection)
-            return ctx.get_current_revision()
+            heads = tuple(sorted(ctx.get_current_heads()))
+            if not heads:
+                return None
+            return heads[0] if len(heads) == 1 else heads
+
+
+_migration_heads: dict[tuple[str, tuple[str, ...], bool, bool], str] = {}
+_migration_heads_lock = threading.Lock()
 
 
 def _get_head_db_revision(db_uri: str) -> str:
@@ -734,21 +794,39 @@ def _get_head_db_revision(db_uri: str) -> str:
     :returns: The head revision hash, e.g. ``"c9d3a1f2e4b5"``.
     :raises RuntimeError: If no head revision is defined.
     """
+    from alembic import util
     from alembic.script import ScriptDirectory
 
     config = _build_alembic_config(db_uri)
     script = ScriptDirectory.from_config(config)
-    head = script.get_current_head()
-    if head is None:
-        raise RuntimeError(
-            "No Alembic head revision found — the migrations directory appears to be empty."
-        )
-    return head
+    location = Path(script.dir).resolve()
+    version_locations = tuple(
+        str(Path(util.coerce_resource_to_filename(path)).resolve())
+        for path in (script.version_locations or (str(location / "versions"),))
+    )
+    key = (
+        str(location),
+        version_locations,
+        script.sourceless,
+        getattr(script, "recursive_version_locations", False),
+    )
+    # Building the revision map reloads every migration module, which costs
+    # time and, under coverage, memory.
+    with _migration_heads_lock:
+        if key not in _migration_heads:
+            head = script.get_current_head()
+            if head is None:
+                raise RuntimeError(
+                    "No Alembic head revision found — "
+                    "the migrations directory appears to be empty."
+                )
+            _migration_heads[key] = head
+        return _migration_heads[key]
 
 
 def _verify_db_revision_is_supported(
     db_uri: str,
-    current: str | None,
+    current: str | tuple[str, ...] | None,
     head: str,
 ) -> None:
     """Reject a database revision that is unknown to this build."""
@@ -760,7 +838,8 @@ def _verify_db_revision_is_supported(
 
     script = ScriptDirectory.from_config(_build_alembic_config(db_uri))
     try:
-        script.get_revision(current)
+        for revision in (current,) if isinstance(current, str) else current:
+            script.get_revision(revision)
     except CommandError as exc:
         raise RuntimeError(
             "Omnigent database schema is newer than this version of Omnigent "
@@ -769,7 +848,9 @@ def _verify_db_revision_is_supported(
         ) from exc
 
 
-def _initialize_or_verify_schema(engine: Engine, db_uri: str) -> None:
+def _initialize_or_verify_schema(
+    engine: Engine, db_uri: str, *, schema_policy: SchemaPolicy = "create"
+) -> None:
     """
     Bring a fresh or stale database to head before the server starts.
 
@@ -793,6 +874,20 @@ def _initialize_or_verify_schema(engine: Engine, db_uri: str) -> None:
     :raises RuntimeError: If automatic schema migration fails or does
         not bring the database to head.
     """
+    if schema_policy == "verify":
+        if is_cockroachdb(engine.dialect.name):
+            _verify_crdb_read_committed(engine, _crdb_server_version(engine))
+        current = _get_current_db_revision(engine)
+        head = _get_head_db_revision(db_uri)
+        _verify_db_revision_is_supported(db_uri, current, head)
+        if current != head:
+            raise RuntimeError(
+                "This server requires a ready database prepared by an all server; "
+                "run `omnigent server` once with the default plane "
+                f"(found revision {current!r}, expected {head!r})"
+            )
+        return
+
     if is_cockroachdb(engine.dialect.name):
         _initialize_or_verify_crdb_schema(engine, db_uri)
         return
@@ -1471,16 +1566,38 @@ def _supports_fts5(dialect_name: str) -> bool:
     return dialect_name in _FTS5_DIALECTS
 
 
-def ensure_fts_table(engine: Engine) -> None:
+def _verify_conversation_schema(engine: Engine) -> None:
+    """Refuse an unprepared conversation database without creating any tables."""
+    from omnigent.db.db_models import ConversationBase
+
+    required = set(ConversationBase.metadata.tables)
+    if _supports_fts5(engine.dialect.name):
+        required.add(_FTS_TABLE)
+    missing = required - set(inspect(engine).get_table_names())
+    if missing:
+        raise RuntimeError(
+            "This server requires a ready conversation database prepared by an all server; "
+            "run `omnigent server` once with the default plane "
+            f"(missing tables: {', '.join(sorted(missing))})"
+        )
+
+
+def ensure_fts_table(engine: Engine, *, schema_policy: SchemaPolicy = "create") -> None:
     """
     Create the FTS5 virtual table on SQLite-family dialects. Idempotent.
 
-    On dialects without FTS5 (e.g. PostgreSQL) this is a no-op.
+    The verify policy only inspects the existing conversation schema. The
+    default creates FTS5 where supported; without FTS5 it does nothing.
 
     :param engine: The SQLAlchemy engine whose dialect is inspected.
         On a SQLite-family dialect (SQLite or Cloudflare D1) the
         ``conversation_items_fts`` virtual table is created if absent.
     """
+    # Store construction calls this independently of the ordinary schema setup.
+    if schema_policy == "verify":
+        _verify_conversation_schema(engine)
+        return
+
     if _supports_fts5(engine.dialect.name):
         with query_name_scope("omnigent.database.ensure_fts_table"), engine.connect() as conn:
             conn.execute(_CREATE_FTS)

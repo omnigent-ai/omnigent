@@ -353,8 +353,7 @@ def test_start_host_bootstraps_and_launches_with_secrets_in_envs() -> None:
         _stdout(""),  # pkill any previous host
         _stdout("/home/u/.omnigent/proxy-bearer"),  # proxy bearer write
         _stdout(""),  # bootstrap command
-        _stdout("/home/u"),  # $HOME probe
-        _stdout(""),  # mkdir workspace
+        _stdout("/home/u"),  # $HOME probe + mkdir workspace
         _stdout(""),  # host config write
         _stdout("launched\n"),  # detached host launch
     ]
@@ -373,8 +372,10 @@ def test_start_host_bootstraps_and_launches_with_secrets_in_envs() -> None:
 
     assert workspace == "/home/u/workspace"
     calls = api.exec_calls()
-    assert "pkill" in calls[0]["body"]["args"][1]
+    # A fresh sandbox has no host to stop, so the settle pause follows a kill only.
+    assert "pkill -f '[o]mnigent host' >/dev/null 2>&1 && sleep 1" in calls[0]["body"]["args"][1]
     assert calls[2]["body"]["args"][1].endswith("echo bootstrap")
+    assert len(calls) == 6
     launch = calls[-1]["body"]
     assert "setsid nohup" in launch["args"][1] and "omnigent host --server" in launch["args"][1]
     assert launch["envs"] == {

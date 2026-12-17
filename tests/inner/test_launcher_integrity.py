@@ -123,6 +123,7 @@ def runtime_layout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNam
         "runtime",
         "workspace",
         "pyvenv.cfg",
+        "python._pth",
         "startup-hook",
         "stdlib-module",
         "libpython",
@@ -140,6 +141,7 @@ def test_launcher_rejects_runtime_writes(
         "runtime": layout.runtime,
         "workspace": layout.runtime.parent,
         "pyvenv.cfg": layout.runtime / "pyvenv.cfg",
+        "python._pth": layout.interpreter.with_name("python._pth"),
         "startup-hook": layout.packages / "poison.pth",
         "stdlib-module": layout.stdlib / "subprocess.py",
         "libpython": layout.system / "lib" / "libpython3.12.so",
@@ -1034,12 +1036,14 @@ def test_reexec_preserves_isolation_and_env_overrides(
         scratch.append(environ[sb._LAUNCHER_PRIVATE_TMPDIR_ENV])
         assert environ["XDG_RUNTIME_DIR"] == scratch[0]
         assert environ["TMPDIR"] == scratch[0]
-        return argv
+        return ["test-sandbox-wrap", *argv]
 
     class Reexecuted(Exception):
         pass
 
     def execute(_file, argv):
+        assert argv[0] == "test-sandbox-wrap"
+        argv = argv[1:]
         assert argv[:3] == [sys.executable, "-I", "-c"]
         assert all(value not in "\0".join(argv) for value in overrides.values())
         assert sb._encode_json_arg(overrides) not in "\0".join(argv)

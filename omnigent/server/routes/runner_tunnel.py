@@ -41,6 +41,7 @@ from omnigent.runner.transports.ws_tunnel.frames import (
     EventBatchFrame,
     EventReadyFrame,
     HelloFrame,
+    PendingBodyChunk,
     PingFrame,
     PongFrame,
     WSCloseFrame,
@@ -52,6 +53,9 @@ from omnigent.runner.transports.ws_tunnel.registry import (
     RunnerSession,
     TunnelEnd,
     TunnelRegistry,
+    caller_workspace_id,
+    runner_workspace_scope_enforced,
+    warn_unenforced_workspace_mismatch,
 )
 from omnigent.server import managed_host_keepalive, session_live_state, shutdown_state
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
@@ -318,8 +322,9 @@ def create_runner_tunnel_router(
             session = registry.get(runner_id)
             if session is None:
                 continue
-            # Scope listing to the caller's own runners.
-            if user_id is not None and session.owner is not None and session.owner != user_id:
+            # Scope listing to the caller's own runners, in the caller's workspace.
+            owner = registry.visible_owner(session, user_id)
+            if user_id is not None and owner is not None and owner != user_id:
                 continue
             data.append(
                 {
@@ -345,13 +350,9 @@ def create_runner_tunnel_router(
         user_id = _get_user_id_from_request(request)
         session = registry.get(runner_id)
         online = session is not None
-        # Hide runners owned by other users.
-        if (
-            session is not None
-            and user_id is not None
-            and session.owner is not None
-            and session.owner != user_id
-        ):
+        # Hide runners owned by other users, or registered in another workspace.
+        owner = registry.visible_owner(session, user_id) if session is not None else None
+        if session is not None and user_id is not None and owner is not None and owner != user_id:
             online = False
         add_audit_attrs(runner_id=runner_id, runner_online=online)
         result: dict[str, str | bool] = {"runner_id": runner_id, "online": online}
@@ -529,6 +530,7 @@ def create_runner_tunnel_router(
         # across concurrent runners.
         set_current_user_id(tunnel_owner)
         await ws.accept()
+        accepted_at = time.monotonic()
         session: RunnerSession | None = None
         ended_by: str | None = None
         peer_close_code: int | None = None
@@ -574,6 +576,7 @@ def create_runner_tunnel_router(
             raw = await receive_tunnel_hello(ws, peer_kind="runner", peer_id=runner_id)
             if raw is None:
                 return
+            hello_received_at = time.monotonic()
             frame = decode_frame(raw)
             if not isinstance(frame, HelloFrame):
                 await ws.close(code=4001, reason="expected hello frame")
@@ -606,7 +609,29 @@ def create_runner_tunnel_router(
             # Durable before the tunnel takes work, so another replica cannot settle
             # this runner's running sessions as orphaned once it is accepted here.
             await session_live_state.stamp_runner_liveness(runner_id)
-            session = registry.register(runner_id, ws, frame, owner=tunnel_owner)
+            # Record the workspace so owner checks compare it too, and refuse to replace a
+            # live runner registered in another workspace.
+            workspace_id = caller_workspace_id()
+            existing = registry.get(runner_id)
+            if (
+                existing is not None
+                and existing.workspace_id is not None
+                and workspace_id is not None
+                and existing.workspace_id != workspace_id
+            ):
+                if runner_workspace_scope_enforced():
+                    await ws.close(code=4004, reason="runner binding was replaced")
+                    return
+                warn_unenforced_workspace_mismatch(
+                    "Runner %s registered in workspace %s is being replaced from workspace %s; "
+                    "OMNIGENT_RUNNER_WORKSPACE_SCOPE is not enforced",
+                    runner_id,
+                    existing.workspace_id,
+                    workspace_id,
+                )
+            session = registry.register(
+                runner_id, ws, frame, owner=tunnel_owner, workspace_id=workspace_id
+            )
             session.diagnostics.settings.update(
                 tunnel_side="server",
                 app_ping_interval_s=PING_INTERVAL_S,
@@ -614,16 +639,26 @@ def create_runner_tunnel_router(
                 protocol_keepalive_source="unavailable_from_asgi",
             )
             session.diagnostics.frame_received()
+            # Splits the time since accept: waiting on the runner, then registering it here.
+            hello_wait_ms = round((hello_received_at - accepted_at) * 1000)
+            registration_ms = round((time.monotonic() - hello_received_at) * 1000)
             _logger.info(
-                "Runner %s connected (version=%s, harnesses=%s)",
+                "Runner %s connected (version=%s, harnesses=%s, process_age_ms=%s, "
+                "hello_wait_ms=%s, registration_ms=%s)",
                 runner_id,
                 frame.runner_version,
                 frame.harnesses,
+                frame.process_age_ms,
+                hello_wait_ms,
+                registration_ms,
                 extra=debug_event(
                     "runner_tunnel",
                     phase="connected",
                     runner_id=runner_id,
                     version=frame.runner_version,
+                    process_age_ms=frame.process_age_ms,
+                    hello_wait_ms=hello_wait_ms,
+                    registration_ms=registration_ms,
                     connection_id=frame.connection_id,
                     **session.diagnostics.snapshot(),
                 ),
@@ -846,8 +881,18 @@ async def _sender_loop(ws: WebSocket, session: RunnerSession) -> None:
         if frame is None:
             return
         session.diagnostics.dequeued(frame)
+        data = frame.data
+        if not data:
+            # Its request closed before it was written, as an abandoned upload's does.
+            continue
         try:
-            await session.diagnostics.send(ws.send_text, frame.data, app_ping_ts=frame.app_ping_ts)
+            if isinstance(data, PendingBodyChunk):
+                await session.diagnostics.send(ws.send_bytes, data.encode())
+                # A body chunk: compressing it takes the loop briefly, so let other
+                # work run before the next one rather than send a large body at once.
+                await asyncio.sleep(0)
+            else:
+                await session.diagnostics.send(ws.send_text, data, app_ping_ts=frame.app_ping_ts)
         except RuntimeError:
             if WebSocketState.DISCONNECTED in (ws.application_state, ws.client_state):
                 # A local close (ping timeout, retire) or the peer's close won the
