@@ -2,6 +2,7 @@ import { z } from "zod";
 import { createWindowDrafts } from "@/pullRequestReviews/reviewDraftStorage";
 import { draftOwner, SIGNED_OUT_DRAFT_OWNER } from "@/lib/workspaceDraftOwner";
 import { randomUUID } from "@/lib/randomUUID";
+import { hashText } from "@/lib/textHash";
 
 const schema = z.object({
   body: z.string(),
@@ -19,6 +20,11 @@ const schema = z.object({
 });
 export type ProjectFileDraft = z.infer<typeof schema>;
 const drafts = createWindowDrafts({ namespace: "project-file-comments", schema });
+const pendingAcknowledgements = createWindowDrafts({
+  namespace: "project-file-comment-acknowledgements",
+  schema: z.object({ commentId: z.string().optional(), bodyHash: z.string() }),
+});
+
 // After a refused first read, only local changes can override the unseen draft.
 interface PartialDraft {
   state: "partial";
@@ -66,6 +72,18 @@ export function submitProjectFileDraft(
   return submission;
 }
 
+// Cold edits get fresh revision IDs, so compare the submitted text across reloads.
+function draftBodyHash(draft: ProjectFileDraft, commentId?: string) {
+  const body = commentId === undefined ? draft.body : draft.edits[commentId];
+  return body === undefined ? undefined : hashText(body.trim());
+}
+
+function clearDraftForm(draft: ProjectFileDraft, commentId?: string) {
+  if (commentId === undefined) return { body: "", selection: null };
+  const { [commentId]: _removed, ...edits } = draft.edits;
+  return { edits };
+}
+
 export function readProjectFileDraft(
   projectId: string,
   fileId: string,
@@ -75,24 +93,34 @@ export function readProjectFileDraft(
   if (owner === SIGNED_OUT_DRAFT_OWNER) return null;
   const id = key(projectId, fileId, owner);
   let readFailed = false;
-  const stored =
-    drafts
-      .loadAll((failed) => {
-        if (failed === undefined || failed === id) {
-          readFailed = true;
-          onReadError?.();
-        }
-      })
-      .find((draft) => draft.key === id)?.value ?? null;
-  const cached = memoryDrafts.get(id);
-  if (readFailed) return cached?.value ? retainedDraft(cached.value) : null;
-  if (cached && cached.state !== "saved") {
-    const current = cached.state === "partial" ? mergeDraft(stored, cached) : cached.value;
-    saveProjectFileDraft(projectId, fileId, current, owner);
-    return current;
+  const acknowledgementPrefix = `${id}:`;
+  function reportFailure(failed?: string) {
+    if (failed === undefined || failed === id || failed.startsWith(acknowledgementPrefix)) {
+      readFailed = true;
+      onReadError?.();
+    }
   }
-  memoryDrafts.set(id, { state: "saved", value: stored });
-  return stored;
+  const stored = drafts.loadAll(reportFailure).find((draft) => draft.key === id)?.value ?? null;
+  const cached = memoryDrafts.get(id);
+  const pending =
+    readFailed || cached?.state === "saved"
+      ? []
+      : pendingAcknowledgements
+          .loadAll(reportFailure)
+          .filter((entry) => entry.key.startsWith(acknowledgementPrefix));
+  if (readFailed) return cached?.value ? retainedDraft(cached.value) : null;
+
+  let current = stored;
+  for (const { value } of pending) {
+    if (!current || draftBodyHash(current, value.commentId) !== value.bodyHash) continue;
+    current = retainedDraft(applyDraftUpdate(current, clearDraftForm(current, value.commentId)));
+  }
+  if (cached?.state === "partial") current = mergeDraft(current, cached);
+  if (cached?.state === "unsaved") current = cached.value;
+  if (current === stored) memoryDrafts.set(id, { state: "saved", value: stored });
+  else if (saveProjectFileDraft(projectId, fileId, current, owner) !== "saved") return current;
+  for (const entry of pending) pendingAcknowledgements.save(entry.key, null);
+  return current;
 }
 
 export function saveProjectFileDraft(
@@ -170,6 +198,7 @@ export function updateProjectFileDraft(
   owner = draftOwner(),
   fallback?: ProjectFileDraft | null,
   mode: "update" | "acknowledge" = "update",
+  commentId?: string,
 ) {
   const draftKey = key(projectId, fileId, owner);
   let readFailed = false;
@@ -198,6 +227,15 @@ export function updateProjectFileDraft(
     };
     partial.value = applyDraftUpdate(current, patch, partial);
     memoryDrafts.set(draftKey, partial);
+    if (mode === "acknowledge") {
+      const bodyHash = draftBodyHash(current, commentId);
+      if (bodyHash !== undefined) {
+        pendingAcknowledgements.save(`${draftKey}:${JSON.stringify(commentId ?? null)}`, {
+          commentId,
+          bodyHash,
+        });
+      }
+    }
     return partial.value;
   }
   const next = applyDraftUpdate(current, patch);
@@ -255,7 +293,7 @@ export function acknowledgeProjectFileDraft(
     (current) => {
       if (current.revision !== revision || current.body.trim() !== body) return {};
       cleared = true;
-      return { body: "", selection: null };
+      return clearDraftForm(current);
     },
     owner,
     undefined,
@@ -284,12 +322,12 @@ export function acknowledgeProjectFileEditDraft(
     (current) => {
       if (current.editRevisions?.[commentId] !== revision) return {};
       cleared = true;
-      const { [commentId]: _removed, ...edits } = current.edits;
-      return { edits };
+      return clearDraftForm(current, commentId);
     },
     owner,
     owner === SIGNED_OUT_DRAFT_OWNER ? fallback : undefined,
     "acknowledge",
+    commentId,
   );
   if (cleared) {
     for (const listener of acknowledgements.get(key(projectId, fileId, owner)) ?? [])

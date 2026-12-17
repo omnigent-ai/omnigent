@@ -111,6 +111,73 @@ describe("project file drafts during read refusal", () => {
     expect(nativeRead.call(window.sessionStorage, storageKey)).toBeNull();
   });
 
+  it.each(["POST", "PATCH", "different body", "retry write"])(
+    "recovers a partial acknowledgement after refresh: %s",
+    async (scenario) => {
+      const project = `refresh-${scenario}`;
+      const scope = [project, "file", owner] as const;
+      const body = scenario === "different body" ? "Unrelated" : "First";
+      const saved = updateProjectFileDraft(
+        project,
+        "file",
+        { body, edits: { first: "Edited", other: "Keep edit" } },
+        owner,
+      );
+      const storageKey = window.sessionStorage.key(0)!;
+      vi.resetModules();
+      const cold = await import("./projectFileDrafts");
+      const refusal = refuseRead(storageKey);
+      const submitted = cold.updateProjectFileDraft(
+        project,
+        "file",
+        scenario === "PATCH" ? { edits: { first: "Edited" } } : { body: "First" },
+        owner,
+      );
+      expect(submitted.edits.other).toBeUndefined();
+      if (scenario !== "PATCH") {
+        expect(cold.acknowledgeProjectFileDraft(...scope, submitted.revision, "First")).toBe(true);
+      } else {
+        expect(
+          cold.acknowledgeProjectFileEditDraft(...scope, "first", submitted.editRevisions?.first),
+        ).toBe(true);
+      }
+      expect(JSON.parse(nativeRead.call(window.sessionStorage, storageKey)!).value).toEqual(saved);
+
+      vi.resetModules();
+      let refreshed = await import("./projectFileDrafts");
+      refusal.mockRestore();
+      if (scenario === "retry write") {
+        const refusedWrite = vi.spyOn(Storage.prototype, "setItem").mockImplementationOnce(() => {
+          throw new Error("Storage write refused");
+        });
+        expect(refreshed.readProjectFileDraft(...scope)?.body).toBe("");
+        refusedWrite.mockRestore();
+        expect(JSON.parse(window.sessionStorage.getItem(storageKey)!).value).toEqual(saved);
+        vi.resetModules();
+        refreshed = await import("./projectFileDrafts");
+      }
+      const recovered = refreshed.readProjectFileDraft(...scope);
+      if (scenario === "different body") {
+        expect(recovered).toEqual(saved);
+      } else if (scenario !== "PATCH") {
+        expect(recovered).toMatchObject({
+          body: "",
+          selection: null,
+          edits: saved.edits,
+          editRevisions: saved.editRevisions,
+        });
+      } else {
+        expect(recovered).toEqual({
+          ...saved,
+          edits: { other: "Keep edit" },
+          editRevisions: { other: saved.editRevisions?.other },
+        });
+      }
+      expect(JSON.parse(window.sessionStorage.getItem(storageKey)!).value).toEqual(recovered);
+      expect(window.sessionStorage.length).toBe(1);
+    },
+  );
+
   it("merges only changed edits and their acknowledgements from a cold cache", () => {
     const project = "cold-project";
     const key = JSON.stringify([owner, project, "file"]);
