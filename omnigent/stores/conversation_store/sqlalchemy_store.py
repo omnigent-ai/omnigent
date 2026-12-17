@@ -1027,6 +1027,8 @@ def _leave_family(session: Session, family_id: str, member_ids: list[str]) -> No
 # With bounded reads on: index keys one ``IN (...)`` read may look up, counting every
 # combination when a statement filters several IN lists on one index.
 _ID_READ_BATCH_SIZE = 500
+# With bounded reads on: label rows one all-label page reads; a conversation has any number.
+_LABEL_PAGE_SIZE = 500
 
 
 def _read_in_id_batches(
@@ -1076,6 +1078,46 @@ def _read_in_id_batches(
     return rows
 
 
+# The page cursor (conversation id twice and key) and the limit and offset.
+_LABEL_PAGE_BINDS = 5
+
+
+def _read_all_labels_paged(session: Session, conversation_ids: list[str]) -> list[Any]:
+    """
+    Read every label of *conversation_ids* in ``(conversation_id, key)`` pages.
+
+    Each page is an index-ordered ``LIMIT`` of :data:`_LABEL_PAGE_SIZE` over the
+    labels primary key, continued from the last row read.
+
+    :param session: The active SQLAlchemy session.
+    :param conversation_ids: At most one id batch, e.g. ``["conv_a"]``.
+    :returns: ``(conversation_id, key, value)`` rows, in primary-key order.
+    """
+    label = SqlConversationLabel
+    rows: list[Any] = []
+    after: tuple[str, str] | None = None
+    while True:
+        statement = select(label.conversation_id, label.key, label.value).where(
+            label.workspace_id == current_workspace_id(),
+            label.conversation_id.in_(conversation_ids),
+        )
+        if after is not None:
+            after_id, after_key = after
+            statement = statement.where(
+                or_(
+                    label.conversation_id > after_id,
+                    and_(label.conversation_id == after_id, label.key > after_key),
+                )
+            )
+        page = session.execute(
+            statement.order_by(label.conversation_id, label.key).limit(_LABEL_PAGE_SIZE)
+        ).all()
+        rows.extend(page)
+        if len(page) < _LABEL_PAGE_SIZE:
+            return rows
+        after = (page[-1].conversation_id, page[-1].key)
+
+
 def _fetch_labels_bulk(
     session: Session,
     conversation_ids: list[str],
@@ -1118,9 +1160,18 @@ def _fetch_labels_bulk(
 
         return read_batch
 
-    if keys is None or not bounded:
+    if not bounded:
         rows = _read_in_id_batches(
-            session, conversation_ids, read(None if keys is None else list(keys)), bounded=bounded
+            session, conversation_ids, read(None if keys is None else list(keys)), bounded=False
+        )
+    elif keys is None:
+        # An id fixes only a key prefix, so page each batch's labels in primary-key order.
+        rows = _read_in_id_batches(
+            session,
+            conversation_ids,
+            lambda batch: _read_all_labels_paged(session, batch),
+            bounded=True,
+            extra_binds=_LABEL_PAGE_BINDS,
         )
     else:
         # Each (conversation_id, key) pair is one primary-key lookup, so long key lists
@@ -1274,6 +1325,13 @@ _D1_MAX_BOUND_PARAMETERS = 100
 _SQLITE_MAX_BOUND_PARAMETERS = 999
 # SQLite's default cap on members of one compound SELECT is 500; stay well under it.
 _MAX_ARMS_PER_STATEMENT = 100
+# Rows one per-id UNION statement may account for: each arm's LIMIT, counted once
+# per materialized derived table it passes through.
+_MAX_ARM_ROWS_PER_STATEMENT = 10_000
+# Derived tables a child arm's rows pass through: the arm's own wrapper.
+_NEWEST_CHILDREN_MATERIALIZATIONS = 2
+# Latest-message keys pass through the arm wrapper and the joined key subquery.
+_LATEST_MESSAGES_MATERIALIZATIONS = 4
 # Binds left for the clauses around a statement's per-id arms.
 _ARM_STATEMENT_RESERVED_BINDS = 4
 # Workspace, parent id, limit and the OFFSET SQLite renders with LIMIT.
@@ -1533,15 +1591,21 @@ def _latest_message_items_query(
     )
 
 
-def _per_id_arms_per_statement(dialect_name: str, binds_per_arm: int) -> int:
+def _per_id_arms_per_statement(
+    dialect_name: str, binds_per_arm: int, *, rows_per_arm: int, materializations: int
+) -> int:
     """
     Per-id ``UNION ALL`` arms one statement may hold on *dialect_name*.
 
-    Keeps the statement's bind parameters under the dialect's per-query ceiling
-    and the arm count under SQLite's compound-select limit.
+    Keeps the statement's bind parameters under the dialect's per-query ceiling,
+    the arm count under SQLite's compound-select limit, and the rows the arms
+    account for (each arm's limit, counted for every derived table it is
+    materialized in) within :data:`_MAX_ARM_ROWS_PER_STATEMENT`.
 
     :param dialect_name: The engine's dialect name, e.g. ``"sqlite"``.
     :param binds_per_arm: Bind parameters one arm uses, e.g. ``4``.
+    :param rows_per_arm: The ``LIMIT`` of one arm, e.g. ``100``.
+    :param materializations: Times each arm row is written or read, e.g. ``2``.
     :returns: Arms per statement, at least 1.
     """
     max_parameters = (
@@ -1550,7 +1614,8 @@ def _per_id_arms_per_statement(dialect_name: str, binds_per_arm: int) -> int:
         else _SQLITE_MAX_BOUND_PARAMETERS
     )
     arms = (max_parameters - _ARM_STATEMENT_RESERVED_BINDS) // binds_per_arm
-    return max(1, min(_MAX_ARMS_PER_STATEMENT, arms))
+    row_arms = _MAX_ARM_ROWS_PER_STATEMENT // max(1, rows_per_arm * materializations)
+    return max(1, min(_MAX_ARMS_PER_STATEMENT, arms, row_arms))
 
 
 def _union_arms(arms: Sequence[Select[Any]]) -> Select[Any] | CompoundSelect:
@@ -2604,7 +2669,10 @@ class SqlAlchemyConversationStore(ConversationStore):
             return result
         if limit_per_parent is not None:
             arms_per_statement = _per_id_arms_per_statement(
-                self._conv_engine.dialect.name, _NEWEST_CHILDREN_BINDS_PER_ARM
+                self._conv_engine.dialect.name,
+                _NEWEST_CHILDREN_BINDS_PER_ARM,
+                rows_per_arm=limit_per_parent,
+                materializations=_NEWEST_CHILDREN_MATERIALIZATIONS,
             )
             newest: list[Any] = []
             for batch in batched(unique_ids, arms_per_statement):
@@ -5235,7 +5303,10 @@ class SqlAlchemyConversationStore(ConversationStore):
             else:
                 rows = []
                 arms_per_statement = _per_id_arms_per_statement(
-                    self._conv_engine.dialect.name, _LATEST_MESSAGES_BINDS_PER_ARM
+                    self._conv_engine.dialect.name,
+                    _LATEST_MESSAGES_BINDS_PER_ARM,
+                    rows_per_arm=per_conversation_limit,
+                    materializations=_LATEST_MESSAGES_MATERIALIZATIONS,
                 )
                 for batch in batched(unique_ids, arms_per_statement):
                     rows += session.execute(

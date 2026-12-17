@@ -836,6 +836,36 @@ def test_bulk_id_reads_split_long_id_lists_without_changing_results(
     assert set(batched_reads[1]) == set(ids)
 
 
+def test_bounded_label_hydration_pages_one_conversations_labels(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With bounded reads on, a conversation with many labels is hydrated in capped
+    pages on the labels primary key, complete, by the bulk and runner reads alike."""
+    busy = conversation_store.create_conversation(runner_id="runner_labels")
+    labels = {f"example.label-{index:02d}": f"value {index}" for index in range(7)}
+    conversation_store.set_labels(busy.id, labels)
+    quiet = conversation_store.create_conversation(runner_id="runner_labels")
+    conversation_store.set_labels(quiet.id, {"example.only": "one"})
+    conversation_store.bounded_reads_enabled = lambda: True
+    monkeypatch.setattr(sqlalchemy_store_module, "_LABEL_PAGE_SIZE", 3)
+
+    with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
+        by_id = conversation_store.get_conversations([busy.id, quiet.id])
+        by_runner = {
+            row.id: row.labels
+            for row in conversation_store.list_all_conversations_by_runner_id("runner_labels")
+        }
+
+    assert by_id[busy.id].labels == labels
+    assert by_id[quiet.id].labels == {"example.only": "one"}
+    assert by_runner == {busy.id: labels, quiet.id: {"example.only": "one"}}
+    label_reads = [sql for sql in statements if "FROM conversation_labels" in sql]
+    # 8 label rows at 3 per page: three capped pages for each of the two reads.
+    assert len(label_reads) == 6, label_reads
+    assert all("LIMIT" in sql.upper() for sql in label_reads), label_reads
+
+
 def test_get_conversations_empty_input_skips_query(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
@@ -4448,28 +4478,45 @@ def test_child_conversation_ids_by_parent_reads_newest_children_per_parent(
 
 
 @pytest.mark.parametrize(
-    ("build", "binds_per_arm"),
+    ("build", "binds_per_arm", "rows_per_arm", "materializations"),
     [
         (
             lambda ids: sqlalchemy_store_module._newest_children_query(ids, 100),
             sqlalchemy_store_module._NEWEST_CHILDREN_BINDS_PER_ARM,
+            100,
+            sqlalchemy_store_module._NEWEST_CHILDREN_MATERIALIZATIONS,
         ),
         (
             lambda ids: sqlalchemy_store_module._newest_message_items_query(ids, 10),
             sqlalchemy_store_module._LATEST_MESSAGES_BINDS_PER_ARM,
+            10,
+            sqlalchemy_store_module._LATEST_MESSAGES_MATERIALIZATIONS,
         ),
     ],
 )
-def test_per_id_arm_batches_fit_the_bind_ceiling(
-    build: Callable[[list[str]], Any], binds_per_arm: int
+def test_per_id_arm_batches_fit_the_bind_and_row_ceilings(
+    build: Callable[[list[str]], Any], binds_per_arm: int, rows_per_arm: int, materializations: int
 ) -> None:
-    """A full batch of per-id arms compiles within each SQLite-family bind ceiling."""
-    from sqlalchemy.dialects import sqlite
+    """A full batch of per-id arms compiles within each dialect's bind ceiling, and
+    its arms' limits, counted for every derived table they are materialized in,
+    stay within 10,001 rows."""
+    from sqlalchemy.dialects import mysql, sqlite
 
-    for dialect_name, ceiling in (("cloudflare_d1", 100), ("sqlite", 999)):
-        arms = sqlalchemy_store_module._per_id_arms_per_statement(dialect_name, binds_per_arm)
-        compiled = build([uuid.uuid4().hex for _ in range(arms)]).compile(dialect=sqlite.dialect())
+    for dialect_name, dialect, ceiling in (
+        ("cloudflare_d1", sqlite.dialect(), 100),
+        ("sqlite", sqlite.dialect(), 999),
+        ("mysql", mysql.dialect(), 999),
+    ):
+        arms = sqlalchemy_store_module._per_id_arms_per_statement(
+            dialect_name,
+            binds_per_arm,
+            rows_per_arm=rows_per_arm,
+            materializations=materializations,
+        )
+        compiled = build([uuid.uuid4().hex for _ in range(arms)]).compile(dialect=dialect)
         assert len(compiled.params) <= ceiling, (dialect_name, arms, len(compiled.params))
+        assert str(compiled).count("LIMIT") == arms, dialect_name
+        assert arms * rows_per_arm * materializations <= 10_001, (dialect_name, arms)
 
 
 def test_id_batches_fit_the_bind_ceiling() -> None:
