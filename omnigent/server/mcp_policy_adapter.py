@@ -275,6 +275,7 @@ class McpPolicyAdapter:
                 "ticket_comment",
                 "ticket_link_session",
                 "ticket_unlink_session",
+                "project_lead_message",
                 "project_ticket_file",
                 "identity_create",
                 "identity_update",

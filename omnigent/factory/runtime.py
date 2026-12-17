@@ -789,6 +789,7 @@ class FactoryRuntime:
         params = body.get("params")
         if not isinstance(params, dict) or params.get("name") not in (
             "project_board_read",
+            "project_lead_message",
             "project_ticket_file",
         ):
             return None
@@ -812,7 +813,7 @@ class FactoryRuntime:
                 preflight, self, conversation, target if isinstance(target, str) else ""
             )
             reading = params["name"] == "project_board_read"
-            if reading:
+            if reading or params["name"] == "project_lead_message":
                 await asyncio.to_thread(require_reader, own, project)
             if not reading:
                 from omnigent.factory.intake import authorize_person

@@ -59,9 +59,13 @@ class BoardRead(BaseModel):
         return self
 
 
+def is_open(factory: FactoryRuntime) -> bool:
+    return factory.may_be_enabled() and factory.beta_ready()
+
+
 def require_open(factory: FactoryRuntime) -> None:
     """Refuse a closed Factory gate before looking up any project or session."""
-    if not factory.may_be_enabled() or not factory.beta_ready():
+    if not is_open(factory):
         raise not_found()
 
 
@@ -158,9 +162,13 @@ def _summary(ticket: Ticket) -> dict[str, Any]:
     }
 
 
-def _framed(data: dict[str, Any]) -> str:
+def encoded_data(data: dict[str, Any]) -> str:
     # JSON escapes newlines; escape markup too, so data cannot close the fixed fence.
-    encoded = json.dumps(data, ensure_ascii=True).replace("<", "\\u003c").replace(">", "\\u003e")
+    return json.dumps(data, ensure_ascii=True).replace("<", "\\u003c").replace(">", "\\u003e")
+
+
+def _framed(data: dict[str, Any]) -> str:
+    encoded = encoded_data(data)
     return f"{BOARD_READ_NOTICE}\n<foreign_board_data>\n{encoded}\n</foreign_board_data>"
 
 

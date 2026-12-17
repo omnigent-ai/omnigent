@@ -28,8 +28,8 @@ from omnigent.planes.api import (
     TurnDeliveryRequest,
 )
 from omnigent.planes.http_client import _record_kept_role_session
-from omnigent.server.schemas import ProjectSessionCreateRequest
-from omnigent.server.startup_inputs import ManagedStartupInputs, deliver_turn
+from omnigent.server.schemas import ProjectSessionCreateRequest, SessionEventInput
+from omnigent.server.startup_inputs import ManagedStartupInputs, deliver_turn, session_inputs
 from omnigent.stores import ConversationStore
 from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
@@ -60,6 +60,30 @@ _ROLE_CREATE_FIELDS = frozenset(
 
 if TYPE_CHECKING:
     from omnigent.factory.runtime import FactoryRuntime
+
+
+async def enqueue_lead_message(
+    request: Request,
+    session: Conversation,
+    event: SessionEventInput,
+    *,
+    owner: str | None,
+    cap: int | None,
+) -> None:
+    """Queue on the session plane serving Factory MCP, even while the runner reconnects."""
+    inputs = session_inputs(request.app)
+    if inputs is None:
+        raise OmnigentError("Session delivery is unavailable", code=ErrorCode.STORAGE_UNAVAILABLE)
+    # Replay needs the receiving session's authority. The sender is in the text and audit.
+    await inputs.enqueue(
+        session.id,
+        event,
+        user_id=owner,
+        headers=request.headers,
+        first=False,
+        factory_level_cap=cap,
+    )
+    await inputs.deliver_pending(request.app, session.id, session)
 
 
 def _dropped_note(count: int) -> str:

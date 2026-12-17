@@ -6,18 +6,24 @@ import time
 import uuid
 from typing import Any
 
+from fastapi import Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import board_reads, redaction, tickets
 from omnigent.factory.access import not_found, project_access
+from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
 from omnigent.factory.instructions import WRAPPER_TAGS, defuse_tags, fenced_data
 from omnigent.factory.project_settings import factory_settings
-from omnigent.factory.runtime import FactoryRuntime
+from omnigent.factory.runtime import LIVE_IDENTITY_LABEL_KEYS, FactoryRuntime
 from omnigent.factory.stages import project_stages
 from omnigent.factory.ticket_store import EventActor, parse_id
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
+from omnigent.server import factory_turn_cap
 from omnigent.server.auth import LEVEL_EDIT
+from omnigent.server.schemas import SessionEventInput
+from omnigent.tools.builtins.session_message import SESSION_MESSAGE_MAX_CHARS
 
 AUDIT_STREAM = "ticket_intakes"
 
@@ -35,6 +41,15 @@ class FileTicket(IntakeTicket):
     """The explicit destination of a ticket-file tool call."""
 
     project_id: str = Field(min_length=1, max_length=64)
+
+
+class LeadMessage(BaseModel):
+    """Only the destination and untrusted message come from the tool caller."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    project_id: str = Field(min_length=1, max_length=64)
+    message: str = Field(min_length=1, max_length=SESSION_MESSAGE_MAX_CHARS)
 
 
 def filed_for_person(
@@ -81,8 +96,10 @@ def reserve_admission(
     target: Project,
     source: Conversation,
     filed_for: str | None,
+    *,
+    kind: str | None = None,
 ) -> str:
-    """Commit admission before creating the ticket; a failed create may consume a slot."""
+    """Reserve before filing or enqueueing. A later failure may consume a slot."""
     from omnigent.factory.beta.store import BetaCapError, BetaRateLimitError
 
     request_id = uuid.uuid4().hex
@@ -96,6 +113,7 @@ def reserve_admission(
                 "source_session_id": source.id,
                 "filed_for": filed_for,
                 "request_id": request_id,
+                **({"kind": kind} if kind else {}),
             },
         )
     except (BetaRateLimitError, BetaCapError):
@@ -108,6 +126,82 @@ def reserve_admission(
     if not recorded:
         raise not_found()
     return request_id
+
+
+async def message_lead(
+    factory: FactoryRuntime,
+    source: Conversation,
+    actor: dict[str, str] | None,
+    arguments: LeadMessage,
+    request: Request | None,
+) -> dict[str, Any]:
+    """Admit a message only while the linked project's Lead can receive it."""
+    from omnigent.planes.inprocess import enqueue_lead_message
+
+    board_reads.require_open(factory)
+    if request is None:
+        raise OmnigentError("Session delivery is unavailable", code=ErrorCode.STORAGE_UNAVAILABLE)
+
+    def admit() -> tuple[Project, Conversation, int | None, SessionEventInput]:
+        own, target, _ = board_reads.authorize_lead(
+            factory, source, actor, arguments.project_id, reading=False
+        )
+        person = authorize_person(factory, source, own, target, actor)
+        # Filing checks the Lead owner's grants. Messaging also requires the asker's.
+        if person != own.user_id and any(
+            (factory.project_level(project, person) or 0) < LEVEL_EDIT for project in (own, target)
+        ):
+            raise OmnigentError(
+                "Messaging needs Editor on both projects", code=ErrorCode.FORBIDDEN
+            )
+
+        lead = factory.identities.get_identity(target.id, LEAD_IDENTITY_UUID)
+        session = factory.project_session(
+            target, lead.active_session_id if lead else None, label_keys=LIVE_IDENTITY_LABEL_KEYS
+        )
+        if (
+            lead is None
+            or session is None
+            or factory.live_identity_session(target, lead, read_only=True, conversation=session)
+            is None
+        ):
+            raise OmnigentError(
+                "The target project has no live Lead. File a ticket instead.",
+                code=ErrorCode.FACTORY_ROUTER_UNAVAILABLE,
+            )
+        cap = None
+        if own.user_id != target.user_id:
+            if not factory_turn_cap.enabled(request.app, target.user_id):
+                raise OmnigentError(
+                    "Cross-owner messages require forwarded turn caps. File a ticket instead.",
+                    code=ErrorCode.FORBIDDEN,
+                )
+            cap = LEVEL_EDIT
+
+        sender = board_reads.encoded_data(
+            {
+                "project_name": own.name,
+                "project_id": own.id,
+                "lead_session_id": source.id,
+                "acting_for": person,
+            }
+        )
+        message = tickets._text(arguments.message, "message", SESSION_MESSAGE_MAX_CHARS)
+        body = board_reads._framed({"message": message})
+        request_id = reserve_admission(factory, own, target, source, person, kind="lead_message")
+        event = SessionEventInput(
+            type="message",
+            data={
+                "role": "user",
+                "stable_id": request_id,
+                "content": [{"type": "input_text", "text": f"Sender: {sender}\n{body}"}],
+            },
+        )
+        return target, session, cap, event
+
+    target, session, cap, event = await to_thread_joined(admit)
+    await enqueue_lead_message(request, session, event, owner=target.user_id, cap=cap)
+    return {"object": "project.lead_message", "project_id": target.id, "queued": True}
 
 
 def file_ticket(
@@ -227,6 +321,7 @@ def read_audit(
                 "filed_for": payload["filed_for"],
                 "request_id": payload["request_id"],
                 "created_at": event.created_at,
+                **({"kind": "lead_message"} if payload.get("kind") == "lead_message" else {}),
             }
         )
     return {"object": "project.intake_audit", "data": data, "next_cursor": page.next_cursor}
