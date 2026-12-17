@@ -466,6 +466,8 @@ _LIST_MODELS_TOOLS = frozenset({"sys_list_models"})
 
 # Priority 5g: Timer tools — saved and fired by the server as scheduled tasks.
 _TIMER_TOOLS = frozenset({"sys_timer_set", "sys_timer_cancel"})
+# Priority 5g.2: Session watcher tools — runner-local zero-LLM condition checks.
+_WATCH_TOOLS = frozenset({"sys_watch_set", "sys_watch_cancel"})
 
 # Priority 5f.3: sys_advise_models — server-side via MCP intercept;
 # included in the tool surface only when smart routing is enabled.
@@ -9197,6 +9199,21 @@ async def execute_tool(
                 output = await _execute_timer_cancel(
                     args,
                     server_client=server_client,
+                    conversation_id=conversation_id,
+                )
+        elif tool_name in _WATCH_TOOLS:
+            from omnigent.runner.watch import execute_watch_cancel, execute_watch_set
+
+            if tool_name == "sys_watch_set":
+                output = await execute_watch_set(
+                    args,
+                    server_client=server_client,
+                    conversation_id=conversation_id,
+                    runner_workspace=runner_workspace,
+                )
+            else:
+                output = await execute_watch_cancel(
+                    args,
                     conversation_id=conversation_id,
                 )
         elif tool_name in _TASK_LIFECYCLE_TOOLS:

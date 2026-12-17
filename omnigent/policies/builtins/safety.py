@@ -517,7 +517,7 @@ def ask_on_add_policy(event: PolicyEvent) -> PolicyResponse:
 # ``sys_trigger_subscription_update`` is excluded: the server lets it only mute and narrow
 # the calling session's own trigger.
 SCHEDULED_TASK_APPROVAL_TOOLS: frozenset[str] = frozenset(
-    {"sys_scheduled_task_create", "sys_scheduled_task_update", "sys_reminder_set"}
+    {"sys_scheduled_task_create", "sys_scheduled_task_update", "sys_reminder_set", "sys_watch_set"}
 )
 
 
@@ -775,6 +775,32 @@ def _reminder_review(args: dict[str, object], *, ask: bool) -> PolicyResponse:
     }
 
 
+def _watch_review(args: dict[str, object], *, ask: bool) -> PolicyResponse:
+    """Validate a ``sys_watch_set`` call and ask for one-time approval of its command."""
+    from omnigent.tools.builtins.watch import validate_watch_set_args
+
+    validated = validate_watch_set_args(args)
+    if isinstance(validated, str):
+        return {"result": "DENY", "reason": f"Cannot set a session watcher. {validated}"}
+    if not ask:
+        return _ALLOW
+    quoted_cmd = "\n".join(f"> {line}" for line in validated.command.splitlines())
+    note_line = f"Note: {_clip(validated.note)}\n" if validated.note else ""
+    return {
+        "result": "ASK",
+        "reason": (
+            f"Agent wants to attach a background watcher to this session "
+            f"(mode={validated.mode}, interval={validated.interval_seconds:g}s, "
+            f"ttl={validated.ttl_seconds:g}s, repeat={validated.repeat}).\n"
+            f"{note_line}"
+            "The runner will execute this command periodically with no model calls "
+            "and wake this session only when it triggers (each line quoted with '> '):\n"
+            f"{quoted_cmd}\n"
+            "Approve?"
+        ),
+    }
+
+
 def ask_on_scheduled_task_change(event: PolicyEvent) -> PolicyResponse:
     """ASK for user approval before an agent creates or updates a scheduled task,
     or sets a reminder (a one-time task that continues the session).
@@ -871,6 +897,8 @@ def _scheduled_task_change_verdict(
         args = {}
     if tool == "sys_reminder_set":
         return _reminder_review(args, ask=ask and ask_reminders)
+    if tool == "sys_watch_set":
+        return _watch_review(args, ask=ask)
     action = "create" if tool == "sys_scheduled_task_create" else "update"
     # Older runners expose optional review fields. Current runners enforce the
     # complete contract before dispatch, including when paired with an old server.

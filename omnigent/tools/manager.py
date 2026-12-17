@@ -57,6 +57,8 @@ from omnigent.tools.builtins import (
     SysTriggerSubscriptionUpdateTool,
     SysUserInboxListTool,
     SysUserInboxPostTool,
+    SysWatchCancelTool,
+    SysWatchSetTool,
     UpdateCommentTool,
     any_skill_has_resources,
     get_builtin_tool,
@@ -358,10 +360,15 @@ class ToolManager:
         """
         if not self._spec.timers:
             return
-        for tool in (SysTimerSetTool(), SysTimerCancelTool()):
+        for tool in (
+            SysTimerSetTool(),
+            SysTimerCancelTool(),
+            SysWatchSetTool(),
+            SysWatchCancelTool(),
+        ):
             if tool.name() in self._tools:
                 raise ValueError(
-                    f"sys_timer_* tool {tool.name()!r} collides with an already-registered tool"
+                    f"timer/watch tool {tool.name()!r} collides with an already-registered tool"
                 )
             self._tools[tool.name()] = tool
 

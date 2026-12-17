@@ -102,6 +102,8 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
         # run can keep its progress timer.
         "sys_timer_set",
         "sys_timer_cancel",
+        "sys_watch_set",
+        "sys_watch_cancel",
         # The session journal's tools are always auto-registered so every
         # agent can keep a plan, step statuses and notes, and ask about a
         # task; runner-dispatched.
