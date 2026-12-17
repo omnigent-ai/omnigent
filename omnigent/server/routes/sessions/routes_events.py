@@ -564,7 +564,7 @@ class _SessionStreamResponse(StreamingResponse):
         try:
             await super().__call__(scope, receive, send)
         finally:
-            await cast(AsyncGenerator[str, None], self.body_iterator).aclose()
+            await cast(AsyncGenerator[bytes, None], self.body_iterator).aclose()
 
 
 class _SessionEventBodyLimitRoute(APIRoute):

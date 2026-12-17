@@ -1423,27 +1423,25 @@ def _format_sse(event_type: str, data: dict[str, Any]) -> str:
 
 
 class _SharedSseEncodings:
-    """The SSE wire form of recently streamed events, shared by their viewers.
+    """The SSE wire bytes of recently streamed events, shared by their viewers.
 
     ``session_stream.publish`` hands every subscriber of a session the same
-    event dict, so without this each viewer's stream validated and JSON-encoded
-    the same event again on the event loop: a large item cost milliseconds per
-    megabyte per viewer. Entries are keyed by the event object's identity and
-    keep the event alive, so an id can't be reused while its entry is cached.
-    Viewers already share the published dict, so it isn't changed after
-    publish. Bounded by entry count and by the size of
-    the cached strings, oldest first; a miss just encodes again. Only the event
-    loop uses it.
+    event dict. Sharing bytes also saves ``StreamingResponse`` from making a
+    separate UTF-8 copy of the frame for each viewer on the event loop.
+
+    Entries keep the unmodified event alive so its id can't be reused while
+    cached. Evict oldest first by entry count and wire size; a miss just
+    encodes again. Only the event loop uses it.
     """
 
-    def __init__(self, *, max_entries: int, max_chars: int) -> None:
+    def __init__(self, *, max_entries: int, max_bytes: int) -> None:
         self._max_entries = max_entries
-        self._max_chars = max_chars
-        self._chars = 0
-        self._entries: OrderedDict[int, tuple[dict[str, Any], str]] = OrderedDict()
+        self._max_bytes = max_bytes
+        self._size_bytes = 0
+        self._entries: OrderedDict[int, tuple[dict[str, Any], bytes]] = OrderedDict()
 
-    def encode(self, event: dict[str, Any], event_type: str) -> str:
-        """Validate and format *event* once; return the cached string after that.
+    def encode(self, event: dict[str, Any], event_type: str) -> bytes:
+        """Validate and format *event* once; return the cached bytes after that.
 
         :param event: A published session-stream event dict.
         :param event_type: Its ``type``.
@@ -1454,18 +1452,18 @@ class _SharedSseEncodings:
         if entry is not None and entry[0] is event:
             return entry[1]
         validated = _SERVER_STREAM_EVENT_ADAPTER.validate_python(event)
-        wire = _format_sse(event_type, validated.model_dump())
-        if len(wire) <= self._max_chars:
+        wire = _format_sse(event_type, validated.model_dump()).encode("utf-8")
+        if len(wire) <= self._max_bytes:
             if entry is not None:
-                self._chars -= len(self._entries.pop(key)[1])
+                self._size_bytes -= len(self._entries.pop(key)[1])
             self._entries[key] = (event, wire)
-            self._chars += len(wire)
-            while len(self._entries) > self._max_entries or self._chars > self._max_chars:
-                self._chars -= len(self._entries.popitem(last=False)[1][1])
+            self._size_bytes += len(wire)
+            while len(self._entries) > self._max_entries or self._size_bytes > self._max_bytes:
+                self._size_bytes -= len(self._entries.popitem(last=False)[1][1])
         return wire
 
 
-_shared_sse_encodings = _SharedSseEncodings(max_entries=256, max_chars=64 * 1024 * 1024)
+_shared_sse_encodings = _SharedSseEncodings(max_entries=256, max_bytes=64 * 1024 * 1024)
 
 
 def tunnel_is_local(conv: Conversation, host_registry: HostRegistry | None) -> bool:
@@ -11530,7 +11528,7 @@ async def _stream_live_events(
     viewer_user_id: str | None = None,
     viewer_idle: bool = False,
     presence_root_id: str | None = None,
-) -> AsyncIterator[str]:
+) -> AsyncIterator[bytes]:
     """
     Yield SSE-formatted events from the conversation's live stream.
 
@@ -11598,7 +11596,7 @@ async def _stream_live_events(
         viewers of different agents/sub-agents in one session see
         each other. Required when *viewer_user_id* is set; ignored
         otherwise.
-    :returns: An async iterator of SSE message strings.
+    :returns: An async iterator of UTF-8 encoded SSE messages.
     :raises ValueError: If *viewer_user_id* is set without
         *presence_root_id* — a per-conversation presence scope would
         silently split a session's viewers per agent.
@@ -11660,7 +11658,7 @@ async def _stream_live_events(
         # Server restart is a transport drop, not a permanent session close.
         # Never yield from finally: aclose / GeneratorExit cannot accept a yield.
         if not shutdown_state.server_shutting_down():
-            yield "data: [DONE]\n\n"
+            yield b"data: [DONE]\n\n"
     finally:
         # The non-None checks besides presence_token's are type
         # narrowing only: a minted token implies both were set above.

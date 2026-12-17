@@ -460,8 +460,8 @@ async def test_stream_overflow_closes_without_done_for_reconnect(
     frames = [frame async for frame in _stream_live_events(request, "conv_slow")]
 
     assert len(frames) == 1
-    assert frames[0].startswith("event: session.heartbeat\n")
-    assert all("[DONE]" not in frame for frame in frames)
+    assert frames[0].startswith(b"event: session.heartbeat\n")
+    assert all(b"[DONE]" not in frame for frame in frames)
 
 
 def test_publish_session_status_helper_uses_waiting_literal() -> None:

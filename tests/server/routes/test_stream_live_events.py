@@ -61,7 +61,7 @@ async def test_aclose_cleans_presence_and_subscribers_without_runtime_error(
     )
     # Ready heartbeat proves the subscribe slot is registered before aclose.
     first = await asyncio.wait_for(gen.__anext__(), timeout=2.0)
-    assert "session.heartbeat" in first
+    assert b"session.heartbeat" in first
     assert SESSION_ID in session_stream._subscribers
     assert [v["user_id"] for v in presence.snapshot(SESSION_ID, SESSION_ID)["viewers"]] == [
         USER_ID
@@ -88,7 +88,7 @@ async def test_server_shutdown_ends_stream_without_done_for_browser_reconnect() 
         _ConnectedRequest(),  # type: ignore[arg-type]
         SESSION_ID,
     )
-    assert "session.heartbeat" in await asyncio.wait_for(gen.__anext__(), timeout=2.0)
+    assert b"session.heartbeat" in await asyncio.wait_for(gen.__anext__(), timeout=2.0)
     assert SESSION_ID in session_stream._subscribers
 
     shutdown_state.mark_server_shutting_down()
@@ -111,15 +111,15 @@ async def test_normal_completion_emits_done_and_cleans_up(
         presence_root_id=SESSION_ID,
     )
     first = await asyncio.wait_for(gen.__anext__(), timeout=2.0)
-    assert "session.heartbeat" in first
+    assert b"session.heartbeat" in first
     assert SESSION_ID in session_stream._subscribers
 
     session_stream.close(SESSION_ID)
-    chunks: list[str] = []
+    chunks: list[bytes] = []
     async for chunk in gen:
         chunks.append(chunk)
 
-    assert chunks[-1] == "data: [DONE]\n\n", (
+    assert chunks[-1] == b"data: [DONE]\n\n", (
         f"normal completion must emit [DONE]; got trailing {chunks[-1]!r}"
     )
     assert SESSION_ID not in session_stream._subscribers
@@ -133,7 +133,7 @@ async def test_normal_completion_emits_done_and_cleans_up(
 async def test_shared_sse_encodings_encode_a_published_event_once_for_all_viewers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Viewers of one published event share its wire string; another event object encodes anew."""
+    """Viewers share the final bytes; Starlette would encode a string once per viewer."""
     from omnigent.server.routes._sessions import helpers
 
     encoded: list[str] = []
@@ -144,38 +144,39 @@ async def test_shared_sse_encodings_encode_a_published_event_once_for_all_viewer
         return real_format_sse(event_type, data)
 
     monkeypatch.setattr(helpers, "_format_sse", counting_format_sse)
-    cache = helpers._SharedSseEncodings(max_entries=8, max_chars=1024 * 1024)
-    event = {"type": "response.output_text.delta", "delta": "Hello"}
+    cache = helpers._SharedSseEncodings(max_entries=8, max_bytes=1024 * 1024)
+    event = {"type": "response.output_text.delta", "delta": 'Hello, "\u00e9"\n'}
 
     first = cache.encode(event, "response.output_text.delta")
     again = cache.encode(event, "response.output_text.delta")
     # An equal event published separately is its own object: encoded again.
     other = cache.encode(dict(event), "response.output_text.delta")
 
-    assert (
-        first
-        == again
-        == other
-        == real_format_sse(
-            "response.output_text.delta",
-            helpers._SERVER_STREAM_EVENT_ADAPTER.validate_python(event).model_dump(),
-        )
-    )
+    expected = real_format_sse(
+        "response.output_text.delta",
+        helpers._SERVER_STREAM_EVENT_ADAPTER.validate_python(event).model_dump(),
+    ).encode("utf-8")
+    assert first == other == expected
+    assert first is again
     assert len(encoded) == 2
 
 
-async def test_shared_sse_encodings_stay_within_their_bounds() -> None:
+@pytest.mark.parametrize(("max_entries", "max_bytes"), [(2, 1024), (8, 400)])
+async def test_shared_sse_encodings_stay_within_their_bounds(
+    max_entries: int, max_bytes: int
+) -> None:
     """Oldest entries go first past either bound; an over-size event is encoded but not kept."""
     from omnigent.server.routes._sessions import helpers
 
-    cache = helpers._SharedSseEncodings(max_entries=2, max_chars=400)
+    cache = helpers._SharedSseEncodings(max_entries=max_entries, max_bytes=max_bytes)
     events = [{"type": "response.output_text.delta", "delta": f"d{i}"} for i in range(3)]
     for event in events:
         cache.encode(event, "response.output_text.delta")
     assert [entry[0] for entry in cache._entries.values()] == events[1:]
 
-    big = {"type": "response.output_text.delta", "delta": "x" * 1000}
+    big = {"type": "response.output_text.delta", "delta": "x" * max_bytes}
     wire = cache.encode(big, "response.output_text.delta")
-    assert "x" * 1000 in wire
-    assert all(entry[0] is not big for entry in cache._entries.values())
-    assert cache._chars == sum(len(entry[1]) for entry in cache._entries.values()) <= 400
+    assert b"x" * max_bytes in wire
+    assert [entry[0] for entry in cache._entries.values()] == events[1:]
+    cached_bytes = sum(len(frame) for _, frame in cache._entries.values())
+    assert cache._size_bytes == cached_bytes <= max_bytes
