@@ -3188,7 +3188,8 @@ def create_runner_app(
         if snapshot.ok and snapshot.parent_owned:
             return
         await _discard_refused_spec_workdir(session_id, parent_entry)
-        if not snapshot.ok:
+        # A 200 whose body could not be parsed carries no agent identity either.
+        if not snapshot.ok or snapshot.agent_id is None:
             raise _SubAgentMetadataUnavailableError(
                 session_id, sub_agent_name, snapshot.status_code
             )
@@ -3217,7 +3218,7 @@ def create_runner_app(
         if refusal is None:
             return
         snapshot = await _session_snapshot(session_id, fresh=True)
-        if not snapshot.ok:
+        if not snapshot.ok or snapshot.agent_id is None:
             raise _SubAgentMetadataUnavailableError(
                 session_id, refusal.sub_agent_name, snapshot.status_code
             )
@@ -3235,10 +3236,14 @@ def create_runner_app(
         session_id: str, sub_agent_name: str | None, exc: OmnigentError
     ) -> JSONResponse | None:
         """Session-init response for a refused or undecidable sub-agent, else ``None``."""
-        if exc.code == ErrorCode.SUB_AGENT_UNRESOLVED:
-            # Keep the name so later turns refuse this child too.
+        if exc.code == ErrorCode.SUB_AGENT_UNRESOLVED or isinstance(
+            exc, _SubAgentMetadataUnavailableError
+        ):
+            # Keep the server's name so later turns decide this child too, even
+            # while its metadata stays unreadable.
             if sub_agent_name:
                 _session_sub_agent_names[session_id] = sub_agent_name
+        if exc.code == ErrorCode.SUB_AGENT_UNRESOLVED:
             return JSONResponse(
                 status_code=exc.http_status,
                 content={"error": exc.code, "detail": exc.message},

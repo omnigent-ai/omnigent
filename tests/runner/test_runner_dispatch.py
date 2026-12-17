@@ -11841,7 +11841,7 @@ async def test_unresolvable_sub_agent_is_refused_on_later_turns(second_turn: str
     app = create_runner_app(
         process_manager=cast(HarnessProcessManager, pm),
         spec_resolver=_spec_resolver,
-        server_client=NullServerClient(),  # type: ignore[arg-type]
+        server_client=_ContractSnapshotClient(conv),  # type: ignore[arg-type]
     )
     async with _runner_test_client(app) as http:
         created = await http.post(

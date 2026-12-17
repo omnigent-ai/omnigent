@@ -285,7 +285,8 @@ class _ScriptedMirrorSnapshotServer(NullServerClient):
     """Session GETs for a Claude Code mirror whose metadata is not ready at first.
 
     :param first: ``"outage"`` answers the first GET with HTTP 503;
-        ``"unlabelled"`` answers it before the mirror labels are stamped.
+        ``"malformed"`` with an unparseable HTTP 200 body; ``"unlabelled"``
+        answers it before the mirror labels are stamped.
     """
 
     def __init__(self, first: str) -> None:
@@ -300,6 +301,8 @@ class _ScriptedMirrorSnapshotServer(NullServerClient):
         ready = self.session_gets > 1
         if self._first == "outage" and not ready:
             return _OutageResp()
+        if self._first == "malformed" and not ready:
+            return _MalformedResp()
         return _SubAgentSnapshotServer._Resp(
             {
                 "agent_id": PARENT_AGENT_ID,
@@ -307,9 +310,22 @@ class _ScriptedMirrorSnapshotServer(NullServerClient):
                 "parent_session_id": "conv_parent_polly",
                 "created_at": 0,
                 "workspace": None,
-                "labels": MIRROR_LABELS if ready or self._first == "outage" else {},
+                "labels": MIRROR_LABELS if ready or self._first != "unlabelled" else {},
             }
         )
+
+
+class _MalformedResp:
+    """A session GET that answered HTTP 200 with a body that isn't JSON."""
+
+    status_code = 200
+    text = "<html>"
+
+    def json(self) -> dict[str, Any]:
+        raise ValueError("not JSON")
+
+    def raise_for_status(self) -> None:
+        return None
 
 
 class _OutageResp:
@@ -325,7 +341,7 @@ class _OutageResp:
         raise RuntimeError("HTTP 503")
 
 
-@pytest.mark.parametrize("first", ["outage", "unlabelled"])
+@pytest.mark.parametrize("first", ["outage", "malformed", "unlabelled"])
 @pytest.mark.asyncio
 async def test_mirror_is_not_refused_when_its_metadata_lags(first: str) -> None:
     """A native transcript mirror is never refused for metadata it could not read yet.
@@ -344,7 +360,7 @@ async def test_mirror_is_not_refused_when_its_metadata_lags(first: str) -> None:
         server_client=server,  # type: ignore[arg-type]
     )
     async with _runner_client(app) as client:
-        if first == "outage":
+        if first in ("outage", "malformed"):
             body = {
                 "session_id": MIRROR_SESSION_ID,
                 "agent_id": PARENT_AGENT_ID,
