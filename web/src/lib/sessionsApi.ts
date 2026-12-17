@@ -786,8 +786,8 @@ function fixCommandsFrom(value: unknown): ImportFixCommand[] {
   return fixes;
 }
 
-// "… Error ID: err_0123abcd." at the end of a message: older servers put the id
-// inline; the UI shows it under Details instead.
+// A message may end "… Error ID: err_0123abcd."; the id is shown under Details
+// instead of inline.
 const INLINE_ERROR_ID_RE = /\s*Error ID: (err_[0-9a-f]+)\.?$/;
 
 /** Split a trailing inline error id off `text`, keeping `errorId` when one was sent. */
