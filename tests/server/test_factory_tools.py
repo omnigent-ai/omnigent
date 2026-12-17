@@ -45,7 +45,7 @@ from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissi
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import recorded_statements
-from tests.server.helpers import session_create_request
+from tests.server.helpers import FakeSandboxLauncher, session_create_request
 from tests.server.integration.test_sessions_web_send_stable_id import _stub_runner
 from tests.server.routes.test_factory_identity_sessions import (
     ALICE,
@@ -1139,6 +1139,30 @@ async def test_restart_preserves_work_and_owner_before_archiving(
         )
 
 
+def _configure_managed_project(case: Any, db_uri: str) -> FakeSandboxLauncher:
+    from omnigent.server import managed_hosts
+    from omnigent.server.startup_inputs import ManagedStartupInputs
+    from tests.server.test_managed_sandbox_stop_on_archive import _registering_launcher
+
+    fake = _registering_launcher(case.app.state.host_store)
+    case.app.state.sandbox_config = managed_hosts.ManagedSandboxDeployment.single(
+        managed_hosts.ManagedSandboxConfig(
+            server_url="https://managed.example.test",
+            provider=fake.provider,
+            launcher_factory=lambda: fake,
+            token_ttl_s=3600,
+            stop_on_archive=False,
+        )
+    )
+    case.app.state.startup_inputs = ManagedStartupInputs(case.store, case.app.state.host_registry)
+    SqlAlchemyProjectStore(db_uri).update(
+        case.project,
+        user_id=ALICE,
+        config={"agent_id": IDENTITY_AGENT_ID, "host_id": "__sandbox__"},
+    )
+    return fake
+
+
 @pytest.mark.parametrize("state", ["pending", "failed"])
 async def test_restart_before_managed_role_binds(
     restart_case, db_uri: str, monkeypatch: pytest.MonkeyPatch, state: str
@@ -1150,9 +1174,7 @@ async def test_restart_before_managed_role_binds(
         STARTUP_LABEL,
         STARTUP_SETTLED_BY_LABEL,
         STARTUP_WITHDRAWN,
-        ManagedStartupInputs,
     )
-    from tests.server.test_managed_sandbox_stop_on_archive import _registering_launcher
 
     provisioning, release, next_launch = asyncio.Event(), asyncio.Event(), asyncio.Event()
     launches = []
@@ -1172,24 +1194,7 @@ async def test_restart_before_managed_role_binds(
     monkeypatch.setattr(managed_hosts, "launch_managed_host", provision)
     async with restart_case() as case:
         hosts = case.app.state.host_store
-        fake = _registering_launcher(hosts)
-        case.app.state.sandbox_config = managed_hosts.ManagedSandboxDeployment.single(
-            managed_hosts.ManagedSandboxConfig(
-                server_url="https://managed.example.test",
-                provider=fake.provider,
-                launcher_factory=lambda: fake,
-                token_ttl_s=3600,
-                stop_on_archive=False,
-            )
-        )
-        case.app.state.startup_inputs = ManagedStartupInputs(
-            case.store, case.app.state.host_registry
-        )
-        SqlAlchemyProjectStore(db_uri).update(
-            case.project,
-            user_id=ALICE,
-            config={"agent_id": IDENTITY_AGENT_ID, "host_id": "__sandbox__"},
-        )
+        fake = _configure_managed_project(case, db_uri)
         try:
             created = await asyncio.wait_for(
                 case.client.post(
@@ -1580,27 +1585,70 @@ async def test_restart_reports_failure_without_partial_successor(
                 assert ordinary_stop.status_code == 202, ordinary_stop.text
 
 
-async def test_cancelled_restart_finishes_once(restart_case) -> None:
+@pytest.mark.parametrize("binding", ["bound", "unbound"])
+async def test_cancelled_restart_finishes_once(restart_case, db_uri: str, binding: str) -> None:
     """A cancelled caller cannot abandon replacement or make a stale retry replace it again."""
+    import threading
+
+    import sqlalchemy as sa
+
     from omnigent.factory.identity_sessions import _identity_lifecycle_lock
+    from omnigent.server.routes.sessions import routes_core
+    from omnigent.server.startup_inputs import STARTUP_LABEL
 
     async with restart_case() as case:
-        lifecycle = _identity_lifecycle_lock(case.project, case.role)
-        async with lifecycle.start():
-            task = asyncio.create_task(case.replace())
-            await poll_until_async(lifecycle._exclusive.locked, timeout_s=5, interval_s=0.01)
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-        await poll_until_async(
-            lambda: case.store.get_conversation(case.source).archived,
-            timeout_s=10,
-            interval_s=0.01,
+        before = routes_core._unattended_work.copy()
+        fake = None
+        if binding == "unbound":
+            fake = _configure_managed_project(case, db_uri)
+            case.store.clear_host_binding(case.source)
+            case.store.set_labels(case.source, {STARTUP_LABEL: "pending"})
+            archiving, resume = threading.Event(), threading.Event()
+
+            def hold_archive(_conn, _cursor, statement, _parameters, _context, _many):
+                if "UPDATE conversations SET" in statement and "archived=" in statement:
+                    archiving.set()
+                    assert resume.wait(10)
+
+            engine = case.store._conv_engine
+            sa.event.listen(engine, "after_cursor_execute", hold_archive)
+            try:
+                task = asyncio.create_task(case.replace())
+                try:
+                    assert await asyncio.to_thread(archiving.wait, 5)
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await asyncio.wait_for(task, timeout=5)
+                finally:
+                    resume.set()
+                await poll_until_async(
+                    lambda: case.store.get_conversation(case.source).archived, timeout_s=5
+                )
+            finally:
+                sa.event.remove(engine, "after_cursor_execute", hold_archive)
+        else:
+            lifecycle = _identity_lifecycle_lock(case.project, case.role)
+            async with lifecycle.start():
+                task = asyncio.create_task(case.replace())
+                await poll_until_async(lifecycle._exclusive.locked, timeout_s=5, interval_s=0.01)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+        await asyncio.wait_for(
+            asyncio.gather(*(routes_core._unattended_work - before)), timeout=10
         )
+        assert case.store.get_conversation(case.source).archived
         active = case.app.state.factory.identities.get_identity(
             case.project, case.role
         ).active_session_id
         assert case.ids() - case.before == {active} and active != case.source
+        if fake is not None:
+            launch = case.app.state.managed_launches.get(active)
+            if launch is not None:
+                await asyncio.wait_for(launch.settled.wait(), timeout=5)
+            successor = case.store.get_conversation(active)
+            assert case.app.state.host_store.get_host(successor.host_id).sandbox_id == "sb-fake-1"
+            assert len(fake.provisioned_names) == 1
         failed, error = await case.replace()
         assert failed and "current session ID" in error and case.ids() - case.before == {active}
 

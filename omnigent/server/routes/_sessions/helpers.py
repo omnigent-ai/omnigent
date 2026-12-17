@@ -7860,7 +7860,7 @@ def _start_managed_launch_task(
         "The message wasn't sent: the session's move to a new sandbox was cancelled "
         "before the sandbox was ready. Send it again."
         if held_runner_id is not None
-        else "The message wasn't sent because the role restarted before its sandbox was ready."
+        else "The message wasn't sent because the sandbox launch was cancelled. Send it again."
     )
 
     async def hold_to_settle(*, unbound_only: bool = False) -> str:

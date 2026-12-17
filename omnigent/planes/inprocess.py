@@ -4,6 +4,7 @@ import asyncio
 import logging
 import threading
 import time
+from collections.abc import Coroutine
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -217,6 +218,19 @@ class _RoleStart:
     task: asyncio.Task[RoleSessionReply] = field(init=False)
     completed_at: float | None = None
     shared: bool = False
+
+
+async def finish_role_restart(
+    source: Conversation, work: Coroutine[Any, Any, tuple[str, bool]]
+) -> tuple[str, bool]:
+    """Keep an unbound role's archive and start together if the caller disconnects."""
+    if source.host_id is not None:
+        # The session route already protects the bound role's stop and fork.
+        return await work
+
+    from omnigent.server.routes.sessions.routes_core import _finish_despite_cancellation
+
+    return await _finish_despite_cancellation(work, name=f"replace-role-{source.id}")
 
 
 async def ensure_role_session_runner(

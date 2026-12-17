@@ -27,7 +27,7 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Request
 
 from omnigent.db.account_authority import current_account_user, target_account_scope
 from omnigent.db.db_models import current_workspace_id
-from omnigent.entities import Agent, Conversation
+from omnigent.entities import Agent, Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import FactoryAccess, FactoryAuthority, FactoryCaller, factory_for
 from omnigent.factory.agent_rules import require_agent_keeps_approval, usable_by_identities
@@ -467,27 +467,12 @@ async def replace_identity_session(
         return project, target, session
 
     project, target, session = await asyncio.to_thread(current_target)
-    authority = RoleSessionAuthority.capture()
-    scope = await asyncio.to_thread(request.app.state.factory_owner_scope, project.user_id)
-    with ExitStack() as stack:
-        if authority is not None:
-            stack.enter_context(target_account_scope(authority.user_id, authority.generation))
-        stack.enter_context(scope)
-        current_project, current_target_identity, current_session = await asyncio.to_thread(
-            current_target
-        )
-        if (
-            current_project.id != project.id
-            or current_project.user_id != project.user_id
-            or current_target_identity.id != target.id
-            or current_session.id != session.id
-            or current_session.host_id != session.host_id
-            or current_session.workspace != session.workspace
-        ):
-            raise OmnigentError("The role session changed; retry", code=ErrorCode.CONFLICT)
-        sessions = factory.conversation_store
-        if sessions is None:
-            raise OmnigentError("The role session changed; retry", code=ErrorCode.CONFLICT)
+
+    async def replace_bound(
+        current_project: Project,
+        current_target_identity: ProjectIdentity,
+        current_session: Conversation,
+    ) -> tuple[str, bool]:
         lifecycle = _identity_lifecycle_lock(current_project.id, current_target_identity.id)
 
         async def claim() -> bool:
@@ -525,9 +510,38 @@ async def replace_identity_session(
         async def release() -> None:
             lifecycle.release()
 
-        if current_session.host_id is None:
+        return await replace_session(
+            request, current_session, current_project.user_id, claim, revalidate, release
+        )
+
+    async def replace_current() -> tuple[str, bool]:
+        authority = RoleSessionAuthority.capture()
+        scope = await asyncio.to_thread(request.app.state.factory_owner_scope, project.user_id)
+        with ExitStack() as stack:
+            if authority is not None:
+                stack.enter_context(target_account_scope(authority.user_id, authority.generation))
+            stack.enter_context(scope)
+            current_project, current_target_identity, current_session = await asyncio.to_thread(
+                current_target
+            )
+            if (
+                current_project.id != project.id
+                or current_project.user_id != project.user_id
+                or current_target_identity.id != target.id
+                or current_session.id != session.id
+                or current_session.host_id != session.host_id
+                or current_session.workspace != session.workspace
+            ):
+                raise OmnigentError("The role session changed; retry", code=ErrorCode.CONFLICT)
+            sessions = factory.conversation_store
+            if sessions is None:
+                raise OmnigentError("The role session changed; retry", code=ErrorCode.CONFLICT)
+            if current_session.host_id is not None:
+                return await replace_bound(
+                    current_project, current_target_identity, current_session
+                )
+
             # Archive only if provisioning hasn't bound a workspace in the meantime.
-            replacement_id = None
             old_archived = await request.app.state.session_archive(
                 request,
                 current_project.user_id,
@@ -538,20 +552,16 @@ async def replace_identity_session(
             )
             if not old_archived:
                 raise OmnigentError("The role session changed; retry", code=ErrorCode.CONFLICT)
-        else:
-            replacement_id, old_archived = await replace_session(
-                request,
-                current_session,
-                current_project.user_id,
-                claim,
-                revalidate,
-                release,
-            )
-    if replacement_id is None:
+
+        # Start under the original caller's authority, just as a separate Start would.
         started = await start_identity_session(
             request, factory, replace(caller, project=current_project), identity_id
         )
-        replacement_id = started["session_id"]
+        return started["session_id"], old_archived
+
+    from omnigent.planes.inprocess import finish_role_restart
+
+    replacement_id, old_archived = await finish_role_restart(session, replace_current())
     return {
         "object": "project.identity.session",
         "identity_id": api_identity_id(target.id),
