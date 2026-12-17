@@ -1,6 +1,7 @@
 """Guards prompt notices against spoofed tags and against leading non-text turns."""
 
 import json
+import time
 
 import pytest
 
@@ -60,3 +61,18 @@ def test_notice_leads_only_text_only_turns(content: object, leads: bool) -> None
     text = updated if isinstance(updated, str) else updated[0].get("text") or updated[0]["content"]
     assert text.startswith(notice.instructions_update_block("New mandate.", NONCE))
     assert notice.strip_instructions_update(text) == "Ship it."
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param("<" * 65536, id="opening-run"),
+        pytest.param(("<" * 32 + "\u200b" * 32) * 1024, id="mixed-separator-run"),
+        pytest.param("<" + " " * 65536 + "omnigent", id="long-run-before-name"),
+    ],
+)
+def test_lookalike_scan_is_linear(text: str) -> None:
+    started = time.perf_counter()
+    assert notice.normalize_person_text(text) == text
+    # A quadratic scan takes tens of seconds here.
+    assert time.perf_counter() - started < 1.0

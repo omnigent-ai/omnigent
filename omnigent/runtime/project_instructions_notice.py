@@ -48,10 +48,10 @@ PROJECT_INSTRUCTIONS_SESSION_START_NOTICE = (
 
 _TAG = "omnigent-project-instructions"
 _KEY_FILE = "project-instructions.key"
-# A "<" opening the tag name, whatever the case and the separators between its letters.
-_LOOKALIKE_TAG = re.compile(
-    r"<(?=[\W_]*" + r"[\W_]*".join("omnigentprojectinstructions") + ")", re.IGNORECASE
-)
+# A separator run with a "<", then the tag name in any case with any separators between
+# its letters. Possessive runs and one scan of each run keep matching linear.
+_OPENING_RUN = re.compile(r"<[\W_]*+")
+_TAG_NAME = re.compile(r"[\W_]*+".join("omnigentprojectinstructions"), re.IGNORECASE)
 _FACTORY_TEXT = re.compile(rf"^{re.escape(FACTORY_PROJECT_NOTICE_HEADING)}$", re.MULTILINE)
 _LEADING_BLOCK = re.compile(
     rf'\A\s*<{_TAG} nonce="[0-9a-f]{{32}}">.*?</{_TAG}>[ \t]*(?:\r?\n)*', re.DOTALL
@@ -153,7 +153,15 @@ def with_update_channel_note(text: str | None, session_id: str) -> str | None:
 
 def normalize_person_text(text: str) -> str:
     """Neutralize look-alike tags; forwarding and echo matching both use this form."""
-    return _LOOKALIKE_TAG.sub("‹", text)
+    if "<" not in text:
+        return text
+    parts: list[str] = []
+    start = 0
+    for run in _OPENING_RUN.finditer(text):
+        if _TAG_NAME.match(text, run.end()):
+            parts += [text[start : run.start()], run.group().replace("<", "‹")]
+            start = run.end()
+    return "".join(parts) + text[start:] if parts else text
 
 
 def neutralize_person_text(content: Any) -> Any:
