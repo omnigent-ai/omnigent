@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -173,7 +174,9 @@ async def test_create_without_harness_override_reports_spec_default(
     Guards the NULL-means-track-the-spec semantics: an un-overridden
     session must keep following the agent bundle's declared harness.
     """
-    agent = await create_test_agent(client)
+    agent = await create_test_agent(
+        client, sub_agents=[{"name": "worker", "executor": {"config": {"harness": "codex"}}}]
+    )
     resp = await client.post(
         "/v1/sessions",
         json={"agent_id": agent["id"], "initial_items": []},
@@ -186,6 +189,18 @@ async def test_create_without_harness_override_reports_spec_default(
         json={"agent_id": agent["id"], "initial_items": [], "harness_override": "pi"},
     )
     assert override.status_code == 201, override.text
+    child = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "parent_session_id": agent["_session_id"],
+            "sub_agent_name": "worker",
+        },
+    )
+    assert child.status_code == 201, child.text
+    other = await create_test_agent(
+        client, name="other-agent", executor={"config": {"harness": "openai-agents"}}
+    )
     from omnigent.runtime.agent_cache import AgentCache
     from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 
@@ -193,18 +208,25 @@ async def test_create_without_harness_override_reports_spec_default(
         raise AssertionError("The session list must batch its agent metadata reads")
 
     monkeypatch.setattr(SqlAlchemyAgentStore, "get", reject_single_agent_read)
-    listed = (await client.get("/v1/sessions")).json()["data"]
-    assert next(item for item in listed if item["id"] == resp.json()["id"])["harness"] == (
-        "claude-sdk"
-    )
+    with patch.object(
+        AgentCache, "load_spec", autospec=True, side_effect=AgentCache.load_spec
+    ) as load_spec:
+        listed = (await client.get("/v1/sessions", params={"kind": "any"})).json()["data"]
+    harnesses = {item["id"]: item["harness"] for item in listed}
+    assert harnesses[agent["_session_id"]] == harnesses[resp.json()["id"]] == "claude-sdk"
+    assert harnesses[override.json()["id"]] == "pi"
+    assert harnesses[child.json()["id"]] == "codex"
+    assert harnesses[other["_session_id"]] == "openai-agents"
+    assert load_spec.call_count == 3  # Two agents and one named child.
 
     def unavailable_bundle(*args: object, **kwargs: object) -> None:
         raise httpx.ConnectError("Artifact service unavailable")
 
     monkeypatch.setattr(AgentCache, "load", unavailable_bundle)
-    monkeypatch.setattr(AgentCache, "load_spec", unavailable_bundle)
-    response = await client.get("/v1/sessions")
+    with patch.object(AgentCache, "load_spec", side_effect=unavailable_bundle) as unavailable:
+        response = await client.get("/v1/sessions")
     assert response.status_code == 200
+    assert unavailable.call_count == 3  # A failed lookup is retried for the next default row.
     listed_by_id = {item["id"]: item for item in response.json()["data"]}
     assert "harness" not in listed_by_id[resp.json()["id"]]
     assert listed_by_id[override.json()["id"]]["harness"] == "pi"

@@ -3502,11 +3502,24 @@ def register_core_routes(
         if agents is None:
             agents = _session_agents(conversations)
         harnesses_by_id: dict[str, str | None] = {}
+        # Within this batch the agent row is fixed, but a named child or an
+        # override can select a different harness. Leave failed lookups retryable.
+        may_repeat_agents = len(agents) < len(conversations)
+        resolved: dict[tuple[str | None, str | None, str | None], str] = {}
         for conv in conversations:
+            key = (
+                (conv.agent_id, conv.sub_agent_name, conv.harness_override)
+                if may_repeat_agents
+                else None
+            )
+            if key is not None and key in resolved:
+                harnesses_by_id[conv.id] = resolved[key]
+                continue
             try:
-                harnesses_by_id[conv.id] = _resolve_harness(
-                    conv, agent_cache=agent_cache, agents_by_id=agents
-                )
+                harness = _resolve_harness(conv, agent_cache=agent_cache, agents_by_id=agents)
+                harnesses_by_id[conv.id] = harness
+                if key is not None and harness is not None:
+                    resolved[key] = harness
             except Exception as error:
                 # Optional artifact metadata must not hide an otherwise readable session.
                 harnesses_by_id[conv.id] = None
