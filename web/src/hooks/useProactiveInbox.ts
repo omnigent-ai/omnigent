@@ -163,12 +163,13 @@ function cachedStatus(
  * lifts and the cached state shows again.
  *
  * :param identityReady: Whether the viewer is known yet.
- * :param statuses: Which statuses to list, e.g. only `"unread"` for the Unread tab.
+ * :param view: Which statuses to list, or `"badge"` for the sidebar's unread total.
  */
 export function useProactiveInbox(
   identityReady: boolean,
-  statuses: readonly SuggestionStatus[] = OPEN_SUGGESTION_STATUSES,
+  view: readonly SuggestionStatus[] | "badge" = OPEN_SUGGESTION_STATUSES,
 ) {
+  const statuses = view === "badge" ? OPEN_SUGGESTION_STATUSES : view;
   const info = useServerInfo();
   const viewerId = useViewerId();
   const rebasePath = useRebasePath();
@@ -180,12 +181,25 @@ export function useProactiveInbox(
     viewerId,
   ];
   const scopeKeyText = JSON.stringify(scopeKey);
+  const queryKey = [...scopeKey, [...statuses]];
   const enabled = identityReady && info !== "loading" && info.inbox_items_available === true;
   const query = useInfiniteQuery({
-    queryKey: [...scopeKey, [...statuses]],
+    queryKey,
+    meta: { inboxBadgeOnly: view === "badge" },
     queryFn: ({ pageParam }) => listSuggestions(pageParam, statuses),
     initialPageParam: null as string | null,
-    getNextPageParam: (page) => page.nextCursor ?? undefined,
+    getNextPageParam: (page) => {
+      if (page.nextCursor === null) return undefined;
+      // Either observer can start a refresh. Page one has the badge total, so only
+      // follow its cursor while someone is still reading the list.
+      const { queryHash } = queryClient.defaultQueryOptions({ queryKey });
+      const readers = queryClient.getQueryCache().get(queryHash)?.observers;
+      return readers?.some(
+        ({ options }) => options.enabled !== false && !options.meta?.inboxBadgeOnly,
+      )
+        ? page.nextCursor
+        : undefined;
+    },
     enabled,
     staleTime: 60_000,
     refetchOnWindowFocus: true,
@@ -360,7 +374,7 @@ export function useProactiveInbox(
 
   let pages = query.data?.pages ?? [];
   // Move each pending change onto the cached totals once; see ScopeState.started.
-  const ownKeyText = JSON.stringify([...scopeKey, [...statuses]]);
+  const ownKeyText = JSON.stringify(queryKey);
   for (const [id, change] of state.pending) {
     const stale = state.started.get(id)?.get(ownKeyText) === query.dataUpdatedAt;
     pages = applySuggestionUpdate(pages, id, change, stale ? state.confirmed.get(id) : undefined);
