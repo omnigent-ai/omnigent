@@ -25,6 +25,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.session_journal_store import SessionJournalStore
 from tests._helpers.session import post_session_bundle
+from tests._helpers.statements import recorded_statements
 from tests.server.helpers import build_agent_bundle
 
 OWNER = {"X-Forwarded-Email": "owner@example.test"}
@@ -210,11 +211,16 @@ async def test_codex_goal_session_read_costs_one_checkout(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("caller", [OWNER, ADMIN], ids=["owner", "admin"])
 async def test_session_journal_read_costs_one_checkout(
-    auth_client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caller: dict[str, str],
 ) -> None:
     """The access check, the session row and the journal page share one worker hop."""
     session_id = await _create_session(auth_client)
+    SqlAlchemyPermissionStore(db_uri).ensure_user(ADMIN["X-Forwarded-Email"], is_admin=True)
     SessionJournalStore(db_uri).append(
         session_id, "note", {"body": "profile first"}, idempotency_key="note:1"
     )
@@ -222,12 +228,15 @@ async def test_session_journal_read_costs_one_checkout(
 
     with (
         meter_engine(get_or_create_engine(db_uri), monkeypatch) as meter,
+        recorded_statements(db_uri, own_work_only=True) as statements,
         thread_hops(monkeypatch) as hops,
     ):
-        response = await auth_client.get(request, headers=OWNER)
+        response = await auth_client.get(request, headers=caller)
 
     assert response.status_code == 200, response.text
     assert [entry["content"] for entry in response.json()["data"]] == [{"body": "profile first"}]
+    assert any("session_journal_entries" in sql for sql in statements)
+    assert not any("conversation_labels" in sql for sql in statements)
     _assert_one_checkout(meter, f"GET {request}")
     assert len(hops) == 1, f"GET {request} hopped to a worker thread for each of {hops}"
 
