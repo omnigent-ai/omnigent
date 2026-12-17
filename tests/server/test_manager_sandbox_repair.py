@@ -14,6 +14,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
+import sqlalchemy as sa
 
 from omnigent.entities import (
     FunctionCallData,
@@ -24,6 +25,7 @@ from omnigent.entities import (
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.beta import slack_link
 from omnigent.factory.slack_trigger import factory_target
+from tests._helpers.statements import recorded_statements
 from tests.server.scheduled.test_fire import FakeStartupInputs, _drain_managed_launches
 from tests.server.test_factory_beta_slack_link import (  # noqa: F401 - the make fixture
     CHANNEL,
@@ -354,6 +356,9 @@ async def test_manager_repairs_only_the_links_bound_private_sandbox_watcher(
 
         app.state.permission_store.grant(BOB, watcher.session_id, LEVEL_READ)
     facts = _seed_record(app, watcher.session_id)
+    factory.conversation_store.set_labels(
+        watcher.session_id, {f"unrelated.{index}": "value" for index in range(100)}
+    )
     if context_full:
         factory.conversation_store.set_labels(
             watcher.session_id,
@@ -375,10 +380,17 @@ async def test_manager_repairs_only_the_links_bound_private_sandbox_watcher(
         factory.conversation_store.set_session_live_status(session_id, "idle")
 
     monkeypatch.setattr(app.state, "role_session_stop", stop, raising=False)
-    response = await client.post(
-        f"{_links(project)}/{binding['id']}/repair", headers=BOB_HEADERS if as_manager else {}
-    )
+    with recorded_statements(engines=[sa.Engine]) as statements:
+        response = await client.post(
+            f"{_links(project)}/{binding['id']}/repair", headers=BOB_HEADERS if as_manager else {}
+        )
     assert response.status_code == 200, response.text
+    privacy_reads = [
+        sql
+        for sql in statements
+        if "FROM conversation_labels" in sql and "key IN (?, ?)" in sql.replace('"', "")
+    ]
+    assert len(privacy_reads) == 2, "\n".join(statements)
     assert stopped == ([] if damage or context_full else [(watcher.session_id, ALICE)])
     if damage:
         assert (

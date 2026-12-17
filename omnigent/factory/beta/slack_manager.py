@@ -1200,6 +1200,22 @@ CHECKPOINT_RESIDUAL = (
 )
 
 
+def _private_repair_session(factory: FactoryRuntime, task: ScheduledTask) -> Conversation | None:
+    from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
+    from omnigent.stores.conversation_store import SCHEDULED_TASK_ORIGIN_LABEL_KEY
+
+    conversations = factory.conversation_store
+    if conversations is None or task.session_id is None:
+        return None
+    source = conversations.get_conversation(
+        task.session_id,
+        label_keys=(SCHEDULED_TASK_ORIGIN_LABEL_KEY, MANAGER_TARGET_LABEL),
+    )
+    if source is None:
+        return None
+    return private_manager_session(factory, task, source=source)
+
+
 def carried_checkpoint(
     factory: FactoryRuntime, previous: ScheduledTask | None, stored: str | None, now: datetime
 ) -> str | None:
@@ -1211,7 +1227,7 @@ def carried_checkpoint(
         previous is None
         or previous.session_id is None
         or factory.conversation_store is None
-        or private_manager_session(factory, previous) is None
+        or _private_repair_session(factory, previous) is None
     ):
         return stored
     # Only the newest few messages are read; the manager's reply ends with its checkpoint.
@@ -1295,7 +1311,7 @@ def repair_sandbox_manager(
                 recovery = {**recovery, "older": True}
             if live:
                 assert task is not None
-                valid_session = private_manager_session(factory, task) is not None
+                valid_session = _private_repair_session(factory, task) is not None
                 if valid_session and payload.get(INITIALIZING_FIELD) == task.id:
                     _refuse_a_start_in_flight(tasks, task)
                 # The watcher still exists, so its own transcript is the newest state.

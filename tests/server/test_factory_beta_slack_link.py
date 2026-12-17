@@ -1727,6 +1727,9 @@ async def test_a_connected_repair_carries_the_checkpoint_into_the_first_prompt(
     from omnigent.entities import MessageData, NewConversationItem
 
     app, client, project, binding, original = await _manager(make)
+    app.state.factory.conversation_store.set_labels(
+        original.session_id, {f"unrelated.{index}": "value" for index in range(100)}
+    )
     checked = (datetime.now(UTC) - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
     reply = MessageData(
         role="assistant",
@@ -1749,8 +1752,15 @@ async def test_a_connected_repair_carries_the_checkpoint_into_the_first_prompt(
         doc = app.state.factory.beta.get_doc(project, slack_link.BINDING_KIND, binding["id"])
         return doc.payload["slack_checked_through"]
 
-    result = await client.post(f"{_links(project)}/{binding['id']}/repair")
+    with recorded_statements(engines=[sa.Engine]) as statements:
+        result = await client.post(f"{_links(project)}/{binding['id']}/repair")
     assert result.status_code == 200, result.text
+    privacy_reads = [
+        sql
+        for sql in statements
+        if "FROM conversation_labels" in sql and "key IN (?, ?)" in sql.replace('"', "")
+    ]
+    assert len(privacy_reads) == 1, "\n".join(statements)
     assert result.json()["manager_residual"].startswith("Deliveries the replaced manager")
     replacement = app.state.scheduled_task_store.get(result.json()["manager_task_id"])
     prompts: list[str] = []
