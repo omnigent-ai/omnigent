@@ -1,0 +1,137 @@
+"""Stop a read request's handler once its client has gone.
+
+Under uvicorn an HTTP handler keeps running after its client disconnects: only a
+streaming response's body loop listens for ``http.disconnect``. A read that is
+still waiting on the database when its tab gives up therefore runs to the end,
+and every ``asyncio.to_thread`` hop it has left joins the shared executor queue
+ahead of live requests. During a slow-database episode, impatient tabs that
+retry (and session streams that reconnect) stack up thousands of such jobs, and
+the server drains them for clients that are no longer there.
+
+:class:`ClientDisconnectCancellationMiddleware` watches ``receive()`` for the
+disconnect and cancels the request's task while no response has started.
+Cancelling the task cancels the executor job it awaits, so a queued read never
+starts. Scope:
+
+* Read methods only (GET, HEAD, OPTIONS). A write keeps finishing after its
+  client leaves, as before, so a disconnect never leaves one half-applied.
+* Before ``http.response.start`` only: a non-streaming response's whole handler,
+  and a stream's setup reads. Once a response has started, the disconnect is
+  passed to the app, and a streaming response ends itself as it always has.
+* Work that must outlive the request (``await_joined`` / ``to_thread_joined``,
+  ``asyncio.shield``, tasks it spawned) keeps its own semantics.
+
+The handler keeps running in the request's own task, so context variables and
+the outer error handling behave exactly as without this middleware. A
+deployment that already cancels requests in an outer ASGI layer can wrap this
+app: the outer layer owns the disconnect and cancels the request task itself,
+and this middleware never adds a second cancellation.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+CANCEL_ON_DISCONNECT_ENV = "OMNIGENT_CANCEL_ON_DISCONNECT"
+_READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+_DISCONNECT: Message = {"type": "http.disconnect"}
+
+
+def cancel_on_disconnect_enabled() -> bool:
+    """Whether read handlers stop when their client disconnects (default on)."""
+    return os.environ.get(CANCEL_ON_DISCONNECT_ENV, "1").strip().lower() not in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }
+
+
+def _retrieve(task: asyncio.Task[None]) -> None:
+    if not task.cancelled():
+        task.exception()
+
+
+class ClientDisconnectCancellationMiddleware:
+    """Cancel a read request's handler when its client disconnects first.
+
+    :param app: Downstream ASGI app.
+    :param enabled: ``False`` passes every request straight through.
+    """
+
+    def __init__(self, app: ASGIApp, *, enabled: bool = True) -> None:
+        self.app = app
+        self._enabled = enabled
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        request_task = asyncio.current_task()
+        if (
+            not self._enabled
+            or request_task is None
+            or scope["type"] != "http"
+            or scope.get("method") not in _READ_METHODS
+        ):
+            await self.app(scope, receive, send)
+            return
+        # The watcher is the sole caller of the server's receive, so it sees the
+        # disconnect while the handler waits on a thread. A one-slot queue hands
+        # request messages on in order without reading ahead of the app.
+        messages: asyncio.Queue[Message] = asyncio.Queue(maxsize=1)
+        response_started = False
+        response_complete = False
+        disconnected = False
+        finished = False
+        cancelled = False
+
+        async def watch_receive() -> None:
+            nonlocal disconnected, cancelled
+            while True:
+                message = await receive()
+                if message["type"] != "http.disconnect":
+                    await messages.put(message)
+                    continue
+                disconnected = True
+                # Servers also report a disconnect once a response has completed.
+                if finished or response_complete:
+                    return
+                if not response_started:
+                    cancelled = True
+                    request_task.cancel()
+                    return
+                # A started (streaming) response listens for the disconnect itself.
+                await messages.put(message)
+                return
+
+        async def receive_message() -> Message:
+            if disconnected and messages.empty():
+                return _DISCONNECT
+            return await messages.get()
+
+        async def send_message(message: Message) -> None:
+            nonlocal response_started, response_complete
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+            if message["type"] == "http.response.body" and not message.get("more_body", False):
+                response_complete = True
+
+        watcher = asyncio.create_task(watch_receive())
+        watcher.add_done_callback(_retrieve)
+        try:
+            await self.app(scope, receive_message, send_message)
+        except asyncio.CancelledError:
+            # Swallow only our own cancellation. One requested elsewhere (server
+            # shutdown, an outer layer tearing the request down) still propagates.
+            if not cancelled or request_task.uncancel() > 0:
+                raise
+        else:
+            if cancelled:
+                # The app absorbed the cancellation; clear it so later awaits and
+                # timeouts on this task do not see a stale cancel request.
+                request_task.uncancel()
+        finally:
+            finished = True
+            watcher.cancel()
