@@ -14,10 +14,6 @@ HINT = (
 # Each exception names its owning area and why the existing crossing remains.
 ALLOWLIST: dict[tuple[str, str], str] = {
     (
-        "omnigent.factory.agent_rules",
-        "omnigent.server.routes._sessions.helpers",
-    ): "Factory role launches still share session harness and approval validation.",
-    (
         "omnigent.factory.file_routes",
         "omnigent.server.routes._sessions.helpers",
     ): "Factory file uploads still share session file validation and upload limits.",
