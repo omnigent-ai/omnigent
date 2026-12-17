@@ -1071,39 +1071,62 @@ def release(conversation_id: str, drained: DrainedInput) -> None:
 
 
 @dataclass(frozen=True)
+class EchoSnapshot:
+    """A conversation's queued inputs and their cached forms, listed on the loop."""
+
+    text_normalizer: Callable[[str], str]
+    # (pending id, content, cached comparable form or None) per queued input.
+    entries: tuple[tuple[str, list[dict[str, Any]], str | None], ...]
+
+
+@dataclass(frozen=True)
 class EchoForms:
     """An echo's comparable text, and per attachment count its marker-stripped form."""
 
     needle: str
     marker_needles: dict[int, str]
     prepared: frozenset[str]
+    text_normalizer: Callable[[str], str]
+    # Forms computed for snapshot entries that had none; stored by resolve_matching_text.
+    entry_forms: dict[str, str]
 
 
-def prepare_echo(
-    conversation_id: str, text: str, text_normalizer: Callable[[str], str]
-) -> EchoForms:
-    """Normalize *text* and fill each queued entry's form, off the event loop.
+def echo_snapshot(conversation_id: str, text_normalizer: Callable[[str], str]) -> EchoSnapshot:
+    """List the queued inputs :func:`prepare_echo` needs; call on the loop."""
+    with _lock:
+        entries = _pending.get(conversation_id) or {}
+        return EchoSnapshot(
+            text_normalizer,
+            tuple(
+                (pid, entry.content, entry.comparable_texts.get(text_normalizer))
+                for pid, entry in entries.items()
+            ),
+        )
 
-    Run in a worker thread: the lock is held only to list and store, never to normalize.
+
+def prepare_echo(snapshot: EchoSnapshot, text: str) -> EchoForms:
+    """Normalize *text* and the snapshot's uncached entries, in a worker thread.
+
+    Never takes the queue lock: a queued entry's content never changes after it is queued.
     """
 
     def comparable(value: str) -> str:
-        return _collapse_whitespace(text_normalizer(value))
+        return _collapse_whitespace(snapshot.text_normalizer(value))
 
-    with _lock:
-        queued_by_id = dict(_pending.get(conversation_id) or {})
-    # A queued entry's content never changes, so it is scanned outside the lock; two
-    # threads filling the same form compute the same value, and the first one stored wins.
-    queued = list(queued_by_id.values())
-    counts = {_attachment_count(entry.content) for entry in queued} - {0}
-    for entry in queued:
-        if text_normalizer in entry.comparable_texts:
-            continue
-        form = comparable(_content_text(entry.content))
-        with _lock:
-            entry.comparable_texts.setdefault(text_normalizer, form)
+    counts = {_attachment_count(content) for _pid, content, _form in snapshot.entries} - {0}
+    entry_forms = {
+        pid: comparable(_content_text(content))
+        for pid, content, form in snapshot.entries
+        if form is None
+    }
     markers = {count: comparable(_strip_generated_markers(text, count)) for count in counts}
-    return EchoForms(comparable(text), markers, frozenset(queued_by_id))
+    return EchoForms(
+        needle=comparable(text),
+        marker_needles=markers,
+        prepared=frozenset(pid for pid, _content, _form in snapshot.entries),
+        text_normalizer=snapshot.text_normalizer,
+        entry_forms=entry_forms,
+    )
 
 
 def resolve_matching_text(
@@ -1148,7 +1171,8 @@ def resolve_matching_text(
     :param text_normalizer: A transport's text transformation, applied to both the
         mirror and each entry before the whitespace and attachment-marker comparisons.
     :param notice_token: Consider only the input whose echo token this is.
-    :param echo_forms: ``text``'s forms from :func:`prepare_echo`, so it isn't renormalized here.
+    :param echo_forms: ``text``'s forms from :func:`prepare_echo`, so it isn't renormalized
+        here; it must come from the same ``text_normalizer``.
     :param hold: Keep the matched and skipped entries in place, marked held,
         instead of removing them; the caller settles each with
         :func:`release` or :func:`restore`. Entries already held are skipped.
@@ -1166,7 +1190,7 @@ def resolve_matching_text(
         return _collapse_whitespace(text_normalizer(value) if text_normalizer else value)
 
     def entry_text(entry: _Entry) -> str:
-        # With echo_forms, every candidate was filled off the loop by prepare_echo.
+        # With echo_forms, every candidate's form was computed off the loop by prepare_echo.
         if (cached := entry.comparable_texts.get(text_normalizer)) is None:
             cached = comparable_text(_content_text(entry.content))
             entry.comparable_texts[text_normalizer] = cached
@@ -1189,6 +1213,10 @@ def resolve_matching_text(
         entries = _pending.get(conversation_id)
         if entries is None:
             return MatchedDrain(matched=None, skipped=[])
+        if echo_forms is not None:
+            for pid, form in echo_forms.entry_forms.items():
+                if (entry := entries.get(pid)) is not None:
+                    entry.comparable_texts.setdefault(echo_forms.text_normalizer, form)
         candidates = list(entries.items() if shell_command else _active_entries(entries, now))
         if echo_forms is not None:
             # An input is queued before its dispatch, so one queued after its echo arrived
