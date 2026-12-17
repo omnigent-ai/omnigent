@@ -2,28 +2,38 @@
 
 Verifies the table's shape (``workspace_id`` leading the primary key, the
 purge index, no foreign keys, no SQL defaults, 64-bit epoch columns) on the
-configured test database, and that a downgrade drops it cleanly.
+configured test database, that a downgrade drops it cleanly, and that each
+direction can be retried after its DDL committed without the revision stamp.
 """
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 import sqlalchemy as sa
 from alembic import command
+from alembic.runtime.migration import HeadMaintainer
 from sqlalchemy.engine import Engine
 from sqlalchemy.engine.interfaces import ReflectedColumn
 from sqlalchemy.exc import DBAPIError
 
+from omnigent.db.db_models import SqlBrowserSessionRevocation
 from omnigent.db.utils import (
     _build_alembic_config,
+    _crdb_server_version,
+    _get_current_db_revision,
+    _prepare_crdb_schema_transaction,
     clear_engine_cache,
     get_or_create_engine,
     is_cockroachdb,
 )
+from tests.db.test_migration_scheduled_tasks import _migrate_on_one_connection
 
 _TABLE = "browser_session_revocations"
+_EXPIRY_INDEX = "ix_browser_session_revocations_expires_at"
+_REVISION = "78e50b68412e"
 _PREVIOUS_HEAD = "c41f7a92d5b6"
 # Past the 32-bit signed limit (2038-01-19), e.g. a login plus a long lifetime.
 _BEYOND_INT32 = 2**31 + 3600
@@ -51,6 +61,13 @@ def db_engine(db_uri: str) -> Engine:
     return get_or_create_engine(db_uri)
 
 
+@pytest.fixture
+def restored_engine(db_engine: Engine) -> Iterator[Engine]:
+    """The same database, returned to head once the test has moved its revision."""
+    yield db_engine
+    _migrate_on_one_connection(db_engine, "head")
+
+
 def test_table_shape(db_engine: Engine) -> None:
     """Columns, primary key, purge index and no foreign keys."""
     inspector = sa.inspect(db_engine)
@@ -59,7 +76,7 @@ def test_table_shape(db_engine: Engine) -> None:
     assert not any(c["nullable"] for c in columns.values())
     assert inspector.get_pk_constraint(_TABLE)["constrained_columns"] == ["workspace_id", "sid"]
     indexes = {i["name"]: i["column_names"] for i in inspector.get_indexes(_TABLE)}
-    assert indexes["ix_browser_session_revocations_expires_at"] == [
+    assert indexes[_EXPIRY_INDEX] == [
         "workspace_id",
         "expires_at",
         "sid",
@@ -115,8 +132,72 @@ def test_downgrade_drops_table(tmp_path: Path) -> None:
         assert _TABLE not in sa.inspect(engine).get_table_names()
         with engine.begin() as conn:
             config.attributes["connection"] = conn
-            command.upgrade(config, "78e50b68412e")
+            command.upgrade(config, _REVISION)
         assert _TABLE in sa.inspect(engine).get_table_names()
     finally:
         engine.dispose()
         clear_engine_cache()
+
+
+def _lose_stamp(engine: Engine, revision: str) -> None:
+    """Leave the schema as it is and set the revision, as when the stamp was not saved."""
+    with engine.begin() as conn:
+        conn.execute(sa.text("UPDATE alembic_version SET version_num = :rev"), {"rev": revision})
+
+
+def _recorded_sids(engine: Engine) -> list[str]:
+    with engine.connect() as conn:
+        return list(conn.execute(sa.text(f"SELECT sid FROM {_TABLE}")).scalars())
+
+
+@pytest.mark.parametrize("committed", ["table", "table-and-index"])
+def test_upgrade_resumes_after_unstamped_ddl(restored_engine: Engine, committed: str) -> None:
+    """A rerun keeps the table and its rows, and builds the index if that is missing."""
+    engine = restored_engine
+    with engine.begin() as conn:
+        conn.execute(
+            sa.text(
+                f"INSERT INTO {_TABLE} (workspace_id, sid, user_id, revoked_at, expires_at) "
+                "VALUES (0, 'sid-a', 'alice', 1, 2)"
+            )
+        )
+    if committed == "table":
+        (expiry_index,) = SqlBrowserSessionRevocation.__table__.indexes
+        with engine.connect() as conn:
+            if is_cockroachdb(engine.dialect.name):
+                _prepare_crdb_schema_transaction(conn, _crdb_server_version(engine))
+            expiry_index.drop(conn)
+            conn.commit()
+        assert not sa.inspect(engine).has_index(_TABLE, _EXPIRY_INDEX)
+    _lose_stamp(engine, _PREVIOUS_HEAD)
+
+    _migrate_on_one_connection(engine, _REVISION)
+
+    assert _get_current_db_revision(engine) == _REVISION
+    assert sa.inspect(engine).has_index(_TABLE, _EXPIRY_INDEX)
+    assert _recorded_sids(engine) == ["sid-a"]
+
+
+def test_both_directions_retry_after_a_failed_or_lost_stamp(
+    restored_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Whether or not the DDL outlived the failed run, running it again finishes it."""
+    engine = restored_engine
+
+    def fail_stamp(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("version stamp interrupted")
+
+    for start, target, downgrade in (
+        (_REVISION, _PREVIOUS_HEAD, True),
+        (_PREVIOUS_HEAD, _REVISION, False),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(HeadMaintainer, "update_to_step", fail_stamp)
+            with pytest.raises(RuntimeError, match="version stamp interrupted"):
+                _migrate_on_one_connection(engine, target, downgrade=downgrade)
+        assert _get_current_db_revision(engine) == start
+        _migrate_on_one_connection(engine, target, downgrade=downgrade)
+        _lose_stamp(engine, start)
+        _migrate_on_one_connection(engine, target, downgrade=downgrade)
+        assert _get_current_db_revision(engine) == target
+        assert sa.inspect(engine).has_table(_TABLE) is not downgrade

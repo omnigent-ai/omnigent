@@ -14,6 +14,9 @@ keys, and no SQL ``DEFAULT`` values: the application supplies every column.
 The epoch-second columns are 64-bit, since ``expires_at`` follows an
 operator-configurable session lifetime and can pass the 32-bit limit.
 
+DDL can commit before the revision stamp, so the upgrade creates only what is
+missing and the downgrade drops only what is there; either can be retried.
+
 Deployment: purely additive. Nothing reads or writes the table until an
 application release that records logouts ships, so this revision can be
 applied, and rolled back, on its own. Apply it before that release; the
@@ -40,30 +43,33 @@ down_revision: str | None = "c41f7a92d5b6"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
+_TABLE = "browser_session_revocations"
+_EXPIRY_INDEX = "ix_browser_session_revocations_expires_at"
+
 
 def upgrade() -> None:
-    """Create the ``browser_session_revocations`` table."""
-    op.create_table(
-        "browser_session_revocations",
-        sa.Column("workspace_id", sa.BigInteger(), nullable=False),
-        sa.Column("sid", sa.String(64), nullable=False),
-        sa.Column("user_id", sa.String(128), nullable=False),
-        sa.Column("revoked_at", sa.BigInteger(), nullable=False),
-        sa.Column("expires_at", sa.BigInteger(), nullable=False),
-        sa.PrimaryKeyConstraint("workspace_id", "sid"),
-    )
-    op.create_index(
-        "ix_browser_session_revocations_expires_at",
-        "browser_session_revocations",
-        ["workspace_id", "expires_at", "sid"],
-        unique=False,
-    )
+    """Create the ``browser_session_revocations`` table and its expiry index."""
+    if not sa.inspect(op.get_bind()).has_table(_TABLE):
+        op.create_table(
+            _TABLE,
+            sa.Column("workspace_id", sa.BigInteger(), nullable=False),
+            sa.Column("sid", sa.String(64), nullable=False),
+            sa.Column("user_id", sa.String(128), nullable=False),
+            sa.Column("revoked_at", sa.BigInteger(), nullable=False),
+            sa.Column("expires_at", sa.BigInteger(), nullable=False),
+            sa.PrimaryKeyConstraint("workspace_id", "sid"),
+        )
+    # Checked on its own: MySQL commits the table before the index is built.
+    if not sa.inspect(op.get_bind()).has_index(_TABLE, _EXPIRY_INDEX):
+        op.create_index(
+            _EXPIRY_INDEX,
+            _TABLE,
+            ["workspace_id", "expires_at", "sid"],
+            unique=False,
+        )
 
 
 def downgrade() -> None:
-    """Drop the ``browser_session_revocations`` table."""
-    op.drop_index(
-        "ix_browser_session_revocations_expires_at",
-        table_name="browser_session_revocations",
-    )
-    op.drop_table("browser_session_revocations")
+    """Drop the ``browser_session_revocations`` table, and its index with it."""
+    if sa.inspect(op.get_bind()).has_table(_TABLE):
+        op.drop_table(_TABLE)
