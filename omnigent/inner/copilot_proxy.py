@@ -284,7 +284,9 @@ class _CopilotRequestHandler(BaseHTTPRequestHandler):
             payload = json.loads(body)
             model = payload["model"]
         except (ValueError, KeyError, TypeError):
-            self._send_error(400, "invalid_request_error", "Request body must be JSON with a model")
+            self._send_error(
+                400, "invalid_request_error", "Request body must be JSON with a model"
+            )
             return
         payload["model"] = to_copilot_model_id(str(model))
         extra = {"anthropic-version": self.headers.get("anthropic-version", "2023-06-01")}
@@ -313,7 +315,9 @@ class _CopilotRequestHandler(BaseHTTPRequestHandler):
             self.owner.api_base(token) + path, data=body, headers=headers, method=method
         )
         try:
-            response: HTTPResponse = urllib.request.urlopen(request, timeout=_UPSTREAM_TIMEOUT_SECONDS)
+            response: HTTPResponse = urllib.request.urlopen(
+                request, timeout=_UPSTREAM_TIMEOUT_SECONDS
+            )
         except urllib.error.HTTPError as exc:
             logger.warning("Copilot returned %s for %s", exc.code, path)
             response = exc  # type: ignore[assignment]  # HTTPError is a readable response

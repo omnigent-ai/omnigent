@@ -56,6 +56,7 @@ from typing import Literal
 from omnigent.cli_invocation import cli_invocation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_aliases import canonicalize_harness
+from omnigent.models.model_fallbacks import COPILOT_DEFAULT_MODELS
 from omnigent.util.env_credentials import (
     _ENV_REF_RE,
     env_names_with_omnigent_prefix,
@@ -1182,7 +1183,9 @@ def load_providers(config: dict[str, object]) -> dict[str, ProviderEntry]:
 
 
 COPILOT_KIND = "copilot"
-_COPILOT_DEFAULT_MODELS = {ANTHROPIC_FAMILY: "claude-sonnet-5", OPENAI_FAMILY: "gpt-5.3-codex"}
+_COPILOT_DEFAULT_MODELS = dict(
+    zip((ANTHROPIC_FAMILY, OPENAI_FAMILY), COPILOT_DEFAULT_MODELS.model_ids, strict=True)
+)
 
 
 def _copilot_provider_as_gateway(name: str, raw: dict[str, object]) -> dict[str, object]:
