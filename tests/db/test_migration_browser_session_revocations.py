@@ -10,7 +10,9 @@ but never over a table or index of another definition.
 from __future__ import annotations
 
 from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
+from typing import cast
 
 import pytest
 import sqlalchemy as sa
@@ -32,6 +34,7 @@ from omnigent.db.utils import (
 )
 from tests.db.test_migration_scheduled_tasks import _migrate_on_one_connection
 
+_MODEL = cast(sa.Table, SqlBrowserSessionRevocation.__table__)
 _TABLE = "browser_session_revocations"
 _EXPIRY_INDEX = "ix_browser_session_revocations_expires_at"
 _REVISION = "78e50b68412e"
@@ -130,7 +133,7 @@ def test_sqlite_checks_match_the_model_and_bound_every_column(tmp_path: Path) ->
         "VALUES (:workspace_id, :sid, :user_id, :revoked_at, :expires_at)"
     )
     try:
-        SqlBrowserSessionRevocation.__table__.create(from_model)
+        _MODEL.create(from_model)
         migrated_checks, model_checks = (
             {check["name"]: check["sqltext"] for check in inspector.get_check_constraints(_TABLE)}
             for inspector in (sa.inspect(migrated), sa.inspect(from_model))
@@ -175,6 +178,16 @@ def test_downgrade_drops_table(tmp_path: Path) -> None:
         clear_engine_cache()
 
 
+@contextmanager
+def _schema_change(engine: Engine) -> Iterator[sa.Connection]:
+    """A transaction for one schema change, at the isolation CockroachDB requires."""
+    with engine.connect() as conn:
+        if is_cockroachdb(engine.dialect.name):
+            _prepare_crdb_schema_transaction(conn, _crdb_server_version(engine))
+        yield conn
+        conn.commit()
+
+
 def _lose_stamp(engine: Engine, revision: str) -> None:
     """Leave the schema as it is and set the revision, as when the stamp was not saved."""
     with engine.begin() as conn:
@@ -198,12 +211,9 @@ def test_upgrade_resumes_after_unstamped_ddl(restored_engine: Engine, committed:
             )
         )
     if committed == "table":
-        (expiry_index,) = SqlBrowserSessionRevocation.__table__.indexes
-        with engine.connect() as conn:
-            if is_cockroachdb(engine.dialect.name):
-                _prepare_crdb_schema_transaction(conn, _crdb_server_version(engine))
+        (expiry_index,) = _MODEL.indexes
+        with _schema_change(engine) as conn:
             expiry_index.drop(conn)
-            conn.commit()
         assert not sa.inspect(engine).has_index(_TABLE, _EXPIRY_INDEX)
     _lose_stamp(engine, _PREVIOUS_HEAD)
 
@@ -275,7 +285,7 @@ def test_upgrade_refuses_a_table_of_another_definition(
     """A same-named table that could not hold logouts is reported, not stamped or changed."""
     engine = restored_engine
     _migrate_on_one_connection(engine, _PREVIOUS_HEAD, downgrade=True)
-    with engine.begin() as conn:
+    with _schema_change(engine) as conn:
         conn.execute(sa.text(f"CREATE TABLE {_TABLE} ({body})"))
     try:
         before = [str(column) for column in sa.inspect(engine).get_columns(_TABLE)]
@@ -286,7 +296,7 @@ def test_upgrade_refuses_a_table_of_another_definition(
         assert [str(column) for column in sa.inspect(engine).get_columns(_TABLE)] == before
         assert not sa.inspect(engine).has_index(_TABLE, _EXPIRY_INDEX)
     finally:
-        with engine.begin() as conn:
+        with _schema_change(engine) as conn:
             conn.execute(sa.text(f"DROP TABLE {_TABLE}"))
 
 
@@ -296,13 +306,13 @@ def test_upgrade_accepts_a_matching_table_only_with_its_sqlite_checks(
     """The right columns are enough, except on SQLite, where only the CHECKs bound them."""
     engine = restored_engine
     _migrate_on_one_connection(engine, _PREVIOUS_HEAD, downgrade=True)
-    with engine.begin() as conn:
+    with _schema_change(engine) as conn:
         conn.execute(sa.text(f"CREATE TABLE {_TABLE} ({_columns()}{_KEY})"))
     if engine.dialect.name == "sqlite":
         with pytest.raises(RuntimeError, match=f"^Existing {_TABLE} checks is"):
             _migrate_on_one_connection(engine, _REVISION)
         assert _get_current_db_revision(engine) == _PREVIOUS_HEAD
-        with engine.begin() as conn:
+        with _schema_change(engine) as conn:
             conn.execute(sa.text(f"DROP TABLE {_TABLE}"))
     else:
         _migrate_on_one_connection(engine, _REVISION)
@@ -310,33 +320,29 @@ def test_upgrade_accepts_a_matching_table_only_with_its_sqlite_checks(
 
 
 @pytest.mark.parametrize(
-    ("columns", "unique"),
-    [(["sid"], False), (["expires_at", "workspace_id", "sid"], False), (None, True)],
-    ids=["other-columns", "other-order", "unique"],
+    "index",
+    [
+        pytest.param("INDEX {} ON {} (sid)", id="other-columns"),
+        pytest.param("INDEX {} ON {} (expires_at, workspace_id, sid)", id="other-order"),
+        pytest.param("UNIQUE INDEX {} ON {} (workspace_id, expires_at, sid)", id="unique"),
+    ],
 )
 def test_upgrade_refuses_an_index_of_another_definition(
-    restored_engine: Engine, columns: list[str] | None, unique: bool
+    restored_engine: Engine, index: str
 ) -> None:
-    """An expiry index the purge could not use is reported, and the right one then accepted."""
+    """An expiry index the purge was not designed for is reported, not stamped."""
     engine = restored_engine
-    (expiry_index,) = SqlBrowserSessionRevocation.__table__.indexes
-    table = sa.Table(_TABLE, sa.MetaData(), autoload_with=engine)
-    names = columns or [column.name for column in expiry_index.columns]
-
-    def replace_index(index: sa.Index) -> None:
-        with engine.connect() as conn:
-            if is_cockroachdb(engine.dialect.name):
-                _prepare_crdb_schema_transaction(conn, _crdb_server_version(engine))
-            expiry_index.drop(conn)
-            index.create(conn)
-            conn.commit()
-
-    table.indexes.clear()
-    replace_index(sa.Index(_EXPIRY_INDEX, *(table.c[name] for name in names), unique=unique))
+    _migrate_on_one_connection(engine, _PREVIOUS_HEAD, downgrade=True)
+    with _schema_change(engine) as conn:
+        # The table as the model creates it, with only the index below.
+        conn.execute(sa.schema.CreateTable(_MODEL))
+    with _schema_change(engine) as conn:
+        conn.execute(sa.text(f"CREATE {index.format(_EXPIRY_INDEX, _TABLE)}"))
     try:
-        _lose_stamp(engine, _PREVIOUS_HEAD)
         with pytest.raises(RuntimeError, match=f"^Existing {_EXPIRY_INDEX} is"):
             _migrate_on_one_connection(engine, _REVISION)
         assert _get_current_db_revision(engine) == _PREVIOUS_HEAD
     finally:
-        replace_index(expiry_index)
+        # The fixture's upgrade creates both again.
+        with _schema_change(engine) as conn:
+            conn.execute(sa.text(f"DROP TABLE {_TABLE}"))

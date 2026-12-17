@@ -74,17 +74,30 @@ def _validate_table() -> None:
     """Fail unless the existing table is the one this revision creates."""
     bind = op.get_bind()
     inspector = sa.inspect(bind)
-    # CockroachDB reflects its 64-bit INT8 columns as INTEGER.
-    bigint = (sa.INTEGER, sa.BIGINT) if bind.dialect.name == "cockroachdb" else sa.BIGINT
+    stored_types: dict[str, str] = {}
+    if bind.dialect.name == "cockroachdb":
+        # The dialect reflects every integer width as INTEGER, so read the stored type.
+        stored_types = {
+            row.column_name: row.data_type
+            for row in bind.execute(
+                sa.text(
+                    "SELECT column_name, data_type FROM information_schema.columns "
+                    "WHERE table_schema = current_schema() AND table_name = :table"
+                ),
+                {"table": _TABLE},
+            )
+        }
 
     def definition(column: ReflectedColumn) -> tuple[object, ...]:
         kind = column["type"]
+        if isinstance(kind, sa.VARCHAR):
+            type_sql = f"VARCHAR({kind.length})"
+        elif isinstance(kind, sa.BIGINT):
+            type_sql = "BIGINT"
+        else:
+            type_sql = stored_types.get(column["name"], str(kind)).upper()
         return (
-            "BIGINT"
-            if isinstance(kind, bigint)
-            else f"VARCHAR({kind.length})"
-            if isinstance(kind, sa.VARCHAR)
-            else str(kind),
+            type_sql,
             "NULL" if column["nullable"] else "NOT NULL",
             column["default"] or column.get("computed") or column.get("identity"),
         )
