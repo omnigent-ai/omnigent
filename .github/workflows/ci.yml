@@ -444,7 +444,7 @@ jobs:
   # Cover the minimum supported version and the recommended v25.2 release.
   # The full version matrix runs locally via `just crdb-test`.
   stores-cockroachdb:
-    name: Pytest (stores-crdb-${{ matrix.crdb_version }})
+    name: Pytest (stores-crdb-${{ matrix.crdb_version }}${{ matrix.suffix }})
     needs: scope
     if: ${{ !github.event.pull_request.draft && needs.scope.outputs.database == 'true' }}
     runs-on: ubuntu-24.04
@@ -459,6 +459,13 @@ jobs:
           - crdb_version: "25.2.10"
             crdb_service: crdb-25-2-10
             crdb_port: 26325
+            markexpr: "not databricks and not crdb_schema_ddl"
+          - crdb_version: "25.2.10"
+            crdb_service: crdb-25-2-10
+            crdb_port: 26325
+            suffix: "-ddl"
+            markexpr: "not databricks and crdb_schema_ddl"
+            workers: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
@@ -484,16 +491,16 @@ jobs:
           OMNIGENT_TEST_CRDB_VERSION: ${{ matrix.crdb_version }}
         run: |
           uv run pytest tests/stores tests/db \
-            -m "not databricks" \
-            -n 4 \
+            -m "${{ matrix.markexpr || 'not databricks' }}" \
+            -n ${{ matrix.workers || '4' }} \
             --dist=loadfile \
             --timeout=300 \
             --durations=30 \
-            --junitxml=artifacts/pytest-stores-crdb-${{ matrix.crdb_version }}.xml
+            --junitxml=artifacts/pytest-stores-crdb-${{ matrix.crdb_version }}${{ matrix.suffix }}.xml
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: pytest-stores-crdb-${{ matrix.crdb_version }}-${{ github.run_id }}
+          name: pytest-stores-crdb-${{ matrix.crdb_version }}${{ matrix.suffix }}-${{ github.run_id }}
           path: artifacts/
           retention-days: 14
 
