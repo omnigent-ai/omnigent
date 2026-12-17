@@ -732,6 +732,15 @@ def _parse_executor_spec(
         system_prompt_mode = data.get("system_prompt_mode")
         if "system_prompt_mode" in data and system_prompt_mode not in ("append", "replace"):
             raise ValueError("executor.system_prompt_mode must be 'append' or 'replace'")
+        allowed_harnesses = data.get("allowed_harnesses")
+        if "allowed_harnesses" in data and not (
+            isinstance(allowed_harnesses, list)
+            and all(isinstance(entry, str) for entry in allowed_harnesses)
+        ):
+            raise ValueError("executor.allowed_harnesses must be a list of harness names")
+        inherit_parent_harness = data.get("inherit_parent_harness")
+        if "inherit_parent_harness" in data and not isinstance(inherit_parent_harness, bool):
+            raise ValueError("executor.inherit_parent_harness must be a boolean")
         return ExecutorSpec(
             model=data.get("model"),
             harness=data.get("harness"),
@@ -739,6 +748,8 @@ def _parse_executor_spec(
             auth=auth,
             context_files=context_files,
             system_prompt_mode=system_prompt_mode,
+            allowed_harnesses=allowed_harnesses,
+            inherit_parent_harness=inherit_parent_harness,
         )
     return None
 

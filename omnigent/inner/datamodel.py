@@ -355,6 +355,10 @@ class ExecutorSpec:
         re-reading raw YAML.
     :param context_files: Pi context-file discovery override. None uses Pi's default.
     :param system_prompt_mode: Pi prompt delivery: append (default) or replace its base prompt.
+    :param allowed_harnesses: Harnesses a session may run instead of ``harness``,
+        e.g. ``["genie", "codex"]``. ``None`` declares no alternatives.
+    :param inherit_parent_harness: Whether a sub-agent runs its parent's harness
+        when that harness is in ``allowed_harnesses``.
     """
 
     model: str | None = None
@@ -363,6 +367,8 @@ class ExecutorSpec:
     auth: object | None = None  # ApiKeyAuth | DatabricksAuth | None
     context_files: bool | None = None
     system_prompt_mode: str | None = None
+    allowed_harnesses: list[str] | None = None
+    inherit_parent_harness: bool | None = None
 
 
 # ---------------------------------------------------------------------------

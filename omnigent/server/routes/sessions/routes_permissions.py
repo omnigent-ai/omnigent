@@ -18,6 +18,7 @@ from omnigent.entities import (
     Agent,
 )
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.models.model_catalog import spec_allowed_harnesses
 from omnigent.native.native_coding_agents import native_coding_agent_for_agent_name
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
@@ -438,6 +439,7 @@ def _to_agent_object(
     # Harness/kind for the UI; None until the spec loads (mirrors the
     # GET /v1/agents catalog so both endpoints report it consistently).
     harness: str | None = None
+    allowed_harnesses: list[str] | None = None
     # Prefer the stored entity's description; fall back to the spec's
     # top-level description when the stored value is unset (single-file
     # YAML agents don't persist it at registration today). Lets the
@@ -449,6 +451,7 @@ def _to_agent_object(
                 agent.id, agent.bundle_location, expand_env=agent.operator_authored
             )
             harness = loaded.spec.executor.harness_kind
+            allowed_harnesses = list(spec_allowed_harnesses(loaded.spec)) or None
             if description is None:
                 description = loaded.spec.description
             # Declared terminal names, in spec order — the Web UI
@@ -518,5 +521,6 @@ def _to_agent_object(
         policies=policies,
         skills=skills,
         terminals=terminals,
+        allowed_harnesses=allowed_harnesses,
         loads_user_settings=loads_user_settings,
     )

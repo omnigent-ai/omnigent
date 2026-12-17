@@ -193,6 +193,13 @@ def validate_omnigent_executor(
             result.add(
                 "executor.config.context_files", "only supported with harness 'pi' or 'pi-native'"
             )
+    allowed_harnesses = spec.executor.config.get("allowed_harnesses", [])
+    if not isinstance(allowed_harnesses, list) or not all(
+        isinstance(entry, str) for entry in allowed_harnesses
+    ):
+        result.add("executor.config.allowed_harnesses", "must be a list of harness names")
+    if not isinstance(spec.executor.config.get("inherit_parent_harness", False), bool):
+        result.add("executor.config.inherit_parent_harness", "must be a boolean")
     if "system_prompt_mode" in spec.executor.config:
         if spec.executor.config["system_prompt_mode"] not in ("append", "replace"):
             result.add("executor.config.system_prompt_mode", "must be 'append' or 'replace'")

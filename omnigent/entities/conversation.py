@@ -208,13 +208,13 @@ class Conversation:
         first turn, so a later switch would orphan the running
         process. Only valid for ``executor.type: omnigent`` agents;
         the create route validates against ``OMNIGENT_HARNESSES``.
-        Sub-agent sessions never *inherit* the parent brain's override,
-        so e.g. polly's workers keep their declared harnesses when the
-        brain is overridden. A sub-agent session MAY, however, carry its
-        own create-time override when ``sys_session_send`` supplied an
-        allowlisted ``args.harness`` (gated by the sub-agent spec's
-        ``executor.config.allowed_harnesses``); that value is set on the
-        child's own row, not inherited.
+        Sub-agent sessions keep their declared harnesses by default, so
+        e.g. polly's workers are unaffected when the brain is overridden.
+        A sub-agent session MAY carry its own create-time override when
+        ``sys_session_send`` supplied an allowlisted ``args.harness``, or
+        when its spec sets ``executor.config.inherit_parent_harness`` and
+        its ``allowed_harnesses`` includes the parent's harness. Either
+        value is set on the child's own row.
     :param share_workspace_files: Whether the owner opted into letting
         people with *view* (read-only) access browse the session's
         workspace files — the Files/Changes/GitHub-diff surfaces and the

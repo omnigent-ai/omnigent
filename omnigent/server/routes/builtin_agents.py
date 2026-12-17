@@ -35,6 +35,7 @@ from omnigent.db.utils import builtin_agent_id, installed_agent_id
 from omnigent.entities import Agent
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.inner._subprocess_lifecycle import to_thread_joined
+from omnigent.models.model_catalog import spec_allowed_harnesses
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.agent_config import agent_config_object, edit_agent_bundle
 from omnigent.server.auth import AuthProvider
@@ -110,6 +111,7 @@ def _to_agent_object(
     skills: list[SkillSummary] = []
     terminals: list[str] = []
     harness: str | None = None
+    allowed_harnesses: list[str] | None = None
     loads_user_settings = True
     # Prefer the stored entity's description; fall back to the spec's
     # top-level description when the stored value is unset (single-file
@@ -146,6 +148,7 @@ def _to_agent_object(
         # when the bundle can't be loaded (the except below).
         harness = loaded.spec.executor.harness_kind
         loads_user_settings = loaded.spec.loads_user_settings
+        allowed_harnesses = list(spec_allowed_harnesses(loaded.spec)) or None
     except Exception:  # spec load failure must not break the list
         _logger.debug(
             "Failed to load spec for agent %s; mcp_servers/skills will be empty",
@@ -171,6 +174,7 @@ def _to_agent_object(
         # by a same-named ``omnigent run`` upload, but lets a newer
         # upload supersede the latter.
         builtin=agent.session_id is None and agent.id == builtin_agent_id(agent.name),
+        allowed_harnesses=allowed_harnesses,
     )
 
 

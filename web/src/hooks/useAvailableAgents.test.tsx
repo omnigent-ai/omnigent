@@ -352,6 +352,7 @@ describe("useAvailableAgents", () => {
             name: "debby",
             description: "A two-headed brainstorming partner.",
             harness: "claude-sdk",
+            allowed_harnesses: ["codex"],
           },
           {
             id: "ag_yaml",
@@ -436,6 +437,7 @@ describe("useAvailableAgents", () => {
         display_name: "Debby",
         description: "A two-headed brainstorming partner.",
         harness: "claude-sdk",
+        allowed_harnesses: ["codex"],
         skills: [],
       },
       {
@@ -1045,6 +1047,7 @@ describe("prefetchAvailableAgentDetails", () => {
         name: "doc-writer",
         description: "Documentation specialist",
         harness: "claude-sdk",
+        allowed_harnesses: ["genie", "codex"],
         skills: [{ name: "humanizer", description: "Remove AI writing patterns" }],
       }),
     );
@@ -1058,6 +1061,7 @@ describe("prefetchAvailableAgentDetails", () => {
         display_name: "Doc-writer",
         description: "Documentation specialist",
         harness: "claude-sdk",
+        allowed_harnesses: ["genie", "codex"],
         sessionId: "conv_3",
         skills: [{ name: "humanizer", description: "Remove AI writing patterns" }],
       },

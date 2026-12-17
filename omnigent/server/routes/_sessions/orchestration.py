@@ -14777,14 +14777,21 @@ async def _create_session_from_existing_agent(
         # terminal. The auto marker is stamped as a label below instead.
         harness_override = None
     elif _force_auto_for_child or _spec_auto_brain or body.harness_override == "auto":
-        await asyncio.to_thread(_validated_harness_override_executor_type, agent)
+        await asyncio.to_thread(
+            _validated_harness_override_executor_type,
+            agent,
+            requested_by_top_level=body.harness_override == "auto" and not body.sub_agent_name,
+        )
         harness_override = "auto"
         # Ignore any orchestrator-supplied model; routing picks it. (The spec
         # opt-in never reaches here with a client model, so none is dropped.)
         model_override = None
     else:
         harness_override = await asyncio.to_thread(
-            _validated_harness_override, body.harness_override, agent
+            _validated_harness_override,
+            body.harness_override,
+            agent,
+            sub_agent_name=body.sub_agent_name,
         )
 
     inference_snapshot = None

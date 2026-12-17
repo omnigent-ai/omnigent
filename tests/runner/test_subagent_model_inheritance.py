@@ -29,15 +29,20 @@ def _spec_with_worker(
     harness: str,
     *,
     worker_model: str | None = None,
+    worker_config: dict[str, Any] | None = None,
 ) -> SimpleNamespace:
     """
     Build a parent-spec stub declaring one ``worker`` sub-agent.
 
     :param harness: The sub-agent's declared harness, e.g. ``"claude-sdk"``.
     :param worker_model: Optional ``executor.model`` pin on the worker spec.
+    :param worker_config: Extra ``executor.config`` keys for the worker, e.g.
+        ``{"allowed_harnesses": ["codex"]}``.
     :returns: A structural parent-spec stub for ``execute_tool``.
     """
-    executor = SimpleNamespace(type="omnigent", config={"harness": harness})
+    executor = SimpleNamespace(
+        type="omnigent", config={"harness": harness, **(worker_config or {})}
+    )
     if worker_model is not None:
         executor.model = worker_model
     return SimpleNamespace(sub_agents=[SimpleNamespace(name="worker", executor=executor)])
@@ -63,6 +68,7 @@ async def _dispatch_without_model(
     conv_id: str,
     parent_snapshot: dict[str, Any] | None,
     explicit_model: str | None = None,
+    explicit_harness: str | None = None,
 ) -> list[dict[str, Any]]:
     """
     Drive one fresh-create ``sys_session_send`` and capture create bodies.
@@ -73,6 +79,7 @@ async def _dispatch_without_model(
     :param parent_snapshot: JSON the mock server returns for
         ``GET /v1/sessions/{conv_id}``; ``None`` serves a 404.
     :param explicit_model: Optional ``args.model`` for the dispatch.
+    :param explicit_harness: Optional ``args.harness`` for the dispatch.
     :returns: The captured ``POST /v1/sessions`` bodies.
     """
     from omnigent.runner import app as runner_app
@@ -107,6 +114,8 @@ async def _dispatch_without_model(
     args: dict[str, Any] = {"input": "do the task"}
     if explicit_model is not None:
         args["model"] = explicit_model
+    if explicit_harness is not None:
+        args["harness"] = explicit_harness
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(_server_handler),
         base_url="http://server",
@@ -346,6 +355,31 @@ async def test_child_of_different_parent_harness_skips(
         },
     )
     assert "model_override" not in bodies[0]
+
+
+@pytest.mark.asyncio
+async def test_child_inheriting_parent_harness_also_inherits_its_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A worker declared on pi that inherits the parent's Claude SDK takes its model too."""
+    _stub_worker_launchable(monkeypatch)
+    bodies = await _dispatch_without_model(
+        monkeypatch,
+        agent_spec=_spec_with_worker(
+            "pi",
+            worker_config={"allowed_harnesses": ["claude-sdk"], "inherit_parent_harness": True},
+        ),
+        conv_id="conv_parent_inherited_harness_model",
+        parent_snapshot={
+            "id": "conv_parent_inherited_harness_model",
+            "agent_id": "ag_parent",
+            "harness": "claude-sdk",
+            "model_override": "databricks-claude-sonnet-4-6",
+            "llm_model": None,
+        },
+    )
+    assert bodies[0]["harness_override"] == "claude-sdk"
+    assert bodies[0]["model_override"] == "databricks-claude-sonnet-4-6"
 
 
 @pytest.mark.asyncio

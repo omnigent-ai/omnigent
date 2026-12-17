@@ -39,6 +39,38 @@ export function readLastHarness(agentId: string | null | undefined): string | nu
   return readMap()[agentId] ?? null;
 }
 
+/** The part of an agent that limits which brain harnesses a session may pick. */
+export interface HarnessAllowlistAgent {
+  harness: string | null;
+  allowed_harnesses?: readonly string[];
+}
+
+/**
+ * Whether `harness` is a pick `agent` allows: its declared harness, or one in
+ * its `allowed_harnesses`. An agent without that list allows every harness.
+ * A bare `acp` entry admits every `acp:<name>` agent, matching the server.
+ */
+export function agentAllowsHarness(
+  agent: HarnessAllowlistAgent | undefined,
+  harness: string,
+): boolean {
+  const allowed = agent?.allowed_harnesses;
+  if (!allowed?.length) return true;
+  if (harness === agent?.harness || allowed.includes(harness)) return true;
+  return harness.startsWith("acp:") && allowed.includes("acp");
+}
+
+/**
+ * The harness override `agent` would launch with. A pick the agent doesn't
+ * allow, such as one remembered before its spec changed, reads as `null`.
+ */
+export function allowedHarnessPick(
+  agent: HarnessAllowlistAgent | undefined,
+  harness: string | null,
+): string | null {
+  return harness !== null && agentAllowsHarness(agent, harness) ? harness : null;
+}
+
 /**
  * Persist `harness` as the user's last brain-harness pick for `agentId`.
  * Pass `null` to clear the override (the agent will use its spec default).

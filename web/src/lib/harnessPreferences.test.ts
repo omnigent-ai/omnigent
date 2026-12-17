@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { HarnessReadiness } from "./harnessSetup";
 import {
+  allowedHarnessPick,
   readLastHarness,
   resolveHarnessPreference,
   type HarnessPreferenceCandidate,
@@ -14,6 +15,25 @@ afterEach(() => {
 });
 
 describe("harnessPreferences", () => {
+  it("keeps a pick only when the agent's allowlist permits it", () => {
+    const agent = { harness: "claude-sdk", allowed_harnesses: ["genie", "codex"] };
+    expect(allowedHarnessPick(agent, "genie")).toBe("genie");
+    expect(allowedHarnessPick(agent, "claude-sdk")).toBe("claude-sdk");
+    expect(allowedHarnessPick(agent, "pi")).toBeNull();
+    expect(allowedHarnessPick(agent, "auto")).toBeNull();
+    expect(allowedHarnessPick({ harness: "claude-sdk" }, "pi")).toBe("pi");
+    expect(allowedHarnessPick(agent, null)).toBeNull();
+  });
+
+  it("keeps an ACP agent's full id when its allowlist names it or bare acp", () => {
+    const anyAcp = { harness: "claude-sdk", allowed_harnesses: ["acp"] };
+    expect(allowedHarnessPick(anyAcp, "acp:example")).toBe("acp:example");
+    const oneAcp = { harness: "claude-sdk", allowed_harnesses: ["acp:example"] };
+    expect(allowedHarnessPick(oneAcp, "acp:example")).toBe("acp:example");
+    expect(allowedHarnessPick(oneAcp, "acp:other")).toBeNull();
+    expect(allowedHarnessPick(oneAcp, "acp")).toBeNull();
+  });
+
   it("returns null when nothing is stored", () => {
     expect(readLastHarness("ag_polly")).toBeNull();
   });

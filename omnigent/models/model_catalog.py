@@ -87,6 +87,8 @@ from omnigent.runtime.credentials.databricks import resolve_databricks_workspace
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from omnigent.onboarding.providers import ModelInfo
     from omnigent.spec.types import AgentSpec
 
@@ -583,6 +585,83 @@ def spec_harness(spec: object) -> str | None:
         return harness
     executor_type = getattr(executor, "type", None)
     return executor_type if isinstance(executor_type, str) and executor_type else None
+
+
+#: ``executor.config`` key listing the harnesses a (sub-)agent may run on.
+ALLOWED_HARNESSES_CONFIG_KEY = "allowed_harnesses"
+#: ``executor.config`` key by which a sub-agent opts into its parent's harness.
+INHERIT_PARENT_HARNESS_CONFIG_KEY = "inherit_parent_harness"
+
+
+def _spec_executor_config_value(spec: object, key: str) -> object:
+    executor = getattr(spec, "executor", None)
+    config = getattr(executor, "config", None)
+    if isinstance(config, dict):
+        return config.get(key)
+    return getattr(config, key, None) if config is not None else None
+
+
+def spec_allowed_harnesses(spec: object) -> tuple[str, ...]:
+    """Return the canonical harnesses a spec's ``executor.config.allowed_harnesses`` lists.
+
+    Aliases are canonicalized so ``"claude"`` matches ``"claude-sdk"``, while an
+    ``acp:<name>`` entry keeps its name; order follows the spec and duplicates
+    are dropped. Malformed values read as an empty list, which means the spec
+    declares no allowlist. Match selections with :func:`harness_allowlisted`.
+
+    :param spec: An :class:`AgentSpec` (or structural equivalent).
+    :returns: Harness ids, e.g. ``("claude-sdk", "genie", "acp:goose")``.
+    """
+    raw_allowed = _spec_executor_config_value(spec, ALLOWED_HARNESSES_CONFIG_KEY)
+    if isinstance(raw_allowed, (set, frozenset)):
+        raw_allowed = sorted(entry for entry in raw_allowed if isinstance(entry, str))
+    if not isinstance(raw_allowed, (list, tuple)):
+        return ()
+    allowed: list[str] = []
+    for entry in raw_allowed:
+        if not isinstance(entry, str) or not entry.strip():
+            continue
+        canonical = allowlist_harness_id(entry.strip())
+        if canonical not in allowed:
+            allowed.append(canonical)
+    return tuple(allowed)
+
+
+def allowlist_harness_id(harness: str) -> str:
+    """Canonicalize *harness* for an allowlist, keeping an ACP agent's name.
+
+    :param harness: A harness id or alias, e.g. ``"claude"`` or ``"acp:goose"``.
+    :returns: E.g. ``"claude-sdk"`` or ``"acp:goose"``.
+    """
+    if harness.startswith("acp:"):
+        return harness
+    return canonicalize_harness(harness) or harness
+
+
+def harness_allowlisted(selection: str, allowed: Iterable[str]) -> bool:
+    """Whether a harness selection matches an ``allowed_harnesses`` list.
+
+    A bare ``acp`` entry admits every configured ACP agent; ``acp:<name>``
+    admits only that agent.
+
+    :param selection: The requested harness, e.g. ``"codex"`` or ``"acp:goose"``.
+    :param allowed: Entries from :func:`spec_allowed_harnesses`.
+    :returns: ``True`` when an entry admits *selection*.
+    """
+    entries = set(allowed)
+    selected = allowlist_harness_id(selection)
+    if selected in entries:
+        return True
+    return selected.startswith("acp:") and "acp" in entries
+
+
+def spec_inherits_parent_harness(spec: object) -> bool:
+    """Whether a sub-agent spec sets ``executor.config.inherit_parent_harness: true``.
+
+    :param spec: A sub-agent :class:`AgentSpec` (or structural equivalent).
+    :returns: ``True`` only for an explicit boolean ``true``.
+    """
+    return _spec_executor_config_value(spec, INHERIT_PARENT_HARNESS_CONFIG_KEY) is True
 
 
 def resolve_model_provider(spec: object, harness: str | None) -> ResolvedModelProvider:

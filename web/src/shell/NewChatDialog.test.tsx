@@ -13076,6 +13076,52 @@ describe("NewChatLandingScreen bundle-agent Smart Routing", () => {
     expect(screen.getByTestId("new-chat-landing-harness-codex")).toBeTruthy();
   });
 
+  describe("with an allowed_harnesses list", () => {
+    beforeEach(() => {
+      mockAgents([
+        testAgent("ag_polly", "polly", {
+          display_name: "Polly",
+          harness: "claude-sdk",
+          allowed_harnesses: ["codex", "pi"],
+        }),
+      ]);
+      authenticatedFetchMock.mockResolvedValue({
+        ok: true,
+        json: async () => ({ id: "conv_polly" }),
+      } as unknown as Response);
+    });
+
+    it("offers only the declared and allowed harnesses", () => {
+      renderLanding({ smart_routing_enabled: true });
+      openAgentConfig("ag_polly");
+      openSelect("new-chat-landing-config-harness");
+      expect(screen.getByTestId("new-chat-landing-harness-claude-sdk")).toBeTruthy();
+      expect(screen.getByTestId("new-chat-landing-harness-codex")).toBeTruthy();
+      expect(screen.getByTestId("new-chat-landing-harness-pi")).toBeTruthy();
+      expect(screen.queryByTestId("new-chat-landing-harness-cursor")).toBeNull();
+      expect(screen.queryByTestId("new-chat-landing-harness-auto")).toBeNull();
+    });
+
+    it("sends an allowed pick as the harness override", async () => {
+      renderLanding();
+      openAgentConfig("ag_polly");
+      pickSelectOption("new-chat-landing-config-harness", "Codex");
+      saveConfig();
+      expect(screen.getByTestId("new-chat-landing-agent-select")).toHaveTextContent("PollyCodex");
+      const { body } = await submitAndReadBody();
+      expect(body.harness_override).toBe("codex");
+    });
+
+    it("launches the declared harness instead of a disallowed remembered pick", async () => {
+      localStorage.setItem(LAST_HARNESS_KEY, JSON.stringify({ ag_polly: "cursor" }));
+      localStorage.setItem(LAST_AGENT_KEY, "ag_polly");
+      renderLanding();
+      const { body } = await submitAndReadBody();
+      expect(body.agent_id).toBe("ag_polly");
+      expect(body.harness_override).toBeUndefined();
+    });
+  });
+
   // The fully-auto brain routes across the same two arms as the top-level
   // row, so it needs both on the workspace Unity Gateway — a codex pane running
   // off a personal subscription cannot run a routed pick.

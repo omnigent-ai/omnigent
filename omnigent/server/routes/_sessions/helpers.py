@@ -2607,7 +2607,9 @@ def _resolve_harness_impl(
         return None
 
 
-def _validated_harness_override(value: str | None, agent: Agent) -> str | None:
+def _validated_harness_override(
+    value: str | None, agent: Agent, *, sub_agent_name: str | None = None
+) -> str | None:
     """
     Validate + canonicalize a session-create ``harness_override``.
 
@@ -2620,9 +2622,14 @@ def _validated_harness_override(value: str | None, agent: Agent) -> str | None:
     :param value: The raw override from the request body, e.g. ``"pi"``
         or the ``"openai-agents-sdk"`` alias. ``None`` means no override.
     :param agent: The bound agent row (already fetched by the caller).
+    :param sub_agent_name: The sub-agent a child session runs, or ``None`` for a
+        top-level session. Only a top-level session is checked against the
+        agent's ``allowed_harnesses``: a child binds its parent's agent, and the
+        runner checks the sub-agent's own list before dispatch.
     :returns: The canonical id, preserving a namespaced ACP selection.
     :raises OmnigentError: ``invalid_input`` for an unknown harness, a
-        non-omnigent executor type, or an unloadable agent bundle.
+        non-omnigent executor type, an unloadable agent bundle, or a harness
+        outside the agent's ``allowed_harnesses``.
     """
     if value is None:
         return None
@@ -2665,18 +2672,59 @@ def _validated_harness_override(value: str | None, agent: Agent) -> str | None:
             f"declares executor.type {executor_type!r}",
             code=ErrorCode.INVALID_INPUT,
         )
-    return value if namespaced_acp else canonical
+    selected = value if namespaced_acp else canonical
+    if not sub_agent_name:
+        _require_agent_allows_harness(loaded.spec, agent, value, selected=selected)
+    return selected
 
 
-def _validated_harness_override_executor_type(agent: Agent) -> None:
+def _require_agent_allows_harness(
+    spec: AgentSpec, agent: Agent, value: str, *, selected: str
+) -> None:
+    """
+    Reject a top-level harness pick outside the agent's declared harness and list.
+
+    :param spec: The bound agent's loaded spec.
+    :param agent: The bound agent row, for the error message.
+    :param value: The raw requested override, e.g. ``"pi"`` or ``"auto"``.
+    :param selected: The override the session would store, e.g. ``"acp:goose"``.
+    :raises OmnigentError: ``invalid_input`` when the spec declares
+        ``allowed_harnesses`` and the pick is neither declared nor listed.
+    """
+    from omnigent.models.model_catalog import (
+        allowlist_harness_id,
+        harness_allowlisted,
+        spec_allowed_harnesses,
+    )
+
+    allowed = spec_allowed_harnesses(spec)
+    if not allowed:
+        return
+    # Only list entries are wildcards: a declared bare acp is the default ACP agent.
+    declared = allowlist_harness_id(spec.executor.harness_kind)
+    if allowlist_harness_id(selected) != declared and not harness_allowlisted(selected, allowed):
+        raise OmnigentError(
+            f"invalid harness_override: agent {agent.name!r} allows only "
+            f"{sorted({*allowed, declared})}, got {value!r}",
+            code=ErrorCode.INVALID_INPUT,
+        )
+
+
+def _validated_harness_override_executor_type(
+    agent: Agent, *, requested_by_top_level: bool = False
+) -> None:
     """Validate that *agent* is an ``executor.type: omnigent`` spec.
 
     Used by the ``"auto"`` harness path to enforce the same executor-type
     gate as :func:`_validated_harness_override` without requiring a concrete
     harness name (the real harness is resolved at first-message time).
 
+    :param agent: The bound agent row.
+    :param requested_by_top_level: The client asked a top-level session for
+        ``"auto"``, so the agent's ``allowed_harnesses`` must offer it.
     :raises OmnigentError: ``invalid_input`` when the agent is not an
-        omnigent executor type or the bundle cannot be loaded.
+        omnigent executor type, the bundle cannot be loaded, or a top-level
+        ``"auto"`` request is outside the agent's ``allowed_harnesses``.
     """
     from omnigent.runtime import get_agent_cache
     from omnigent.spec._omnigent_compat import OMNIGENT_EXECUTOR_TYPE
@@ -2699,6 +2747,8 @@ def _validated_harness_override_executor_type(agent: Agent) -> None:
             f"declares executor.type {executor_type!r}",
             code=ErrorCode.INVALID_INPUT,
         )
+    if requested_by_top_level:
+        _require_agent_allows_harness(loaded.spec, agent, "auto", selected="auto")
 
 
 #: ``executor.config`` key by which a spec hands its brain harness to Smart
