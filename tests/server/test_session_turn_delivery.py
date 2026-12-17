@@ -25,6 +25,7 @@ from omnigent.db.account_authority import account_authority_scope, current_accou
 from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.entities import MessageData, NewConversationItem
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+from omnigent.host.frames import HostHelloFrame
 from omnigent.server.accounts_store import SqlAlchemyAccountStore
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER
 from omnigent.server.feature_flags import Feature, FeatureFlags
@@ -373,6 +374,57 @@ async def _settled(
     with _input_wait(inputs, session_id, sent):
         # A stopped drain may need its five-second receipt check before it exits.
         await poll_until_async(lambda: not inputs._drains, timeout_s=DELIVERY_TIMEOUT_S)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "managed_token", [True, False], ids=["server-provisioned", "self-registered"]
+)
+async def test_a_turn_reaches_an_idle_session_whose_host_came_back_without_its_runner(
+    db_uri: str, managed_token: bool
+) -> None:
+    """A restarted host doesn't relaunch an idle session's runner, so the turn must be
+    saved and dispatched through the route that relaunches it, not left for a retry."""
+    conversations = SqlAlchemyConversationStore(db_uri)
+    host_id = "e" * 32
+    session = conversations.create_conversation(
+        agent_id=uuid.uuid4().hex, runner_id=RUNNER, host_id=host_id, workspace="/workspace"
+    )
+    hosts = HostRegistry()
+    hosts.register(
+        host_id,
+        AsyncMock(),
+        HostHelloFrame(version="test", frame_protocol_version=1, name="box", capabilities=[]),
+        owner="owner@example.com",
+        registered_with_managed_token=managed_token,
+    )
+    inputs = ManagedStartupInputs(conversations, hosts)
+    sent: list[str] = []
+
+    async def dispatch(
+        context: StartupInputContext, session_id: str, event: SessionEventInput
+    ) -> dict[str, bool | str]:
+        assert await context.claim(conversations, session_id)
+        sent.append(event.data["content"][0]["text"])
+        return {"queued": True}
+
+    inputs.dispatch = dispatch
+    app = SimpleNamespace(
+        state=SimpleNamespace(
+            tunnel_registry={},
+            feature_flags=FeatureFlags(
+                frozenset({Feature.SAVED_MESSAGE_DELIVERY, Feature.HOST_SAVED_INPUT_SCAN})
+            ),
+        )
+    )
+    try:
+        assert await deliver_turn(
+            app, inputs, session, "A ticket was created", user_id=None, stable_id="a" * 32
+        )
+        await poll_until_async(lambda: bool(sent), timeout_s=DELIVERY_TIMEOUT_S)
+        assert sent == ["A ticket was created"]
+    finally:
+        await inputs.shutdown()
 
 
 @pytest.mark.asyncio

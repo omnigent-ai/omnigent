@@ -1281,12 +1281,13 @@ class ManagedStartupInputs:
 
     def drains_here(self, app: Any, conv: Conversation) -> bool:
         """Whether this server can deliver *conv*'s saved inputs now: it holds the tunnel
-        of the session's managed host, or else of its runner."""
+        of the session's host, or else of its runner."""
         if conv.archived or conv.agent_id is None:
             return False
         if conv.host_id is not None:
-            connection = self.hosts.get(conv.host_id)
-            if connection is not None and connection.registered_with_managed_token:
+            # A host that restarted doesn't relaunch an idle session's runner. Delivery
+            # goes through the session's event route, which relaunches it like a message.
+            if self.hosts.get(conv.host_id) is not None:
                 return True
         tunnels = getattr(app.state, "tunnel_registry", None)
         return (
