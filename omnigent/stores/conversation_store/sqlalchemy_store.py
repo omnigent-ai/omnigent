@@ -7754,6 +7754,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 if (
                     len(states) != 2
                     or not states[source_id].archived
+                    or states[source_id].archived_at is None
                     or states[source_id].archived_at != previous.labels.get(ARCHIVED_AT_LABEL_KEY)
                     or states[target_id].archived
                     # Without a relay status, only an empty session is known not to have a turn.

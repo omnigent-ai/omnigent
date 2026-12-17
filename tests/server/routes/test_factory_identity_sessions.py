@@ -5681,7 +5681,9 @@ async def test_a_role_in_a_sandbox_project_launches_its_own_sandbox(
         "healthy",
         "offline",
         "release-fails",
+        "release-raises",
         "cancel-reuse",
+        "cancel-reuse-after-commit",
         "cancel-release",
         "agent-changed",
         "concurrent",
@@ -5703,6 +5705,7 @@ async def test_restart_stopped_role_sandbox(
 ) -> None:
     from unittest.mock import AsyncMock, Mock
 
+    from omnigent.server import managed_hosts
     from omnigent.server.managed_hosts import ManagedSandboxConfig, ManagedSandboxDeployment
     from omnigent.server.routes import sessions
     from omnigent.server.routes._sessions import orchestration
@@ -5803,7 +5806,12 @@ async def test_restart_stopped_role_sandbox(
             config={"host_type": "managed", "agent_id": IDENTITY_AGENT_ID},
             user_id=ALICE,
         )
-    if state in {"offline", "release-fails", "cancel-release", "late-turn"}:
+    if state == "release-raises":
+        app.state.startup_inputs = app.state.session_inputs
+        monkeypatch.setattr(
+            managed_hosts, "terminate_managed_host", AsyncMock(side_effect=RuntimeError)
+        )
+    if state in {"offline", "release-fails", "release-raises", "cancel-release", "late-turn"}:
         hosts.set_offline(old.host_id)
     handoff = Mock(wraps=store.handoff_archived_host)
     monkeypatch.setattr(store, "handoff_archived_host", handoff)
@@ -5816,11 +5824,38 @@ async def test_restart_stopped_role_sandbox(
             raise RuntimeError("provider unavailable")
 
     monkeypatch.setattr(launcher, "terminate", terminate)
-    if state in {"cancel-reuse", "cancel-release"}:
+    if state.startswith("cancel-reuse"):
+        from omnigent.host.frames import HostLaunchRunnerFrame, decode_host_frame
+        from tests.server.helpers import install_recording_runner, register_test_runner
+        from tests.server.integration.test_session_orchestration import (
+            _answer_workspace_and_launch,
+        )
+        from tests.server.integration.test_sessions_permissions import _register_online_host
+        from tests.server.routes.test_sessions_runner_relay import _HeartbeatStreamResponse
+
+        def answer(connection, payload):
+            frame = decode_host_frame(payload)
+            if isinstance(frame, HostLaunchRunnerFrame):
+                register_test_runner(app, token_bound_runner_id(frame.binding_token), owner=ALICE)
+            _answer_workspace_and_launch(connection, payload)
+
+        _register_online_host(app, old.host_id, ALICE)
+        monkeypatch.setattr(app.state.host_registry, "send_text", answer)
+    if state == "cancel-reuse-after-commit":
+        loop = asyncio.get_running_loop()
+        dispatch = loop.run_in_executor
+
+        def cancel_on_result(executor, func, *args):
+            future = dispatch(executor, func, *args)
+            if getattr(func, "keywords", {}).get("reuse"):
+                # Register before the launch task can resume from the completed worker.
+                future.add_done_callback(lambda _: launches[-1].cancel())
+            return future
+
+        monkeypatch.setattr(loop, "run_in_executor", cancel_on_result)
+    if state.startswith("cancel-"):
         app.state.startup_inputs = app.state.session_inputs
         entered, proceed, committed = threading.Event(), threading.Event(), threading.Event()
-        settling = asyncio.Event()
-        launch = routes_core._run_managed_launch
 
         def paused_handoff(*args, **kwargs):
             entered.set()
@@ -5829,24 +5864,16 @@ async def test_restart_stopped_role_sandbox(
             committed.set()
             return result
 
-        async def observe_settlement(**kwargs):
-            try:
-                await launch(**kwargs)
-            finally:
-                settling.set()
-
         monkeypatch.setattr(store, "handoff_archived_host", paused_handoff)
-        monkeypatch.setattr(routes_core, "_run_managed_launch", observe_settlement)
         response = await _start(client, project_id, "orchestrator")
         assert response.status_code == 200, response.text
         try:
             assert await asyncio.to_thread(entered.wait, budget(10))
             task = launches[-1]
-            task.cancel()
-            await asyncio.sleep(0)
-            # If cancellation escaped the worker, let settlement finish before the commit.
-            if settling.is_set():
-                await asyncio.wait({task})
+            entry = app.state.managed_launches.get(response.json()["session_id"])
+            if state != "cancel-reuse-after-commit":
+                task.cancel()
+                await asyncio.sleep(0)
         finally:
             proceed.set()
         with pytest.raises(asyncio.CancelledError):
@@ -5854,8 +5881,28 @@ async def test_restart_stopped_role_sandbox(
         assert await asyncio.to_thread(committed.wait, budget(10))
         new = store.get_conversation(response.json()["session_id"])
         assert store.get_conversation(old.id).host_id is None
-        if state == "cancel-reuse":
+        if state.startswith("cancel-reuse"):
             assert new.host_id == old.host_id and not released
+            assert entry.settled.is_set() and entry.error is None
+            assert entry.bound.is_set() and entry.host_id == old.host_id
+            assert new.runner_id and app.state.tunnel_registry.get(new.runner_id)
+            connection = app.state.host_registry.get(new.host_id)
+            await app.state.startup_inputs._recover_session(app, new.id, connection)
+            assert STARTUP_LABEL not in store.get_conversation(new.id).labels
+            recording = install_recording_runner(monkeypatch)
+            done = asyncio.Event()
+            monkeypatch.setattr(
+                recording.client, "stream", Mock(return_value=_HeartbeatStreamResponse(done))
+            )
+            async with recording.client:
+                try:
+                    sent = await client.post(
+                        f"/v1/sessions/{new.id}/events", headers=HEADERS, json=_message("Resume")
+                    )
+                    assert sent.status_code == 202, sent.text
+                    assert ("POST", f"/v1/sessions/{new.id}/events") in recording.requests
+                finally:
+                    done.set()
         else:
             assert new.host_id and new.host_id != old.host_id
             assert released == [("sb-fake-1", new.id, new.host_id)]
@@ -5923,6 +5970,11 @@ async def test_restart_stopped_role_sandbox(
             assert released == [("sb-fake-1", new.id, new.host_id)]
             if state == "release-fails":
                 assert "Failed to terminate managed sandbox sb-fake-1" in caplog.text
+            return
+        if state == "release-raises":
+            assert "Failed to release stopped role sandbox" in caplog.text
+            assert store.get_conversation(old.id).host_id is None
+            assert new.labels.get(STARTUP_LABEL) != "failed"
             return
         if state == "missing-time":
             assert not [record for record in caplog.records if record.exc_info]

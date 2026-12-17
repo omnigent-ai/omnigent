@@ -6124,7 +6124,7 @@ async def _run_managed_launch(
             agent_id,
             session_id=session_id,
         )
-    reused = None
+    reusable = None
     stale = None
     if stopped_session_id is not None and saved_conversation is not None:
 
@@ -6162,9 +6162,15 @@ async def _run_managed_launch(
                     profile,
                 ):
                     stale = host, handoff
-                elif previous.workspace and await to_thread_joined(handoff, reuse=True):
-                    reused = ManagedHostLaunch(
-                        host.host_id, previous.workspace, host.sandbox_id, host.sandbox_provider
+                elif previous.workspace:
+                    reusable = (
+                        ManagedHostLaunch(
+                            host.host_id,
+                            previous.workspace,
+                            host.sandbox_id,
+                            host.sandbox_provider,
+                        ),
+                        handoff,
                     )
         except Exception:
             logging.getLogger(__name__).warning(
@@ -6172,7 +6178,43 @@ async def _run_managed_launch(
             )
 
     with runner_log_scope(session_id, None):
-        managed = reused or await _provision_managed_sandbox(
+        bind_and_launch = partial(
+            _bind_and_launch_managed_runner,
+            session_id=session_id,
+            sandbox_config=sandbox_config,
+            tracker=tracker,
+            conversation_store=conversation_store,
+            host_store=host_store,
+            host_registry=host_registry,
+            tunnel_registry=tunnel_registry,
+            relaunch_host=relaunch_host,
+            sandbox_profiles=sandbox_profiles,
+            sandbox_profile=profile,
+            held_runner_id=held_runner_id,
+        )
+        if reusable is not None:
+            existing, transfer = reusable
+            launch_task = asyncio.current_task()
+
+            async def reuse_and_launch() -> bool:
+                try:
+                    if not await asyncio.to_thread(transfer, reuse=True):
+                        return False
+                except Exception:
+                    logging.getLogger(__name__).warning(
+                        "Failed to reuse stopped role sandbox for %s", session_id, exc_info=True
+                    )
+                    return False
+                if launch_task is not None:
+                    _unbound_managed_launch_tasks.discard(launch_task)
+                await bind_and_launch(managed=existing, reused=True)
+                return True
+
+            # A committed transfer must settle the launch before shutdown sees cancellation.
+            if await await_joined(reuse_and_launch()):
+                return
+
+        managed = await _provision_managed_sandbox(
             session_id=session_id,
             owner=owner,
             sandbox_config=sandbox_config,
@@ -6203,21 +6245,7 @@ async def _run_managed_launch(
         ):
             # Recovery shares compute, while the host restores each session's own cwd.
             managed.workspace = saved_conversation.workspace
-        await _bind_and_launch_managed_runner(
-            session_id=session_id,
-            managed=managed,
-            sandbox_config=sandbox_config,
-            tracker=tracker,
-            conversation_store=conversation_store,
-            host_store=host_store,
-            host_registry=host_registry,
-            tunnel_registry=tunnel_registry,
-            relaunch_host=relaunch_host,
-            sandbox_profiles=sandbox_profiles,
-            sandbox_profile=profile,
-            held_runner_id=held_runner_id,
-            reused=reused is not None,
-        )
+        await bind_and_launch(managed=managed)
         if stale is not None:
             from omnigent.server.managed_hosts import terminate_managed_host
 

@@ -218,7 +218,18 @@ async def test_stopped_role_sandbox_rejects_mismatch(db_uri, mismatch):
 
 
 @pytest.mark.parametrize(
-    "race", ["shared", "generation", "undo", "rearchive", "runner", "waiting", "codec"]
+    "race",
+    [
+        "shared",
+        "generation",
+        "undo",
+        "rearchive",
+        "inactive",
+        "archived",
+        "runner",
+        "waiting",
+        "codec",
+    ],
 )
 async def test_archived_host_handoff_requires_exclusive_unchanged_binding(db_uri, race):
     from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
@@ -236,7 +247,7 @@ async def test_archived_host_handoff_requires_exclusive_unchanged_binding(db_uri
         previous.id, successor, _OWNER, conversations, hosts
     )
     assert SqlAlchemyProjectIdentityStore(db_uri).set_active_session(
-        project, LEAD_IDENTITY_UUID, successor.id
+        project, LEAD_IDENTITY_UUID, previous.id if race == "inactive" else successor.id
     )
     if race == "codec":
         assert conversations.handoff_archived_host(
@@ -256,6 +267,8 @@ async def test_archived_host_handoff_requires_exclusive_unchanged_binding(db_uri
         conversations.update_conversation(previous.id, archived=False)
         if race == "rearchive":
             conversations.update_conversation(previous.id, archived=True)
+    elif race == "archived":
+        conversations.update_conversation(successor.id, archived=True)
     elif race == "runner":
         conversations.touch_runner_liveness(["runner"], previous.updated_at)
     elif race == "waiting":
@@ -263,6 +276,10 @@ async def test_archived_host_handoff_requires_exclusive_unchanged_binding(db_uri
     assert not conversations.handoff_archived_host(previous, successor, host, reuse=True)
     assert conversations.get_conversation(previous.id).host_id == host.host_id
     assert conversations.get_conversation(successor.id).host_id is None
+    if race == "rearchive":
+        conversations.delete_label(previous.id, ARCHIVED_AT_LABEL_KEY)
+        unlabeled = conversations.get_conversation(previous.id)
+        assert not conversations.handoff_archived_host(unlabeled, successor, host, reuse=True)
 
 
 async def test_a_session_without_its_own_host_binding_is_left_alone(db_uri):
