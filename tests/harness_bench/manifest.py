@@ -13,6 +13,7 @@ from omnigent.harness_plugins import (
     model_env_keys,
 )
 from omnigent.onboarding.harness_install import required_cli_for_harness
+from tests._model_pools import resolve_model
 from tests.e2e._harness_probes import HARNESS_PROBES, HarnessProbe
 from tests.harness_bench.profile import BenchProfile
 from tests.harness_bench.verdict import Verdict
@@ -93,13 +94,35 @@ def _profile_from_probe(probe: HarnessProbe) -> BenchProfile:
     )
 
 
-_OFFICIAL_HARNESSES = frozenset({"claude-sdk", "codex", "pi", "openai-agents"})
+_OFFICIAL_HARNESSES = frozenset({"claude-sdk", "codex", "pi", "openai-agents", "copilot"})
 
 OFFICIAL_PROFILES: dict[str, BenchProfile] = {
     probe.harness: _profile_from_probe(probe)
     for probe in HARNESS_PROBES
     if probe.harness in _OFFICIAL_HARNESSES
 }
+
+
+def _copilot_profile() -> BenchProfile:
+    """Build the official bench profile for the Microsoft Copilot SDK harness."""
+    caps = harness_capabilities().get("copilot")
+    return BenchProfile(
+        harness="copilot",
+        model=resolve_model("claude-sonnet-4.5", key="probe:copilot"),
+        env_prefix="HARNESS_COPILOT_",
+        marker="COPILOT_E2E_OK",
+        cli_binary=None,
+        required_module="copilot",
+        transport="sdk-inproc",
+        owner="",
+        auth=_auth_prose(caps),
+        implementation=_implementation_prose(caps),
+        declared=_declared_from_capabilities("copilot"),
+    )
+
+
+if "copilot" in harness_modules():
+    OFFICIAL_PROFILES["copilot"] = _copilot_profile()
 
 
 _NATIVE_CREDENTIAL_MODELS: dict[str, str] = {
@@ -172,6 +195,8 @@ def _registry_cli_binary(canonical: str) -> str | None:
 def _registry_profile(name: str) -> BenchProfile | None:
     """Build a profile for a registered harness, resolving aliases."""
     canonical = harness_aliases().get(name, name)
+    if canonical in OFFICIAL_PROFILES:
+        return OFFICIAL_PROFILES[canonical]
     # ACP slugs use base-harness metadata but must reach the runner unchanged.
     if canonical.startswith("acp:"):
         if not canonical[len("acp:") :]:
