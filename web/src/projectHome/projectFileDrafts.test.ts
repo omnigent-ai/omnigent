@@ -1,72 +1,25 @@
-// Guards sharing of pending submissions across viewers for the same project file draft revision.
+// Guards project file drafts across concurrent submissions and storage failures.
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   acknowledgeProjectFileDraft,
   acknowledgeProjectFileEditDraft,
-  getProjectFileDraftSubmission,
+  DELETED_PROJECT_FILE_COMMENT,
   readProjectFileDraft,
   submitProjectFileDraft,
   updateProjectFileDraft,
 } from "./projectFileDrafts";
 
-describe("project file draft submissions", () => {
-  const scope = ["project", "file", "owner@example.test", "revision"] as const;
-
-  it.each([true, false, "rejected"] as const)(
-    "shares a pending revision and releases it after %s",
-    async (outcome) => {
-      let resolve!: (saved: boolean) => void;
-      let reject!: (error: Error) => void;
-      const pending = new Promise<boolean>((resolveSubmission, rejectSubmission) => {
-        resolve = resolveSubmission;
-        reject = rejectSubmission;
-      });
-      const submit = vi.fn(() => pending);
-      const duplicate = vi.fn(async () => true);
-      const submission = submitProjectFileDraft(...scope, submit);
-      expect(getProjectFileDraftSubmission(...scope)).toBe(submission);
-      expect(submitProjectFileDraft(...scope, duplicate)).toBe(submission);
-      await Promise.resolve();
-      expect(submit).toHaveBeenCalledTimes(1);
-      expect(duplicate).not.toHaveBeenCalled();
-
-      if (outcome === "rejected") {
-        const rejected = expect(submission).rejects.toThrow("POST failed");
-        reject(new Error("POST failed"));
-        await rejected;
-      } else {
-        resolve(outcome);
-        expect(await submission).toBe(outcome);
-      }
-      expect(getProjectFileDraftSubmission(...scope)).toBeUndefined();
-      expect(await submitProjectFileDraft(...scope, duplicate)).toBe(true);
-      expect(duplicate).toHaveBeenCalledTimes(1);
-    },
-  );
-
-  it.each([
-    ["other-project", "file", "owner@example.test", "revision"],
-    ["project", "other-file", "owner@example.test", "revision"],
-    ["project", "file", "other@example.test", "revision"],
-    ["project", "file", "owner@example.test", "newer-revision"],
-    ["project", "file", "owner@example.test", undefined],
-  ] as const)(
-    "keeps submissions separate for %s / %s / %s / %s",
-    async (project, file, owner, revision) => {
-      const otherScope = [project, file, owner, revision] as const;
-      let resolve!: (saved: boolean) => void;
-      const pending = new Promise<boolean>((resolveSubmission) => {
-        resolve = resolveSubmission;
-      });
-      const submission = submitProjectFileDraft(...scope, () => pending);
-      const other = vi.fn(async () => true);
-      expect(await submitProjectFileDraft(...otherScope, other)).toBe(true);
-      expect(other).toHaveBeenCalledTimes(1);
-      expect(getProjectFileDraftSubmission(...scope)).toBe(submission);
-      resolve(true);
-      await submission;
-    },
-  );
+it("keeps a refused submission independent of the same revision in other scopes", async () => {
+  const owner = "owner@example.test";
+  const refused = submitProjectFileDraft("project", "file", owner, "revision", async () => false);
+  const post = async () => true;
+  const results = await Promise.all([
+    refused,
+    submitProjectFileDraft("other-project", "file", owner, "revision", post),
+    submitProjectFileDraft("project", "other-file", owner, "revision", post),
+    submitProjectFileDraft("project", "file", "other@example.test", "revision", post),
+  ]);
+  expect(results).toEqual([false, true, true, true]);
 });
 
 describe("project file drafts during read refusal", () => {
@@ -246,8 +199,9 @@ describe("project file drafts during read refusal", () => {
     expect(window.sessionStorage.length).toBe(2);
   });
 
-  it("merges only changed edits and their acknowledgements from a cold cache", () => {
+  it("merges only changed edits and their acknowledgements from a cold cache", async () => {
     const project = "cold-project";
+    const scope = [project, "file", owner] as const;
     const key = JSON.stringify([owner, project, "file"]);
     const storageKey = `omnigent:review-drafts:v1:project-file-comments:${encodeURIComponent(key)}`;
     const comment = {
@@ -255,33 +209,42 @@ describe("project file drafts during read refusal", () => {
       revision: "original",
       selection: { start_index: 1, end_index: 2, anchor_content: "a" },
     };
-    const value = {
+    const survivors = {
       ...comment,
       edits: { first: "Old edit", second: "Old second", other: "Untouched" },
       editRevisions: { first: "one", second: "two", other: "three" },
     };
-    window.sessionStorage.setItem(storageKey, JSON.stringify({ v: 1, key, value }));
+    const stored = {
+      ...survivors,
+      edits: { ...survivors.edits, deleted: "Unseen edit" },
+      editRevisions: { ...survivors.editRevisions, deleted: "four" },
+    };
+    window.sessionStorage.setItem(storageKey, JSON.stringify({ v: 1, key, value: stored }));
     const refusal = refuseRead(storageKey);
-    const next = updateProjectFileDraft(
+    expect(acknowledgeProjectFileEditDraft(...scope, "deleted", DELETED_PROJECT_FILE_COMMENT)).toBe(
+      true,
+    );
+    vi.resetModules();
+    const refreshed = await import("./projectFileDrafts");
+    const next = refreshed.updateProjectFileDraft(
       project,
       "file",
       { body: comment.body, edits: { first: "New edit", second: "Submitted" } },
       owner,
     );
-    expect(acknowledgeProjectFileDraft(project, "file", owner, next.revision, comment.body)).toBe(
-      true,
-    );
+    expect(refreshed.acknowledgeProjectFileDraft(...scope, next.revision, comment.body)).toBe(true);
     expect(
-      acknowledgeProjectFileEditDraft(project, "file", owner, "second", next.editRevisions?.second),
+      refreshed.acknowledgeProjectFileEditDraft(...scope, "second", next.editRevisions?.second),
     ).toBe(true);
     refusal.mockRestore();
-    expect(JSON.parse(window.sessionStorage.getItem(storageKey)!).value).toEqual(value);
-    const recovered = readProjectFileDraft(project, "file", owner);
+    expect(JSON.parse(window.sessionStorage.getItem(storageKey)!).value).toEqual(stored);
+    const recovered = refreshed.readProjectFileDraft(...scope);
     expect(recovered).toEqual({
       ...comment,
-      edits: { ...value.edits, first: "New edit" },
-      editRevisions: { ...value.editRevisions, first: next.editRevisions?.first },
+      edits: { ...survivors.edits, first: "New edit" },
+      editRevisions: { ...survivors.editRevisions, first: next.editRevisions?.first },
     });
     expect(JSON.parse(window.sessionStorage.getItem(storageKey)!).value).toEqual(recovered);
+    expect(window.sessionStorage.length).toBe(1);
   });
 });

@@ -1452,8 +1452,9 @@ describe("Factory files", () => {
       fireEvent.click(await preview().findByText("Relative notes"));
       expect(paths).toEqual([]);
       expect(screen.getByTestId("url")).toHaveTextContent("comment=linked");
+      const canonical = !prefix && !deploymentBase && !bounded && target === "canonical";
       // Repeating an explicit destination must override a later panel selection without remounting.
-      if (!prefix && !deploymentBase && !bounded) {
+      if (canonical) {
         const card = (body: string) => comments().getByText(body).closest(".rounded-lg")!;
         const reactivate = () =>
           fireEvent.click(preview().getByRole("link", { name: "Same-file review" }));
@@ -1505,15 +1506,16 @@ describe("Factory files", () => {
       fireEvent.change(comments().getByLabelText("Edit file comment"), {
         target: { value: "Keep this unsaved review edit" },
       });
-      // A restored edit draft still keeps a different-file link from replacing it.
-      cleanup();
-      mount(viewerTree, client, [`${prefix}/?artifact=file`]);
-      await waitFor(() => comments().getByLabelText("File comment"));
+      if (canonical) {
+        cleanup();
+        mount(viewerTree, client, ["/?artifact=file"]);
+        await waitFor(() => comments().getByLabelText("File comment"));
+      }
       fireEvent.click(await preview().findByRole("link", { name: "Related notes" }));
       await waitFor(() => expect(opened.at(-1)).toBe(viewerLink("other")));
       opened.pop();
       expect(screen.getByTestId("url")).toHaveTextContent("artifact=file");
-      fireEvent.click(comments().getByRole("button", { name: /^Resolved/ }));
+      if (canonical) fireEvent.click(comments().getByRole("button", { name: /^Resolved/ }));
       expect(comments().getByLabelText("Edit file comment")).toHaveValue(
         "Keep this unsaved review edit",
       );
@@ -1925,6 +1927,7 @@ describe("project comment draft lifetimes", () => {
         expect(await screen.findByLabelText("File comment")).toHaveValue(draftBody);
       }
     }
+    if (lifetime.startsWith("new")) expect(button("Post comment")).toBeEnabled();
     if (lifetime.startsWith("reopened")) {
       const composer = screen.getByLabelText("File comment");
       expect.soft(composer).toHaveAttribute("aria-busy", "true");

@@ -22,12 +22,15 @@ export type ProjectFileDraft = z.infer<typeof schema>;
 const drafts = createWindowDrafts({ namespace: "project-file-comments", schema });
 const pendingAcknowledgements = createWindowDrafts({
   namespace: "project-file-comment-acknowledgements",
-  schema: z.object({
-    commentId: z.string().optional(),
-    revision: z.string().optional(),
-    selection: schema.shape.selection.optional(),
-    bodyHash: z.string(),
-  }),
+  schema: z.union([
+    z.object({ deleted: z.literal(true), commentId: z.string() }),
+    z.object({
+      commentId: z.string().optional(),
+      revision: z.string().optional(),
+      selection: schema.shape.selection.optional(),
+      bodyHash: z.string(),
+    }),
+  ]),
 });
 
 // After a refused first read, only local changes can override the unseen draft.
@@ -124,13 +127,14 @@ export function readProjectFileDraft(
 
   let current = stored;
   for (const { value } of pending) {
+    if (!current) break;
     if (
-      !current ||
-      !value.revision ||
-      draftRevision(current, value.commentId) !== value.revision ||
-      (value.commentId === undefined &&
-        JSON.stringify(current.selection) !== JSON.stringify(value.selection)) ||
-      draftBodyHash(current, value.commentId) !== value.bodyHash
+      !("deleted" in value) &&
+      (!value.revision ||
+        draftRevision(current, value.commentId) !== value.revision ||
+        (value.commentId === undefined &&
+          JSON.stringify(current.selection) !== JSON.stringify(value.selection)) ||
+        draftBodyHash(current, value.commentId) !== value.bodyHash)
     )
       continue;
     current = retainedDraft(applyDraftUpdate(current, clearDraftForm(current, value.commentId)));
@@ -217,7 +221,7 @@ export function updateProjectFileDraft(
   value: Partial<ProjectFileDraft> | ((current: ProjectFileDraft) => Partial<ProjectFileDraft>),
   owner = draftOwner(),
   fallback?: ProjectFileDraft | null,
-  mode: "update" | "acknowledge" = "update",
+  mode: "update" | "acknowledge" | "delete" = "update",
   commentId?: string,
 ) {
   const draftKey = key(projectId, fileId, owner);
@@ -247,7 +251,12 @@ export function updateProjectFileDraft(
     };
     partial.value = applyDraftUpdate(current, patch, partial);
     memoryDrafts.set(draftKey, partial);
-    if (mode === "acknowledge") {
+    const markerKey = `${draftKey}:${JSON.stringify(commentId ?? null)}`;
+    if (mode === "delete" && commentId !== undefined) {
+      // An unseen edit is absent from both local maps. Track its removal explicitly.
+      partial.changedEdits.add(commentId);
+      pendingAcknowledgements.save(markerKey, { deleted: true, commentId });
+    } else if (mode === "acknowledge") {
       // Apply this clear only through the revision check on recovery.
       if (commentId === undefined) {
         partial.bodyChanged = false;
@@ -256,7 +265,7 @@ export function updateProjectFileDraft(
       const revision = draftRevision(current, commentId);
       const bodyHash = draftBodyHash(current, commentId);
       if (revision && bodyHash !== undefined) {
-        pendingAcknowledgements.save(`${draftKey}:${JSON.stringify(commentId ?? null)}`, {
+        pendingAcknowledgements.save(markerKey, {
           commentId,
           revision,
           selection: commentId === undefined ? current.selection : undefined,
@@ -351,7 +360,7 @@ export function acknowledgeProjectFileEditDraft(
     },
     owner,
     owner === SIGNED_OUT_DRAFT_OWNER ? fallback : undefined,
-    deleted ? "update" : "acknowledge",
+    deleted ? "delete" : "acknowledge",
     commentId,
   );
   if (cleared) {
