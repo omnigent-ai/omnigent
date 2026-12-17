@@ -864,19 +864,15 @@ describe("Factory files", () => {
       if (lifetime === "reopened") {
         cleanup();
         mount(viewer, client, ["/?artifact=file"]);
-        await screen.findByLabelText("File comment");
-        click(/^Resolved/);
-        click("Cancel");
-        click(/^Open\s*\d*$/);
+        expect(await screen.findByLabelText("File comment")).toHaveValue(
+          "Draft cleared after reopening",
+        );
         fill("File comment", "");
-        cleanup();
+        click(/^Resolved/);
+        expect(screen.getByLabelText("Edit file comment")).toHaveValue("Edit during deletion");
       }
       await act(async () => finish());
       await waitFor(() => expect(client.isMutating()).toBe(0));
-      if (lifetime === "reopened") {
-        mount(viewer, client, ["/?artifact=file"]);
-        expect.soft(await screen.findByLabelText("File comment")).toHaveValue("");
-      }
       const draft = readProjectFileDraft("project", "file", OWNER);
       expect
         .soft([draft?.edits["created-1"], draft?.editRevisions?.["created-1"]])
@@ -884,6 +880,7 @@ describe("Factory files", () => {
       await waitFor(() => expect(state.comments).toEqual([]));
       await waitFor(() => expect(screen.queryByText("Resolved edit")).toBeNull());
       fireEvent.click(await screen.findByRole("link", { name: "Related notes" }));
+      expect(window.open).not.toHaveBeenCalled();
       await waitFor(() => expect(screen.getByTestId("url")).toHaveTextContent("artifact=other"));
     },
   );
@@ -1887,14 +1884,13 @@ describe("project comment draft lifetimes", () => {
     "reopened-refused",
     "new-body",
     "new-range",
-    "refused",
     "unreadable",
     "unwritable",
   ])("acknowledges only its submitted POST revision: %s", async (lifetime) => {
     const draftBody = lifetime === "new-body" ? "Newer" : "First";
     const state = await serve();
     if (["panel", "unreadable", "unwritable"].includes(lifetime)) state.comments = [{ ...comment }];
-    state.writeStatus = lifetime === "refused" || lifetime === "reopened-refused" ? 403 : 200;
+    state.writeStatus = lifetime === "reopened-refused" ? 403 : 200;
     const finish = holdRequest(state, "POST", "/comments");
     const client = mount();
     if (lifetime === "panel" || lifetime === "unreadable") {
@@ -1929,7 +1925,6 @@ describe("project comment draft lifetimes", () => {
         expect(await screen.findByLabelText("File comment")).toHaveValue(draftBody);
       }
     }
-    let submitted = readProjectFileDraft("project", "file", OWNER);
     if (lifetime.startsWith("reopened")) {
       const composer = screen.getByLabelText("File comment");
       expect.soft(composer).toHaveAttribute("aria-busy", "true");
@@ -1951,8 +1946,6 @@ describe("project comment draft lifetimes", () => {
       lifetime === "unreadable"
         ? vi.spyOn(Storage.prototype, "getItem").mockImplementation(refuseRead)
         : null;
-    const storedWrite = vi.spyOn(Storage.prototype, "setItem");
-    const storedRemoval = vi.spyOn(Storage.prototype, "removeItem");
     await act(async () => finish());
     await waitFor(() => expect(client.isMutating()).toBe(0));
     if (lifetime === "new-body") {
@@ -1970,10 +1963,7 @@ describe("project comment draft lifetimes", () => {
       cleanup();
       mount(undefined, client);
       expect.soft(await screen.findByLabelText("File comment")).toHaveValue("");
-      submitted = JSON.parse(window.sessionStorage.getItem(storageKey)!).value;
       readFailure = vi.spyOn(Storage.prototype, "getItem").mockImplementation(refuseRead);
-      storedWrite.mockClear();
-      storedRemoval.mockClear();
       fill("File comment", "Still typing");
       fill("File comment", "Still typing more");
       expect.soft(screen.getByLabelText("File comment")).toHaveValue("Still typing more");
@@ -1984,14 +1974,10 @@ describe("project comment draft lifetimes", () => {
     }
     readFailure?.mockRestore();
     if (lifetime === "unreadable") {
-      expect
-        .soft(
-          [...storedWrite.mock.calls, ...storedRemoval.mock.calls].filter(([entryKey]) =>
-            entryKey.includes(":project-file-comments:"),
-          ),
-        )
-        .toEqual([]);
-      expect.soft(JSON.parse(window.sessionStorage.getItem(storageKey)!).value).toEqual(submitted);
+      expect(JSON.parse(window.sessionStorage.getItem(storageKey)!).value).toMatchObject({
+        body: "Still typing more",
+        edits: { [comment.id]: "Keep typing this edit" },
+      });
     }
     if (lifetime === "unwritable") {
       // A refresh restores only the persisted entry, without this window's memory copy.

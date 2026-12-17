@@ -22,7 +22,12 @@ export type ProjectFileDraft = z.infer<typeof schema>;
 const drafts = createWindowDrafts({ namespace: "project-file-comments", schema });
 const pendingAcknowledgements = createWindowDrafts({
   namespace: "project-file-comment-acknowledgements",
-  schema: z.object({ commentId: z.string().optional(), bodyHash: z.string() }),
+  schema: z.object({
+    commentId: z.string().optional(),
+    revision: z.string().optional(),
+    selection: schema.shape.selection.optional(),
+    bodyHash: z.string(),
+  }),
 });
 
 // After a refused first read, only local changes can override the unseen draft.
@@ -36,10 +41,14 @@ interface PartialDraft {
 type CachedDraft = PartialDraft | { state: "saved" | "unsaved"; value: ProjectFileDraft | null };
 const memoryDrafts = new Map<string, CachedDraft>();
 const submissions = new Map<string, Promise<boolean>>();
-const acknowledgements = new Map<
-  string,
-  Set<(revision: string | undefined, draft: ProjectFileDraft, commentId?: string) => boolean>
->();
+export const DELETED_PROJECT_FILE_COMMENT = Symbol("deleted project file comment");
+type EditAcknowledgement = string | undefined | typeof DELETED_PROJECT_FILE_COMMENT;
+type DraftListener = (
+  revision: EditAcknowledgement,
+  draft: ProjectFileDraft,
+  commentId?: string,
+) => boolean;
+const acknowledgements = new Map<string, Set<DraftListener>>();
 
 function key(projectId: string, fileId: string, owner: string) {
   return JSON.stringify([owner, projectId, fileId]);
@@ -72,7 +81,10 @@ export function submitProjectFileDraft(
   return submission;
 }
 
-// Cold edits get fresh revision IDs, so compare the submitted text across reloads.
+function draftRevision(draft: ProjectFileDraft, commentId?: string) {
+  return commentId === undefined ? draft.revision : draft.editRevisions?.[commentId];
+}
+
 function draftBodyHash(draft: ProjectFileDraft, commentId?: string) {
   const body = commentId === undefined ? draft.body : draft.edits[commentId];
   return body === undefined ? undefined : hashText(body.trim());
@@ -112,7 +124,15 @@ export function readProjectFileDraft(
 
   let current = stored;
   for (const { value } of pending) {
-    if (!current || draftBodyHash(current, value.commentId) !== value.bodyHash) continue;
+    if (
+      !current ||
+      !value.revision ||
+      draftRevision(current, value.commentId) !== value.revision ||
+      (value.commentId === undefined &&
+        JSON.stringify(current.selection) !== JSON.stringify(value.selection)) ||
+      draftBodyHash(current, value.commentId) !== value.bodyHash
+    )
+      continue;
     current = retainedDraft(applyDraftUpdate(current, clearDraftForm(current, value.commentId)));
   }
   if (cached?.state === "partial") current = mergeDraft(current, cached);
@@ -228,10 +248,18 @@ export function updateProjectFileDraft(
     partial.value = applyDraftUpdate(current, patch, partial);
     memoryDrafts.set(draftKey, partial);
     if (mode === "acknowledge") {
+      // Apply this clear only through the revision check on recovery.
+      if (commentId === undefined) {
+        partial.bodyChanged = false;
+        partial.selectionChanged = false;
+      } else partial.changedEdits.delete(commentId);
+      const revision = draftRevision(current, commentId);
       const bodyHash = draftBodyHash(current, commentId);
-      if (bodyHash !== undefined) {
+      if (revision && bodyHash !== undefined) {
         pendingAcknowledgements.save(`${draftKey}:${JSON.stringify(commentId ?? null)}`, {
           commentId,
+          revision,
+          selection: commentId === undefined ? current.selection : undefined,
           bodyHash,
         });
       }
@@ -240,10 +268,6 @@ export function updateProjectFileDraft(
   }
   const next = applyDraftUpdate(current, patch);
   const retained = retainedDraft(next);
-  if (readFailed && mode !== "acknowledge") {
-    memoryDrafts.set(draftKey, { state: "unsaved", value: retained });
-    return next;
-  }
   const outcome = saveProjectFileDraft(projectId, fileId, retained, owner);
   if (mode === "acknowledge" && outcome === "failed" && typeof value === "function") {
     // Unsaved text may exceed quota. Recheck the submitted revision against the last save.
@@ -262,7 +286,7 @@ export function subscribeProjectFileDraftAcknowledgement(
   projectId: string,
   fileId: string,
   owner: string,
-  listener: (revision: string | undefined, draft: ProjectFileDraft, commentId?: string) => boolean,
+  listener: DraftListener,
 ) {
   const id = key(projectId, fileId, owner);
   const listeners = acknowledgements.get(id) ?? new Set();
@@ -306,27 +330,28 @@ export function acknowledgeProjectFileDraft(
   return cleared;
 }
 
-/** A successful PATCH acknowledges only its submitted edit, even after its card unmounts. */
+/** PATCH clears its submitted revision. DELETE retires every edit of the removed comment. */
 export function acknowledgeProjectFileEditDraft(
   projectId: string,
   fileId: string,
   owner: string,
   commentId: string,
-  revision: string | undefined,
+  revision: EditAcknowledgement,
   fallback?: ProjectFileDraft | null,
 ) {
+  const deleted = revision === DELETED_PROJECT_FILE_COMMENT;
   let cleared = false;
   const next = updateProjectFileDraft(
     projectId,
     fileId,
     (current) => {
-      if (current.editRevisions?.[commentId] !== revision) return {};
+      if (!deleted && current.editRevisions?.[commentId] !== revision) return {};
       cleared = true;
       return clearDraftForm(current, commentId);
     },
     owner,
     owner === SIGNED_OUT_DRAFT_OWNER ? fallback : undefined,
-    "acknowledge",
+    deleted ? "update" : "acknowledge",
     commentId,
   );
   if (cleared) {

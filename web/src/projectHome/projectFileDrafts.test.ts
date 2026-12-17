@@ -111,30 +111,71 @@ describe("project file drafts during read refusal", () => {
     expect(nativeRead.call(window.sessionStorage, storageKey)).toBeNull();
   });
 
-  it.each(["POST", "PATCH", "different body", "retry write"])(
+  it("persists updates to a loaded draft across refresh while reads fail", async () => {
+    const project = "loaded-project";
+    const saved = updateProjectFileDraft(
+      project,
+      "file",
+      { body: "First", edits: { other: "Keep" } },
+      owner,
+    );
+    expect(readProjectFileDraft(project, "file", owner)).toEqual(saved);
+    const refusal = refuseRead(window.sessionStorage.key(0)!);
+    const updated = updateProjectFileDraft(project, "file", { body: "Second" }, owner);
+    vi.resetModules();
+    const refreshed = await import("./projectFileDrafts");
+    refusal.mockRestore();
+    expect(refreshed.readProjectFileDraft(project, "file", owner)).toEqual({
+      ...saved,
+      body: "Second",
+      revision: updated.revision,
+    });
+  });
+
+  const partialAcknowledgements = [
+    "POST",
+    "PATCH",
+    "different body",
+    "different revision",
+    "different selection",
+    "different edit revision",
+    "retry write",
+  ];
+  it.each(partialAcknowledgements)(
     "recovers a partial acknowledgement after refresh: %s",
     async (scenario) => {
       const project = `refresh-${scenario}`;
       const scope = [project, "file", owner] as const;
       const body = scenario === "different body" ? "Unrelated" : "First";
+      const selection =
+        scenario === "different selection"
+          ? { start_index: 1, end_index: 3, anchor_content: "ab" }
+          : null;
       const saved = updateProjectFileDraft(
         project,
         "file",
-        { body, edits: { first: "Edited", other: "Keep edit" } },
+        { body, selection, edits: { first: "Edited", other: "Keep edit" } },
         owner,
       );
       const storageKey = window.sessionStorage.key(0)!;
       vi.resetModules();
       const cold = await import("./projectFileDrafts");
       const refusal = refuseRead(storageKey);
-      const submitted = cold.updateProjectFileDraft(
-        project,
-        "file",
-        scenario === "PATCH" ? { edits: { first: "Edited" } } : { body: "First" },
-        owner,
-      );
+      const editing = scenario === "PATCH" || scenario === "different edit revision";
+      const form = editing ? { edits: { first: "Edited" } } : { body: "First" };
+      // A mounted form can supply its own revision without knowing the other drafts.
+      const fallback = scenario.endsWith("revision")
+        ? undefined
+        : {
+            body: "First",
+            revision: saved.revision,
+            selection: null,
+            edits: { first: "Edited" },
+            editRevisions: { first: saved.editRevisions!.first },
+          };
+      const submitted = cold.updateProjectFileDraft(project, "file", form, owner, fallback);
       expect(submitted.edits.other).toBeUndefined();
-      if (scenario !== "PATCH") {
+      if (!editing) {
         expect(cold.acknowledgeProjectFileDraft(...scope, submitted.revision, "First")).toBe(true);
       } else {
         expect(
@@ -157,9 +198,9 @@ describe("project file drafts during read refusal", () => {
         refreshed = await import("./projectFileDrafts");
       }
       const recovered = refreshed.readProjectFileDraft(...scope);
-      if (scenario === "different body") {
+      if (scenario.startsWith("different")) {
         expect(recovered).toEqual(saved);
-      } else if (scenario !== "PATCH") {
+      } else if (!editing) {
         expect(recovered).toMatchObject({
           body: "",
           selection: null,
@@ -182,7 +223,7 @@ describe("project file drafts during read refusal", () => {
     const project = "scoped-project";
     const body = "Same comment";
     const scope = [project, "file", owner] as const;
-    updateProjectFileDraft(project, "file", { body }, owner);
+    const saved = updateProjectFileDraft(project, "file", { body }, owner);
     const storageKey = window.sessionStorage.key(0)!;
     const sibling = updateProjectFileDraft(project, "sibling", { body }, owner);
     const other = updateProjectFileDraft("other-project", "file", { body }, owner);
@@ -190,7 +231,7 @@ describe("project file drafts during read refusal", () => {
     vi.resetModules();
     const cold = await import("./projectFileDrafts");
     const refusal = refuseRead(storageKey);
-    const submitted = cold.updateProjectFileDraft(project, "file", { body }, owner);
+    const submitted = cold.updateProjectFileDraft(project, "file", { body }, owner, saved);
     expect(cold.acknowledgeProjectFileDraft(...scope, submitted.revision, body)).toBe(true);
     refusal.mockRestore();
 
@@ -224,8 +265,11 @@ describe("project file drafts during read refusal", () => {
     const next = updateProjectFileDraft(
       project,
       "file",
-      { edits: { first: "New edit", second: "Submitted" } },
+      { body: comment.body, edits: { first: "New edit", second: "Submitted" } },
       owner,
+    );
+    expect(acknowledgeProjectFileDraft(project, "file", owner, next.revision, comment.body)).toBe(
+      true,
     );
     expect(
       acknowledgeProjectFileEditDraft(project, "file", owner, "second", next.editRevisions?.second),
@@ -235,8 +279,8 @@ describe("project file drafts during read refusal", () => {
     const recovered = readProjectFileDraft(project, "file", owner);
     expect(recovered).toEqual({
       ...comment,
-      edits: { first: "New edit", other: "Untouched" },
-      editRevisions: { first: next.editRevisions?.first, other: "three" },
+      edits: { ...value.edits, first: "New edit" },
+      editRevisions: { ...value.editRevisions, first: next.editRevisions?.first },
     });
     expect(JSON.parse(window.sessionStorage.getItem(storageKey)!).value).toEqual(recovered);
   });

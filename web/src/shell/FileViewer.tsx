@@ -9,6 +9,7 @@ import {
   updateProjectFileDraft,
   acknowledgeProjectFileDraft,
   acknowledgeProjectFileEditDraft,
+  DELETED_PROJECT_FILE_COMMENT,
   subscribeProjectFileDraftAcknowledgement,
   getProjectFileDraftSubmission,
   submitProjectFileDraft,
@@ -781,7 +782,11 @@ function FileViewerBody({
       project.owner,
       (revision, next, commentId) => {
         if (commentId) {
-          if (savedDraftRef.current?.editRevisions?.[commentId] !== revision) return false;
+          if (
+            revision !== DELETED_PROJECT_FILE_COMMENT &&
+            savedDraftRef.current?.editRevisions?.[commentId] !== revision
+          )
+            return false;
           const { [commentId]: _edit, ...edits } = savedDraftRef.current?.edits ?? {};
           const { [commentId]: _revision, ...editRevisions } =
             savedDraftRef.current?.editRevisions ?? {};
@@ -3182,10 +3187,14 @@ function FileViewerBody({
                 if (project) {
                   void writeProjectComment(() => deleteComment.mutateAsync(id)).then((saved) => {
                     if (saved)
-                      saveDraft((current) => {
-                        const { [id]: _removed, ...edits } = current.edits;
-                        return { edits };
-                      });
+                      acknowledgeProjectFileEditDraft(
+                        project.projectId,
+                        project.file.id,
+                        project.owner,
+                        id,
+                        DELETED_PROJECT_FILE_COMMENT,
+                        savedDraftRef.current,
+                      );
                   });
                 } else deleteComment.mutate(id);
                 const deleted = [...openComments, ...addressedComments].find((c) => c.id === id);

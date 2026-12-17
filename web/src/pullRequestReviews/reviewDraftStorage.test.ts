@@ -35,23 +35,18 @@ describe("review drafts kept for this window", () => {
       "omnigent:review-drafts:v1:test:wrong",
       JSON.stringify({ v: 1, key: "wrong", value: { body: 3 } }),
     );
-    expect(drafts().loadAll()).toEqual([]);
-    drafts().save("pr", { body: "Readable" });
-    expect(drafts().loadAll()).toEqual([{ key: "pr", value: { body: "Readable" } }]);
-  });
-
-  it("reports only a refused entry or lost storage, not a corrupt entry", () => {
     const onReadError = vi.fn();
-    window.sessionStorage.setItem("omnigent:review-drafts:v1:test:broken", "{not json");
-    createWindowDrafts({ namespace: "test", schema, storage: () => null }).loadAll(onReadError);
-    drafts().loadAll(onReadError);
+    expect(drafts().loadAll(onReadError)).toEqual([]);
     expect(onReadError).not.toHaveBeenCalled();
-    drafts().save("pr/1", { body: "One" });
-    vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
-      throw new Error("refused");
+    drafts().save("pr", { body: "Readable" });
+    drafts().save("pr/1", { body: "Refused" });
+    const nativeRead = Storage.prototype.getItem;
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(function (this: Storage, key) {
+      if (key.endsWith(encodeURIComponent("pr/1"))) throw new Error("refused");
+      return nativeRead.call(this, key);
     });
-    drafts().loadAll(onReadError);
-    expect(onReadError).toHaveBeenCalledWith("pr/1");
+    expect(drafts().loadAll(onReadError)).toEqual([{ key: "pr", value: { body: "Readable" } }]);
+    expect(onReadError.mock.calls).toEqual([["pr/1"]]);
   });
 
   it("never reads drafts other windows share in localStorage", () => {
@@ -64,12 +59,16 @@ describe("review drafts kept for this window", () => {
   });
 
   it("fails closed when storage becomes unreachable after this window kept a draft", () => {
-    let reachable = true;
+    const onReadError = vi.fn();
+    let reachable = false;
     const kept = createWindowDrafts({
       namespace: "test",
       schema,
       storage: () => (reachable ? window.sessionStorage : null),
     });
+    expect(kept.loadAll(onReadError)).toEqual([]);
+    expect(onReadError).not.toHaveBeenCalled();
+    reachable = true;
     expect(kept.save("pr", { body: "Kept" })).toBe("saved");
     reachable = false;
     expect(kept.save("pr", { body: "Held" })).toBe("failed");
@@ -81,8 +80,10 @@ describe("review drafts kept for this window", () => {
       schema,
       storage: () => (reachable ? window.sessionStorage : null),
     });
-    expect(reloaded.loadAll()).toHaveLength(1);
+    expect(reloaded.loadAll(onReadError)).toEqual([{ key: "pr", value: { body: "Kept" } }]);
     reachable = false;
+    expect(reloaded.loadAll(onReadError)).toEqual([]);
+    expect(onReadError.mock.calls).toEqual([[]]);
     expect(reloaded.save("pr", null)).toBe("failed");
   });
 
