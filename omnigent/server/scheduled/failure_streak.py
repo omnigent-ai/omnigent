@@ -23,8 +23,15 @@ REPEATED_FAILURES_ERROR_CODE = "continued_session_failing"
 # too. Past that the failure is the session's state, not an incident.
 PAUSE_AFTER_FAILURES = 5
 PAUSE_AFTER_SECONDS = 60 * 60
+# Turns the pause on when ``1``, ``true`` or ``on``; read on each run, off by default.
+PAUSE_ENABLED_ENV = "OMNIGENT_SCHEDULED_FAILURE_PAUSE"
 # Overrides the hour, read on each check; tests set ``0``.
 PAUSE_AFTER_SECONDS_ENV = "OMNIGENT_SCHEDULED_FAILURE_PAUSE_SECONDS"
+
+
+def failure_pause_enabled() -> bool:
+    """Whether runs count failures and pause their automation; see :data:`PAUSE_ENABLED_ENV`."""
+    return os.environ.get(PAUSE_ENABLED_ENV, "").strip().lower() in {"1", "true", "on"}
 
 
 def pause_after_seconds() -> int:

@@ -3793,6 +3793,11 @@ _SESSION_OLD = uuid.uuid4().hex
 _SESSION_NEW = uuid.uuid4().hex
 
 
+@pytest.fixture
+def failure_pause_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OMNIGENT_SCHEDULED_FAILURE_PAUSE", "1")
+
+
 class _SessionLabels:
     """The continued session's labels, which the fire reads and its streak write updates."""
 
@@ -3840,7 +3845,9 @@ async def _fire_checks(store, session: _SessionLabels, task: ScheduledTask) -> A
     return recorder if paused else None
 
 
-async def test_automations_sharing_a_session_count_their_failures_apart(store) -> None:
+async def test_automations_sharing_a_session_count_their_failures_apart(
+    store, failure_pause_on
+) -> None:
     session = _SessionLabels(_SESSION_SHARED)
     first, second = (
         _continuing_task(store, _SESSION_SHARED),
@@ -3858,7 +3865,9 @@ async def test_automations_sharing_a_session_count_their_failures_apart(store) -
     assert store.get(first.id).state == store.get(second.id).state == "paused"
 
 
-async def test_a_resumed_automation_needs_fresh_failures_to_pause_again(store) -> None:
+async def test_a_resumed_automation_needs_fresh_failures_to_pause_again(
+    store, failure_pause_on
+) -> None:
     session = _SessionLabels(_SESSION_RESUMED)
     task = _continuing_task(store, _SESSION_RESUMED)
     for index in range(5):
@@ -3881,7 +3890,7 @@ async def test_a_resumed_automation_needs_fresh_failures_to_pause_again(store) -
 
 
 async def test_an_automation_moved_to_another_session_is_not_paused_by_an_older_fire(
-    store,
+    store, failure_pause_on
 ) -> None:
     session = _SessionLabels(_SESSION_OLD)
     task = _continuing_task(store, _SESSION_OLD)
@@ -3895,7 +3904,9 @@ async def test_an_automation_moved_to_another_session_is_not_paused_by_an_older_
     assert store.get(task.id).state == "active"
 
 
-async def test_an_automation_pauses_only_once_its_pause_mark_is_saved(store) -> None:
+async def test_an_automation_pauses_only_once_its_pause_mark_is_saved(
+    store, failure_pause_on
+) -> None:
     session = _SessionLabels(_SESSION_OLD)
     task = _continuing_task(store, _SESSION_OLD)
     for index in range(4):
@@ -3914,3 +3925,15 @@ async def test_an_automation_pauses_only_once_its_pause_mark_is_saved(store) -> 
     session.set_labels = saved
     assert await _fire_checks(store, session, task) is not None
     assert store.get(task.id).state == "paused"
+
+
+async def test_with_the_pause_off_a_failing_session_is_neither_counted_nor_paused(store) -> None:
+    session = _SessionLabels(_SESSION_OLD)
+    task = _continuing_task(store, _SESSION_OLD)
+    for index in range(6):
+        session.fail(1000 + 900 * index)
+        assert await _fire_checks(store, session, task) is None
+    assert not any(
+        key.startswith("omnigent.scheduled_failure_streak.") for key in session.conv.labels
+    )
+    assert store.get(task.id).state == "active"

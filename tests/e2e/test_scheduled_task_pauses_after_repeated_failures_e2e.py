@@ -8,7 +8,8 @@ each turn it starts fails the same way. After five failed turns in a row the nex
 pauses the automation instead of sending another prompt, and its failure reaches the
 owner's automation Inbox once, saying why and how to resume.
 
-The server sets ``OMNIGENT_SCHEDULED_FAILURE_PAUSE_SECONDS=0``, so the streak need not
+The server turns the pause on (``OMNIGENT_SCHEDULED_FAILURE_PAUSE=1``) and sets
+``OMNIGENT_SCHEDULED_FAILURE_PAUSE_SECONDS=0``, so the streak need not
 span the production hour, and the runs are started with Run now rather than waiting
 ten minutes for each occurrence.
 
@@ -40,8 +41,8 @@ from tests.e2e.conftest import (
 )
 
 _UNFINISHED = {"pending", "scheduled", "starting", "running", "queued"}
-# Five failed turns pause the automation on the run after them; run a few more to show
-# that main keeps delivering.
+# Five failed turns pause the automation on the run after them; the extra attempts
+# detect an automation that keeps delivering instead.
 _FAILED_TURNS_BEFORE_PAUSE = 5
 _RUNS = _FAILED_TURNS_BEFORE_PAUSE + 2
 _RUN_TIMEOUT_S = 180.0
@@ -119,7 +120,11 @@ def test_automation_pauses_and_tells_its_owner_after_repeated_auth_failures(
 ) -> None:
     with (
         isolated_local_server(
-            tmp_path / "server", env={"OMNIGENT_SCHEDULED_FAILURE_PAUSE_SECONDS": "0"}
+            tmp_path / "server",
+            env={
+                "OMNIGENT_SCHEDULED_FAILURE_PAUSE": "1",
+                "OMNIGENT_SCHEDULED_FAILURE_PAUSE_SECONDS": "0",
+            },
         ) as base_url,
         httpx.Client(base_url=base_url, timeout=60.0, trust_env=False) as http_client,
         isolated_host(
@@ -166,7 +171,8 @@ def _run_until_paused(
         json={
             "name": f"failing-auth-{uuid.uuid4().hex[:8]}",
             "prompt": f"automation run {marker}: say hello",
-            "rrule": "FREQ=DAILY;BYHOUR=3;BYMINUTE=0",
+            # Never due during the test: every run is a Run now.
+            "rrule": "FREQ=YEARLY;BYMONTH=1;BYMONTHDAY=1;BYHOUR=0;BYMINUTE=0",
             "agent_id": agent_id,
             "host_id": host_id,
             "workspace": str(workspace),

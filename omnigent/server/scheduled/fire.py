@@ -151,6 +151,7 @@ from omnigent.server.scheduled.dispatch_scheduler import (
 from omnigent.server.scheduled.failure_streak import (
     REPEATED_FAILURES_ERROR_CODE,
     advance_streak,
+    failure_pause_enabled,
     non_transient_failure_reason,
     parse_streak,
     streak_label_key,
@@ -1749,6 +1750,8 @@ async def _pause_after_repeated_failures(
     and this run fails with no session, so it shows in the owner's Inbox once, with the
     reason and how to resume. A task edited since the claim is left running.
     """
+    if not failure_pause_enabled():
+        return False
     key = streak_label_key(task.id)
     labels = conv.labels
     stored = labels.get(key, "")
@@ -1762,8 +1765,8 @@ async def _pause_after_repeated_failures(
         error_at=labels.get(_LAST_TASK_ERROR_AT_LABEL_KEY, ""),
     )
 
-    async def save(value: str) -> bool:
-        if value == stored:
+    async def save(value: str, *, previous: str) -> bool:
+        if value == previous:
             return True
         try:
             # Joined, so a cancelled fire still finishes the write before the next one.
@@ -1776,21 +1779,28 @@ async def _pause_after_repeated_failures(
         return True
 
     if streak is None or not streak.pauses:
-        await save(streak.label_value() if streak is not None else "")
-        return False
-    # The pause's mark goes first, so a resumed task never counts these failures again.
-    if not await save(streak.after_pause().label_value()):
+        await save(streak.label_value() if streak is not None else "", previous=stored)
         return False
     reason = non_transient_failure_reason(error_code, error_message)
-    if not await _pause_for_revoked_identity(
-        deps,
-        task,
-        why=f"failed {streak.count} turns in a row in its session ({reason})",
-        same_session=True,
-    ):
+    mark = streak.after_pause().label_value()
+
+    async def mark_and_pause() -> bool:
+        # The mark goes first, so a resumed task never counts these failures again.
+        if not await save(mark, previous=stored):
+            return False
+        if await _pause_for_revoked_identity(
+            deps,
+            task,
+            why=f"failed {streak.count} turns in a row in its session ({reason})",
+            same_session=True,
+        ):
+            return True
         # Not paused: keep counting, so the next run tries again.
-        stored = streak.after_pause().label_value()
-        await save(streak.label_value())
+        await save(streak.label_value(), previous=mark)
+        return False
+
+    # Shielded, so a cancelled fire can't leave the mark without the pause.
+    if not await asyncio.shield(asyncio.ensure_future(mark_and_pause())):
         return False
     message = error_message.strip()
     await recorder.finish(
