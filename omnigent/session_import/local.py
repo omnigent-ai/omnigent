@@ -23,6 +23,7 @@ from omnigent.entities.conversation import synthesize_conversation_title
 from omnigent.harnesses.claude_native.bridge import (
     RESUME_COPY_MARKER_SUFFIX,
     ClaudeTranscriptItem,
+    TranscriptReadResult,
     read_transcript_items_from_offset,
 )
 from omnigent.harnesses.claude_native.compaction_snapshot import (
@@ -35,7 +36,7 @@ from omnigent.harnesses.claude_native.compaction_snapshot import (
 from omnigent.harnesses.codex_native.bridge import bridge_root, read_bridge_state
 from omnigent.harnesses.kimi_native.credentials import resolve_user_kimi_home
 from omnigent.harnesses.kimi_native.forwarder import (
-    read_kimi_wire_items,
+    read_kimi_wire_result,
     workdirs_for_kimi_sessions,
 )
 from omnigent.harnesses.kiro_native.session_forwarder import (
@@ -165,31 +166,25 @@ class TranscriptRead:
     than by what converted.
     """
 
-    # Non-blank lines or rows seen.
-    nonblank: int = 0
-    # Lines that failed to decode as a JSON object, or records with a non-string
-    # role or type.
+    # Records the reader couldn't decode, or whose role or type isn't a string.
     undecodable: int = 0
-    # Lines that decoded only with U+FFFD replacement (invalid UTF-8).
+    # Lines that aren't valid UTF-8 (decoded with replacement, or dropped by a parser).
     replaced: int = 0
-    # Records of a kind the loader neither imports nor lists as metadata.
-    unknown: int = 0
     # A Codex base, or a Qwen/Pi parent, is missing, cyclic or duplicated.
     unresolved_ancestry: bool = False
     # A read error a lower layer would otherwise swallow.
     os_error: OSError | None = None
-    # Whether the read reached the end. A read that stopped early, at a final record it
-    # couldn't parse, can't prove a session empty.
+    # Whether the parser consumed the final record. A trailing record it dropped (a torn
+    # write, or one without its newline) can't prove a session empty.
     complete: bool = True
 
 
 def raise_without_history(source: str, session_id: str, read: TranscriptRead) -> NoReturn:
     """Raise why a session that converted to no importable item has none.
 
-    "Empty" needs positive evidence: the whole transcript was read and every record
-    was of a kind the loader knows holds no importable history. Anything else is
-    raised as the read failure it is, so a corrupt or unfamiliar transcript never
-    reads as "nothing to import".
+    A session the reader could read in full, with no record it couldn't decode and no
+    trailing record it dropped, is empty. Anything else is raised as the read failure it
+    is, so a corrupt or torn transcript never reads as "nothing to import".
     """
     label = IMPORT_SOURCE_LABELS.get(source, source)
     if read.os_error is not None:
@@ -202,8 +197,6 @@ def raise_without_history(source: str, session_id: str, read: TranscriptRead) ->
         )
     if read.replaced:
         raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
-    if read.unknown:
-        raise ValueError(f"{label} session {session_id!r} has records this version can't read")
     if not read.complete:
         raise OSError(f"{label} session {session_id!r} was not read to its end")
     raise SessionImportEmptyError(f"{label} session {session_id!r} has no importable history")
@@ -223,7 +216,6 @@ def _transcript_records(
         for raw in handle:
             if not raw.strip():
                 continue
-            read.nonblank += 1
             complete = raw.endswith(b"\n")
             try:
                 line = raw.decode("utf-8")
@@ -917,40 +909,14 @@ def _claude_compaction_item(
     )
 
 
-# Record types a Claude transcript holds that import nothing. A transcript of only
-# these (and of user or assistant records the import drops) is an empty session.
-_CLAUDE_METADATA_TYPES = frozenset(
-    {
-        "system",
-        "progress",
-        "file-history-snapshot",
-        "attachment",
-        "custom-title",
-        "ai-title",
-        "summary",
-        "cost-state",
-    }
-)
-_CLAUDE_MESSAGE_TYPES = frozenset({"user", "assistant"})
-
-
-def _claude_transcript_read(transcript_path: Path) -> TranscriptRead:
-    """Count a Claude transcript whose parser imported nothing from it.
-
-    The parser drops the records it can't decode without reporting them, so this
-    pass counts them. A sidechain record is content the import leaves out, not
-    evidence that the session is empty.
-    """
-    read = TranscriptRead()
-    for _, record in _transcript_records(transcript_path, read):
-        kind = record.get("type")
-        if not isinstance(kind, str):
-            read.undecodable += 1
-        elif kind in _CLAUDE_METADATA_TYPES:
-            continue
-        elif kind not in _CLAUDE_MESSAGE_TYPES or record.get("isSidechain") is True:
-            read.unknown += 1
-    return read
+def _claude_read(parsed: TranscriptReadResult) -> TranscriptRead:
+    """What the Claude parser read: records it couldn't decode, and any trailing record it
+    dropped."""
+    return TranscriptRead(
+        undecodable=parsed.undecodable_records,
+        replaced=parsed.invalid_utf8_records,
+        complete=not parsed.dropped_trailing_record,
+    )
 
 
 def load_claude_session(
@@ -998,7 +964,7 @@ def load_claude_session(
     ]
     capped = _items_within_import_cap(items) if full_history else items
     if not capped:
-        raise_without_history("claude", session_id, _claude_transcript_read(transcript_path))
+        raise_without_history("claude", session_id, _claude_read(parsed))
     return LocalSessionImport(
         source="claude",
         external_session_id=session_id,
@@ -1511,10 +1477,8 @@ def _codex_items_from_records(
 ) -> tuple[list[NewConversationItem], str | None]:
     """Convert rollout records to items; also returns the last recorded cwd.
 
-    Counts the records of an unknown kind, and a response item without a string
-    type or a message without a string role, in ``read``. A response item the import
-    doesn't convert (reasoning, a developer message, a tool call it can't read) is a
-    known kind, so it doesn't count as unknown.
+    A response item without a string type, or a message without a string role, is
+    malformed and counted in ``read``. Anything the import doesn't convert is skipped.
     """
     workspace: str | None = None
     turn_id = "history"
@@ -1543,8 +1507,6 @@ def _codex_items_from_records(
             item = _codex_response_item(payload, response_id=f"codex:{turn_id}")
             if item is not None:
                 items.append(item)
-        elif kind != "event_msg":
-            read.unknown += 1
     return items, workspace
 
 
@@ -1641,11 +1603,6 @@ def load_codex_session(
     )
 
 
-# Qwen record types that import nothing but a system notice. user and assistant
-# records are messages, and their conversion may still drop one.
-_QWEN_KNOWN_TYPES = frozenset({"user", "assistant", "system"})
-
-
 def _qwen_message_data(record: dict[str, object]) -> dict[str, object] | None:
     """Convert one visible Qwen recording row to Omnigent message data."""
     # Qwen records assistant events as type="assistant" while message.role is "model".
@@ -1738,11 +1695,8 @@ def load_qwen_session(
     read = TranscriptRead()
     records: list[dict[str, object]] = []
     for _, record in _transcript_records(transcript_path, read):
-        kind = record.get("type")
-        if not isinstance(kind, str):
+        if not isinstance(record.get("type"), str):
             read.undecodable += 1
-        elif kind not in _QWEN_KNOWN_TYPES:
-            read.unknown += 1
         records.append(record)
 
     workspace: str | None = None
@@ -1778,11 +1732,6 @@ def load_qwen_session(
     )
 
 
-# Kiro record kinds that import nothing: a tool-results record. Prompt and
-# AssistantMessage are messages, and the parser may still drop one.
-_KIRO_KNOWN_KINDS = frozenset({"Prompt", "AssistantMessage", "ToolResults"})
-
-
 def load_kiro_session(
     session_id: str,
     *,
@@ -1811,11 +1760,8 @@ def load_kiro_session(
     messages: list[KiroConversationMessage] = []
     try:
         for line, record in _transcript_records(transcript_path, read):
-            kind = record.get("kind")
-            if not isinstance(kind, str):
+            if not isinstance(record.get("kind"), str):
                 read.undecodable += 1
-            elif kind not in _KIRO_KNOWN_KINDS:
-                read.unknown += 1
             elif (message := parse_kiro_jsonl_line(line)) is not None:
                 messages.append(message)
     except OSError as exc:
@@ -1850,13 +1796,6 @@ def load_kiro_session(
         workspace=workspace or None,
         items=items,
     )
-
-
-# Pi entry types that import nothing but a model or thinking-level change, plus the
-# header. A message, compaction or branch summary may still convert to nothing.
-_PI_KNOWN_TYPES = frozenset(
-    {"session", "message", "model_change", "thinking_level_change", "compaction", "branch_summary"}
-)
 
 
 def _pi_text(content: object) -> str:
@@ -2187,11 +2126,8 @@ def load_pi_session(
     read = TranscriptRead()
     records: list[dict[str, object]] = []
     for _, record in _transcript_records(transcript_path, read):
-        kind = record.get("type")
-        if not isinstance(kind, str):
+        if not isinstance(record.get("type"), str):
             read.undecodable += 1
-        elif kind not in _PI_KNOWN_TYPES:
-            read.unknown += 1
         records.append(record)
     header = next((record for record in records if record.get("type") == "session"), {})
     if header.get("id") != session_id:
@@ -2221,46 +2157,6 @@ def load_pi_session(
     )
 
 
-# Kimi wire rows that import nothing: usage and model records, and a prompt the
-# forwarder doesn't convert (not from the user, or blank).
-_KIMI_KNOWN_ROW_TYPES = frozenset(
-    {
-        "usage.record",
-        "llm.request",
-        "turn.prompt",
-        # Session setup: the header, the profile it binds and the permission mode.
-        "metadata",
-        "profile.bind",
-        "permission.set_mode",
-        # The tool definitions the model was offered, and turn lifecycle markers.
-        # None carries conversation text; context.append_message does, so it stays unknown.
-        "llm.tools_snapshot",
-        "turn.ended",
-        "turn.cancel",
-        "interruptionReminder.recorded",
-    }
-)
-
-
-def _kimi_transcript_read(wire_path: Path) -> TranscriptRead:
-    """Count a Kimi wire log whose forwarder imported nothing from it.
-
-    The forwarder swallows a read error and returns no items, so this pass reads the
-    log itself: the error is recorded instead of reported as an empty session.
-    """
-    read = TranscriptRead()
-    try:
-        for _, row in _transcript_records(wire_path, read):
-            kind = row.get("type")
-            if not isinstance(kind, str):
-                read.undecodable += 1
-            elif kind not in _KIMI_KNOWN_ROW_TYPES:
-                read.unknown += 1
-    except OSError as exc:
-        read.os_error = exc
-    return read
-
-
 def load_kimi_session(
     session_id: str,
     *,
@@ -2283,7 +2179,8 @@ def load_kimi_session(
     session_dir = wire_path.parent.parent.parent
     workspace_value = workdirs_for_kimi_sessions(home).get(str(session_dir))
     workspace = workspace_value.strip() if isinstance(workspace_value, str) else None
-    mirrored = read_kimi_wire_items(wire_path, 0)
+    wire = read_kimi_wire_result(wire_path, 0)
+    mirrored = wire.items
     items = tuple(
         NewConversationItem(
             type="message",
@@ -2306,7 +2203,16 @@ def load_kimi_session(
         if item.kind == "message"
     )
     if not items:
-        raise_without_history("kimi", session_id, _kimi_transcript_read(wire_path))
+        raise_without_history(
+            "kimi",
+            session_id,
+            TranscriptRead(
+                undecodable=wire.undecodable,
+                replaced=wire.invalid_utf8,
+                complete=wire.complete,
+                os_error=wire.os_error,
+            ),
+        )
     return LocalSessionImport(
         source="kimi",
         external_session_id=session_id,
@@ -2406,14 +2312,6 @@ def _opencode_tool_items(
     return tuple(items)
 
 
-# OpenCode message types that hold no history. ``idle`` is a session status marker with
-# only an id, an outcome and a time (as in the sanitized fixture). ``synthetic`` is
-# exempt because the existing synthetic-message test treats it as empty; the repo
-# has no OpenCode source that defines it. Any other type that isn't user or assistant
-# is unknown: a ``compaction`` carries a summary of history this loader doesn't import.
-_OPENCODE_NO_HISTORY_MESSAGE_TYPES = frozenset({"idle", "synthetic"})
-
-
 def _opencode_message_items(
     message: dict[str, object],
     *,
@@ -2422,16 +2320,13 @@ def _opencode_message_items(
 ) -> tuple[NewConversationItem, ...]:
     """Normalize one v2 ``Session.Message.Info`` while preserving content order.
 
-    What it doesn't import is counted in ``read``: an assistant block of a type it doesn't
-    map is unknown, and a message or block without a string type is undecodable.
+    A message or block without a string type is malformed and counted in ``read``.
     """
     message_type = message.get("type")
     if not isinstance(message_type, str):
         read.undecodable += 1
         return ()
     if message_type not in {"user", "assistant"}:
-        if message_type not in _OPENCODE_NO_HISTORY_MESSAGE_TYPES:
-            read.unknown += 1
         return ()
     message_id = message.get("id")
     native_id = message_id if isinstance(message_id, str) and message_id else str(message_number)
@@ -2493,8 +2388,6 @@ def _opencode_message_items(
         elif block_type == "tool":
             flush_text()
             items.extend(_opencode_tool_items(block, response_id=response_id))
-        else:
-            read.unknown += 1
     flush_text()
     return tuple(items)
 

@@ -646,32 +646,17 @@ def test_load_opencode_session_without_history(monkeypatch: pytest.MonkeyPatch) 
         load_opencode_session("ses_empty")
 
 
-def test_load_opencode_session_with_an_unfamiliar_message_type_is_unsupported(
+def test_load_opencode_session_with_an_unrecognised_message_type_is_skipped_as_empty(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A message type the loader doesn't know, with content, isn't an empty session."""
+    """A decodable message of a type the loader doesn't convert is skipped, as before."""
     fake = _FakeImportClient(
         session=OpenCodeSession(id="ses_mystery", raw={"id": "ses_mystery"}),
         messages=[{"id": "msg_m", "type": "mystery", "text": "kept", "time": {"created": 1}}],
     )
     _use_import_client(monkeypatch, fake)
-    with pytest.raises(ValueError) as exc_info:
-        load_opencode_session("ses_mystery")
-    assert type(exc_info.value) is ValueError
-
-
-def test_load_opencode_session_with_only_status_markers_is_empty(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    fake = _FakeImportClient(
-        session=OpenCodeSession(id="ses_idle", raw={"id": "ses_idle"}),
-        messages=[
-            {"id": "msg_i", "type": "idle", "outcome": "succeeded", "time": {"created": 1}},
-        ],
-    )
-    _use_import_client(monkeypatch, fake)
     with pytest.raises(SessionImportEmptyError):
-        load_opencode_session("ses_idle")
+        load_opencode_session("ses_mystery")
 
 
 def test_load_claude_session_normalizes_parent_transcript(tmp_path: Path) -> None:

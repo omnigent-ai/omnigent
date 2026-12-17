@@ -1111,6 +1111,11 @@ class TranscriptReadResult:
         child-transcript batching uses these boundaries for partial checkpoints.
     :param stop_hook_feedback_at: Unix time of the latest ``Stop hook feedback``
         prompt in the batch, which Claude writes when a Stop hook blocks the stop.
+    :param undecodable_records: Complete lines the read couldn't decode to a
+        JSON object with a string type, e.g. ``1``.
+    :param invalid_utf8_records: Complete lines that aren't valid UTF-8, e.g. ``0``.
+    :param dropped_trailing_record: True when the file ends in a record without its
+        newline, which this read did not consume.
     """
 
     line_cursor: int
@@ -1122,6 +1127,13 @@ class TranscriptReadResult:
     latest_custom_title: str | None = None
     record_items: tuple[TranscriptRecordItems, ...] = ()
     stop_hook_feedback_at: float | None = None
+    # Records the read consumed but couldn't use: a line that isn't a JSON object, or
+    # whose type isn't a string.
+    undecodable_records: int = 0
+    # Complete lines that aren't valid UTF-8.
+    invalid_utf8_records: int = 0
+    # A trailing record without its newline, which this read leaves for a later poll.
+    dropped_trailing_record: bool = False
 
 
 @dataclass(frozen=True)
@@ -1283,6 +1295,7 @@ class _JsonlReadResult:
     line_cursor: int
     byte_offset: int
     records: list[_JsonlRecord]
+    dropped_trailing_record: bool = False
 
 
 @dataclass(frozen=True)
@@ -4619,10 +4632,13 @@ def read_transcript_items_from_offset(
     latest_model: str | None = None
     latest_custom_title: str | None = None
     stop_hook_feedback_at: float | None = None
+    undecodable_records = 0
+    invalid_utf8_records = 0
     record_items: list[TranscriptRecordItems] = []
     for record in read_result.records:
         parsed: list[ClaudeTranscriptItem] = []
         if record.text is None:
+            invalid_utf8_records += 1
             record_items.append(
                 TranscriptRecordItems(next_byte_offset=record.next_byte_offset, items=())
             )
@@ -4630,15 +4646,19 @@ def read_transcript_items_from_offset(
         try:
             entry = json.loads(record.text)
         except json.JSONDecodeError:
+            undecodable_records += 1
             record_items.append(
                 TranscriptRecordItems(next_byte_offset=record.next_byte_offset, items=())
             )
             continue
         if not isinstance(entry, dict):
+            undecodable_records += 1
             record_items.append(
                 TranscriptRecordItems(next_byte_offset=record.next_byte_offset, items=())
             )
             continue
+        if not isinstance(entry.get("type"), str):
+            undecodable_records += 1
         previous_response_id = active_response_id
         active_response_id, parsed = _transcript_items_from_entry(
             entry,
@@ -4703,6 +4723,9 @@ def read_transcript_items_from_offset(
     return TranscriptReadResult(
         line_cursor=read_result.line_cursor,
         byte_offset=read_result.byte_offset,
+        undecodable_records=undecodable_records,
+        invalid_utf8_records=invalid_utf8_records,
+        dropped_trailing_record=read_result.dropped_trailing_record,
         current_response_id=active_response_id,
         items=items,
         latest_usage=latest_usage,
@@ -5395,6 +5418,7 @@ def _read_complete_jsonl_records(
     if start_line < 0:
         raise ValueError(f"start_line must be non-negative, got {start_line}")
     records: list[_JsonlRecord] = []
+    dropped_trailing_record = False
     cursor = start_line
     position = byte_offset
     try:
@@ -5413,6 +5437,7 @@ def _read_complete_jsonl_records(
                 if not raw:
                     break
                 if not raw.endswith(b"\n"):
+                    dropped_trailing_record = True
                     break
                 position = handle.tell()
                 cursor += 1
@@ -5440,6 +5465,7 @@ def _read_complete_jsonl_records(
         line_cursor=cursor,
         byte_offset=position,
         records=records,
+        dropped_trailing_record=dropped_trailing_record,
     )
 
 

@@ -277,21 +277,8 @@ _VERDICTS = [
         _claude,
         [*_CLAUDE_META_RECORDS, json.dumps({"type": "mystery", "x": 1})],
         _CLAUDE_SID,
-        ValueError,
-        id="claude-unknown-only",
-    ),
-    pytest.param(
-        "claude",
-        _claude,
-        [
-            *_CLAUDE_META_RECORDS,
-            json.dumps(
-                {"type": "user", "isMeta": True, "message": {"role": "user", "content": "x"}}
-            ),
-        ],
-        _CLAUDE_SID,
         SessionImportEmptyError,
-        id="claude-metadata-only-is-empty",
+        id="claude-unrecognised-kind-only-is-empty",
     ),
     pytest.param(
         "qwen", _qwen, [_CORRUPT] * 3, _QWEN_SID, json.JSONDecodeError, id="qwen-all-corrupt"
@@ -309,16 +296,8 @@ _VERDICTS = [
         _qwen,
         [json.dumps({"uuid": "x1", "type": "mystery"})],
         _QWEN_SID,
-        ValueError,
-        id="qwen-unknown-only",
-    ),
-    pytest.param(
-        "qwen",
-        _qwen,
-        [json.dumps({"uuid": "s0", "type": "system"})],
-        _QWEN_SID,
         SessionImportEmptyError,
-        id="qwen-system-only-is-empty",
+        id="qwen-unrecognised-kind-only-is-empty",
     ),
     pytest.param(
         "kiro", _kiro, [_CORRUPT] * 3, _KIRO_SID, json.JSONDecodeError, id="kiro-all-corrupt"
@@ -336,16 +315,8 @@ _VERDICTS = [
         _kiro,
         [json.dumps({"kind": "Mystery", "data": {}})],
         _KIRO_SID,
-        ValueError,
-        id="kiro-unknown-only",
-    ),
-    pytest.param(
-        "kiro",
-        _kiro,
-        [json.dumps({"kind": "ToolResults", "data": {}})],
-        _KIRO_SID,
         SessionImportEmptyError,
-        id="kiro-tool-results-only-is-empty",
+        id="kiro-unrecognised-kind-only-is-empty",
     ),
     pytest.param(
         "kimi", _kimi, [_CORRUPT] * 3, _KIMI_SID, json.JSONDecodeError, id="kimi-all-corrupt"
@@ -363,16 +334,8 @@ _VERDICTS = [
         _kimi,
         [json.dumps({"type": "mystery"})],
         _KIMI_SID,
-        ValueError,
-        id="kimi-unknown-only",
-    ),
-    pytest.param(
-        "kimi",
-        _kimi,
-        [json.dumps({"type": "llm.request", "model": "m"})],
-        _KIMI_SID,
         SessionImportEmptyError,
-        id="kimi-request-only-is-empty",
+        id="kimi-unrecognised-kind-only-is-empty",
     ),
     pytest.param(
         "pi",
@@ -387,16 +350,8 @@ _VERDICTS = [
         _pi,
         [_PI_HEADER, json.dumps({"type": "mystery", "id": "x"})],
         _PI_SID,
-        ValueError,
-        id="pi-unknown-only",
-    ),
-    pytest.param(
-        "pi",
-        _pi,
-        [_PI_HEADER, json.dumps({"type": "model_change", "id": "m1", "modelId": "m"})],
-        _PI_SID,
         SessionImportEmptyError,
-        id="pi-model-change-only-is-empty",
+        id="pi-unrecognised-kind-only-is-empty",
     ),
     pytest.param(
         "codex",
@@ -411,8 +366,8 @@ _VERDICTS = [
         _codex,
         [_meta(_NORMAL), _rec("mystery", {"x": 1})],
         _NORMAL,
-        ValueError,
-        id="codex-unknown-only",
+        SessionImportEmptyError,
+        id="codex-unrecognised-kind-only-is-empty",
     ),
     pytest.param(
         "codex",
@@ -443,61 +398,24 @@ _VERDICTS = [
         id="codex-fork-with-missing-base",
     ),
     pytest.param(
-        "kimi",
-        _kimi,
-        _KIMI_SETUP_PREFIX,
-        _KIMI_SID,
-        SessionImportEmptyError,
-        id="kimi-real-setup-prefix-is-empty",
-    ),
-    pytest.param(
-        "kimi",
-        _kimi,
+        "codex",
+        _codex,
         [
-            json.dumps({"type": "turn.ended", "turnId": 0, "reason": "cancelled", "time": 1}),
-            json.dumps({"type": "turn.cancel", "turnId": 0, "target": "active", "time": 1}),
-            json.dumps({"type": "interruptionReminder.recorded", "turnId": 0, "time": 1}),
+            _meta(_NORMAL),
+            _rec("event_msg", {"type": "turn_aborted", "reason": "interrupted"}),
+            _rec("response_item", {"type": "web_search_call", "status": "completed"}),
         ],
-        _KIMI_SID,
+        _NORMAL,
         SessionImportEmptyError,
-        id="kimi-lifecycle-markers-are-empty",
-    ),
-    pytest.param(
-        "kimi",
-        _kimi,
-        [
-            *_KIMI_SETUP_PREFIX,
-            json.dumps(
-                {
-                    "type": "context.append_message",
-                    "message": {"role": "user", "content": [{"type": "text", "text": "x"}]},
-                    "time": 1,
-                }
-            ),
-        ],
-        _KIMI_SID,
-        ValueError,
-        id="kimi-context-message-is-unknown",
+        id="codex-event-and-web-search-only-is-empty",
     ),
     pytest.param(
         "claude",
         _claude,
-        [
-            *_CLAUDE_META_RECORDS,
-            json.dumps(
-                {
-                    "type": "cost-state",
-                    "sessionId": _CLAUDE_SID,
-                    "totalCostUSD": 0,
-                    "totalAPIDuration": 0,
-                    "totalLinesAdded": 0,
-                    "totalLinesRemoved": 0,
-                }
-            ),
-        ],
+        [*_CLAUDE_META_RECORDS, json.dumps({"type": 5})],
         _CLAUDE_SID,
-        SessionImportEmptyError,
-        id="claude-cost-state-is-metadata",
+        json.JSONDecodeError,
+        id="claude-non-string-type-is-malformed",
     ),
 ]
 
@@ -538,12 +456,15 @@ def test_invalid_utf8_in_an_otherwise_empty_claude_transcript_is_unreadable(home
         pytest.param(TranscriptRead(unresolved_ancestry=True), FileNotFoundError, id="ancestry"),
         pytest.param(TranscriptRead(undecodable=1), json.JSONDecodeError, id="undecodable"),
         pytest.param(TranscriptRead(replaced=1), UnicodeDecodeError, id="replaced"),
-        pytest.param(TranscriptRead(unknown=1), ValueError, id="unknown"),
         pytest.param(TranscriptRead(complete=False), OSError, id="incomplete"),
-        pytest.param(TranscriptRead(nonblank=2), SessionImportEmptyError, id="known-only"),
         pytest.param(TranscriptRead(), SessionImportEmptyError, id="nothing-read"),
         pytest.param(
-            TranscriptRead(undecodable=1, unknown=1), json.JSONDecodeError, id="undecodable-first"
+            TranscriptRead(undecodable=1, replaced=1), json.JSONDecodeError, id="undecodable-first"
+        ),
+        pytest.param(
+            TranscriptRead(complete=False, replaced=1),
+            UnicodeDecodeError,
+            id="replaced-before-incomplete",
         ),
     ],
 )
@@ -688,3 +609,16 @@ def test_a_valid_known_final_record_without_a_newline_is_empty(home: Path) -> No
     )
     with pytest.raises(SessionImportEmptyError):
         load_local_session("codex", _NORMAL)
+
+
+def test_a_valid_claude_record_without_a_newline_is_not_read(home: Path) -> None:
+    """The Claude parser reads only newline-terminated records, so a final record without one
+    is dropped. The read stopped short of it, so the session can't be called empty."""
+    project = home / ".claude" / "projects" / "-repo"
+    project.mkdir(parents=True, exist_ok=True)
+    final = {"type": "user", "message": {"role": "user", "content": "hi"}}
+    body = "".join(f"{line}\n" for line in _CLAUDE_META_RECORDS).encode("utf-8")
+    (project / f"{_CLAUDE_SID}.jsonl").write_bytes(body + json.dumps(final).encode("utf-8"))
+    with pytest.raises(BaseException) as exc_info:
+        load_local_session("claude", _CLAUDE_SID)  # type: ignore[arg-type]
+    assert type(exc_info.value) is OSError

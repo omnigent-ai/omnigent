@@ -827,23 +827,65 @@ def _row_to_item(line_no: int, row: dict[str, object]) -> KimiWireItem | None:
     return None
 
 
-def read_kimi_wire_items(wire_path: Path, last_line: int) -> list[KimiWireItem]:
-    """Parse wire-log lines beyond *last_line* into the stable shared contract.
+@dataclass(frozen=True)
+class KimiWireRead:
+    """One read of a wire log: the items past a line, and what the read couldn't use.
 
-    The wire log is append-only JSONL, so a line count is a stable high-water
-    mark. Non-JSON / unrecognized lines advance the cursor without emitting.
-    Invalid UTF-8 (a torn concurrent write) is replace-decoded rather than
-    raised — a persistently malformed file must not crash-loop the supervisor.
+    ``undecodable`` counts non-blank lines that aren't JSON objects; ``invalid_utf8``
+    counts lines that aren't valid UTF-8. ``complete`` is False when the final line is a
+    torn write that never became a row. ``os_error`` is set when the file can't be read.
+    """
+
+    items: list[KimiWireItem]
+    undecodable: int = 0
+    invalid_utf8: int = 0
+    complete: bool = True
+    os_error: OSError | None = None
+
+
+def _invalid_utf8_lines(raw: bytes) -> int:
+    """How many newline-separated lines of ``raw`` aren't valid UTF-8, a torn last line aside."""
+    try:
+        raw.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    else:
+        return 0
+    pieces = raw.split(b"\n")
+    if not raw.endswith(b"\n"):
+        pieces.pop()
+    return sum(1 for piece in pieces if not _valid_utf8(piece))
+
+
+def _valid_utf8(piece: bytes) -> bool:
+    try:
+        piece.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
+def read_kimi_wire_result(wire_path: Path, last_line: int) -> KimiWireRead:
+    """Parse wire-log lines beyond *last_line*, reporting what the read couldn't use.
+
+    The wire log is append-only JSONL, so a line count is a stable high-water mark.
+    Non-JSON / unrecognized lines advance the cursor without emitting. Invalid UTF-8 (a
+    torn concurrent write) is replace-decoded rather than raised — a persistently
+    malformed file must not crash-loop the supervisor.
     """
     try:
-        text = wire_path.read_bytes().decode("utf-8", errors="replace")
+        raw = wire_path.read_bytes()
     except OSError as exc:
         _warn_once(
             f"wire-unreadable:{wire_path}", "kimi forwarder: cannot read %s: %s", wire_path, exc
         )
-        return []
+        return KimiWireRead(items=[], os_error=exc)
+    text = raw.decode("utf-8", errors="replace")
+    terminated = raw.endswith(b"\n")
     lines = text.splitlines()
     items: list[KimiWireItem] = []
+    undecodable = 0
+    complete = True
     for idx in range(last_line, len(lines)):
         line = lines[idx].strip()
         if not line:
@@ -855,6 +897,11 @@ def read_kimi_wire_items(wire_path: Path, last_line: int) -> list[KimiWireItem]:
             except ValueError:
                 row = None
         if not isinstance(row, dict):
+            if idx == len(lines) - 1 and not terminated:
+                # A write still in progress: its row isn't complete, so it isn't a record.
+                complete = False
+            else:
+                undecodable += 1
             # Torn write / non-JSON noise: skip, but keep the diagnostic.
             _warn_once(
                 f"wire-badrow:{wire_path}",
@@ -868,7 +915,17 @@ def read_kimi_wire_items(wire_path: Path, last_line: int) -> list[KimiWireItem]:
         item = _row_to_item(idx, row)
         if item is not None:
             items.append(item)
-    return items
+    return KimiWireRead(
+        items=items,
+        undecodable=undecodable,
+        invalid_utf8=_invalid_utf8_lines(raw),
+        complete=complete,
+    )
+
+
+def read_kimi_wire_items(wire_path: Path, last_line: int) -> list[KimiWireItem]:
+    """The items :func:`read_kimi_wire_result` finds past *last_line*."""
+    return read_kimi_wire_result(wire_path, last_line).items
 
 
 _read_new_items = read_kimi_wire_items
