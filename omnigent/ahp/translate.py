@@ -209,6 +209,7 @@ def reasoning_text(item: dict[str, Any]) -> str:
 
 
 _SYSTEM_NOTE_PREFIX = "[System:"
+_AGENT_ONLY_SUFFIX = "Call sys_read_inbox to collect."
 # VS Code reads this ``Message._meta`` key as the label for a system-initiated turn.
 SYSTEM_LABEL_META_KEY = "vscode.chat.systemInitiatedLabel"
 
@@ -255,6 +256,8 @@ def system_note(text: str) -> str | None:
     if not (text.startswith(_SYSTEM_NOTE_PREFIX) and text.endswith("]")):
         return None
     note = text[len(_SYSTEM_NOTE_PREFIX) : -1].strip()
+    # Wake notices end with an instruction meant for the agent, not the reader.
+    note = note.removesuffix(_AGENT_ONLY_SUFFIX).rstrip()
     return note[:1].upper() + note[1:]
 
 

@@ -752,6 +752,16 @@ class AhpConnection:
                     await self._emit(channel, action)
                 if item.get("type") == "session.title":
                     view.title = str(item.get("title") or view.title)
+                    # VS Code titles the open chat from its chat summary,
+                    # and the session list from the session summary.
+                    await self._emit(
+                        view.uri,
+                        {
+                            "type": "session/chatUpdated",
+                            "chat": view.chat,
+                            "changes": {"title": view.title},
+                        },
+                    )
                     await self._summary_changed(view, {"title": view.title})
                 await self._sync_status(view)
 

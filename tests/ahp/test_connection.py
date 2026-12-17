@@ -433,6 +433,38 @@ async def test_model_picker_switches_the_session_model(
     assert backend.silent_model_changes == [False]
 
 
+async def test_title_changes_reach_the_chat_and_the_list(
+    open_connection: tuple[AhpConnection, Client], backend: FakeBackend
+) -> None:
+    connection, client = open_connection
+    await _initialize(connection, client)
+    await client.request(connection, "subscribe", {"channel": SESSION})
+    await client.request(connection, "subscribe", {"channel": CHAT})
+    await poll_until_async(lambda: backend.stream_count("conv_1") == 1)
+
+    backend.publish("conv_1", {"type": "session.title", "title": "Fix the flaky build"})
+    await client.wait_for_action(SESSION, "session/titleChanged")
+    listed = await client.wait_for(
+        lambda frame: (
+            frame.get("method") == "root/sessionSummaryChanged"
+            and frame["params"]["changes"].get("title") == "Fix the flaky build"
+        )
+    )
+
+    chat_updates = [
+        frame["action"]
+        for frame in client.actions(SESSION)
+        if frame["action"]["type"] == "session/chatUpdated"
+    ]
+    # VS Code's chat header reads the chat summary's title, not the session's.
+    assert {
+        "type": "session/chatUpdated",
+        "chat": CHAT,
+        "changes": {"title": "Fix the flaky build"},
+    } in chat_updates
+    assert listed["params"]["session"] == SESSION
+
+
 async def test_archive_and_read_state_reach_the_session(
     open_connection: tuple[AhpConnection, Client], backend: FakeBackend
 ) -> None:

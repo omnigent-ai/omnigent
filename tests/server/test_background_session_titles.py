@@ -664,7 +664,15 @@ class _TitlesByPrompt:
 
 
 @pytest.mark.parametrize("initial", ["Review linked issue", None])
-async def test_first_reply_refines_the_generated_title(db_uri: str, initial: str | None) -> None:
+async def test_first_reply_refines_the_generated_title(
+    db_uri: str, initial: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.runtime import session_stream
+
+    published: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        session_stream, "publish", lambda _sid, event: published.append(event) or 1
+    )
     store = SqlAlchemyConversationStore(db_uri)
     session_id = _first_turn_session(store)
     generator = _TitlesByPrompt(initial)
@@ -681,6 +689,10 @@ async def test_first_reply_refines_the_generated_title(db_uri: str, initial: str
     await coordinator.wait_for_idle()
 
     assert store.get_conversation(session_id).title == "Fix flaky upload retries"
+    # Open clients see the refined title without reloading.
+    assert [e["title"] for e in published if e.get("type") == "session.title"][-1] == (
+        "Fix flaky upload retries"
+    )
     assert generator.prompts[1] == (
         f"User request:\n{_FIRST_MESSAGE}\n\nAgent reply:\nThe issue is a flaky upload retry."
     )

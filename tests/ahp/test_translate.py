@@ -446,6 +446,19 @@ def test_a_message_from_another_client_starts_a_turn() -> None:
     assert actions[0][1]["message"] == {"text": "sent from the web", "origin": {"kind": "user"}}
 
 
+def test_a_wake_notice_drops_the_agent_instruction() -> None:
+    text = (
+        "[System: sub-agent researcher/auth finished (completed) — 1 result waiting in inbox. "
+        "Call sys_read_inbox to collect.]"
+    )
+
+    turns, _, _ = build_turns([_user("msg_n1", text)], active=False)
+
+    assert turns[0]["message"]["text"] == (
+        "Sub-agent researcher/auth finished (completed) — 1 result waiting in inbox."
+    )
+
+
 def test_an_empty_system_note_keeps_its_text() -> None:
     turns, _, _ = build_turns([_user("msg_n1", "[System: ]")], active=False)
 

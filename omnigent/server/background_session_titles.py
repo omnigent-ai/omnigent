@@ -621,6 +621,7 @@ class BackgroundSessionTitleCoordinator:
                 title,
             )
             if updated is not None:
+                _publish_title(session_id, title)
                 self._recheck_first_turn_later(refinement, first_turn, (reply, title))
             _logger.info(
                 "background session title refinement completed session=%s renamed=%s "
