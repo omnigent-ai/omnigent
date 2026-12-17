@@ -1440,7 +1440,12 @@ Reconnect host does (a pick made while session liveness is still loading wakes
 once eligibility resolves for that session). Typing a new prompt past five
 characters presses Reconnect host the same way, once per draft, so the sandbox
 warms while the prompt is written; a restored draft, a prompt recalled with ↑,
-or a slash command leaves it asleep until it is edited or sent. Reconnect host, a Files, Changes,
+or a command the browser answers by itself leaves it asleep until it is edited
+or sent. Those are `/help`, `/context` and `/new`, plus `/mcp`, `/rewind` and
+`/permissions` when the session offers them, and a bare `/goal`, `/model` or
+`/effort`. Any other slash command (a skill, `/compact`, `/clear`, `/btw`,
+`/side`, `/loop`, `/model <name>`) warms it like a prompt, as does any command
+typed beside a quote, file or mention. Reconnect host, a Files, Changes,
 or Pull Requests pick, the terminal's Resume, and a tabs-sidebar shell tab's
 Resume session join one wake per session, including after switching to another
 session and back. The Resume sandbox notices (the Changes view, the tabs
@@ -2159,7 +2164,7 @@ feature overrides cannot enable unavailable ticket routes.
   wake whose stage outlasts its limit. Recalling an old prompt with ↑ leaves
   it asleep and typing a prompt past five characters wakes it, in
   `test_typing_a_prompt_prewarms_asleep_sandbox` of the same file; the
-  threshold, once-per-draft and slash-command rules are in
+  threshold, once-per-draft and browser-only command rules are in
   `web/src/hooks/useSandboxAutoWake.test.ts` and
   `web/src/pages/ChatPage.composer.test.tsx`. No passive open wake, Files/Changes/Pull
   Requests picks (including loading-time deferred picks and mobile menu

@@ -45,6 +45,21 @@ export const BUILTIN_SLASH_COMMANDS: Record<string, string> = {
   "/help": "Show available slash commands",
 };
 
+// Built-ins the composer answers in the browser (a readout, picker or dialog), so typing one
+// needn't wake an asleep sandbox. `false` marks those that reach the runner once given
+// arguments (`/model <name>`, `/effort <level>`, `/goal <text>`).
+const BROWSER_ONLY_SLASH_COMMANDS: Record<string, boolean> = {
+  "/help": true,
+  "/context": true,
+  "/mcp": true,
+  "/new": true,
+  "/rewind": true,
+  "/permissions": true,
+  "/goal": false,
+  "/model": false,
+  "/effort": false,
+};
+
 const DEFAULT_BUILTIN_NAMES = new Set(Object.keys(BUILTIN_SLASH_COMMANDS));
 const NO_SKILLS_WARNINGS: readonly string[] = [];
 // First token must read as a command name (`/cross-review`,
@@ -81,6 +96,28 @@ export function matchSlashCommandInvocation(
   }
   if (command === null) return null;
   return { command, args: trimmed.slice(command.length).trim() };
+}
+
+/**
+ * True when `text` invokes, or is still typing the name of, a browser-only built-in that
+ * `builtins` offers. `commands` holds every invocable name, so a multi-word skill that starts
+ * with a built-in's name still counts as the skill.
+ */
+export function slashCommandStaysInBrowser(
+  text: string,
+  commands: Iterable<string>,
+  builtins: Record<string, string>,
+): boolean {
+  const trimmed = text.trim();
+  // Sending lowercases the first word before matching a built-in, so `/Context` stays here too.
+  const lowered = trimmed.replace(/^\S+/, (name) => name.toLowerCase());
+  const offered = Object.keys(builtins).filter((name) => name in BROWSER_ONLY_SLASH_COMMANDS);
+  // A partly typed name ("/conte") may still become one; a later edit decides.
+  if (!/\s/.test(lowered) && offered.some((name) => name.startsWith(lowered))) return true;
+  const match =
+    matchSlashCommandInvocation(trimmed, commands) ?? matchSlashCommandInvocation(lowered, offered);
+  if (match === null || !offered.includes(match.command)) return false;
+  return BROWSER_ONLY_SLASH_COMMANDS[match.command] || match.args === "";
 }
 
 /**

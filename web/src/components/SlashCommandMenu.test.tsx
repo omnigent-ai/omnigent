@@ -17,6 +17,7 @@ import {
   skillDisplayNames,
   skillMenuDescription,
   SlashCommandMenu,
+  slashCommandStaysInBrowser,
 } from "./SlashCommandMenu";
 
 afterEach(cleanup);
@@ -73,6 +74,24 @@ describe("matchSlashCommandInvocation", () => {
     expect(matchSlashCommandInvocation("/reviewer 123", commands)).toBeNull();
     expect(matchSlashCommandInvocation("/Simplified Technical", commands)).toBeNull();
     expect(matchSlashCommandInvocation("/Review-pr 123", commands)).toBeNull();
+  });
+});
+
+describe("slashCommandStaysInBrowser", () => {
+  const builtins = { "/context": "", "/model": "", "/compact": "", "/help": "" };
+  const commands = [...Object.keys(builtins), "/help desk", "/rewind"];
+  const staysInBrowser = (text: string) => slashCommandStaysInBrowser(text, commands, builtins);
+
+  it("keeps a browser-only built-in, or its partly typed name, in the browser", () => {
+    for (const text of ["/conte", "/context", "/Context", "/HELP", "/model", "/model "]) {
+      expect(staysInBrowser(text)).toBe(true);
+    }
+  });
+
+  it("sends a model switch, harness command, skill, or unknown command to the runner", () => {
+    for (const text of ["/model gpt-5", "/compact", "/help desk tickets", "/rewind", "/foo"]) {
+      expect(staysInBrowser(text)).toBe(false);
+    }
   });
 });
 
