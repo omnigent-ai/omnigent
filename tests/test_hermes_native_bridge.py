@@ -385,7 +385,7 @@ def test_kill_session_kills_target(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(
         b, "_wait_for_tmux_info", lambda *_a, **_k: {"socket_path": "/s", "tmux_target": "t"}
     )
-    monkeypatch.setattr(b, "_run_tmux", lambda _sock, *args: calls.append(args))
+    monkeypatch.setattr(b, "_run_tmux", lambda _sock, *args, **_kwargs: calls.append(args))
     b.kill_session(tmp_path)
     assert calls == [("kill-session", "-t", "t")]
 
