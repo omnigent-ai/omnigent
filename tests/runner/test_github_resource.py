@@ -2252,6 +2252,60 @@ def test_summarize_checks_mixed() -> None:
     assert {"name": "skipped job", "bucket": "skipped", "url": None} in result["runs"]
 
 
+def test_summarize_checks_keeps_latest_run_per_check() -> None:
+    """A workflow re-run on the same commit counts each job once, from its newest run."""
+    rollup = [
+        {
+            "workflowName": "Maintainer Approval",
+            "name": "Maintainer Approval",
+            "status": "COMPLETED",
+            "conclusion": "FAILURE",
+            "startedAt": "2026-12-11T17:59:46Z",
+            "detailsUrl": "new",
+        },
+        {
+            "workflowName": "Maintainer Approval",
+            "name": "Maintainer Approval",
+            "status": "COMPLETED",
+            "conclusion": "FAILURE",
+            "startedAt": "2026-12-11T17:45:41Z",
+            "detailsUrl": "old",
+        },
+        {
+            "workflowName": "Backwards-Compat",
+            "name": "Compat smoke",
+            "status": "COMPLETED",
+            "conclusion": "FAILURE",
+            "startedAt": "2026-12-11T17:45:56Z",
+        },
+        {
+            "workflowName": "Backwards-Compat",
+            "name": "Compat smoke",
+            "status": "QUEUED",
+            "conclusion": "",
+            "startedAt": "0001-01-01T00:00:00Z",
+        },
+        # A same-named job from another workflow is a distinct check.
+        {
+            "workflowName": "Nightly",
+            "name": "Compat smoke",
+            "status": "COMPLETED",
+            "conclusion": "SUCCESS",
+            "startedAt": "2026-12-11T17:00:00Z",
+        },
+    ]
+    result = _summarize_checks(rollup)
+    assert result["failing"] == 1
+    assert result["pending"] == 1
+    assert result["passing"] == 1
+    assert result["total"] == 3
+    assert result["runs"] == [
+        {"name": "Maintainer Approval", "bucket": "failing", "url": "new"},
+        {"name": "Compat smoke", "bucket": "pending", "url": None},
+        {"name": "Compat smoke", "bucket": "passing", "url": None},
+    ]
+
+
 def test_summarize_checks_empty() -> None:
     """A missing/empty rollup summarizes to all zeros with no runs."""
     assert _summarize_checks(None) == {

@@ -38,7 +38,7 @@ from pydantic import (
     model_validator,
 )
 
-from omnigent.db.db_models import current_workspace_id
+from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.debug_logging import debug_event
 from omnigent.entities import Conversation, ScheduledTask
@@ -556,6 +556,18 @@ class _Wiring:
     factory_runtime: FactoryRuntime | None = None
     is_enabled: Callable[[], bool] | None = None
     unsubscribe_tickets: Callable[[], None] | None = None
+    # Whether this recorder's executor delivers event runs grouped; None follows the
+    # scheduler wake's answer, as a session plane does.
+    groups_events: bool | None = None
+
+
+@dataclass(frozen=True)
+class _TriggerTasks:
+    """Validated event candidates and loop guards for one cached task list."""
+
+    by_event: dict[str, tuple[tuple[ScheduledTask, SessionTriggerConfig], ...]]
+    task_ids: frozenset[str]
+    session_ids: frozenset[str]
 
 
 _wiring: _Wiring | None = None
@@ -573,8 +585,8 @@ _pending: collections.deque[None] = collections.deque()
 _scheduler_wake: Callable[[], None] | None = None
 # Whether that scheduler delivers a task's events together; see install_scheduler_wake.
 _groups_events = False
-# (loaded_at, tasks) per workspace; the workspace scope keys it.
-_task_lists: WorkspaceScopedCache[str, tuple[float, list[ScheduledTask]]] = WorkspaceScopedCache()
+# (loaded_at, compiled tasks) per workspace; the workspace scope keys it.
+_task_lists: WorkspaceScopedCache[str, tuple[float, _TriggerTasks]] = WorkspaceScopedCache()
 _TASK_LIST_KEY = "session_triggered_tasks"
 # When each workspace's task list was last invalidated (monotonic time). Routes write it
 # on the event loop with a plain dict assignment, which takes no lock the worker holds;
@@ -602,12 +614,18 @@ def configure(
     *,
     factory_runtime: FactoryRuntime | None = None,
     is_enabled: Callable[[], bool] | None = None,
+    listen_for_tickets: bool = True,
+    groups_events: bool | None = None,
 ) -> None:
     """Turn omnigent event triggers on with the server's stores, or off with ``None``.
 
     Only the database scheduler claims the pending runs this records, so the
     server configures it only when that scheduler runs. Passing *is_enabled*
     lets deployments turn event triggers on and off live without restarting.
+
+    With *listen_for_tickets* off, ticket writes are recorded by
+    :func:`record_ticket_changes` instead, from a request's own background task. A
+    process that does this starts no worker thread for them.
     """
     global _wiring, _worker
     previous = _wiring
@@ -632,7 +650,9 @@ def configure(
         notify_ticket_change(change)
 
     unsubscribe = (
-        factory_runtime.on_ticket_events(_on_ticket_event) if factory_runtime is not None else None
+        factory_runtime.on_ticket_events(_on_ticket_event)
+        if factory_runtime is not None and listen_for_tickets
+        else None
     )
     _wiring = _Wiring(
         scheduled_task_store=scheduled_task_store,
@@ -641,6 +661,7 @@ def configure(
         factory_runtime=factory_runtime,
         is_enabled=is_enabled,
         unsubscribe_tickets=unsubscribe,
+        groups_events=groups_events,
     )
 
 
@@ -660,7 +681,13 @@ def install_scheduler_wake(
 
 def max_event_runs_per_minute(task: ScheduledTask) -> int:
     """The per-minute cap on *task*'s event runs on this server."""
-    if _groups_events and events_share_hosts(task):
+    wiring = _wiring
+    grouped = (
+        wiring.groups_events
+        if wiring is not None and wiring.groups_events is not None
+        else _groups_events
+    )
+    if grouped and events_share_hosts(task):
         return MAX_EVENT_RUNS_PER_MINUTE
     return MAX_UNGROUPED_EVENT_RUNS_PER_MINUTE
 
@@ -742,6 +769,32 @@ def notify(
         type=event_type, session_id=session_id, occurrence=occurrence or uuid.uuid4().hex
     )
     return _submit(_record, event, conversation)
+
+
+def records_ticket_writes() -> bool:
+    """Whether ticket writes must record their own occurrences: triggers are on and no
+    ticket listener records them, as on the project plane."""
+    wiring = _wiring
+    return (
+        wiring is not None
+        and wiring.factory_runtime is not None
+        and wiring.unsubscribe_tickets is None
+        and enabled()
+    )
+
+
+def record_ticket_changes(changes: Sequence[TicketActivityChange]) -> None:
+    """Record the automation occurrences of ticket writes a request just made.
+
+    Blocking: call it through a joined worker thread from a request's background task.
+    Each change is recorded in its own workspace, as the trigger worker would. Where a
+    ticket listener records writes, this records nothing, so no occurrence is doubled.
+    """
+    if not records_ticket_writes():
+        return
+    for change in changes:
+        with workspace_scope(change.workspace_id):
+            _record_ticket(change)
 
 
 def notify_ticket_change(change: TicketActivityChange) -> Future[None] | None:
@@ -1054,7 +1107,7 @@ def _record_held(events: list[_Held]) -> bool:
     return False
 
 
-def _session_triggered_tasks(wiring: _Wiring) -> list[ScheduledTask]:
+def _session_triggered_tasks(wiring: _Wiring) -> _TriggerTasks:
     cached = _task_lists.get(_TASK_LIST_KEY)
     now = time.monotonic()
     invalidated = _invalidated_at.get(current_workspace_id())
@@ -1069,14 +1122,27 @@ def _session_triggered_tasks(wiring: _Wiring) -> list[ScheduledTask]:
     while True:
         if not enabled():
             # Turned off mid-refill: read no more pages, and cache nothing.
-            return []
+            return _TriggerTasks({}, frozenset(), frozenset())
         page, after = wiring.scheduled_task_store.list_event_triggered_tasks(
             provider=SESSION_TRIGGER_PROVIDER, after=after, limit=_TASK_PAGE_SIZE
         )
         tasks.extend(page)
         if after is None:
             break
-    _task_lists[_TASK_LIST_KEY] = (now, tasks)
+    by_event: dict[str, list[tuple[ScheduledTask, SessionTriggerConfig]]] = {}
+    for task in tasks:
+        config = parse_session_trigger(task.trigger_config)
+        if config is not None:
+            candidate = (task, config)
+            for event_type in config.events:
+                by_event.setdefault(event_type, []).append(candidate)
+    listed = _TriggerTasks(
+        by_event={event_type: tuple(candidates) for event_type, candidates in by_event.items()},
+        # Unreadable triggers still identify automation-owned sessions for the loop guard.
+        task_ids=frozenset(task.id for task in tasks),
+        session_ids=frozenset(task.session_id for task in tasks if task.session_id is not None),
+    )
+    _task_lists[_TASK_LIST_KEY] = (now, listed)
     # From the first tasks only, so a refill does a bounded amount of work for it; a
     # session past them waits for the next poll instead of waking it.
     _continued_sessions[current_workspace_id()] = frozenset(
@@ -1084,7 +1150,7 @@ def _session_triggered_tasks(wiring: _Wiring) -> list[ScheduledTask]:
         for task in itertools.islice(tasks, _MAX_WAKE_TASKS)
         if task.session_mode == "continue" and task.session_id is not None
     )
-    return tasks
+    return listed
 
 
 def _access_root_id(conversation: Conversation) -> str:
@@ -1095,20 +1161,18 @@ def _access_root_id(conversation: Conversation) -> str:
 
 
 def _is_event_automation_session(
-    tasks: list[ScheduledTask], conversation: Conversation | None, root: Conversation | None
+    tasks: _TriggerTasks, conversation: Conversation | None, root: Conversation | None
 ) -> bool:
     """Whether any of *tasks*, the event-triggered ones, created or continues the session.
 
     Such a session's routine events don't wake other event automations either, so two
     of them cannot keep waking each other.
     """
-    task_ids = {task.id for task in tasks}
-    continued = {task.session_id for task in tasks if task.session_id is not None}
     return any(
         session is not None
         and (
-            session.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY) in task_ids
-            or session.id in continued
+            session.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY) in tasks.task_ids
+            or session.id in tasks.session_ids
         )
         for session in (conversation, root)
     )
@@ -1163,12 +1227,7 @@ def _record(event: SessionEvent, conversation: Conversation | None) -> None:
     if not enabled() or wiring is None:
         return
     listed = _session_triggered_tasks(wiring)
-    matched = [
-        (task, config)
-        for task in listed
-        if (config := parse_session_trigger(task.trigger_config)) is not None
-        and event.type in config.events
-    ]
+    matched = listed.by_event.get(event.type, ())
     if not matched:
         return
     conv = conversation or wiring.conversation_store.get_conversation(event.session_id)
@@ -1187,13 +1246,14 @@ def _record(event: SessionEvent, conversation: Conversation | None) -> None:
     projects: dict[str, str | None] = {}
     grants: dict[tuple[str, str], bool] = {}
     conversations: dict[str, Conversation | None] = {conv.id: conv, root.id: root}
-    for task, _config in matched:
+    for task, config in matched:
         if not enabled():
             return
         try:
             _record_for_task(
                 wiring,
                 task,
+                config,
                 event,
                 conv,
                 root,
@@ -1217,6 +1277,7 @@ def _record(event: SessionEvent, conversation: Conversation | None) -> None:
 def _record_for_task(
     wiring: _Wiring,
     task: ScheduledTask,
+    config: SessionTriggerConfig,
     event: SessionEvent,
     conv: Conversation,
     root: Conversation,
@@ -1272,7 +1333,7 @@ def _record_for_task(
             ),
         )
 
-    _hold_matching(task, matches, trigger_key, now, report)
+    _hold_matching(task, config, matches, trigger_key, now, report)
 
 
 def _record_ticket(change: TicketActivityChange) -> None:
@@ -1282,13 +1343,7 @@ def _record_ticket(change: TicketActivityChange) -> None:
         return
     factory = wiring.factory_runtime
     listed = _session_triggered_tasks(wiring)
-    candidates = [
-        (task, config)
-        for task in listed
-        if (config := parse_session_trigger(task.trigger_config)) is not None
-        and any(ev in TICKET_EVENT_TYPES for ev in config.events)
-    ]
-    if not candidates:
+    if not any(listed.by_event.get(event_type) for event_type in TICKET_EVENT_TYPES):
         return
     events_page = factory.tickets.list_events(
         change.project_id,
@@ -1303,7 +1358,7 @@ def _record_ticket(change: TicketActivityChange) -> None:
     event_type = _TICKET_KIND_TO_EVENT.get(ticket_event.kind)
     if event_type is None:
         return
-    matched = [(task, config) for task, config in candidates if event_type in config.events]
+    matched = listed.by_event.get(event_type, ())
     if not matched:
         return
     ticket = factory.tickets.get_ticket(change.project_id, change.ticket_id)
@@ -1385,11 +1440,11 @@ def _record_ticket(change: TicketActivityChange) -> None:
 
         return report
 
-    for task, _config in matched:
+    for task, config in matched:
         if not enabled():
             return
         try:
-            _hold_matching(task, matches, trigger_key, now, reporter(task))
+            _hold_matching(task, config, matches, trigger_key, now, reporter(task))
         except Exception:
             _logger.exception(
                 "Recording ticket event %s on %s/%s for task %s failed",
@@ -1402,6 +1457,7 @@ def _record_ticket(change: TicketActivityChange) -> None:
 
 def _hold_matching(
     task: ScheduledTask,
+    config: SessionTriggerConfig,
     matches: Callable[[ScheduledTask, SessionTriggerConfig], bool],
     trigger_key: str,
     now: int,
@@ -1413,20 +1469,22 @@ def _hold_matching(
     written, the event is matched against it as read then, so an edit on another
     replica loses no event; see :func:`_record_held`.
     """
-    config = parse_session_trigger(task.trigger_config)
-    worker = _worker
-    if config is None or worker is None or not matches(task, config):
+    if not matches(task, config):
         return
-    worker.hold(
-        _Held(
-            task=task,
-            trigger_key=trigger_key,
-            matched_at=now,
-            matches=matches,
-            report=report,
-            ctx=contextvars.copy_context(),
-        )
+    held = _Held(
+        task=task,
+        trigger_key=trigger_key,
+        matched_at=now,
+        matches=matches,
+        report=report,
+        ctx=contextvars.copy_context(),
     )
+    worker = _worker
+    if worker is None:
+        # A request-scoped write, on a process with no batching worker, records at once.
+        _record_held([held])
+        return
+    worker.hold(held)
 
 
 def _clip(text: str, limit: int) -> str:

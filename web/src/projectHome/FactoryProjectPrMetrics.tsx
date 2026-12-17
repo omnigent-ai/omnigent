@@ -214,6 +214,7 @@ export function FactoryProjectPrMetrics({
     gcTime: Infinity,
   });
   function refuse(currentKey?: readonly unknown[]) {
+    rebuildAbort.current?.abort();
     client.setQueryData(refusalKey, true);
     const current = currentKey
       ? client.getQueryCache().find({ queryKey: currentKey, exact: true })
@@ -283,7 +284,8 @@ export function FactoryProjectPrMetrics({
               settledAt: Date.now(),
             },
       );
-      void client.invalidateQueries({ queryKey: mergedKey, exact: true });
+      if (!client.getQueryData(refusalKey))
+        void client.invalidateQueries({ queryKey: mergedKey, exact: true });
     } catch (error) {
       if (denied(error)) {
         refuse();

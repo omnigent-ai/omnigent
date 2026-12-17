@@ -164,10 +164,9 @@ def test_deregister_fails_pending_import_streams() -> None:
 
     assert registry.deregister("host_imp") is True
 
-    kind, data = queue.get_nowait()
-    assert kind == "done"
-    assert data["status"] == "failed"
-    assert "disconnected mid-import" in str(data["error"])
+    # A terminal marker, not a failed "done": the import reports the disconnect.
+    kind, _data = queue.get_nowait()
+    assert kind == "disconnected"
     assert conn.pending_import_local == {}
 
 
@@ -181,9 +180,8 @@ def test_register_replacement_fails_stale_pending_import_streams() -> None:
 
     registry.register("host_imp2", FakeWebSocket(), _make_hello(), owner="bob")
 
-    kind, data = queue.get_nowait()
-    assert kind == "done"
-    assert data["status"] == "failed"
+    kind, _data = queue.get_nowait()
+    assert kind == "disconnected"
 
 
 async def test_deregister_fails_inventory_waiters_and_ignores_settled_futures() -> None:

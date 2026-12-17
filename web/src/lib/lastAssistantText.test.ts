@@ -146,6 +146,34 @@ describe("leadingSentences", () => {
     expect(leadingSentences("Only one.", 2)).toBe("Only one.");
     expect(leadingSentences("```\ncode only\n```", 2)).toBe("");
   });
+
+  it.each([0, 1, 2, 2.5, 10, -1, -2.5, -10, NaN, Infinity, -Infinity])(
+    "preserves sentence-count slicing for %s",
+    (count) => {
+      const text = "First sentence. Second sentence! Third sentence?";
+      const expected = [...new Intl.Segmenter(undefined, { granularity: "sentence" }).segment(text)]
+        .slice(0, count)
+        .map(({ segment }) => segment.trim())
+        .join(" ");
+      expect(leadingSentences(text, count)).toBe(expected);
+    },
+  );
+
+  it("only iterates the requested sentences of a long reply", () => {
+    const sentence = "The implementation is complete. ";
+    const sentences = new Intl.Segmenter(undefined, { granularity: "sentence" }).segment(sentence);
+    const iterator = sentences[Symbol.iterator]();
+    // Count real ICU iterations so the work bound does not depend on machine speed.
+    const next = vi.spyOn(Object.getPrototypeOf(iterator) as typeof iterator, "next");
+    try {
+      expect(leadingSentences(sentence.repeat(10_000), 2)).toBe(
+        "The implementation is complete. The implementation is complete.",
+      );
+      expect(next).toHaveBeenCalledTimes(2);
+    } finally {
+      next.mockRestore();
+    }
+  });
 });
 
 describe("previewText", () => {
