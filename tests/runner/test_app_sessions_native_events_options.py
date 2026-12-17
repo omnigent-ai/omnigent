@@ -542,6 +542,81 @@ async def test_events_clear_on_claude_native_types_clear_into_the_tui(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure", "expected_status"),
+    [(None, 200), (RuntimeError("tmux target is not advertised"), 503), (OSError("gone"), 503)],
+)
+async def test_events_run_in_background_on_claude_native_presses_ctrl_b(
+    monkeypatch: pytest.MonkeyPatch,
+    failure: Exception | None,
+    expected_status: int,
+) -> None:
+    """
+    ``run_in_background`` sends Ctrl+B to the session's own pane and reports the outcome.
+
+    200 tells the server the key reached Claude Code; a pane that isn't attached
+    returns 503 with a stable code so the web shows an error instead of a silent no-op.
+    """
+    session_id = "6b0f2e9d8c7a41b3a5d4e3f2c1b0a9f8"
+    captured: list[tuple[Path, float]] = []
+
+    def _fake_inject(bridge_dir: Path, *, timeout_s: float) -> None:
+        """Record the target pane, or fail as the bridge would."""
+        captured.append((bridge_dir, timeout_s))
+        if failure is not None:
+            raise failure
+
+    monkeypatch.setattr(claude_native_bridge, "inject_run_in_background", _fake_inject)
+    app, _ = await _build_app_for_spec(_harness_spec("claude-native"))
+
+    async with _runner_client(app) as client:
+        create_resp = await client.post(
+            "/v1/sessions",
+            json={"session_id": session_id, "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb"},
+        )
+        assert create_resp.status_code == 201, create_resp.text
+        resp = await client.post(
+            f"/v1/sessions/{session_id}/events", json={"type": "run_in_background"}
+        )
+
+    assert resp.status_code == expected_status, resp.text
+    assert captured == [(bridge_dir_for_conversation_id(session_id), 1.0)]
+    if failure is not None:
+        assert resp.json()["error"] == "claude_native_run_in_background_failed"
+
+
+async def test_events_run_in_background_on_non_native_session_is_204_noop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Other harnesses have no Ctrl+B to send, so the runner answers 204 untouched."""
+
+    def _fail_inject(bridge_dir: Path, *, timeout_s: float) -> None:
+        """Fail the test if a non-native session reaches the pane."""
+        raise AssertionError("run_in_background must not touch tmux for this harness")
+
+    monkeypatch.setattr(claude_native_bridge, "inject_run_in_background", _fail_inject)
+    app, _ = await _build_app_for_spec(
+        AgentSpec(spec_version=1, name="t", executor=ExecutorSpec(type="omnigent", config={}))
+    )
+
+    async with _runner_client(app) as client:
+        create_resp = await client.post(
+            "/v1/sessions",
+            json={
+                "session_id": "7c1a3f0e9d8b42c4b6e5f4a3d2c1b0e9",
+                "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb",
+            },
+        )
+        assert create_resp.status_code == 201, create_resp.text
+        resp = await client.post(
+            "/v1/sessions/7c1a3f0e9d8b42c4b6e5f4a3d2c1b0e9/events",
+            json={"type": "run_in_background"},
+        )
+
+    assert resp.status_code == 204, resp.text
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("error_type", [RuntimeError, OSError])
 async def test_events_compact_on_native_session_returns_503_when_bridge_not_ready(
     monkeypatch: pytest.MonkeyPatch,

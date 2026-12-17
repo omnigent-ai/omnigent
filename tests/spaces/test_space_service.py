@@ -4837,8 +4837,7 @@ def test_a_discarded_draft_is_gone_and_its_description_goes_with_it(spaces: Fixt
     with pytest.raises(NotFound):
         service.get(app["id"])
     # The viewer's private folder for it, description included, goes with it.
-    own = spaces.store._user_dir(person(1)) / "spaces" / app["id"]
-    assert not own.exists() or not [path for path in own.rglob("*") if path.is_file()]
+    assert not spaces.stored_user_folder(person(1), app)
 
 
 def test_a_failed_draft_write_leaves_neither_space_nor_folder_behind(
@@ -4860,8 +4859,8 @@ def test_a_failed_draft_write_leaves_neither_space_nor_folder_behind(
     with pytest.raises(RuntimeError):
         service.create("Reading list", "Lost before it was written")
     assert service.list_owned() == {"items": [], "next_cursor": None}
-    user_dir = spaces.store._user_dir(person(1))
-    assert not [path for path in user_dir.rglob("*") if path.is_file()]
+    left_behind = spaces.user_tree(person(1))
+    assert not left_behind, left_behind
 
 
 def test_only_the_request_that_creates_an_action_reports_it(
@@ -4882,3 +4881,58 @@ def test_only_the_request_that_creates_an_action_reports_it(
 
     assert late["id"] == first["id"]
     assert (creator.created, replayer.created) == (True, False)
+
+
+def test_data_list_rides_the_batch_reads_and_the_other_reads_do_not(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = spaces.service(1)
+    app = publish_board(service)
+    for index in range(10):
+        rpc(
+            service,
+            app,
+            "create",
+            id=f"c{index:02d}",
+            value={"title": f"Card {index}"},
+            operation_id=f"o{index}",
+        )
+
+    batched: list[int] = []
+    original = HookedFiles.read_json_batch
+
+    def counting(self, paths, *args, _original=original, **kwargs):  # type: ignore[no-untyped-def]
+        batched.append(len(paths))
+        return _original(self, paths, *args, **kwargs)
+
+    # The service constructs the fixture's wrapping scope (HookedFiles) for
+    # every read, so the capability and the counting are declared on exactly
+    # that class — the one the page's real construction goes through — rather
+    # than on every SpaceFiles.
+    monkeypatch.setattr(HookedFiles, "read_json_batch", counting)
+    monkeypatch.setattr(HookedFiles, "batches_reads", True)
+
+    listed = rpc(service, app, "list", limit=100)["items"]
+    assert [item["id"] for item in listed] == [f"c{index:02d}" for index in range(10)]
+    # The page's reads ride multi-path batches, not one read at a time.
+    assert batched and max(batched) > 1
+
+    # A record read, and an incremental change poll from a real cursor, read
+    # one path at a time as before.
+    batched.clear()
+    assert rpc(service, app, "get", id="c00")["value"] == {"title": "Card 0"}
+    start = rpc(service, app, "changes", since=None)["cursor"]
+    rpc(service, app, "create", id="late", value={"title": "Late"}, operation_id="o-late")
+    answer = rpc(service, app, "changes", since=start)
+    assert answer["changed"] == ["cards"] and not answer["resync"]
+    assert batched == []
+
+    # A store that does not declare batching reads its list page as it always has.
+    monkeypatch.setattr(HookedFiles, "batches_reads", False)
+    batched.clear()
+    listed = rpc(service, app, "list", limit=100)["items"]
+    assert [item["id"] for item in listed] == [
+        *[f"c{index:02d}" for index in range(10)],
+        "late",
+    ]
+    assert batched == []

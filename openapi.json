@@ -1516,6 +1516,81 @@
         "title": "ChildSessionSummary",
         "type": "object"
       },
+      "ChromeBrowserCopySignInsRequest": {
+        "description": "Optional body for copying sign-ins.",
+        "properties": {
+          "domains": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Domains"
+          }
+        },
+        "title": "ChromeBrowserCopySignInsRequest",
+        "type": "object"
+      },
+      "ChromeBrowserHostChromeSaveRequest": {
+        "description": "Body for turning a host's own Chrome on or off.",
+        "properties": {
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "enabled"
+        ],
+        "title": "ChromeBrowserHostChromeSaveRequest",
+        "type": "object"
+      },
+      "ChromeBrowserProfileSetupSaveRequest": {
+        "description": "Body for saving a host's own profile setup setting.",
+        "properties": {
+          "profile_setup": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Profile Setup"
+          }
+        },
+        "required": [
+          "profile_setup"
+        ],
+        "title": "ChromeBrowserProfileSetupSaveRequest",
+        "type": "object"
+      },
+      "ChromeBrowserSetupStartRequest": {
+        "description": "Optional body for starting setup.",
+        "properties": {
+          "start_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Start Url"
+          }
+        },
+        "title": "ChromeBrowserSetupStartRequest",
+        "type": "object"
+      },
       "ClearCodexGoalResponse": {
         "description": "Response body for `DELETE /v1/sessions/{id}/codex_goal`.",
         "properties": {
@@ -2843,8 +2918,15 @@
             "title": "Reasoning Effort"
           },
           "rrule": {
-            "title": "Rrule",
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rrule"
           },
           "session_id": {
             "anyOf": [
@@ -2891,6 +2973,18 @@
             "default": "UTC",
             "title": "Timezone"
           },
+          "trigger_config": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trigger Config"
+          },
           "workflow_details": {
             "anyOf": [
               {
@@ -2929,7 +3023,6 @@
         },
         "required": [
           "name",
-          "rrule",
           "agent_id"
         ],
         "title": "CreateScheduledTaskRequest",
@@ -4540,6 +4633,22 @@
       "ImportFailureRef": {
         "description": "One session that could not be imported, with a user-facing reason.\n\n`external_session_id` / `source` name the source session when known (a\nhost that reports only a count leaves them `None`); `reason` explains the\nfailure so the UI can show it instead of an anonymous \"N failed\". Also the\nshape of each `{\"event\": \"failed\", ...}` line on the stream endpoint.",
         "properties": {
+          "code": {
+            "default": "session_unreadable",
+            "title": "Code",
+            "type": "string"
+          },
+          "error_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Id"
+          },
           "external_session_id": {
             "anyOf": [
               {
@@ -4554,6 +4663,11 @@
           "reason": {
             "title": "Reason",
             "type": "string"
+          },
+          "retryable": {
+            "default": false,
+            "title": "Retryable",
+            "type": "boolean"
           },
           "source": {
             "anyOf": [
@@ -5291,7 +5405,7 @@
         "type": "object"
       },
       "MCPServerSummary": {
-        "description": "Safe subset of an MCP server's configuration for API exposure.\n\nHeader values are redacted (`\"[REDACTED]\"`) so callers can see\nwhich headers are configured without leaking the actual secrets.\n`env` is still fully excluded.",
+        "description": "Safe subset of an MCP server's configuration for API exposure.\n\nHeader values are redacted (`\"[REDACTED]\"`) so callers can see\nwhich headers are configured without leaking the actual secrets.\n`env` is still fully excluded. Build it with `mcp_server_summary`,\nwhich also reduces `url` to its origin and empties `args` for callers\nwho can't edit the agent.",
         "properties": {
           "args": {
             "description": "Command-line arguments for `transport=\"stdio\"` servers, e.g. `[\"mcp-server-github\"]`. Empty list when unset.",
@@ -5361,6 +5475,21 @@
           "transport"
         ],
         "title": "MCPServerSummary",
+        "type": "object"
+      },
+      "ManagedMemorySettings": {
+        "additionalProperties": false,
+        "description": "The caller's workspace-wide choice, independent of service availability.",
+        "properties": {
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "enabled"
+        ],
+        "title": "ManagedMemorySettings",
         "type": "object"
       },
       "MarkAllReadRequest": {
@@ -5742,6 +5871,116 @@
         "title": "McpToolsResponse",
         "type": "object"
       },
+      "MemoryBatchDeleteByIdRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "entry_ids": {
+            "items": {
+              "maxLength": 255,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 100,
+            "minItems": 1,
+            "title": "Entry Ids",
+            "type": "array"
+          }
+        },
+        "required": [
+          "entry_ids"
+        ],
+        "title": "MemoryBatchDeleteByIdRequest",
+        "type": "object"
+      },
+      "MemoryBatchDeleteByIdResult": {
+        "properties": {
+          "entry_id": {
+            "title": "Entry Id",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "deleted",
+              "missing",
+              "failed"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "entry_id",
+          "status"
+        ],
+        "title": "MemoryBatchDeleteByIdResult",
+        "type": "object"
+      },
+      "MemoryBatchDeleteRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "paths": {
+            "items": {
+              "maxLength": 512,
+              "type": "string"
+            },
+            "maxItems": 100,
+            "minItems": 1,
+            "title": "Paths",
+            "type": "array"
+          }
+        },
+        "required": [
+          "paths"
+        ],
+        "title": "MemoryBatchDeleteRequest",
+        "type": "object"
+      },
+      "MemoryBatchDeleteResponse": {
+        "properties": {
+          "results": {
+            "items": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/MemoryBatchDeleteResult"
+                },
+                {
+                  "$ref": "#/components/schemas/MemoryBatchDeleteByIdResult"
+                }
+              ]
+            },
+            "title": "Results",
+            "type": "array"
+          }
+        },
+        "required": [
+          "results"
+        ],
+        "title": "MemoryBatchDeleteResponse",
+        "type": "object"
+      },
+      "MemoryBatchDeleteResult": {
+        "properties": {
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "deleted",
+              "missing",
+              "failed"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "status"
+        ],
+        "title": "MemoryBatchDeleteResult",
+        "type": "object"
+      },
       "MemoryDeleteResponse": {
         "description": "Response of `DELETE /v1/memory/entry`.",
         "properties": {
@@ -5761,7 +6000,7 @@
         "properties": {
           "entries": {
             "items": {
-              "$ref": "#/components/schemas/MemoryEntryResponse"
+              "$ref": "#/components/schemas/SelectableMemoryEntry"
             },
             "title": "Entries",
             "type": "array"
@@ -5831,7 +6070,7 @@
         "description": "One ranked search result.",
         "properties": {
           "entry": {
-            "$ref": "#/components/schemas/MemoryEntryResponse"
+            "$ref": "#/components/schemas/SelectableMemoryEntry"
           },
           "score": {
             "format": "double",
@@ -7119,6 +7358,18 @@
             ],
             "default": null,
             "title": "Agent Id"
+          },
+          "automatic_approval": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Automatic Approval"
           },
           "cost_control_mode_override": {
             "anyOf": [
@@ -8555,6 +8806,59 @@
         "title": "ScheduledTaskRunStatsDay",
         "type": "object"
       },
+      "SelectableMemoryEntry": {
+        "properties": {
+          "content": {
+            "title": "Content",
+            "type": "string"
+          },
+          "created_at": {
+            "format": "int64",
+            "title": "Created At",
+            "type": "integer"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
+          "entry_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Entry Id"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "int64",
+            "title": "Updated At",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "path",
+          "content",
+          "description",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "SelectableMemoryEntry",
+        "type": "object"
+      },
       "SendCommentsRequest": {
         "description": "Request body for `POST .../comments/send`.",
         "properties": {
@@ -8743,6 +9047,11 @@
             "title": "Memory",
             "type": "boolean"
           },
+          "memory_search": {
+            "default": false,
+            "title": "Memory Search",
+            "type": "boolean"
+          },
           "move_to_managed_sandbox": {
             "default": false,
             "title": "Move To Managed Sandbox",
@@ -8893,6 +9202,11 @@
           "scheduled_task_session_modes": {
             "default": true,
             "title": "Scheduled Task Session Modes",
+            "type": "boolean"
+          },
+          "scheduled_task_session_triggers": {
+            "default": false,
+            "title": "Scheduled Task Session Triggers",
             "type": "boolean"
           },
           "scheduled_task_shared_with_me": {
@@ -9095,6 +9409,11 @@
           },
           "single_user": {
             "title": "Single User",
+            "type": "boolean"
+          },
+          "smart_routing_automatic_approval": {
+            "default": true,
+            "title": "Smart Routing Automatic Approval",
             "type": "boolean"
           },
           "smart_routing_enabled": {
@@ -10195,6 +10514,18 @@
           "agent_id": {
             "title": "Agent Id",
             "type": "string"
+          },
+          "automatic_approval": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Automatic Approval"
           },
           "cost_control_mode_override": {
             "anyOf": [
@@ -12259,6 +12590,19 @@
             "description": "The *requesting user's* \"last seen\" wall-clock baseline in seconds for this session, or `None` when they have never seen it. Per-viewer (built from the server's in-memory per-user read-state, written by `PUT /v1/sessions/{id}/read-state`); the unread dot shows when `updated_at > viewer_last_seen` and the session is finished. In-memory only \u2014 resets on a server restart.",
             "title": "Viewer Last Seen"
           },
+          "viewer_read_state_revision": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Epoch-microsecond revision of the *requesting user's* latest read-state write for this session, or `None`. Increases with every write on the serving replica; in-memory only.",
+            "title": "Viewer Read State Revision"
+          },
           "viewer_unread": {
             "default": false,
             "description": "Whether the *requesting user* explicitly marked this session unread. Per-viewer; lifts the active-row dot suppression on the client. `False` by default.",
@@ -13701,6 +14045,24 @@
             "description": "Per-shell detail for the running tally above, so a reload can restore each shell's description/command. `None` when none are tracked (or when an older runner reported only the count).",
             "title": "Background Tasks"
           },
+          "background_work_running": {
+            "default": false,
+            "description": "Whether work outlives the session's turn, as the session list reports it.",
+            "title": "Background Work Running",
+            "type": "boolean"
+          },
+          "blocked_on": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why a `running` session's agent is parked on a terminal prompt, e.g. `\"permission prompt\"`, as the session list reports it. `None` when it isn't parked.",
+            "title": "Blocked On"
+          },
           "context_window": {
             "anyOf": [
               {
@@ -13742,6 +14104,13 @@
             "description": "Unix epoch seconds of creation.",
             "format": "int64",
             "title": "Created At",
+            "type": "integer"
+          },
+          "dropped_pending_inputs": {
+            "default": 0,
+            "description": "Waiting messages the in-memory index dropped past its per-session cap, as counted by the replica that served the read. `0` when none were dropped.",
+            "format": "int64",
+            "title": "Dropped Pending Inputs",
             "type": "integer"
           },
           "external_session_id": {
@@ -13820,7 +14189,7 @@
                 "type": "null"
               }
             ],
-            "description": "Whether the session's host tunnel is live (status online and fresh within the host liveness TTL). `None` when the session has no `host_id` (CLI/local). Used only to choose what the open view shows when `runner_online` is `False` \u2014 host alive \u21d2 \"send a message to wake the runner\"; host dead \u21d2 \"reconnect / fork\". Never participates in the reachability decision.",
+            "description": "Whether the session's host tunnel is live (status online and fresh within the host liveness TTL). `None` when the session has no `host_id` (CLI/local). Used to choose what the open view shows when `runner_online` is `False` \u2014 host alive \u21d2 \"send a message to wake the runner\"; host dead \u21d2 \"reconnect / fork\". The web client also uses it to time releasing sends held for an offline host. Never participates in the reachability decision.",
             "title": "Host Online"
           },
           "host_resumable": {
@@ -14939,10 +15308,11 @@
           },
           "reason": {
             "default": "clear",
-            "description": "Why the session was superseded: `\"clear\"` (a `/clear`) or `\"rewind\"` (a `/rewind` onto a truncated fork).",
+            "description": "Why the session was superseded: `\"clear\"` (a `/clear`), `\"rewind\"` (a `/rewind` onto a truncated fork), or `\"role_restart\"` (a teammate replacement keeping its history).",
             "enum": [
               "clear",
-              "rewind"
+              "rewind",
+              "role_restart"
             ],
             "title": "Reason",
             "type": "string"
@@ -15698,6 +16068,17 @@
             "default": "project",
             "title": "Object",
             "type": "string"
+          },
+          "owner_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Owner Id"
           },
           "permission_level": {
             "format": "int64",
@@ -17103,6 +17484,18 @@
             ],
             "title": "Timezone"
           },
+          "trigger_config": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trigger Config"
+          },
           "workflow_details": {
             "anyOf": [
               {
@@ -17413,6 +17806,183 @@
           }
         },
         "title": "UpdateSessionRequest",
+        "type": "object"
+      },
+      "UpdateTriggerSubscriptionRequest": {
+        "additionalProperties": false,
+        "description": "Body for `PATCH /v1/scheduled-tasks/{id}/trigger-subscription`.\n\nUpdates only the filter and mute conditions of an `omnigent` event\ntrigger. Prompt, permission mode, execution target, schedule, state, and\n`include_own_sessions` cannot be changed through this endpoint.",
+        "properties": {
+          "agent_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 64,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Agent Ids"
+          },
+          "created_by_session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created By Session Id"
+          },
+          "events": {
+            "anyOf": [
+              {
+                "items": {
+                  "enum": [
+                    "session.created",
+                    "session.renamed",
+                    "session.archived",
+                    "session.unarchived",
+                    "turn.completed",
+                    "turn.failed",
+                    "input.requested",
+                    "input.resolved",
+                    "comment.created",
+                    "ticket.created",
+                    "ticket.updated",
+                    "ticket.ask",
+                    "ticket.comment"
+                  ],
+                  "type": "string"
+                },
+                "maxItems": 64,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Events"
+          },
+          "labels": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "maxProperties": 16,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Labels"
+          },
+          "mute_session_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 256,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mute Session Ids"
+          },
+          "muted_session_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 256,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Muted Session Ids"
+          },
+          "project_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 64,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Ids"
+          },
+          "session_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 128,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session Ids"
+          },
+          "title_contains": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title Contains"
+          },
+          "unmute_session_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 256,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Unmute Session Ids"
+          }
+        },
+        "title": "UpdateTriggerSubscriptionRequest",
         "type": "object"
       },
       "UpdateWorkflowRequest": {
@@ -19371,6 +19941,186 @@
         ]
       }
     },
+    "/v1/hosts/{host_id}/chrome_browser/host_chrome": {
+      "get": {
+        "description": "Whether the host runs its own Chrome for the Chrome browser tab, and why.",
+        "operationId": "get_host_chrome_browser_host_chrome_v1_hosts__host_id__chrome_browser_host_chrome_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "host_id",
+            "required": true,
+            "schema": {
+              "title": "Host Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Host Chrome Browser Host Chrome",
+        "tags": [
+          "chrome-browser"
+        ]
+      },
+      "put": {
+        "description": "Start or stop the host's own Chrome now and save it in the host's config.yaml.",
+        "operationId": "save_host_chrome_browser_host_chrome_v1_hosts__host_id__chrome_browser_host_chrome_put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "host_id",
+            "required": true,
+            "schema": {
+              "title": "Host Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChromeBrowserHostChromeSaveRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Save Host Chrome Browser Host Chrome",
+        "tags": [
+          "chrome-browser"
+        ]
+      }
+    },
+    "/v1/hosts/{host_id}/chrome_browser/profile_setup": {
+      "get": {
+        "description": "The host's saved profile setup setting, and the server's, which wins when set.",
+        "operationId": "get_host_chrome_browser_profile_setup_v1_hosts__host_id__chrome_browser_profile_setup_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "host_id",
+            "required": true,
+            "schema": {
+              "title": "Host Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Host Chrome Browser Profile Setup",
+        "tags": [
+          "chrome-browser"
+        ]
+      },
+      "put": {
+        "description": "Save the host's own profile setup setting, for sessions started afterwards.",
+        "operationId": "save_host_chrome_browser_profile_setup_v1_hosts__host_id__chrome_browser_profile_setup_put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "host_id",
+            "required": true,
+            "schema": {
+              "title": "Host Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChromeBrowserProfileSetupSaveRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Save Host Chrome Browser Profile Setup",
+        "tags": [
+          "chrome-browser"
+        ]
+      }
+    },
     "/v1/hosts/{host_id}/credentials/detected": {
       "get": {
         "description": "List adoptable credentials already present on a connected host.\n\nBacks the setup dialog's \"adopt an existing credential\" affordance: the\nhost reports which UI-auth-family credentials it already has as\nNON-secret descriptors (family + source label + env var name), so the UI\ncan offer a one-click \"Use it\". Owner-scoped and flag-gated like the\ncredential-write route (404 when disabled). Never returns a secret value.\n\n**Returns:** `{\"object\": \"detected_credentials\", \"credentials\": [...]}`.\n\n**Raises**\n\n- `HTTPException` \u2014 404 when disabled or host unknown, 403 when not the owner, 409 when offline or the host daemon is too old to detect credentials, 502/504 on host failure/timeout.",
@@ -20808,7 +21558,7 @@
     },
     "/v1/imports/local/stream": {
       "post": {
-        "description": "Stream local transcripts from a chosen host.\n\nSame import as the buffered `POST /v1/imports/local`, but responds with\nNDJSON: one `{\"event\": \"session\", ...}` line per newly imported session\nas its frame lands, so the caller lists sessions as they arrive rather\nthan waiting out the whole batch. Each session that could not be imported\nemits one `{\"event\": \"failed\", \"external_session_id\", \"source\", \"reason\"}` line (after the successes), and a terminal\n`{\"event\": \"done\", ...}` carries the tally plus the full `failures`\nlist. A mid-stream host read failure emits `{\"event\": \"error\", ...}`\nbefore `done` (the sessions read so far are already committed and a\nretry is idempotent). Request validation still fails ahead of the stream\nwith the usual HTTP error.",
+        "description": "Stream local transcripts from a chosen host.\n\nSame import as the buffered `POST /v1/imports/local`, but responds with\nNDJSON: one `{\"event\": \"session\", ...}` line per newly imported session\nas its frame lands, so the caller lists sessions as they arrive rather\nthan waiting out the whole batch. Each session that could not be imported\nemits one `{\"event\": \"failed\", \"external_session_id\", \"source\", \"reason\", \"code\", \"retryable\"}` line (after the successes), and a\nterminal `{\"event\": \"done\", ...}` carries the tally plus the full\n`failures` list. A mid-stream failure emits `{\"event\": \"error\", \"error_id\", \"message\", \"code\", \"retryable\"}` before `done` (the\nsessions read so far are already committed and a retry is idempotent).\nRequest validation still fails ahead of the stream with the usual HTTP\nerror.",
         "operationId": "import_local_sessions_stream_v1_imports_local_stream_post",
         "requestBody": {
           "content": {
@@ -21263,6 +22013,55 @@
           }
         },
         "summary": "List Entries",
+        "tags": [
+          "memory"
+        ]
+      }
+    },
+    "/v1/memory/entries:batchDelete": {
+      "post": {
+        "operationId": "batch_delete_entries_v1_memory_entries_batchDelete_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/MemoryBatchDeleteRequest"
+                  },
+                  {
+                    "$ref": "#/components/schemas/MemoryBatchDeleteByIdRequest"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemoryBatchDeleteResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Batch Delete Entries",
         "tags": [
           "memory"
         ]
@@ -22651,7 +23450,7 @@
     },
     "/v1/scheduled-tasks/inbox": {
       "get": {
-        "description": "Latest sessionless failures; session-linked failures use the session Inbox.",
+        "description": "Latest sessionless failures; a session-linked failure shows on its session instead.",
         "operationId": "list_automation_inbox_v1_scheduled_tasks_inbox_get",
         "parameters": [
           {
@@ -22714,7 +23513,7 @@
     },
     "/v1/scheduled-tasks/shared": {
       "get": {
-        "description": "List one page of the automations other users shared with the caller.\n\nA grant to the caller or to any of their groups counts, and each automation is\nlisted once, ordered by ID. Deleted automations, reminders and the caller's own\nautomations are left out, so a page can be short, or empty while\n`next_cursor` is set. Each item has the list's shape with `viewer_role`\n`\"viewer\"` and the owner's `owner_display_name`. Empty on a server that\ncannot share automations and for the local user. Unlike the owner's list, this\ndoesn't fail stale running runs, so it reads one run per automation.\n\n**Returns:** `{\"scheduled_tasks\": [...], \"next_cursor\": str|null}`.\n\n**Raises**\n\n- `OmnigentError` \u2014 403 for an agent's request; 422 for a malformed cursor.",
+        "description": "List one page of the automations other users shared with the caller.\n\nWith project_id, list the project's owner-filed automations using live project\nread access. Each page examines at most limit physical owner rows, including\ndeleted and unrelated rows; empty pages can have a continuation.\n\nA grant to the caller or to any of their groups counts, and each automation is\nlisted once, ordered by ID. Deleted automations, reminders and the caller's own\nautomations are left out, so a page can be short, or empty while\n`next_cursor` is set. Each item has the list's shape with `viewer_role`\n`\"viewer\"` and the owner's `owner_display_name`. Empty on a server that\ncannot share automations and for the local user. Unlike the owner's list, this\ndoesn't fail stale running runs, so it reads one run per automation.\n\n**Returns:** `{\"scheduled_tasks\": [...], \"next_cursor\": str|null}`.\n\n**Raises**\n\n- `OmnigentError` \u2014 403 for an agent's request; 422 for a malformed cursor.",
         "operationId": "list_shared_scheduled_tasks_v1_scheduled_tasks_shared_get",
         "parameters": [
           {
@@ -22731,6 +23530,23 @@
             }
           },
           {
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 64,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project Id"
+            }
+          },
+          {
             "description": "Cursor: a previous page's next_cursor",
             "in": "query",
             "name": "after",
@@ -22738,7 +23554,7 @@
             "schema": {
               "anyOf": [
                 {
-                  "maxLength": 64,
+                  "maxLength": 256,
                   "type": "string"
                 },
                 {
@@ -23490,6 +24306,61 @@
           }
         },
         "summary": "List Scheduled Task Runs",
+        "tags": [
+          "scheduled_tasks"
+        ]
+      }
+    },
+    "/v1/scheduled-tasks/{scheduled_task_id}/trigger-subscription": {
+      "patch": {
+        "description": "Update only the filter/mute conditions of an `omnigent` event trigger.\n\nWhen called from an agent session, the server requires a verified calling\nsession and allows edits only to an `omnigent` trigger that continues\nthat exact session. Safety events (`UNMUTABLE_EVENTS`) can never be\nsuppressed by per-session muting.",
+        "operationId": "update_trigger_subscription_v1_scheduled_tasks__scheduled_task_id__trigger_subscription_patch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scheduled_task_id",
+            "required": true,
+            "schema": {
+              "title": "Scheduled Task Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateTriggerSubscriptionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Update Trigger Subscription V1 Scheduled Tasks  Scheduled Task Id  Trigger Subscription Patch",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Update Trigger Subscription",
         "tags": [
           "scheduled_tasks"
         ]
@@ -25864,7 +26735,7 @@
     },
     "/v1/sessions/{session_id}/labels": {
       "get": {
-        "description": "Return only the labels for a session.\n\nNative runner bridge setup needs labels during harness spawn,\nbut the full session snapshot also loads history, skills,\nrunner status, and agent metadata. This endpoint keeps that\nspawn-time dependency to one authorized conversation read.\n\n**Returns:** The session id and labels.\n\n**Raises**\n\n- `OmnigentError` \u2014 404 if no session exists.",
+        "description": "Return only the labels for a session.\n\nNative runner bridge setup needs labels during harness spawn,\nbut the full session snapshot also loads history, skills,\nrunner status, and agent metadata. This endpoint keeps that\nspawn-time dependency to one authorized conversation read.\n\n**Returns:** The session id and labels.\n\n**Raises**\n\n- `OmnigentError` \u2014 404 if no session exists; `INVALID_INPUT` for more than `_MAX_LABEL_KEYS` keys.",
         "operationId": "get_session_labels_v1_sessions__session_id__labels_get",
         "parameters": [
           {
@@ -25875,6 +26746,26 @@
             "schema": {
               "title": "Session Id",
               "type": "string"
+            }
+          },
+          {
+            "description": "Exact label keys to read, e.g. `[\"omnigent.browser_agent_tools\"]`; only those are read and returned. Omitted, every label is.",
+            "in": "query",
+            "name": "key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Key"
             }
           }
         ],
@@ -26769,7 +27660,7 @@
     },
     "/v1/sessions/{session_id}/read-state": {
       "put": {
-        "description": "Set the calling user's read-state for one session.\n\nRequires `LEVEL_READ` on the session in multi-user mode \u2014 you can\nonly track read-state for sessions you can see. Stores the values\nverbatim (the client enforces the baseline's monotonicity and the\nunread semantics); the server does not interpret them against\nsession status. Returns `204` \u2014 the client already has the\noptimistic state and re-reads the authoritative value on the next\n`GET /v1/sessions` poll.\n\n**Parameters**\n\n- `body` \u2014 The validated `ReadStatePutRequest`.\n\n**Returns:** An empty `204 No Content` response.\n\n**Raises**\n\n- `OmnigentError` \u2014 403 if the caller lacks read access.",
+        "description": "Set the calling user's read-state for one session.\n\nRequires `LEVEL_READ` on the session in multi-user mode \u2014 you can\nonly track read-state for sessions you can see. Stores the values\nverbatim (the client enforces the baseline's monotonicity and the\nunread semantics); the server does not interpret them against\nsession status. The client already has the optimistic state; the\nrevision response header lets it ignore list values older than this write.\n\n**Parameters**\n\n- `body` \u2014 The validated `ReadStatePutRequest`.\n\n**Returns:** An empty 204 response with the write's revision in a CORS-exposed header.\n\n**Raises**\n\n- `OmnigentError` \u2014 403 if the caller lacks read access.",
         "operationId": "put_read_state_v1_sessions__session_id__read_state_put",
         "parameters": [
           {
@@ -26795,7 +27686,16 @@
         },
         "responses": {
           "204": {
-            "description": "Successful Response"
+            "description": "Successful Response",
+            "headers": {
+              "X-Omnigent-Read-State-Revision": {
+                "description": "Revision of this write, also reported as viewer_read_state_revision in session lists.",
+                "schema": {
+                  "format": "int64",
+                  "type": "integer"
+                }
+              }
+            }
           },
           "422": {
             "content": {
@@ -26870,6 +27770,282 @@
           }
         },
         "summary": "List Session Resources",
+        "tags": [
+          "session_resources"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/resources/chrome_browser/copy_sign_ins": {
+      "get": {
+        "description": "What a copy would use: the everyday Chrome profile and the setting's domains.\n\nAnswers `refused` with a `reason` when a copy can't run on this host.",
+        "operationId": "preview_chrome_browser_copy_sign_ins_v1_sessions__session_id__resources_chrome_browser_copy_sign_ins_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Preview Chrome Browser Copy Sign Ins",
+        "tags": [
+          "session_resources"
+        ]
+      },
+      "post": {
+        "description": "Copy the owner's cookies for the listed sites from their Chrome into the host's.\n\nAnswers `copied`, `domains_without_cookies`, `domains_rejected` and\n`skipped`. The host's Chrome keeps running.",
+        "operationId": "copy_chrome_browser_sign_ins_v1_sessions__session_id__resources_chrome_browser_copy_sign_ins_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ChromeBrowserCopySignInsRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Copy Chrome Browser Sign Ins",
+        "tags": [
+          "session_resources"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/resources/chrome_browser/reset": {
+      "post": {
+        "description": "Delete the host's Chrome profile and relaunch it signed out.",
+        "operationId": "reset_chrome_browser_v1_sessions__session_id__resources_chrome_browser_reset_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Reset Chrome Browser",
+        "tags": [
+          "session_resources"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/resources/chrome_browser/setup": {
+      "get": {
+        "description": "The host's setup state: `running`, `idle` or `failed`, read from the host.\n\n`sign_in_available` is true when the host can open a sign-in window at a\nstart page the owner chooses.",
+        "operationId": "get_chrome_browser_setup_v1_sessions__session_id__resources_chrome_browser_setup_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Chrome Browser Setup",
+        "tags": [
+          "session_resources"
+        ]
+      },
+      "post": {
+        "description": "Open the sign-in window on the session's host; joins one already running.",
+        "operationId": "start_chrome_browser_setup_v1_sessions__session_id__resources_chrome_browser_setup_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ChromeBrowserSetupStartRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Start Chrome Browser Setup",
+        "tags": [
+          "session_resources"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/resources/chrome_browser/setup/cancel": {
+      "post": {
+        "description": "Close the sign-in window of the host's running setup and relaunch Chrome as it was.",
+        "operationId": "cancel_chrome_browser_setup_v1_sessions__session_id__resources_chrome_browser_setup_cancel_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Cancel Chrome Browser Setup",
         "tags": [
           "session_resources"
         ]
@@ -30149,6 +31325,66 @@
         "summary": "Fork Session",
         "tags": [
           "sessions"
+        ]
+      }
+    },
+    "/v1/settings/managed-memory": {
+      "get": {
+        "operationId": "get_managed_memory_v1_settings_managed_memory_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagedMemorySettings"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Managed Memory",
+        "tags": [
+          "settings"
+        ]
+      },
+      "put": {
+        "operationId": "save_managed_memory_v1_settings_managed_memory_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ManagedMemorySettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagedMemorySettings"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Save Managed Memory",
+        "tags": [
+          "settings"
         ]
       }
     },

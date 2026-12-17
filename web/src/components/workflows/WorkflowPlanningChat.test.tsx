@@ -55,7 +55,9 @@ vi.mock("@/hooks/usePermissions", async (importOriginal) => ({
   ...(await importOriginal<typeof PermissionsModule>()),
   useCanEdit: vi.fn(),
 }));
-vi.mock("@/hooks/useSession", () => ({
+vi.mock("@/hooks/useSession", async (importOriginal) => ({
+  sessionQueryOptions: (await importOriginal<{ sessionQueryOptions: unknown }>())
+    .sessionQueryOptions,
   useSession: (id: string | null) => {
     const state = id ? unavailableSessions.get(id) : undefined;
     return {

@@ -112,21 +112,17 @@ def given_sign_offs(
     person = caller.source_session_id is None
     owner_in_person = person and caller.is_owner
     manager_in_person = person and caller.level >= LEVEL_MANAGE
-    # Reviewer turns retain their trusted author and any cap from the current input.
-    owner_reviewer = from_reviewer and caller.is_owner
-    reviewer_for_owner_or_manager = (
-        from_reviewer and caller.level_cap is None and caller.level >= LEVEL_MANAGE
-    )
+    reviewer = from_reviewer and caller.level_cap is None and caller.level >= LEVEL_MANAGE
     if (
         RISK_LABEL in old
         and new.get(RISK_LABEL) != old[RISK_LABEL]
-        and not (manager_in_person or owner_reviewer)
+        and not (manager_in_person or reviewer)
     ):
         raise _forbidden(
             f"Only the project owner, a Manager or the reviewer can remove or change {RISK_LABEL}"
         )
     if new.get(KIND_LABEL) != old.get(KIND_LABEL) and not (
-        manager_in_person or owner_reviewer or (from_router and caller.is_owner)
+        manager_in_person or reviewer or (from_router and caller.is_owner)
     ):
         raise _forbidden(
             f"Only the project owner, a Manager, the Lead or the reviewer can set {KIND_LABEL}"
@@ -139,11 +135,8 @@ def given_sign_offs(
                 raise _forbidden(f"Only the project owner or a Manager can add {key}")
         elif key == OWNER_OK_LABEL and not (caller.is_owner and person):
             raise _forbidden(f"Only the project owner, in person, can add {key}")
-        elif key == APPROVED_LABEL and not (owner_in_person or reviewer_for_owner_or_manager):
-            raise _forbidden(
-                "Only the project owner or its reviewer acting for an owner "
-                f"or Manager can set {key}"
-            )
+        elif key == APPROVED_LABEL and not (owner_in_person or reviewer):
+            raise _forbidden(f"Only the project owner or its reviewer can set {key}")
         if key in (OWNER_OK_LABEL, APPROVED_LABEL) and not _SHA.fullmatch(new[key]):
             raise OmnigentError(
                 f"{key} must be the full 40-character lowercase commit SHA",

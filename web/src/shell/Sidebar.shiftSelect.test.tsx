@@ -8,6 +8,7 @@ vi.mock("@/hooks/useScopeCache", () => import("@/test/mockScopeCache"));
 
 import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import type { Conversation } from "@/hooks/useConversations";
+import { writeSidebarOwnerFilter } from "@/lib/sessionFilterPreferences";
 import type * as IdentityModule from "@/lib/identity";
 import { ARIA_MOD_KEY } from "@/components/KeyboardShortcut";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
@@ -534,7 +535,7 @@ describe("Sidebar shift-click selection", () => {
     const theirs = conv("theirs", { owner: "someone_else" });
     mockConversations([mine, theirs]);
     // This journey tests ownership-aware selection in a saved both-owner view.
-    localStorage.setItem("omnigent:sidebar-owner", "all");
+    writeSidebarOwnerFilter("all");
     renderSidebar();
 
     fireEvent.click(screen.getByRole("button", { name: /select/i }));
