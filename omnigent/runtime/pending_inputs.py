@@ -104,7 +104,8 @@ A message the runner accepted can wait in the native agent's own queue longer
 than the TTL while a long turn runs. Its active lease (the snapshot bubble)
 still expires, but it stays matchable, so its late mirror drains it instead of
 a newer entry with the same text. A later match that jumps over one drains it
-quietly as uncertain, as before its lease ran out it would only have vanished.
+quietly as uncertain, never as undelivered. When its late mirror could belong
+to a later identical resend instead, that resend is marked uncertain too.
 
 Forwarded shell commands can wait behind a native turn longer than the TTL.
 Their identities remain matchable under the queue cap, but their active pending
@@ -340,6 +341,8 @@ class _Entry:
         pending, is left out of the snapshot, and a later match that jumps over
         it must not call it undelivered. A mirror of its own text still drains
         it normally: the agent did record it.
+    :param is_shell: Whether the content is a web ``!`` shell input. Set once
+        at construction, so retention checks never re-normalize large bodies.
     """
 
     pending_id: str
@@ -364,6 +367,10 @@ class _Entry:
     lifecycle_response_id: str | None = None
     retired: bool = False
     delivery_held_at: float | None = None
+    is_shell: bool = field(init=False, default=False)
+
+    def __post_init__(self) -> None:
+        self.is_shell = bool(_shell_command_text(self.content))
 
 
 # Per-conversation mapping conversation_id → {pending_id: entry}. The
@@ -381,7 +388,7 @@ def _awaits_shell_mirror(entry: _Entry) -> bool:
     """Expiry cannot recall a shell already queued behind a native turn."""
     return (
         not entry.interrupted
-        and bool(_shell_command_text(entry.content))
+        and entry.is_shell
         and entry.last_delivery_stage
         in {
             "forward_accepted",
@@ -399,7 +406,7 @@ def _awaits_native_mirror(entry: _Entry, now: float) -> bool:
     return (
         not entry.interrupted
         and not entry.retired
-        and not _shell_command_text(entry.content)
+        and not entry.is_shell
         and entry.last_delivery_stage in _ACCEPTED_STAGES
         and now - entry.created_at <= _NATIVE_MIRROR_RETENTION_S
     )
@@ -699,7 +706,7 @@ def mark_lifecycle(
         if entry is None:
             return None
         entry.last_delivery_stage = stage
-        if _shell_command_text(entry.content) and stage in {
+        if entry.is_shell and stage in {
             "native_turn_failed",
             "native_turn_cancelled",
             "native_turn_incomplete",
@@ -1195,6 +1202,12 @@ def resolve_matching_text(
             [] if shell_command else ordered[:match_index][:_MAX_ENTRIES_PER_CONVERSATION]
         )
         matched_id, matched_entry = ordered[match_index]
+        if not shell_command and _lease_expired(matched_entry, now):
+            # A retained entry's record may belong to a later identical resend
+            # instead, so a later match must not declare that resend lost.
+            for index in range(match_index + 1, len(ordered)):
+                if texts[index] == texts[match_index]:
+                    ordered[index][1].uncertain = True
         for pending_id, entry in [*skipped_entries, (matched_id, matched_entry)]:
             if hold:
                 entry.held = True

@@ -657,6 +657,53 @@ def test_accepted_message_past_its_lease_still_matches_its_late_mirror(
         assert drained.skipped == [] and drained.uncertain == []
 
 
+def test_resend_whose_mirror_a_retained_message_took_is_not_declared_lost(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A retained entry's late mirror may really be a later identical resend's.
+
+    A was accepted but never recorded, and its lease ran out. The person resent
+    the same text (B), then sent C. B's record settles retained A, so when C's
+    record jumps over B, B must drain as uncertain, not as undelivered.
+    """
+    now = [1000.0]
+    monkeypatch.setattr(pending_inputs, "_now", lambda: now[0])
+    lost = pending_inputs.record("conv_a", [_text_block("status?")])
+    pending_inputs.mark_delivery_stage("conv_a", lost, "forward_accepted")
+    now[0] += pending_inputs._TTL_S + 1
+    resend = pending_inputs.record("conv_a", [_text_block("status?")])
+    later = pending_inputs.record("conv_a", [_text_block("something else")])
+    first = pending_inputs.resolve_matching_text("conv_a", "status?")
+    assert first.matched is not None and first.matched.pending_id == lost
+    second = pending_inputs.resolve_matching_text("conv_a", "something else")
+    assert second.matched is not None and second.matched.pending_id == later
+    assert second.skipped == []
+    assert [entry.pending_id for entry in second.uncertain] == [resend]
+
+
+def test_retention_checks_do_not_renormalize_message_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Eviction runs on every snapshot, so it reads the cached shell flag only."""
+    now = [1000.0]
+    monkeypatch.setattr(pending_inputs, "_now", lambda: now[0])
+    for text in ("a" * 10_000, "!ls"):
+        pid = pending_inputs.record("conv_a", [_text_block(text)])
+        pending_inputs.mark_delivery_stage("conv_a", pid, "forward_accepted")
+    now[0] += pending_inputs._TTL_S + 1
+    calls = []
+    original = pending_inputs._shell_command_text
+    monkeypatch.setattr(
+        pending_inputs,
+        "_shell_command_text",
+        lambda content: calls.append(1) or original(content),
+    )
+    assert pending_inputs.snapshot_for("conv_a") == []
+    assert not pending_inputs.has_pending("conv_a")
+    assert calls == []
+
+
 def test_jumped_message_past_its_lease_drains_quietly_and_retention_is_bounded(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
