@@ -10,7 +10,15 @@ import logging
 import os
 import re
 import tempfile
-from collections.abc import AsyncIterator, Coroutine, Iterable, Iterator, Mapping, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Callable,
+    Coroutine,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from hashlib import sha256
 from itertools import chain
 from pathlib import Path
@@ -65,6 +73,7 @@ from omnigent.session_import.models import (
     LocalSessionImport,
     SessionImportEmptyError,
     SessionImportNotFoundError,
+    SessionReadBudgetError,
     from_last_compaction,
     import_item_payload,
 )
@@ -89,11 +98,24 @@ IMPORT_MAX_ITEMS = 100_000
 IMPORT_TRIMMED_NOTICE_CODE = "import_history_trimmed"
 _IMPORT_TRIMMED_NOTICE_RESPONSE_ID = "import:trimmed"
 
+# Most bytes of a transcript the import reads, from where the read starts; the import
+# says the history past them was left out. ``None`` reads every transcript whole. Qwen
+# and Pi transcripts, Codex forks without a compaction, and Claude ``full_history``
+# imports are always read whole.
+IMPORT_READ_BUDGET_BYTES: int | None = None
 
-def _trimmed_history_notice(dropped: int, kept: int) -> NewConversationItem:
-    """The visible last item of a trimmed import, saying what was left out."""
+
+def _trimmed_history_notice(dropped: int | None, kept: int) -> NewConversationItem:
+    """The visible last item of a trimmed import, saying what was left out.
+
+    ``dropped`` is ``None`` when a read stopped early, so the later history was never
+    counted and the notice doesn't claim a number.
+    """
     imported = "item was" if kept == 1 else "items were"
-    left_out = f"the {dropped:,} later {'item was' if dropped == 1 else 'items were'} left out"
+    if dropped is None:
+        left_out = "later history was left out"
+    else:
+        left_out = f"the {dropped:,} later {'item was' if dropped == 1 else 'items were'} left out"
     return NewConversationItem(
         type="error",
         response_id=_IMPORT_TRIMMED_NOTICE_RESPONSE_ID,
@@ -177,6 +199,14 @@ class TranscriptRead:
     # Whether the parser consumed the final record. A trailing record it dropped (a torn
     # write, or one without its newline) can't prove a session empty.
     complete: bool = True
+    # The read budget ended the read before the transcript's end, so later history was
+    # not read. Such a read is never complete.
+    stopped_early: bool = False
+
+    def stop_early(self) -> None:
+        """Record that the read ended before the transcript's end, not at it."""
+        self.stopped_early = True
+        self.complete = False
 
 
 def raise_without_history(source: str, session_id: str, read: TranscriptRead) -> NoReturn:
@@ -197,6 +227,10 @@ def raise_without_history(source: str, session_id: str, read: TranscriptRead) ->
         )
     if read.replaced:
         raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+    if read.stopped_early:
+        raise SessionReadBudgetError(
+            f"{label} session {session_id!r} has no history before the read budget ends"
+        )
     if not read.complete:
         raise OSError(f"{label} session {session_id!r} was not read to its end")
     raise SessionImportEmptyError(f"{label} session {session_id!r} has no importable history")
@@ -214,15 +248,26 @@ class _TranscriptLine(NamedTuple):
     complete: bool
 
 
-def _transcript_lines(path: Path) -> Iterator[_TranscriptLine]:
-    """Yield each non-blank line of a JSONL transcript, counting nothing.
+def _transcript_lines(
+    path: Path, read: TranscriptRead, *, byte_offset: int = 0, byte_limit: int | None = None
+) -> Iterator[_TranscriptLine]:
+    """Yield each non-blank line of a JSONL transcript from ``byte_offset``, counting nothing.
 
     Opened in binary so invalid UTF-8 is visible: text mode with replacement hides it.
     A caller counts the lines it uses, so a line past a fork's cutoff can stay out of
-    the diagnostics.
+    the diagnostics. With ``byte_limit``, the read stops before the line that would take
+    it more than that many bytes past ``byte_offset``, and records that stop in ``read``.
     """
     with path.open("rb") as handle:
-        for raw in handle:
+        handle.seek(byte_offset)
+        left = byte_limit
+        # One byte more than is left shows whether the next line would pass the limit.
+        while raw := handle.readline(-1 if left is None else left + 1):
+            if left is not None:
+                if len(raw) > left:
+                    read.stop_early()
+                    return
+                left -= len(raw)
             if not raw.strip():
                 continue
             complete = raw.endswith(b"\n")
@@ -262,16 +307,59 @@ def _count_line(line: _TranscriptLine, read: TranscriptRead) -> dict[str, object
 
 
 def _transcript_records(
-    path: Path, read: TranscriptRead
+    path: Path, read: TranscriptRead, *, byte_limit: int | None = None
 ) -> Iterator[tuple[str, dict[str, object]]]:
     """Yield ``(line, record)`` for each JSON-object line of a JSONL transcript.
 
-    Counts what the reader can't use of the other lines.
+    Counts what the reader can't use of the other lines. ``byte_limit`` bounds the read
+    as :func:`_transcript_lines` does.
     """
-    for line in _transcript_lines(path):
+    for line in _transcript_lines(path, read, byte_limit=byte_limit):
         record = _count_line(line, read)
         if record is not None:
             yield line.text, record
+
+
+def _over_read_budget(path: Path) -> bool:
+    """Whether a transcript is larger than the read budget; an unreadable size isn't."""
+    if IMPORT_READ_BUDGET_BYTES is None:
+        return False
+    try:
+        return path.stat().st_size > IMPORT_READ_BUDGET_BYTES
+    except OSError:
+        return False
+
+
+def _last_start_offset(
+    path: Path, marker: bytes, starts_at: Callable[[Path, int, int], bool]
+) -> int:
+    """Byte offset of a transcript's last line that ``starts_at`` confirms, ``0`` if none.
+
+    Only lines holding ``marker`` are candidates, so the scan decodes almost nothing.
+    ``starts_at(path, offset, length)`` reads one candidate with the format's own reader,
+    so the start is a record that reader converts as the full read would.
+    """
+    candidates: list[tuple[int, int]] = []
+    offset = 0
+    with path.open("rb") as handle:
+        for raw in handle:
+            if marker in raw:
+                candidates.append((offset, len(raw)))
+            offset += len(raw)
+    return next(
+        (start for start, length in reversed(candidates) if starts_at(path, start, length)), 0
+    )
+
+
+def _budgeted_session(session: LocalSessionImport, read: TranscriptRead) -> LocalSessionImport:
+    """``session``, ending with the notice that later history was left out when the read
+    budget stopped its read."""
+    if not read.stopped_early:
+        return session
+    # Keep the first items that fit under the item cap, with room for the notice.
+    kept = session.items[: IMPORT_MAX_ITEMS - 1]
+    notice = _trimmed_history_notice(None, len(kept))
+    return dataclasses.replace(session, items=(*kept, notice), later_history_omitted=True)
 
 
 def _bounded_response_id(response_id: str) -> str:
@@ -947,13 +1035,37 @@ def _claude_compaction_item(
 
 def _claude_read(parsed: TranscriptReadResult) -> TranscriptRead:
     """What the Claude parser read: records it couldn't decode, any trailing record it dropped,
-    and the error when the transcript couldn't be opened."""
-    return TranscriptRead(
+    whether the byte limit stopped it, and the error when the transcript couldn't be opened."""
+    read = TranscriptRead(
         undecodable=parsed.undecodable_records,
         replaced=parsed.invalid_utf8_records,
         complete=not parsed.dropped_trailing_record,
         os_error=parsed.os_error,
     )
+    if parsed.byte_limit_reached:
+        read.stop_early()
+    return read
+
+
+def _read_claude_transcript(
+    transcript_path: Path, byte_offset: int = 0, byte_limit: int | None = None
+) -> TranscriptReadResult:
+    """Parse a transcript as the import does, from ``byte_offset`` and at most ``byte_limit``
+    bytes past it."""
+    return read_transcript_items_from_offset(
+        transcript_path,
+        byte_offset,
+        start_line=0,
+        agent_name="claude-native-ui",
+        legacy_agent_messages=True,
+        byte_limit=byte_limit,
+    )
+
+
+def _claude_summary_at(transcript_path: Path, offset: int, length: int) -> bool:
+    """Whether the transcript line at ``offset`` parses to a compaction summary."""
+    parsed = _read_claude_transcript(transcript_path, offset, length)
+    return any(item.is_compact_summary for item in parsed.items)
 
 
 def load_claude_session(
@@ -978,18 +1090,22 @@ def load_claude_session(
             f"Claude Code session {session_id!r} is an Omnigent resume copy"
         )
 
-    parsed = read_transcript_items_from_offset(
-        transcript_path,
-        0,
-        start_line=0,
-        agent_name="claude-native-ui",
-        legacy_agent_messages=True,
+    budgeted = not full_history and _over_read_budget(transcript_path)
+    # Past the budget, a compacted transcript is read from its last summary, which the
+    # agent resumes from; the turns that compaction kept before the summary aren't read.
+    byte_offset = (
+        _last_start_offset(transcript_path, b'"isCompactSummary"', _claude_summary_at)
+        if budgeted and _exceeds_compaction_trim_size(transcript_path)
+        else 0
+    )
+    parsed = _read_claude_transcript(
+        transcript_path, byte_offset, IMPORT_READ_BUDGET_BYTES if budgeted else None
     )
     # A large transcript has almost certainly compacted; by default import only what
     # the agent would still see (from the last compaction boundary). See
-    # docs/session-compaction.md.
+    # docs/session-compaction.md. A read from the summary has nothing before it to keep.
     source_items: Sequence[ClaudeTranscriptItem] = parsed.items
-    if not full_history and _exceeds_compaction_trim_size(transcript_path):
+    if not full_history and not byte_offset and _exceeds_compaction_trim_size(transcript_path):
         source_items = _items_from_last_compaction(parsed.items, transcript_path)
     compacted = full_history and any(item.is_compact_summary for item in source_items)
     records = _claude_compaction_records(transcript_path) if compacted else {}
@@ -1000,16 +1116,20 @@ def load_claude_session(
         for item in source_items
     ]
     capped = _items_within_import_cap(items) if full_history else items
+    read = _claude_read(parsed)
     if not capped:
-        raise_without_history("claude", session_id, _claude_read(parsed))
-    return LocalSessionImport(
+        raise_without_history("claude", session_id, read)
+    session = LocalSessionImport(
         source="claude",
         external_session_id=session_id,
         workspace=_claude_workspace(transcript_path),
         items=tuple(capped),
         native_title=_claude_native_title(transcript_path),
-        trimmed=len(source_items) < len(parsed.items) or len(capped) < len(items),
+        trimmed=bool(byte_offset)
+        or len(source_items) < len(parsed.items)
+        or len(capped) < len(items),
     )
+    return _budgeted_session(session, read)
 
 
 def _codex_message_data(payload: dict[str, object]) -> dict[str, object] | None:
@@ -1385,7 +1505,13 @@ def _codex_thread_archived(
 
 
 def _codex_rollout_records(
-    path: Path, read: TranscriptRead, *, start: int = 0, end: int | None = None
+    path: Path,
+    read: TranscriptRead,
+    *,
+    start: int = 0,
+    end: int | None = None,
+    byte_offset: int = 0,
+    byte_limit: int | None = None,
 ) -> Iterator[tuple[int, dict[str, object]]]:
     """Yield ``(position, record)`` for each record of a rollout that the import reads.
 
@@ -1393,9 +1519,11 @@ def _codex_rollout_records(
     keeps the ordinal a fork's cutoff refers to. With ``end``, the rollout is read only up to
     that ordinal, and only the lines read are counted: damage past a fork's cutoff isn't part
     of the history the child inherits. A record whose type isn't a string is malformed; one
-    without a dict payload has nothing to import.
+    without a dict payload has nothing to import. ``byte_offset`` and ``byte_limit`` bound
+    the read as :func:`_transcript_lines` does.
     """
-    for position, line in enumerate(_transcript_lines(path), start=start):
+    lines = _transcript_lines(path, read, byte_offset=byte_offset, byte_limit=byte_limit)
+    for position, line in enumerate(lines, start=start):
         # Paginated rollouts append records in ordinal order.
         ordinal = position if line.record is None else _codex_record_ordinal(line.record, position)
         if end is not None and ordinal >= end:
@@ -1553,6 +1681,14 @@ def _codex_items_from_records(
     return items, workspace
 
 
+def _codex_compaction_at(rollout_path: Path, offset: int, length: int) -> bool:
+    """Whether the rollout line at ``offset`` converts to a compaction item."""
+    read = TranscriptRead()
+    records = _codex_rollout_records(rollout_path, read, byte_offset=offset, byte_limit=length)
+    items, _ = _codex_items_from_records((record for _, record in records), read)
+    return any(item.type == "compaction" for item in items)
+
+
 def _codex_has_visible_history(items: Sequence[NewConversationItem]) -> bool:
     """Whether a Codex session has anything beyond its injected context.
 
@@ -1613,8 +1749,23 @@ def load_codex_session(
         raise SessionImportNotFoundError(f"Codex session {session_id!r} was not found")
     thread_id, rollout_path, home, thread_row = located
 
+    byte_offset, byte_limit = 0, None
+    head: dict[str, object] = {}
+    if _over_read_budget(rollout_path):
+        head = _codex_rollout_meta(rollout_path) or {}
+        # Past the budget, the read starts at the last compaction, as an import over the
+        # caps does. A fork without one still reads all the history it inherits, so the
+        # budget can't bound its read; it reads whole rather than lose its latest turns.
+        byte_offset = _last_start_offset(rollout_path, b'"compacted"', _codex_compaction_at)
+        if byte_offset or _codex_history_base(head) is None:
+            byte_limit = IMPORT_READ_BUDGET_BYTES
     read = TranscriptRead()
-    own_records = (record for _, record in _codex_rollout_records(rollout_path, read))
+    own_records = (
+        record
+        for _, record in _codex_rollout_records(
+            rollout_path, read, byte_offset=byte_offset, byte_limit=byte_limit
+        )
+    )
     first = next(own_records, None)
     meta: dict[str, object] = (
         cast(dict[str, object], first["payload"])
@@ -1629,21 +1780,26 @@ def load_codex_session(
         seen={own_ids[1] if own_ids is not None else thread_id},
         read=read,
     )
+    # A read from a compaction starts past the session_meta that names the workspace.
+    head_record: list[dict[str, object]] = (
+        [{"type": "session_meta", "payload": head}] if byte_offset and head else []
+    )
     items, workspace = _codex_items_from_records(
-        chain(inherited, [] if first is None else [first], own_records), read
+        chain(head_record, inherited, [] if first is None else [first], own_records), read
     )
     capped = _items_within_import_cap(items)
     if not _codex_has_visible_history(capped):
         raise_without_history("codex", session_id, read)
-    return LocalSessionImport(
+    session = LocalSessionImport(
         source="codex",
         external_session_id=thread_id,
         workspace=workspace,
         items=tuple(capped),
         native_title=_codex_import_title(home, thread_id, thread_row, capped),
         archived=_codex_thread_archived(home, thread_row, rollout_path),
-        trimmed=len(capped) < len(items),
+        trimmed=bool(byte_offset) or len(capped) < len(items),
     )
+    return _budgeted_session(session, read)
 
 
 def _qwen_message_data(record: dict[str, object]) -> dict[str, object] | None:
@@ -1802,7 +1958,9 @@ def load_kiro_session(
     read = TranscriptRead()
     messages: list[KiroConversationMessage] = []
     try:
-        for line, record in _transcript_records(transcript_path, read):
+        for line, record in _transcript_records(
+            transcript_path, read, byte_limit=IMPORT_READ_BUDGET_BYTES
+        ):
             if not isinstance(record.get("kind"), str):
                 read.undecodable += 1
             elif (message := parse_kiro_jsonl_line(line)) is not None:
@@ -1833,12 +1991,13 @@ def load_kiro_session(
     )
     if not items:
         raise_without_history("kiro", session_id, read)
-    return LocalSessionImport(
+    session = LocalSessionImport(
         source="kiro",
         external_session_id=session_id,
         workspace=workspace or None,
         items=items,
     )
+    return _budgeted_session(session, read)
 
 
 def _pi_text(content: object) -> str:
@@ -2228,7 +2387,15 @@ def load_kimi_session(
     session_dir = wire_path.parent.parent.parent
     workspace_value = workdirs_for_kimi_sessions(home).get(str(session_dir))
     workspace = workspace_value.strip() if isinstance(workspace_value, str) else None
-    wire = read_kimi_wire_result(wire_path, 0)
+    wire = read_kimi_wire_result(wire_path, 0, byte_limit=IMPORT_READ_BUDGET_BYTES)
+    read = TranscriptRead(
+        undecodable=wire.undecodable,
+        replaced=wire.invalid_utf8,
+        complete=wire.complete,
+        os_error=wire.os_error,
+    )
+    if wire.byte_limit_reached:
+        read.stop_early()
     mirrored = wire.items
     items = tuple(
         NewConversationItem(
@@ -2252,22 +2419,14 @@ def load_kimi_session(
         if item.kind == "message"
     )
     if not items:
-        raise_without_history(
-            "kimi",
-            session_id,
-            TranscriptRead(
-                undecodable=wire.undecodable,
-                replaced=wire.invalid_utf8,
-                complete=wire.complete,
-                os_error=wire.os_error,
-            ),
-        )
-    return LocalSessionImport(
+        raise_without_history("kimi", session_id, read)
+    session = LocalSessionImport(
         source="kimi",
         external_session_id=session_id,
         workspace=workspace or None,
         items=items,
     )
+    return _budgeted_session(session, read)
 
 
 def _opencode_user_file_content(attachment: dict[str, object]) -> dict[str, object]:
@@ -2492,8 +2651,9 @@ def load_local_session(
 
     Shared by ``omnigent import`` and the host's import handler. A history over
     :data:`IMPORT_MAX_ITEMS` keeps its first items (after any compaction trim
-    the harness loader applied). ``full_history`` keeps a large Claude Code
-    session whole; other harnesses ignore it.
+    the harness loader applied). A Claude, Codex, Kiro or Kimi transcript is read
+    no further than :data:`IMPORT_READ_BUDGET_BYTES`. ``full_history`` keeps a
+    large Claude Code session whole; other harnesses ignore it.
     """
     return _cap_session_items(
         _load_uncapped_local_session(source, session_id, full_history=full_history)
@@ -2522,6 +2682,7 @@ def _load_uncapped_local_session(
 
 __all__ = [
     "IMPORT_MAX_ITEMS",
+    "IMPORT_READ_BUDGET_BYTES",
     "IMPORT_TRIMMED_NOTICE_CODE",
     "cap_import_items",
     "list_recent_local_session_ids",

@@ -172,6 +172,48 @@ class CliTrimTest(LoaderTrimTestCase):
         assert "Imported 8 item(s) into" in result.output
         assert "left out" not in result.output
 
+    def test_budgeted_read_says_later_history(self) -> None:
+        path = write_claude_transcript(self.home, _CLAUDE_ID, turns=40)
+        self.enterContext(
+            mock.patch.object(local_module, "IMPORT_READ_BUDGET_BYTES", path.stat().st_size // 4)
+        )
+        self.enterContext(mock.patch.object(local_module, "IMPORT_MAX_ITEMS", 1000))
+        (payload,), _calls, result = self._import()
+        assert payload["items"][-1]["data"]["message"].endswith("later history was left out.")
+        imports_module.ImportSessionRequest.model_validate(payload)
+        count = len(payload["items"])
+        assert (
+            f"Imported {count} item(s) (later history left out: too long to import in full) into"
+            in result.output
+        )
+
+    def test_a_budget_used_up_before_any_history_fails_without_a_retry_hint(self) -> None:
+        # Metadata fills the budget, so the prompt after it is never read; a retry reads
+        # the same bytes.
+        metadata = [{"type": "system", "subtype": "info", "content": "x" * 40}] * 20
+        lines = [json.dumps(_claude_record(r, _CLAUDE_ID, n)) for n, r in enumerate(metadata)]
+        path = self.home / ".claude" / "projects" / "-repo" / f"{_CLAUDE_ID}.jsonl"
+        path.parent.mkdir(parents=True)
+        prompt = {"type": "user", "message": {"role": "user", "content": "real prompt"}}
+        path.write_text("\n".join([*lines, json.dumps(prompt)]) + "\n", encoding="utf-8")
+        budget = sum(len(line) + 1 for line in lines)
+        self.enterContext(mock.patch.object(local_module, "IMPORT_READ_BUDGET_BYTES", budget))
+        self.enterContext(mock.patch("omnigent.cli._resolve_attach_server", return_value=_BASE))
+        post = self.enterContext(mock.patch("httpx.post"))
+        # Only a batch import offers a retry.
+        result = CliRunner().invoke(
+            cli,
+            ["import", "--harness", "claude", "--last", "1"],
+            env={"HOME": str(self.home), "OMNIGENT_CONFIG_HOME": str(self.home / ".omnigent")},
+        )
+        assert result.exit_code == 1, result.output
+        assert (
+            f"Failed {_CLAUDE_ID}: Couldn't read Claude Code session {_CLAUDE_ID}: its transcript "
+            "couldn't be read from disk (SessionReadBudgetError)." in result.output
+        )
+        assert "Run the same command again" not in result.output
+        post.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

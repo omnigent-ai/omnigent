@@ -7448,6 +7448,8 @@ class _SessionImportResult:
     http_status: int | None = None
     # Latest items left out because the history was over the import cap.
     trimmed_item_count: int = 0
+    # An uncounted amount of later history was left out (a read budget stopped early).
+    later_history_omitted: bool = False
     # Only the history from the last compaction onward was sent, because the
     # whole session was rejected as too large.
     trimmed: bool = False
@@ -7624,6 +7626,8 @@ def _echo_import_failure(prefix: str, outcome: _SessionImportResult) -> None:
 
 def _trimmed_note(result: _SessionImportResult) -> str:
     """`` (later N left out: too long to import in full)`` for a trimmed import."""
+    if result.later_history_omitted:
+        return " (later history left out: too long to import in full)"
     if result.trimmed_item_count <= 0:
         return ""
     return f" (later {result.trimmed_item_count:,} left out: too long to import in full)"
@@ -7780,7 +7784,11 @@ def import_session_command(
         list_recent_sessions_across_harnesses,
         load_local_session,
     )
-    from omnigent.session_import.models import IMPORT_SOURCE_LABELS, SessionImportEmptyError
+    from omnigent.session_import.models import (
+        IMPORT_SOURCE_LABELS,
+        SessionImportEmptyError,
+        SessionReadBudgetError,
+    )
 
     if (source_session_id is None) == (recent_session_count is None):
         raise click.UsageError("Provide exactly one of --session or --last.")
@@ -7877,7 +7885,9 @@ def import_session_command(
                 "load_error",
                 message=_unreadable_session_message(current_source, sid, exc),
                 raw_exc=exc,
-                retryable=isinstance(exc, OSError) and not isinstance(exc, UnicodeDecodeError),
+                # A read the budget ended gives the same result on a retry.
+                retryable=isinstance(exc, OSError)
+                and not isinstance(exc, (UnicodeDecodeError, SessionReadBudgetError)),
             )
 
         payload: dict[str, object] = {
@@ -8008,6 +8018,7 @@ def import_session_command(
             item_count=item_count,
             link=conversation_url(base_url, session_id),
             trimmed_item_count=imported.trimmed_item_count,
+            later_history_omitted=imported.later_history_omitted,
             trimmed=trimmed,
         )
 

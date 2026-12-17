@@ -64,6 +64,14 @@ class SessionImportNotFoundError(FileNotFoundError):
     """Raised when a requested local harness session cannot be found."""
 
 
+class SessionReadBudgetError(OSError):
+    """Raised when a read budget ends a transcript's read before any history is read.
+
+    The same transcript read under the same budget gives the same result, so a retry
+    can't clear it; callers report it as a read error that a retry won't fix.
+    """
+
+
 class SessionImportEmptyError(SessionImportNotFoundError):
     """Raised when a local session exists but holds no history to import.
 
@@ -95,6 +103,10 @@ class LocalSessionImport:
     archived: bool = False
     # Whether the loader cut the history to its last compaction to fit the import caps.
     trimmed: bool = False
+    # True when a read budget ended the read before the transcript's end, so an
+    # uncounted amount of later history was left out; see
+    # ``omnigent.session_import.local.IMPORT_READ_BUDGET_BYTES``.
+    later_history_omitted: bool = False
 
     @property
     def title(self) -> str | None:
