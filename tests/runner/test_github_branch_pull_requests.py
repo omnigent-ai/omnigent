@@ -76,9 +76,9 @@ class FakeGh:
         self.list_exit_code = 0
         self.token_exit_code = 0
         self.raw_output: str | None = None
-        # ssh's config: ``Host`` alias to the ``HostName`` it stands for.
+        # ssh's config: the ``user@host`` it matches to the ``HostName`` that stands for.
         self.ssh_aliases: dict[str, str] = {}
-        self.ssh_hosts: list[str] = []
+        self.ssh_destinations: list[str] = []
         real_run = github._run
 
         def run(
@@ -87,9 +87,10 @@ class FakeGh:
             if argv[0] == "git":
                 return real_run(argv, cwd=cwd, timeout=timeout, env=env)
             if argv[:2] == ["ssh", "-G"]:
-                host = argv[-1]
-                self.ssh_hosts.append(host)
-                return 0, f"user git\nhostname {self.ssh_aliases.get(host, host)}\nport 22\n", ""
+                destination = argv[-1]
+                self.ssh_destinations.append(destination)
+                hostname = self.ssh_aliases.get(destination, destination.rpartition("@")[2])
+                return 0, f"user git\nhostname {hostname}\nport 22\n", ""
             assert argv[0] == "gh", argv
             self.calls.append(argv[1:])
             self.envs.append(env)
@@ -239,8 +240,9 @@ def test_every_remote_form_lists_the_same_repository(
 def test_a_remote_through_an_ssh_host_alias_lists_the_aliased_hosts_pull_requests(
     tmp_path: Path, fake: FakeGh, remote: str
 ) -> None:
-    """``Host github-work`` in ssh's config stands for github.com, as gh reads it."""
-    fake.ssh_aliases["github-work"] = "github.com"
+    """ssh's config makes ``git@github-work`` github.com, as gh reads it; ``github-work`` alone,
+    as the local user, it leaves as it is."""
+    fake.ssh_aliases["git@github-work"] = "github.com"
     root = _checkout(tmp_path, origin=remote)
     fake.listed = [_entry(7)]
 
@@ -250,15 +252,22 @@ def test_a_remote_through_an_ssh_host_alias_lists_the_aliased_hosts_pull_request
     assert fake.list_request()[:2] == ("github.com", f"repos/{REPOSITORY}/pulls")
 
 
-def test_a_remote_host_that_reads_as_an_ssh_option_never_runs_ssh(
-    tmp_path: Path, fake: FakeGh
+@pytest.mark.parametrize(
+    "remote",
+    [f"git@-Fconfig:{REPOSITORY}.git", f"-oProxyCommand@github-work:{REPOSITORY}.git"],
+    ids=["host", "user"],
+)
+def test_a_remote_that_reads_as_an_ssh_option_never_runs_ssh(
+    tmp_path: Path, fake: FakeGh, remote: str
 ) -> None:
-    root = _checkout(tmp_path, origin=f"git@-Fconfig:{REPOSITORY}.git")
+    root = _checkout(tmp_path)
+    # Set directly: ``git remote add`` would read a leading ``-`` as its own option.
+    _git_config(root, "remote.origin.url", remote)
 
     with pytest.raises(PullRequestError):
         github_search.branch_pull_requests(root, branch="main")
 
-    assert fake.ssh_hosts == []
+    assert fake.ssh_destinations == []
     assert fake.calls == []
 
 
@@ -469,11 +478,22 @@ def test_a_remote_on_a_host_never_set_up_runs_no_gh_with_an_enterprise_token(
 
     with pytest.raises(
         PullRequestError,
-        match=rf"on {GHES}, which this host doesn't know.*gh auth login --hostname {GHES}",
+        match=rf"remote is on {GHES}, which isn't set up for GitHub here",
     ):
         github_search.branch_pull_requests(root, branch="main")
 
     assert fake.calls == []
+
+
+def test_an_unknown_hosts_refusal_names_no_command_to_run(tmp_path: Path, fake: FakeGh) -> None:
+    """The host comes from the remote's URL, so a command naming it could run what it holds."""
+    root = _checkout(tmp_path, origin=f"https://$(id).example.com/{REPOSITORY}.git")
+
+    with pytest.raises(PullRequestError) as refused:
+        github_search.branch_pull_requests(root, branch="main")
+
+    assert "$(id).example.com" in str(refused.value)
+    assert "gh auth" not in str(refused.value)
 
 
 def test_a_remote_on_the_gh_host_set_up_is_listed(
